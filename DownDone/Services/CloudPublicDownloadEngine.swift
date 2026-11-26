@@ -1,0 +1,130 @@
+import Foundation
+
+enum CloudPublicEngineError: LocalizedError, Equatable {
+    case invalidSourceURL
+    case resolveFailed(String)
+    case directUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidSourceURL:
+            L10n.t("The source public link is invalid.")
+        case .resolveFailed(let details):
+            L10n.f("Could not get download URL from the public link: %@", details)
+        case .directUnavailable:
+            L10n.t("The provider did not return a direct download URL. The link may have expired — try opening it again.")
+        }
+    }
+}
+
+/// Движок публичных ссылок облачных провайдеров (Google Drive, Dropbox,
+/// OneDrive) — этап 7B.
+///
+/// Ключевое свойство: **повторное разрешение исходной публичной ссылки
+/// при каждом запуске** — канонический адрес резолвера живёт долго, но
+/// временные download URL провайдеров истекают, поэтому задание хранит
+/// только исходную ссылку (`sourcePath`), а перед скачиванием движок
+/// заново вызывает resolver провайдера и получает свежий прямой адрес.
+///
+/// Скачивание выполняет существующий Aria2DownloadEngine (с защищённым
+/// loopback-proxy, повторами и докачкой): движок лишь подменяет оперативный
+/// URL через `job.withTransientSource` — временный адрес живёт только
+/// в рамках запуска и в историю не попадает. Отдельная очередь/прогресс/
+/// отмена/повтор не создаются: всё делает DownloadManager.
+@MainActor
+final class CloudPublicDownloadEngine: PausableDownloadEngine {
+    let kind: DownloadEngineKind = .cloudPublic
+
+    private let aria2: Aria2DownloadEngine
+    /// Повторное разрешение исходной публичной ссылки (реестр провайдеров).
+    private let resolve: @MainActor (URL) async throws -> ResolvedLink
+    private var pauseRequested: Set<UUID> = []
+    private var resolveTasks: [UUID: Task<ResolvedLink, Error>] = [:]
+
+    init(
+        aria2: Aria2DownloadEngine = Aria2DownloadEngine(),
+        resolve: @escaping @MainActor (URL) async throws -> ResolvedLink
+    ) {
+        self.aria2 = aria2
+        self.resolve = resolve
+    }
+
+    func pause(jobID: UUID) async {
+        pauseRequested.insert(jobID)
+        resolveTasks[jobID]?.cancel()
+        await aria2.pause(jobID: jobID)
+    }
+
+    func download(
+        job: DownloadJob,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {
+        defer {
+            resolveTasks.removeValue(forKey: job.id)
+            pauseRequested.remove(job.id)
+            aria2.clearPauseRequest(for: job.id)
+        }
+
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        if pauseRequested.contains(job.id) {
+            throw DownloadEngineError.pausedByUser
+        }
+
+        guard !job.isDirectory else {
+            throw CloudPublicEngineError.resolveFailed(
+                L10n.t("the task is marked as a folder, but public folders can only be downloaded where supported by the provider")
+            )
+        }
+
+        guard let source = URL(string: job.sourcePath) else {
+            throw CloudPublicEngineError.invalidSourceURL
+        }
+
+        let resolve = self.resolve
+        let resolveTask = Task { @MainActor in
+            try await resolve(source)
+        }
+        resolveTasks[job.id] = resolveTask
+
+        let resolved: ResolvedLink
+        do {
+            resolved = try await withTaskCancellationHandler {
+                try await resolveTask.value
+            } onCancel: {
+                resolveTask.cancel()
+            }
+        } catch is CancellationError {
+            if pauseRequested.contains(job.id) && !Task.isCancelled {
+                throw DownloadEngineError.pausedByUser
+            }
+            throw CancellationError()
+        } catch let error as CloudPublicLinkError {
+            throw error
+        } catch {
+            throw CloudPublicEngineError.resolveFailed(error.localizedDescription)
+        }
+        resolveTasks.removeValue(forKey: job.id)
+
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        if pauseRequested.contains(job.id) {
+            throw DownloadEngineError.pausedByUser
+        }
+
+        guard resolved.resourceType == .file,
+              let directString = resolved.payload["directURL"],
+              let direct = URL(string: directString) else {
+            throw CloudPublicEngineError.directUnavailable
+        }
+
+        let executionJob = job.withTransientSource(direct)
+        try await aria2.download(job: executionJob, progress: progress)
+    }
+
+    func cancelQueued(job: DownloadJob) async {
+        await aria2.cancelQueued(job: job)
+    }
+}

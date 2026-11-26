@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "updated": "2026-11-25",
+  "notes": "Зафиксированная поставка встроенных компонентов DownDone. Хеши SHA-256 обязательны для проверки целостности при сборке и в рантайме (DependencyCatalog). Одинаковы в Vendor/Binaries и в собранном DownDone.app/Contents/Helpers — бинарники копируются без модификаций. yt-dlp/FFmpeg/FFprobe/QuickJS распространяются как отдельные программы; их лицензии — в Vendor/LICENSES.",
+  "components": {
+    "rclone": {
+      "version": "1.76.0",
+      "architecture": "arm64",
+      "source": "Официальный релиз rclone v1.76.0 (downloads.rclone.org, rclone-v1.76.0-osx-arm64.zip)",
+      "upstreamArchiveURL": "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-osx-arm64.zip",
+      "upstreamArchiveSHA256": "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7",
+      "binarySubpath": "rclone-v1.76.0-osx-arm64/rclone",
+      "binarySHA256": "15450ecf96d1c47cce6f8bf020ac78ca37ff63a05a2be8072d96984e9f2073f0",
+      "binary": "Vendor/Binaries/rclone",
+      "installPath": "DownDone.app/Contents/Helpers/rclone",
+      "license": "BSD-3-Clause (Vendor/LICENSES/rclone-BSD-3-COPYING)",
+      "dependencies": "Только системные библиотеки macOS (libresolv, CoreFoundation, Security, libSystem)"
+    },
+    "aria2": {
+      "version": "1.37.0",
+      "revision": "Homebrew 1.37.0_3",
+      "architecture": "arm64",
+      "source": "Официальные исходники aria2 release-1.37.0 (github.com/aria2/aria2), собраны Homebrew из формулы https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/a/aria2.rb. Официальные бинарные релизы aria2 для macOS не выпускаются (только Windows/Android/исходники).",
+      "brewCellarPath": "/opt/homebrew/Cellar/aria2/1.37.0_3/bin/aria2c",
+      "pristineBrewSHA256": "503c7b58b64e76af21ac9f0f96cca8749617c25f997739b8346cdf7c47fd99e3",
+      "binarySHA256": "6bd49b29fb5bf18333f80b36b410d8d9afd4d0cd43a56394de84554baeb36bbc",
+      "binary": "Vendor/Binaries/aria2c",
+      "installPath": "DownDone.app/Contents/Helpers/aria2c",
+      "relocation": "install_name_tool: ссылки /opt/homebrew/* заменены на @rpath/*, добавлен LC_RPATH @loader_path/../Frameworks; ad-hoc подпись обновлена. Полный набор шагов — scripts/vendor-aria2.sh.",
+      "license": "GPL-2.0-or-later (Vendor/LICENSES/aria2-COPYING.GPL)",
+      "dependencies": {
+        "system": [
+          "/System/Library/Frameworks/CoreFoundation.framework",
+          "/System/Library/Frameworks/Security.framework",
+          "/usr/lib/libz.1.dylib",
+          "/usr/lib/libxml2.2.dylib",
+          "/usr/lib/libiconv.2.dylib",
+          "/usr/lib/libSystem.B.dylib",
+          "/usr/lib/libc++.1.dylib"
+        ],
+        "bundled": {
+          "installed": "DownDone.app/Contents/Frameworks/",
+          "libssl.4.dylib": "427ad2dda1f9abe66276ba89ebc0b1cf4c4a16b4f60d385fc393f1e478bdfb34",
+          "libcrypto.4.dylib": "efb00fbd817f6f81d59427129d191cc5cfd408671b59c715569e5ebafc81454e",
+          "libssh2.1.dylib": "a6ec992f0fb71c87b361cadbfa81db0098c8a94a4a45fb6e246f57597e0669b3",
+          "libcares.2.dylib": "55f1821b0ff54fbba4dc0763cca5b70dbcbc68a3698d6bb3506f142b03ce2331",
+          "libsqlite3.dylib": "8e2b26e30e657ee09d430f15b691e73ed8003e1b888159b04a8906ccef944587",
+          "libintl.8.dylib": "0c6d618e75fea85cc3d631e164a71766fba9341d19ce1f723300c52e63037c51"
+        }
+      }
+    },
+    "yt-dlp": {
+      "version": "2026.11.23",
+      "architecture": "universal (x86_64 + arm64)",
+      "source": "Официальный релиз yt-dlp 2026.11.23, PyInstaller macOS universal build",
+      "upstreamArchiveURL": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos",
+      "upstreamArchiveSHA256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+      "binarySHA256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+      "binary": "Vendor/Binaries/yt-dlp",
+      "installPath": "DownDone.app/Contents/Helpers/yt-dlp",
+      "license": "Unlicense; PyInstaller-сборка включает компоненты под GPLv3+ и другими лицензиями (Vendor/LICENSES/yt-dlp-UNLICENSE.txt, Vendor/LICENSES/yt-dlp-THIRD_PARTY_LICENSES.txt)",
+      "runtime": "Python runtime включён в автономный бинарник; системный Python не требуется",
+      "dependencies": "Для YouTube требуется внешний JS-движок (QuickJS); EJS-скрипты включены в официальный standalone build"
+    },
+    "ffmpeg": {
+      "version": "8.0 (N-129157-g9ced9e345c)",
+      "architecture": "arm64",
+      "source": "Статическая сборка martin-riedl.de от 21.11.2026 (FFmpeg commit 9ced9e345c), GPLv3 build",
+      "upstreamArchiveURL": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795261780_N-129157-g9ced9e345c/ffmpeg.zip",
+      "upstreamArchiveSHA256": "db5027ab3575f9bf74440033c3ba7b773caa49c4283c09fd724ef3842c74fc75",
+      "binarySHA256": "ad34337a09dd6b7ab32b30251512795e7229bf1f32c8b0a96fef658d5531e6bf",
+      "binary": "Vendor/Binaries/ffmpeg",
+      "installPath": "DownDone.app/Contents/Helpers/ffmpeg",
+      "license": "GPLv3 (Vendor/LICENSES/ffmpeg-COPYING.GPLv3); исходники FFmpeg — https://ffmpeg.org/download.html, commit 9ced9e345c",
+      "configuration": "--enable-gpl --enable-version3 --enable-libmp3lame --enable-libx264 и другие; статическая сборка",
+      "dependencies": "Только системные библиотеки macOS"
+    },
+    "ffprobe": {
+      "version": "8.0 (N-129157-g9ced9e345c)",
+      "architecture": "arm64",
+      "source": "Статическая сборка martin-riedl.de от 21.11.2026 (FFmpeg commit 9ced9e345c), GPLv3 build",
+      "upstreamArchiveURL": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795261780_N-129157-g9ced9e345c/ffprobe.zip",
+      "upstreamArchiveSHA256": "0369790df0499904599c52801cb19934c6c99119b6d8fdc6d2c55990e3ef1d21",
+      "binarySHA256": "d79357b1aa188918b5466fcb5a08376d7343be09163d13987d712300f978027e",
+      "binary": "Vendor/Binaries/ffprobe",
+      "installPath": "DownDone.app/Contents/Helpers/ffprobe",
+      "license": "GPLv3 (Vendor/LICENSES/ffmpeg-COPYING.GPLv3)",
+      "dependencies": "Только системные библиотеки macOS"
+    },
+    "quickjs": {
+      "version": "0.18.0 (QuickJS-NG)",
+      "architecture": "arm64",
+      "source": "GitHub quickjs-ng/quickjs release v0.18.0, qjs-darwin-arm64",
+      "upstreamArchiveURL": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-darwin-arm64",
+      "upstreamArchiveSHA256": "91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
+      "binarySHA256": "91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
+      "binary": "Vendor/Binaries/qjs",
+      "installPath": "DownDone.app/Contents/Helpers/qjs",
+      "license": "MIT (Vendor/LICENSES/quickjs-ng-MIT.txt)",
+      "purpose": "JS runtime для yt-dlp-ejs (YouTube challenges). Управляется через --js-runtimes quickjs:<path>; удалённые компоненты запрещены",
+      "dependencies": "Только системные библиотеки macOS"
+    },
+    "libdatachannel": {
+      "version": "0.24.8",
+      "architecture": "arm64",
+      "source": "HaishinKit/libdatachannel-xcframework (libdatachannel v0.24.8, commit 6c50b6d88fd691957f1d7df0d80875e9cd57606b, macos-arm64 static library slice)",
+      "binarySHA256": "84458c51e900b216922c41a88d06f557119b89a7d27e2aa2522eec2df335bbcb",
+      "binary": "Vendor/WebRTC/libdatachannel.a",
+      "installPath": "Static-linked into DownDone.app/Contents/MacOS/DownDone",
+      "license": "MPL-2.0 (Vendor/LICENSES/libdatachannel-MPL-2.0.txt, Vendor/LICENSES/libdatachannel-THIRD-PARTY-LICENSES.txt, Vendor/LICENSES/libdatachannel-SOURCE-NOTICE.txt)",
+      "purpose": "WebRTC DataChannel (DTLS/SCTP + ICE/STUN) для прямой одноразовой P2P-передачи файлов DownDone-P2P-v1 (без TURN-ретрансляции)",
+      "dependencies": "libc++, OpenSSL.framework"
+    },
+    "openssl": {
+      "version": "3.3.3",
+      "architecture": "arm64",
+      "source": "krzyzanowskim/OpenSSL-Package (OpenSSL.xcframework macos slice, thinned to arm64 via lipo -thin arm64)",
+      "binarySHA256": "d52354f95876df8d227e1caa4bbfc948bcd2fc58cf2a6cb01c3e445380ad86d4",
+      "binary": "Vendor/WebRTC/OpenSSL.framework/Versions/A/OpenSSL",
+      "installPath": "DownDone.app/Contents/Frameworks/OpenSSL.framework",
+      "license": "Apache-2.0 (Vendor/LICENSES/OpenSSL-Apache-2.0.txt)",
+      "purpose": "DTLS backend для libdatachannel в прямой P2P-передаче",
+      "dependencies": "Только системные библиотеки macOS (/usr/lib/libSystem.B.dylib)"
+    }
+  },
+  "future": {
+    "x86_64": "Формат допускает Intel-сборки: добавьте rclone-vX-osx-amd64 и aria2c x86_64 в Vendor/Binaries/<arch>/, обновите scripts/build-dist.sh (или соберите universal-бинарники) и хеши в этом файле и DependencyCatalog.",
+    "windows": "Windows-поставка не создаётся; .exe в macOS bundle не включаются."
+  }
+}

@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
+  <title>DOWNDONE — Прямая передача файлов</title>
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/share.css">
+</head>
+<body>
+  <main class="page">
+    <header class="brand-header">
+      <div class="brand-row">
+        <img class="brand-logo" src="/assets/logo.png" alt="" width="36" height="36">
+        <span class="brand-name">DOWNDONE</span>
+      </div>
+      <span class="brand-sub">ПРЯМАЯ ПЕРЕДАЧА · P2P E2E</span>
+    </header>
+
+    <section class="card main-card" aria-live="polite">
+      <div class="card-top">
+        <span id="status-badge" class="badge badge-neutral">Готово к подключению</span>
+        <span id="tier-pill" class="tier-pill">Проверка браузера…</span>
+      </div>
+
+      <h1 id="headline" class="headline">Получение файла напрямую</h1>
+      <p id="subtext" class="subtext">Нажмите «Скачать в браузере», чтобы соединить два ПК напрямую по защищённому P2P-каналу.</p>
+
+      <div id="file-summary" class="file-summary is-hidden">
+        <div class="file-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">
+            <path d="M14 2H6v20h12V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+          </svg>
+        </div>
+        <div class="file-meta">
+          <div id="file-name" class="file-name"></div>
+          <div id="file-details" class="file-details"></div>
+        </div>
+      </div>
+
+      <div id="progress-panel" class="progress-panel is-hidden">
+        <div class="progress-row">
+          <span id="progress-label" class="progress-label">Передача…</span>
+          <span id="progress-percent" class="progress-percent">0%</span>
+        </div>
+        <progress id="progress-bar" class="progress-bar" max="100" value="0"></progress>
+        <div class="progress-stats">
+          <span id="progress-bytes">0 Б / 0 Б</span>
+          <span id="progress-speed"></span>
+        </div>
+      </div>
+
+      <div id="alert-box" class="alert-box is-hidden" role="alert">
+        <strong id="alert-title" class="alert-title"></strong>
+        <p id="alert-message" class="alert-message"></p>
+      </div>
+
+      <div class="actions">
+        <button id="btn-download-browser" type="button" class="btn btn-primary">
+          Скачать в браузере
+        </button>
+        <button id="btn-pick-save" type="button" class="btn btn-primary is-hidden">
+          Выбрать место и сохранить
+        </button>
+        <button id="btn-save-again" type="button" class="btn btn-primary is-hidden">
+          Сохранить файл ещё раз
+        </button>
+        <button id="btn-resume" type="button" class="btn btn-primary is-hidden">
+          Возобновить передачу
+        </button>
+        <button id="btn-fallback-buffer" type="button" class="btn btn-ghost is-hidden">
+          Сохранить через буфер браузера
+        </button>
+        <div class="actions-row">
+          <button id="btn-open-app" type="button" class="btn btn-secondary">
+            Открыть в DownDone
+          </button>
+          <button id="btn-copy-link" type="button" class="btn btn-secondary">
+            Скопировать ссылку
+          </button>
+        </div>
+        <button id="btn-cancel" type="button" class="btn btn-danger-ghost is-hidden">
+          Отменить передачу
+        </button>
+      </div>
+
+      <div class="privacy-notice">
+        <div class="privacy-head">
+          <span class="privacy-dot" aria-hidden="true"></span>
+          <span class="privacy-title">Безопасная P2P-передача · Анонимно</span>
+        </div>
+        <p class="privacy-lead">Файлы передаются напрямую между двумя ПК по технологии P2P — без загрузки на сервер и без посредников. Эта ссылка нужна только чтобы связать два компьютера: после подключения данные идут напрямую со сквозным шифрованием, полностью анонимно и без следов на сервере.</p>
+        <div class="privacy-tags">
+          <span class="privacy-tag">ПК ↔ ПК напрямую</span>
+          <span class="privacy-tag">Без загрузки на сервер</span>
+          <span class="privacy-tag">Анонимно · E2E</span>
+        </div>
+        <p class="privacy-footnote">При прямом P2P-соединении участники передачи видят IP-адрес друг друга.</p>
+      </div>
+    </section>
+
+    <aside id="app-promo" class="card promo-card">
+      <div class="promo-body">
+        <h2 class="promo-title">УДОБНЕЕ НА MACOS С DOWNDONE</h2>
+        <p class="promo-desc">Выше скорость, без ограничений памяти браузера, сохранение нативных папок без ZIP и докачка до 6 часов.</p>
+      </div>
+      <a id="btn-get-app" href="/" class="btn btn-secondary promo-cta">Скачать DownDone</a>
+    </aside>
+
+    <noscript>
+      <div class="card noscript-card">
+        Для прямой зашифрованной WebRTC-передачи необходимо включить JavaScript.
+      </div>
+    </noscript>
+  </main>
+
+  <script type="module" src="/assets/share-app.js"></script>
+</body>
+</html>

@@ -1,0 +1,327 @@
+import SwiftUI
+
+// MARK: - File row
+
+struct FileRowView: View {
+    let item: StorageItem
+    let onOpen: () -> Void
+    let onDownload: () -> Void
+
+    var body: some View {
+        if item.isDirectory {
+            rowBody
+                .accessibilityAction(named: Text(L10n.t("Open"))) {
+                    onOpen()
+                }
+        } else {
+            rowBody
+        }
+    }
+
+    private var rowBody: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: FileIconProvider.icon(for: item))
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.primary)
+
+                if let modified = item.modified {
+                    Text(modified.listDisplayString)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 24)
+
+            if !item.isDirectory {
+                Text(FileSizeFormatter.string(for: item.size ?? 0))
+                    .font(.callout)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 72, alignment: .trailing)
+            }
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: onOpen)
+        .contextMenu {
+            Button {
+                onDownload()
+            } label: {
+                Label(L10n.t("Download"), systemImage: "arrow.down.circle")
+            }
+
+            if item.isDirectory {
+                Divider()
+                Button(L10n.t("Open"), action: onOpen)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityHint(item.isDirectory ? L10n.t("Double-click to open folder") : "")
+    }
+
+    private var accessibilityLabel: String {
+        if item.isDirectory {
+            return L10n.f("Folder %@", item.name)
+        }
+        return L10n.f("File %@, %@", item.name, FileSizeFormatter.string(for: item.size ?? 0))
+    }
+}
+
+// MARK: - Browser header
+
+struct BrowserHeader: View {
+    let breadcrumbs: [StorageBrowserViewModel.Breadcrumb]
+    let canGoBack: Bool
+    let isLoading: Bool
+    let itemCount: Int
+    let onBack: () -> Void
+    let onRefresh: () -> Void
+    let onSelectBreadcrumb: (StorageBrowserViewModel.Breadcrumb) -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onBack) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(!canGoBack)
+            .help(L10n.t("Back"))
+            .accessibilityLabel(L10n.t("Back"))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(breadcrumbs.enumerated()), id: \.element.id) { index, breadcrumb in
+                        if index > 0 {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+
+                        if index == breadcrumbs.count - 1 {
+                            Text(breadcrumb.title)
+                                .font(.callout.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                        } else {
+                            Button {
+                                onSelectBreadcrumb(breadcrumb)
+                            } label: {
+                                Text(breadcrumb.title)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .help(L10n.f("Go to folder \"%@\"", breadcrumb.title))
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxWidth: 520, alignment: .leading)
+
+            Spacer(minLength: 8)
+
+            if isLoading && itemCount > 0 {
+                ProgressView()
+                    .controlSize(.small)
+                    .help(L10n.t("Loading contents"))
+            }
+
+            if itemCount > 0 && !isLoading {
+                Text(ItemCountFormatter.string(itemCount))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+
+            Button(action: onRefresh) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13, weight: .medium))
+            }
+            .buttonStyle(.borderless)
+            .disabled(isLoading)
+            .help(L10n.t("Refresh"))
+            .accessibilityLabel(L10n.t("Refresh"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+    }
+}
+
+// MARK: - Empty and error states
+
+struct FolderEmptyView: View {
+    var body: some View {
+        ContentUnavailableView {
+            Label(L10n.t("Folder is empty"), systemImage: "folder")
+        } description: {
+            Text(L10n.t("There are no files or subfolders in this storage folder."))
+        }
+    }
+}
+
+struct LoadErrorView: View {
+    let message: String
+    let onRetry: () -> Void
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(L10n.t("Failed to load contents"), systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(message)
+                .textSelection(.enabled)
+        } actions: {
+            Button(L10n.t("Retry"), action: onRetry)
+                .buttonStyle(.borderedProminent)
+
+            Button(L10n.t("Check connection"), action: onOpenSettings)
+        }
+    }
+}
+
+struct NoRemoteView: View {
+    let message: String?
+    let isRefreshing: Bool
+    let onRetry: () -> Void
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(L10n.t("No storages connected"), systemImage: "cloud.slash")
+        } description: {
+            Text(message ?? L10n.t("Choose a provider. The connection will appear in the Storages section."))
+                .textSelection(.enabled)
+        } actions: {
+            Button(L10n.t("Search again"), action: onRetry)
+                .buttonStyle(.borderedProminent)
+                .disabled(isRefreshing)
+
+            Button(L10n.t("Open connections"), action: onOpenSettings)
+        }
+    }
+}
+
+// MARK: - rclone missing
+
+struct MissingRcloneView: View {
+    let isSearching: Bool
+    let errorMessage: String?
+    let onChoose: () -> Void
+    let onRetry: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "terminal")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 6) {
+                Text(L10n.t("rclone not found"))
+                    .font(.title2.weight(.semibold))
+                Text(L10n.t("Bundled rclone is required to connect storages. Check Components in Settings and try again."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.t("Checked paths"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(RcloneLocator.knownPathsForDisplay)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .frame(maxWidth: 460)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: 460)
+            }
+
+            HStack(spacing: 10) {
+                Button(action: onChoose) {
+                    Label(L10n.t("Choose rclone…"), systemImage: "folder")
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button(L10n.t("Search again"), action: onRetry)
+                    .disabled(isSearching)
+            }
+
+            if isSearching {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Shared styling
+
+struct StatusBadge: View {
+    let color: Color
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct CardModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(18)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08))
+            )
+    }
+}
+
+extension View {
+    func cardStyle() -> some View {
+        modifier(CardModifier())
+    }
+}

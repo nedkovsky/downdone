@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
+  <title>DOWNDONE — Загрузки и прямая передача файлов</title>
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/landing.css">
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <div class="brand">
+        <div class="brand-row">
+          <img class="brand-logo" src="/assets/logo.png" alt="" width="96" height="96">
+          <h1 class="brand-title">DOWNDONE</h1>
+        </div>
+        <p class="brand-tagline">Менеджер загрузок, облачные хранилища и прямая передача файлов между компьютерами.</p>
+      </div>
+
+      <div class="download-row">
+        <a href="/download/DownDone-1.0-arm64.dmg" class="btn btn-primary" download>
+          СКАЧАТЬ ДЛЯ MACOS
+        </a>
+      </div>
+    </header>
+
+    <section class="grid-features" aria-label="Возможности">
+      <article class="card feature">
+        <h2>ЗАГРУЗКИ БЕЗ ОБРЫВОВ</h2>
+        <p>Заменяет встроенный загрузчик браузера: скачивает большие файлы из любого источника с паузой, докачкой и проверкой целостности.</p>
+      </article>
+      <article class="card feature">
+        <h2>ОБЛАЧНЫЕ ХРАНИЛИЩА</h2>
+        <p>Подключайте Google Drive, Dropbox, OneDrive и Яндекс Диск — просматривайте папки и скачивайте файлы прямо из одного окна.</p>
+      </article>
+      <article class="card feature">
+        <h2>ПРЯМАЯ ПЕРЕДАЧА P2P</h2>
+        <p>Делитесь файлами и папками со своего компьютера на другой напрямую по технологии P2P — без загрузки на сторонние серверы.</p>
+      </article>
+    </section>
+
+    <details class="card tech-details">
+      <summary class="tech-summary">
+        <span>КАК УСТАНОВИТЬ</span>
+        <span class="tech-chevron" aria-hidden="true">+</span>
+      </summary>
+      <div class="tech-body">
+        <div class="tech-block">
+          <h3>MACOS</h3>
+          <p>При первом запуске macOS может показать предупреждение безопасности:</p>
+          <ol class="steps">
+            <li>Перетащите <strong>DownDone.app</strong> в папку <strong>Программы (Applications)</strong>.</li>
+            <li>Нажмите на приложение <strong>правой кнопкой мыши → Открыть</strong> и подтвердите запуск.</li>
+            <li>Если кнопки «Открыть» нет: откройте <strong>Системные настройки → Конфиденциальность и безопасность</strong> и нажмите <strong>«Всё равно открыть»</strong>.</li>
+          </ol>
+        </div>
+      </div>
+    </details>
+
+    <details class="card tech-details">
+      <summary class="tech-summary">
+        <span>ТЕХНОЛОГИИ И БЕЗОПАСНОСТЬ</span>
+        <span class="tech-chevron" aria-hidden="true">+</span>
+      </summary>
+      <div class="tech-body">
+        <div class="tech-block">
+          <h3>КАК ЭТО РАБОТАЕТ</h3>
+          <p>DownDone объединяет проверенные open-source движки, встроенные прямо внутрь приложения: <strong>rclone</strong> для облачных хранилищ, <strong>aria2</strong> для многопоточных HTTP-загрузок и BitTorrent, <strong>yt-dlp</strong> и <strong>FFmpeg</strong> для видео и аудио, а также <strong>libdatachannel</strong> (WebRTC DataChannel) для прямой передачи файлов.</p>
+        </div>
+        <div class="tech-block">
+          <h3>ПОЧЕМУ ЭТО БЕЗОПАСНО</h3>
+          <ul class="tech-list">
+            <li><strong>Файлы не хранятся на сервере</strong> — при P2P-передаче данные идут напрямую между компьютерами и шифруются сквозным E2E-шифрованием (ECDH P-256 + AES-256-GCM). Одноразовая ссылка сгорает сразу после скачивания.</li>
+            <li><strong>Токены защищены системой</strong> — доступы к облакам хранятся в системной связке ключей macOS Keychain, а не в текстовых файлах.</li>
+            <li><strong>Контроль целостности и приватность</strong> — встроенные компоненты проверяются по SHA-256 перед запуском; приложение не собирает телеметрию, аналитику и не содержит рекламы.</li>
+          </ul>
+        </div>
+        <div class="tech-block">
+          <h3>ОТКРЫТЫЕ КОМПОНЕНТЫ И ЛИЦЕНЗИИ</h3>
+          <p>Все встроенные движки используются как официальные open-source инструменты в соответствии с их лицензиями: rclone (BSD-3), aria2 (GPL-2.0+), yt-dlp (Unlicense / GPLv3+), FFmpeg/FFprobe (GPLv3), QuickJS-NG (MIT), libdatachannel (MPL-2.0) и OpenSSL (Apache-2.0).</p>
+        </div>
+      </div>
+    </details>
+
+    <footer class="footer">
+      <p>V1.0</p>
+    </footer>
+  </main>
+</body>
+</html>

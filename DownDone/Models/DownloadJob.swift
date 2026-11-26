@@ -1,0 +1,427 @@
+import Foundation
+
+enum DownloadStatus: String, Sendable, CaseIterable, Codable {
+    case queued
+    case preparing
+    case downloading
+    case paused
+    case completed
+    case failed
+    case cancelled
+    case interrupted
+
+    var title: String {
+        switch self {
+        case .queued: L10n.t("Queued")
+        case .preparing: L10n.t("Preparing")
+        case .downloading: L10n.t("Downloading")
+        case .paused: L10n.t("Paused")
+        case .completed: L10n.t("Completed")
+        case .failed: L10n.t("Failed")
+        case .cancelled: L10n.t("Cancelled")
+        case .interrupted: L10n.t("Interrupted")
+        }
+    }
+
+    var isActive: Bool {
+        self == .preparing || self == .downloading
+    }
+
+    var isPaused: Bool { self == .paused }
+
+    var isTerminal: Bool {
+        self == .completed || self == .failed || self == .cancelled || self == .interrupted
+    }
+
+    var isProblem: Bool {
+        self == .failed || self == .cancelled || self == .interrupted
+    }
+
+    var isUnfinishedAtLaunch: Bool {
+        self == .queued || self == .preparing || self == .downloading
+    }
+}
+
+/// Этап выполнения медиа- или торрент-задания. Для остальных движков
+/// не используется.
+enum DownloadStage: String, Codable, Sendable, Equatable {
+    case preparing
+    case downloading
+    case downloadingVideo
+    case downloadingAudio
+    case merging
+    case converting
+    case verifying
+    case waitingForPeers
+    case finishing
+
+    var title: String {
+        switch self {
+        case .preparing: L10n.t("Preparing")
+        case .downloading: L10n.t("Downloading")
+        case .downloadingVideo: L10n.t("Downloading video")
+        case .downloadingAudio: L10n.t("Downloading audio")
+        case .merging: L10n.t("Merging streams")
+        case .converting: L10n.t("Converting")
+        case .verifying: L10n.t("Verifying data")
+        case .waitingForPeers: L10n.t("Waiting for peers")
+        case .finishing: L10n.t("Finishing")
+        }
+    }
+}
+
+/// Одно задание загрузки. Хранит параметры команды rclone и отображаемое состояние.
+struct DownloadJob: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let accountID: String
+    let remoteName: String
+    let publicKey: String?
+    let providerID: ProviderID
+    let engineID: DownloadEngineKind
+    let resourceType: LinkResourceType
+    let sourcePath: String
+    var name: String
+    var isDirectory: Bool
+    var destinationURL: URL
+    let expectedSize: Int64?
+    let addedAt: Date
+    let allowOverwrite: Bool
+    /// Безопасные метаданные источника: тип, домен, поддержка Range.
+    /// Здесь не должно быть cookies, Authorization и временных URL.
+    var metadata: [String: String]
+    /// URL только для текущего выполнения. Не попадает в историю.
+    let transientSourceURL: URL?
+
+    var status: DownloadStatus
+    var startedAt: Date?
+    var completedAt: Date?
+    var bytesDownloaded: Int64
+    var totalBytes: Int64?
+    var speed: Double?
+    var eta: TimeInterval?
+    var errorMessage: String?
+    /// Текущий этап медиа- или торрент-загрузки. В историю не пишется.
+    var stage: DownloadStage?
+    /// Торрент-задание: метаданные, выбранные файлы и безопасный план путей.
+    var torrent: TorrentJobInfo?
+    /// Живая статистика BitTorrent (в историю не пишется).
+    var peerCount: Int?
+    var seederCount: Int?
+    var uploadSpeed: Double?
+
+    init(
+        id: UUID = UUID(),
+        accountID: String,
+        remoteName: String,
+        publicKey: String? = nil,
+        providerID: ProviderID = .yandexDisk,
+        engineID: DownloadEngineKind? = nil,
+        resourceType: LinkResourceType? = nil,
+        sourcePath: String,
+        name: String,
+        isDirectory: Bool,
+        destinationURL: URL,
+        expectedSize: Int64?,
+        allowOverwrite: Bool,
+        addedAt: Date = Date(),
+        metadata: [String: String] = [:],
+        transientSourceURL: URL? = nil,
+        torrent: TorrentJobInfo? = nil
+    ) {
+        self.id = id
+        self.accountID = accountID
+        self.remoteName = remoteName
+        self.publicKey = publicKey
+        self.providerID = providerID
+        self.engineID = engineID ?? DownloadRequest.defaultEngine(providerID: providerID, publicKey: publicKey)
+        self.resourceType = resourceType ?? (isDirectory ? .folder : .file)
+        self.sourcePath = sourcePath
+        self.name = name
+        self.isDirectory = isDirectory
+        self.destinationURL = destinationURL
+        self.expectedSize = expectedSize
+        self.allowOverwrite = allowOverwrite
+        self.metadata = metadata
+        self.transientSourceURL = transientSourceURL
+        self.torrent = torrent
+        self.addedAt = addedAt
+        self.status = .queued
+        self.stage = nil
+        self.bytesDownloaded = 0
+        self.totalBytes = isDirectory ? nil : expectedSize
+    }
+
+    init(request: DownloadRequest) {
+        self.init(
+            accountID: request.accountID,
+            remoteName: request.remoteName,
+            publicKey: request.publicKey,
+            providerID: request.providerID,
+            engineID: request.engineID,
+            resourceType: request.resourceType,
+            sourcePath: request.sourcePath,
+            name: request.name,
+            isDirectory: request.isDirectory,
+            destinationURL: request.destinationURL,
+            expectedSize: request.expectedSize,
+            allowOverwrite: request.allowOverwrite,
+            metadata: request.metadata,
+            transientSourceURL: request.transientSourceURL,
+            torrent: request.torrent
+        )
+    }
+
+    /// Аргумент источника в синтаксисе rclone: `YD:путь` или локальный путь для тестов.
+    var sourceSpec: String {
+        let remote = remoteName.trimmingCharacters(in: .whitespaces)
+        guard !remote.isEmpty else { return sourcePath }
+
+        let normalizedRemote = remote.hasSuffix(":") ? String(remote.dropLast()) : remote
+        let path = sourcePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return path.isEmpty ? "\(normalizedRemote):" : "\(normalizedRemote):\(path)"
+    }
+
+    /// Прогресс 0...1. nil означает, что rclone ещё не сообщил общий объём.
+    var progress: Double? {
+        if status == .completed { return 1 }
+        guard let totalBytes, totalBytes > 0 else { return nil }
+        return min(1, max(0, Double(bytesDownloaded) / Double(totalBytes)))
+    }
+
+    var displayTotalBytes: Int64? {
+        if let totalBytes, totalBytes > 0 { return totalBytes }
+        if let expectedSize, expectedSize > 0 { return expectedSize }
+        return nil
+    }
+
+    var isRetryable: Bool {
+        guard status.isProblem else { return false }
+        if engineID == .webkit { return false }
+        if engineID == .torrent, torrent == nil { return false }
+        if engineID == .p2pShare, transientSourceURL == nil { return false }
+        if metadata["browserDownload"] == "true", transientSourceURL == nil { return false }
+        return true
+    }
+
+    /// Копия задания с подменённым оперативным URL выполнения.
+    /// Используется облачным публичным движком после повторного анализа
+    /// исходной публичной ссылки: временный адрес живёт только в рамках
+    /// запуска и не попадает в историю.
+    func withTransientSource(_ url: URL?) -> DownloadJob {
+        DownloadJob(
+            id: id,
+            accountID: accountID,
+            remoteName: remoteName,
+            publicKey: publicKey,
+            providerID: providerID,
+            engineID: engineID,
+            resourceType: resourceType,
+            sourcePath: sourcePath,
+            name: name,
+            isDirectory: isDirectory,
+            destinationURL: destinationURL,
+            expectedSize: expectedSize,
+            allowOverwrite: allowOverwrite,
+            addedAt: addedAt,
+            metadata: metadata,
+            transientSourceURL: url,
+            torrent: torrent
+        )
+    }
+
+    var isPublic: Bool { engineID == .publicHTTP || publicKey != nil }
+
+    /// Медиа- или торрент-загрузка: отображаемое состояние этапа вместо
+    /// общего «Скачивание».
+    var activeStageTitle: String? {
+        guard status.isActive else { return nil }
+        guard engineID == .ytdlp || engineID == .torrent || engineID == .p2pShare else { return nil }
+        return stage?.title
+    }
+
+    var destinationDirectory: URL {
+        destinationURL.deletingLastPathComponent()
+    }
+
+    var destinationExists: Bool {
+        FileManager.default.fileExists(atPath: destinationURL.path)
+    }
+
+    var historyDate: Date {
+        completedAt ?? startedAt ?? addedAt
+    }
+
+    var accountDisplayName: String {
+        if isPublic { return L10n.t("Public link") }
+        if providerID == .p2pShare { return L10n.t("Direct P2P Transfer") }
+        if providerID == .torrent { return "BitTorrent" }
+        if providerID == .media { return L10n.t("Media") }
+        if providerID == .http { return "HTTP/HTTPS" }
+        if providerID == .browser { return L10n.t("Browser") }
+        if providerID != .yandexDisk { return providerID.rawValue }
+        return remoteName.isEmpty ? "—" : "\(remoteName):"
+    }
+}
+
+/// Параметры новой загрузки, подготовленные интерфейсом до постановки в очередь.
+struct DownloadRequest: Equatable, Sendable {
+    let accountID: String
+    let remoteName: String
+    let publicKey: String?
+    let providerID: ProviderID
+    let engineID: DownloadEngineKind
+    let resourceType: LinkResourceType
+    let sourcePath: String
+    let name: String
+    let isDirectory: Bool
+    let expectedSize: Int64?
+    let destinationURL: URL
+    let allowOverwrite: Bool
+    let metadata: [String: String]
+    let transientSourceURL: URL?
+    let torrent: TorrentJobInfo?
+    /// Исходные байты .torrent для первого сохранения в приватный каталог.
+    /// Не попадают в историю и не передаются в аргументы процессов.
+    let torrentData: Data?
+    /// Для повтора/повторного скачивания: откуда взять source.torrent,
+    /// если в запросе нет байтов. Не сохраняется в историю.
+    let torrentSourceJobID: UUID?
+
+    init(
+        accountID: String,
+        remoteName: String,
+        publicKey: String? = nil,
+        providerID: ProviderID = .yandexDisk,
+        engineID: DownloadEngineKind? = nil,
+        resourceType: LinkResourceType? = nil,
+        sourcePath: String,
+        name: String,
+        isDirectory: Bool,
+        expectedSize: Int64?,
+        destinationURL: URL,
+        allowOverwrite: Bool,
+        metadata: [String: String] = [:],
+        transientSourceURL: URL? = nil,
+        torrent: TorrentJobInfo? = nil,
+        torrentData: Data? = nil,
+        torrentSourceJobID: UUID? = nil
+    ) {
+        self.accountID = accountID
+        self.remoteName = remoteName
+        self.publicKey = publicKey
+        self.providerID = providerID
+        self.engineID = engineID ?? Self.defaultEngine(providerID: providerID, publicKey: publicKey)
+        self.resourceType = resourceType ?? (isDirectory ? .folder : .file)
+        self.sourcePath = sourcePath
+        self.name = name
+        self.isDirectory = isDirectory
+        self.expectedSize = expectedSize
+        self.destinationURL = destinationURL
+        self.allowOverwrite = allowOverwrite
+        self.metadata = metadata
+        self.transientSourceURL = transientSourceURL
+        self.torrent = torrent
+        self.torrentData = torrentData
+        self.torrentSourceJobID = torrentSourceJobID
+    }
+
+    static func defaultEngine(
+        providerID: ProviderID,
+        publicKey: String?
+    ) -> DownloadEngineKind {
+        if publicKey != nil {
+            return .publicHTTP
+        }
+        if providerID == .media {
+            return .ytdlp
+        }
+        if providerID == .p2pShare {
+            return .p2pShare
+        }
+        if providerID == .torrent {
+            return .torrent
+        }
+        if providerID == .http {
+            return .aria2
+        }
+        if [.googleDrive, .dropbox, .oneDrive].contains(providerID) {
+            return .cloudPublic
+        }
+        return .rclone
+    }
+
+    init(
+        accountID: String,
+        remote: RemoteConnection,
+        item: RemoteFile,
+        sourcePath: String,
+        destinationDirectory: URL,
+        allowOverwrite: Bool
+    ) {
+        self.init(
+            accountID: accountID,
+            remoteName: remote.name,
+            sourcePath: sourcePath,
+            name: item.name,
+            isDirectory: item.isDir,
+            expectedSize: item.isDir ? nil : item.size,
+            destinationURL: destinationDirectory.appendingPathComponent(item.name, isDirectory: item.isDir),
+            allowOverwrite: allowOverwrite
+        )
+    }
+
+    init(
+        publicKey: String,
+        entry: PublicLinkEntry,
+        destinationDirectory: URL,
+        allowOverwrite: Bool
+    ) {
+        let safeName = PublicURLPolicy.safeLocalName(entry.name)
+        self.init(
+            accountID: "public",
+            remoteName: "",
+            publicKey: publicKey,
+            providerID: .yandexDisk,
+            engineID: .publicHTTP,
+            resourceType: entry.isDirectory ? .folder : .file,
+            sourcePath: entry.apiPath,
+            name: entry.name,
+            isDirectory: entry.isDirectory,
+            expectedSize: entry.isDirectory ? nil : entry.size,
+            destinationURL: destinationDirectory.appendingPathComponent(safeName, isDirectory: entry.isDirectory),
+            allowOverwrite: allowOverwrite
+        )
+    }
+
+    /// Повторная загрузка в тот же путь. Пользователь уже явно запросил повтор.
+    init(job: DownloadJob, torrentSourceJobID: UUID? = nil) {
+        var metadata = job.metadata
+        if job.engineID == .torrent {
+            // Повтор/повторное скачивание явно разрешает продолжить
+            // существующую control-сессию aria2.
+            metadata["torrentResume"] = "true"
+        }
+        self.init(
+            accountID: job.accountID,
+            remoteName: job.remoteName,
+            publicKey: job.publicKey,
+            providerID: job.providerID,
+            engineID: job.engineID,
+            resourceType: job.resourceType,
+            sourcePath: job.sourcePath,
+            name: job.name,
+            isDirectory: job.isDirectory,
+            expectedSize: job.expectedSize,
+            destinationURL: job.destinationURL,
+            allowOverwrite: job.engineID == .p2pShare ? job.allowOverwrite : true,
+            metadata: metadata,
+            transientSourceURL: job.transientSourceURL,
+            torrent: job.torrent,
+            torrentSourceJobID: torrentSourceJobID
+        )
+    }
+
+    static func destinationURL(for item: RemoteFile, in directory: URL) -> URL {
+        directory.appendingPathComponent(item.name, isDirectory: item.isDir)
+    }
+}

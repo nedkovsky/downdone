@@ -1,0 +1,48 @@
+# Minimal RFC 5389 STUN-Only UDP Responder (NO TURN RELAY)
+# Install path assumption: /srv/denbych/downdone/
+[Unit]
+Description=DownDone P2P STUN-Only UDP Responder
+Documentation=https://downdone.denbych.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=64
+Environment=STUN_HOST=0.0.0.0
+Environment=STUN_PORT=3478
+WorkingDirectory=/srv/denbych/downdone
+ExecStart=/usr/bin/node /srv/denbych/downdone/src/stun-server.mjs
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=no
+MemoryMax=96M
+TasksMax=16
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=downdone-stun
+
+[Install]
+WantedBy=multi-user.target

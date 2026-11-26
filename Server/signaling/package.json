@@ -1,0 +1,14 @@
+{
+  "name": "downdone-signaling",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DownDone zero-dependency WebRTC signaling and one-time session server",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node test/verify-11b.mjs"
+  }
+}

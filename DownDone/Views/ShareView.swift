@@ -1,0 +1,882 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Раздел «Поделиться» (`SidebarDestination.share`):
+/// единый поток прямой передачи — одноразовая E2E-ссылка (P2P) и/или сохранение `.torrent`-файла
+/// с локальной раздачей через `aria2c` (работает без сайта и с любым торрент-клиентом).
+struct ShareView: View {
+    @EnvironmentObject private var appModel: AppModel
+    @EnvironmentObject private var shareManager: P2PShareSessionManager
+    @EnvironmentObject private var torrentShareManager: TorrentShareSessionManager
+
+    var isCompact: Bool = false
+
+    @State private var selectedItems: [SelectedShareEntry] = []
+    @State private var isDropTargeted = false
+    @State private var localError: String?
+    @State private var copiedSessionID: UUID?
+    @State private var copiedMagnetSessionID: UUID?
+
+    private struct SelectedShareEntry: Identifiable, Equatable {
+        let id = UUID()
+        let url: URL
+        let name: String
+        let isDirectory: Bool
+        let sizeBytes: Int64?
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: isCompact ? 16 : 22) {
+                dropZoneCard
+
+                if !selectedItems.isEmpty {
+                    selectedItemsCard
+                }
+
+                if let err = activeError {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button {
+                            localError = nil
+                            shareManager.lastError = nil
+                            torrentShareManager.lastError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(12)
+                    .background(cardBackground)
+                }
+
+                if !shareManager.sessions.isEmpty || !torrentShareManager.sessions.isEmpty {
+                    sessionsSection
+                }
+
+                headerBanner
+            }
+            .frame(maxWidth: 900, alignment: .leading)
+            .padding(isCompact ? 16 : 24)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationTitle(L10n.t("Share"))
+        .onAppear {
+            let pending = appModel.consumePendingShareURLs()
+            if !pending.isEmpty {
+                addURLs(pending)
+            }
+        }
+        .onChange(of: appModel.pendingShareURLs) { _, newValue in
+            guard !newValue.isEmpty else { return }
+            let pending = appModel.consumePendingShareURLs()
+            if !pending.isEmpty {
+                addURLs(pending)
+            }
+        }
+    }
+
+    private var activeError: String? {
+        localError ?? shareManager.lastError ?? torrentShareManager.lastError
+    }
+
+    // MARK: - Header notice
+
+    private var headerBanner: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 24))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 30)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(L10n.t("Secure Direct P2P Transfer"))
+                        .font(.headline)
+                    Text(L10n.t("Files are transferred directly between two computers via P2P — without uploading to a server or intermediaries. The link is only used to connect the two computers: once connected, data flows directly with end-to-end encryption and full anonymity."))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            BentoFlowLayout(spacing: 6) {
+                shareTrustBadge(L10n.t("Direct PC ↔ PC"), systemImage: "arrow.left.arrow.right")
+                shareTrustBadge(L10n.t("No server uploads"), systemImage: "icloud.slash")
+                shareTrustBadge(L10n.t("Anonymous · E2E"), systemImage: "lock.fill")
+            }
+            .padding(.leading, 42)
+
+            Text(L10n.t("Keep DownDone open while the recipient downloads. You can also save a .torrent file — it works without a website and is compatible with any torrent client."))
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 42)
+        }
+        .padding(16)
+        .background(cardBackground)
+        .overlay(cardBorder)
+    }
+
+    private func shareTrustBadge(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.primary.opacity(0.85))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color.primary.opacity(0.06))
+            )
+    }
+
+    // MARK: - Drop zone
+
+    private var dropZoneCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "square.and.arrow.up.on.square")
+                .font(.system(size: 32))
+                .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
+
+            Text(L10n.t("Drag files or folders here"))
+                .font(.body.weight(.medium))
+
+            Text(L10n.t("Any files and nested folders are supported with no size limit"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Button {
+                chooseFilesOrFolders()
+            } label: {
+                Label(L10n.t("Choose Files or Folders…"), systemImage: "folder.badge.plus")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 26)
+        .padding(.horizontal, 20)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isDropTargeted ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isDropTargeted ? Color.accentColor : Color.primary.opacity(0.14),
+                    style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: [6, 4])
+                )
+        )
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
+    }
+
+    // MARK: - Selected items & Create action
+
+    private var selectedItemsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(L10n.t("Selected to Share"))
+                    .font(.headline)
+                Spacer()
+                Text(selectedSummaryText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Button(L10n.t("Clear")) {
+                    selectedItems.removeAll()
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Array(selectedItems.enumerated()), id: \.element.id) { index, entry in
+                    if index > 0 {
+                        Divider().padding(.leading, 36)
+                    }
+                    HStack(spacing: 10) {
+                        Image(nsImage: FileIconProvider.icon(forName: entry.name, isDirectory: entry.isDirectory))
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 22, height: 22)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(entry.name)
+                                .font(.callout)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(entry.url.deletingLastPathComponent().path)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if let size = entry.sizeBytes {
+                            Text(FileSizeFormatter.string(for: size))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        } else if entry.isDirectory {
+                            Text(L10n.t("Folder"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Button {
+                            selectedItems.removeAll { $0.id == entry.id }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("Remove from list"))
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button {
+                    createTorrentShare(from: selectedItems.map(\.url), suggestedName: suggestedTorrentDisplayName, clearSelection: true)
+                } label: {
+                    if torrentShareManager.isCreating {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(L10n.t("Creating .torrent…"))
+                        }
+                    } else {
+                        Label(L10n.t("Save .torrent…"), systemImage: "arrow.up.doc")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(selectedItems.isEmpty || torrentShareManager.isCreating)
+
+                Button {
+                    createShareLink()
+                } label: {
+                    if shareManager.isCreating {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(L10n.t("Creating link…"))
+                        }
+                    } else {
+                        Label(L10n.t("Create Link"), systemImage: "link.badge.plus")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedItems.isEmpty || shareManager.isCreating)
+            }
+        }
+        .padding(14)
+        .background(cardBackground)
+        .overlay(cardBorder)
+    }
+
+    // MARK: - Sessions list
+
+    private var sessionsSection: some View {
+        let totalActive = shareManager.activeSessionsCount + torrentShareManager.activeSessionsCount
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Label(L10n.t("Shares"), systemImage: "arrow.up.circle")
+                    .font(.headline)
+                Spacer()
+                if totalActive > 0 {
+                    Text(L10n.f("Active: %lld", totalActive))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+
+            VStack(spacing: 12) {
+                ForEach(torrentShareManager.sessions) { session in
+                    TorrentShareSessionCard(
+                        session: session,
+                        isMagnetCopied: copiedMagnetSessionID == session.id,
+                        onSaveTorrent: {
+                            _ = torrentShareManager.exportTorrentFile(sessionID: session.id)
+                        },
+                        onRevealTorrent: {
+                            torrentShareManager.revealTorrentFile(sessionID: session.id)
+                        },
+                        onCopyMagnet: {
+                            copyMagnet(for: session)
+                        },
+                        onStop: {
+                            Task { await torrentShareManager.stop(sessionID: session.id) }
+                        },
+                        onRemove: {
+                            _ = torrentShareManager.removeSession(sessionID: session.id)
+                        }
+                    )
+                }
+
+                ForEach(shareManager.sessions) { session in
+                    ShareSessionCard(
+                        session: session,
+                        isCopied: copiedSessionID == session.id,
+                        isCreatingTorrent: torrentShareManager.isCreating,
+                        onCopyLink: { copyLink(for: session) },
+                        onSaveTorrent: {
+                            createTorrentShare(
+                                from: session.sourceURLs,
+                                suggestedName: session.shareName,
+                                clearSelection: false
+                            )
+                        },
+                        onRevoke: {
+                            Task { await shareManager.revoke(sessionID: session.id) }
+                        },
+                        onRemove: {
+                            _ = shareManager.removeSession(sessionID: session.id)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var cardBorder: some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.08))
+    }
+
+    private var selectedSummaryText: String {
+        let countText = ItemCountFormatter.string(selectedItems.count)
+        let knownBytes = selectedItems.compactMap(\.sizeBytes).reduce(Int64(0), +)
+        if knownBytes > 0 {
+            return "\(countText) · \(FileSizeFormatter.string(for: knownBytes))"
+        }
+        return countText
+    }
+
+    private func chooseFilesOrFolders() {
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("Choose files or folders to share")
+        panel.prompt = L10n.t("Choose")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.treatsFilePackagesAsDirectories = false
+        guard panel.runModal() == .OK else { return }
+        addURLs(panel.urls)
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        let fileProviders = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        }
+        guard !fileProviders.isEmpty else { return false }
+        for provider in fileProviders {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url, url.isFileURL else { return }
+                Task { @MainActor in
+                    addURLs([url])
+                }
+            }
+        }
+        return true
+    }
+
+    private func addURLs(_ urls: [URL]) {
+        localError = nil
+        var existingPaths = Set(selectedItems.map { $0.url.standardizedFileURL.path })
+        for rawURL in urls {
+            let url = rawURL.standardizedFileURL
+            guard !existingPaths.contains(url.path) else { continue }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            let sizeBytes: Int64?
+            if isDir.boolValue {
+                sizeBytes = nil
+            } else {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                sizeBytes = (attrs?[.size] as? NSNumber)?.int64Value
+            }
+            existingPaths.insert(url.path)
+            selectedItems.append(
+                SelectedShareEntry(
+                    url: url,
+                    name: url.lastPathComponent,
+                    isDirectory: isDir.boolValue,
+                    sizeBytes: sizeBytes
+                )
+            )
+        }
+    }
+
+    private func createShareLink() {
+        let urls = selectedItems.map(\.url)
+        guard !urls.isEmpty else { return }
+        localError = nil
+        Task {
+            do {
+                let item = try await shareManager.createShare(from: urls)
+                selectedItems.removeAll()
+                copyLink(for: item)
+            } catch {
+                localError = error.localizedDescription
+            }
+        }
+    }
+
+    private var suggestedTorrentDisplayName: String {
+        if selectedItems.count == 1, let first = selectedItems.first {
+            return first.name
+        }
+        return "DownDone-Share"
+    }
+
+    private func promptSaveTorrentURL(suggestedName: String) -> URL? {
+        let panel = NSSavePanel()
+        panel.title = L10n.t("Save Torrent File")
+        panel.prompt = L10n.t("Save")
+        panel.nameFieldStringValue = TorrentShareSessionManager.safeTorrentFilename(for: suggestedName)
+        panel.canCreateDirectories = true
+        if let torrentType = UTType(filenameExtension: "torrent") {
+            panel.allowedContentTypes = [torrentType]
+        }
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
+    }
+
+    private func createTorrentShare(from urls: [URL], suggestedName: String, clearSelection: Bool) {
+        guard !urls.isEmpty else { return }
+        localError = nil
+        // Сначала спрашиваем пользователя, куда сохранить .torrent.
+        // Если нажата «Отмена», файл не создаётся и раздача не запускается.
+        guard let destinationURL = promptSaveTorrentURL(suggestedName: suggestedName) else {
+            return
+        }
+        Task {
+            do {
+                _ = try await torrentShareManager.createAndSeed(
+                    from: urls,
+                    autoStopAfterOneCopy: true,
+                    saveTorrentTo: destinationURL
+                )
+                if clearSelection {
+                    selectedItems.removeAll()
+                }
+            } catch {
+                localError = error.localizedDescription
+            }
+        }
+    }
+
+    private func copyLink(for session: P2PShareSessionItem) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(session.shareableURL.absoluteString, forType: .string)
+        copiedSessionID = session.id
+        let copiedID = session.id
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if copiedSessionID == copiedID {
+                copiedSessionID = nil
+            }
+        }
+    }
+
+    private func copyMagnet(for session: TorrentShareSessionItem) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(session.magnetURI, forType: .string)
+        copiedMagnetSessionID = session.id
+        let copiedID = session.id
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if copiedMagnetSessionID == copiedID {
+                copiedMagnetSessionID = nil
+            }
+        }
+    }
+}
+
+private struct TorrentShareSessionCard: View {
+    let session: TorrentShareSessionItem
+    let isMagnetCopied: Bool
+    let onSaveTorrent: () -> Void
+    let onRevealTorrent: () -> Void
+    let onCopyMagnet: () -> Void
+    let onStop: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(nsImage: FileIconProvider.icon(forName: session.displayName, isDirectory: session.fileCount > 1))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 28, height: 28)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(session.displayName)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(".torrent")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                            .foregroundStyle(Color.accentColor)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(ItemCountFormatter.string(session.fileCount))
+                        Text("·")
+                        Text(FileSizeFormatter.string(for: session.totalSize))
+                        Text("·")
+                        Text(session.state.title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(statusColor)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    ShareActionIconButton(
+                        systemImage: "square.and.arrow.down",
+                        help: L10n.t("Save .torrent…"),
+                        accessibilityLabel: L10n.t("Save .torrent")
+                    ) {
+                        onSaveTorrent()
+                    }
+
+                    ShareActionIconButton(
+                        systemImage: isMagnetCopied ? "checkmark" : "link",
+                        help: isMagnetCopied ? L10n.t("Magnet link copied") : L10n.t("Copy magnet link"),
+                        accessibilityLabel: L10n.t("Copy magnet link"),
+                        tint: isMagnetCopied ? .green : nil
+                    ) {
+                        onCopyMagnet()
+                    }
+
+                    ShareActionIconButton(
+                        systemImage: "folder",
+                        help: L10n.t("Show .torrent in Finder"),
+                        accessibilityLabel: L10n.t("Show .torrent in Finder")
+                    ) {
+                        onRevealTorrent()
+                    }
+
+                    if session.state.isActive {
+                        ShareActionIconButton(
+                            systemImage: "stop.fill",
+                            help: L10n.t("Stop sharing"),
+                            accessibilityLabel: L10n.t("Stop sharing"),
+                            tint: .red
+                        ) {
+                            onStop()
+                        }
+                    } else {
+                        ShareActionIconButton(
+                            systemImage: "xmark",
+                            help: L10n.t("Remove from list"),
+                            accessibilityLabel: L10n.t("Remove from list")
+                        ) {
+                            onRemove()
+                        }
+                    }
+                }
+            }
+
+            if session.state.isActive || session.state == .completed {
+                VStack(alignment: .leading, spacing: 4) {
+                    if session.autoStopAfterOneCopy || session.state == .completed {
+                        ProgressView(value: session.uploadProgress, total: 1.0)
+                            .progressViewStyle(.linear)
+                    }
+
+                    HStack(spacing: 8) {
+                        let uploadedStr = DownloadFormatter.bytes(session.uploadedBytes) ?? "0 B"
+                        let totalStr = DownloadFormatter.bytes(session.totalSize) ?? "0 B"
+                        Text(L10n.f("Uploaded %@ / %@", uploadedStr, totalStr))
+                            .monospacedDigit()
+                        Spacer()
+                        if session.state.isActive {
+                            Text(L10n.f("Peers: %lld", session.peerCount))
+                                .monospacedDigit()
+                            if let speed = DownloadFormatter.speed(session.uploadSpeedBytesPerSec) {
+                                Text("·")
+                                Text("↑ \(speed)")
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if let errorMessage = session.errorMessage, !errorMessage.isEmpty {
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08))
+        )
+    }
+
+    private var statusColor: Color {
+        switch session.state {
+        case .starting:
+            .secondary
+        case .seeding:
+            .accentColor
+        case .completed:
+            .green
+        case .stopped:
+            .secondary
+        case .failed:
+            .red
+        }
+    }
+}
+
+private struct ShareSessionCard: View {
+    let session: P2PShareSessionItem
+    let isCopied: Bool
+    let isCreatingTorrent: Bool
+    let onCopyLink: () -> Void
+    let onSaveTorrent: () -> Void
+    let onRevoke: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(nsImage: FileIconProvider.icon(forName: session.shareName, isDirectory: session.fileCount > 1))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 28, height: 28)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.shareName)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    HStack(spacing: 6) {
+                        Text(ItemCountFormatter.string(session.fileCount))
+                        Text("·")
+                        Text(FileSizeFormatter.string(for: Int64(min(session.totalSize, UInt64(Int64.max)))))
+                        Text("·")
+                        statusPill
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    if session.state.isActive {
+                        ShareActionIconButton(
+                            systemImage: isCopied ? "checkmark" : "doc.on.doc",
+                            help: isCopied ? L10n.t("Link copied") : L10n.t("Copy link"),
+                            accessibilityLabel: L10n.t("Copy link"),
+                            tint: isCopied ? .green : nil
+                        ) {
+                            onCopyLink()
+                        }
+
+                        if !session.sourceURLs.isEmpty {
+                            ShareActionIconButton(
+                                systemImage: "square.and.arrow.down",
+                                help: L10n.t("Create a .torrent file for these files and start seeding"),
+                                accessibilityLabel: L10n.t("Save .torrent"),
+                                disabled: isCreatingTorrent
+                            ) {
+                                onSaveTorrent()
+                            }
+                        }
+
+                        ShareActionIconButton(
+                            systemImage: "stop.fill",
+                            help: L10n.t("Revoke link and stop sharing"),
+                            accessibilityLabel: L10n.t("Revoke"),
+                            tint: .red
+                        ) {
+                            onRevoke()
+                        }
+                    } else {
+                        ShareActionIconButton(
+                            systemImage: "xmark",
+                            help: L10n.t("Remove from list"),
+                            accessibilityLabel: L10n.t("Remove from list")
+                        ) {
+                            onRemove()
+                        }
+                    }
+                }
+            }
+
+            if showProgressBar {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: session.progress, total: 1.0)
+                        .progressViewStyle(.linear)
+
+                    HStack(spacing: 8) {
+                        let sentStr = DownloadFormatter.bytes(Int64(min(session.bytesSent, UInt64(Int64.max)))) ?? "0 B"
+                        let totalStr = DownloadFormatter.bytes(Int64(min(session.totalSize, UInt64(Int64.max)))) ?? "0 B"
+                        Text("\(sentStr) / \(totalStr)")
+                            .monospacedDigit()
+                        if let pct = DownloadFormatter.percent(session.progress) {
+                            Text("(\(pct))")
+                                .monospacedDigit()
+                        }
+                        Spacer()
+                        if let speed = DownloadFormatter.speed(session.speedBytesPerSec) {
+                            Text(speed)
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if case .interrupted(let resumeExp) = session.state {
+                let expText = resumeExp.map {
+                    L10n.f("until %@", $0.formatted(date: .omitted, time: .shortened))
+                } ?? L10n.t("for up to 6 hours")
+                Label(
+                    L10n.f("Connection interrupted. The recipient can resume the download using the same link %@ while DownDone remains open.", expText),
+                    systemImage: "arrow.clockwise.circle"
+                )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let errorMessage = session.errorMessage, !errorMessage.isEmpty {
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08))
+        )
+    }
+
+    private var showProgressBar: Bool {
+        switch session.state {
+        case .transferring, .interrupted, .completed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private var statusPill: some View {
+        Text(session.state.title)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(statusColor)
+    }
+
+    private var statusColor: Color {
+        switch session.state {
+        case .creating, .waitingForReceiver, .handshaking:
+            .secondary
+        case .transferring:
+            .accentColor
+        case .interrupted:
+            .orange
+        case .completed:
+            .green
+        case .revoked, .expired:
+            .secondary
+        case .failed:
+            .red
+        }
+    }
+}
+
+private struct ShareActionIconButton: View {
+    let systemImage: String
+    let help: String
+    let accessibilityLabel: String
+    var tint: Color? = nil
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(foregroundColor)
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isHovering && !disabled ? Color.primary.opacity(0.12) : Color.primary.opacity(0.07))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { isHovering = $0 }
+        .help(help)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private var foregroundColor: Color {
+        if disabled { return .secondary.opacity(0.45) }
+        if let tint { return tint }
+        return .primary
+    }
+}

@@ -1,0 +1,1365 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// verify-9a: встроенные медиакомпоненты, метаданные, выбор форматов,
+/// прогресс/постобработка, безопасность аргументов, UI-модель и
+/// первоначальная загрузка нового облачного аккаунта.
+@main
+struct Verify9A {
+    @MainActor
+    static func main() async {
+        var failures = 0
+
+        func check(_ condition: Bool, _ label: String) {
+            print("\(condition ? "PASS" : "FAIL"): \(label)")
+            if !condition { failures += 1 }
+        }
+
+        print("================================================================")
+        print("— Встроенные компоненты")
+        print("================================================================")
+
+        await verifyComponents(check)
+
+        print("================================================================")
+        print("— Метаданные (фикстуры, без сети)")
+        print("================================================================")
+
+        let fixtures = verifyMetadata(check)
+
+        print("================================================================")
+        print("— Выбор форматов и качества")
+        print("================================================================")
+
+        verifyFormatSelection(check, fixtures: fixtures)
+
+        print("================================================================")
+        print("— Прогресс, постобработка и итоговый файл")
+        print("================================================================")
+
+        verifyProgress(check)
+        verifyFileHandling(check)
+        await verifyCancellation(check)
+
+        print("================================================================")
+        print("— Безопасность аргументов и URL")
+        print("================================================================")
+
+        verifySecurity(check, fixtures: fixtures)
+
+        print("================================================================")
+        print("— UI-модель «Ссылка» (видео/аудио, без скачивания)")
+        print("================================================================")
+
+        await verifyViewModel(check, fixtures: fixtures)
+
+        print("================================================================")
+        print("— История заданий")
+        print("================================================================")
+
+        verifyHistory(check, fixtures: fixtures)
+
+        print("================================================================")
+        print("— Новое облачное хранилище: содержимое без ручного обновления")
+        print("================================================================")
+
+        await verifyCloudInitialLoad(check)
+
+        print("----------------------------------------------------------------")
+        if failures == 0 {
+            print("ВСЕ ПРОВЕРКИ ЭТАПА 9A ПРОЙДЕНЫ")
+        } else {
+            print("ПРОВАЛЕНО: \(failures)")
+            exit(1)
+        }
+    }
+
+    // MARK: - Fixtures
+
+    private struct Fixtures {
+        let landscape: MediaMetadata
+        let vertical: MediaMetadata
+        let uhd: MediaMetadata
+        let combined: MediaMetadata
+        let webmOnly: MediaMetadata
+        let h264Only: MediaMetadata
+        let noSize: MediaMetadata
+        let opusOnly: MediaMetadata
+    }
+
+    private static func format(
+        _ id: String,
+        ext: String,
+        width: Int? = nil,
+        height: Int? = nil,
+        video: String? = nil,
+        audio: String? = nil,
+        tbr: Double? = nil,
+        abr: Double? = nil,
+        fps: Double? = nil,
+        size: Int64? = nil,
+        approx: Int64? = nil
+    ) -> [String: Any] {
+        var dict: [String: Any] = [
+            "format_id": id,
+            "ext": ext,
+            "vcodec": video ?? "none",
+            "acodec": audio ?? "none"
+        ]
+        if let width { dict["width"] = width }
+        if let height { dict["height"] = height }
+        if let tbr { dict["tbr"] = tbr }
+        if let abr { dict["abr"] = abr }
+        if let fps { dict["fps"] = fps }
+        if let size { dict["filesize"] = size }
+        if let approx { dict["filesize_approx"] = approx }
+        return dict
+    }
+
+    private static func makeJSON(
+        title: String,
+        formats: [[String: Any]],
+        duration: Double? = 60,
+        extractor: String = "Youtube",
+        url: String = "https://www.youtube.com/watch?v=test123",
+        extra: [String: Any] = [:]
+    ) -> Data {
+        var root: [String: Any] = [
+            "id": "test123",
+            "_type": "video",
+            "title": title,
+            "formats": formats,
+            "extractor_key": extractor,
+            "webpage_url": url,
+            "thumbnail": "https://i.ytimg.com/vi/test123/hqdefault.jpg"
+        ]
+        if let duration { root["duration"] = duration }
+        for (key, value) in extra { root[key] = value }
+        return try! JSONSerialization.data(withJSONObject: root)
+    }
+
+    private static func httpURL(_ string: String) -> URL {
+        URL(string: string)!
+    }
+
+    @MainActor
+    private static func verifyMetadata(_ check: @MainActor (Bool, String) -> Void) -> Fixtures {
+        let url = httpURL("https://www.youtube.com/watch?v=test123")
+
+        let landscapeData = makeJSON(
+            title: "Обычное видео",
+            formats: [
+                format("137", ext: "mp4", width: 1920, height: 1080, video: "avc1.640028", tbr: 4500, fps: 30, size: 100_000_000),
+                format("140", ext: "m4a", audio: "mp4a.40.2", abr: 128, size: 10_000_000),
+                format("22", ext: "mp4", width: 1280, height: 720, video: "avc1.64001F", audio: "mp4a.40.2", tbr: 2000, size: 50_000_000)
+            ]
+        )
+        let verticalData = makeJSON(
+            title: "Вертикальное видео",
+            formats: [
+                format("v1080", ext: "mp4", width: 1080, height: 1920, video: "avc1.640028", fps: 60, size: 80_000_000),
+                format("a140", ext: "m4a", audio: "mp4a.40.2", abr: 128, size: 8_000_000)
+            ]
+        )
+        let uhdData = makeJSON(
+            title: "4K видео",
+            formats: [
+                format("315", ext: "webm", width: 3840, height: 2160, video: "vp09.00.50.08", fps: 60, size: 900_000_000),
+                format("251", ext: "webm", audio: "opus", abr: 160, size: 12_000_000),
+                format("137", ext: "mp4", width: 1920, height: 1080, video: "avc1", size: 200_000_000)
+            ]
+        )
+        let combinedData = makeJSON(
+            title: "Совмещённый поток",
+            formats: [
+                format("18", ext: "mp4", width: 640, height: 360, video: "avc1.42001E", audio: "mp4a.40.2", size: 12_000_000)
+            ]
+        )
+        let webmOnlyData = makeJSON(
+            title: "Только WebM",
+            formats: [
+                format("vp8", ext: "webm", width: 640, height: 360, video: "vp08.00.10.08", size: 10_000_000),
+                format("vorb", ext: "webm", audio: "vorbis", abr: 128, size: 1_000_000)
+            ]
+        )
+        let h264OnlyData = makeJSON(
+            title: "Только H.264",
+            formats: [
+                format("h264", ext: "mp4", width: 1280, height: 720, video: "avc1", size: 20_000_000),
+                format("aac", ext: "m4a", audio: "mp4a.40.2", abr: 128, size: 2_000_000)
+            ]
+        )
+        let noSizeData = makeJSON(
+            title: "Без точного размера",
+            formats: [
+                format("137", ext: "mp4", width: 1920, height: 1080, video: "avc1", approx: 123_000_000),
+                format("140", ext: "m4a", audio: "mp4a.40.2", abr: 128)
+            ]
+        )
+        let opusOnlyData = makeJSON(
+            title: "Только Opus",
+            formats: [
+                format("251", ext: "webm", audio: "opus", abr: 160, size: 5_000_000),
+                format("137", ext: "mp4", width: 1920, height: 1080, video: "avc1", size: 50_000_000)
+            ]
+        )
+
+        func parse(_ data: Data, _ label: String) -> MediaMetadata? {
+            do {
+                return try MediaMetadataParser.parse(data: data, requestedURL: url, platform: .youtube)
+            } catch {
+                check(false, "\(label): \(error)")
+                return nil
+            }
+        }
+
+        let landscape = parse(landscapeData, "обычное видео")
+        if let landscape {
+            check(landscape.title == "Обычное видео", "1. Название разобрано")
+            check(landscape.author == nil, "2. Отсутствующий автор не выдумывается")
+            check(landscape.duration == 60, "3. Длительность разобрана")
+            check(landscape.platform == .youtube, "4. Платформа определена")
+            check(landscape.videoFormats.count == 2, "5. Видеопотоки разобраны")
+            check(landscape.audioOnlyFormats.count == 1, "6. Отдельный аудиопоток разобран")
+            check(landscape.thumbnailURL?.scheme == "https", "7. Обложка только HTTPS")
+        } else {
+            check(false, "обычное видео не разобрано")
+        }
+
+        let vertical = parse(verticalData, "вертикальное видео")
+        if let vertical {
+            check(vertical.maxEffectiveHeight == 1080,
+                  "8. Вертикальное 1080×1920 определяется как 1080p")
+            check(vertical.videoFormats.first?.isPortrait == true, "9. Portrait-признак")
+        } else {
+            check(false, "вертикальное видео не разобрано")
+        }
+
+        let uhd = parse(uhdData, "4K")
+        if let uhd {
+            check(uhd.maxEffectiveHeight == 2160, "10. 4K не ограничивается 1080p")
+        } else {
+            check(false, "4K не разобрано")
+        }
+
+        let combined = parse(combinedData, "совмещённый")
+        if let combined {
+            check(combined.videoFormats.first?.hasAudio == true, "11. Совмещённый поток распознан")
+        } else {
+            check(false, "совмещённый поток не разобран")
+        }
+
+        let webmOnly = parse(webmOnlyData, "WebM")
+        let h264Only = parse(h264OnlyData, "H.264")
+        let noSize = parse(noSizeData, "без размера")
+        if let noSize {
+            let options = MediaDownloadOptions()
+            if let selection = try? MediaFormatSelector.select(metadata: noSize, options: options) {
+                check(selection.sizeIsApproximate, "12. Неточный размер помечается приблизительным")
+                check((selection.estimatedSize ?? 0) > 0, "13. Приблизительный размер показан")
+            } else {
+                check(false, "выбор без точного размера")
+            }
+        } else {
+            check(false, "видео без размера не разобрано")
+        }
+
+        let opusOnly = parse(opusOnlyData, "Opus")
+
+        // Ошибки форматов/доступности.
+        do {
+            _ = try MediaMetadataParser.parse(
+                data: Data("{not json".utf8),
+                requestedURL: url,
+                platform: .youtube
+            )
+            check(false, "14. Повреждённый JSON должен отклоняться")
+        } catch let error as MediaError {
+            check(error == .metadataInvalid, "14. Повреждённый JSON → metadataInvalid")
+        } catch {
+            check(false, "14. Неожиданная ошибка JSON")
+        }
+
+        do {
+            let playlist = makeJSON(
+                title: "Плейлист",
+                formats: [],
+                extra: ["_type": "playlist", "entries": [[:], [:]]]
+            )
+            _ = try MediaMetadataParser.parse(data: playlist, requestedURL: url, platform: .youtube)
+            check(false, "15. Плейлист должен отклоняться")
+        } catch let error as MediaError {
+            check(error == .playlistNotSupported, "15. Плейлист → понятная ошибка")
+        } catch {
+            check(false, "15. Неожиданная ошибка плейлиста")
+        }
+
+        do {
+            let photo = makeJSON(
+                title: "Фото",
+                formats: [format("img", ext: "jpg")]
+            )
+            _ = try MediaMetadataParser.parse(data: photo, requestedURL: url, platform: .instagram)
+            check(false, "16. Фото без видео должно отклоняться")
+        } catch let error as MediaError {
+            check(error == .noMedia, "16. Фото без видео → noMedia")
+        } catch {
+            check(false, "16. Неожиданная ошибка фото")
+        }
+
+        do {
+            let live = makeJSON(title: "Live", formats: [], extra: ["is_live": true])
+            _ = try MediaMetadataParser.parse(data: live, requestedURL: url, platform: .youtube)
+            check(false, "17. Прямая трансляция должна отклоняться")
+        } catch let error as MediaError {
+            check(error == .liveNotSupported, "17. Live → понятная ошибка")
+        } catch {
+            check(false, "17. Неожиданная ошибка live")
+        }
+
+        // Классификация ошибок, которые yt-dlp пишет в stderr.
+        let privateError = MediaErrorClassifier.classify(
+            stderr: "ERROR: [youtube] x: Private video. Sign in if you've been granted access",
+            platform: .youtube
+        )
+        if case .authenticationRequired = privateError {
+            check(true, "18. Закрытая публикация → требуется авторизация")
+        } else {
+            check(false, "18. Private video не распознан")
+        }
+
+        let unavailable = MediaErrorClassifier.classify(
+            stderr: "ERROR: [youtube] x: Video unavailable",
+            platform: .youtube
+        )
+        if case .unavailable = unavailable {
+            check(true, "19. Недоступная публикация → unavailable")
+        } else {
+            check(false, "19. Video unavailable не распознан")
+        }
+
+        let drm = MediaErrorClassifier.classify(
+            stderr: "ERROR: This video is DRM protected",
+            platform: .youtube
+        )
+        if case .unavailable(let message) = drm {
+            check(message.lowercased().contains("drm"), "20. DRM не обходится и объясняется")
+        } else {
+            check(false, "20. DRM не распознан")
+        }
+
+        let sanitized = MediaErrorClassifier.sanitizedMessage(
+            "ERROR: failed https://cdn.example/video?token=SECRET&expire=1 cookie: abc"
+        )
+        check(!sanitized.contains("SECRET"), "21. Временные URL/секреты вычищаются из ошибок")
+        check(!sanitized.contains("abc"), "21a. Cookies не попадают в диагностику")
+
+        return Fixtures(
+            landscape: landscape ?? noSize!,
+            vertical: vertical ?? landscape!,
+            uhd: uhd ?? landscape!,
+            combined: combined ?? landscape!,
+            webmOnly: webmOnly ?? landscape!,
+            h264Only: h264Only ?? landscape!,
+            noSize: noSize ?? landscape!,
+            opusOnly: opusOnly ?? landscape!
+        )
+    }
+
+    // MARK: - Selection
+
+    @MainActor
+    private static func verifyFormatSelection(
+        _ check: @MainActor (Bool, String) -> Void,
+        fixtures: Fixtures
+    ) {
+        var options = MediaDownloadOptions()
+
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.uhd, options: options) {
+            check(selection.videoFormat?.effectiveHeight == 2160, "22. «Максимальное» выбирает 2160p")
+            check(selection.expectedExtension == "mkv", "22a. VP9+Opus в «Авто» → MKV без перекодирования")
+            check(selection.audioFormat != nil, "22b. Отдельная аудиодорожка выбрана")
+        } else {
+            check(false, "22. Максимальное качество не выбрано")
+        }
+
+        options.videoQualityHeight = 1080
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.uhd, options: options) {
+            check(selection.videoFormat?.effectiveHeight == 1080, "23. Конкретное 1080p выбрано")
+        } else {
+            check(false, "23. 1080p не выбрано")
+        }
+
+        options.videoQualityHeight = 4320
+        do {
+            _ = try MediaFormatSelector.select(metadata: fixtures.uhd, options: options)
+            check(false, "24. Недоступное качество должно отклоняться")
+        } catch let error as MediaError {
+            if case .qualityUnavailable(4320) = error {
+                check(true, "24. Нет скрытого снижения качества")
+            } else {
+                check(false, "24. Неожиданная ошибка качества")
+            }
+        } catch {
+            check(false, "24. Неожиданная ошибка")
+        }
+
+        options = MediaDownloadOptions()
+        options.videoQualityHeight = 1080
+        options.container = .mp4
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.landscape, options: options) {
+            check(selection.videoFormat?.videoCodec == "h264", "25. MP4 предпочитает H.264")
+            check(selection.audioFormat?.audioCodec == "aac", "25a. MP4 предпочитает AAC")
+            check(selection.expectedExtension == "mp4", "25b. Итоговое расширение MP4")
+        } else {
+            check(false, "25. MP4 не выбран")
+        }
+
+        options.container = .mkv
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.landscape, options: options) {
+            check(selection.expectedExtension == "mkv", "26. MKV доступен как гибкий контейнер")
+        } else {
+            check(false, "26. MKV не выбран")
+        }
+
+        options = MediaDownloadOptions()
+        options.container = .webm
+        do {
+            _ = try MediaFormatSelector.select(metadata: fixtures.h264Only, options: options)
+            check(false, "27. WebM из H.264 должен отклоняться")
+        } catch let error as MediaError {
+            if case .incompatibleContainer = error {
+                check(true, "27. Несовместимый контейнер не маскируется")
+            } else {
+                check(false, "27. Неожиданная ошибка контейнера")
+            }
+        } catch {
+            check(false, "27. Неожиданная ошибка")
+        }
+
+        options = MediaDownloadOptions()
+        options.container = .mp4
+        do {
+            _ = try MediaFormatSelector.select(metadata: fixtures.webmOnly, options: options)
+            check(false, "28. MP4 из VP8/Vorbis должен отклоняться")
+        } catch let error as MediaError {
+            if case .incompatibleContainer = error {
+                check(true, "28. Невозможная комбинация отклоняется")
+            } else {
+                check(false, "28. Неожиданная ошибка")
+            }
+        } catch {
+            check(false, "28. Неожиданная ошибка")
+        }
+
+        options = MediaDownloadOptions()
+        options.container = .webm
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.webmOnly, options: options) {
+            check(selection.expectedExtension == "webm", "29. WebM выбирается при совместимых потоках")
+        } else {
+            check(false, "29. Совместимый WebM не выбран")
+        }
+
+        // Аудио.
+        options = MediaDownloadOptions()
+        options.mode = .audio
+        options.audioFormat = .original
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.landscape, options: options) {
+            check(selection.requiresAudioConversion == false, "30. Оригинальное аудио без перекодирования")
+            check(selection.audioFormat?.audioCodec == "aac", "30a. AAC выбран как лучший")
+            check(selection.expectedExtension == "m4a", "30b. Контейнер источника сохранён")
+        } else {
+            check(false, "30. Оригинальное аудио не выбрано")
+        }
+
+        options.audioFormat = .mp3
+        options.mp3Bitrate = 320
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.landscape, options: options) {
+            check(selection.expectedExtension == "mp3", "31. MP3 выбран")
+            check(selection.requiresAudioConversion, "31a. MP3 помечает перекодирование")
+            check(selection.warnings.contains(where: { $0.contains("320") }), "31b. Битрейт MP3 показан")
+        } else {
+            check(false, "31. MP3 не выбран")
+        }
+
+        options.audioFormat = .m4a
+        options.mode = .audio
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.landscape, options: options) {
+            check(!selection.requiresAudioConversion, "32. AAC в M4A без перекодирования")
+        } else {
+            check(false, "32. M4A из AAC не выбран")
+        }
+
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.opusOnly, options: options) {
+            check(selection.requiresAudioConversion, "33. Opus → M4A помечает конвертацию")
+            check(selection.warnings.contains(where: { $0.contains("does not improve") }),
+                  "33a. Увеличение битрейта не выдаётся за улучшение")
+        } else {
+            check(false, "33. M4A из Opus не выбран")
+        }
+
+        options = MediaDownloadOptions()
+        options.videoQualityHeight = 1080
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.vertical, options: options) {
+            check(selection.videoFormat?.effectiveHeight == 1080, "34. Вертикальное 1080p выбирается корректно")
+            check(selection.warnings.contains(where: { $0.contains("Vertical") }),
+                  "34a. Вертикальное видео объясняется")
+        } else {
+            check(false, "34. Вертикальное 1080p не выбрано")
+        }
+
+        options = MediaDownloadOptions()
+        if let selection = try? MediaFormatSelector.select(metadata: fixtures.combined, options: options) {
+            check(selection.videoFormat?.hasAudio == true && selection.audioFormat == nil,
+                  "35. Совмещённый поток не требует второго запроса")
+        } else {
+            check(false, "35. Совмещённый поток не выбран")
+        }
+    }
+
+    // MARK: - Progress
+
+    @MainActor
+    private static func verifyProgress(_ check: @MainActor (Bool, String) -> Void) {
+        let tracker = MediaProgressTracker(
+            videoFormatID: "137",
+            audioFormatID: "140",
+            knownTotal: 2000
+        )
+
+        let videoLine = """
+        DD_PROGRESS {"status":"downloading","downloaded_bytes":500,"total_bytes":1000,"filename":"/tmp/source.f137.mp4","speed":1000,"eta":1}
+        """
+        if let event = tracker.consume(line: videoLine) {
+            check(event.stage == .downloadingVideo, "36. Этап «Скачивание видео»")
+            check(event.bytes == 500 && event.totalBytes == 2000, "36a. Общий прогресс учитывает выбранный объём")
+            check(event.indeterminate == false, "36b. Прогресс определён")
+        } else {
+            check(false, "36. Строка прогресса не разобрана")
+        }
+
+        let finishedVideo = """
+        DD_PROGRESS {"status":"finished","downloaded_bytes":1000,"total_bytes":1000,"filename":"/tmp/source.f137.mp4"}
+        """
+        _ = tracker.consume(line: finishedVideo)
+
+        let audioLine = """
+        DD_PROGRESS {"status":"downloading","downloaded_bytes":250,"total_bytes":1000,"filename":"/tmp/source.f140.m4a"}
+        """
+        if let event = tracker.consume(line: audioLine) {
+            check(event.stage == .downloadingAudio, "37. Этап «Скачивание аудио»")
+            check(event.bytes == 1250, "37a. Байты потоков суммируются")
+        } else {
+            check(false, "37. Аудиопрогресс не разобран")
+        }
+
+        let merge = "DD_PP {\"status\":\"started\",\"postprocessor\":\"Merger\"}"
+        if let event = tracker.consume(line: merge) {
+            check(event.stage == .merging, "38. Этап «Объединение»")
+            check(event.indeterminate, "38a. Постобработка — неопределённый прогресс")
+        } else {
+            check(false, "38. Постобработка не разобрана")
+        }
+
+        let convert = "DD_PP {\"status\":\"started\",\"postprocessor\":\"FFmpegExtractAudio\"}"
+        if let event = tracker.consume(line: convert) {
+            check(event.stage == .converting, "39. Этап «Конвертация»")
+        } else {
+            check(false, "39. Конвертация не разобрана")
+        }
+
+        let file = "DD_FILE {\"filepath\":\"/tmp/source.mp4\",\"title\":\"T\",\"width\":1920,\"height\":1080,\"ext\":\"mp4\"}"
+        if let event = tracker.consume(line: file) {
+            check(event.stage == .finishing && event.indeterminate, "40. Завершение после файла")
+        } else {
+            check(false, "40. DD_FILE не разобран")
+        }
+
+        if let parsed = MediaOutputParser.parse(line: file) {
+            check(parsed.filePath == "/tmp/source.mp4", "41. Итоговый путь извлечён из JSON")
+            check(parsed.width == 1920 && parsed.ext == "mp4", "41a. Параметры файла извлечены")
+        } else {
+            check(false, "41. Итоговый файл не разобран")
+        }
+
+        check(tracker.consume(line: "DD_PROGRESS {broken") == nil, "42. Повреждённая строка прогресса игнорируется")
+
+        let unknownTracker = MediaProgressTracker(videoFormatID: nil, audioFormatID: nil, knownTotal: nil)
+        let unknown = """
+        DD_PROGRESS {"status":"downloading","downloaded_bytes":100,"filename":"/tmp/source.mp4"}
+        """
+        if let event = unknownTracker.consume(line: unknown) {
+            check(event.indeterminate, "43. Неизвестный общий размер → неопределённый прогресс")
+        } else {
+            check(false, "43. Неизвестный прогресс не разобран")
+        }
+
+        let accumulator = LineAccumulator()
+        let lines = accumulator.consume("one\ntw")
+        let rest = accumulator.consume("o\n")
+        check(lines == ["one"] && rest == ["two"], "44. Поток stdout буферизуется построчно")
+    }
+
+    // MARK: - Files
+
+    @MainActor
+    private static func verifyFileHandling(_ check: @MainActor (Bool, String) -> Void) {
+        let badName = MediaFileNaming.safeBaseName("  ../evil/name: test\u{0}  ")
+        check(!badName.contains("/") && !badName.contains(":") && !badName.hasPrefix("."),
+              "45. Path traversal и управляющие символы удалены")
+        check(badName.contains("evil") && badName.contains("test"), "45a. Содержательная часть имени сохранена")
+
+        let unicode = MediaFileNaming.safeBaseName("Привет 世界 — видео")
+        check(unicode.contains("Привет") && unicode.contains("世界"), "46. Unicode сохраняется")
+
+        let long = MediaFileNaming.safeBaseName(String(repeating: "a", count: 300))
+        check(long.count <= MediaFileNaming.maxBaseLength, "47. Длина имени ограничена")
+
+        let dotName = MediaFileNaming.safeBaseName("..")
+        check(!dotName.isEmpty && dotName != ".." && !dotName.hasPrefix("."), "48. Имя не может быть «..»")
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("verify9a-files-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let existing = directory.appendingPathComponent("Video.mp4")
+        try? Data("x".utf8).write(to: existing)
+        var used: Set<String> = []
+        let unique = MediaFileNaming.uniqueDestination(
+            baseName: "Video",
+            extension: "mp4",
+            in: directory,
+            usedNames: &used
+        )
+        check(unique.lastPathComponent == "Video (2).mp4", "49. Существующий файл не перезаписывается")
+        let second = MediaFileNaming.uniqueDestination(
+            baseName: "Video",
+            extension: "mp4",
+            in: directory,
+            usedNames: &used
+        )
+        check(second.lastPathComponent == "Video (3).mp4", "49a. Уникальность в пределах окна")
+
+        let inside = directory.appendingPathComponent("source.mp4")
+        try? Data("data".utf8).write(to: inside)
+        do {
+            let resolved = try MediaFileFinalizer.verifiedSourcePath(
+                reported: inside.path,
+                workingDirectory: directory
+            )
+            check(resolved.lastPathComponent == "source.mp4", "50. Файл внутри рабочей папки принят")
+        } catch {
+            check(false, "50. Файл внутри папки отклонён: \(error)")
+        }
+
+        let outside = FileManager.default.temporaryDirectory
+            .appendingPathComponent("outside-\(UUID().uuidString).mp4")
+        try? Data("data".utf8).write(to: outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        do {
+            _ = try MediaFileFinalizer.verifiedSourcePath(
+                reported: outside.path,
+                workingDirectory: directory
+            )
+            check(false, "51. Файл вне рабочей папки должен отклоняться")
+        } catch let error as MediaError {
+            check(error == .outputOutsideWorkingDirectory, "51. Path traversal итогового файла заблокирован")
+        } catch {
+            check(false, "51. Неожиданная ошибка пути")
+        }
+
+        let empty = directory.appendingPathComponent("empty.mp4")
+        try? Data().write(to: empty)
+        do {
+            _ = try MediaFileFinalizer.verifiedSourcePath(reported: empty.path, workingDirectory: directory)
+            check(false, "52. Пустой файл должен отклоняться")
+        } catch let error as MediaError {
+            if case .fileVerificationFailed = error {
+                check(true, "52. Пустой итоговый файл отклонён")
+            } else {
+                check(false, "52. Неожиданная ошибка пустого файла")
+            }
+        } catch {
+            check(false, "52. Неожиданная ошибка")
+        }
+
+        let destination = directory.appendingPathComponent("final.mp4")
+        do {
+            try MediaFileFinalizer.move(from: inside, to: destination, allowOverwrite: false)
+            check(FileManager.default.fileExists(atPath: destination.path), "53. Итоговый файл перенесён")
+        } catch {
+            check(false, "53. Перенос не выполнен: \(error)")
+        }
+
+        try? Data("other".utf8).write(to: inside)
+        do {
+            try MediaFileFinalizer.move(from: inside, to: destination, allowOverwrite: false)
+            check(false, "54. Перезапись без разрешения должна отклоняться")
+        } catch let error as MediaError {
+            if case .destinationExists = error {
+                check(true, "54. Перезапись заблокирована")
+            } else {
+                check(false, "54. Неожиданная ошибка перезаписи")
+            }
+        } catch {
+            check(false, "54. Неожиданная ошибка")
+        }
+
+        let key1 = MediaFileFinalizer.uniqueDirectoryKey(
+            url: httpURL("https://www.youtube.com/watch?v=x"),
+            options: MediaDownloadOptions()
+        )
+        let key2 = MediaFileFinalizer.uniqueDirectoryKey(
+            url: httpURL("https://www.youtube.com/watch?v=x"),
+            options: MediaDownloadOptions()
+        )
+        check(key1 == key2 && key1.count == 16, "55. Рабочий каталог стабилен для повтора")
+        var changed = MediaDownloadOptions()
+        changed.videoQualityHeight = 720
+        let key3 = MediaFileFinalizer.uniqueDirectoryKey(
+            url: httpURL("https://www.youtube.com/watch?v=x"),
+            options: changed
+        )
+        check(key3 != key1, "55a. Разные параметры не смешивают part-файлы")
+
+        // Cookies-валидация без Keychain.
+        let validCookies = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n"
+        check((try? MediaCookieStore.validate(validCookies)) != nil, "56. Netscape cookies принимаются")
+        check((try? MediaCookieStore.validate("not a cookie file")) == nil, "56a. Произвольный файл отклоняется")
+        let tempCookie = try? MediaCookieStore.writeTemporaryFile(cookies: validCookies, in: directory)
+        if let tempCookie {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: tempCookie.path)
+            let permissions = (attrs?[.posixPermissions] as? NSNumber)?.intValue
+            check(permissions == 0o600, "56b. Временный cookies-файл имеет права 0600")
+            try? FileManager.default.removeItem(at: tempCookie)
+        } else {
+            check(false, "56b. Временный cookies-файл не создан")
+        }
+    }
+
+    // MARK: - Security
+
+    /// Отмена должна завершать не только yt-dlp, но и его дочерние процессы.
+    @MainActor
+    private static func verifyCancellation(_ check: @MainActor (Bool, String) -> Void) async {
+        let task = Task {
+            try await ProcessRunner.shared.run(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "sleep 30 & wait"],
+                timeout: 60,
+                environment: ["PATH": "/usr/bin:/bin"],
+                terminateProcessTree: true
+            )
+        }
+
+        var sleepPID: pid_t?
+        for _ in 0..<40 {
+            if let shell = childPIDs(of: getpid()).first,
+               let child = childPIDs(of: shell).first {
+                sleepPID = child
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        task.cancel()
+        _ = try? await task.value
+        guard let sleepPID else {
+            check(false, "83. Тест отмены: дочерний процесс не запустился")
+            return
+        }
+        var alive = true
+        for _ in 0..<20 {
+            if kill(sleepPID, 0) != 0 {
+                alive = false
+                break
+            }
+            usleep(100_000)
+        }
+        check(!alive, "83. Отмена завершает дочерние процессы (FFmpeg/sleep)")
+    }
+
+    @MainActor
+    private static func verifySecurity(
+        _ check: @MainActor (Bool, String) -> Void,
+        fixtures: Fixtures
+    ) {
+        check(MediaURLPolicy.isPotentiallyAllowed(httpURL("https://www.youtube.com/watch?v=x")),
+              "57. YouTube разрешён")
+        check(MediaURLPolicy.isPotentiallyAllowed(httpURL("https://youtu.be/x")),
+              "57a. youtu.be разрешён")
+        check(MediaURLPolicy.isPotentiallyAllowed(httpURL("https://www.tiktok.com/@a/video/1")),
+              "57b. TikTok разрешён")
+        check(!MediaURLPolicy.isPotentiallyAllowed(httpURL("https://example.com/video.mp4")),
+              "58. Произвольный сайт не передаётся yt-dlp")
+        check(!MediaURLPolicy.isPotentiallyAllowed(httpURL("http://127.0.0.1/video")),
+              "58a. Loopback запрещён")
+        check(!MediaURLPolicy.isPotentiallyAllowed(httpURL("http://10.0.0.1/video")),
+              "58b. Частная сеть запрещена")
+        check(!MediaURLPolicy.isPotentiallyAllowed(httpURL("http://localhost/video")),
+              "58c. localhost запрещён")
+        check(!MediaURLPolicy.isPotentiallyAllowed(httpURL("https://youtube.com:8080/watch?v=x")),
+              "58d. Нестандартный порт запрещён")
+        check(!MediaURLPolicy.isPotentiallyAllowed(httpURL("https://user:pass@youtube.com/watch?v=x")),
+              "58e. Userinfo запрещён")
+
+        let resolver = MediaLinkResolver(service: StubMetadataService(metadata: fixtures.landscape))
+        if let upgraded = try? resolver.normalize(httpURL("http://www.youtube.com/watch?v=x")) {
+            check(upgraded.scheme == "https", "59. HTTP-ссылка платформы повышается до HTTPS")
+        } else {
+            check(false, "59. Нормализация HTTP не выполнена")
+        }
+
+        var options = MediaDownloadOptions()
+        options.videoQualityHeight = 1080
+        options.container = .mp4
+        guard let selection = try? MediaFormatSelector.select(metadata: fixtures.landscape, options: options) else {
+            check(false, "60. Аргументы: выбор формата не удался")
+            return
+        }
+
+        let tools = MediaToolPaths(
+            ytDlp: URL(fileURLWithPath: "/tmp/yt-dlp"),
+            ffmpeg: URL(fileURLWithPath: "/tmp/ffmpeg"),
+            ffprobe: URL(fileURLWithPath: "/tmp/ffprobe"),
+            quickJS: URL(fileURLWithPath: "/tmp/qjs")
+        )
+        let workdir = URL(fileURLWithPath: "/tmp/down-done-work")
+        let url = httpURL("https://www.youtube.com/watch?v=x")
+        let args = YTDLPService.downloadArguments(
+            url: url,
+            selection: selection,
+            options: options,
+            tools: tools,
+            workingDirectory: workdir,
+            cookieFile: nil
+        )
+
+        check(args.contains("--ignore-config"), "60. Пользовательские конфиги yt-dlp отключены")
+        check(args.contains("--no-config-locations"), "60a. Дополнительные конфиги запрещены")
+        check(args.contains("--no-plugin-dirs"), "60b. Плагины запрещены")
+        check(args.contains("--no-remote-components"), "60c. Удалённые компоненты запрещены")
+        check(args.contains("--no-js-runtimes"), "60d. Автопоиск JS runtime отключён")
+        if let index = args.firstIndex(of: "--js-runtimes") {
+            let value = index + 1 < args.count ? args[index + 1] : ""
+            check(value.hasPrefix("quickjs:/tmp/qjs"), "60e. Используется только встроенный QuickJS")
+        } else {
+            check(false, "60e. QuickJS не передан")
+        }
+        check(!args.contains("--enable-file-urls"), "61. file:// запрещён")
+        check(!args.contains("--cookies-from-browser"), "61a. Cookies браузеров не читаются")
+        check(!args.contains("-U") && !args.contains("--update"), "61b. Самообновление в .app запрещено")
+        check(!args.contains("--exec") && !args.contains("--config-locations"), "61c. Произвольные команды/конфиги запрещены")
+        check(args.count >= 2 && args[args.count - 2] == "--" && args.last == url.absoluteString,
+              "62. URL отделён разделителем и передан последним")
+        check(args.contains("--ffmpeg-location"), "62a. FFmpeg только из bundle")
+        check(args.contains("--merge-output-format") && args.contains("mp4"), "62b. Контейнер MP4 передан")
+        check(args.contains("--no-overwrites") && args.contains("--continue"),
+              "62c. Защита от перезаписи и докачка включены")
+        check(args.contains("--progress-template") && args.contains("--newline"),
+              "62d. Структурированный прогресс включён")
+
+        var audio = MediaDownloadOptions()
+        audio.mode = .audio
+        audio.audioFormat = .mp3
+        audio.mp3Bitrate = 192
+        if let audioSelection = try? MediaFormatSelector.select(metadata: fixtures.landscape, options: audio) {
+            let audioArgs = YTDLPService.downloadArguments(
+                url: url,
+                selection: audioSelection,
+                options: audio,
+                tools: tools,
+                workingDirectory: workdir,
+                cookieFile: nil
+            )
+            check(audioArgs.contains("--extract-audio")
+                  && audioArgs.contains("mp3")
+                  && audioArgs.contains("192K"),
+                  "63. MP3 и битрейт переданы FFmpeg через yt-dlp")
+        } else {
+            check(false, "63. Аудиовыбор не удался")
+        }
+
+        let cookieFile = URL(fileURLWithPath: "/tmp/cookies.txt")
+        let cookieArgs = YTDLPService.downloadArguments(
+            url: url,
+            selection: selection,
+            options: options,
+            tools: tools,
+            workingDirectory: workdir,
+            cookieFile: cookieFile
+        )
+        check(cookieArgs.contains("--cookies") && cookieArgs.contains(cookieFile.path),
+              "64. Cookies передаются только путём к приватному файлу")
+        check(!cookieArgs.contains(where: { $0.contains("SID=") }),
+              "64a. Содержимое cookies не попадает в аргументы")
+
+        // Каталог компонентов.
+        let ids = Set(DependencyCatalog.bundled.map(\.id))
+        check(ids.isSuperset(of: [.ytDlp, .ffmpeg, .ffprobe, .quickJS]),
+              "65. yt-dlp/FFmpeg/FFprobe/QuickJS зарегистрированы в каталоге")
+        check(DependencyCatalog.bundled.allSatisfy { $0.bundledSHA256.count == 64 },
+              "65a. Для всех компонентов зафиксирован SHA-256")
+        check(DependencyCatalog.bundled.allSatisfy { $0.bundledRelativePath.hasPrefix("Contents/Helpers/") },
+              "65b. Компоненты ставятся в Contents/Helpers")
+    }
+
+    // MARK: - ViewModel
+
+    @MainActor
+    private static func verifyViewModel(
+        _ check: @MainActor (Bool, String) -> Void,
+        fixtures: Fixtures
+    ) async {
+        let registry = ProviderRegistry(registerBuiltIns: false)
+        let metadata = fixtures.landscape
+        let resolver = FakeMediaResolver { url in
+            MediaMetadata(
+                platform: .youtube,
+                title: url.absoluteString.contains("slow") ? "Медленный ответ" : "Тестовое видео",
+                author: "Автор",
+                duration: 125,
+                thumbnailURL: nil,
+                webpageURL: url,
+                extractorKey: "Youtube",
+                formats: metadata.formats
+            )
+        }
+        registry.register(provider: ProviderRegistry.mediaProvider, resolver: resolver)
+        let cookies = FakeCookieStore()
+        let vm = LinkDownloadViewModel(
+            registry: registry,
+            initialText: "https://www.youtube.com/watch?v=fast",
+            cookieStore: cookies
+        )
+        await vm.resolveCurrentLink()
+        check(vm.phase == .resolved, "66. Видеоссылка распознана до скачивания")
+        check(vm.mediaMetadata?.title == "Тестовое видео", "66a. Метаданные загружены")
+        check(vm.canDownload, "66b. Кнопка «Скачать» активна после метаданных")
+        check(vm.estimatedSizeText != nil, "66c. Размер/оценка показаны")
+        check(vm.mediaQualityOptions.contains(where: { $0.height == 1080 }),
+              "66d. Качества построены из реальных потоков")
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("verify9a-vm-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        vm.destinationDirectory = directory
+
+        check(vm.buildDownloadRequests().isEmpty == false, "67. Задание создаётся по подтверждению")
+        let requests = vm.buildDownloadRequests()
+        let request = requests.first
+        check(request?.engineID == .ytdlp && request?.providerID == .media, "67a. Движок yt-dlp и провайдер media")
+        check(request?.sourcePath == "https://www.youtube.com/watch?v=fast", "67b. Сохранена исходная страница")
+        check(request?.destinationURL.pathExtension == "mp4", "67c. Расширение по контейнеру")
+        check(request?.destinationURL.lastPathComponent.contains("(2)") == true,
+              "67d. Повторное подтверждение не перезаписывает файл")
+        if let metadataDict = request?.metadata {
+            check(metadataDict["media"] == "true" && metadataDict["mediaMode"] == "video",
+                  "68. Параметры формата сохранены в задании")
+            check(!metadataDict.values.contains(where: {
+                $0.contains("http://") || $0.contains("https://")
+                    || $0.lowercased().contains("googlevideo")
+                    || $0.lowercased().contains("cookie")
+                    || $0.contains("token")
+            }), "68a. В истории нет CDN-URL, cookies и токенов")
+        } else {
+            check(false, "68. Метаданные задания отсутствуют")
+        }
+
+        // Переключение на аудио не создаёт отдельного окна и обновляет параметры.
+        vm.mediaOptions.mode = .audio
+        vm.mediaOptions.audioFormat = .mp3
+        vm.mediaOptions.mp3Bitrate = 128
+        check(vm.mediaSelection?.expectedExtension == "mp3", "69. Переключение «Аудио» обновляет формат")
+        if let audioRequest = vm.buildDownloadRequests().first {
+            check(audioRequest.metadata["mediaMode"] == "audio"
+                  && audioRequest.metadata["mediaMp3Bitrate"] == "128",
+                  "69a. Аудиопараметры попадают в задание")
+            check(audioRequest.destinationURL.pathExtension == "mp3", "69b. Аудиофайл MP3")
+        } else {
+            check(false, "69a. Аудиозадание не создано")
+        }
+
+        // Недоступное качество: ошибка, без тихого снижения.
+        vm.mediaOptions.mode = .video
+        vm.selectQuality(4320)
+        check(vm.canDownload == false && vm.mediaSelectionError != nil,
+              "70. Недоступное качество блокирует скачивание")
+        check(vm.buildDownloadRequests().isEmpty, "70a. Нельзя скачать с ошибкой выбора")
+        vm.selectQuality(1080)
+
+        // Ошибка контейнера не показывается как доступная комбинация.
+        vm.selectContainer(.webm)
+        check(vm.mediaSelection != nil || vm.mediaSelectionError != nil,
+              "71. Недоступный контейнер либо исправлен, либо объяснён")
+
+        // Cookies: только по действию, отдельно для платформы.
+        let cookieFile = directory.appendingPathComponent("cookies.txt")
+        try? Data(("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n").utf8)
+            .write(to: cookieFile)
+        vm.importCookies(from: cookieFile)
+        check(cookies.values[.youtube] != nil, "72. Cookies сохранены для YouTube")
+        check(cookies.values[.tiktok] == nil, "72a. Cookies не передаются другим платформам")
+        vm.removeCookies()
+        check(cookies.values[.youtube] == nil, "72b. Cookies удаляются по действию")
+
+        // Повреждённый cookies-файл.
+        let badFile = directory.appendingPathComponent("bad.txt")
+        try? Data("not cookies".utf8).write(to: badFile)
+        vm.importCookies(from: badFile)
+        check(cookies.values[.youtube] == nil, "72c. Невалидный cookies-файл не сохраняется")
+
+        // Устаревший resolver не перетирает новый результат.
+        let slow = LinkDownloadViewModel(
+            registry: registry,
+            initialText: "https://www.youtube.com/watch?v=slow",
+            cookieStore: cookies
+        )
+        let slowTask = Task { await slow.resolveCurrentLink() }
+        try? await Task.sleep(for: .milliseconds(60))
+        slow.linkText = "https://www.youtube.com/watch?v=fast"
+        await slow.resolveCurrentLink()
+        await slowTask.value
+        check(slow.mediaMetadata?.title == "Тестовое видео",
+              "73. Устаревший результат resolver не подменяет новый")
+        check(slow.mediaMetadata?.webpageURL.absoluteString.contains("fast") == true,
+              "73a. Осталась актуальная ссылка")
+
+        // ⌘L/меню: существующий контракт AppModel.openLinkSheet проверяется
+        // отдельно verify-8; здесь — что окно не создаёт загрузку само.
+        let idle = LinkDownloadViewModel(registry: registry, cookieStore: cookies)
+        check(idle.buildDownloadRequests().isEmpty, "74. Без подтверждения заданий нет")
+    }
+
+    // MARK: - History
+
+    @MainActor
+    private static func verifyHistory(
+        _ check: @MainActor (Bool, String) -> Void,
+        fixtures: Fixtures
+    ) {
+        var options = MediaDownloadOptions()
+        options.videoQualityHeight = 1080
+        guard let selection = try? MediaFormatSelector.select(metadata: fixtures.landscape, options: options) else {
+            check(false, "75. История: выбор формата")
+            return
+        }
+        var metadata = YTDLPDownloadEngine.metadataDictionary(options: options)
+        metadata["platform"] = "youtube"
+
+        let request = DownloadRequest(
+            accountID: "media",
+            remoteName: "",
+            providerID: .media,
+            engineID: .ytdlp,
+            resourceType: .video,
+            sourcePath: "https://www.youtube.com/watch?v=test123",
+            name: "Тестовое видео",
+            isDirectory: false,
+            expectedSize: selection.estimatedSize,
+            destinationURL: URL(fileURLWithPath: "/tmp/Тестовое видео.mp4"),
+            allowOverwrite: false,
+            metadata: metadata
+        )
+        let job = DownloadJob(request: request)
+        check(job.engineID == .ytdlp, "75. Задание истории использует yt-dlp")
+        check(job.accountDisplayName == "Media", "75a. Отображается как медиа")
+
+        let retry = DownloadRequest(job: job)
+        check(retry.engineID == .ytdlp
+              && retry.sourcePath == request.sourcePath
+              && retry.metadata == request.metadata,
+              "75b. Повтор сохраняет ссылку, движок и параметры формата")
+        let restoredOptions = YTDLPDownloadEngine.options(from: metadata)
+        check(restoredOptions == options, "75c. Параметры задания декодируются для повтора")
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(job.persisted) else {
+            check(false, "76. История не закодирована")
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let persisted = try? decoder.decode(PersistedDownloadJob.self, from: data) {
+            let restored = DownloadJob(persisted: persisted)
+            check(restored.engineID == .ytdlp && restored.providerID == .media,
+                  "76. История переживает round-trip")
+            check(restored.metadata["mediaMode"] == "video", "76a. Параметры формата сохранены")
+            check(!restored.metadata.values.contains(where: { $0.contains("http") }),
+                  "76b. В истории нет временных URL")
+        } else {
+            check(false, "76. История не декодирована")
+        }
+
+        // Обратная совместимость: запись без engineID для медиа получает yt-dlp.
+        let legacyJSON = """
+        {"id":"\(UUID().uuidString)","accountID":"media","providerID":"media","sourcePath":"https://www.youtube.com/watch?v=x","name":"Old","isDirectory":false,"localPath":"/tmp/old.mp4","status":"completed"}
+        """
+        if let legacy = try? decoder.decode(PersistedDownloadJob.self, from: Data(legacyJSON.utf8)) {
+            check(legacy.engineID == .ytdlp, "77. Старая запись медиа получает yt-dlp fallback")
+        } else {
+            check(false, "77. Старая запись не декодирована")
+        }
+    }
+
+    // MARK: - Cloud initial load
+
+    @MainActor
+    private static func verifyCloudInitialLoad(_ check: @MainActor (Bool, String) -> Void) async {
+        let registry = ProviderRegistry(registerBuiltIns: false)
+        registry.register(provider: ProviderRegistry.dropboxProvider, resolver: nil)
+
+        let adapter = FakeStorageAdapter(providerID: .dropbox)
+        registry.registerBrowserAdapter(for: .dropbox) { adapter }
+
+        let connection = StorageConnection(
+            id: UUID(),
+            providerID: .dropbox,
+            displayName: "Новый Dropbox",
+            remoteName: "DBX_new",
+            type: .appAccount,
+            configurationIdentifier: "app:test",
+            createdAt: Date()
+        )
+
+        let browser = StorageBrowserViewModel(registry: registry)
+        browser.selectConnection(connection)
+        await browser.reloadAfterAccountChange()
+        check(adapter.listCalls == 1, "78. Новый аккаунт загружает корень сразу")
+        check(browser.items.map(\.name) == ["Файл 1"], "78a. Содержимое появилось без «Обновить»")
+        check(browser.loadedOnce && browser.errorMessage == nil, "78b. Состояние загрузки корректно")
+
+        // Первая попытка падает (гонка credential/сети) — одна авто-повторная.
+        let retryAdapter = FakeStorageAdapter(providerID: .dropbox)
+        retryAdapter.failuresRemaining = 1
+        let retryRegistry = ProviderRegistry(registerBuiltIns: false)
+        retryRegistry.register(provider: ProviderRegistry.dropboxProvider, resolver: nil)
+        retryRegistry.registerBrowserAdapter(for: .dropbox) { retryAdapter }
+        let retryBrowser = StorageBrowserViewModel(registry: retryRegistry)
+        retryBrowser.selectConnection(connection)
+        await retryBrowser.loadInitial()
+        check(retryAdapter.listCalls == 2, "79. Первоначальная ошибка повторяется автоматически")
+        check(!retryBrowser.items.isEmpty && retryBrowser.errorMessage == nil,
+              "79a. Повторная попытка показывает содержимое без ручного обновления")
+
+        // Повторный selectConnection того же id не отменяет in-flight загрузку.
+        let slowAdapter = FakeStorageAdapter(providerID: .dropbox)
+        slowAdapter.delayMilliseconds = 120
+        let slowRegistry = ProviderRegistry(registerBuiltIns: false)
+        slowRegistry.register(provider: ProviderRegistry.dropboxProvider, resolver: nil)
+        slowRegistry.registerBrowserAdapter(for: .dropbox) { slowAdapter }
+        let slowBrowser = StorageBrowserViewModel(registry: slowRegistry)
+        slowBrowser.selectConnection(connection)
+        let task = Task { await slowBrowser.loadInitial() }
+        try? await Task.sleep(for: .milliseconds(30))
+        slowBrowser.selectConnection(connection)
+        await task.value
+        check(!slowBrowser.items.isEmpty, "80. Повторный выбор того же аккаунта не теряет загрузку")
+
+        // Переподключение выбранного аккаунта: принудительное обновление.
+        adapter.phase = 2
+        await browser.reloadAfterAccountChange()
+        check(browser.items.map(\.name) == ["Файл 2"], "81. Переподключение обновляет содержимое")
+        check(browser.loadedOnce, "81a. Признак загрузки сохраняется")
+
+        // Невыбранный аккаунт инвалидируется без сетевого запроса.
+        let callsBefore = adapter.listCalls
+        browser.invalidateLoadedState()
+        check(adapter.listCalls == callsBefore, "82. Инвалидирование без запроса не грузит все аккаунты")
+        check(!browser.loadedOnce && browser.items.isEmpty, "82a. Следующее открытие загрузит свежие данные")
+    }
+
+    // MARK: - Components
+
+    @MainActor
+    private static func verifyComponents(_ check: @MainActor (Bool, String) -> Void) async {
+        let components: [(DependencyDescriptor, String, String)] = [
+            (DependencyCatalog.ytDlpDescriptor, "Vendor/Binaries/yt-dlp", "2026.11.23"),
+            (DependencyCatalog.ffmpegDescriptor, "Vendor/Binaries/ffmpeg", "ffmpeg version"),
+            (DependencyCatalog.ffprobeDescriptor, "Vendor/Binaries/ffprobe", "ffprobe version"),
+            (DependencyCatalog.quickJSDescriptor, "Vendor/Binaries/qjs", "QuickJS")
+        ]
+
+        for (descriptor, path, needle) in components {
+            let url = URL(fileURLWithPath: path)
+            let exists = FileManager.default.isExecutableFile(atPath: path)
+            check(exists, "\(descriptor.displayName): файл исполняется")
+            guard exists else { continue }
+
+            let hash = await DependencyManager.sha256Hex(ofFileAt: url)
+            check(hash == descriptor.bundledSHA256,
+                        "\(descriptor.displayName): SHA-256 совпал с каталогом")
+
+            let architectures = MachOArchitecture.architectures(ofFileAt: url)
+            check(architectures.contains("arm64"),
+                        "\(descriptor.displayName): содержит arm64 (\(architectures.joined(separator: ",")))")
+
+            do {
+                let result = try await ProcessRunner.shared.run(
+                    executableURL: url,
+                    arguments: descriptor.versionArguments,
+                    timeout: 30,
+                    environment: [
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": FileManager.default.temporaryDirectory.path
+                    ]
+                )
+                check(result.exitCode == 0, "\(descriptor.displayName): запуск без Homebrew")
+                let text = result.stdoutText + result.stderrText
+                check(text.lowercased().contains(needle.lowercased()),
+                            "\(descriptor.displayName): версия/подпись в выводе")
+                if descriptor.id == .ytDlp {
+                    check(result.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines) == "2026.11.23",
+                                "yt-dlp: версия 2026.11.23")
+                }
+            } catch {
+                check(false, "\(descriptor.displayName): не запустился (\(error))")
+            }
+
+            if descriptor.id != .ffprobe {
+                do {
+                    let linked = try await ProcessRunner.shared.run(
+                        executableURL: URL(fileURLWithPath: "/usr/bin/otool"),
+                        arguments: ["-L", path],
+                        timeout: 20
+                    )
+                    check(!linked.stdoutText.contains("/opt/homebrew"),
+                                "\(descriptor.displayName): нет ссылок на Homebrew")
+                } catch {
+                    // otool недоступен — не считаем это ошибкой компонента.
+                }
+            }
+        }
+
+        check(DependencyCatalog.bundled.count >= 6, "Каталог содержит все шесть компонентов")
+        check(DownloadEngineKind.ytdlp.title.contains("yt-dlp"), "Движок yt-dlp зарегистрирован в модели")
+        check(YTDLPService.metadataOutputLimit <= 32 * 1024 * 1024,
+              "Ограничение вывода метаданных задано")
+        check(YTDLPService.downloadOutputLimit <= 64 * 1024 * 1024,
+              "Ограничение вывода скачивания задано")
+    }
+}
+
+// MARK: - Test doubles
+
+private func childPIDs(of pid: pid_t) -> [pid_t] {
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+    var size = 0
+    guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return [] }
+    size += 32 * MemoryLayout<kinfo_proc>.size
+    var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.size)
+    guard sysctl(&mib, 4, &processes, &size, nil, 0) == 0 else { return [] }
+    let count = min(size / MemoryLayout<kinfo_proc>.size, processes.count)
+    return processes.prefix(count).filter { $0.kp_eproc.e_ppid == pid }.map { $0.kp_proc.p_pid }
+}
+
+private struct StubMetadataService: MediaMetadataProviding {
+    let metadata: MediaMetadata
+    func metadata(for url: URL, platform: MediaPlatform) async throws -> MediaMetadata {
+        metadata
+    }
+}
+
+private struct FakeMediaResolver: LinkResolver {
+    let providerID: ProviderID = .media
+    let make: @Sendable (URL) -> MediaMetadata
+
+    init(make: @escaping @Sendable (URL) -> MediaMetadata) {
+        self.make = make
+    }
+
+    func canResolve(_ url: URL) -> Bool {
+        MediaPlatform.detect(from: url) != nil
+    }
+
+    func normalize(_ url: URL) throws -> URL { url }
+
+    func resolve(_ url: URL) async throws -> ResolvedLink {
+        if url.absoluteString.contains("slow") {
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        let metadata = make(url)
+        let selection = try? MediaFormatSelector.select(
+            metadata: metadata,
+            options: MediaDownloadOptions()
+        )
+        return ResolvedLink(
+            providerID: .media,
+            originalURL: url,
+            normalizedURL: url,
+            resourceType: .video,
+            name: metadata.title,
+            size: selection?.estimatedSize,
+            metadata: ["media": "true", "platform": metadata.platform.rawValue],
+            availableActions: [.download],
+            payload: ["kind": "media"],
+            mediaMetadata: metadata
+        )
+    }
+}
+
+private final class FakeCookieStore: MediaCookieStoreProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var values: [MediaPlatform: String] = [:]
+
+    func hasCookies(for platform: MediaPlatform) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return values[platform]?.isEmpty == false
+    }
+
+    func save(cookies: String, for platform: MediaPlatform) throws {
+        _ = try MediaCookieStore.validate(cookies)
+        lock.lock(); values[platform] = cookies; lock.unlock()
+    }
+
+    func delete(for platform: MediaPlatform) throws {
+        lock.lock(); values.removeValue(forKey: platform); lock.unlock()
+    }
+}
+
+@MainActor
+private final class FakeStorageAdapter: StorageBrowserAdapter {
+    let providerID: ProviderID
+    private(set) var listCalls = 0
+    var failuresRemaining = 0
+    var delayMilliseconds = 0
+    var phase = 1
+
+    init(providerID: ProviderID) {
+        self.providerID = providerID
+    }
+
+    func list(connection: StorageConnection, path: String) async throws -> [StorageItem] {
+        listCalls += 1
+        if delayMilliseconds > 0 {
+            try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+        }
+        if failuresRemaining > 0 {
+            failuresRemaining -= 1
+            throw TestError.transient
+        }
+        let name = "Файл \(phase)"
+        return [
+            StorageItem(
+                id: "\(connection.id.uuidString):\(name)",
+                name: name,
+                path: name,
+                parentPath: path,
+                type: .file,
+                size: 1024,
+                modified: nil,
+                providerID: providerID,
+                connectionID: connection.id,
+                accountID: connection.configurationIdentifier,
+                remoteName: connection.remoteName ?? ""
+            )
+        ]
+    }
+
+    private enum TestError: Error {
+        case transient
+    }
+}

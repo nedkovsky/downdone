@@ -1,0 +1,71 @@
+# Hardened systemd service unit template for DownDone Signaling Server (EXAMPLE ONLY)
+# Install path assumption: /srv/denbych/downdone/
+# Copy to /etc/systemd/system/downdone-signaling.service, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now downdone-signaling.service
+
+[Unit]
+Description=DownDone P2P WebRTC Signaling & One-Time Session Server
+Documentation=https://downdone.denbych.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /srv/denbych/downdone/src/index.mjs
+WorkingDirectory=/srv/denbych/downdone
+
+# Bind strictly to localhost behind Nginx reverse proxy
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=192
+Environment=HOST=127.0.0.1
+Environment=PORT=8780
+Environment=TRUST_PROXY=true
+Environment=IDLE_TTL_MS=86400000
+Environment=RESUME_WINDOW_MS=21600000
+Environment=MAX_LIFETIME_MS=172800000
+Environment=MAX_SESSIONS=1000
+Environment=MAX_MESSAGE_BYTES=16384
+# Optional STUN-only ICE servers passed in AUTH_OK (comma-separated, turn:/turns: strictly forbidden)
+# Environment=STUN_URLS=stun:downdone.denbych.com:3478
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# Sandboxing & privilege minimization
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+UMask=0077
+# Note: V8 JIT requires W+X memory pages; keep MemoryDenyWriteExecute=no for Node.js
+MemoryDenyWriteExecute=no
+
+# Resource limits
+LimitNOFILE=4096
+MemoryMax=256M
+TasksMax=64
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=downdone-signaling
+
+[Install]
+WantedBy=multi-user.target

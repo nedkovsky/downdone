@@ -1,0 +1,1062 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		BC0000000000000000000001 /* DownDoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000001 /* DownDoneApp.swift */; };
+		BC0000000000000000000002 /* RemoteFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000002 /* RemoteFile.swift */; };
+		BC0000000000000000000003 /* RemoteConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000003 /* RemoteConnection.swift */; };
+		BC0000000000000000000004 /* SidebarDestination.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000004 /* SidebarDestination.swift */; };
+		BC0000000000000000000005 /* RcloneLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000005 /* RcloneLocator.swift */; };
+		BC0000000000000000000006 /* ProcessRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000006 /* ProcessRunner.swift */; };
+		BC0000000000000000000007 /* RcloneService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000007 /* RcloneService.swift */; };
+		BC0000000000000000000008 /* RcloneError.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000008 /* RcloneError.swift */; };
+		BC0000000000000000000009 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000009 /* AppModel.swift */; };
+		BC000000000000000000000A /* MyDiskViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000000A /* MyDiskViewModel.swift */; };
+		BC000000000000000000000B /* ConnectionsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000000B /* ConnectionsViewModel.swift */; };
+		BC000000000000000000000C /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000000C /* ContentView.swift */; };
+		BC000000000000000000000D /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000000D /* SidebarView.swift */; };
+		BC000000000000000000000E /* MyDiskView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000000E /* MyDiskView.swift */; };
+		BC000000000000000000000F /* ConnectionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000000F /* ConnectionsView.swift */; };
+		BC0000000000000000000010 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000010 /* Components.swift */; };
+		BC0000000000000000000011 /* Formatters.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000011 /* Formatters.swift */; };
+		BC0000000000000000000012 /* DownloadJob.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000012 /* DownloadJob.swift */; };
+		BC0000000000000000000013 /* DownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000013 /* DownloadManager.swift */; };
+		BC0000000000000000000014 /* SleepPreventer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000014 /* SleepPreventer.swift */; };
+		BC0000000000000000000015 /* DownloadsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000015 /* DownloadsView.swift */; };
+		BC0000000000000000000016 /* RcloneRCClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000016 /* RcloneRCClient.swift */; };
+		BC0000000000000000000017 /* Account.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000017 /* Account.swift */; };
+		BC0000000000000000000018 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000018 /* KeychainStore.swift */; };
+		BC0000000000000000000019 /* AppAccountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000019 /* AppAccountStore.swift */; };
+		BC000000000000000000001A /* SecureRcloneConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000001A /* SecureRcloneConfig.swift */; };
+		BC000000000000000000001B /* AccountManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000001B /* AccountManager.swift */; };
+		BC000000000000000000001C /* DownloadHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000001C /* DownloadHistoryStore.swift */; };
+		BC000000000000000000001D /* SecureFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000001D /* SecureFiles.swift */; };
+		BC000000000000000000001E /* AddAccountViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000001E /* AddAccountViewModel.swift */; };
+		BC000000000000000000001F /* AddAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000001F /* AddAccountView.swift */; };
+		BC0000000000000000000020 /* PublicResource.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000020 /* PublicResource.swift */; };
+		BC0000000000000000000021 /* PublicURLPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000021 /* PublicURLPolicy.swift */; };
+		BC0000000000000000000022 /* YandexPublicAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000022 /* YandexPublicAPI.swift */; };
+		BC0000000000000000000023 /* PublicDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000023 /* PublicDownloadEngine.swift */; };
+		BC0000000000000000000024 /* PublicLinkViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000024 /* PublicLinkViewModel.swift */; };
+		BC0000000000000000000025 /* PublicLinkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000025 /* PublicLinkView.swift */; };
+		BC0000000000000000000026 /* RcloneRuntimeSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000026 /* RcloneRuntimeSession.swift */; };
+		BC0000000000000000000027 /* Provider.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000027 /* Provider.swift */; };
+		BC0000000000000000000028 /* StorageConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000028 /* StorageConnection.swift */; };
+		BC0000000000000000000029 /* StorageItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000029 /* StorageItem.swift */; };
+		BC000000000000000000002A /* ResolvedLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000002A /* ResolvedLink.swift */; };
+		BC000000000000000000002B /* DownloadEngineKind.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000002B /* DownloadEngineKind.swift */; };
+		BC000000000000000000002C /* LinkResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000002C /* LinkResolver.swift */; };
+		BC000000000000000000002D /* YandexLinkResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000002D /* YandexLinkResolver.swift */; };
+		BC000000000000000000002E /* StorageBrowserAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000002E /* StorageBrowserAdapter.swift */; };
+		BC000000000000000000002F /* ProviderRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000002F /* ProviderRegistry.swift */; };
+		BC0000000000000000000030 /* DownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000030 /* DownloadEngine.swift */; };
+		BC0000000000000000000031 /* RcloneDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000031 /* RcloneDownloadEngine.swift */; };
+		BC0000000000000000000032 /* PublicDownloadEngineAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000032 /* PublicDownloadEngineAdapter.swift */; };
+		BC0000000000000000000033 /* AddStorageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000033 /* AddStorageView.swift */; };
+		BC0000000000000000000034 /* HTTPURLPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000034 /* HTTPURLPolicy.swift */; };
+		BC0000000000000000000035 /* HTTPProbeClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000035 /* HTTPProbeClient.swift */; };
+		BC0000000000000000000036 /* HTTPResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000036 /* HTTPResolver.swift */; };
+		BC0000000000000000000037 /* BrowserDownloadResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000037 /* BrowserDownloadResolver.swift */; };
+		BC0000000000000000000038 /* Aria2Locator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000038 /* Aria2Locator.swift */; };
+		BC0000000000000000000039 /* Aria2RPCClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000039 /* Aria2RPCClient.swift */; };
+		BC000000000000000000003A /* Aria2DownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000003A /* Aria2DownloadEngine.swift */; };
+		BC000000000000000000003B /* Aria2SafeProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000003B /* Aria2SafeProxy.swift */; };
+		BC000000000000000000003C /* WebKitDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000003C /* WebKitDownloadEngine.swift */; };
+		BC000000000000000000003D /* BrowserSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000003D /* BrowserSessionManager.swift */; };
+		BC000000000000000000003E /* BrowserDownloadViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000003E /* BrowserDownloadViewModel.swift */; };
+		BC000000000000000000003F /* BrowserDownloadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000003F /* BrowserDownloadView.swift */; };
+		BC0000000000000000000041 /* DependencyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000041 /* DependencyManager.swift */; };
+		BC0000000000000000000042 /* DependencyCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000042 /* DependencyCatalog.swift */; };
+		BC0000000000000000000043 /* MachOArchitecture.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000043 /* MachOArchitecture.swift */; };
+		BC0000000000000000000044 /* ComponentsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000044 /* ComponentsSection.swift */; };
+		BC0000000000000000000045 /* ApplicationPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000045 /* ApplicationPaths.swift */; };
+		BC0000000000000000000046 /* SecretStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000046 /* SecretStore.swift */; };
+		BC0000000000000000000047 /* ProcessRunning.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000047 /* ProcessRunning.swift */; };
+		BC0000000000000000000048 /* SleepProtection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000048 /* SleepProtection.swift */; };
+		BC0000000000000000000049 /* BrowserSessionProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000049 /* BrowserSessionProvider.swift */; };
+		BC000000000000000000004A /* DependencyLocating.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000004A /* DependencyLocating.swift */; };
+		BC000000000000000000005B /* CloudProviderProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000005B /* CloudProviderProfiles.swift */; };
+		BC000000000000000000005C /* CloudOAuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000005C /* CloudOAuthService.swift */; };
+		BC000000000000000000005D /* RcloneRemoteConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000005D /* RcloneRemoteConfig.swift */; };
+		BC000000000000000000005E /* AddCloudAccountViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000005E /* AddCloudAccountViewModel.swift */; };
+		BC000000000000000000005F /* AddCloudAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000005F /* AddCloudAccountView.swift */; };
+		BC0000000000000000000060 /* CloudCredentialCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000060 /* CloudCredentialCoordinator.swift */; };
+		BC0000000000000000000061 /* CloudPublicResolvers.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000061 /* CloudPublicResolvers.swift */; };
+		BC0000000000000000000062 /* CloudPublicDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000062 /* CloudPublicDownloadEngine.swift */; };
+		BC0000000000000000000063 /* OneDriveDriveInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000063 /* OneDriveDriveInfo.swift */; };
+		BC0000000000000000000064 /* LinkClipboardExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000064 /* LinkClipboardExtractor.swift */; };
+		BC0000000000000000000065 /* LinkDownloadViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000065 /* LinkDownloadViewModel.swift */; };
+		BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000066 /* LinkDownloadSheet.swift */; };
+		BC0000000000000000000051 /* rclone in Copy Helpers */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000001 /* rclone */; };
+		BC0000000000000000000052 /* aria2c in Copy Helpers */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000002 /* aria2c */; };
+		BC0000000000000000000053 /* libssl.4.dylib in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000003 /* libssl.4.dylib */; };
+		BC0000000000000000000054 /* libcrypto.4.dylib in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000004 /* libcrypto.4.dylib */; };
+		BC0000000000000000000055 /* libssh2.1.dylib in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000005 /* libssh2.1.dylib */; };
+		BC0000000000000000000056 /* libcares.2.dylib in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000006 /* libcares.2.dylib */; };
+		BC0000000000000000000057 /* libsqlite3.dylib in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000007 /* libsqlite3.dylib */; };
+		BC0000000000000000000058 /* libintl.8.dylib in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000008 /* libintl.8.dylib */; };
+		BC0000000000000000000090 /* MediaMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000090 /* MediaMetadata.swift */; };
+		BC00000000000000000000AD /* TorrentControlFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000AD /* TorrentControlFile.swift */; };
+		BC00000000000000000000AC /* TorrentSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000AC /* TorrentSettingsSection.swift */; };
+		BC00000000000000000000AB /* TorrentSelectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000AB /* TorrentSelectionView.swift */; };
+		BC00000000000000000000A1 /* TorrentMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A1 /* TorrentMetadata.swift */; };
+		BC00000000000000000000A2 /* TorrentBencode.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A2 /* TorrentBencode.swift */; };
+		BC00000000000000000000A3 /* TorrentPathPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A3 /* TorrentPathPolicy.swift */; };
+		BC00000000000000000000A4 /* TorrentMagnet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A4 /* TorrentMagnet.swift */; };
+		BC00000000000000000000A5 /* TorrentMetadataParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A5 /* TorrentMetadataParser.swift */; };
+		BC00000000000000000000A6 /* TorrentMetadataService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A6 /* TorrentMetadataService.swift */; };
+		BC00000000000000000000A7 /* TorrentSessionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A7 /* TorrentSessionStore.swift */; };
+		BC00000000000000000000A8 /* TorrentPorts.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A8 /* TorrentPorts.swift */; };
+		BC00000000000000000000A9 /* TorrentSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A9 /* TorrentSettings.swift */; };
+		BC00000000000000000000AA /* TorrentDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000AA /* TorrentDownloadEngine.swift */; };
+		BC00000000000000000000C1 /* TorrentCreator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C1 /* TorrentCreator.swift */; };
+		BC00000000000000000000C2 /* TorrentShareSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C2 /* TorrentShareSessionManager.swift */; };
+		BC0000000000000000000091 /* MediaMetadataParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000091 /* MediaMetadataParser.swift */; };
+		BC0000000000000000000092 /* YTDLPService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000092 /* YTDLPService.swift */; };
+		BC0000000000000000000093 /* MediaCookieStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000093 /* MediaCookieStore.swift */; };
+		BC0000000000000000000094 /* MediaLinkResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000094 /* MediaLinkResolver.swift */; };
+		BC0000000000000000000095 /* YTDLPDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000095 /* YTDLPDownloadEngine.swift */; };
+		BC0000000000000000000096 /* MediaComponentUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000096 /* MediaComponentUpdater.swift */; };
+		BC00000000000000000000B0 /* P2PShareModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B0 /* P2PShareModels.swift */; };
+		BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B1 /* P2PCryptoProtocol.swift */; };
+		BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B2 /* P2PFileManifest.swift */; };
+		BC00000000000000000000B3 /* P2PTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B3 /* P2PTransport.swift */; };
+		BC00000000000000000000B4 /* P2PLibDataChannelTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B4 /* P2PLibDataChannelTransport.swift */; };
+		BC00000000000000000000B5 /* P2PSignalingClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B5 /* P2PSignalingClient.swift */; };
+		BC00000000000000000000B6 /* P2PTransferCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B6 /* P2PTransferCore.swift */; };
+		BC00000000000000000000B7 /* P2PShareSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B7 /* P2PShareSessionManager.swift */; };
+		BC00000000000000000000B8 /* P2PShareLinkResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B8 /* P2PShareLinkResolver.swift */; };
+		BC00000000000000000000B9 /* P2PDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B9 /* P2PDownloadEngine.swift */; };
+		BC00000000000000000000BA /* ShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BA /* ShareView.swift */; };
+		BC00000000000000000000C3 /* BentoNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C3 /* BentoNavigation.swift */; };
+		BC00000000000000000000C4 /* BentoTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C4 /* BentoTheme.swift */; };
+		BC00000000000000000000C5 /* BentoHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C5 /* BentoHomeView.swift */; };
+		BC00000000000000000000C6 /* AllStoragesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C6 /* AllStoragesView.swift */; };
+		BC00000000000000000000C7 /* AppUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C7 /* AppUpdater.swift */; };
+		BC00000000000000000000C9 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C9 /* Localization.swift */; };
+		BC00000000000000000000C8 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000021 /* Sparkle */; };
+		BC00000000000000000000BB /* OpenSSL.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000010 /* OpenSSL.framework */; };
+		BC00000000000000000000BC /* OpenSSL.framework in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000010 /* OpenSSL.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		BC00000000000000000000BE /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BE /* AppIcon.icns */; };
+		BC00000000000000000000BF /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BF /* Localizable.xcstrings */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		FB0000000000000000000001 /* DownDoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownDoneApp.swift; sourceTree = "<group>"; };
+		FB0000000000000000000002 /* RemoteFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteFile.swift; sourceTree = "<group>"; };
+		FB0000000000000000000003 /* RemoteConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteConnection.swift; sourceTree = "<group>"; };
+		FB0000000000000000000004 /* SidebarDestination.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarDestination.swift; sourceTree = "<group>"; };
+		FB0000000000000000000005 /* RcloneLocator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcloneLocator.swift; sourceTree = "<group>"; };
+		FB0000000000000000000006 /* ProcessRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessRunner.swift; sourceTree = "<group>"; };
+		FB0000000000000000000007 /* RcloneService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcloneService.swift; sourceTree = "<group>"; };
+		FB0000000000000000000008 /* RcloneError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcloneError.swift; sourceTree = "<group>"; };
+		FB0000000000000000000009 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		FB000000000000000000000A /* MyDiskViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyDiskViewModel.swift; sourceTree = "<group>"; };
+		FB000000000000000000000B /* ConnectionsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionsViewModel.swift; sourceTree = "<group>"; };
+		FB000000000000000000000C /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		FB000000000000000000000D /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
+		FB000000000000000000000E /* MyDiskView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyDiskView.swift; sourceTree = "<group>"; };
+		FB000000000000000000000F /* ConnectionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionsView.swift; sourceTree = "<group>"; };
+		FB0000000000000000000010 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		FB0000000000000000000011 /* Formatters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Formatters.swift; sourceTree = "<group>"; };
+		FB0000000000000000000012 /* DownloadJob.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadJob.swift; sourceTree = "<group>"; };
+		FB0000000000000000000013 /* DownloadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadManager.swift; sourceTree = "<group>"; };
+		FB0000000000000000000014 /* SleepPreventer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SleepPreventer.swift; sourceTree = "<group>"; };
+		FB0000000000000000000015 /* DownloadsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsView.swift; sourceTree = "<group>"; };
+		FB0000000000000000000016 /* RcloneRCClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcloneRCClient.swift; sourceTree = "<group>"; };
+		FB0000000000000000000017 /* Account.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Account.swift; sourceTree = "<group>"; };
+		FB0000000000000000000018 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		FB0000000000000000000019 /* AppAccountStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAccountStore.swift; sourceTree = "<group>"; };
+		FB000000000000000000001A /* SecureRcloneConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureRcloneConfig.swift; sourceTree = "<group>"; };
+		FB000000000000000000001B /* AccountManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountManager.swift; sourceTree = "<group>"; };
+		FB000000000000000000001C /* DownloadHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadHistoryStore.swift; sourceTree = "<group>"; };
+		FB000000000000000000001D /* SecureFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureFiles.swift; sourceTree = "<group>"; };
+		FB000000000000000000001E /* AddAccountViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddAccountViewModel.swift; sourceTree = "<group>"; };
+		FB000000000000000000001F /* AddAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddAccountView.swift; sourceTree = "<group>"; };
+		FB0000000000000000000020 /* PublicResource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicResource.swift; sourceTree = "<group>"; };
+		FB0000000000000000000021 /* PublicURLPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicURLPolicy.swift; sourceTree = "<group>"; };
+		FB0000000000000000000022 /* YandexPublicAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YandexPublicAPI.swift; sourceTree = "<group>"; };
+		FB0000000000000000000023 /* PublicDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicDownloadEngine.swift; sourceTree = "<group>"; };
+		FB0000000000000000000024 /* PublicLinkViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicLinkViewModel.swift; sourceTree = "<group>"; };
+		FB0000000000000000000025 /* PublicLinkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicLinkView.swift; sourceTree = "<group>"; };
+		FB0000000000000000000026 /* RcloneRuntimeSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcloneRuntimeSession.swift; sourceTree = "<group>"; };
+		FB0000000000000000000027 /* Provider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Provider.swift; sourceTree = "<group>"; };
+		FB0000000000000000000028 /* StorageConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageConnection.swift; sourceTree = "<group>"; };
+		FB0000000000000000000029 /* StorageItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageItem.swift; sourceTree = "<group>"; };
+		FB000000000000000000002A /* ResolvedLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResolvedLink.swift; sourceTree = "<group>"; };
+		FB000000000000000000002B /* DownloadEngineKind.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadEngineKind.swift; sourceTree = "<group>"; };
+		FB000000000000000000002C /* LinkResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkResolver.swift; sourceTree = "<group>"; };
+		FB000000000000000000002D /* YandexLinkResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YandexLinkResolver.swift; sourceTree = "<group>"; };
+		FB000000000000000000002E /* StorageBrowserAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageBrowserAdapter.swift; sourceTree = "<group>"; };
+		FB000000000000000000002F /* ProviderRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderRegistry.swift; sourceTree = "<group>"; };
+		FB0000000000000000000030 /* DownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadEngine.swift; sourceTree = "<group>"; };
+		FB0000000000000000000031 /* RcloneDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcloneDownloadEngine.swift; sourceTree = "<group>"; };
+		FB0000000000000000000032 /* PublicDownloadEngineAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicDownloadEngineAdapter.swift; sourceTree = "<group>"; };
+		FB0000000000000000000033 /* AddStorageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddStorageView.swift; sourceTree = "<group>"; };
+		FB0000000000000000000034 /* HTTPURLPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTPURLPolicy.swift; sourceTree = "<group>"; };
+		FB0000000000000000000035 /* HTTPProbeClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTPProbeClient.swift; sourceTree = "<group>"; };
+		FB0000000000000000000036 /* HTTPResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTPResolver.swift; sourceTree = "<group>"; };
+		FB0000000000000000000037 /* BrowserDownloadResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserDownloadResolver.swift; sourceTree = "<group>"; };
+		FB0000000000000000000038 /* Aria2Locator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Aria2Locator.swift; sourceTree = "<group>"; };
+		FB0000000000000000000039 /* Aria2RPCClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Aria2RPCClient.swift; sourceTree = "<group>"; };
+		FB000000000000000000003A /* Aria2DownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Aria2DownloadEngine.swift; sourceTree = "<group>"; };
+		FB000000000000000000003B /* Aria2SafeProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Aria2SafeProxy.swift; sourceTree = "<group>"; };
+		FB000000000000000000003C /* WebKitDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebKitDownloadEngine.swift; sourceTree = "<group>"; };
+		FB000000000000000000003D /* BrowserSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserSessionManager.swift; sourceTree = "<group>"; };
+		FB000000000000000000003E /* BrowserDownloadViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserDownloadViewModel.swift; sourceTree = "<group>"; };
+		FB000000000000000000003F /* BrowserDownloadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserDownloadView.swift; sourceTree = "<group>"; };
+		FB0000000000000000000041 /* DependencyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DependencyManager.swift; sourceTree = "<group>"; };
+		FB0000000000000000000042 /* DependencyCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DependencyCatalog.swift; sourceTree = "<group>"; };
+		FB0000000000000000000043 /* MachOArchitecture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachOArchitecture.swift; sourceTree = "<group>"; };
+		FB0000000000000000000044 /* ComponentsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComponentsSection.swift; sourceTree = "<group>"; };
+		FB0000000000000000000045 /* ApplicationPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApplicationPaths.swift; sourceTree = "<group>"; };
+		FB0000000000000000000046 /* SecretStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretStore.swift; sourceTree = "<group>"; };
+		FB0000000000000000000047 /* ProcessRunning.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessRunning.swift; sourceTree = "<group>"; };
+		FB0000000000000000000048 /* SleepProtection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SleepProtection.swift; sourceTree = "<group>"; };
+		FB0000000000000000000049 /* BrowserSessionProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserSessionProvider.swift; sourceTree = "<group>"; };
+		FB000000000000000000004A /* DependencyLocating.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DependencyLocating.swift; sourceTree = "<group>"; };
+		FB000000000000000000005B /* CloudProviderProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudProviderProfiles.swift; sourceTree = "<group>"; };
+		FB000000000000000000005C /* CloudOAuthService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudOAuthService.swift; sourceTree = "<group>"; };
+		FB000000000000000000005D /* RcloneRemoteConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RcloneRemoteConfig.swift; sourceTree = "<group>"; };
+		FB000000000000000000005E /* AddCloudAccountViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddCloudAccountViewModel.swift; sourceTree = "<group>"; };
+		FB000000000000000000005F /* AddCloudAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddCloudAccountView.swift; sourceTree = "<group>"; };
+		FB0000000000000000000060 /* CloudCredentialCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudCredentialCoordinator.swift; sourceTree = "<group>"; };
+		FB0000000000000000000061 /* CloudPublicResolvers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPublicResolvers.swift; sourceTree = "<group>"; };
+		FB0000000000000000000062 /* CloudPublicDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPublicDownloadEngine.swift; sourceTree = "<group>"; };
+		FB0000000000000000000063 /* OneDriveDriveInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OneDriveDriveInfo.swift; sourceTree = "<group>"; };
+		FB0000000000000000000064 /* LinkClipboardExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkClipboardExtractor.swift; sourceTree = "<group>"; };
+		FB0000000000000000000065 /* LinkDownloadViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkDownloadViewModel.swift; sourceTree = "<group>"; };
+		FB0000000000000000000066 /* LinkDownloadSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkDownloadSheet.swift; sourceTree = "<group>"; };
+		VB0000000000000000000001 /* rclone */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = rclone; sourceTree = "<group>"; };
+		VB0000000000000000000002 /* aria2c */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = aria2c; sourceTree = "<group>"; };
+		VB0000000000000000000003 /* libssl.4.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libssl.4.dylib; sourceTree = "<group>"; };
+		VB0000000000000000000004 /* libcrypto.4.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libcrypto.4.dylib; sourceTree = "<group>"; };
+		VB0000000000000000000005 /* libssh2.1.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libssh2.1.dylib; sourceTree = "<group>"; };
+		VB0000000000000000000006 /* libcares.2.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libcares.2.dylib; sourceTree = "<group>"; };
+		VB0000000000000000000007 /* libsqlite3.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libsqlite3.dylib; sourceTree = "<group>"; };
+		VB0000000000000000000008 /* libintl.8.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libintl.8.dylib; sourceTree = "<group>"; };
+		AA000000000000000000001B /* DownDone.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DownDone.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		FB0000000000000000000090 /* MediaMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaMetadata.swift; sourceTree = "<group>"; };
+		FB00000000000000000000AD /* TorrentControlFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentControlFile.swift; sourceTree = "<group>"; };
+		FB00000000000000000000AC /* TorrentSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentSettingsSection.swift; sourceTree = "<group>"; };
+		FB00000000000000000000AB /* TorrentSelectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentSelectionView.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A1 /* TorrentMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentMetadata.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A2 /* TorrentBencode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentBencode.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A3 /* TorrentPathPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentPathPolicy.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A4 /* TorrentMagnet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentMagnet.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A5 /* TorrentMetadataParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentMetadataParser.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A6 /* TorrentMetadataService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentMetadataService.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A7 /* TorrentSessionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentSessionStore.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A8 /* TorrentPorts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentPorts.swift; sourceTree = "<group>"; };
+		FB00000000000000000000A9 /* TorrentSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentSettings.swift; sourceTree = "<group>"; };
+		FB00000000000000000000AA /* TorrentDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentDownloadEngine.swift; sourceTree = "<group>"; };
+		FB00000000000000000000C1 /* TorrentCreator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentCreator.swift; sourceTree = "<group>"; };
+		FB00000000000000000000C2 /* TorrentShareSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentShareSessionManager.swift; sourceTree = "<group>"; };
+		FB0000000000000000000091 /* MediaMetadataParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaMetadataParser.swift; sourceTree = "<group>"; };
+		FB0000000000000000000092 /* YTDLPService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YTDLPService.swift; sourceTree = "<group>"; };
+		FB0000000000000000000093 /* MediaCookieStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaCookieStore.swift; sourceTree = "<group>"; };
+		FB0000000000000000000094 /* MediaLinkResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaLinkResolver.swift; sourceTree = "<group>"; };
+		FB0000000000000000000095 /* YTDLPDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YTDLPDownloadEngine.swift; sourceTree = "<group>"; };
+		FB0000000000000000000096 /* MediaComponentUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaComponentUpdater.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B0 /* P2PShareModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PShareModels.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B1 /* P2PCryptoProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PCryptoProtocol.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B2 /* P2PFileManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PFileManifest.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B3 /* P2PTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PTransport.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B4 /* P2PLibDataChannelTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PLibDataChannelTransport.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B5 /* P2PSignalingClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PSignalingClient.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B6 /* P2PTransferCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PTransferCore.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B7 /* P2PShareSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PShareSessionManager.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B8 /* P2PShareLinkResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PShareLinkResolver.swift; sourceTree = "<group>"; };
+		FB00000000000000000000B9 /* P2PDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PDownloadEngine.swift; sourceTree = "<group>"; };
+		FB00000000000000000000BA /* ShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareView.swift; sourceTree = "<group>"; };
+		FB00000000000000000000C3 /* BentoNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoNavigation.swift; sourceTree = "<group>"; };
+		FB00000000000000000000C4 /* BentoTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoTheme.swift; sourceTree = "<group>"; };
+		FB00000000000000000000C5 /* BentoHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoHomeView.swift; sourceTree = "<group>"; };
+		FB00000000000000000000C6 /* AllStoragesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AllStoragesView.swift; sourceTree = "<group>"; };
+		FB00000000000000000000C7 /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
+		FB00000000000000000000C9 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
+		FB00000000000000000000BD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		FB00000000000000000000BE /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
+		FB00000000000000000000BF /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		VB0000000000000000000010 /* OpenSSL.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; path = OpenSSL.framework; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AA0000000000000000000017 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BC00000000000000000000BB /* OpenSSL.framework in Frameworks */,
+				BC00000000000000000000C8 /* Sparkle in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA0000000000000000000004 = {
+			isa = PBXGroup;
+			children = (
+				AA0000000000000000000006 /* DownDone */,
+				AA0000000000000000000005 /* Products */,
+				AA000000000000000000000D /* Vendor */,
+			);
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000005 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AA000000000000000000001B /* DownDone.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000006 /* DownDone */ = {
+			isa = PBXGroup;
+			children = (
+				FB0000000000000000000001 /* DownDoneApp.swift */,
+				FB00000000000000000000BD /* Info.plist */,
+				AA0000000000000000000007 /* Models */,
+				AA0000000000000000000008 /* Services */,
+				AA0000000000000000000009 /* ViewModels */,
+				AA000000000000000000000A /* Views */,
+				AA000000000000000000000B /* Utilities */,
+				AA000000000000000000001F /* Resources */,
+			);
+			path = DownDone;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000001F /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				FB00000000000000000000BE /* AppIcon.icns */,
+				FB00000000000000000000BF /* Localizable.xcstrings */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000000C /* Platform */ = {
+			isa = PBXGroup;
+			children = (
+				FB0000000000000000000045 /* ApplicationPaths.swift */,
+				FB0000000000000000000046 /* SecretStore.swift */,
+				FB0000000000000000000047 /* ProcessRunning.swift */,
+				FB0000000000000000000048 /* SleepProtection.swift */,
+				FB0000000000000000000049 /* BrowserSessionProvider.swift */,
+				FB000000000000000000004A /* DependencyLocating.swift */,
+			);
+			path = Platform;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000000D /* Vendor */ = {
+			isa = PBXGroup;
+			children = (
+				AA000000000000000000000E /* Vendor Binaries */,
+				AA000000000000000000001E /* WebRTC */,
+			);
+			path = Vendor;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000001E /* WebRTC */ = {
+			isa = PBXGroup;
+			children = (
+				VB0000000000000000000010 /* OpenSSL.framework */,
+			);
+			path = WebRTC;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000000E /* Vendor Binaries */ = {
+			isa = PBXGroup;
+			children = (
+				VB0000000000000000000001 /* rclone */,
+				VB0000000000000000000002 /* aria2c */,
+				AA000000000000000000000F /* dylibs */,
+			);
+			path = Binaries;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000000F /* dylibs */ = {
+			isa = PBXGroup;
+			children = (
+				VB0000000000000000000003 /* libssl.4.dylib */,
+				VB0000000000000000000004 /* libcrypto.4.dylib */,
+				VB0000000000000000000005 /* libssh2.1.dylib */,
+				VB0000000000000000000006 /* libcares.2.dylib */,
+				VB0000000000000000000007 /* libsqlite3.dylib */,
+				VB0000000000000000000008 /* libintl.8.dylib */,
+			);
+			path = dylibs;
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000007 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				FB0000000000000000000002 /* RemoteFile.swift */,
+				FB0000000000000000000003 /* RemoteConnection.swift */,
+				FB0000000000000000000004 /* SidebarDestination.swift */,
+				FB00000000000000000000C3 /* BentoNavigation.swift */,
+				FB0000000000000000000012 /* DownloadJob.swift */,
+				FB0000000000000000000017 /* Account.swift */,
+				FB0000000000000000000020 /* PublicResource.swift */,
+				FB0000000000000000000027 /* Provider.swift */,
+				FB0000000000000000000028 /* StorageConnection.swift */,
+				FB0000000000000000000029 /* StorageItem.swift */,
+				FB000000000000000000002A /* ResolvedLink.swift */,
+				FB000000000000000000002B /* DownloadEngineKind.swift */,
+				FB0000000000000000000090 /* MediaMetadata.swift */,
+				FB00000000000000000000A1 /* TorrentMetadata.swift */,
+				FB00000000000000000000B0 /* P2PShareModels.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000008 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				FB0000000000000000000005 /* RcloneLocator.swift */,
+				FB0000000000000000000006 /* ProcessRunner.swift */,
+				FB0000000000000000000007 /* RcloneService.swift */,
+				FB0000000000000000000008 /* RcloneError.swift */,
+				FB0000000000000000000013 /* DownloadManager.swift */,
+				FB0000000000000000000014 /* SleepPreventer.swift */,
+				FB0000000000000000000016 /* RcloneRCClient.swift */,
+				FB0000000000000000000018 /* KeychainStore.swift */,
+				FB0000000000000000000019 /* AppAccountStore.swift */,
+				FB000000000000000000001A /* SecureRcloneConfig.swift */,
+				FB000000000000000000001B /* AccountManager.swift */,
+				FB000000000000000000001C /* DownloadHistoryStore.swift */,
+				FB0000000000000000000021 /* PublicURLPolicy.swift */,
+				FB0000000000000000000022 /* YandexPublicAPI.swift */,
+				FB0000000000000000000023 /* PublicDownloadEngine.swift */,
+				FB0000000000000000000026 /* RcloneRuntimeSession.swift */,
+				FB000000000000000000002C /* LinkResolver.swift */,
+				FB000000000000000000002D /* YandexLinkResolver.swift */,
+				FB000000000000000000002E /* StorageBrowserAdapter.swift */,
+				FB000000000000000000002F /* ProviderRegistry.swift */,
+				FB0000000000000000000030 /* DownloadEngine.swift */,
+				FB0000000000000000000031 /* RcloneDownloadEngine.swift */,
+				FB0000000000000000000032 /* PublicDownloadEngineAdapter.swift */,
+				FB0000000000000000000034 /* HTTPURLPolicy.swift */,
+				FB0000000000000000000035 /* HTTPProbeClient.swift */,
+				FB0000000000000000000036 /* HTTPResolver.swift */,
+				FB0000000000000000000037 /* BrowserDownloadResolver.swift */,
+				FB0000000000000000000038 /* Aria2Locator.swift */,
+				FB0000000000000000000039 /* Aria2RPCClient.swift */,
+				FB000000000000000000003A /* Aria2DownloadEngine.swift */,
+				FB000000000000000000003B /* Aria2SafeProxy.swift */,
+				FB000000000000000000003C /* WebKitDownloadEngine.swift */,
+				FB000000000000000000003D /* BrowserSessionManager.swift */,
+				FB0000000000000000000041 /* DependencyManager.swift */,
+				FB0000000000000000000042 /* DependencyCatalog.swift */,
+				FB0000000000000000000043 /* MachOArchitecture.swift */,
+				FB000000000000000000005B /* CloudProviderProfiles.swift */,
+				FB000000000000000000005C /* CloudOAuthService.swift */,
+				FB000000000000000000005D /* RcloneRemoteConfig.swift */,
+				FB0000000000000000000060 /* CloudCredentialCoordinator.swift */,
+				FB0000000000000000000061 /* CloudPublicResolvers.swift */,
+				FB0000000000000000000062 /* CloudPublicDownloadEngine.swift */,
+				FB0000000000000000000063 /* OneDriveDriveInfo.swift */,
+				FB0000000000000000000064 /* LinkClipboardExtractor.swift */,
+				FB0000000000000000000096 /* MediaComponentUpdater.swift */,
+				FB0000000000000000000095 /* YTDLPDownloadEngine.swift */,
+				FB0000000000000000000094 /* MediaLinkResolver.swift */,
+				FB0000000000000000000093 /* MediaCookieStore.swift */,
+				FB0000000000000000000092 /* YTDLPService.swift */,
+				FB0000000000000000000091 /* MediaMetadataParser.swift */,
+				FB00000000000000000000A2 /* TorrentBencode.swift */,
+				FB00000000000000000000A3 /* TorrentPathPolicy.swift */,
+				FB00000000000000000000A4 /* TorrentMagnet.swift */,
+				FB00000000000000000000A5 /* TorrentMetadataParser.swift */,
+				FB00000000000000000000A6 /* TorrentMetadataService.swift */,
+				FB00000000000000000000A7 /* TorrentSessionStore.swift */,
+				FB00000000000000000000A8 /* TorrentPorts.swift */,
+				FB00000000000000000000A9 /* TorrentSettings.swift */,
+				FB00000000000000000000AA /* TorrentDownloadEngine.swift */,
+				FB00000000000000000000AD /* TorrentControlFile.swift */,
+				FB00000000000000000000C1 /* TorrentCreator.swift */,
+				FB00000000000000000000C2 /* TorrentShareSessionManager.swift */,
+				FB00000000000000000000C7 /* AppUpdater.swift */,
+				FB00000000000000000000B1 /* P2PCryptoProtocol.swift */,
+				FB00000000000000000000B2 /* P2PFileManifest.swift */,
+				FB00000000000000000000B3 /* P2PTransport.swift */,
+				FB00000000000000000000B4 /* P2PLibDataChannelTransport.swift */,
+				FB00000000000000000000B5 /* P2PSignalingClient.swift */,
+				FB00000000000000000000B6 /* P2PTransferCore.swift */,
+				FB00000000000000000000B7 /* P2PShareSessionManager.swift */,
+				FB00000000000000000000B8 /* P2PShareLinkResolver.swift */,
+				FB00000000000000000000B9 /* P2PDownloadEngine.swift */,
+				AA000000000000000000000C /* Platform */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000009 /* ViewModels */ = {
+			isa = PBXGroup;
+			children = (
+				FB0000000000000000000009 /* AppModel.swift */,
+				FB000000000000000000000A /* MyDiskViewModel.swift */,
+				FB000000000000000000000B /* ConnectionsViewModel.swift */,
+				FB000000000000000000001E /* AddAccountViewModel.swift */,
+				FB0000000000000000000024 /* PublicLinkViewModel.swift */,
+				FB000000000000000000003E /* BrowserDownloadViewModel.swift */,
+				FB000000000000000000005E /* AddCloudAccountViewModel.swift */,
+				FB0000000000000000000065 /* LinkDownloadViewModel.swift */,
+			);
+			path = ViewModels;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000000A /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				FB000000000000000000000C /* ContentView.swift */,
+				FB000000000000000000000D /* SidebarView.swift */,
+				FB000000000000000000000E /* MyDiskView.swift */,
+				FB000000000000000000000F /* ConnectionsView.swift */,
+				FB0000000000000000000044 /* ComponentsSection.swift */,
+				FB0000000000000000000010 /* Components.swift */,
+				FB0000000000000000000015 /* DownloadsView.swift */,
+				FB000000000000000000001F /* AddAccountView.swift */,
+				FB0000000000000000000025 /* PublicLinkView.swift */,
+				FB0000000000000000000033 /* AddStorageView.swift */,
+				FB000000000000000000003F /* BrowserDownloadView.swift */,
+				FB000000000000000000005F /* AddCloudAccountView.swift */,
+				FB0000000000000000000066 /* LinkDownloadSheet.swift */,
+				FB00000000000000000000AB /* TorrentSelectionView.swift */,
+				FB00000000000000000000AC /* TorrentSettingsSection.swift */,
+				FB00000000000000000000BA /* ShareView.swift */,
+				FB00000000000000000000C4 /* BentoTheme.swift */,
+				FB00000000000000000000C5 /* BentoHomeView.swift */,
+				FB00000000000000000000C6 /* AllStoragesView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000000B /* Utilities */ = {
+			isa = PBXGroup;
+			children = (
+				FB0000000000000000000011 /* Formatters.swift */,
+				FB000000000000000000001D /* SecureFiles.swift */,
+				FB00000000000000000000C9 /* Localization.swift */,
+			);
+			path = Utilities;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AA0000000000000000000019 /* Copy Helpers */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "Contents/Helpers";
+			dstSubfolderSpec = 1;
+			files = (
+				BC0000000000000000000051 /* rclone in Copy Helpers */,
+				BC0000000000000000000052 /* aria2c in Copy Helpers */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA000000000000000000001A /* Copy Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				BC0000000000000000000053 /* libssl.4.dylib in Copy Frameworks */,
+				BC0000000000000000000054 /* libcrypto.4.dylib in Copy Frameworks */,
+				BC0000000000000000000055 /* libssh2.1.dylib in Copy Frameworks */,
+				BC0000000000000000000056 /* libcares.2.dylib in Copy Frameworks */,
+				BC0000000000000000000057 /* libsqlite3.dylib in Copy Frameworks */,
+				BC0000000000000000000058 /* libintl.8.dylib in Copy Frameworks */,
+				BC00000000000000000000BC /* OpenSSL.framework in Copy Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXNativeTarget section */
+		AA0000000000000000000002 /* DownDone */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000000000000000000011 /* Build configuration list for PBXNativeTarget "DownDone" */;
+			buildPhases = (
+				AA0000000000000000000016 /* Sources */,
+				AA0000000000000000000017 /* Frameworks */,
+				AA0000000000000000000018 /* Resources */,
+				AA0000000000000000000019 /* Copy Helpers */,
+				AA000000000000000000001A /* Copy Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DownDone;
+			packageProductDependencies = (
+				AA0000000000000000000021 /* Sparkle */,
+			);
+			productName = DownDone;
+			productReference = AA000000000000000000001B /* DownDone.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA0000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					AA0000000000000000000002 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+				};
+			};
+			buildConfigurationList = AA0000000000000000000010 /* Build configuration list for PBXProject "DownDone" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+				ru,
+				"zh-Hans",
+				"zh-Hant",
+				es,
+				de,
+				fr,
+				ja,
+				ko,
+				"pt-BR",
+				it,
+				tr,
+				pl,
+				uk,
+				nl,
+				id,
+				vi,
+			);
+			mainGroup = AA0000000000000000000004;
+			packageReferences = (
+				AA0000000000000000000020 /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
+			productRefGroup = AA0000000000000000000005 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA0000000000000000000002 /* DownDone */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AA0000000000000000000018 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BC00000000000000000000BE /* AppIcon.icns in Resources */,
+				BC00000000000000000000BF /* Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AA0000000000000000000016 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BC0000000000000000000001 /* DownDoneApp.swift in Sources */,
+				BC0000000000000000000002 /* RemoteFile.swift in Sources */,
+				BC0000000000000000000003 /* RemoteConnection.swift in Sources */,
+				BC0000000000000000000004 /* SidebarDestination.swift in Sources */,
+				BC0000000000000000000005 /* RcloneLocator.swift in Sources */,
+				BC0000000000000000000006 /* ProcessRunner.swift in Sources */,
+				BC0000000000000000000007 /* RcloneService.swift in Sources */,
+				BC0000000000000000000008 /* RcloneError.swift in Sources */,
+				BC0000000000000000000009 /* AppModel.swift in Sources */,
+				BC000000000000000000000A /* MyDiskViewModel.swift in Sources */,
+				BC000000000000000000000B /* ConnectionsViewModel.swift in Sources */,
+				BC000000000000000000000C /* ContentView.swift in Sources */,
+				BC000000000000000000000D /* SidebarView.swift in Sources */,
+				BC000000000000000000000E /* MyDiskView.swift in Sources */,
+				BC000000000000000000000F /* ConnectionsView.swift in Sources */,
+				BC0000000000000000000010 /* Components.swift in Sources */,
+				BC0000000000000000000011 /* Formatters.swift in Sources */,
+				BC0000000000000000000012 /* DownloadJob.swift in Sources */,
+				BC0000000000000000000013 /* DownloadManager.swift in Sources */,
+				BC0000000000000000000014 /* SleepPreventer.swift in Sources */,
+				BC0000000000000000000015 /* DownloadsView.swift in Sources */,
+				BC0000000000000000000016 /* RcloneRCClient.swift in Sources */,
+				BC0000000000000000000017 /* Account.swift in Sources */,
+				BC0000000000000000000018 /* KeychainStore.swift in Sources */,
+				BC0000000000000000000019 /* AppAccountStore.swift in Sources */,
+				BC000000000000000000001A /* SecureRcloneConfig.swift in Sources */,
+				BC000000000000000000001B /* AccountManager.swift in Sources */,
+				BC000000000000000000001C /* DownloadHistoryStore.swift in Sources */,
+				BC000000000000000000001D /* SecureFiles.swift in Sources */,
+				BC000000000000000000001E /* AddAccountViewModel.swift in Sources */,
+				BC000000000000000000001F /* AddAccountView.swift in Sources */,
+				BC0000000000000000000020 /* PublicResource.swift in Sources */,
+				BC0000000000000000000021 /* PublicURLPolicy.swift in Sources */,
+				BC0000000000000000000022 /* YandexPublicAPI.swift in Sources */,
+				BC0000000000000000000023 /* PublicDownloadEngine.swift in Sources */,
+				BC0000000000000000000024 /* PublicLinkViewModel.swift in Sources */,
+				BC0000000000000000000025 /* PublicLinkView.swift in Sources */,
+				BC0000000000000000000026 /* RcloneRuntimeSession.swift in Sources */,
+				BC0000000000000000000027 /* Provider.swift in Sources */,
+				BC0000000000000000000028 /* StorageConnection.swift in Sources */,
+				BC0000000000000000000029 /* StorageItem.swift in Sources */,
+				BC000000000000000000002A /* ResolvedLink.swift in Sources */,
+				BC000000000000000000002B /* DownloadEngineKind.swift in Sources */,
+				BC000000000000000000002C /* LinkResolver.swift in Sources */,
+				BC000000000000000000002D /* YandexLinkResolver.swift in Sources */,
+				BC000000000000000000002E /* StorageBrowserAdapter.swift in Sources */,
+				BC000000000000000000002F /* ProviderRegistry.swift in Sources */,
+				BC0000000000000000000030 /* DownloadEngine.swift in Sources */,
+				BC0000000000000000000031 /* RcloneDownloadEngine.swift in Sources */,
+				BC0000000000000000000032 /* PublicDownloadEngineAdapter.swift in Sources */,
+				BC0000000000000000000033 /* AddStorageView.swift in Sources */,
+				BC0000000000000000000034 /* HTTPURLPolicy.swift in Sources */,
+				BC0000000000000000000035 /* HTTPProbeClient.swift in Sources */,
+				BC0000000000000000000036 /* HTTPResolver.swift in Sources */,
+				BC0000000000000000000037 /* BrowserDownloadResolver.swift in Sources */,
+				BC0000000000000000000038 /* Aria2Locator.swift in Sources */,
+				BC0000000000000000000039 /* Aria2RPCClient.swift in Sources */,
+				BC000000000000000000003A /* Aria2DownloadEngine.swift in Sources */,
+				BC000000000000000000003B /* Aria2SafeProxy.swift in Sources */,
+				BC000000000000000000003C /* WebKitDownloadEngine.swift in Sources */,
+				BC000000000000000000003D /* BrowserSessionManager.swift in Sources */,
+				BC000000000000000000003E /* BrowserDownloadViewModel.swift in Sources */,
+				BC000000000000000000003F /* BrowserDownloadView.swift in Sources */,
+				BC0000000000000000000041 /* DependencyManager.swift in Sources */,
+				BC0000000000000000000042 /* DependencyCatalog.swift in Sources */,
+				BC0000000000000000000043 /* MachOArchitecture.swift in Sources */,
+				BC0000000000000000000044 /* ComponentsSection.swift in Sources */,
+				BC0000000000000000000045 /* ApplicationPaths.swift in Sources */,
+				BC0000000000000000000046 /* SecretStore.swift in Sources */,
+				BC0000000000000000000047 /* ProcessRunning.swift in Sources */,
+				BC0000000000000000000048 /* SleepProtection.swift in Sources */,
+				BC0000000000000000000049 /* BrowserSessionProvider.swift in Sources */,
+				BC000000000000000000004A /* DependencyLocating.swift in Sources */,
+				BC000000000000000000005B /* CloudProviderProfiles.swift in Sources */,
+				BC000000000000000000005C /* CloudOAuthService.swift in Sources */,
+				BC000000000000000000005D /* RcloneRemoteConfig.swift in Sources */,
+				BC000000000000000000005E /* AddCloudAccountViewModel.swift in Sources */,
+				BC000000000000000000005F /* AddCloudAccountView.swift in Sources */,
+				BC0000000000000000000060 /* CloudCredentialCoordinator.swift in Sources */,
+				BC0000000000000000000061 /* CloudPublicResolvers.swift in Sources */,
+				BC0000000000000000000062 /* CloudPublicDownloadEngine.swift in Sources */,
+				BC0000000000000000000063 /* OneDriveDriveInfo.swift in Sources */,
+				BC0000000000000000000064 /* LinkClipboardExtractor.swift in Sources */,
+				BC0000000000000000000065 /* LinkDownloadViewModel.swift in Sources */,
+				BC0000000000000000000090 /* MediaMetadata.swift in Sources */,
+				BC0000000000000000000091 /* MediaMetadataParser.swift in Sources */,
+				BC0000000000000000000092 /* YTDLPService.swift in Sources */,
+				BC0000000000000000000093 /* MediaCookieStore.swift in Sources */,
+				BC0000000000000000000094 /* MediaLinkResolver.swift in Sources */,
+				BC0000000000000000000095 /* YTDLPDownloadEngine.swift in Sources */,
+				BC0000000000000000000096 /* MediaComponentUpdater.swift in Sources */,
+				BC00000000000000000000A1 /* TorrentMetadata.swift in Sources */,
+				BC00000000000000000000A2 /* TorrentBencode.swift in Sources */,
+				BC00000000000000000000A3 /* TorrentPathPolicy.swift in Sources */,
+				BC00000000000000000000A4 /* TorrentMagnet.swift in Sources */,
+				BC00000000000000000000A5 /* TorrentMetadataParser.swift in Sources */,
+				BC00000000000000000000A6 /* TorrentMetadataService.swift in Sources */,
+				BC00000000000000000000A7 /* TorrentSessionStore.swift in Sources */,
+				BC00000000000000000000A8 /* TorrentPorts.swift in Sources */,
+				BC00000000000000000000A9 /* TorrentSettings.swift in Sources */,
+				BC00000000000000000000AA /* TorrentDownloadEngine.swift in Sources */,
+				BC00000000000000000000AD /* TorrentControlFile.swift in Sources */,
+				BC00000000000000000000C1 /* TorrentCreator.swift in Sources */,
+				BC00000000000000000000C2 /* TorrentShareSessionManager.swift in Sources */,
+				BC00000000000000000000AB /* TorrentSelectionView.swift in Sources */,
+				BC00000000000000000000AC /* TorrentSettingsSection.swift in Sources */,
+				BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */,
+				BC00000000000000000000B0 /* P2PShareModels.swift in Sources */,
+				BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */,
+				BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */,
+				BC00000000000000000000B3 /* P2PTransport.swift in Sources */,
+				BC00000000000000000000B4 /* P2PLibDataChannelTransport.swift in Sources */,
+				BC00000000000000000000B5 /* P2PSignalingClient.swift in Sources */,
+				BC00000000000000000000B6 /* P2PTransferCore.swift in Sources */,
+				BC00000000000000000000B7 /* P2PShareSessionManager.swift in Sources */,
+				BC00000000000000000000B8 /* P2PShareLinkResolver.swift in Sources */,
+				BC00000000000000000000B9 /* P2PDownloadEngine.swift in Sources */,
+				BC00000000000000000000BA /* ShareView.swift in Sources */,
+				BC00000000000000000000C3 /* BentoNavigation.swift in Sources */,
+				BC00000000000000000000C4 /* BentoTheme.swift in Sources */,
+				BC00000000000000000000C5 /* BentoHomeView.swift in Sources */,
+				BC00000000000000000000C6 /* AllStoragesView.swift in Sources */,
+				BC00000000000000000000C7 /* AppUpdater.swift in Sources */,
+				BC00000000000000000000C9 /* Localization.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AA0000000000000000000012 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		AA0000000000000000000013 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		AA0000000000000000000014 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				DEVELOPMENT_TEAM = C2CZ862PD8;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_PREVIEWS = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/WebRTC",
+				);
+				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/WebRTC/include",
+				);
+				INFOPLIST_FILE = DownDone/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = DownDone;
+				INFOPLIST_KEY_CFBundleName = DownDone;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/WebRTC",
+				);
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ldatachannel",
+					"-lc++",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.denbych.DownDone;
+				PRODUCT_NAME = DownDone;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DOWNDONE_WEBRTC_LINKED";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_INCLUDE_PATHS = "$(PROJECT_DIR)/Vendor/WebRTC/include";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		AA0000000000000000000015 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				DEVELOPMENT_TEAM = C2CZ862PD8;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_PREVIEWS = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/WebRTC",
+				);
+				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/WebRTC/include",
+				);
+				INFOPLIST_FILE = DownDone/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = DownDone;
+				INFOPLIST_KEY_CFBundleName = DownDone;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/WebRTC",
+				);
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ldatachannel",
+					"-lc++",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.denbych.DownDone;
+				PRODUCT_NAME = DownDone;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DOWNDONE_WEBRTC_LINKED";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_INCLUDE_PATHS = "$(PROJECT_DIR)/Vendor/WebRTC/include";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA0000000000000000000010 /* Build configuration list for PBXProject "DownDone" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000012 /* Debug */,
+				AA0000000000000000000013 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0000000000000000000011 /* Build configuration list for PBXNativeTarget "DownDone" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000014 /* Debug */,
+				AA0000000000000000000015 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		AA0000000000000000000020 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.6.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA0000000000000000000021 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000000000000000000020 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = AA0000000000000000000001 /* Project object */;
+}

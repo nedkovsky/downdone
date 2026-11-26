@@ -1,0 +1,121 @@
+DownDone — Third-Party Software Notices and Licenses
+====================================================
+
+DownDone bundles the following open-source third-party components.
+The full license texts and notices referenced below are included in this
+directory (`DownDone.app/Contents/Resources/LICENSES/`).
+
+Helper executables (rclone, aria2c, yt-dlp, ffmpeg, ffprobe, qjs) are
+distributed as separate unmodified standalone programs invoked as child
+processes. No upstream source modifications were made to any bundled
+GPL, LGPL, or MPL component.
+
+------------------------------------------------------------------------
+1. rclone
+------------------------------------------------------------------------
+Version:      1.76.0 (macOS arm64)
+License:      BSD-3-Clause
+License file: rclone-BSD-3-COPYING
+Upstream:     https://github.com/rclone/rclone
+Release:      https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-osx-arm64.zip
+
+------------------------------------------------------------------------
+2. aria2 (aria2c)
+------------------------------------------------------------------------
+Version:      1.37.0 (Homebrew 1.37.0_3, macOS arm64)
+License:      GPL-2.0-or-later (with OpenSSL linking exception)
+License file: aria2-COPYING.GPL, aria2-LICENSE.OpenSSL
+Upstream:     https://github.com/aria2/aria2
+Source tag:   https://github.com/aria2/aria2/releases/tag/release-1.37.0
+Build recipe: https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/a/aria2.rb
+
+------------------------------------------------------------------------
+3. yt-dlp
+------------------------------------------------------------------------
+Version:      2026.11.23 (macOS universal standalone build)
+License:      Unlicense (standalone PyInstaller bundle includes third-party
+              components under GPLv3+ and other open-source licenses)
+License file: yt-dlp-UNLICENSE.txt, yt-dlp-THIRD_PARTY_LICENSES.txt
+Upstream:     https://github.com/yt-dlp/yt-dlp
+Release:      https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23
+
+------------------------------------------------------------------------
+4. FFmpeg
+------------------------------------------------------------------------
+Version:      8.0 (N-129157-g9ced9e345c, macOS arm64 static GPLv3 build)
+License:      GPL-3.0-only (GPLv3)
+License file: ffmpeg-COPYING.GPLv3
+Upstream:     https://ffmpeg.org/download.html
+Source git:   https://git.ffmpeg.org/gitweb/ffmpeg.git/commit/9ced9e345c
+Build source: https://ffmpeg.martin-riedl.de/download/macos/arm64/1795261780_N-129157-g9ced9e345c/ffmpeg.zip
+
+------------------------------------------------------------------------
+5. FFprobe
+------------------------------------------------------------------------
+Version:      8.0 (N-129157-g9ced9e345c, macOS arm64 static GPLv3 build)
+License:      GPL-3.0-only (GPLv3)
+License file: ffmpeg-COPYING.GPLv3
+Upstream:     https://ffmpeg.org/download.html
+Source git:   https://git.ffmpeg.org/gitweb/ffmpeg.git/commit/9ced9e345c
+Build source: https://ffmpeg.martin-riedl.de/download/macos/arm64/1795261780_N-129157-g9ced9e345c/ffprobe.zip
+
+------------------------------------------------------------------------
+6. QuickJS-NG (qjs)
+------------------------------------------------------------------------
+Version:      0.18.0 (macOS arm64)
+License:      MIT
+License file: quickjs-ng-MIT.txt
+Upstream:     https://github.com/quickjs-ng/quickjs
+Release:      https://github.com/quickjs-ng/quickjs/releases/tag/v0.18.0
+
+------------------------------------------------------------------------
+7. libdatachannel (and bundled submodules: libjuice, libSRTP, usrsctp, plog, nlohmann/json)
+------------------------------------------------------------------------
+Version:      0.24.8 (commit 6c50b6d88fd691957f1d7df0d80875e9cd57606b, macOS arm64)
+License:      MPL-2.0 (with BSD-3-Clause and MIT submodules)
+License file: libdatachannel-MPL-2.0.txt, libdatachannel-THIRD-PARTY-LICENSES.txt,
+              libdatachannel-SOURCE-NOTICE.txt
+Upstream:     https://github.com/paullouisageneau/libdatachannel/tree/6c50b6d88fd691957f1d7df0d80875e9cd57606b
+XCFramework:  https://github.com/HaishinKit/libdatachannel-xcframework/releases
+
+------------------------------------------------------------------------
+8. OpenSSL
+------------------------------------------------------------------------
+Version:      3.3.3 (OpenSSL.framework for libdatachannel) and
+              4.x (libssl.4.dylib / libcrypto.4.dylib bundled for aria2c)
+License:      Apache-2.0
+License file: OpenSSL-Apache-2.0.txt, openssl-LICENSE.txt
+Upstream:     https://github.com/openssl/openssl
+XCFramework:  https://github.com/krzyzanowskim/OpenSSL-Package
+
+------------------------------------------------------------------------
+9. c-ares (libcares.2.dylib, runtime dependency of aria2c)
+------------------------------------------------------------------------
+Version:      2.x (Homebrew build for aria2 1.37.0_3, macOS arm64)
+License:      MIT
+License file: c-ares-LICENSE.md
+Upstream:     https://github.com/c-ares/c-ares
+
+------------------------------------------------------------------------
+10. libssh2 (libssh2.1.dylib, runtime dependency of aria2c)
+------------------------------------------------------------------------
+Version:      1.x (Homebrew build for aria2 1.37.0_3, macOS arm64)
+License:      BSD-3-Clause
+License file: libssh2-COPYING
+Upstream:     https://github.com/libssh2/libssh2
+
+------------------------------------------------------------------------
+11. GNU gettext / libintl (libintl.8.dylib, runtime dependency of aria2c)
+------------------------------------------------------------------------
+Version:      0.x / ABI 8 (Homebrew build for aria2 1.37.0_3, macOS arm64)
+License:      GPL-3.0-or-later (libintl runtime library: LGPL-2.1-or-later)
+License file: gettext-COPYING
+Upstream:     https://www.gnu.org/software/gettext/
+
+------------------------------------------------------------------------
+12. SQLite (libsqlite3.dylib, runtime dependency of aria2c)
+------------------------------------------------------------------------
+Version:      3.x (Homebrew build for aria2 1.37.0_3, macOS arm64)
+License:      Public Domain
+License file: sqlite-PUBLIC-DOMAIN-README.txt
+Upstream:     https://www.sqlite.org/src/

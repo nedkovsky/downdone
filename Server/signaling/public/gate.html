@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
+  <title>DOWNDONE — Приватный доступ</title>
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/gate.css">
+</head>
+<body>
+  <main class="gate-wrap">
+    <section class="gate-box" aria-labelledby="gate-brand">
+      <header class="gate-header">
+        <div class="gate-brand-row">
+          <img class="gate-logo" src="/assets/logo.png" alt="" width="56" height="56">
+          <h1 id="gate-brand" class="gate-brand">DOWNDONE</h1>
+        </div>
+        <p class="gate-subtitle">ПРИВАТНЫЙ ДОСТУП</p>
+      </header>
+
+      <form id="gate-form" class="gate-form" method="post" action="/gate/api/login" novalidate>
+        <label for="gate-pin" class="gate-label">КОД ДОСТУПА</label>
+        <input
+          id="gate-pin"
+          name="pin"
+          class="gate-input"
+          type="password"
+          inputmode="numeric"
+          pattern="[0-9]*"
+          maxlength="16"
+          autocomplete="one-time-code"
+          autofocus
+          required
+        >
+        <button id="gate-submit" type="submit" class="btn btn-primary">ВОЙТИ</button>
+        <p id="gate-error" class="gate-error" role="alert" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <noscript>
+      <p class="gate-noscript">Для входа необходимо включить JavaScript.</p>
+    </noscript>
+  </main>
+
+  <script type="module" src="/assets/gate.js"></script>
+</body>
+</html>

@@ -1,0 +1,220 @@
+import Foundation
+
+@main
+struct VerifyBrowser {
+    @MainActor
+    static func main() async {
+        var failures = 0
+
+        func check(_ condition: Bool, _ label: String) {
+            print("\(condition ? "PASS" : "FAIL"): \(label)")
+            if !condition { failures += 1 }
+        }
+
+        func waitUntil(timeout: TimeInterval = 20, _ condition: () -> Bool) async -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if condition() { return true }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            return condition()
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yd-browser-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // MARK: - Transient URL never goes to history
+
+        let historyURL = root.appendingPathComponent("history.json")
+        let transient = URL(string: "https://cdn.example.test/signed/file.bin?token=secret")!
+        let sourcePage = URL(string: "https://example.test/page")!
+        var job = DownloadJob(
+            accountID: "browser",
+            remoteName: "",
+            providerID: .http,
+            engineID: .aria2,
+            resourceType: .file,
+            sourcePath: sourcePage.absoluteString,
+            name: "file.bin",
+            isDirectory: false,
+            destinationURL: root.appendingPathComponent("file.bin"),
+            expectedSize: 10,
+            allowOverwrite: false,
+            metadata: ["browserDownload": "true", "sourcePage": sourcePage.absoluteString],
+            transientSourceURL: transient
+        )
+        job.status = .completed
+        do {
+            try DownloadHistoryStore(fileURL: historyURL).save([job])
+            let loaded = DownloadHistoryStore(fileURL: historyURL).load().first
+            check(loaded?.transientSourceURL == nil, "transient URL не сохраняется в истории")
+            check(loaded?.sourcePath == sourcePage.absoluteString, "история хранит исходную страницу")
+            let text = String(decoding: (try? Data(contentsOf: historyURL)) ?? Data(), as: UTF8.self)
+            check(!text.contains("token=secret"), "секрет из transient URL отсутствует в JSON")
+        } catch {
+            check(false, "история transient URL: \(error.localizedDescription)")
+        }
+
+        // MARK: - Retry policy for WebKit
+
+        var webkitJob = DownloadJob(
+            accountID: "browser",
+            remoteName: "",
+            providerID: .browser,
+            engineID: .webkit,
+            resourceType: .file,
+            sourcePath: sourcePage.absoluteString,
+            name: "session.bin",
+            isDirectory: false,
+            destinationURL: root.appendingPathComponent("session.bin"),
+            expectedSize: 10,
+            allowOverwrite: false,
+            metadata: ["browserDownload": "true", "webkitDownloadID": UUID().uuidString]
+        )
+        webkitJob.status = .failed
+        check(!webkitJob.isRetryable, "WebKit-задание не предлагает автоматический повтор")
+
+        var browserAria2 = DownloadJob(
+            accountID: "browser",
+            remoteName: "",
+            providerID: .http,
+            engineID: .aria2,
+            resourceType: .file,
+            sourcePath: sourcePage.absoluteString,
+            name: "browser-aria2.bin",
+            isDirectory: false,
+            destinationURL: root.appendingPathComponent("browser-aria2.bin"),
+            expectedSize: 10,
+            allowOverwrite: false,
+            metadata: ["browserDownload": "true", "sourcePage": sourcePage.absoluteString]
+        )
+        browserAria2.status = .failed
+        check(!browserAria2.isRetryable, "браузерный aria2 без transient URL не повторяется после перезапуска")
+        let browserAria2WithTransient = job
+        check(browserAria2WithTransient.transientSourceURL != nil, "transient URL остаётся в памяти текущего задания")
+
+        // MARK: - WebKitDownloadEngine + DownloadManager
+
+        let fake = FakeCoordinator()
+        let engine = WebKitDownloadEngine(coordinator: fake)
+        let managerHistoryURL = root.appendingPathComponent("manager-history.json")
+        let manager = DownloadManager(
+            maxConcurrentDownloads: 1,
+            historyStore: DownloadHistoryStore(fileURL: managerHistoryURL),
+            webKitEngine: engine,
+            serviceProvider: { _ in throw Aria2EngineError.notInstalled }
+        )
+
+        let destination = root.appendingPathComponent("browser-download.bin")
+        let request = DownloadRequest(
+            accountID: "browser",
+            remoteName: "",
+            publicKey: nil,
+            providerID: .browser,
+            engineID: .webkit,
+            resourceType: .file,
+            sourcePath: sourcePage.absoluteString,
+            name: "browser-download.bin",
+            isDirectory: false,
+            expectedSize: 100,
+            destinationURL: destination,
+            allowOverwrite: false,
+            metadata: ["browserDownload": "true", "webkitDownloadID": "download-1"]
+        )
+        let id = manager.enqueue([request]).first
+        let done = await waitUntil {
+            manager.jobs.first { $0.id == id }?.status.isTerminal == true
+        }
+        check(done, "WebKit-задание завершилось через DownloadManager")
+        check(manager.jobs.first { $0.id == id }?.status == .completed, "WebKit-задание completed")
+        check(manager.jobs.first { $0.id == id }?.engineID == .webkit, "задание сохраняет WebKit-движок")
+        check(fake.ranIDs.contains("download-1"), "WebKitDownloadEngine передал управление координатору")
+        check(fake.lastProgressBytes == 100, "WebKit-прогресс передан в DownloadManager")
+
+        if let loaded = DownloadHistoryStore(fileURL: managerHistoryURL).load().first(where: { $0.id == id }) {
+            check(loaded.engineID == .webkit, "история сохраняет WebKit")
+            check(loaded.metadata["browserDownload"] == "true", "история сохраняет browser metadata")
+            check(loaded.transientSourceURL == nil, "история WebKit не содержит transient URL")
+        } else {
+            check(false, "история WebKit загружается")
+        }
+
+        // Failure and retry policy through manager.
+        fake.shouldFail = true
+        let failureRequest = DownloadRequest(
+            accountID: "browser",
+            remoteName: "",
+            publicKey: nil,
+            providerID: .browser,
+            engineID: .webkit,
+            resourceType: .file,
+            sourcePath: sourcePage.absoluteString,
+            name: "failed.bin",
+            isDirectory: false,
+            expectedSize: 10,
+            destinationURL: root.appendingPathComponent("failed.bin"),
+            allowOverwrite: false,
+            metadata: ["browserDownload": "true", "webkitDownloadID": "download-2"]
+        )
+        let failureID = manager.enqueue([failureRequest]).first
+        let failureDone = await waitUntil {
+            manager.jobs.first { $0.id == failureID }?.status.isTerminal == true
+        }
+        check(failureDone && manager.jobs.first { $0.id == failureID }?.status == .failed, "ошибка WebKit сохраняется")
+        if let failureID {
+            check(manager.retry(jobID: failureID) == nil, "DownloadManager не повторяет WebKit-задание")
+        }
+
+        // Queued cancellation is routed to the coordinator.
+        let queuedJob = DownloadJob(
+            accountID: "browser",
+            remoteName: "",
+            providerID: .browser,
+            engineID: .webkit,
+            resourceType: .file,
+            sourcePath: sourcePage.absoluteString,
+            name: "queued.bin",
+            isDirectory: false,
+            destinationURL: root.appendingPathComponent("queued.bin"),
+            expectedSize: nil,
+            allowOverwrite: false,
+            metadata: ["webkitDownloadID": "download-queued"]
+        )
+        await engine.cancelQueued(job: queuedJob)
+        check(fake.cancelledIDs.contains("download-queued"), "отмена queued WebKit-задания доходит до координатора")
+
+        print("Временный каталог теста: \(root.path)")
+        print(failures == 0 ? "ИТОГ: все проверки пройдены" : "ИТОГ: ошибок — \(failures)")
+        exit(failures == 0 ? 0 : 1)
+    }
+}
+
+@MainActor
+private final class FakeCoordinator: WebKitDownloadCoordinating {
+    var shouldFail = false
+    var ranIDs: [String] = []
+    var cancelledIDs: [String] = []
+    var lastProgressBytes: Int64?
+
+    func runWebKitDownload(
+        id: String,
+        destination: URL,
+        allowOverwrite: Bool,
+        expectedSize: Int64?,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {
+        ranIDs.append(id)
+        if shouldFail {
+            throw WebKitDownloadError.failed("test failure")
+        }
+        progress(DownloadEngineProgress(bytes: 50, totalBytes: 100))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        progress(DownloadEngineProgress(bytes: 100, totalBytes: 100))
+        lastProgressBytes = 100
+    }
+
+    func cancelQueuedWebKitDownload(id: String) {
+        cancelledIDs.append(id)
+    }
+}

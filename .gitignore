@@ -1,0 +1,27 @@
+# Xcode & build outputs
+build/
+DerivedData/
+dist/
+*.xcuserstate
+xcuserdata/
+
+# Vendored third-party binaries (restored via Vendor/bundled-components.json & scripts/vendor-*.sh)
+Vendor/Binaries/
+Vendor/WebRTC/
+
+# Local environment & secrets
+.env
+.env.*
+*.env
+
+# Node / misc
+node_modules/
+.DS_Store
+
+# Local assets, agent instructions, and private development notes
+/.local/
+/AGENTS.md
+/CLAUDE.md
+/RELEASING.local.md
+/.agents/
+/.codex/

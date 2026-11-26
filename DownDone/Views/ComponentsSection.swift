@@ -1,0 +1,248 @@
+import SwiftUI
+
+/// Раздел «Настройки → Компоненты»: встроенные rclone и aria2,
+/// их версии, источники и статусы. Значения определяются автоматически
+/// через DependencyManager.
+struct ComponentsSection: View {
+    @EnvironmentObject private var appModel: AppModel
+
+    @State private var expandedComponents: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label(L10n.t("Components"), systemImage: "shippingbox")
+                    .font(.headline)
+
+                Spacer()
+
+                Button {
+                    Task { await appModel.revalidateComponents() }
+                } label: {
+                    Label(L10n.t("Check all"), systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(appModel.isDiscoveringComponents)
+            }
+
+            Text(L10n.t("rclone, aria2c, yt-dlp, FFmpeg, FFprobe, and QuickJS are bundled with the app: Homebrew, Python, and system-wide installation are not required. A missing component does not disable other downloads."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            headerRow
+
+            if appModel.isDiscoveringComponents && appModel.components.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L10n.t("Checking components…"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(appModel.components, id: \.id.rawValue) { status in
+                    componentRow(status)
+                }
+            }
+        }
+        .cardStyle()
+    }
+
+    // MARK: - Table
+
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            Text(L10n.t("Component"))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(L10n.t("Version"))
+                .frame(width: 90, alignment: .leading)
+            Text(L10n.t("Source"))
+                .frame(width: 120, alignment: .leading)
+            Text(L10n.t("Status"))
+                .frame(width: 120, alignment: .leading)
+            Color.clear
+                .frame(width: 18)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 4)
+    }
+
+    private func componentRow(_ status: ComponentStatus) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                toggleExpanded(status.id.rawValue)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded(status.id.rawValue) ? "chevron.down" : "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 12)
+
+                    Text(status.displayName)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text(status.version ?? "—")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 90, alignment: .leading)
+
+                    sourceBadge(status.source)
+                        .frame(width: 120, alignment: .leading)
+
+                    stateBadge(status)
+                        .frame(width: 120, alignment: .leading)
+
+                    if appModel.isDiscoveringComponent(status.id) {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Color.clear
+                            .frame(width: 18)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded(status.id.rawValue) {
+                detail(for: status)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+    }
+
+    private func detail(for status: ComponentStatus) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let path = status.path {
+                labeledRow(L10n.t("Path"), path)
+            }
+            if let architecture = status.architecture {
+                labeledRow(L10n.t("Architecture"), architecture)
+            }
+            if let version = status.version {
+                labeledRow(L10n.t("Version"), version)
+            }
+            if case .bundled = status.source {
+                labeledRow(
+                    L10n.t("Integrity"),
+                    status.integrityVerified
+                        ? L10n.t("Verified (SHA-256 matched; signed with the app)")
+                        : L10n.t("Not verified")
+                )
+            }
+            if let message = status.message, !message.isEmpty {
+                let level = status.isAvailable ? Color.secondary : Color.red
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(level)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if !status.isAvailable {
+                Text(appModel.componentHint(for: status.id))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 10) {
+                Button(L10n.t("Check again")) {
+                    Task { await appModel.revalidateComponent(status.id) }
+                }
+                .disabled(appModel.isDiscoveringComponent(status.id))
+
+                Button(L10n.t("Choose file…")) {
+                    appModel.chooseComponentExecutable(status.id)
+                }
+
+                if appModel.hasUserPath(for: status.id) {
+                    Button(L10n.t("Reset to bundled")) {
+                        Task { await appModel.resetComponent(status.id) }
+                    }
+                }
+
+                if status.id == .ytDlp {
+                    Button(L10n.t("Check for update")) {
+                        Task { await appModel.checkYTDLPUpdate() }
+                    }
+                    .disabled(appModel.isCheckingYTDLPUpdate)
+                }
+            }
+            .controlSize(.small)
+
+            if status.id == .ytDlp, let update = appModel.ytdlpUpdateStatus {
+                Text(update)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 4)
+    }
+
+    private func labeledRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 98, alignment: .leading)
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: - Badges
+
+    @ViewBuilder
+    private func sourceBadge(_ source: DependencyComponentSource?) -> some View {
+        if let source {
+            HStack(spacing: 4) {
+                Image(systemName: source == .bundled ? "shippingbox.fill" : (source == .user ? "person.fill" : "desktopcomputer"))
+                    .font(.caption2)
+                Text(source.title)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        } else {
+            Text("—")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func stateBadge(_ status: ComponentStatus) -> some View {
+        switch status.state {
+        case .ready:
+            return StatusBadge(color: .green, text: L10n.t("Ready"))
+        case .warning:
+            return StatusBadge(color: .orange, text: L10n.t("Warning"))
+        case .failed:
+            return StatusBadge(color: .red, text: status.isAvailable ? L10n.t("Checking") : L10n.t("Not found"))
+        }
+    }
+
+    private func isExpanded(_ rawValue: String) -> Bool {
+        expandedComponents.contains(rawValue)
+    }
+
+    private func toggleExpanded(_ rawValue: String) {
+        if isExpanded(rawValue) {
+            expandedComponents.remove(rawValue)
+        } else {
+            expandedComponents.insert(rawValue)
+        }
+    }
+}
