@@ -9,6 +9,29 @@ extension AppThemePreference {
         case .dark: .dark
         }
     }
+
+    @MainActor
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+
+    @MainActor
+    func applyToApplication() {
+        guard let app = NSApp else { return }
+        let target = nsAppearance
+        app.appearance = target
+        // Сбрасываем возможный закреплённый appearance на окнах, чтобы
+        // переключение обратно на «Системную» (nil) срабатывало мгновенно.
+        for window in app.windows {
+            if window.appearance != nil {
+                window.appearance = nil
+            }
+        }
+    }
 }
 
 /// Палитра Bento v5: чёрная подложка в тёмной теме, тёмно-серая в светлой + контрастные карточки.
@@ -197,6 +220,49 @@ struct BentoDrillDownGlyph: View {
     }
 }
 
+/// Кликабельная полоса заголовка Bento-карточки (заголовок + счётчик + стрелка).
+/// Переход срабатывает по всей ширине полосы, при ховере подсвечивается только стрелка.
+struct BentoCardHeaderLink: View {
+    let title: String
+    var count: Int? = nil
+    let help: String
+    let palette: BentoPalette
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 19, weight: .semibold))
+                    .tracking(-0.4)
+                    .foregroundStyle(palette.ink)
+
+                if let count, count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.muted)
+                        .monospacedDigit()
+                }
+
+                Spacer(minLength: 4)
+
+                BentoDrillDownGlyph(
+                    palette: palette,
+                    size: 24,
+                    iconSize: 11,
+                    isHovering: isHovering
+                )
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(help)
+    }
+}
+
 /// Кнопка-пилюля в стиле Bento.
 struct BentoPillButton: View {
     let title: String
@@ -364,6 +430,9 @@ struct BentoWindowAccessor: NSViewRepresentable {
         }
 
         func configure(_ window: NSWindow) {
+            if window.appearance != nil {
+                window.appearance = nil
+            }
             window.backgroundColor = windowBackgroundColor
             window.isOpaque = true
             window.titlebarAppearsTransparent = true

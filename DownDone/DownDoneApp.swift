@@ -17,7 +17,12 @@ struct DownDoneApp: App {
                 .environmentObject(updater)
                 .environmentObject(localization)
                 .environment(\.locale, localization.locale)
-                .preferredColorScheme(appModel.themePreference.colorScheme)
+                .onAppear {
+                    appModel.themePreference.applyToApplication()
+                }
+                .onChange(of: appModel.themePreference) { _, newValue in
+                    newValue.applyToApplication()
+                }
                 .frame(minWidth: 360, minHeight: 360)
         }
         .defaultSize(width: 920, height: 600)

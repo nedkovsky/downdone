@@ -18,10 +18,6 @@ struct AddStorageView: View {
 
                 httpLinksNote
 
-                if let yandex = appModel.registry.provider(for: .yandexDisk) {
-                    yandexCard(yandex)
-                }
-
                 cloudProviderCards
 
                 if !appModel.isRcloneAvailable {
@@ -85,87 +81,19 @@ struct AddStorageView: View {
         .cardStyle()
     }
 
-    private func yandexCard(_ provider: StorageProvider) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: provider.systemImage)
-                    .font(.system(size: 30))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 48, height: 48)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.accentColor.opacity(0.12))
-                    )
-
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        Text(provider.displayName)
-                            .font(.title3.weight(.semibold))
-                        Text(L10n.t("Available"))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.green.opacity(0.12)))
-                        Text(L10n.t("OAuth token required"))
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-
-                    Text(L10n.t("Yandex Disk account via rclone. Browse My Disk, download files and folders, view history and queue."))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 8)
-            }
-
-            if !provider.capabilities.summary.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(provider.capabilities.summary, id: \.self) { capability in
-                        Text(capability)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule().fill(Color.primary.opacity(0.06))
-                            )
-                    }
-                }
-            }
-
-            HStack {
-                Text(L10n.t("Existing rclone connections and app accounts remain available."))
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Spacer(minLength: 12)
-
-                Button {
-                    showingYandexForm = true
-                } label: {
-                    Label(L10n.t("Connect Yandex Disk"), systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!appModel.isRcloneAvailable)
-                .help(appModel.isRcloneAvailable ? L10n.t("Add account using an OAuth token") : L10n.t("Find rclone in Settings first"))
-            }
-        }
-        .cardStyle()
-    }
-
-    /// Доступные облачные провайдеры этапа 7A.
+    /// Cloud storage providers use the same connection-card layout.
     private var cloudProviderCards: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(L10n.t("Other storages"))
+            Text(L10n.t("Storages"))
                 .font(.headline)
 
             VStack(spacing: 10) {
                 ForEach(CloudProviderProfile.all) { profile in
                     cloudCard(profile)
+                }
+
+                if let yandex = appModel.registry.provider(for: .yandexDisk) {
+                    yandexRow(yandex)
                 }
             }
 
@@ -177,10 +105,45 @@ struct AddStorageView: View {
         .cardStyle()
     }
 
+    private func yandexRow(_ provider: StorageProvider) -> some View {
+        providerRow(
+            icon: provider.systemImage,
+            title: provider.displayName,
+            requirementBadge: L10n.t("OAuth token required"),
+            summary: L10n.t("Yandex Disk account via rclone. Browse My Disk, download files and folders, view history and queue."),
+            buttonHelp: appModel.isRcloneAvailable
+                ? L10n.t("Add account using an OAuth token")
+                : L10n.t("Check Components in Settings first")
+        ) {
+            showingYandexForm = true
+        }
+    }
+
     private func cloudCard(_ profile: CloudProviderProfile) -> some View {
+        providerRow(
+            icon: cloudIcon(profile.providerID),
+            title: profile.displayName,
+            requirementBadge: profile.requiresClientCredentials ? L10n.t("own Client ID required") : nil,
+            summary: profile.summary,
+            buttonHelp: appModel.isRcloneAvailable
+                ? L10n.t("Authorize in your default browser")
+                : L10n.t("Check Components in Settings first")
+        ) {
+            cloudProfileToConnect = profile
+        }
+    }
+
+    private func providerRow(
+        icon: String,
+        title: String,
+        requirementBadge: String?,
+        summary: String,
+        buttonHelp: String,
+        action: @escaping () -> Void
+    ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
-                Image(systemName: cloudIcon(profile.providerID))
+                Image(systemName: icon)
                     .font(.system(size: 26))
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 44, height: 44)
@@ -191,7 +154,7 @@ struct AddStorageView: View {
 
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
-                        Text(profile.displayName)
+                        Text(title)
                             .font(.title3.weight(.semibold))
                         Text(L10n.t("Available"))
                             .font(.caption2.weight(.semibold))
@@ -199,14 +162,14 @@ struct AddStorageView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color.green.opacity(0.12)))
-                        if profile.requiresClientCredentials {
-                            Text(L10n.t("own Client ID required"))
+                        if let requirementBadge {
+                            Text(requirementBadge)
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                         }
                     }
 
-                    Text(profile.summary)
+                    Text(summary)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -214,17 +177,13 @@ struct AddStorageView: View {
 
                 Spacer(minLength: 8)
 
-                Button {
-                    cloudProfileToConnect = profile
-                } label: {
+                Button(action: action) {
                     Text(L10n.t("Connect"))
                         .padding(.horizontal, 14)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!appModel.isRcloneAvailable)
-                .help(appModel.isRcloneAvailable
-                      ? L10n.t("Authorize in your default browser")
-                      : L10n.t("Check Components in Settings first"))
+                .help(buttonHelp)
             }
         }
         .padding(14)
@@ -234,7 +193,7 @@ struct AddStorageView: View {
                 .fill(Color.primary.opacity(0.03))
         )
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(L10n.f("Connect %@", profile.displayName))
+        .accessibilityLabel(L10n.f("Connect %@", title))
     }
 
     private func cloudIcon(_ providerID: ProviderID) -> String {

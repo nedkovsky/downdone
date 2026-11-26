@@ -160,27 +160,13 @@ struct BentoHomeView: View {
         let totalCount = appModel.storageConnections.count
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(L10n.t("Storages"))
-                    .font(.system(size: 19, weight: .semibold))
-                    .tracking(-0.4)
-                    .foregroundStyle(palette.ink)
-
-                if totalCount > 0 {
-                    Text("\(totalCount)")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.muted)
-                        .monospacedDigit()
-                }
-
-                Spacer(minLength: 4)
-
-                BentoDrillDownButton(
-                    help: L10n.t("All Storages"),
-                    palette: palette
-                ) {
-                    appModel.navigate(to: .storages)
-                }
+            BentoCardHeaderLink(
+                title: L10n.t("Storages"),
+                count: totalCount,
+                help: L10n.t("All Storages"),
+                palette: palette
+            ) {
+                appModel.navigate(to: .storages)
             }
 
             if recent.isEmpty {
@@ -452,20 +438,12 @@ struct BentoHomeView: View {
 
     private func shareCard(mini: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(L10n.t("Share"))
-                    .font(.system(size: 19, weight: .semibold))
-                    .tracking(-0.4)
-                    .foregroundStyle(palette.ink)
-
-                Spacer(minLength: 4)
-
-                BentoDrillDownButton(
-                    help: L10n.t("All Shares"),
-                    palette: palette
-                ) {
-                    appModel.navigate(to: .share)
-                }
+            BentoCardHeaderLink(
+                title: L10n.t("Share"),
+                help: L10n.t("All Shares"),
+                palette: palette
+            ) {
+                appModel.navigate(to: .share)
             }
 
             Button {
@@ -534,27 +512,13 @@ struct BentoHomeView: View {
         let recent = Array(downloads.historyJobs.prefix(20))
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text(L10n.t("Completed"))
-                    .font(.system(size: 19, weight: .semibold))
-                    .tracking(-0.4)
-                    .foregroundStyle(palette.ink)
-
-                if !downloads.historyJobs.isEmpty {
-                    Text("\(downloads.historyJobs.count)")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.muted)
-                        .monospacedDigit()
-                }
-
-                Spacer(minLength: 4)
-
-                BentoDrillDownButton(
-                    help: L10n.t("Download History"),
-                    palette: palette
-                ) {
-                    appModel.navigate(to: .completedDownloads)
-                }
+            BentoCardHeaderLink(
+                title: L10n.t("Completed"),
+                count: downloads.historyJobs.count,
+                help: L10n.t("Download History"),
+                palette: palette
+            ) {
+                appModel.navigate(to: .completedDownloads)
             }
 
             if recent.isEmpty {
