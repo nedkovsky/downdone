@@ -64,6 +64,8 @@ struct ContentView: View {
         }
         .onOpenURL { url in
             NSApp.activate(ignoringOtherApps: true)
+            hostWindow?.deminiaturize(nil)
+            hostWindow?.makeKeyAndOrderFront(nil)
             if P2PShareLink.isShareURL(url) {
                 appModel.openP2PShareLink(url)
             } else if url.isFileURL, url.pathExtension.lowercased() == "torrent" {

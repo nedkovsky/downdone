@@ -1,13 +1,22 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Компактная секция BitTorrent в настройках. Не меняет HTTP-лимиты.
 struct TorrentSettingsSection: View {
     @EnvironmentObject private var downloads: DownloadManager
 
+    var isCompact: Bool = false
+
     @State private var settings = TorrentSettings.load()
     @State private var downloadLimitText = ""
     @State private var uploadLimitText = ""
     @State private var limitError: String?
+
+    @State private var isDefaultTorrentHandler = false
+    @State private var currentTorrentHandlerName: String?
+    @State private var isUpdatingAssociation = false
+    @State private var associationError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -63,6 +72,17 @@ struct TorrentSettingsSection: View {
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            torrentAssociationRow
+
+            if let associationError {
+                Label(associationError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .cardStyle()
         .onAppear {
@@ -70,6 +90,126 @@ struct TorrentSettingsSection: View {
             downloadLimitText = settings.maxDownloadKBps > 0 ? String(settings.maxDownloadKBps) : ""
             uploadLimitText = settings.maxUploadKBps > 0 ? String(settings.maxUploadKBps) : ""
             downloads.setMaxConcurrentTorrentDownloads(settings.maxConcurrentDownloads)
+            refreshTorrentAssociation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshTorrentAssociation()
+        }
+    }
+
+    @ViewBuilder
+    private var torrentAssociationRow: some View {
+        let infoBlock = VStack(alignment: .leading, spacing: 2) {
+            Text(L10n.t("Open .torrent files with DownDone"))
+                .font(.callout.weight(.medium))
+            if isDefaultTorrentHandler {
+                Text(L10n.t("DownDone is the default app for .torrent files."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let currentName = currentTorrentHandlerName {
+                Text(L10n.f("Currently opened with %@.", currentName))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(L10n.t("Double-clicking a .torrent file in Finder will open it directly in DownDone."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        let controlBlock = Group {
+            if isDefaultTorrentHandler {
+                Label(L10n.t("Default"), systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+            } else {
+                Button {
+                    Task { await associateTorrentFiles() }
+                } label: {
+                    if isUpdatingAssociation {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text(L10n.t("Set as Default"))
+                    }
+                }
+                .controlSize(.small)
+                .disabled(isUpdatingAssociation)
+            }
+        }
+
+        if isCompact {
+            VStack(alignment: .leading, spacing: 8) {
+                infoBlock
+                controlBlock
+            }
+        } else {
+            HStack(spacing: 12) {
+                infoBlock
+                Spacer(minLength: 12)
+                controlBlock
+            }
+        }
+    }
+
+    private static var torrentContentTypes: [UTType] {
+        var types: [UTType] = []
+        if let byExtension = UTType(filenameExtension: "torrent") {
+            types.append(byExtension)
+        }
+        if let declared = UTType("org.bittorrent.torrent"),
+           !types.contains(declared) {
+            types.append(declared)
+        }
+        return types
+    }
+
+    private func refreshTorrentAssociation() {
+        let currentAppBundleURL = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+        let primaryType = Self.torrentContentTypes.first ?? UTType("org.bittorrent.torrent")
+        guard let primaryType,
+              let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: primaryType) else {
+            isDefaultTorrentHandler = false
+            currentTorrentHandlerName = nil
+            return
+        }
+
+        let resolvedHandler = handlerURL.standardizedFileURL.resolvingSymlinksInPath()
+        if resolvedHandler == currentAppBundleURL {
+            isDefaultTorrentHandler = true
+            currentTorrentHandlerName = nil
+        } else {
+            isDefaultTorrentHandler = false
+            currentTorrentHandlerName = FileManager.default.displayName(atPath: handlerURL.path)
+                .replacingOccurrences(of: ".app", with: "")
+        }
+    }
+
+    private func associateTorrentFiles() async {
+        let types = Self.torrentContentTypes
+        guard !types.isEmpty else { return }
+
+        isUpdatingAssociation = true
+        associationError = nil
+        defer { isUpdatingAssociation = false }
+
+        do {
+            for type in types {
+                try await NSWorkspace.shared.setDefaultApplication(
+                    at: Bundle.main.bundleURL,
+                    toOpen: type
+                )
+            }
+            refreshTorrentAssociation()
+        } catch {
+            associationError = L10n.f(
+                "Could not set DownDone as the default app for .torrent files: %@",
+                error.localizedDescription
+            )
+            refreshTorrentAssociation()
         }
     }
 

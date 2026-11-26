@@ -24,7 +24,7 @@ struct ConnectionsView: View {
                 updatesCard
                 appearanceCard
                 languageCard
-                TorrentSettingsSection()
+                TorrentSettingsSection(isCompact: isCompact)
                 accountsCard
                 if let migrationWarning = accountManager.keychainMigrationWarning {
                     migrationWarningCard(migrationWarning)
