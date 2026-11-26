@@ -15,7 +15,7 @@ struct ComponentStatus: Sendable, Equatable {
     let source: DependencyComponentSource?
     let isAvailable: Bool
     let state: DependencyValidationState
-    /// Целостность встроенного бинарника подтверждена SHA-256.
+    /// Целостность встроенного или обновлённого бинарника подтверждена SHA-256.
     let integrityVerified: Bool
     /// Краткое пояснение состояния для пользователя.
     let message: String?
@@ -64,11 +64,11 @@ final class Locked<Value>: @unchecked Sendable {
 /// FileManager.
 ///
 /// Приоритет источников: пользовательский (осознанный выбор владельца,
-/// помечается предупреждением о доверии) → встроенный (проверяется по
-/// зафиксированному SHA-256) → системный. Встроенный бинарник обязан
+/// помечается предупреждением о доверии) → проверенное обновление yt-dlp →
+/// встроенный (проверяется по зафиксированному SHA-256) → системный. Встроенный бинарник обязан
 /// совпадать с SHA-256; изменённый файл не запускается как встроенный.
 final class DependencyManager: @unchecked Sendable {
-    static let shared = DependencyManager()
+    static let shared = DependencyManager(ytdlpUpdates: .shared)
 
     private struct State {
         var descriptors: [DependencyComponentID: DependencyDescriptor] = [:]
@@ -84,6 +84,7 @@ final class DependencyManager: @unchecked Sendable {
     private let runner: any ProcessRunning
     private let bundleURLProvider: @Sendable () -> URL?
     private let defaults: UserDefaults?
+    private let ytdlpUpdates: YTDLPUpdateStore?
 
     init(
         descriptors: [DependencyDescriptor] = DependencyCatalog.bundled,
@@ -92,7 +93,8 @@ final class DependencyManager: @unchecked Sendable {
         bundleURLProvider: @escaping @Sendable () -> URL? = {
             Bundle.main.bundleURL
         },
-        defaults: UserDefaults? = .standard
+        defaults: UserDefaults? = .standard,
+        ytdlpUpdates: YTDLPUpdateStore? = nil
     ) {
         var map: [DependencyComponentID: DependencyDescriptor] = [:]
         for descriptor in descriptors {
@@ -103,6 +105,7 @@ final class DependencyManager: @unchecked Sendable {
         self.runner = runner
         self.bundleURLProvider = bundleURLProvider
         self.defaults = defaults
+        self.ytdlpUpdates = ytdlpUpdates
     }
 
     // MARK: - Registry
@@ -232,14 +235,10 @@ final class DependencyManager: @unchecked Sendable {
     /// целостность SHA-256 (для встроенных) и версия. Тяжёлые операции
     /// выполняются вне главного потока.
     @discardableResult
-    func validate(_ id: DependencyComponentID) async -> ComponentStatus {
-        let alreadyValidating = state.withLock { state -> Bool in
-            if state.isValidating.contains(id) { return true }
-            state.isValidating.insert(id)
-            return false
-        }
-        if alreadyValidating {
-            return status(for: id)
+    func validate(_ id: DependencyComponentID, waitForCurrent: Bool = false) async -> ComponentStatus {
+        while !state.withLock({ $0.isValidating.insert(id).inserted }) {
+            guard waitForCurrent, !Task.isCancelled else { return status(for: id) }
+            try? await Task.sleep(for: .milliseconds(50))
         }
         defer {
             _ = state.withLock { $0.isValidating.remove(id) }
@@ -265,6 +264,27 @@ final class DependencyManager: @unchecked Sendable {
         for id in componentIDs() {
             await validate(id)
         }
+    }
+
+    func installYTDLPUpdate(version: String) async throws {
+        guard let ytdlpUpdates,
+              let descriptor = descriptor(for: .ytDlp),
+              userPath(for: .ytDlp) == nil,
+              MediaComponentUpdater.compare(version, descriptor.pinnedVersion) == .orderedDescending else {
+            throw MediaComponentUpdater.UpdateError.response
+        }
+        try await MediaComponentUpdater(runner: runner).install(version: version, in: ytdlpUpdates)
+        let status = await validate(.ytDlp, waitForCurrent: true)
+        guard status.source == .verifiedUpdate, status.version == version else {
+            throw MediaComponentUpdater.UpdateError.executable
+        }
+        MediaMetadataCache.shared.invalidateAll()
+    }
+
+    func useBundledYTDLP() async throws {
+        try ytdlpUpdates?.useBundledVersion()
+        await validate(.ytDlp, waitForCurrent: true)
+        MediaMetadataCache.shared.invalidateAll()
     }
 
     private func store(
@@ -301,7 +321,29 @@ final class DependencyManager: @unchecked Sendable {
             }
         }
 
-        // 2. Встроенный компонент: обязателен и проверяется по SHA-256.
+        if descriptor.id == .ytDlp,
+           let candidate = ytdlpUpdates?.activeCandidate(newerThan: descriptor.pinnedVersion) {
+            let values = try? candidate.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            if let values, values.isRegularFile == true, values.isSymbolicLink == false,
+               let size = values.fileSize, size > 0, size <= MediaComponentUpdater.maximumBinarySize,
+               await Self.sha256Hex(ofFileAt: candidate.url) == candidate.digest {
+                switch await validateExecutable(
+                    candidate.url,
+                    descriptor: descriptor,
+                    source: .verifiedUpdate,
+                    integrityVerified: true,
+                    additionalWarning: nil,
+                    expectedVersion: candidate.version
+                ) {
+                case .success(let status):
+                    return ValidationOutcome(status: status, url: candidate.url)
+                case .failure(let message):
+                    notes.append(message)
+                }
+            }
+        }
+
+        // Встроенный компонент проверяется по SHA-256.
         if let bundledURL = bundledURL(for: descriptor.id) {
             switch await validateBundled(bundledURL, descriptor: descriptor) {
             case .success(let status):
@@ -416,7 +458,8 @@ final class DependencyManager: @unchecked Sendable {
         descriptor: DependencyDescriptor,
         source: DependencyComponentSource,
         integrityVerified: Bool,
-        additionalWarning additional: String?
+        additionalWarning additional: String?,
+        expectedVersion: String? = nil
     ) async -> ValidationStep {
         let architectures = MachOArchitecture.architectures(ofFileAt: url)
         if architectures.isEmpty {
@@ -433,7 +476,7 @@ final class DependencyManager: @unchecked Sendable {
         do {
             result = try await runner.run(
                 executableURL: url,
-                arguments: descriptor.versionArguments,
+                arguments: expectedVersion == nil ? descriptor.versionArguments : ["--ignore-config", "--version"],
                 timeout: 15,
                 environment: nil,
                 onOutput: nil
@@ -442,7 +485,7 @@ final class DependencyManager: @unchecked Sendable {
             return .failure(L10n.f("Failed to launch: %@", error.localizedDescription))
         }
 
-        guard result.exitCode == 0 else {
+        guard result.exitCode == 0, !result.timedOut else {
             return .failure(L10n.f("Failed to launch (exit code %lld).", Int64(result.exitCode)))
         }
         let firstLine = result.stdoutText
@@ -453,15 +496,17 @@ final class DependencyManager: @unchecked Sendable {
 
         // Файл, который выводит ожидаемую строку версии, признаётся
         // компонентом; произвольный файл с тем же именем — нет.
-        guard firstLine.lowercased().contains(descriptor.versionOutputNeedle.lowercased()) else {
+        let versionMatches = expectedVersion.map { firstLine == $0 }
+            ?? firstLine.lowercased().contains(descriptor.versionOutputNeedle.lowercased())
+        guard versionMatches else {
             return .failure(L10n.f("File does not behave like %@.", descriptor.displayName))
         }
 
-        let parsedVersion = Self.firstSemanticVersion(in: firstLine)
+        let parsedVersion = expectedVersion ?? Self.firstSemanticVersion(in: firstLine)
         var state = DependencyValidationState.ready
         var warningMessage: String? = nil
 
-        if let parsedVersion, parsedVersion != descriptor.pinnedVersion {
+        if expectedVersion == nil, let parsedVersion, parsedVersion != descriptor.pinnedVersion {
             let comparison = Self.compareVersions(parsedVersion, descriptor.pinnedVersion)
             let detail: String
             switch comparison {

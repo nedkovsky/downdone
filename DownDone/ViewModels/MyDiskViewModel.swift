@@ -20,6 +20,7 @@ final class StorageBrowserViewModel: ObservableObject {
 
     private let registry: ProviderRegistry
     private var activeRequestID = UUID()
+    private var lastErrorWasCredentialUnavailable = false
 
     init(registry: ProviderRegistry) {
         self.registry = registry
@@ -74,6 +75,7 @@ final class StorageBrowserViewModel: ObservableObject {
         items = []
         errorMessage = nil
         loadedOnce = false
+        lastErrorWasCredentialUnavailable = false
     }
 
     /// Обновляет подпись/статус подключения, не сбрасывая открытую папку.
@@ -96,7 +98,12 @@ final class StorageBrowserViewModel: ObservableObject {
         if isLoading { return }
 
         await load(path: currentPath)
-        guard !loadedOnce, errorMessage != nil, !Task.isCancelled else { return }
+        guard !loadedOnce,
+              errorMessage != nil,
+              !lastErrorWasCredentialUnavailable,
+              !Task.isCancelled else {
+            return
+        }
         try? await Task.sleep(for: .milliseconds(450))
         guard !Task.isCancelled else { return }
         await load(path: currentPath)
@@ -110,6 +117,7 @@ final class StorageBrowserViewModel: ObservableObject {
         errorMessage = nil
         items = []
         isLoading = false
+        lastErrorWasCredentialUnavailable = false
         await loadInitial()
     }
 
@@ -121,6 +129,7 @@ final class StorageBrowserViewModel: ObservableObject {
         errorMessage = nil
         items = []
         isLoading = false
+        lastErrorWasCredentialUnavailable = false
     }
 
     func load() async {
@@ -180,6 +189,7 @@ final class StorageBrowserViewModel: ObservableObject {
         activeRequestID = requestID
         isLoading = true
         errorMessage = nil
+        lastErrorWasCredentialUnavailable = false
 
         do {
             let loadedItems = try await adapter.list(connection: connection, path: normalizedPath)
@@ -191,11 +201,13 @@ final class StorageBrowserViewModel: ObservableObject {
             }
             loadedOnce = true
             isLoading = false
+            lastErrorWasCredentialUnavailable = false
         } catch is CancellationError {
             guard activeRequestID == requestID else { return }
             isLoading = false
         } catch {
             guard activeRequestID == requestID else { return }
+            lastErrorWasCredentialUnavailable = (error is CloudCredentialUnavailableError)
             items = []
             errorMessage = error.localizedDescription
             isLoading = false

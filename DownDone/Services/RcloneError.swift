@@ -32,11 +32,18 @@ enum RcloneError: LocalizedError, Equatable {
 
     var isAuthorizationFailure: Bool {
         guard case .commandFailed(let message, _) = self else { return false }
+        return Self.isAuthorizationFailureMessage(message)
+    }
+
+    static func isAuthorizationFailureMessage(_ message: String) -> Bool {
         let lowered = message.lowercased()
         return lowered.contains("unauthorized")
             || lowered.contains("401")
             || lowered.contains("token")
             || lowered.contains("auth")
             || lowered.contains("invalid_grant")
+            || lowered.contains("token expired")
+            || lowered.contains("invalid refresh")
+            || lowered.contains("config reconnect")
     }
 }

@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct StorageBrowserView: View {
+    @EnvironmentObject private var accountManager: AccountManager
     @EnvironmentObject private var downloads: DownloadManager
     @ObservedObject var viewModel: StorageBrowserViewModel
     var onOpenSettings: () -> Void = {}
@@ -67,6 +68,9 @@ struct StorageBrowserView: View {
             if let errorMessage = viewModel.errorMessage {
                 LoadErrorView(
                     message: errorMessage,
+                    backoffState: viewModel.connection.flatMap {
+                        accountManager.preflightBackoff(forAccountID: $0.configurationIdentifier)
+                    },
                     onRetry: { Task { await viewModel.retry() } },
                     onOpenSettings: onOpenSettings
                 )

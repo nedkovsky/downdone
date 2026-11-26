@@ -5,6 +5,8 @@ import Foundation
 final class AccountManager: ObservableObject {
     @Published private(set) var accounts: [Account] = []
     @Published private(set) var appAccounts: [AppAccountRecord] = []
+    /// Активные состояния exponential backoff после неудачных preflight-попыток (B-3).
+    @Published private(set) var preflightBackoffStates: [UUID: CloudPreflightBackoffState] = [:]
 
     var executableURL: URL?
 
@@ -50,9 +52,16 @@ final class AccountManager: ObservableObject {
                 credentials: credentials
             )
         }
+        let onBackoffStateChanged: @Sendable (UUID, CloudPreflightBackoffState?) -> Void = { appAccountID, state in
+            Task { @MainActor in
+                guard let manager = box.manager() else { return }
+                manager.applyBackoffStateChange(appAccountID: appAccountID, state: state)
+            }
+        }
         self.cloudCredentials = CloudCredentialCoordinator(
             store: credentialStore,
-            refreshProvider: refreshProvider
+            refreshProvider: refreshProvider,
+            onBackoffStateChanged: onBackoffStateChanged
         )
         self.appAccounts = metadataStore.load()
         rebuildAccounts()
@@ -246,9 +255,73 @@ final class AccountManager: ObservableObject {
         account(forID: connection.configurationIdentifier)
     }
 
+    /// Возвращает сохранённые Client ID / Client Secret облачного аккаунта
+    /// для предзаполнения формы переподключения (без повторного ручного ввода).
+    func existingClientCredentials(for account: Account) async -> (clientID: String, clientSecret: String)? {
+        guard account.source == .oauthToken,
+              let appID = account.appAccountID,
+              CloudProviderProfile.all.contains(where: { $0.providerID == account.providerID }) else {
+            return nil
+        }
+
+        let credentials: CloudAccountCredentials?
+        if let cached = await cloudCredentials.currentCredentials(appAccountID: appID) {
+            credentials = cached
+        } else {
+            let store = credentialStore
+            let serialized = await Task.detached(priority: .userInitiated) {
+                try? store.readToken(for: appID)
+            }.value
+            credentials = serialized.flatMap { try? CloudAccountCredentials.deserialize(from: $0) }
+        }
+
+        guard let clientID = credentials?.clientID, !clientID.isEmpty,
+              let clientSecret = credentials?.clientSecret, !clientSecret.isEmpty else {
+            return nil
+        }
+        return (clientID, clientSecret)
+    }
+
+    /// Возвращает активное состояние exponential backoff для аккаунта (nil, если окно истекло).
+    func preflightBackoff(for account: Account, now: Date = Date()) -> CloudPreflightBackoffState? {
+        guard let appID = account.appAccountID,
+              let state = preflightBackoffStates[appID],
+              state.isActive(at: now) else {
+            return nil
+        }
+        return state
+    }
+
+    /// Возвращает активное состояние exponential backoff по ID аккаунта (nil, если окно истекло).
+    func preflightBackoff(forAccountID id: String, now: Date = Date()) -> CloudPreflightBackoffState? {
+        guard let account = account(forID: id) else { return nil }
+        return preflightBackoff(for: account, now: now)
+    }
+
+    private func applyBackoffStateChange(appAccountID: UUID, state: CloudPreflightBackoffState?) {
+        if let state {
+            if preflightBackoffStates[appAccountID] != state {
+                preflightBackoffStates[appAccountID] = state
+            }
+        } else if preflightBackoffStates[appAccountID] != nil {
+            preflightBackoffStates.removeValue(forKey: appAccountID)
+        }
+    }
+
     /// Асинхронно получает сервис. Чтение Keychain выполняется вне MainActor,
     /// чтобы системный запрос доступа не блокировал отрисовку интерфейса.
     func serviceAsync(forAccountID id: String) async throws -> RcloneService {
+        try await serviceWithLeaseAsync(forAccountID: id, forceRefreshIfVersion: nil).service
+    }
+
+    /// Асинхронно получает сервис и версию OAuth lease (для облачных провайдеров).
+    /// Передача `forceRefreshIfVersion` при повторе после auth-ошибки заставляет
+    /// координатор выполнить принудительный single-flight preflight, если версия
+    /// токена ещё не обновилась другим процессом (B-1).
+    func serviceWithLeaseAsync(
+        forAccountID id: String,
+        forceRefreshIfVersion: UInt64? = nil
+    ) async throws -> (service: RcloneService, leaseVersion: UInt64?) {
         guard let executableURL else {
             throw AccountError.rcloneUnavailable
         }
@@ -258,7 +331,7 @@ final class AccountManager: ObservableObject {
 
         switch account.source {
         case .rcloneConfig:
-            return RcloneService(executableURL: executableURL)
+            return (RcloneService(executableURL: executableURL), nil)
 
         case .oauthToken:
             guard let appID = account.appAccountID else {
@@ -266,12 +339,14 @@ final class AccountManager: ObservableObject {
             }
 
             if let profile = CloudProviderProfile.all.first(where: { $0.providerID == account.providerID }) {
-                return try await cloudService(
+                let result = try await cloudService(
                     account: account,
                     appID: appID,
                     profile: profile,
-                    executableURL: executableURL
+                    executableURL: executableURL,
+                    forceRefreshIfVersion: forceRefreshIfVersion
                 )
+                return (result.service, result.leaseVersion)
             }
 
             let store = credentialStore
@@ -294,21 +369,26 @@ final class AccountManager: ObservableObject {
             guard let token, !token.isEmpty else {
                 throw AccountError.tokenMissing
             }
-            return RcloneService(
-                executableURL: executableURL,
-                configMode: .temporary(remoteName: account.remoteName, token: token)
+            return (
+                RcloneService(
+                    executableURL: executableURL,
+                    configMode: .temporary(remoteName: account.remoteName, token: token)
+                ),
+                nil
             )
         }
     }
 
-    /// Сервис для облачных провайдеров (этап 7A): временный конфиг
-    /// из RcloneRemoteConfig + синхронизация refresh-токенов в Keychain.
+    /// Сервис для облачных провайдеров (этап 7A + B-1/B-2): временный конфиг
+    /// из RcloneRemoteConfig + периодическая и финальная синхронизация
+    /// refresh-токенов в Keychain через checkpointOperation.
     private func cloudService(
         account: Account,
         appID: UUID,
         profile: CloudProviderProfile,
-        executableURL: URL
-    ) async throws -> RcloneService {
+        executableURL: URL,
+        forceRefreshIfVersion: UInt64? = nil
+    ) async throws -> (service: RcloneService, leaseVersion: UInt64) {
         // Этап 8.1: сначала состояние координатора — если credentials уже
         // загружены в этом запуске, Keychain повторно не читается.
         let serialized: String?
@@ -342,7 +422,8 @@ final class AccountManager: ObservableObject {
         // истёкший токен не выдаётся — пробрасываем понятную ошибку.
         let lease = try await cloudCredentials.beginOperation(
             appAccountID: appID,
-            initial: credentials
+            initial: credentials,
+            forceRefreshIfVersion: forceRefreshIfVersion
         )
 
         var options = lease.credentials.options
@@ -361,27 +442,43 @@ final class AccountManager: ObservableObject {
             options: options
         )
 
-        // Синхронизация refresh-токенов: rclone перезаписывает token
-        // во временном конфиге при обновлении; коммит идёт через
-        // координатор с проверкой поколения (см. CloudCredentialCoordinator).
+        // Синхронизация refresh-токенов (B-2): поддерживает как периодические
+        // in-flight checkpoint'ы во время длительных загрузок, так и финальный commit.
         let coordinator = cloudCredentials
+        let leaseBox = LeaseBox(lease)
         let synchronizer: @Sendable (String) async -> Void = { updatedToken in
-            await coordinator.endOperation(lease, refreshedToken: updatedToken)
+            let currentLease = leaseBox.get()
+            if let updatedLease = await coordinator.checkpointOperation(
+                currentLease,
+                refreshedToken: updatedToken
+            ) {
+                leaseBox.set(updatedLease)
+            }
         }
 
-        return RcloneService(
+        let service = RcloneService(
             executableURL: executableURL,
             configMode: .remote(config, tokenSynchronizer: synchronizer)
         )
+        return (service, lease.version)
     }
 
     func check(_ account: Account) async throws {
-        let service = try await serviceAsync(forAccountID: account.id)
         let backendType = CloudProviderProfile.all
             .first(where: { $0.providerID == account.providerID })?.backendType ?? "yandex"
-        try await service.checkConnection(
-            remote: RemoteConnection(name: account.remoteName, type: backendType)
-        )
+        let remote = RemoteConnection(name: account.remoteName, type: backendType)
+
+        let first = try await serviceWithLeaseAsync(forAccountID: account.id)
+        do {
+            try await first.service.checkConnection(remote: remote)
+        } catch let error as RcloneError
+            where error.isAuthorizationFailure && first.leaseVersion != nil && !Task.isCancelled {
+            let retry = try await serviceWithLeaseAsync(
+                forAccountID: account.id,
+                forceRefreshIfVersion: first.leaseVersion
+            )
+            try await retry.service.checkConnection(remote: remote)
+        }
     }
 
     /// Проверяет введённый токен через одноразовую защищённую конфигурацию.
@@ -740,5 +837,28 @@ private final class WeakManagerBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return stored
+    }
+}
+
+/// Потокобезопасная ячейка текущего Lease для последовательных in-flight
+/// checkpoint'ов во время длительной операции rclone (B-2).
+private final class LeaseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lease: CloudCredentialCoordinator.Lease
+
+    init(_ lease: CloudCredentialCoordinator.Lease) {
+        self.lease = lease
+    }
+
+    func get() -> CloudCredentialCoordinator.Lease {
+        lock.lock()
+        defer { lock.unlock() }
+        return lease
+    }
+
+    func set(_ newLease: CloudCredentialCoordinator.Lease) {
+        lock.lock()
+        defer { lock.unlock() }
+        lease = newLease
     }
 }

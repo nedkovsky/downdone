@@ -397,6 +397,16 @@ enum MediaFileVerifier {
                     L10n.f("codec %@ does not match M4A/AAC.", codecText)
                 )
             }
+        case .flac, .wav:
+            let matches = options.audioFormat == .flac
+                ? audio.codec == "flac"
+                : audio.codec?.hasPrefix("pcm_") == true
+            guard matches else {
+                throw MediaError.fileVerificationFailed(
+                    L10n.f("audio codec %@ does not match selected %@.",
+                           audio.codec?.uppercased() ?? L10n.t("unknown"), options.audioFormat.title)
+                )
+            }
         case .original:
             if let expectedCodec = selection.audioFormat?.audioCodec, let actualCodec = audio.codec {
                 guard codecMatches(expectedCodec, actualCodec) else {
@@ -881,7 +891,7 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
             "mediaAudioFormat": options.audioFormat.rawValue,
             "mediaQuality": options.videoQualityHeight.map(String.init) ?? "best"
         ]
-        if options.mode == .audio {
+        if options.mode == .audio && options.audioFormat == .mp3 {
             result["mediaMp3Bitrate"] = String(options.mp3Bitrate)
         }
         return result
@@ -902,6 +912,7 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
                 executableURL: tools.ffprobe,
                 arguments: [
                     "-v", "error",
+                    "-protocol_whitelist", "file",
                     "-show_entries",
                     "stream=codec_type,codec_name,width,height"
                         + ":stream_side_data=rotation"

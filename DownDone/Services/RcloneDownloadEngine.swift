@@ -4,20 +4,27 @@ import Foundation
 @MainActor
 final class RcloneDownloadEngine: DownloadEngine {
     typealias ServiceProvider = (String) async throws -> RcloneService
+    typealias LeaseAwareServiceProvider = (String, UInt64?) async throws -> (RcloneService, UInt64?)
 
     let kind: DownloadEngineKind = .rclone
 
-    private let serviceProvider: ServiceProvider
+    private let leaseAwareServiceProvider: LeaseAwareServiceProvider
 
     init(serviceProvider: @escaping ServiceProvider) {
-        self.serviceProvider = serviceProvider
+        self.leaseAwareServiceProvider = { accountID, _ in
+            let service = try await serviceProvider(accountID)
+            return (service, nil)
+        }
+    }
+
+    init(leaseAwareServiceProvider: @escaping LeaseAwareServiceProvider) {
+        self.leaseAwareServiceProvider = leaseAwareServiceProvider
     }
 
     func download(
         job: DownloadJob,
         progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
     ) async throws {
-        let service = try await serviceProvider(job.accountID)
         try Task.checkCancellation()
 
         let destinationExists = FileManager.default.fileExists(atPath: job.destinationURL.path)
@@ -38,32 +45,25 @@ final class RcloneDownloadEngine: DownloadEngine {
             )
         }
 
-        let parser = RcloneStatsParser()
-        let latestSnapshot = LatestSnapshotBox()
-        let progressCallback: @Sendable (RcloneProgressSnapshot) -> Void = { snapshot in
-            latestSnapshot.set(snapshot)
-            Task { @MainActor in
-                progress(DownloadEngineProgress(
-                    bytes: snapshot.bytes,
-                    totalBytes: snapshot.totalBytes,
-                    speed: snapshot.speed,
-                    eta: snapshot.eta
-                ))
+        var succeeded = false
+        defer {
+            if !succeeded, !job.isDirectory, !destinationExists {
+                try? FileManager.default.removeItem(at: job.destinationURL)
             }
         }
-        let progressHandler: ProcessOutputHandler = { stream, data in
-            guard stream == .stderr else { return }
-            parser.append(data, onStats: progressCallback)
-        }
 
-        let rcEndpoint = RcloneRCEndpoint.make()
-        let rcClient: RcloneRCClient? = rcEndpoint.flatMap { RcloneRCClient(endpoint: $0) }
-        let poller: Task<Void, Never>? = rcClient.map { client in
-            Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    guard !Task.isCancelled else { break }
-                    guard let snapshot = await client.fetchStats() else { continue }
+        var failedLeaseVersion: UInt64?
+
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            let (service, leaseVersion) = try await leaseAwareServiceProvider(job.accountID, failedLeaseVersion)
+            try Task.checkCancellation()
+
+            let parser = RcloneStatsParser()
+            let latestSnapshot = LatestSnapshotBox()
+            let progressCallback: @Sendable (RcloneProgressSnapshot) -> Void = { snapshot in
+                latestSnapshot.set(snapshot)
+                Task { @MainActor in
                     progress(DownloadEngineProgress(
                         bytes: snapshot.bytes,
                         totalBytes: snapshot.totalBytes,
@@ -72,48 +72,81 @@ final class RcloneDownloadEngine: DownloadEngine {
                     ))
                 }
             }
-        }
-        defer { poller?.cancel() }
-
-        var succeeded = false
-        defer {
-            if !succeeded, !job.isDirectory, !destinationExists {
-                try? FileManager.default.removeItem(at: job.destinationURL)
+            let progressHandler: ProcessOutputHandler = { stream, data in
+                guard stream == .stderr else { return }
+                parser.append(data, onStats: progressCallback)
             }
-        }
 
-        let arguments = Self.downloadArguments(for: job, rcEndpoint: rcEndpoint)
-        let result = try await service.executeProcess(
-            arguments: arguments,
-            timeout: Self.downloadTimeout,
-            environment: Self.rcEnvironment(for: rcEndpoint),
-            onOutput: progressHandler
-        )
+            let rcEndpoint = RcloneRCEndpoint.make()
+            let rcClient: RcloneRCClient? = rcEndpoint.flatMap { RcloneRCClient(endpoint: $0) }
+            let poller: Task<Void, Never>? = rcClient.map { client in
+                Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        guard !Task.isCancelled else { break }
+                        guard let snapshot = await client.fetchStats() else { continue }
+                        progress(DownloadEngineProgress(
+                            bytes: snapshot.bytes,
+                            totalBytes: snapshot.totalBytes,
+                            speed: snapshot.speed,
+                            eta: snapshot.eta
+                        ))
+                    }
+                }
+            }
 
-        parser.flush(onStats: progressCallback)
-        if let snapshot = latestSnapshot.get() {
-            progress(DownloadEngineProgress(
-                bytes: snapshot.bytes,
-                totalBytes: snapshot.totalBytes,
-                speed: snapshot.speed,
-                eta: snapshot.eta
-            ))
-        }
+            let arguments = Self.downloadArguments(for: job, rcEndpoint: rcEndpoint)
+            let result: ProcessResult
+            do {
+                result = try await service.executeProcess(
+                    arguments: arguments,
+                    timeout: Self.downloadTimeout,
+                    environment: Self.rcEnvironment(for: rcEndpoint),
+                    onOutput: progressHandler
+                )
+            } catch {
+                poller?.cancel()
+                throw error
+            }
+            poller?.cancel()
 
-        if result.timedOut {
-            throw DownloadEngineError.rcloneTimedOut
-        }
-        guard result.exitCode == 0 else {
+            parser.flush(onStats: progressCallback)
+            if let snapshot = latestSnapshot.get() {
+                progress(DownloadEngineProgress(
+                    bytes: snapshot.bytes,
+                    totalBytes: snapshot.totalBytes,
+                    speed: snapshot.speed,
+                    eta: snapshot.eta
+                ))
+            }
+
+            if result.timedOut {
+                throw DownloadEngineError.rcloneTimedOut
+            }
+            if result.exitCode == 0 {
+                succeeded = true
+                return
+            }
+
             let raw = result.stderrText
             let message = DownloadErrorParser.message(fromJSONLogs: raw)
                 ?? RcloneService.sanitizedErrorMessage(raw)
+
+            if attempt == 0,
+               !Task.isCancelled,
+               let leaseVersion,
+               RcloneError.isAuthorizationFailureMessage(raw)
+                || RcloneError.isAuthorizationFailureMessage(message) {
+                failedLeaseVersion = leaseVersion
+                continue
+            }
+
             throw DownloadEngineError.rcloneFailed(
                 message.isEmpty
                     ? L10n.f("rclone exited with an error (code %lld).", Int(result.exitCode))
                     : message
             )
         }
-        succeeded = true
     }
 
     // MARK: - Command building

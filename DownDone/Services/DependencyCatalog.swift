@@ -29,12 +29,14 @@ struct DependencyComponentID: Hashable, RawRepresentable, Sendable {
 /// Откуда получен используемый компонент.
 enum DependencyComponentSource: String, Sendable {
     case bundled
+    case verifiedUpdate
     case user
     case system
 
     var title: String {
         switch self {
         case .bundled: L10n.t("Bundled")
+        case .verifiedUpdate: L10n.t("Verified update")
         case .user: L10n.t("Custom")
         case .system: L10n.t("dependency.source.system", default: "System")
         }
@@ -43,6 +45,7 @@ enum DependencyComponentSource: String, Sendable {
     var shortTitle: String {
         switch self {
         case .bundled: L10n.t("bundled")
+        case .verifiedUpdate: L10n.t("Verified update")
         case .user: L10n.t("custom")
         case .system: L10n.t("system")
         }

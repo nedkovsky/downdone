@@ -13,6 +13,7 @@ struct AddCloudAccountView: View {
     let onSaved: (Account) -> Void
 
     @StateObject private var viewModel: AddCloudAccountViewModel
+    @State private var showingGoogleHelp = false
 
     init(
         profile: CloudProviderProfile,
@@ -63,8 +64,12 @@ struct AddCloudAccountView: View {
             footer
         }
         .padding(22)
-        .frame(width: 560, height: 460)
+        .frame(width: 560, height: profile.requiresClientCredentials ? 500 : 460)
+        .sheet(isPresented: $showingGoogleHelp) {
+            GoogleDriveOAuthHelpSheet(rcloneGuideURL: profile.helpURL)
+        }
         .task {
+            await viewModel.loadExistingCredentialsIfNeeded(using: accountManager)
             if viewModel.stage == .validating {
                 await runValidationAndOfferSave()
             }
@@ -139,13 +144,33 @@ struct AddCloudAccountView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Button(L10n.t("rclone guide for creating a Client ID")) {
-                        if let url = profile.helpURL {
-                            NSWorkspace.shared.open(url)
+                    if viewModel.isReconnect {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .padding(.top, 1)
+                            Text(L10n.t("If Google Drive disconnects every 7 days, switch your OAuth app from “Testing” to “In production” (Publish App) in Google Cloud Console — no Google verification is needed for personal use."))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.link)
+
+                    HStack(spacing: 12) {
+                        Button(L10n.t("How to get Client ID & Secret?")) {
+                            showingGoogleHelp = true
+                        }
+                        .controlSize(.small)
+
+                        Button(L10n.t("rclone guide for creating a Client ID")) {
+                            if let url = profile.helpURL {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.link)
+                    }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -334,6 +359,113 @@ struct AddCloudAccountView: View {
         case .dropbox: return "shippingbox"
         case .oneDrive: return "cloud.sun"
         default: return "cloud.fill"
+        }
+    }
+}
+
+private struct GoogleDriveOAuthHelpSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let rcloneGuideURL: URL?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(L10n.t("How to Connect Google Drive"))
+                    .font(.title2.weight(.semibold))
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("Close"))
+            }
+            .padding(24)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.t("Why Your Own Client ID Is Required"))
+                            .font(.headline)
+                        Text(L10n.t("Google restricts shared OAuth clients for Google Drive, and rclone's built-in Client ID is being retired in 2026. Creating a personal Desktop OAuth client in Google Cloud Console is free and takes about 2 minutes."))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.t("Step-by-Step Setup in Google Cloud Console"))
+                            .font(.headline)
+
+                        numberedStep(1, L10n.t("Open Google Cloud Console and create a new project (or select an existing one)."))
+                        numberedStep(2, L10n.t("Go to APIs & Services → Library, search for “Google Drive API”, and click Enable."))
+                        numberedStep(3, L10n.t("Open Google Auth Platform → Branding / Audience (or OAuth consent screen), choose External, enter an app name and email, and save."))
+                        numberedStep(4, L10n.t("Open Google Auth Platform → Clients (or APIs & Services → Credentials → Create Credentials → OAuth client ID), select Desktop app, and create it."))
+                        numberedStep(5, L10n.t("Copy the Client ID and Client Secret and paste them into DownDone."))
+
+                        HStack(spacing: 14) {
+                            if let consoleURL = URL(string: "https://console.cloud.google.com/") {
+                                Link(L10n.t("Open Google Cloud Console"), destination: consoleURL)
+                                    .font(.callout)
+                            }
+                            if let rcloneGuideURL {
+                                Link(L10n.t("rclone guide for creating a Client ID"), destination: rcloneGuideURL)
+                                    .font(.callout)
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(L10n.t("Important: Avoid the 7-Day Token Expiry"), systemImage: "exclamationmark.triangle.fill")
+                            .font(.headline)
+                            .foregroundStyle(.orange)
+
+                        Text(L10n.t("If you leave your app in “Testing” mode, Google expires the refresh token every 7 days and you will have to reconnect every week."))
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(L10n.t("To make the connection long-lived, open Google Auth Platform → Audience (or OAuth consent screen) and click “Publish App” to switch to “In production”. You do not need to submit the app for Google verification for personal use."))
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(L10n.t("On your first sign-in, Google will show “Google hasn't verified this app”. Click Advanced → Go to your app (unsafe) to approve your own personal client."))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.orange.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+                    )
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(width: 660, height: 560)
+    }
+
+    private func numberedStep(_ number: Int, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text("\(number).")
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 18, alignment: .trailing)
+            Text(text)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

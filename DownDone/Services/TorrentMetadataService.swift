@@ -10,6 +10,7 @@ enum TorrentMetadataError: LocalizedError, Equatable {
     case startupFailed(String)
     case processFailed(Int32)
     case invalidMetadata(String)
+    case unsafeNetworkAddress(String)
 
     var errorDescription: String? {
         switch self {
@@ -29,6 +30,8 @@ enum TorrentMetadataError: LocalizedError, Equatable {
             L10n.f("aria2 failed while fetching metadata (code %lld).", Int64(code))
         case .invalidMetadata(let details):
             L10n.f("Fetched torrent metadata was rejected: %@", details)
+        case .unsafeNetworkAddress(let address):
+            L10n.f("The torrent references a local or reserved address: %@.", address)
         }
     }
 }
@@ -54,6 +57,7 @@ struct TorrentMetadataService: TorrentMetadataFetching {
     let runner: any ProcessRunning
     let policy: TorrentNetworkPolicy
     let workingRoot: @Sendable () -> URL
+    let settingsProvider: @MainActor @Sendable () -> TorrentSettings
 
     init(
         locator: @escaping @Sendable () -> URL? = { Aria2Locator.currentExecutableURL() },
@@ -62,12 +66,16 @@ struct TorrentMetadataService: TorrentMetadataFetching {
         workingRoot: @escaping @Sendable () -> URL = {
             ApplicationPaths.dataDirectory()
                 .appendingPathComponent("torrents", isDirectory: true)
+        },
+        settingsProvider: @escaping @MainActor @Sendable () -> TorrentSettings = {
+            TorrentSettings.load()
         }
     ) {
         self.locator = locator
         self.runner = runner
         self.policy = policy
         self.workingRoot = workingRoot
+        self.settingsProvider = settingsProvider
     }
 
     func fetch(
@@ -77,6 +85,13 @@ struct TorrentMetadataService: TorrentMetadataFetching {
         guard let executable = locator() else {
             throw TorrentMetadataError.aria2Unavailable
         }
+
+        if !policy.allowLocalForTesting {
+            try await validateMagnetNetworkAddresses(magnet)
+        }
+
+        let settings = await settingsProvider()
+
         let root = workingRoot()
         try? SecureFiles.ensurePrivateDirectory(root)
         let directory = root.appendingPathComponent(
@@ -90,16 +105,48 @@ struct TorrentMetadataService: TorrentMetadataFetching {
         }
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        guard let tcpPort = TorrentPortAllocator.allocateTCP(),
-              let udpPort = TorrentPortAllocator.allocateUDP() else {
+        guard let tcpPort = TorrentPortAllocator.resolveTCP(preferred: settings.manualListenPort),
+              let udpPort = TorrentPortAllocator.resolveUDP(preferred: settings.manualDHTPort) else {
             throw TorrentMetadataError.startupFailed(L10n.t("failed to allocate network port"))
         }
 
+        let proxy: Aria2SafeProxy
+        do {
+            proxy = try await Aria2SafeProxy.start(
+                allowLoopbackForTesting: policy.allowLocalForTesting,
+                restrictToStandardPorts: false
+            )
+        } catch {
+            throw TorrentMetadataError.startupFailed(L10n.t("secure proxy failed to start"))
+        }
+        defer { proxy.stop() }
+
+        let confURL = directory.appendingPathComponent("aria2-meta.conf", isDirectory: false)
+        let confLines = [
+            "http-proxy=\(proxy.proxyURL)",
+            "https-proxy=\(proxy.proxyURL)",
+            "no-proxy="
+        ]
+        do {
+            try SecureFiles.createPrivateFile(
+                at: confURL,
+                contents: Data((confLines.joined(separator: "\n") + "\n").utf8)
+            )
+        } catch {
+            throw TorrentMetadataError.startupFailed(L10n.t("failed to create private config"))
+        }
+
+        let allowDiscovery = !settings.disablePeerDiscovery
         let arguments = Self.arguments(
             magnet: magnet.sanitizedURI,
             directory: directory.path,
             tcpPort: tcpPort,
-            udpPort: udpPort
+            udpPort: udpPort,
+            confPath: confURL.path,
+            enableDHT: allowDiscovery,
+            enableDHT6: allowDiscovery && settings.enableDHT6,
+            enablePEX: allowDiscovery,
+            requireCrypto: settings.requirePeerEncryption
         )
 
         let processTask = Task {
@@ -107,7 +154,7 @@ struct TorrentMetadataService: TorrentMetadataFetching {
                 executableURL: executable,
                 arguments: arguments,
                 timeout: max(timeout + 15, 30),
-                environment: nil,
+                environment: ["NO_PROXY": "", "no_proxy": ""],
                 onOutput: nil
             )
         }
@@ -142,6 +189,50 @@ struct TorrentMetadataService: TorrentMetadataFetching {
         throw TorrentMetadataError.timeout
     }
 
+    private func validateMagnetNetworkAddresses(_ magnet: TorrentMagnet) async throws {
+        struct Target: Sendable, Hashable {
+            let url: URL
+            let isWebSeed: Bool
+        }
+        var targets: [Target] = []
+        var seen = Set<Target>()
+        for raw in magnet.trackers {
+            if let url = URL(string: raw) {
+                let target = Target(url: url, isWebSeed: false)
+                if seen.insert(target).inserted {
+                    targets.append(target)
+                }
+            }
+        }
+        for raw in magnet.webSeeds {
+            if let url = URL(string: raw) {
+                let target = Target(url: url, isWebSeed: true)
+                if seen.insert(target).inserted {
+                    targets.append(target)
+                }
+            }
+        }
+        guard !targets.isEmpty else { return }
+
+        let policy = self.policy
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for target in targets {
+                group.addTask {
+                    let result: TorrentDNSValidationResult
+                    if target.isWebSeed {
+                        result = await policy.validateWebSeedWithDNS(target.url)
+                    } else {
+                        result = await policy.validateTrackerWithDNS(target.url)
+                    }
+                    if case .blockedPrivateAddress(let address) = result {
+                        throw TorrentMetadataError.unsafeNetworkAddress(address)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
     func finishedResult(
         metadataURL: URL,
         magnet: TorrentMagnet
@@ -169,9 +260,18 @@ struct TorrentMetadataService: TorrentMetadataFetching {
         magnet: String,
         directory: String,
         tcpPort: UInt16,
-        udpPort: UInt16
+        udpPort: UInt16,
+        confPath: String? = nil,
+        enableDHT: Bool = true,
+        enableDHT6: Bool = false,
+        enablePEX: Bool = true,
+        requireCrypto: Bool = false
     ) -> [String] {
-        [
+        var args: [String] = []
+        if let confPath, !confPath.isEmpty {
+            args.append("--conf-path=\(confPath)")
+        }
+        args.append(contentsOf: [
             "--dir=\(directory)",
             "--bt-metadata-only=true",
             "--bt-save-metadata=true",
@@ -179,9 +279,9 @@ struct TorrentMetadataService: TorrentMetadataFetching {
             "--follow-torrent=false",
             "--file-allocation=none",
             "--seed-time=0",
-            "--enable-dht=true",
-            "--enable-dht6=false",
-            "--enable-peer-exchange=true",
+            "--enable-dht=\(enableDHT ? "true" : "false")",
+            "--enable-dht6=\((enableDHT && enableDHT6) ? "true" : "false")",
+            "--enable-peer-exchange=\(enablePEX ? "true" : "false")",
             "--bt-enable-lpd=false",
             "--listen-port=\(tcpPort)",
             "--dht-listen-port=\(udpPort)",
@@ -191,8 +291,13 @@ struct TorrentMetadataService: TorrentMetadataFetching {
             "--summary-interval=0",
             "--show-console-readout=false",
             "--auto-save-interval=1",
-            "--stop-with-process=\(getpid())",
-            magnet
-        ]
+            "--stop-with-process=\(getpid())"
+        ])
+        if requireCrypto {
+            args.append("--bt-require-crypto=true")
+            args.append("--bt-min-crypto-level=arc4")
+        }
+        args.append(magnet)
+        return args
     }
 }

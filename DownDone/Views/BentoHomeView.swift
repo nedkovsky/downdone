@@ -796,6 +796,11 @@ private struct BentoActiveDownloadRow: View {
 
     @State private var isPausing = false
     @State private var isCancelling = false
+    @State private var isStoppingSeeding = false
+
+    private var isSeeding: Bool {
+        downloads.canStopSeeding(job)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -826,6 +831,7 @@ private struct BentoActiveDownloadRow: View {
                             .lineLimit(1)
                         Spacer(minLength: 6)
                         Text(statusOrSpeedText)
+                            .foregroundStyle(isSeeding ? palette.green : palette.muted)
                             .lineLimit(1)
                     }
                     .font(.system(size: mini ? 10 : 11.5))
@@ -836,12 +842,13 @@ private struct BentoActiveDownloadRow: View {
                     BentoProgressBar(
                         progress: job.progress,
                         palette: palette,
-                        isPaused: job.status == .paused
+                        isPaused: job.status == .paused,
+                        isSeeding: isSeeding
                     )
                     .padding(.top, mini ? 6 : 8)
                 }
 
-                if let percent = DownloadFormatter.percent(job.progress) {
+                if !isSeeding, let percent = DownloadFormatter.percent(job.progress) {
                     Text(percent)
                         .font(.system(size: mini ? 11 : 12, weight: .semibold))
                         .foregroundStyle(palette.ink)
@@ -850,45 +857,59 @@ private struct BentoActiveDownloadRow: View {
                 }
 
                 HStack(spacing: 5) {
-                    if job.status == .paused {
+                    if isSeeding {
                         BentoRoundButton(
-                            systemImage: "play.fill",
-                            help: L10n.t("Resume"),
-                            palette: palette,
-                            size: mini ? 26 : 30,
-                            iconSize: mini ? 10 : 11
-                        ) {
-                            downloads.resume(jobID: job.id)
-                        }
-                    } else if downloads.canPause(job) {
-                        BentoRoundButton(
-                            systemImage: "pause.fill",
-                            help: L10n.t("Pause"),
+                            systemImage: "stop.fill",
+                            help: L10n.t("Stop Seeding"),
                             palette: palette,
                             size: mini ? 26 : 30,
                             iconSize: mini ? 10 : 11,
-                            disabled: isPausing || isCancelling
+                            disabled: isStoppingSeeding
                         ) {
-                            isPausing = true
-                            Task {
-                                await downloads.pause(jobID: job.id)
-                                isPausing = false
+                            isStoppingSeeding = true
+                            downloads.stopSeeding(jobID: job.id)
+                        }
+                    } else {
+                        if job.status == .paused {
+                            BentoRoundButton(
+                                systemImage: "play.fill",
+                                help: L10n.t("Resume"),
+                                palette: palette,
+                                size: mini ? 26 : 30,
+                                iconSize: mini ? 10 : 11
+                            ) {
+                                downloads.resume(jobID: job.id)
+                            }
+                        } else if downloads.canPause(job) {
+                            BentoRoundButton(
+                                systemImage: "pause.fill",
+                                help: L10n.t("Pause"),
+                                palette: palette,
+                                size: mini ? 26 : 30,
+                                iconSize: mini ? 10 : 11,
+                                disabled: isPausing || isCancelling
+                            ) {
+                                isPausing = true
+                                Task {
+                                    await downloads.pause(jobID: job.id)
+                                    isPausing = false
+                                }
                             }
                         }
-                    }
 
-                    BentoRoundButton(
-                        systemImage: "xmark",
-                        help: L10n.t("Cancel"),
-                        palette: palette,
-                        size: mini ? 26 : 30,
-                        iconSize: mini ? 10 : 11,
-                        disabled: isCancelling
-                    ) {
-                        isCancelling = true
-                        Task {
-                            await downloads.cancel(jobID: job.id)
-                            isCancelling = false
+                        BentoRoundButton(
+                            systemImage: "xmark",
+                            help: L10n.t("Cancel"),
+                            palette: palette,
+                            size: mini ? 26 : 30,
+                            iconSize: mini ? 10 : 11,
+                            disabled: isCancelling
+                        ) {
+                            isCancelling = true
+                            Task {
+                                await downloads.cancel(jobID: job.id)
+                                isCancelling = false
+                            }
                         }
                     }
                 }
@@ -898,11 +919,20 @@ private struct BentoActiveDownloadRow: View {
         .onChange(of: job.status) { _, _ in
             isPausing = false
             isCancelling = false
+            isStoppingSeeding = false
+        }
+        .onChange(of: job.stage) { _, newStage in
+            if newStage != .seeding {
+                isStoppingSeeding = false
+            }
         }
     }
 
     private var iconName: String {
-        switch job.engineID {
+        if isSeeding {
+            return "arrow.up.doc"
+        }
+        return switch job.engineID {
         case .torrent: "arrow.down.doc"
         case .ytdlp: "play.rectangle"
         case .p2pShare: "arrow.left.arrow.right"
@@ -912,6 +942,13 @@ private struct BentoActiveDownloadRow: View {
     }
 
     private var sizeText: String {
+        if isSeeding, let uploaded = job.uploadedBytes {
+            let formatted = ByteCountFormatter.string(
+                fromByteCount: uploaded,
+                countStyle: .file
+            )
+            return L10n.f("Uploaded %@", formatted)
+        }
         if let downloaded = DownloadFormatter.bytes(job.bytesDownloaded) {
             if let total = DownloadFormatter.bytes(job.displayTotalBytes) {
                 return L10n.f("%@ of %@", downloaded, total)
@@ -925,6 +962,16 @@ private struct BentoActiveDownloadRow: View {
     }
 
     private var statusOrSpeedText: String {
+        if job.stage == .seeding {
+            var parts: [String] = [L10n.t("Seeding")]
+            if let uploadSpeed = DownloadFormatter.speed(job.uploadSpeed) {
+                parts.append(uploadSpeed)
+            }
+            if let ratio = job.seedRatio {
+                parts.append(L10n.f("Ratio %.2f", ratio))
+            }
+            return parts.joined(separator: " · ")
+        }
         switch job.status {
         case .paused:
             return L10n.t("Paused")
@@ -954,6 +1001,13 @@ private struct BentoProgressBar: View {
     let progress: Double?
     let palette: BentoPalette
     let isPaused: Bool
+    var isSeeding: Bool = false
+
+    private var fillColor: Color {
+        if isSeeding { return palette.green }
+        if isPaused { return palette.muted }
+        return palette.ink
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -964,7 +1018,7 @@ private struct BentoProgressBar: View {
                 if let progress {
                     let clamped = min(1, max(0, progress))
                     Capsule()
-                        .fill(isPaused ? palette.muted : palette.ink)
+                        .fill(fillColor)
                         .frame(width: max(clamped > 0 ? 4 : 0, geo.size.width * clamped))
                 } else {
                     Capsule()

@@ -49,6 +49,9 @@ struct MediaLinkResolver: LinkResolver {
         if url.scheme?.lowercased() == "http" {
             var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             components?.scheme = "https"
+            if components?.port == 80 {
+                components?.port = nil
+            }
             if let upgraded = components?.url { return upgraded }
         }
         return url

@@ -73,6 +73,15 @@ enum MediaMetadataParser {
         let webpage = (root["webpage_url"] as? String).flatMap(URL.init(string:))
             ?? requestedURL
 
+        var subtitleLanguages: Set<String> = []
+        for field in ["subtitles", "automatic_captions"] {
+            for (language, value) in root[field] as? [String: Any] ?? [:] {
+                guard MediaLanguage.isValid(language), let tracks = value as? [[String: Any]],
+                      tracks.contains(where: { ["vtt", "srt", "ass", "ttml"].contains($0["ext"] as? String ?? "") }) else { continue }
+                subtitleLanguages.insert(language)
+            }
+        }
+
         return MediaMetadata(
             platform: resolvedPlatform,
             title: title,
@@ -81,7 +90,8 @@ enum MediaMetadataParser {
             thumbnailURL: thumbnail,
             webpageURL: webpage,
             extractorKey: extractorKey,
-            formats: formats
+            formats: formats,
+            subtitleLanguages: subtitleLanguages.sorted()
         )
     }
 

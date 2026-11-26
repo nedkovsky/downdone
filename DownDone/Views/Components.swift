@@ -176,20 +176,106 @@ struct FolderEmptyView: View {
     }
 }
 
+struct PreflightBackoffNotice: View {
+    let state: CloudPreflightBackoffState
+    var compact: Bool = false
+    var referenceDate: Date? = nil
+
+    var body: some View {
+        if let referenceDate {
+            noticeBody(at: referenceDate)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                noticeBody(at: context.date)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func noticeBody(at now: Date) -> some View {
+        if state.isActive(at: now) {
+            let remaining = state.remainingSeconds(at: now)
+            let formatted = CloudCredentialUnavailableError.formattedRetryInterval(
+                TimeInterval(remaining)
+            )
+            HStack(spacing: compact ? 6 : 8) {
+                Image(systemName: "clock.badge.exclamationmark")
+                    .font(compact ? .caption : .callout)
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+
+                Text(
+                    L10n.f(
+                        "Authorization retry paused for %@ (attempt %lld)",
+                        formatted,
+                        state.consecutiveFailures
+                    )
+                )
+                .font(compact ? .caption : .callout)
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, compact ? 9 : 12)
+            .padding(.vertical, compact ? 5 : 7)
+            .background(
+                RoundedRectangle(cornerRadius: compact ? 7 : 9, style: .continuous)
+                    .fill(Color.orange.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: compact ? 7 : 9, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.28))
+            )
+        }
+    }
+}
+
 struct LoadErrorView: View {
     let message: String
+    var backoffState: CloudPreflightBackoffState? = nil
     let onRetry: () -> Void
     let onOpenSettings: () -> Void
 
     var body: some View {
+        if let backoffState {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                content(
+                    activeBackoff: backoffState.isActive(at: context.date) ? backoffState : nil,
+                    now: context.date
+                )
+            }
+        } else {
+            content(activeBackoff: nil, now: Date())
+        }
+    }
+
+    @ViewBuilder
+    private func content(activeBackoff: CloudPreflightBackoffState?, now: Date) -> some View {
         ContentUnavailableView {
             Label(L10n.t("Failed to load contents"), systemImage: "exclamationmark.triangle")
         } description: {
-            Text(message)
-                .textSelection(.enabled)
+            VStack(spacing: 10) {
+                Text(message)
+                    .textSelection(.enabled)
+
+                if let activeBackoff {
+                    PreflightBackoffNotice(state: activeBackoff, referenceDate: now)
+                }
+            }
         } actions: {
-            Button(L10n.t("Retry"), action: onRetry)
-                .buttonStyle(.borderedProminent)
+            if let activeBackoff {
+                let remaining = activeBackoff.remainingSeconds(at: now)
+                let formatted = CloudCredentialUnavailableError.formattedRetryInterval(
+                    TimeInterval(remaining)
+                )
+                Button(L10n.f("Retry in %@", formatted), action: onRetry)
+                    .buttonStyle(.borderedProminent)
+                    .monospacedDigit()
+                    .disabled(true)
+            } else {
+                Button(L10n.t("Retry"), action: onRetry)
+                    .buttonStyle(.borderedProminent)
+            }
 
             Button(L10n.t("Check connection"), action: onOpenSettings)
         }

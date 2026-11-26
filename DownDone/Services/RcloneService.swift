@@ -132,7 +132,7 @@ struct RcloneService: Sendable, Equatable {
     /// rclone выполняет refresh при истёкшем access перед запросом `about`
     /// и перезаписывает токен во временном конфиге.
     func probeOAuth(remote: RemoteConnection) async throws {
-        _ = try await execute(["about", remote.rcloneName], timeout: 30)
+        _ = try await execute(["about", remote.rcloneName], timeout: 30, tokenSyncInterval: nil)
     }
 
     /// Проверяет доступность remote и валидность сохранённой авторизации.
@@ -183,6 +183,7 @@ struct RcloneService: Sendable, Equatable {
         arguments: [String],
         timeout: TimeInterval,
         environment: [String: String]? = nil,
+        tokenSyncInterval: TimeInterval? = 15,
         onOutput: ProcessOutputHandler? = nil
     ) async throws -> ProcessResult {
         switch configMode {
@@ -213,7 +214,8 @@ struct RcloneService: Sendable, Equatable {
         case .remote(let config, let tokenSynchronizer):
             return try await SecureRcloneConfig.withRemoteConfig(
                 config,
-                tokenSynchronizer: tokenSynchronizer
+                tokenSynchronizer: tokenSynchronizer,
+                tokenSyncInterval: tokenSyncInterval
             ) { configURL in
                 let argumentsWithConfig = arguments + ["--config", configURL.path]
                 return try await runner.run(
@@ -227,10 +229,18 @@ struct RcloneService: Sendable, Equatable {
         }
     }
 
-    private func execute(_ arguments: [String], timeout: TimeInterval) async throws -> ProcessResult {
+    private func execute(
+        _ arguments: [String],
+        timeout: TimeInterval,
+        tokenSyncInterval: TimeInterval? = 15
+    ) async throws -> ProcessResult {
         let result: ProcessResult
         do {
-            result = try await executeProcess(arguments: arguments, timeout: timeout)
+            result = try await executeProcess(
+                arguments: arguments,
+                timeout: timeout,
+                tokenSyncInterval: tokenSyncInterval
+            )
         } catch let error as ProcessRunnerError {
             throw RcloneError.launchFailed(error.localizedDescription)
         }

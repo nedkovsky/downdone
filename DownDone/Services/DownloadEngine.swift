@@ -10,10 +10,12 @@ struct DownloadEngineProgress: Sendable, Equatable {
     let stage: DownloadStage?
     /// Постобработка без точного прогресса (объединение/конвертация).
     let indeterminate: Bool
-    /// BitTorrent: отдача, пиры и сиды. Для остальных движков nil.
+    /// BitTorrent: отдача, пиры, сиды и статистика раздачи. Для остальных движков nil.
     let uploadSpeed: Double?
     let peerCount: Int?
     let seederCount: Int?
+    let uploadedBytes: Int64?
+    let seedRatio: Double?
     /// P2P-доставка: фактическое имя, итоговый путь и признак папки,
     /// ставшие известными после расшифровки MANIFEST / финализации.
     let deliveredName: String?
@@ -30,6 +32,8 @@ struct DownloadEngineProgress: Sendable, Equatable {
         uploadSpeed: Double? = nil,
         peerCount: Int? = nil,
         seederCount: Int? = nil,
+        uploadedBytes: Int64? = nil,
+        seedRatio: Double? = nil,
         deliveredName: String? = nil,
         deliveredDestinationURL: URL? = nil,
         deliveredIsDirectory: Bool? = nil
@@ -43,6 +47,8 @@ struct DownloadEngineProgress: Sendable, Equatable {
         self.uploadSpeed = uploadSpeed
         self.peerCount = peerCount
         self.seederCount = seederCount
+        self.uploadedBytes = uploadedBytes
+        self.seedRatio = seedRatio
         self.deliveredName = deliveredName
         self.deliveredDestinationURL = deliveredDestinationURL
         self.deliveredIsDirectory = deliveredIsDirectory
@@ -98,6 +104,12 @@ extension DownloadEngine {
 @MainActor
 protocol PausableDownloadEngine: DownloadEngine {
     func pause(jobID: UUID) async
+}
+
+/// Движки, поддерживающие явную остановку этапа раздачи (seeding) без ошибки.
+@MainActor
+protocol SeedingStoppableEngine: DownloadEngine {
+    func stopSeeding(jobID: UUID) async
 }
 
 /// Движок прямой P2P-передачи с приватным 6-часовым состоянием возобновления

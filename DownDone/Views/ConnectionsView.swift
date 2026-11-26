@@ -394,6 +394,27 @@ struct ConnectionsView: View {
     }
 
     private func accountRow(_ account: Account) -> some View {
+        let backoff = accountManager.preflightBackoff(for: account)
+        return Group {
+            if let backoff {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    accountRowContent(
+                        account,
+                        activeBackoff: backoff.isActive(at: context.date) ? backoff : nil,
+                        now: context.date
+                    )
+                }
+            } else {
+                accountRowContent(account, activeBackoff: nil, now: Date())
+            }
+        }
+    }
+
+    private func accountRowContent(
+        _ account: Account,
+        activeBackoff: CloudPreflightBackoffState?,
+        now: Date
+    ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
                 ZStack {
@@ -416,7 +437,7 @@ struct ConnectionsView: View {
                 Spacer(minLength: 12)
 
                 VStack(alignment: .trailing, spacing: 7) {
-                    statusView(for: account)
+                    statusView(for: account, activeBackoff: activeBackoff, now: now)
 
                     HStack(spacing: 8) {
                         Button(L10n.t("Check")) {
@@ -425,13 +446,21 @@ struct ConnectionsView: View {
                             }
                         }
                         .controlSize(.small)
-                        .disabled(viewModel.status(for: account) == .checking)
+                        .disabled(viewModel.status(for: account) == .checking || activeBackoff != nil)
 
                         if isCloudProvider(account.providerID) {
-                            Button(L10n.t("Reconnect")) {
-                                reconnectingAccount = account
+                            if activeBackoff?.lastFailure == .invalidGrant {
+                                Button(L10n.t("Reconnect")) {
+                                    reconnectingAccount = account
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                            } else {
+                                Button(L10n.t("Reconnect")) {
+                                    reconnectingAccount = account
+                                }
+                                .controlSize(.small)
                             }
-                            .controlSize(.small)
                         } else if account.isDeletable {
                             Button(L10n.t("Rename")) {
                                 renameDraft = account.displayName
@@ -452,6 +481,10 @@ struct ConnectionsView: View {
                         }
                     }
                 }
+            }
+
+            if let activeBackoff {
+                PreflightBackoffNotice(state: activeBackoff, compact: true, referenceDate: now)
             }
 
             if case .failure(let message) = viewModel.status(for: account) {
@@ -475,11 +508,12 @@ struct ConnectionsView: View {
     }
 
     @ViewBuilder
-    private func statusView(for account: Account) -> some View {
-        switch viewModel.status(for: account) {
-        case .idle:
-            StatusBadge(color: .secondary, text: L10n.t("Not checked"))
-        case .checking:
+    private func statusView(
+        for account: Account,
+        activeBackoff: CloudPreflightBackoffState?,
+        now: Date
+    ) -> some View {
+        if viewModel.status(for: account) == .checking {
             HStack(spacing: 6) {
                 ProgressView()
                     .controlSize(.mini)
@@ -487,10 +521,24 @@ struct ConnectionsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-        case .success:
-            StatusBadge(color: .green, text: L10n.t("Connected"))
-        case .failure:
-            StatusBadge(color: .red, text: L10n.t("Error"))
+        } else if let activeBackoff {
+            let remaining = activeBackoff.remainingSeconds(at: now)
+            let formatted = CloudCredentialUnavailableError.formattedRetryInterval(
+                TimeInterval(remaining)
+            )
+            StatusBadge(color: .orange, text: L10n.f("Retry in %@", formatted))
+                .monospacedDigit()
+        } else {
+            switch viewModel.status(for: account) {
+            case .idle:
+                StatusBadge(color: .secondary, text: L10n.t("Not checked"))
+            case .checking:
+                EmptyView()
+            case .success:
+                StatusBadge(color: .green, text: L10n.t("Connected"))
+            case .failure:
+                StatusBadge(color: .red, text: L10n.t("Error"))
+            }
         }
     }
 

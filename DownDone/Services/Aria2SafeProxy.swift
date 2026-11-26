@@ -24,7 +24,7 @@ enum Aria2SafeProxyError: LocalizedError, Equatable {
     }
 }
 
-/// Локальный HTTP/HTTPS proxy только для aria2.
+/// Локальный HTTP/HTTPS proxy для процессов загрузки.
 /// Слушает 127.0.0.1, требует Basic-авторизацию, проверяет фактический
 /// адрес назначения и каждый новый запрос/редирект. Соединение открывается
 /// на уже проверенный IP, поэтому DNS rebinding через повторный resolve невозможен.
@@ -44,7 +44,9 @@ final class Aria2SafeProxy: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.denbych.DownDone.aria2proxy")
     private let lock = NSLock()
     private let allowLoopbackForTesting: Bool
+    private let restrictToStandardPorts: Bool
     private var connections: [UUID: ProxyConnection] = [:]
+    private var stopped = false
     private(set) var port: UInt16 = 0
 
     var proxyURL: String {
@@ -54,14 +56,19 @@ final class Aria2SafeProxy: @unchecked Sendable {
     private init(
         listener: NWListener,
         credentials: Credentials,
-        allowLoopbackForTesting: Bool
+        allowLoopbackForTesting: Bool,
+        restrictToStandardPorts: Bool
     ) {
         self.listener = listener
         self.credentials = credentials
         self.allowLoopbackForTesting = allowLoopbackForTesting
+        self.restrictToStandardPorts = restrictToStandardPorts
     }
 
-    static func start(allowLoopbackForTesting: Bool = false) async throws -> Aria2SafeProxy {
+    static func start(
+        allowLoopbackForTesting: Bool = false,
+        restrictToStandardPorts: Bool = false
+    ) async throws -> Aria2SafeProxy {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
 
@@ -80,16 +87,28 @@ final class Aria2SafeProxy: @unchecked Sendable {
         let proxy = Aria2SafeProxy(
             listener: listener,
             credentials: credentials,
-            allowLoopbackForTesting: allowLoopbackForTesting
+            allowLoopbackForTesting: allowLoopbackForTesting,
+            restrictToStandardPorts: restrictToStandardPorts
         )
-        let port = try await proxy.startListening()
-        proxy.port = port
-        return proxy
+        do {
+            proxy.port = try await withTaskCancellationHandler {
+                try await proxy.startListening()
+            } onCancel: {
+                proxy.stop()
+            }
+            try Task.checkCancellation()
+            return proxy
+        } catch {
+            proxy.stop()
+            try Task.checkCancellation()
+            throw error
+        }
     }
 
     func stop() {
         listener.cancel()
         lock.lock()
+        stopped = true
         let active = connections.values
         connections.removeAll()
         lock.unlock()
@@ -104,7 +123,10 @@ final class Aria2SafeProxy: @unchecked Sendable {
         lock.unlock()
     }
 
-    fileprivate func validatedAddress(for host: String) async throws -> String {
+    fileprivate func validatedAddress(for host: String, port: UInt16, standardPort: UInt16) async throws -> String {
+        guard port != 0, !restrictToStandardPorts || port == standardPort else {
+            throw Aria2SafeProxyError.invalidRequest
+        }
         do {
             return try await HTTPURLPolicy.validatedAddress(
                 for: host,
@@ -118,10 +140,10 @@ final class Aria2SafeProxy: @unchecked Sendable {
     private func startListening() async throws -> UInt16 {
         try await withCheckedThrowingContinuation { continuation in
             let box = ProxyContinuationBox(continuation: continuation)
-            listener.stateUpdateHandler = { state in
+            listener.stateUpdateHandler = { [weak listener] state in
                 switch state {
                 case .ready:
-                    if let port = self.listener.port?.rawValue {
+                    if let port = listener?.port?.rawValue {
                         box.resume(returning: port)
                     } else {
                         box.resume(throwing: Aria2SafeProxyError.cannotStart(L10n.t("port not allocated")))
@@ -142,9 +164,15 @@ final class Aria2SafeProxy: @unchecked Sendable {
                     connection: connection,
                     proxy: self
                 )
-                self.lock.lock()
-                self.connections[id] = proxyConnection
-                self.lock.unlock()
+                let accepted = self.lock.withLock {
+                    guard !self.stopped else { return false }
+                    self.connections[id] = proxyConnection
+                    return true
+                }
+                guard accepted else {
+                    connection.cancel()
+                    return
+                }
                 proxyConnection.start(on: self.queue)
             }
             listener.start(queue: queue)
@@ -269,7 +297,6 @@ private final class ProxyConnection: @unchecked Sendable {
             }
         } catch {
             send(status: 502, reason: "Bad Gateway")
-            close()
         }
     }
 
@@ -277,23 +304,18 @@ private final class ProxyConnection: @unchecked Sendable {
         guard request.method == "GET" || request.method == "HEAD",
               let url = URL(string: request.target),
               url.scheme?.lowercased() == "http",
-              let host = url.host else {
+              let host = url.host, url.user == nil, url.password == nil,
+              let port = UInt16(exactly: url.port ?? 80),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             throw Aria2SafeProxyError.invalidRequest
         }
 
-        let port = UInt16(url.port ?? 80)
-        let ip = try await proxy.validatedAddress(for: host)
+        let ip = try await proxy.validatedAddress(for: host, port: port, standardPort: 80)
         let upstream = try await openUpstream(ip: ip, port: port)
 
-        let path: String
-        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            var pathValue = components.path.isEmpty ? "/" : components.path
-            if let query = components.query {
-                pathValue += "?" + query
-            }
-            path = pathValue
-        } else {
-            path = "/"
+        var path = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
+        if let query = components.percentEncodedQuery {
+            path += "?" + query
         }
 
         var forwardedHeaders = request.headers.filter {
@@ -318,11 +340,7 @@ private final class ProxyConnection: @unchecked Sendable {
         guard let hostPort = HostPort(target) else {
             throw Aria2SafeProxyError.invalidRequest
         }
-        guard let url = URL(string: "https://\(target)/") else {
-            throw Aria2SafeProxyError.invalidRequest
-        }
-        _ = try? HTTPURLPolicy.validate(url)
-        let ip = try await proxy.validatedAddress(for: hostPort.host)
+        let ip = try await proxy.validatedAddress(for: hostPort.host, port: hostPort.port, standardPort: 443)
         let upstream = try await openUpstream(ip: ip, port: hostPort.port)
         markTunnel()
         sendRaw(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
@@ -557,15 +575,16 @@ private struct HostPort {
             guard let closing = raw.firstIndex(of: "]") else { return nil }
             let host = String(raw[raw.index(after: raw.startIndex)..<closing])
             let remainder = raw[raw.index(after: closing)...]
-            let portString = remainder.hasPrefix(":") ? String(remainder.dropFirst()) : "443"
-            guard let port = UInt16(portString) else { return nil }
+            guard remainder.isEmpty || remainder.hasPrefix(":"),
+                  let port = remainder.isEmpty ? 443 : UInt16(remainder.dropFirst()) else { return nil }
             self.host = host
             self.port = port
         } else {
             let parts = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-            guard let first = parts.first, !first.isEmpty else { return nil }
+            guard let first = parts.first, !first.isEmpty,
+                  let port = parts.count == 1 ? 443 : UInt16(parts[1]) else { return nil }
             self.host = String(first)
-            self.port = parts.count == 2 ? (UInt16(parts[1]) ?? 443) : 443
+            self.port = port
         }
     }
 }

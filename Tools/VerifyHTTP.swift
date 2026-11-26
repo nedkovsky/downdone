@@ -175,6 +175,24 @@ struct VerifyHTTP {
         }
 
         do {
+            let proxy = try await Aria2SafeProxy.start(allowLoopbackForTesting: true)
+            defer { proxy.stop() }
+            let result = try await ProcessRunner.shared.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/curl"),
+                arguments: [
+                    "--disable", "--silent", "--location", "--output", "/dev/null", "--max-time", "5",
+                    "--noproxy", "", "--proxy", proxy.proxyURL,
+                    "--write-out", "%{http_code} %{num_redirects}", "--",
+                    base.appendingPathComponent("private-redirect").absoluteString
+                ],
+                timeout: 6
+            )
+            check(!result.timedOut && result.stdoutText == "502 1", "Прокси проверяет адрес после HTTP-редиректа")
+        } catch {
+            check(false, "Проверка редиректа через прокси: \(error.localizedDescription)")
+        }
+
+        do {
             _ = try await resolver.analyze(base.appendingPathComponent("expired"))
             check(false, "410 даёт понятную ошибку")
         } catch let error as HTTPResolverError {

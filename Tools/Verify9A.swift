@@ -21,6 +21,7 @@ struct Verify9A {
         print("================================================================")
 
         await verifyComponents(check)
+        verifyYTDLPReleaseSignature(check)
 
         print("================================================================")
         print("— Метаданные (фикстуры, без сети)")
@@ -47,6 +48,7 @@ struct Verify9A {
         print("================================================================")
 
         verifySecurity(check, fixtures: fixtures)
+        await verifyMediaProxy(check)
 
         print("================================================================")
         print("— UI-модель «Ссылка» (видео/аудио, без скачивания)")
@@ -810,6 +812,9 @@ struct Verify9A {
         } else {
             check(false, "59. Нормализация HTTP не выполнена")
         }
+        let explicitHTTPPort = httpURL("http://www.youtube.com:80/watch?v=x")
+        let upgraded = try? resolver.normalize(explicitHTTPPort)
+        check(upgraded?.scheme == "https" && upgraded?.port == nil, "59a. HTTP с портом 80 повышается до HTTPS")
 
         var options = MediaDownloadOptions()
         options.videoQualityHeight = 1080
@@ -827,11 +832,13 @@ struct Verify9A {
         )
         let workdir = URL(fileURLWithPath: "/tmp/down-done-work")
         let url = httpURL("https://www.youtube.com/watch?v=x")
+        let proxyURL = "http://user:password@127.0.0.1:12345"
         let args = YTDLPService.downloadArguments(
             url: url,
             selection: selection,
             options: options,
             tools: tools,
+            proxyURL: proxyURL,
             workingDirectory: workdir,
             cookieFile: nil
         )
@@ -848,6 +855,12 @@ struct Verify9A {
             check(false, "60e. QuickJS не передан")
         }
         check(!args.contains("--enable-file-urls"), "61. file:// запрещён")
+        check(args.firstIndex(of: "--proxy").flatMap { args.dropFirst($0 + 1).first } == proxyURL
+              && args.firstIndex(of: "--geo-verification-proxy")
+                .flatMap { args.dropFirst($0 + 1).first } == proxyURL,
+              "61d. Сетевые запросы yt-dlp используют локальный прокси")
+        check(args.firstIndex(of: "--downloader").flatMap { args.dropFirst($0 + 1).first } == "native",
+              "61e. yt-dlp предпочитает собственный сетевой загрузчик")
         check(!args.contains("--cookies-from-browser"), "61a. Cookies браузеров не читаются")
         check(!args.contains("-U") && !args.contains("--update"), "61b. Самообновление в .app запрещено")
         check(!args.contains("--exec") && !args.contains("--config-locations"), "61c. Произвольные команды/конфиги запрещены")
@@ -870,6 +883,7 @@ struct Verify9A {
                 selection: audioSelection,
                 options: audio,
                 tools: tools,
+                proxyURL: proxyURL,
                 workingDirectory: workdir,
                 cookieFile: nil
             )
@@ -881,12 +895,53 @@ struct Verify9A {
             check(false, "63. Аудиовыбор не удался")
         }
 
+        for (format, codec) in [(MediaAudioFormat.flac, "flac"), (.wav, "pcm_s16le")] {
+            audio.audioFormat = format
+            audio.mp3Bitrate = MediaDownloadOptions().mp3Bitrate
+            let extensionName = format.rawValue
+            guard let selection = try? MediaFormatSelector.select(metadata: fixtures.opusOnly, options: audio) else {
+                check(false, "63a. \(format.title) выбрано для исходного Opus")
+                continue
+            }
+            check(selection.expectedExtension == extensionName && selection.requiresAudioConversion,
+                  "63a. \(format.title) выбрано для исходного Opus")
+            let metadata = YTDLPDownloadEngine.metadataDictionary(options: audio)
+            check(YTDLPDownloadEngine.options(from: metadata) == audio && metadata["mediaMp3Bitrate"] == nil,
+                  "63b. \(format.title) сохраняется в очереди без MP3-битрейта")
+
+            let args = YTDLPService.downloadArguments(
+                url: url, selection: selection, options: audio, tools: tools, proxyURL: proxyURL,
+                workingDirectory: workdir, cookieFile: nil
+            )
+            let option = args.firstIndex(of: "--audio-format").flatMap { args.dropFirst($0 + 1).first }
+            check(option == extensionName && args.contains("--extract-audio") && !args.contains("--audio-quality"),
+                  "63c. \(format.title) передаётся FFmpeg через yt-dlp")
+            if format == .wav {
+                check(args.contains("ExtractAudio+ffmpeg_o:-rf64 auto"), "63d. WAV поддерживает файлы больше 4 ГБ")
+            }
+
+            let probe = { (codec: String, container: String) in
+                ProbedMedia(streams: [
+                    ProbedMediaStream(type: "audio", codec: codec, width: nil, height: nil, rotation: 0, isAttachedPicture: false)
+                ], formatName: container)
+            }
+            check((try? MediaFileVerifier.verify(
+                probe(codec, extensionName), options: audio, selection: selection, actualExtension: extensionName
+            )) != nil, "63e. Контейнер и кодек \(format.title) проходят проверку")
+            check((try? MediaFileVerifier.verify(
+                probe("aac", extensionName), options: audio, selection: selection, actualExtension: extensionName
+            )) == nil && (try? MediaFileVerifier.verify(
+                probe(codec, "mp4"), options: audio, selection: selection, actualExtension: extensionName
+            )) == nil, "63f. Подмена кодека или контейнера \(format.title) отклоняется")
+        }
+
         let cookieFile = URL(fileURLWithPath: "/tmp/cookies.txt")
         let cookieArgs = YTDLPService.downloadArguments(
             url: url,
             selection: selection,
             options: options,
             tools: tools,
+            proxyURL: proxyURL,
             workingDirectory: workdir,
             cookieFile: cookieFile
         )
@@ -903,6 +958,57 @@ struct Verify9A {
               "65a. Для всех компонентов зафиксирован SHA-256")
         check(DependencyCatalog.bundled.allSatisfy { $0.bundledRelativePath.hasPrefix("Contents/Helpers/") },
               "65b. Компоненты ставятся в Contents/Helpers")
+    }
+
+    @MainActor
+    private static func verifyMediaProxy(_ check: @MainActor (Bool, String) -> Void) async {
+        do {
+            let proxy = try await Aria2SafeProxy.start(restrictToStandardPorts: true)
+            defer { proxy.stop() }
+            let cases = [
+                ("http://127.0.0.1/", "502", "HTTP к loopback"),
+                ("http://169.254.1.1/", "502", "HTTP к link-local"),
+                ("https://[::1]/", "502", "HTTPS CONNECT к IPv6 loopback"),
+                ("https://1.1.1.1:8443/", "502", "HTTPS CONNECT на нестандартный порт")
+            ]
+            for (url, status, label) in cases {
+                let result = try await ProcessRunner.shared.run(
+                    executableURL: URL(fileURLWithPath: "/usr/bin/curl"),
+                    arguments: [
+                        "--disable", "--silent", "--output", "/dev/null", "--max-time", "5",
+                        "--noproxy", "", "--proxy", proxy.proxyURL,
+                        "--write-out", "%{http_code} %{http_connect}", "--", url
+                    ],
+                    timeout: 6
+                )
+                let codes = result.stdoutText.split(separator: " ")
+                check(!result.timedOut && codes.contains(Substring(status)), "Прокси блокирует \(label)")
+            }
+            let otherProxy = try await Aria2SafeProxy.start(restrictToStandardPorts: true)
+            defer { otherProxy.stop() }
+            let curl = URL(fileURLWithPath: "/usr/bin/curl")
+            for destination in [proxy.port, otherProxy.port] {
+                let curlArgs = [
+                    "--disable", "--silent", "--output", "/dev/null", "--max-time", "5",
+                    "--noproxy", "", "--proxy", "http://127.0.0.1:\(destination)",
+                    "--write-out", "%{http_code}", "--", "http://127.0.0.1/"
+                ]
+                let result = try await ProcessRunner.shared.run(
+                    executableURL: MediaNetworkSandbox.executableURL,
+                    arguments: MediaNetworkSandbox.arguments(executable: curl, proxyPort: proxy.port, arguments: curlArgs),
+                    timeout: 6
+                )
+                if destination == proxy.port {
+                    check(result.exitCode == 0 && result.stdoutText == "407",
+                          "Песочница допускает назначенный прокси, который требует авторизацию")
+                } else {
+                    check(!result.timedOut && result.exitCode == 7 && result.stdoutText == "000",
+                          "Песочница блокирует соединение с другим локальным портом")
+                }
+            }
+        } catch {
+            check(false, "Проверка медиапрокси: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - ViewModel
@@ -1173,6 +1279,36 @@ struct Verify9A {
     }
 
     // MARK: - Components
+
+    @MainActor
+    private static func verifyYTDLPReleaseSignature(_ check: @MainActor (Bool, String) -> Void) {
+        let fixture = URL(fileURLWithPath: "Tools/Fixtures/yt-dlp-2026.11.23", isDirectory: true)
+        do {
+            let checksums = try Data(contentsOf: fixture.appendingPathComponent("SHA2-256SUMS"))
+            let signature = try Data(contentsOf: fixture.appendingPathComponent("SHA2-256SUMS.sig"))
+            let digest = YTDLPReleaseSignature.verifiedDigest(checksums: checksums, signature: signature)
+            check(digest == "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+                  "Подписанный список содержит SHA-256 официального yt-dlp_macos")
+
+            var changedChecksums = checksums
+            changedChecksums[0] ^= 1
+            check(YTDLPReleaseSignature.verifiedDigest(checksums: changedChecksums, signature: signature) == nil,
+                  "Изменённый список контрольных сумм отклоняется")
+
+            var changedSignature = signature
+            changedSignature[changedSignature.count - 1] ^= 1
+            check(YTDLPReleaseSignature.verifiedDigest(checksums: checksums, signature: changedSignature) == nil
+                  && YTDLPReleaseSignature.verifiedDigest(checksums: checksums, signature: signature.dropLast()) == nil,
+                  "Неверная или усечённая подпись отклоняется")
+
+            check(MediaComponentUpdater.isReleaseVersion("2026.11.23.1")
+                  && !MediaComponentUpdater.isReleaseVersion("../2026.11.23")
+                  && !MediaComponentUpdater.isReleaseVersion("2026.11.23-nightly"),
+                  "Принимаются только стабильные теги yt-dlp")
+        } catch {
+            check(false, "Проверка подписи релиза yt-dlp: \(error.localizedDescription)")
+        }
+    }
 
     @MainActor
     private static func verifyComponents(_ check: @MainActor (Bool, String) -> Void) async {

@@ -232,6 +232,13 @@ run_tool verify-7a3 \
     Tools/Verify7A3.swift \
     "${ALL_CORE[@]}"
 
+# 13а. Этап 7A.4: OAuth B-1/B-2/B-3 (сериализация по аккаунту, auth-retry,
+#      in-flight checkpointing, exponential backoff и сохранение ошибки UI)
+run_tool verify-7a4 \
+    Tools/Verify7A4.swift \
+    "${ALL_CORE[@]}" \
+    DownDone/ViewModels/MyDiskViewModel.swift
+
 # 14. Этап 7B:публичные ссылки Google Drive,Dropbox,OneDrive
 run_tool verify-7b \
     Tools/Verify7B.swift \
@@ -291,6 +298,14 @@ run_tool verify-10b \
     Tools/Verify10B.swift \
     "${ALL_CORE[@]}" \
     DownDone/Services/WebKitDownloadEngine.swift
+
+# 22а. Этап 10.3: BitTorrent B-10-1..B-10-5 (seeding, сетевая изоляция/DNS rebinding,
+#      повторное добавление и control-файлы, DHT6/ручные порты/доп. трекеры и web seeds,
+#      очистка приватного кеша метаданных)
+run_tool verify-10c \
+    Tools/Verify10C.swift \
+    "${ALL_CORE[@]}" \
+    DownDone/ViewModels/MyDiskViewModel.swift
 
 # 23. Этап 11C:нативная прямая P2P-передача (крипто-паритет, InMemory-передачи,
 #     resume + tailHash, TOCTOU, защита путей, preview-safe resolver, 0600 resume)

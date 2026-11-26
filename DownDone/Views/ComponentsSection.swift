@@ -139,6 +139,9 @@ struct ComponentsSection: View {
                         : L10n.t("Not verified")
                 )
             }
+            if status.source == .verifiedUpdate {
+                labeledRow(L10n.t("Integrity"), L10n.t("Publisher signature and SHA-256 verified"))
+            }
             if let message = status.message, !message.isEmpty {
                 let level = status.isAvailable ? Color.secondary : Color.red
                 Text(message)
@@ -154,20 +157,23 @@ struct ComponentsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 10) {
+            BentoFlowLayout(spacing: 10) {
                 Button(L10n.t("Check again")) {
                     Task { await appModel.revalidateComponent(status.id) }
                 }
-                .disabled(appModel.isDiscoveringComponent(status.id))
+                .disabled(appModel.isDiscoveringComponent(status.id)
+                          || (status.id == .ytDlp && appModel.isCheckingYTDLPUpdate))
 
                 Button(L10n.t("Choose file…")) {
                     appModel.chooseComponentExecutable(status.id)
                 }
+                .disabled(status.id == .ytDlp && appModel.isCheckingYTDLPUpdate)
 
                 if appModel.hasUserPath(for: status.id) {
                     Button(L10n.t("Reset to bundled")) {
                         Task { await appModel.resetComponent(status.id) }
                     }
+                    .disabled(status.id == .ytDlp && appModel.isCheckingYTDLPUpdate)
                 }
 
                 if status.id == .ytDlp {
@@ -175,6 +181,19 @@ struct ComponentsSection: View {
                         Task { await appModel.checkYTDLPUpdate() }
                     }
                     .disabled(appModel.isCheckingYTDLPUpdate)
+
+                    if appModel.availableYTDLPVersion != nil && !appModel.hasUserPath(for: .ytDlp) {
+                        Button(L10n.t("Install update")) {
+                            Task { await appModel.installYTDLPUpdate() }
+                        }
+                        .disabled(appModel.isCheckingYTDLPUpdate)
+                    }
+                    if status.source == .verifiedUpdate {
+                        Button(L10n.t("Reset to bundled")) {
+                            Task { await appModel.useBundledYTDLP() }
+                        }
+                        .disabled(appModel.isCheckingYTDLPUpdate)
+                    }
                 }
             }
             .controlSize(.small)

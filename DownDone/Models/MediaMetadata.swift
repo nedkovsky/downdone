@@ -228,7 +228,12 @@ struct MediaMetadata: Sendable, Hashable {
     let thumbnailURL: URL?
     let webpageURL: URL
     let extractorKey: String?
-    let formats: [MediaFormat]
+    var formats: [MediaFormat]
+    var subtitleLanguages: [String] = []
+
+    var audioLanguages: [String] {
+        Set(audioFormats.compactMap(\.language).filter(MediaLanguage.isValid)).sorted()
+    }
 
     /// Уникальные реально доступные разрешения (только видео).
     var videoFormats: [MediaFormat] {
@@ -357,12 +362,12 @@ struct MediaMetadata: Sendable, Hashable {
     private func audioScore(_ format: MediaFormat, options: MediaDownloadOptions) -> Int {
         var score = 0
         switch options.audioFormat {
-        case .original:
-            score += 10
-        case .mp3:
-            score += 10
+        case .original, .mp3, .wav:
+            break
         case .m4a:
             if format.audioCodec == "aac" || format.ext == "m4a" { score += 100 }
+        case .flac:
+            if format.audioCodec == "flac" { score += 100 }
         }
         if format.hasAudio { score += 1 }
         return score
@@ -424,14 +429,37 @@ enum MediaAudioFormat: String, Codable, CaseIterable, Sendable {
     case original
     case mp3
     case m4a
+    case flac
+    case wav
 
     var title: String {
         switch self {
         case .original: L10n.t("Original audio")
         case .mp3: "MP3"
         case .m4a: "M4A"
+        case .flac: "FLAC"
+        case .wav: "WAV"
         }
     }
+}
+
+enum MediaLanguage {
+    static func isValid(_ tag: String) -> Bool {
+        tag.count <= 35 && tag.lowercased() != "all"
+            && tag.range(of: #"\A[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\z"#, options: .regularExpression) != nil
+    }
+
+    static func displayName(_ tag: String) -> String {
+        Locale.current.localizedString(forIdentifier: tag) ?? tag
+    }
+}
+
+enum MediaSampleRate: Int, CaseIterable, Sendable {
+    case source = 0, hz44100 = 44100, hz48000 = 48000, hz96000 = 96000
+}
+
+enum MediaChannelCount: Int, CaseIterable, Sendable {
+    case source = 0, mono = 1, stereo = 2
 }
 
 struct MediaDownloadOptions: Equatable, Sendable {
@@ -441,6 +469,12 @@ struct MediaDownloadOptions: Equatable, Sendable {
     var container: MediaContainer = .auto
     var audioFormat: MediaAudioFormat = .original
     var mp3Bitrate: Int = MediaDownloadOptions.mp3Bitrates[2]
+
+    var audioLanguage: String?
+    var subtitleLanguage: String?
+    var saveCover = false
+    var wavSampleRate: MediaSampleRate = .source
+    var wavChannels: MediaChannelCount = .source
 
     static let mp3Bitrates = [320, 256, 192, 128]
 
@@ -816,6 +850,20 @@ enum MediaFormatSelector {
         metadata: MediaMetadata,
         options: MediaDownloadOptions
     ) throws -> MediaFormatSelection {
+        if let subtitle = options.subtitleLanguage {
+            guard MediaLanguage.isValid(subtitle), metadata.subtitleLanguages.contains(subtitle) else {
+                throw MediaError.formatUnavailable(subtitle)
+            }
+        }
+        var metadata = metadata
+        if let language = options.audioLanguage {
+            guard MediaLanguage.isValid(language), metadata.audioLanguages.contains(language) else {
+                throw MediaError.formatUnavailable(language)
+            }
+            metadata.formats = metadata.formats.filter {
+                $0.audioState == .absent || ($0.hasAudio && $0.language == language)
+            }
+        }
         switch options.mode {
         case .video:
             return try selectVideo(metadata: metadata, options: options)
@@ -830,7 +878,9 @@ enum MediaFormatSelector {
         metadata: MediaMetadata,
         options: MediaDownloadOptions
     ) throws -> MediaFormatSelection {
-        let candidates = metadata.videoFormats
+        let candidates = metadata.videoFormats.filter {
+            options.audioLanguage == nil || $0.hasAudio || !metadata.audioOnlyFormats.isEmpty
+        }
         guard !candidates.isEmpty else { throw MediaError.noMedia }
 
         let qualityCandidates = candidates.filter { $0.effectiveHeight != nil }
@@ -842,6 +892,9 @@ enum MediaFormatSelector {
                 limitedScore(lhs) < limitedScore(rhs)
             }) else {
                 throw MediaError.noMedia
+            }
+            if options.audioLanguage != nil {
+                return partialVideoSelection(metadata: metadata, video: best, warnings: [])
             }
             return limitedVideoSelection(video: best)
         }
@@ -1079,13 +1132,9 @@ enum MediaFormatSelector {
         metadata: MediaMetadata,
         options: MediaDownloadOptions
     ) throws -> MediaFormatSelection {
-        let pool = metadata.audioOnlyFormats.isEmpty
-            ? metadata.audioFormats.filter { !$0.hasDRM }
-            : metadata.audioOnlyFormats
         guard let selected = metadata.bestAudioFormat(for: options) else {
             throw MediaError.noMedia
         }
-        _ = pool
 
         var warnings: [String] = []
         var conversion = false
@@ -1109,6 +1158,13 @@ enum MediaFormatSelector {
                 expectedExt = "m4a"
                 conversion = true
                 warnings.append(L10n.f("Original %@ stream will be transcoded to AAC (M4A). Increasing bitrate does not improve source quality.", selected.audioCodec?.uppercased() ?? ""))
+            }
+
+        case .flac, .wav:
+            expectedExt = options.audioFormat.rawValue
+            conversion = options.audioFormat == .wav || selected.audioCodec != "flac"
+            if conversion {
+                warnings.append(L10n.f("%@ conversion may increase file size. Audio quality is limited by the source.", options.audioFormat.title))
             }
         }
 

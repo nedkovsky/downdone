@@ -15,6 +15,9 @@ struct LinkDownloadSheet: View {
     @State private var showingBrowser = false
     @State private var showingTorrentPrivacyNotice = false
     @State private var pendingTorrentDownload = false
+    @State private var trackerDraft = ""
+    @State private var webSeedDraft = ""
+    @State private var isAdvancedSourcesExpanded = false
 
     private let initialTorrentURL: URL?
 
@@ -46,6 +49,7 @@ struct LinkDownloadSheet: View {
         .onAppear {
             if let initialTorrentURL {
                 viewModel.loadTorrentFile(initialTorrentURL)
+                viewModel.refreshExistingTorrentSession(using: downloads)
                 return
             }
             // URL из буфера уже передан в ViewModel в момент нажатия «Вставить».
@@ -56,6 +60,16 @@ struct LinkDownloadSheet: View {
             } else if viewModel.phase == .idle {
                 viewModel.startResolve()
             }
+            viewModel.refreshExistingTorrentSession(using: downloads)
+        }
+        .onChange(of: viewModel.torrentMetadata?.infoHash) { _, _ in
+            trackerDraft = ""
+            webSeedDraft = ""
+            isAdvancedSourcesExpanded = false
+            viewModel.refreshExistingTorrentSession(using: downloads)
+        }
+        .onChange(of: viewModel.destinationDirectory) { _, _ in
+            viewModel.refreshExistingTorrentSession(using: downloads)
         }
         .onDisappear {
             // Закрытие окна: отменяем незавершённый резолв и получение
@@ -360,7 +374,20 @@ struct LinkDownloadSheet: View {
                     Spacer(minLength: 0)
                 }
 
+                if let existingSession = viewModel.existingTorrentSession {
+                    torrentExistingSessionBanner(existingSession)
+                }
+
                 TorrentSelectionView(viewModel: viewModel)
+
+                DisclosureGroup(
+                    L10n.t("Trackers & Web Seeds (Advanced)"),
+                    isExpanded: $isAdvancedSourcesExpanded
+                ) {
+                    torrentAdvancedSourcesContent
+                        .padding(.top, 6)
+                }
+                .font(.caption.weight(.medium))
 
                 ForEach(viewModel.torrentWarnings, id: \.self) { warning in
                     Label(warning, systemImage: "info.circle")
@@ -376,6 +403,220 @@ struct LinkDownloadSheet: View {
             }
             .padding(10)
             .background(cardBackground)
+        }
+    }
+
+    @ViewBuilder
+    private func torrentExistingSessionBanner(_ session: TorrentExistingSessionMatch) -> some View {
+        switch session {
+        case .matchingJob(let existingJob):
+            if existingJob.status.isActive || existingJob.status == .queued {
+                sessionNoticeContainer(color: .blue) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.blue)
+                            .padding(.top, 1)
+                        Text(L10n.t("This torrent is already active or queued in this folder."))
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else {
+                sessionNoticeContainer(color: .orange) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .padding(.top, 1)
+                            Text(L10n.t("An incomplete session for this torrent already exists in this folder."))
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Button {
+                            if downloads.resumeOrRetryExistingTorrent(jobID: existingJob.id) {
+                                viewModel.reset(clearText: false)
+                                appModel.showingLinkSheet = false
+                                dismiss()
+                            } else {
+                                viewModel.refreshExistingTorrentSession(using: downloads)
+                            }
+                        } label: {
+                            Label(L10n.t("Resume Existing Task"), systemImage: "play.circle")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+
+        case .externalControlFile:
+            sessionNoticeContainer(color: .orange) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                        Text(L10n.t("An incomplete aria2 session for this torrent was found in this folder."))
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Toggle(
+                        L10n.t("Continue existing session in this folder"),
+                        isOn: $viewModel.confirmResumeExternalTorrentSession
+                    )
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                }
+            }
+
+        case .conflictingControlFile:
+            sessionNoticeContainer(color: .red) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .foregroundStyle(.red)
+                        .padding(.top, 1)
+                    Text(L10n.t("This folder already contains an incomplete aria2 session for a different torrent. Choose another folder."))
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func sessionNoticeContainer<Content: View>(
+        color: Color,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(color.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(color.opacity(0.28))
+            )
+    }
+
+    @ViewBuilder
+    private var torrentAdvancedSourcesContent: some View {
+        if !viewModel.canAddExtraTorrentSources {
+            Text(L10n.t("Extra trackers and web seeds are disabled for private torrents."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.t("Extra Trackers"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        TextField("https://tracker.example/announce", text: $trackerDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .onSubmit { submitExtraTracker() }
+                        Button(L10n.t("Add")) {
+                            submitExtraTracker()
+                        }
+                        .controlSize(.small)
+                        .disabled(trackerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if !viewModel.extraTrackers.isEmpty {
+                        extraSourceList(viewModel.extraTrackers) { tracker in
+                            viewModel.removeExtraTracker(tracker)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.t("Extra Web Seeds"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        TextField("https://mirror.example/files/", text: $webSeedDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .onSubmit { submitExtraWebSeed() }
+                        Button(L10n.t("Add")) {
+                            submitExtraWebSeed()
+                        }
+                        .controlSize(.small)
+                        .disabled(webSeedDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if !viewModel.extraWebSeeds.isEmpty {
+                        extraSourceList(viewModel.extraWebSeeds) { webSeed in
+                            viewModel.removeExtraWebSeed(webSeed)
+                        }
+                    }
+                }
+
+                if let error = viewModel.extraNetworkInputError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func extraSourceList(
+        _ items: [String],
+        onRemove: @escaping (String) -> Void
+    ) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(items, id: \.self) { item in
+                    HStack(spacing: 6) {
+                        Text(item)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        Button {
+                            onRemove(item)
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("Remove"))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color(nsColor: .textBackgroundColor).opacity(0.45))
+                    )
+                }
+            }
+        }
+        .frame(maxHeight: 84)
+    }
+
+    private func submitExtraTracker() {
+        if viewModel.addExtraTracker(trackerDraft) {
+            trackerDraft = ""
+        }
+    }
+
+    private func submitExtraWebSeed() {
+        if viewModel.addExtraWebSeed(webSeedDraft) {
+            webSeedDraft = ""
         }
     }
 
@@ -662,6 +903,19 @@ struct LinkDownloadSheet: View {
 
     // MARK: - Footer
 
+    private var canConfirmDownload: Bool {
+        guard viewModel.canDownload else { return false }
+        if viewModel.isTorrent, let existing = viewModel.existingTorrentSession {
+            switch existing {
+            case .conflictingControlFile, .matchingJob:
+                return false
+            case .externalControlFile:
+                return viewModel.confirmResumeExternalTorrentSession
+            }
+        }
+        return true
+    }
+
     private var footerButtons: some View {
         HStack(spacing: 10) {
             Spacer()
@@ -677,8 +931,8 @@ struct LinkDownloadSheet: View {
                 Label(L10n.t("Download"), systemImage: "arrow.down.circle")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!viewModel.canDownload)
-            .help(viewModel.canDownload ? L10n.t("Add download to queue") : L10n.t("Identify a file, video, or select torrent files first"))
+            .disabled(!canConfirmDownload)
+            .help(canConfirmDownload ? L10n.t("Add download to queue") : L10n.t("Identify a file, video, or select torrent files first"))
         }
     }
 

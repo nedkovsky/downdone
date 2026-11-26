@@ -39,6 +39,11 @@ final class LinkDownloadViewModel: ObservableObject {
     @Published private(set) var torrentSelectedIndices: Set<Int> = []
     @Published private(set) var torrentWarnings: [String] = []
     @Published private(set) var torrentStatusText: String?
+    @Published private(set) var existingTorrentSession: TorrentExistingSessionMatch?
+    @Published var confirmResumeExternalTorrentSession = false
+    @Published private(set) var extraTrackers: [String] = []
+    @Published private(set) var extraWebSeeds: [String] = []
+    @Published var extraNetworkInputError: String? = nil
     /// Исходные байты .torrent для сохранения в приватный каталог при
     /// подтверждении. В историю не попадают.
     private var torrentData: Data?
@@ -47,6 +52,16 @@ final class LinkDownloadViewModel: ObservableObject {
     private let torrentPolicy: TorrentNetworkPolicy
 
     var isTorrent: Bool { torrentMetadata != nil }
+    var canAddExtraTorrentSources: Bool { torrentMetadata?.isPrivate == false }
+
+    var currentTorrentNetworkOverrides: TorrentNetworkOverrides? {
+        guard canAddExtraTorrentSources else { return nil }
+        let overrides = TorrentNetworkOverrides(
+            extraTrackers: extraTrackers,
+            extraWebSeeds: extraWebSeeds
+        )
+        return overrides.isEmpty ? nil : overrides
+    }
 
     // MARK: Медиа (этап 9A)
 
@@ -163,6 +178,11 @@ final class LinkDownloadViewModel: ObservableObject {
         torrentWarnings = []
         torrentStatusText = nil
         torrentData = nil
+        existingTorrentSession = nil
+        confirmResumeExternalTorrentSession = false
+        extraTrackers = []
+        extraWebSeeds = []
+        extraNetworkInputError = nil
     }
 
     private func clearMediaState() {
@@ -221,6 +241,7 @@ final class LinkDownloadViewModel: ObservableObject {
         yandexFolder = nil
         webPageLink = nil
         clearMediaState()
+        clearTorrentState()
 
         let trace = MediaPerformanceTrace(name: "link-analysis")
         lastTrace = trace
@@ -325,6 +346,7 @@ final class LinkDownloadViewModel: ObservableObject {
         yandexFolder = nil
         webPageLink = nil
         clearMediaState()
+        clearTorrentState()
     }
 
     // MARK: - BitTorrent
@@ -507,6 +529,95 @@ final class LinkDownloadViewModel: ObservableObject {
         if count == 0 { return .none }
         if count == indices.count { return .all }
         return .partial
+    }
+
+    /// Проверяет, есть ли в выбранной папке незавершённая сессия этого торрента
+    /// или сторонний `.aria2` control-файл.
+    func refreshExistingTorrentSession(using downloads: DownloadManager) {
+        let updated: TorrentExistingSessionMatch?
+        if let metadata = torrentMetadata {
+            updated = downloads.findExistingTorrentSession(
+                infoHash: metadata.infoHash,
+                controlName: metadata.controlName,
+                destinationDirectory: destinationDirectory
+            )
+        } else {
+            updated = nil
+        }
+        if updated != existingTorrentSession {
+            existingTorrentSession = updated
+            confirmResumeExternalTorrentSession = false
+        }
+    }
+
+    @discardableResult
+    func addExtraTracker(_ raw: String, policy: TorrentNetworkPolicy = .appDefault) -> Bool {
+        extraNetworkInputError = nil
+        guard canAddExtraTorrentSources else {
+            extraNetworkInputError = L10n.t("Extra trackers and web seeds cannot be added to a private torrent.")
+            return false
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            extraNetworkInputError = L10n.t("Enter a tracker URL (http://, https://, or udp://).")
+            return false
+        }
+        guard !trimmed.contains(","), !trimmed.contains("\r"), !trimmed.contains("\n"),
+              let url = URL(string: trimmed),
+              policy.validateTracker(url) else {
+            extraNetworkInputError = L10n.t("Invalid or disallowed tracker URL. Use a public http://, https://, or udp://tracker:port address.")
+            return false
+        }
+        guard !extraTrackers.contains(trimmed) else {
+            extraNetworkInputError = L10n.t("This tracker has already been added.")
+            return false
+        }
+        guard extraTrackers.count < 32 else {
+            extraNetworkInputError = L10n.t("Maximum number of extra trackers reached.")
+            return false
+        }
+        extraTrackers.append(trimmed)
+        return true
+    }
+
+    @discardableResult
+    func addExtraWebSeed(_ raw: String, policy: TorrentNetworkPolicy = .appDefault) -> Bool {
+        extraNetworkInputError = nil
+        guard canAddExtraTorrentSources else {
+            extraNetworkInputError = L10n.t("Extra trackers and web seeds cannot be added to a private torrent.")
+            return false
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            extraNetworkInputError = L10n.t("Enter a web seed URL (http:// or https://).")
+            return false
+        }
+        guard !trimmed.contains("\r"), !trimmed.contains("\n"),
+              let url = URL(string: trimmed),
+              policy.validateWebSeed(url) else {
+            extraNetworkInputError = L10n.t("Invalid or disallowed web seed URL. Use a public http:// or https:// address.")
+            return false
+        }
+        guard !extraWebSeeds.contains(trimmed) else {
+            extraNetworkInputError = L10n.t("This web seed has already been added.")
+            return false
+        }
+        guard extraWebSeeds.count < 16 else {
+            extraNetworkInputError = L10n.t("Maximum number of extra web seeds reached.")
+            return false
+        }
+        extraWebSeeds.append(trimmed)
+        return true
+    }
+
+    func removeExtraTracker(_ tracker: String) {
+        extraTrackers.removeAll { $0 == tracker }
+        extraNetworkInputError = nil
+    }
+
+    func removeExtraWebSeed(_ webSeed: String) {
+        extraWebSeeds.removeAll { $0 == webSeed }
+        extraNetworkInputError = nil
     }
 
     // MARK: - Медиапараметры
@@ -697,7 +808,21 @@ final class LinkDownloadViewModel: ObservableObject {
         if let torrent = torrentMetadata {
             guard !torrentSelectedIndices.isEmpty else { return [] }
             let selected = torrentSelectedIndices.sorted()
-            let (plan, jobName) = uniqueTorrentPlan(for: torrent)
+            let isExternalResume: Bool
+            if case .externalControlFile = existingTorrentSession,
+               confirmResumeExternalTorrentSession {
+                isExternalResume = true
+            } else {
+                isExternalResume = false
+            }
+
+            let (plan, jobName): (TorrentOutputPlan, String)
+            if isExternalResume {
+                plan = directTorrentPlan(for: torrent)
+                jobName = plan.rootName
+            } else {
+                (plan, jobName) = uniqueTorrentPlan(for: torrent)
+            }
             let selectedSize = torrent.files.reduce(into: Int64(0)) { sum, file in
                 guard torrentSelectedIndices.contains(file.index) else { return }
                 let (value, overflow) = sum.addingReportingOverflow(file.length)
@@ -718,6 +843,9 @@ final class LinkDownloadViewModel: ObservableObject {
             if torrent.isPrivate {
                 safeMetadata["private"] = "true"
             }
+            if isExternalResume {
+                safeMetadata["torrentResume"] = "true"
+            }
             let destination = destinationDirectory.appendingPathComponent(
                 plan.rootName,
                 isDirectory: plan.isDirectory
@@ -735,10 +863,11 @@ final class LinkDownloadViewModel: ObservableObject {
                     isDirectory: plan.isDirectory,
                     expectedSize: selectedSize,
                     destinationURL: destination,
-                    allowOverwrite: false,
+                    allowOverwrite: isExternalResume,
                     metadata: safeMetadata,
                     torrent: info,
-                    torrentData: torrentData
+                    torrentData: torrentData,
+                    torrentNetworkOverrides: currentTorrentNetworkOverrides
                 )
             ]
         }
@@ -858,6 +987,27 @@ final class LinkDownloadViewModel: ObservableObject {
             )
         ]
     }
+    private func directTorrentPlan(for metadata: TorrentMetadata) -> TorrentOutputPlan {
+        let rawFiles = metadata.files.map { file in
+            (components: file.pathComponents, length: file.length)
+        }
+        if let made = try? TorrentPathPolicy.makePlan(
+            torrentName: metadata.name,
+            controlName: metadata.controlName,
+            rawFiles: rawFiles,
+            isMultiFile: metadata.isMultiFile
+        ) {
+            return made.plan
+        }
+        return TorrentOutputPlan(
+            rootName: metadata.name,
+            controlName: metadata.controlName,
+            isDirectory: metadata.isMultiFile,
+            relativePaths: [:],
+            warnings: []
+        )
+    }
+
     private func uniqueTorrentPlan(for metadata: TorrentMetadata) -> (TorrentOutputPlan, String) {
         let rawFiles = metadata.files.map { file in
             (components: file.pathComponents, length: file.length)

@@ -166,10 +166,24 @@ struct DependencyManagerMediaTools: MediaToolProviding {
 
 // MARK: - Сетевая политика
 
+/// Ограничивает сетевые сокеты yt-dlp и запущенных им дочерних процессов.
+enum MediaNetworkSandbox {
+    static let executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+
+    static func arguments(executable: URL, proxyPort: UInt16, arguments: [String]) -> [String] {
+        let profile = """
+        (version 1)
+        (allow default)
+        (deny network*)
+        (allow network-outbound (remote tcp "localhost:\(proxyPort)"))
+        """
+        return ["-p", profile, executable.path] + arguments
+    }
+}
+
 /// Проверка входных URL: только http/https, только известные медиаплатформы,
-/// без localhost/частных адресов. Это защита входной точки; сетевые запросы
-/// самого yt-dlp (редиректы, extractor-подзапросы) не перехватываются —
-/// остаточный риск зафиксирован в README.
+/// без localhost/частных адресов. HTTP-прокси отдельно проверяет адрес
+/// назначения при каждом подключении yt-dlp.
 enum MediaURLPolicy {
     static func isPotentiallyAllowed(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
@@ -699,11 +713,13 @@ final class YTDLPService: @unchecked Sendable {
         trace.record("metadata.urlPolicy", since: policyStart)
 
         let environmentStart = trace.checkpoint()
-        let environment = try Self.makeEnvironment(tools: tools)
+        let proxy = try await Aria2SafeProxy.start(restrictToStandardPorts: true)
+        defer { proxy.stop() }
+        let environment = try Self.makeEnvironment(tools: tools, proxyURL: proxy.proxyURL)
         defer { Self.removeEnvironment(environment) }
         trace.record("metadata.environment", since: environmentStart)
 
-        var arguments = Self.commonArguments(tools: tools)
+        var arguments = Self.commonArguments(tools: tools, proxyURL: proxy.proxyURL)
         arguments += [
             "--skip-download",
             "--dump-single-json",
@@ -717,11 +733,12 @@ final class YTDLPService: @unchecked Sendable {
         let result: ProcessResult
         do {
             result = try await runner.run(
-                executableURL: tools.ytDlp,
-                arguments: arguments,
+                executableURL: MediaNetworkSandbox.executableURL,
+                arguments: MediaNetworkSandbox.arguments(executable: tools.ytDlp, proxyPort: proxy.port, arguments: arguments),
                 timeout: 90,
                 environment: environment.variables,
                 outputLimit: Self.metadataOutputLimit,
+                terminateProcessTree: true,
                 onProcessStarted: { _ in
                     trace.record("metadata.processStart", since: processStart)
                 },
@@ -732,8 +749,11 @@ final class YTDLPService: @unchecked Sendable {
             )
         } catch is CancellationError {
             throw CancellationError()
-        } catch is ProcessRunnerError {
-            throw MediaError.metadataInvalid
+        } catch let error as ProcessRunnerError {
+            switch error {
+            case .launchFailed: throw MediaError.unavailable(error.localizedDescription)
+            case .outputLimitExceeded: throw MediaError.metadataInvalid
+            }
         } catch {
             throw MediaError.metadataInvalid
         }
@@ -798,7 +818,9 @@ final class YTDLPService: @unchecked Sendable {
         defer { MediaWorkingDirectoryRegistry.deactivate(workingDirectory) }
 
         let environmentStart = trace.checkpoint()
-        let environment = try Self.makeEnvironment(tools: tools)
+        let proxy = try await Aria2SafeProxy.start(restrictToStandardPorts: true)
+        defer { proxy.stop() }
+        let environment = try Self.makeEnvironment(tools: tools, proxyURL: proxy.proxyURL)
         defer { Self.removeEnvironment(environment) }
         trace.record("download.environment", since: environmentStart)
 
@@ -820,6 +842,7 @@ final class YTDLPService: @unchecked Sendable {
             selection: selection,
             options: options,
             tools: tools,
+            proxyURL: proxy.proxyURL,
             workingDirectory: workingDirectory,
             cookieFile: cookieFile
         )
@@ -839,8 +862,8 @@ final class YTDLPService: @unchecked Sendable {
         let result: ProcessResult
         do {
             result = try await runner.run(
-                executableURL: tools.ytDlp,
-                arguments: arguments,
+                executableURL: MediaNetworkSandbox.executableURL,
+                arguments: MediaNetworkSandbox.arguments(executable: tools.ytDlp, proxyPort: proxy.port, arguments: arguments),
                 timeout: 24 * 60 * 60,
                 environment: environment.variables,
                 outputLimit: Self.downloadOutputLimit,
@@ -912,10 +935,11 @@ final class YTDLPService: @unchecked Sendable {
         selection: MediaFormatSelection,
         options: MediaDownloadOptions,
         tools: MediaToolPaths,
+        proxyURL: String,
         workingDirectory: URL,
         cookieFile: URL?
     ) -> [String] {
-        var arguments = commonArguments(tools: tools)
+        var arguments = commonArguments(tools: tools, proxyURL: proxyURL)
         arguments += [
             "--no-quiet",
             "--newline",
@@ -965,6 +989,13 @@ final class YTDLPService: @unchecked Sendable {
                         "--audio-quality", "0"
                     ]
                 }
+            case .flac:
+                arguments += ["--extract-audio", "--audio-format", "flac"]
+            case .wav:
+                arguments += [
+                    "--extract-audio", "--audio-format", "wav",
+                    "--ppa", "ExtractAudio+ffmpeg_o:-rf64 auto"
+                ]
             }
         }
 
@@ -972,7 +1003,7 @@ final class YTDLPService: @unchecked Sendable {
         return arguments
     }
 
-    static func commonArguments(tools: MediaToolPaths) -> [String] {
+    static func commonArguments(tools: MediaToolPaths, proxyURL: String) -> [String] {
         var arguments = [
             "--ignore-config",
             "--no-config-locations",
@@ -982,6 +1013,9 @@ final class YTDLPService: @unchecked Sendable {
             "--no-playlist",
             "--no-warnings",
             "--no-mark-watched",
+            "--proxy", proxyURL,
+            "--geo-verification-proxy", proxyURL,
+            "--downloader", "native",
             "--socket-timeout", "20",
             "--retries", "3",
             "--fragment-retries", "3",
@@ -1001,7 +1035,7 @@ final class YTDLPService: @unchecked Sendable {
         let home: URL
     }
 
-    private static func makeEnvironment(tools: MediaToolPaths) throws -> Environment {
+    private static func makeEnvironment(tools: MediaToolPaths, proxyURL: String) throws -> Environment {
         let home = FileManager.default.temporaryDirectory
             .appendingPathComponent("DownDone-ytdlp-\(UUID().uuidString)", isDirectory: true)
         try SecureFiles.ensurePrivateDirectory(home)
@@ -1016,6 +1050,9 @@ final class YTDLPService: @unchecked Sendable {
             "XDG_CONFIG_HOME": config.path,
             "XDG_CACHE_HOME": cache.path,
             "PYTHONNOUSERSITE": "1",
+            "http_proxy": proxyURL,
+            "https_proxy": proxyURL,
+            "no_proxy": "",
             // Без этого Python/yt-dlp буферизует stdout при запуске из
             // приложения: прогресс приходит пачками в конце загрузки.
             "PYTHONUNBUFFERED": "1",

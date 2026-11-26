@@ -46,9 +46,8 @@ final class AppModel: ObservableObject {
     // Состояние встроенных компонентов (rclone, aria2) для настроек.
     @Published private(set) var components: [ComponentStatus] = []
     @Published private(set) var isDiscoveringComponents = false
-    /// Проверка наличия новой версии yt-dlp (только информирование;
-    /// автоматическая замена подписанного бинарника не выполняется).
     @Published private(set) var ytdlpUpdateStatus: String?
+    @Published private(set) var availableYTDLPVersion: String?
     @Published private(set) var isCheckingYTDLPUpdate = false
 
     @Published var rcloneError: String?
@@ -194,6 +193,13 @@ final class AppModel: ObservableObject {
             webKitEngine: WebKitDownloadEngine(coordinator: browserManager),
             ytdlpEngine: YTDLPDownloadEngine(),
             p2pEngine: P2PDownloadEngine(),
+            leaseAwareServiceProvider: { accountID, failedVersion in
+                let resolved = try await accountManager.serviceWithLeaseAsync(
+                    forAccountID: accountID,
+                    forceRefreshIfVersion: failedVersion
+                )
+                return (resolved.service, resolved.leaseVersion)
+            },
             serviceProvider: { accountID in
                 try await accountManager.serviceAsync(forAccountID: accountID)
             }
@@ -406,6 +412,11 @@ final class AppModel: ObservableObject {
             P2PResumeStore.cleanupExpired()
         }.value
 
+        let torrentRetentionDays = TorrentSettings.load().cacheRetentionDays
+        if torrentRetentionDays > 0 {
+            _ = downloads.cleanupCompletedTorrentMetadata(olderThanDays: torrentRetentionDays)
+        }
+
         await validateComponents()
         await refreshRemotes()
         finishInitialSelection()
@@ -466,13 +477,53 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Проверка новой версии yt-dlp. Только текст; бинарник не меняется.
     func checkYTDLPUpdate() async {
         guard !isCheckingYTDLPUpdate else { return }
         isCheckingYTDLPUpdate = true
         defer { isCheckingYTDLPUpdate = false }
-        let installed = dependencyManager.status(for: .ytDlp).version
-        ytdlpUpdateStatus = await MediaComponentUpdater().checkYTDLP(installedVersion: installed)
+        availableYTDLPVersion = nil
+        do {
+            let latest = try await MediaComponentUpdater().latestVersion()
+            let installed = dependencyManager.status(for: .ytDlp).version
+                ?? DependencyCatalog.ytDlpDescriptor.pinnedVersion
+            if MediaComponentUpdater.compare(latest, installed) == .orderedDescending {
+                availableYTDLPVersion = latest
+                ytdlpUpdateStatus = L10n.f("yt-dlp %@ is available.", latest)
+            } else {
+                ytdlpUpdateStatus = L10n.f("yt-dlp is up to date (%@).", installed)
+            }
+        } catch {
+            ytdlpUpdateStatus = L10n.f("Failed to check for updates: %@", error.localizedDescription)
+        }
+    }
+
+    func installYTDLPUpdate() async {
+        guard !isCheckingYTDLPUpdate, let version = availableYTDLPVersion else { return }
+        isCheckingYTDLPUpdate = true
+        ytdlpUpdateStatus = L10n.t("Downloading update…")
+        defer { isCheckingYTDLPUpdate = false }
+        do {
+            try await dependencyManager.installYTDLPUpdate(version: version)
+            availableYTDLPVersion = nil
+            ytdlpUpdateStatus = L10n.f("yt-dlp is up to date (%@).", version)
+        } catch {
+            ytdlpUpdateStatus = error.localizedDescription
+        }
+        syncPublishersFromDependencies()
+    }
+
+    func useBundledYTDLP() async {
+        guard !isCheckingYTDLPUpdate else { return }
+        isCheckingYTDLPUpdate = true
+        defer { isCheckingYTDLPUpdate = false }
+        do {
+            try await dependencyManager.useBundledYTDLP()
+            availableYTDLPVersion = nil
+            ytdlpUpdateStatus = nil
+        } catch {
+            ytdlpUpdateStatus = error.localizedDescription
+        }
+        syncPublishersFromDependencies()
     }
 
     func hasUserPath(for id: DependencyComponentID) -> Bool {
@@ -528,6 +579,10 @@ final class AppModel: ObservableObject {
     /// Отказ от стороннего файла: возврат к встроенному компоненту.
     func resetComponent(_ id: DependencyComponentID) async {
         dependencyManager.setUserPath(nil, for: id)
+        if id == .ytDlp {
+            await useBundledYTDLP()
+            return
+        }
         await revalidateComponent(id)
     }
 

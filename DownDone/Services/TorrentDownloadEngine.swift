@@ -10,6 +10,7 @@ enum TorrentEngineError: LocalizedError, Equatable {
     case controlConflict
     case destinationUnavailable
     case unsafePath(String)
+    case unsafeNetworkAddress(String)
     case insufficientSpace
     case startupFailed(String)
     case processFailed(Int32)
@@ -36,6 +37,8 @@ enum TorrentEngineError: LocalizedError, Equatable {
             L10n.t("The destination folder does not exist, is not writable, or is on a disconnected drive.")
         case .unsafePath(let path):
             L10n.f("Unsafe save path: %@.", path)
+        case .unsafeNetworkAddress(let address):
+            L10n.f("The torrent references a local or reserved address: %@.", address)
         case .insufficientSpace:
             L10n.t("Not enough free disk space for the selected torrent files.")
         case .startupFailed(let details):
@@ -62,7 +65,7 @@ enum TorrentEngineError: LocalizedError, Equatable {
 /// сон и рабочие каталоги остаются в DownloadManager; движок выполняет одно
 /// задание и управляет одним процессом aria2.
 @MainActor
-final class TorrentDownloadEngine: PausableDownloadEngine {
+final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngine {
     let kind: DownloadEngineKind = .torrent
 
     private let locator: @MainActor () -> URL?
@@ -71,6 +74,8 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
     private let policy: TorrentNetworkPolicy
     private let runner: any ProcessRunning
     private var pauseRequested: Set<UUID> = []
+    private var stopSeedingRequested: Set<UUID> = []
+    private var activeRPCClients: [UUID: Aria2RPCClient] = [:]
 
     init(
         locator: @escaping @MainActor () -> URL? = { Aria2Locator.currentExecutableURL() },
@@ -90,10 +95,24 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
         pauseRequested.insert(jobID)
     }
 
+    func stopSeeding(jobID: UUID) async {
+        stopSeedingRequested.insert(jobID)
+        if let rpc = activeRPCClients[jobID] {
+            try? await rpc.saveSession()
+            await rpc.shutdown(force: false)
+        }
+    }
+
     func download(
         job: DownloadJob,
         progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
     ) async throws {
+        defer {
+            pauseRequested.remove(job.id)
+            stopSeedingRequested.remove(job.id)
+            activeRPCClients.removeValue(forKey: job.id)
+        }
+
         guard let aria2URL = locator() else {
             throw TorrentEngineError.notInstalled
         }
@@ -126,6 +145,45 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
         }
         try validatePlan(torrentInfo, metadata: metadata)
 
+        // Загружаем и валидируем приватные сетевые переопределения (только для
+        // публичных торрентов). Выполняем pre-flight DNS-проверку трекеров и web seed.
+        let overrides = metadata.isPrivate ? nil : store.loadNetworkOverrides(job.id)
+        var extraTrackers: [String] = []
+        var extraWebSeeds: [String] = []
+        if let overrides {
+            for raw in overrides.extraTrackers {
+                let tracker = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tracker.isEmpty else { continue }
+                guard !tracker.contains(","), !tracker.contains("\r"), !tracker.contains("\n"),
+                      policy.validateTracker(tracker) else {
+                    throw TorrentEngineError.unsafeNetworkAddress(tracker)
+                }
+                if !extraTrackers.contains(tracker) {
+                    extraTrackers.append(tracker)
+                }
+            }
+            for raw in overrides.extraWebSeeds {
+                let seed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !seed.isEmpty else { continue }
+                guard !seed.contains("\r"), !seed.contains("\n"),
+                      policy.validateWebSeed(seed) else {
+                    throw TorrentEngineError.unsafeNetworkAddress(seed)
+                }
+                if !extraWebSeeds.contains(seed) {
+                    extraWebSeeds.append(seed)
+                }
+            }
+        }
+
+        if !policy.allowLocalForTesting {
+            let extracted = Self.extractNetworkURLs(from: sourceData)
+            try await Self.validateNetworkURLsWithDNS(
+                trackers: extracted.trackers + extraTrackers,
+                webSeeds: extracted.webSeeds + extraWebSeeds,
+                policy: policy
+            )
+        }
+
         try prepareDestination(job: job, info: torrentInfo)
 
         let destinationDirectory = job.destinationURL.deletingLastPathComponent()
@@ -135,13 +193,26 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
         SecureFiles.hideFromFinderIfPresent(controlURL)
         defer { SecureFiles.hideFromFinderIfPresent(controlURL) }
 
+        let settings = settingsProvider()
+
         guard let endpoint = Aria2RPCEndpoint.make() else {
             throw TorrentEngineError.rpcFailed(L10n.t("failed to allocate a local port"))
         }
-        guard let listenPort = TorrentPortAllocator.allocateTCP(),
-              let dhtPort = TorrentPortAllocator.allocateUDP() else {
+        guard let listenPort = TorrentPortAllocator.resolveTCP(preferred: settings.manualListenPort),
+              let dhtPort = TorrentPortAllocator.resolveUDP(preferred: settings.manualDHTPort) else {
             throw TorrentEngineError.startupFailed(L10n.t("failed to allocate BitTorrent port"))
         }
+
+        let proxy: Aria2SafeProxy
+        do {
+            proxy = try await Aria2SafeProxy.start(
+                allowLoopbackForTesting: policy.allowLocalForTesting,
+                restrictToStandardPorts: false
+            )
+        } catch {
+            throw TorrentEngineError.startupFailed(L10n.t("secure proxy failed to start"))
+        }
+        defer { proxy.stop() }
 
         let runtimeDirectory: URL
         do {
@@ -151,6 +222,20 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
         }
         defer { store.removeRuntimeDirectory(runtimeDirectory) }
 
+        var effectiveTorrentPath = store.sourceURL(job.id).path
+        if !metadata.isPrivate,
+           !extraWebSeeds.isEmpty,
+           let augmentedData = Self.injectingExtraWebSeeds(extraWebSeeds, into: sourceData) {
+            let runtimeTorrentURL = runtimeDirectory.appendingPathComponent("runtime.torrent", isDirectory: false)
+            do {
+                try SecureFiles.createPrivateFile(at: runtimeTorrentURL, contents: augmentedData)
+                effectiveTorrentPath = runtimeTorrentURL.path
+            } catch {
+                throw TorrentEngineError.rpcFailed(L10n.t("failed to create private config"))
+            }
+        }
+
+        let allowDiscovery = !metadata.isPrivate && !settings.disablePeerDiscovery
         let configuration = try TorrentRuntimeConfiguration.create(
             directory: runtimeDirectory,
             endpoint: endpoint,
@@ -158,19 +243,23 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
             listenPort: listenPort,
             dhtPort: dhtPort,
             isPrivate: metadata.isPrivate,
-            settings: settingsProvider(),
-            dhtFilePath: metadata.isPrivate ? nil : store.dhtFileURL.path
+            settings: settings,
+            dhtFilePath: allowDiscovery ? store.dhtFileURL.path : nil,
+            dht6FilePath: (allowDiscovery && settings.enableDHT6) ? store.dht6FileURL.path : nil,
+            proxyURL: proxy.proxyURL,
+            extraTrackers: extraTrackers
         )
 
         let selection = torrentInfo.selectedIndices.sorted()
         let arguments = Self.arguments(
             configurationPath: configuration.fileURL.path,
-            torrentPath: store.sourceURL(job.id).path,
+            torrentPath: effectiveTorrentPath,
             destinationDirectory: destinationDirectory,
             gid: configuration.gid,
             selection: selection,
             plan: torrentInfo.output,
-            isResume: isResume
+            isResume: isResume,
+            settings: settings
         )
 
         let processState = TorrentProcessState()
@@ -180,16 +269,16 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
                 executableURL: aria2URL,
                 arguments: arguments,
                 timeout: 7 * 24 * 60 * 60,
-                environment: nil,
+                environment: ["NO_PROXY": "", "no_proxy": ""],
                 onOutput: nil
             )
         }
         defer {
             processTask.cancel()
-            pauseRequested.remove(job.id)
         }
 
         let rpc = Aria2RPCClient(endpoint: endpoint)
+        activeRPCClients[job.id] = rpc
         do {
             try await rpc.waitUntilReady()
             SecureFiles.hideFromFinderIfPresent(controlURL)
@@ -204,15 +293,24 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
         var consecutiveRPCFailures = 0
         var lastStatus: Aria2TorrentStatus?
         var transferStarted = isResume
+        var enteredSeeding = false
 
         do {
             while true {
+                if enteredSeeding, stopSeedingRequested.contains(job.id) {
+                    await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
+                    break
+                }
                 try Task.checkCancellation()
                 SecureFiles.hideFromFinderIfPresent(controlURL)
 
                 if pauseRequested.contains(job.id) {
-                    await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
-                    throw TorrentEngineError.pausedByUser
+                    if enteredSeeding {
+                        pauseRequested.remove(job.id)
+                    } else {
+                        await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
+                        throw TorrentEngineError.pausedByUser
+                    }
                 }
 
                 do {
@@ -222,12 +320,36 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
                         if status.completedLength > 0 || status.hasPeers {
                             transferStarted = true
                         }
-                        report(
-                            status,
-                            info: torrentInfo,
-                            transferStarted: transferStarted,
-                            progress: progress
-                        )
+                        if status.isSeeder, settings.seedAfterDownload {
+                            enteredSeeding = true
+                            let total = torrentInfo.selectedSize
+                            let ratio: Double? = total > 0
+                                ? Double(status.uploadLength) / Double(total)
+                                : nil
+                            progress(DownloadEngineProgress(
+                                bytes: total,
+                                totalBytes: total,
+                                speed: 0,
+                                eta: nil,
+                                stage: .seeding,
+                                uploadSpeed: status.uploadSpeed,
+                                peerCount: status.connections,
+                                seederCount: status.seeders,
+                                uploadedBytes: status.uploadLength,
+                                seedRatio: ratio
+                            ))
+                            if stopSeedingRequested.contains(job.id) {
+                                await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
+                                break
+                            }
+                        } else {
+                            report(
+                                status,
+                                info: torrentInfo,
+                                transferStarted: transferStarted,
+                                progress: progress
+                            )
+                        }
 
                         if status.isError {
                             await Self.stop(processTask: processTask, rpc: rpc, graceful: false)
@@ -239,8 +361,11 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
                     }
                 } catch let error as Aria2RPCError {
                     consecutiveRPCFailures += 1
+                    if enteredSeeding && stopSeedingRequested.contains(job.id) {
+                        break
+                    }
                     if processState.isFinished {
-                        // Процесс мог завершиться сразу после скачивания.
+                        // Процесс мог завершиться сразу после скачивания или остановки раздачи.
                         break
                     }
                     if consecutiveRPCFailures >= 30 {
@@ -271,6 +396,20 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
             try verifyResult(job: job, info: torrentInfo)
         } catch is CancellationError {
             await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
+            if enteredSeeding && stopSeedingRequested.contains(job.id) {
+                progress(DownloadEngineProgress(
+                    bytes: torrentInfo.selectedSize,
+                    totalBytes: torrentInfo.selectedSize,
+                    speed: nil,
+                    eta: 0,
+                    stage: .verifying,
+                    uploadSpeed: nil,
+                    peerCount: 0,
+                    seederCount: 0
+                ))
+                try verifyResult(job: job, info: torrentInfo)
+                return
+            }
             throw CancellationError()
         } catch let error as TorrentEngineError {
             if case .pausedByUser = error {
@@ -515,7 +654,31 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
         processTask.cancel()
     }
 
-    // MARK: - Arguments
+    // MARK: - Arguments & Seeding
+
+    nonisolated static func seedingConfigurationLines(for settings: TorrentSettings) -> [String] {
+        guard settings.seedAfterDownload else {
+            return ["seed-time=0", "seed-ratio=0"]
+        }
+        var lines: [String] = []
+        if settings.seedRatioLimit > 0 {
+            lines.append("seed-ratio=\(formattedSeedRatio(settings.seedRatioLimit))")
+        } else {
+            lines.append("seed-ratio=0.0")
+        }
+        if settings.seedTimeMinutes > 0 {
+            lines.append("seed-time=\(settings.seedTimeMinutes)")
+        }
+        return lines
+    }
+
+    nonisolated static func seedingCLIArguments(for settings: TorrentSettings) -> [String] {
+        seedingConfigurationLines(for: settings).map { "--\($0)" }
+    }
+
+    nonisolated private static func formattedSeedRatio(_ value: Double) -> String {
+        String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
 
     nonisolated static func arguments(
         configurationPath: String,
@@ -524,7 +687,8 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
         gid: String,
         selection: [Int],
         plan: TorrentOutputPlan,
-        isResume: Bool
+        isResume: Bool,
+        settings: TorrentSettings = TorrentSettings()
     ) -> [String] {
         var arguments: [String] = [
             "--conf-path=\(configurationPath)",
@@ -533,16 +697,212 @@ final class TorrentDownloadEngine: PausableDownloadEngine {
             "--gid=\(gid)",
             "--torrent-file=\(torrentPath)",
             "--select-file=\(selection.map(String.init).joined(separator: ","))",
-            "--bt-remove-unselected-file=false",
-            "--seed-time=0",
-            "--seed-ratio=0",
-            "--check-integrity=\(isResume ? "true" : "false")"
+            "--bt-remove-unselected-file=false"
         ]
+        arguments.append(contentsOf: seedingCLIArguments(for: settings))
+        arguments.append("--check-integrity=\(isResume ? "true" : "false")")
         for index in selection {
             guard let relative = plan.relativePaths[index] else { continue }
             arguments.append("--index-out=\(index)=\(relative)")
         }
         return arguments
+    }
+
+    // MARK: - Network Pre-Flight & Extra Web Seeds
+
+    nonisolated static func extractNetworkURLs(
+        from torrentData: Data
+    ) -> (trackers: [String], webSeeds: [String]) {
+        guard let parsed = try? BencodeParser.parse(torrentData),
+              let root = parsed.value.dictionaryValue else {
+            return ([], [])
+        }
+
+        var trackers: [String] = []
+        var seenTrackers = Set<String>()
+        func addTracker(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if let scheme = URL(string: trimmed)?.scheme?.lowercased(),
+               scheme == "ws" || scheme == "wss" {
+                return
+            }
+            if TorrentNetworkPolicy.isBenignRetrackerURL(trimmed) {
+                return
+            }
+            if seenTrackers.insert(trimmed).inserted {
+                trackers.append(trimmed)
+            }
+        }
+
+        if let announce = root["announce"]?.stringValue {
+            addTracker(announce)
+        }
+        if let announceList = root["announce-list"]?.listValue {
+            for tier in announceList {
+                for item in tier.listValue ?? [] {
+                    if let value = item.stringValue {
+                        addTracker(value)
+                    }
+                }
+            }
+        }
+
+        var webSeeds: [String] = []
+        var seenSeeds = Set<String>()
+        func addSeed(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if seenSeeds.insert(trimmed).inserted {
+                webSeeds.append(trimmed)
+            }
+        }
+
+        if let urlList = root["url-list"] {
+            if let single = urlList.stringValue {
+                addSeed(single)
+            } else if let list = urlList.listValue {
+                for item in list {
+                    if let value = item.stringValue {
+                        addSeed(value)
+                    }
+                }
+            }
+        }
+        if let httpSeeds = root["httpseeds"]?.listValue {
+            for item in httpSeeds {
+                if let value = item.stringValue {
+                    addSeed(value)
+                }
+            }
+        }
+
+        return (trackers, webSeeds)
+    }
+
+    nonisolated static func validateNetworkURLsWithDNS(
+        trackers: [String],
+        webSeeds: [String],
+        policy: TorrentNetworkPolicy,
+        resolver: TorrentNetworkPolicy.HostResolver? = nil
+    ) async throws {
+        guard !policy.allowLocalForTesting else { return }
+
+        struct Target: Sendable, Hashable {
+            let url: URL
+            let isWebSeed: Bool
+        }
+
+        var targets: [Target] = []
+        var seen = Set<Target>()
+        for raw in trackers {
+            if let url = URL(string: raw) {
+                let target = Target(url: url, isWebSeed: false)
+                if seen.insert(target).inserted {
+                    targets.append(target)
+                }
+            }
+        }
+        for raw in webSeeds {
+            if let url = URL(string: raw) {
+                let target = Target(url: url, isWebSeed: true)
+                if seen.insert(target).inserted {
+                    targets.append(target)
+                }
+            }
+        }
+
+        guard !targets.isEmpty else { return }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for target in targets {
+                group.addTask {
+                    let result: TorrentDNSValidationResult
+                    if target.isWebSeed {
+                        result = await policy.validateWebSeedWithDNS(target.url, resolver: resolver)
+                    } else {
+                        result = await policy.validateTrackerWithDNS(target.url, resolver: resolver)
+                    }
+                    if case .blockedPrivateAddress(let address) = result {
+                        throw TorrentEngineError.unsafeNetworkAddress(address)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    /// Возвращает копию `.torrent` с добавленными web seed в корневой `"url-list"`,
+    /// не изменяя байты словаря `"info"` (гарантируется сохранение `infoHash`).
+    nonisolated static func injectingExtraWebSeeds(
+        _ webSeeds: [String],
+        into torrentData: Data
+    ) -> Data? {
+        let cleaned = webSeeds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return nil }
+        guard let parsed = try? BencodeParser.parse(torrentData),
+              var root = parsed.value.dictionaryValue,
+              let rawInfoBytes = parsed.infoBytes else {
+            return nil
+        }
+        if (root["info"]?["private"]?.integerValue ?? 0) != 0 {
+            return nil
+        }
+
+        var existing: [String] = []
+        var seen = Set<String>()
+        if let urlList = root["url-list"] {
+            if let single = urlList.stringValue, !single.isEmpty {
+                if seen.insert(single).inserted {
+                    existing.append(single)
+                }
+            } else if let list = urlList.listValue {
+                for item in list {
+                    if let value = item.stringValue, !value.isEmpty, seen.insert(value).inserted {
+                        existing.append(value)
+                    }
+                }
+            }
+        }
+
+        var added = false
+        for seed in cleaned {
+            if seen.insert(seed).inserted {
+                existing.append(seed)
+                added = true
+            }
+        }
+        guard added else { return nil }
+
+        root["url-list"] = .list(existing.map(TorrentBencode.string))
+
+        var output = Data()
+        output.append(UInt8(ascii: "d"))
+        let sortedKeys = root.keys.sorted { lhs, rhs in
+            lhs.utf8.lexicographicallyPrecedes(rhs.utf8)
+        }
+        for key in sortedKeys {
+            guard let entry = root[key] else { continue }
+            let keyBytes = Data(key.utf8)
+            output.append(contentsOf: String(keyBytes.count).utf8)
+            output.append(UInt8(ascii: ":"))
+            output.append(keyBytes)
+            if key == "info" {
+                output.append(rawInfoBytes)
+            } else {
+                output.append(TorrentBencode.encode(entry))
+            }
+        }
+        output.append(UInt8(ascii: "e"))
+
+        guard let reparsed = try? BencodeParser.parse(output),
+              let newInfoBytes = reparsed.infoBytes,
+              TorrentHash.infoHash(of: newInfoBytes) == TorrentHash.infoHash(of: rawInfoBytes) else {
+            return nil
+        }
+        return output
     }
 }
 
@@ -579,7 +939,10 @@ struct TorrentRuntimeConfiguration {
         dhtPort: UInt16,
         isPrivate: Bool,
         settings: TorrentSettings,
-        dhtFilePath: String? = nil
+        dhtFilePath: String? = nil,
+        dht6FilePath: String? = nil,
+        proxyURL: String? = nil,
+        extraTrackers: [String] = []
     ) throws -> TorrentRuntimeConfiguration {
         let gid = UUID().uuidString
             .replacingOccurrences(of: "-", with: "")
@@ -593,7 +956,10 @@ struct TorrentRuntimeConfiguration {
             dhtPort: dhtPort,
             isPrivate: isPrivate,
             settings: settings,
-            dhtFilePath: dhtFilePath
+            dhtFilePath: dhtFilePath,
+            dht6FilePath: dht6FilePath,
+            proxyURL: proxyURL,
+            extraTrackers: extraTrackers
         )
         // destinationDirectory намеренно не пишется в конфиг: путь передаётся
         // отдельным аргументом и не может разорвать строку конфига.
@@ -610,6 +976,7 @@ struct TorrentRuntimeConfiguration {
         }
         return TorrentRuntimeConfiguration(directoryURL: directory, fileURL: file, gid: String(gid))
     }
+
     static func configurationLines(
         endpoint: Aria2RPCEndpoint,
         sessionPath: String,
@@ -617,8 +984,14 @@ struct TorrentRuntimeConfiguration {
         dhtPort: UInt16,
         isPrivate: Bool,
         settings: TorrentSettings,
-        dhtFilePath: String? = nil
+        dhtFilePath: String? = nil,
+        dht6FilePath: String? = nil,
+        proxyURL: String? = nil,
+        extraTrackers: [String] = []
     ) -> [String] {
+        let allowDiscovery = !isPrivate && !settings.disablePeerDiscovery
+        let enableDHT6 = allowDiscovery && settings.enableDHT6
+
         var lines: [String] = [
             "enable-rpc=true",
             "rpc-listen-all=false",
@@ -627,13 +1000,14 @@ struct TorrentRuntimeConfiguration {
             "rpc-allow-origin-all=false",
             "listen-port=\(listenPort)",
             "dht-listen-port=\(dhtPort)",
-            "enable-dht=\(isPrivate ? "false" : "true")",
-            "enable-dht6=false",
-            "enable-peer-exchange=\(isPrivate ? "false" : "true")",
+            "enable-dht=\(allowDiscovery ? "true" : "false")",
+            "enable-dht6=\(enableDHT6 ? "true" : "false")",
+            "enable-peer-exchange=\(allowDiscovery ? "true" : "false")",
             "bt-enable-lpd=false",
-            "follow-torrent=false",
-            "seed-time=0",
-            "seed-ratio=0",
+            "follow-torrent=false"
+        ]
+        lines.append(contentsOf: TorrentDownloadEngine.seedingConfigurationLines(for: settings))
+        lines.append(contentsOf: [
             "bt-seed-unverified=false",
             "file-allocation=none",
             "auto-save-interval=1",
@@ -646,12 +1020,30 @@ struct TorrentRuntimeConfiguration {
             "quiet=true",
             "show-console-readout=false",
             "summary-interval=0"
-        ]
-        if !isPrivate {
+        ])
+        if allowDiscovery {
             lines.append("dht-entry-point=router.bittorrent.com:6881")
             if let dhtFilePath, !dhtFilePath.isEmpty {
                 lines.append("dht-file-path=\(dhtFilePath)")
             }
+            if enableDHT6 {
+                lines.append("dht-entry-point6=router.bittorrent.com:6881")
+                if let dht6FilePath, !dht6FilePath.isEmpty {
+                    lines.append("dht-file-path6=\(dht6FilePath)")
+                }
+            }
+        }
+        if settings.requirePeerEncryption {
+            lines.append("bt-require-crypto=true")
+            lines.append("bt-min-crypto-level=arc4")
+        }
+        if let proxyURL, !proxyURL.isEmpty {
+            lines.append("http-proxy=\(proxyURL)")
+            lines.append("https-proxy=\(proxyURL)")
+            lines.append("no-proxy=")
+        }
+        if !isPrivate, !extraTrackers.isEmpty {
+            lines.append("bt-tracker=\(extraTrackers.joined(separator: ","))")
         }
         if let limit = settings.downloadLimitBytesPerSecond {
             lines.append("max-overall-download-limit=\(limit)")
@@ -661,5 +1053,4 @@ struct TorrentRuntimeConfiguration {
         }
         return lines
     }
-
 }

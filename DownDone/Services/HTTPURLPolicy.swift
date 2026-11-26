@@ -292,11 +292,11 @@ enum HTTPURLPolicy {
             && bytes[4..<12].allSatisfy { $0 == 0 }
 
         if mappedPrefix || compatiblePrefix || nat64Prefix {
-            let embedded = in_addr(s_addr: in_addr_t(bytes[12]) << 24
-                | in_addr_t(bytes[13]) << 16
-                | in_addr_t(bytes[14]) << 8
-                | in_addr_t(bytes[15]))
-            return isForbiddenIPv4(embedded)
+            let v4 = (UInt32(bytes[12]) << 24)
+                | (UInt32(bytes[13]) << 16)
+                | (UInt32(bytes[14]) << 8)
+                | UInt32(bytes[15])
+            return isForbiddenIPv4(in_addr(s_addr: v4.bigEndian))
         }
 
         return false

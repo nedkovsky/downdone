@@ -53,6 +53,7 @@ enum DownloadStage: String, Codable, Sendable, Equatable {
     case converting
     case verifying
     case waitingForPeers
+    case seeding
     case finishing
 
     var title: String {
@@ -65,6 +66,7 @@ enum DownloadStage: String, Codable, Sendable, Equatable {
         case .converting: L10n.t("Converting")
         case .verifying: L10n.t("Verifying data")
         case .waitingForPeers: L10n.t("Waiting for peers")
+        case .seeding: L10n.t("Seeding")
         case .finishing: L10n.t("Finishing")
         }
     }
@@ -108,6 +110,8 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     var peerCount: Int?
     var seederCount: Int?
     var uploadSpeed: Double?
+    var uploadedBytes: Int64? = nil
+    var seedRatio: Double? = nil
 
     init(
         id: UUID = UUID(),
@@ -286,6 +290,9 @@ struct DownloadRequest: Equatable, Sendable {
     /// Для повтора/повторного скачивания: откуда взять source.torrent,
     /// если в запросе нет байтов. Не сохраняется в историю.
     let torrentSourceJobID: UUID?
+    /// Приватные дополнительные трекеры и web seed для публичного торрента.
+    /// Сохраняются только в 0600 `network-overrides.json`, не попадают в историю.
+    let torrentNetworkOverrides: TorrentNetworkOverrides?
 
     init(
         accountID: String,
@@ -304,7 +311,8 @@ struct DownloadRequest: Equatable, Sendable {
         transientSourceURL: URL? = nil,
         torrent: TorrentJobInfo? = nil,
         torrentData: Data? = nil,
-        torrentSourceJobID: UUID? = nil
+        torrentSourceJobID: UUID? = nil,
+        torrentNetworkOverrides: TorrentNetworkOverrides? = nil
     ) {
         self.accountID = accountID
         self.remoteName = remoteName
@@ -323,6 +331,7 @@ struct DownloadRequest: Equatable, Sendable {
         self.torrent = torrent
         self.torrentData = torrentData
         self.torrentSourceJobID = torrentSourceJobID
+        self.torrentNetworkOverrides = torrentNetworkOverrides
     }
 
     static func defaultEngine(

@@ -107,6 +107,9 @@ struct AddStorageView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color.green.opacity(0.12)))
+                        Text(L10n.t("OAuth token required"))
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
                     }
 
                     Text(L10n.t("Yandex Disk account via rclone. Browse My Disk, download files and folders, view history and queue."))
@@ -166,7 +169,7 @@ struct AddStorageView: View {
                 }
             }
 
-            Text(L10n.t("Public Google Drive, Dropbox, and OneDrive links are not supported yet: only your own accounts can be connected."))
+            Text(L10n.t("Public Google Drive, Dropbox, and OneDrive links work in Download by Link without connecting an account."))
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)

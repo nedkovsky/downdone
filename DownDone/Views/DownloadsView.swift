@@ -249,6 +249,11 @@ private struct ActiveDownloadCard: View {
 
     @State private var isPausing = false
     @State private var isCancelling = false
+    @State private var isStoppingSeeding = false
+
+    private var isSeeding: Bool {
+        downloads.canStopSeeding(job)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -275,43 +280,59 @@ private struct ActiveDownloadCard: View {
                 Spacer(minLength: 12)
 
                 StatusBadge(
-                    color: job.activeStageTitle == nil
-                        ? (job.status == .preparing ? .orange : .blue)
-                        : .blue,
+                    color: isSeeding
+                        ? .green
+                        : (job.activeStageTitle == nil
+                            ? (job.status == .preparing ? .orange : .blue)
+                            : .blue),
                     text: job.activeStageTitle ?? job.status.title
                 )
 
-                if downloads.canPause(job) {
+                if isSeeding {
                     Button {
-                        isPausing = true
+                        isStoppingSeeding = true
+                        downloads.stopSeeding(jobID: job.id)
+                    } label: {
+                        Label(L10n.t("Stop Seeding"), systemImage: "stop.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
+                    .disabled(isStoppingSeeding)
+                } else {
+                    if downloads.canPause(job) {
+                        Button {
+                            isPausing = true
+                            Task {
+                                await downloads.pause(jobID: job.id)
+                                isPausing = false
+                            }
+                        } label: {
+                            Label(L10n.t("Pause"), systemImage: "pause.circle")
+                        }
+                        .controlSize(.small)
+                        .disabled(isPausing || isCancelling)
+                    }
+
+                    Button {
+                        isCancelling = true
                         Task {
-                            await downloads.pause(jobID: job.id)
-                            isPausing = false
+                            await downloads.cancel(jobID: job.id)
+                            isCancelling = false
                         }
                     } label: {
-                        Label(L10n.t("Pause"), systemImage: "pause.circle")
+                        Label(L10n.t("Cancel"), systemImage: "stop.circle")
                     }
                     .controlSize(.small)
-                    .disabled(isPausing || isCancelling)
+                    .disabled(isCancelling)
                 }
-
-                Button {
-                    isCancelling = true
-                    Task {
-                        await downloads.cancel(jobID: job.id)
-                        isCancelling = false
-                    }
-                } label: {
-                    Label(L10n.t("Cancel"), systemImage: "stop.circle")
-                }
-                .controlSize(.small)
-                .disabled(isCancelling)
             }
 
             if let progress = job.progress {
                 HStack(spacing: 10) {
                     ProgressView(value: progress)
                         .progressViewStyle(.linear)
+                        .tint(isSeeding ? .green : nil)
                     Text(DownloadFormatter.percent(progress) ?? "")
                         .font(.callout)
                         .monospacedDigit()
@@ -349,9 +370,16 @@ private struct ActiveDownloadCard: View {
         .onChange(of: job.id) {
             isPausing = false
             isCancelling = false
+            isStoppingSeeding = false
         }
         .onChange(of: job.status) {
             isPausing = false
+            isStoppingSeeding = false
+        }
+        .onChange(of: job.stage) {
+            if job.stage != .seeding {
+                isStoppingSeeding = false
+            }
         }
     }
 }
@@ -428,6 +456,16 @@ private struct TorrentMetricsRow: View {
             if let upload = DownloadFormatter.speed(job.uploadSpeed) {
                 Label(L10n.f("upload %@", upload), systemImage: "arrow.up")
             }
+            if let uploaded = job.uploadedBytes {
+                let formatted = ByteCountFormatter.string(
+                    fromByteCount: uploaded,
+                    countStyle: .file
+                )
+                Label(L10n.f("Uploaded %@", formatted), systemImage: "arrow.up.circle")
+            }
+            if let ratio = job.seedRatio {
+                Label(L10n.f("Ratio %.2f", ratio), systemImage: "arrow.up.arrow.down")
+            }
             if let peers = job.peerCount {
                 Label(L10n.f("peers %lld", peers), systemImage: "person.2")
             }
@@ -437,7 +475,7 @@ private struct TorrentMetricsRow: View {
             Spacer(minLength: 0)
         }
         .font(.caption2)
-        .foregroundStyle(.tertiary)
+        .foregroundStyle(job.stage == .seeding ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
         .monospacedDigit()
         .lineLimit(1)
     }
@@ -495,10 +533,35 @@ private struct QueuedDownloadRow: View {
 // MARK: - Attention / completed
 
 private struct AttentionDownloadCard: View {
+    @EnvironmentObject private var accountManager: AccountManager
     @EnvironmentObject private var downloads: DownloadManager
     let job: DownloadJob
 
+    private var backoff: CloudPreflightBackoffState? {
+        guard job.status == .failed, job.engineID == .rclone else { return nil }
+        return accountManager.preflightBackoff(forAccountID: job.accountID)
+    }
+
     var body: some View {
+        Group {
+            if let backoff {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    cardContent(
+                        activeBackoff: backoff.isActive(at: context.date) ? backoff : nil,
+                        now: context.date
+                    )
+                }
+            } else {
+                cardContent(activeBackoff: nil, now: Date())
+            }
+        }
+        .cardStyle()
+    }
+
+    private func cardContent(
+        activeBackoff: CloudPreflightBackoffState?,
+        now: Date
+    ) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 12) {
                 Image(nsImage: FileIconProvider.icon(for: job))
@@ -527,10 +590,23 @@ private struct AttentionDownloadCard: View {
                 }
 
                 if downloads.canRetry(job) {
-                    Button(L10n.t("Retry")) {
-                        downloads.retry(jobID: job.id)
+                    if let activeBackoff {
+                        let remaining = activeBackoff.remainingSeconds(at: now)
+                        let formatted = CloudCredentialUnavailableError.formattedRetryInterval(
+                            TimeInterval(remaining)
+                        )
+                        Button(L10n.f("Retry in %@", formatted)) {
+                            downloads.retry(jobID: job.id)
+                        }
+                        .controlSize(.small)
+                        .monospacedDigit()
+                        .disabled(true)
+                    } else {
+                        Button(L10n.t("Retry")) {
+                            downloads.retry(jobID: job.id)
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
 
                 Button {
@@ -550,13 +626,16 @@ private struct AttentionDownloadCard: View {
                     .textSelection(.enabled)
             }
 
+            if let activeBackoff {
+                PreflightBackoffNotice(state: activeBackoff, compact: true, referenceDate: now)
+            }
+
             Text(job.destinationURL.path)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
-        .cardStyle()
     }
 }
 
@@ -744,6 +823,10 @@ struct DownloadBottomBar: View {
                                 Text(L10n.t("Paused"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                            } else if job.stage == .seeding {
+                                Text(L10n.t("Seeding"))
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
                             } else if let percent = DownloadFormatter.percent(job.progress) {
                                 Text(percent)
                                     .font(.caption)
@@ -762,13 +845,14 @@ struct DownloadBottomBar: View {
                         } else if let progress = job.progress {
                             ProgressView(value: progress)
                                 .progressViewStyle(.linear)
+                                .tint(job.stage == .seeding ? .green : nil)
                         } else {
                             ProgressView()
                                 .progressViewStyle(.linear)
                         }
                     }
 
-                    if let speed = DownloadFormatter.speed(job.speed) {
+                    if let speed = DownloadFormatter.speed(job.stage == .seeding ? job.uploadSpeed : job.speed) {
                         Text(speed)
                             .font(.caption)
                             .monospacedDigit()

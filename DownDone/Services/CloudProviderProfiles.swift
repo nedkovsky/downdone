@@ -34,7 +34,7 @@ struct CloudProviderProfile: Sendable, Identifiable {
     var clientCredentialsHint: String? {
         switch providerID {
         case .googleDrive:
-            L10n.t("rclone's shared client_id for Google Drive is being retired in 2026, so connecting requires your own OAuth client. Create one using rclone's guide (~2 minutes): enable the Google Drive API, create a Desktop OAuth Client ID, and paste the values below. A “Testing” mode app works for personal use without Google verification.")
+            L10n.t("rclone's shared client_id for Google Drive is being retired in 2026, so connecting requires your own Desktop OAuth Client ID (~2 minutes). Important: in Google's “Testing” mode, tokens expire every 7 days — click “Publish App” in Google Cloud Console (no verification needed) for long-lived access.")
         default:
             nil
         }

@@ -24,11 +24,22 @@ final class ProviderRcloneStorageAdapter: StorageBrowserAdapter {
             throw AccountError.accountNotFound
         }
 
-        let service = try await accountManager.serviceAsync(forAccountID: account.id)
         let backendType = CloudProviderProfile.all
             .first(where: { $0.providerID == providerID })?.backendType ?? "yandex"
         let remote = RemoteConnection(name: account.remoteName, type: backendType)
-        let files = try await service.listDirectory(remote: remote, path: path)
+
+        let first = try await accountManager.serviceWithLeaseAsync(forAccountID: account.id)
+        let files: [RemoteFile]
+        do {
+            files = try await first.service.listDirectory(remote: remote, path: path)
+        } catch let rcloneError as RcloneError
+            where rcloneError.isAuthorizationFailure && first.leaseVersion != nil && !Task.isCancelled {
+            let retry = try await accountManager.serviceWithLeaseAsync(
+                forAccountID: account.id,
+                forceRefreshIfVersion: first.leaseVersion
+            )
+            files = try await retry.service.listDirectory(remote: remote, path: path)
+        }
 
         return files.map { file in
             let relative = file.path.isEmpty ? file.name : file.path

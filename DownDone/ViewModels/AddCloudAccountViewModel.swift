@@ -70,6 +70,24 @@ final class AddCloudAccountViewModel: ObservableObject {
         obtainedCredentials != nil
     }
 
+    /// Предзаполняет Client ID и Client Secret при переподключении, чтобы
+    /// пользователю не пришлось копировать их из Google Cloud Console заново.
+    func loadExistingCredentialsIfNeeded(using accountManager: AccountManager) async {
+        guard profile.requiresClientCredentials,
+              let existingAccount,
+              clientID.isEmpty,
+              clientSecret.isEmpty else {
+            return
+        }
+        guard let existing = await accountManager.existingClientCredentials(for: existingAccount) else {
+            return
+        }
+        if clientID.isEmpty && clientSecret.isEmpty {
+            clientID = existing.clientID
+            clientSecret = existing.clientSecret
+        }
+    }
+
     // MARK: - Authorize
 
     func authorizeUsingSystemBrowser(executableURL: URL) {

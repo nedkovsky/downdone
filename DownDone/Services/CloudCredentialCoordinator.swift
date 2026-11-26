@@ -33,13 +33,69 @@ enum PreflightOutcome: Sendable {
     case failed(PreflightFailure)
 }
 
-/// Ошибка выдачи credentials: fail-closed (этап 7A.3). Истёкший access-токен
+/// Состояние активного exponential backoff после неудачной preflight-попытки
+/// обновления OAuth-токена. Используется для fail-closed задержки и индикации в UI.
+struct CloudPreflightBackoffState: Sendable, Equatable {
+    let appAccountID: UUID
+    let lastFailure: PreflightFailure
+    let consecutiveFailures: Int
+    let nextRetryAt: Date
+    let backoffDuration: TimeInterval
+
+    func remainingSeconds(at now: Date = Date()) -> Int {
+        max(0, Int(ceil(nextRetryAt.timeIntervalSince(now))))
+    }
+
+    func isActive(at now: Date = Date()) -> Bool {
+        nextRetryAt > now
+    }
+}
+
+/// Ошибка выдачи credentials: fail-closed (этап 7A.3 + B-3). Истёкший access-токен
 /// не выдаётся операциям после неудачного или отклонённого обновления.
-struct CloudCredentialUnavailableError: LocalizedError {
+struct CloudCredentialUnavailableError: LocalizedError, Equatable {
     let failure: PreflightFailure
+    let retryAfter: TimeInterval?
+    let nextRetryAt: Date?
+    let consecutiveFailures: Int
+    let underlyingFailure: PreflightFailure?
+
+    init(
+        failure: PreflightFailure,
+        retryAfter: TimeInterval? = nil,
+        nextRetryAt: Date? = nil,
+        consecutiveFailures: Int = 0,
+        underlyingFailure: PreflightFailure? = nil
+    ) {
+        self.failure = failure
+        self.retryAfter = retryAfter
+        self.nextRetryAt = nextRetryAt
+        self.consecutiveFailures = consecutiveFailures
+        self.underlyingFailure = underlyingFailure
+    }
 
     var errorDescription: String? {
-        failure.userMessage
+        if failure == .cooldownRetry, let retryAfter, retryAfter > 0 {
+            let formatted = Self.formattedRetryInterval(retryAfter)
+            return L10n.f(
+                "The previous authorization refresh failed. Try again in %@; if the issue persists, reconnect your account.",
+                formatted
+            )
+        }
+        return failure.userMessage
+    }
+
+    static func formattedRetryInterval(_ interval: TimeInterval) -> String {
+        let totalSeconds = max(1, Int(ceil(interval)))
+        if totalSeconds < 60 {
+            return L10n.f("%lld s", totalSeconds)
+        }
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        if seconds == 0 {
+            return L10n.f("%lld min", minutes)
+        }
+        return L10n.f("%lld min %lld s", minutes, seconds)
     }
 }
 
@@ -86,23 +142,37 @@ actor CloudCredentialCoordinator {
         var credentials: CloudAccountCredentials
         var preflight: Task<Void, Never>?
         var lastPreflightFailure: PreflightFailure?
-        var lastPreflightAttempt: Date?
+        var consecutivePreflightFailures: Int = 0
+        var nextPreflightRetryAt: Date?
+        var lastBackoffDuration: TimeInterval = 0
     }
 
     private let store: any SecretStore
     private let refreshProvider: RefreshProvider?
+    private let backoffBaseDelay: TimeInterval
+    private let backoffMaxDelay: TimeInterval
+    private let now: @Sendable () -> Date
+    private let onBackoffStateChanged: (@Sendable (UUID, CloudPreflightBackoffState?) -> Void)?
     private var states: [UUID: ConnectionState] = [:]
 
     /// Запас до истечения access-токена, при котором уже требуется preflight.
     private static let tokenValidityMargin: TimeInterval = 90
-    /// Пауза между preflight-попытками после отказа: fail-closed не
-    /// превращается в разрешение использовать истёкший токен — просто
-    /// просим повторить позже.
-    private static let preflightCooldown: TimeInterval = 10
 
-    init(store: any SecretStore, refreshProvider: RefreshProvider? = nil) {
+    init(
+        store: any SecretStore,
+        refreshProvider: RefreshProvider? = nil,
+        backoffBaseDelay: TimeInterval = 10,
+        backoffMaxDelay: TimeInterval = 300,
+        now: @escaping @Sendable () -> Date = Date.init,
+        onBackoffStateChanged: (@Sendable (UUID, CloudPreflightBackoffState?) -> Void)? = nil
+    ) {
         self.store = store
         self.refreshProvider = refreshProvider
+        let normalizedBase = max(0, backoffBaseDelay)
+        self.backoffBaseDelay = normalizedBase
+        self.backoffMaxDelay = max(normalizedBase, backoffMaxDelay)
+        self.now = now
+        self.onBackoffStateChanged = onBackoffStateChanged
     }
 
     // MARK: - Операции
@@ -110,23 +180,50 @@ actor CloudCredentialCoordinator {
     /// Начало операции, в которой rclone может обновить токен.
     ///
     /// Действующий токен выдаётся сразу. Истёкший/истекающий — только после
-    /// успешного single-flight preflight refresh. Если preflight не удался
-    /// (сеть/timeout/лимит/invalid_grant) или попытка отклонена cooldown,
-    /// операция не запускается с истёкшим токеном: выбрасывается
-    /// `CloudCredentialUnavailableError` (fail-closed). Отмена ждущей
-    /// операции возвращается как `CancellationError`.
+    /// успешного single-flight preflight refresh. Если передан
+    /// `forceRefreshIfVersion` и текущая версия credentials совпадает с ним,
+    /// запускается принудительный single-flight preflight (например, после
+    /// 401/auth-ошибки); если версия уже продвинулась другим обновлением или
+    /// checkpoint'ом, сразу выдаётся свежий lease.
+    ///
+    /// Если preflight не удался (сеть/timeout/лимит/invalid_grant) или попытка
+    /// отклонена backoff-окном, операция не запускается с устаревшим токеном:
+    /// выбрасывается `CloudCredentialUnavailableError` (fail-closed). Отмена
+    /// ждущей операции возвращается как `CancellationError`.
     ///
     /// Без refreshProvider координатор не может обновить токен и выдаёт
     /// снимок как есть (юнит-режим для тестов механики поколений/версий;
     /// в реальном приложении провайдер присутствует всегда).
-    func beginOperation(appAccountID: UUID, initial: CloudAccountCredentials) async throws -> Lease {
+    func beginOperation(
+        appAccountID: UUID,
+        initial: CloudAccountCredentials,
+        forceRefreshIfVersion: UInt64? = nil
+    ) async throws -> Lease {
         if states[appAccountID] == nil {
             states[appAccountID] = ConnectionState(credentials: initial)
         }
 
-        if let state = states[appAccountID],
-           !Self.accessTokenValid(state.credentials, margin: Self.tokenValidityMargin) {
-            try await runPreflightIfNeeded(appAccountID)
+        if let state = states[appAccountID] {
+            let tokenValid = Self.accessTokenValid(
+                state.credentials,
+                margin: Self.tokenValidityMargin,
+                now: now()
+            )
+            let forcedForVersion: Bool
+            if let failedVersion = forceRefreshIfVersion {
+                forcedForVersion = (state.version == failedVersion)
+            } else {
+                forcedForVersion = false
+            }
+
+            if !tokenValid || forcedForVersion {
+                try await runPreflightIfNeeded(
+                    appAccountID,
+                    force: forcedForVersion,
+                    startingGeneration: state.generation,
+                    startingVersion: state.version
+                )
+            }
         }
 
         guard let state = states[appAccountID] else {
@@ -148,34 +245,56 @@ actor CloudCredentialCoordinator {
         )
     }
 
+    /// Промежуточный (in-flight) или финальный commit обновлённого токена.
+    /// Коммит применяется только при совпадении поколения и версии и
+    /// поднимает версию, возвращая обновлённый Lease для последующих
+    /// checkpoint'ов длительной операции. Устаревший коммит отбрасывается.
+    @discardableResult
+    func checkpointOperation(_ lease: Lease, refreshedToken: String) async -> Lease? {
+        guard !refreshedToken.isEmpty else { return nil }
+        guard Self.containsAccessToken(refreshedToken) else { return nil }
+
+        guard var state = states[lease.appAccountID],
+              state.generation == lease.generation,
+              state.version == lease.version else {
+            return nil
+        }
+        guard refreshedToken != state.credentials.tokenJSON else { return nil }
+
+        var updated = lease.credentials
+        updated.tokenJSON = refreshedToken
+
+        guard let serialized = try? updated.serialized() else { return nil }
+        do {
+            try store.saveToken(serialized, for: lease.appAccountID)
+        } catch {
+            // Отказ записи: сохранённые credentials остаются прежними.
+            return nil
+        }
+        state.credentials = updated
+        state.version += 1
+        state.lastPreflightFailure = nil
+        state.consecutivePreflightFailures = 0
+        state.nextPreflightRetryAt = nil
+        state.lastBackoffDuration = 0
+        states[lease.appAccountID] = state
+        onBackoffStateChanged?(lease.appAccountID, nil)
+
+        return Lease(
+            appAccountID: lease.appAccountID,
+            generation: state.generation,
+            version: state.version,
+            credentials: updated
+        )
+    }
+
     /// Commit обновлённого токена после операции (успех, ошибка или отмена).
     /// См. CloudCredentialUnavailableError/endOperation-семантику версий:
     /// коммит применяется только при совпадении поколения и версии и
     /// поднимает версию. Устаревший коммит не перезаписывает V+1.
     func endOperation(_ lease: Lease, refreshedToken: String?) async {
-        guard let refreshedToken, !refreshedToken.isEmpty else { return }
-        guard Self.containsAccessToken(refreshedToken) else { return }
-
-        guard var state = states[lease.appAccountID],
-              state.generation == lease.generation,
-              state.version == lease.version else {
-            return
-        }
-        guard refreshedToken != state.credentials.tokenJSON else { return }
-
-        var updated = lease.credentials
-        updated.tokenJSON = refreshedToken
-
-        guard let serialized = try? updated.serialized() else { return }
-        do {
-            try store.saveToken(serialized, for: lease.appAccountID)
-        } catch {
-            // Отказ записи: сохранённые credentials остаются прежними.
-            return
-        }
-        state.credentials = updated
-        state.version += 1
-        states[lease.appAccountID] = state
+        guard let refreshedToken else { return }
+        _ = await checkpointOperation(lease, refreshedToken: refreshedToken)
     }
 
     /// Текущий снимок credentials (для проверки подключения и UI).
@@ -183,12 +302,40 @@ actor CloudCredentialCoordinator {
         states[appAccountID]?.credentials
     }
 
+    /// Активное состояние backoff для аккаунта (nil, если окно истекло или не активно).
+    func backoffState(appAccountID: UUID) -> CloudPreflightBackoffState? {
+        guard let state = states[appAccountID],
+              let backoff = makeBackoffState(appAccountID: appAccountID, state: state),
+              backoff.isActive(at: now()) else {
+            return nil
+        }
+        return backoff
+    }
+
+    /// Все активные состояния backoff на текущий момент.
+    func allBackoffStates() -> [UUID: CloudPreflightBackoffState] {
+        let currentTime = now()
+        var result: [UUID: CloudPreflightBackoffState] = [:]
+        for (id, state) in states {
+            if let backoff = makeBackoffState(appAccountID: id, state: state),
+               backoff.isActive(at: currentTime) {
+                result[id] = backoff
+            }
+        }
+        return result
+    }
+
     // MARK: - Single-flight preflight refresh (fail-closed)
 
     /// Одна попытка обновления на аккаунт; ждущие присоединяются к flight.
     /// После завершения решается судьба begin: commit → lease; отказ →
     /// throw; unchanged → lease (rclone сам решил, что токен жив).
-    private func runPreflightIfNeeded(_ appAccountID: UUID) async throws {
+    private func runPreflightIfNeeded(
+        _ appAccountID: UUID,
+        force: Bool,
+        startingGeneration: UInt64,
+        startingVersion: UInt64
+    ) async throws {
         guard let refreshProvider else { return }
         guard let state = states[appAccountID] else { return }
 
@@ -196,19 +343,31 @@ actor CloudCredentialCoordinator {
         if let preflight = state.preflight {
             await preflight.value
             try Task.checkCancellation()
-            try evaluatePreflightOutcome(appAccountID: appAccountID)
+            try evaluatePreflightOutcome(
+                appAccountID: appAccountID,
+                force: force,
+                startingGeneration: startingGeneration,
+                startingVersion: startingVersion
+            )
             return
         }
 
-        // Cooldown после недавней попытки: НЕ выдаём истёкший токен —
-        // fail-closed с просьбой повторить позже. Cooldown не обходит
+        // Backoff после предыдущего отказа: НЕ выдаём устаревший токен —
+        // fail-closed с оставшимся временем ожидания. Backoff не обходит
         // fail-closed: lease не выдаётся вовсе.
-        if let lastAttempt = state.lastPreflightAttempt,
-           Date().timeIntervalSince(lastAttempt) < Self.preflightCooldown {
-            throw CloudCredentialUnavailableError(failure: .cooldownRetry)
+        if let nextRetryAt = state.nextPreflightRetryAt {
+            let remaining = nextRetryAt.timeIntervalSince(now())
+            if remaining > 0 {
+                throw CloudCredentialUnavailableError(
+                    failure: .cooldownRetry,
+                    retryAfter: remaining,
+                    nextRetryAt: nextRetryAt,
+                    consecutiveFailures: state.consecutivePreflightFailures,
+                    underlyingFailure: state.lastPreflightFailure
+                )
+            }
         }
 
-        states[appAccountID]?.lastPreflightAttempt = Date()
         states[appAccountID]?.lastPreflightFailure = nil
 
         let generation = state.generation
@@ -225,24 +384,35 @@ actor CloudCredentialCoordinator {
 
         states[appAccountID]?.preflight = task
         await task.value
-        if states[appAccountID]?.preflight != nil {
+        if states[appAccountID]?.generation == generation,
+           states[appAccountID]?.preflight != nil {
             states[appAccountID]?.preflight = nil
         }
         try Task.checkCancellation()
-        try evaluatePreflightOutcome(appAccountID: appAccountID)
+        try evaluatePreflightOutcome(
+            appAccountID: appAccountID,
+            force: force,
+            startingGeneration: startingGeneration,
+            startingVersion: startingVersion
+        )
     }
 
-    /// Обработывает результат preflight: обновляет credentials (с проверкой
-    /// поколения) либо запоминает причину отказа для ждущих begin'ов.
+    /// Обрабатывает результат preflight: обновляет credentials (с проверкой
+    /// поколения) либо запоминает причину отказа и обновляет exponential backoff.
     private func preflightFinished(
         appAccountID: UUID,
         generation: UInt64,
         outcome: PreflightOutcome
     ) async {
         defer {
-            if states[appAccountID]?.preflight != nil {
+            if states[appAccountID]?.generation == generation,
+               states[appAccountID]?.preflight != nil {
                 states[appAccountID]?.preflight = nil
             }
+        }
+
+        guard let current = states[appAccountID], current.generation == generation else {
+            return
         }
 
         switch outcome {
@@ -255,26 +425,45 @@ actor CloudCredentialCoordinator {
 
         case .unchanged:
             // rclone счёл токен действующим (окно обновления rclone меньше
-            // нашего): credentials остаются как есть, отказ не запоминается.
-            states[appAccountID]?.lastPreflightFailure = nil
+            // нашего): credentials остаются как есть, backoff сбрасывается.
+            clearBackoffState(appAccountID: appAccountID)
 
         case .failed(let failure):
-            // Fail-closed: запоминаем причину, но Keychain не трогаем.
-            states[appAccountID]?.lastPreflightFailure = failure
+            // Fail-closed: запоминаем причину и наращиваем backoff, Keychain не трогаем.
+            recordPreflightFailure(appAccountID: appAccountID, failure: failure)
         }
     }
 
     /// Итог preflight для ждущего begin: обновление credentials → lease;
     /// отказ → понятная ошибка; поколения разошлись (reconnect/delete) →
     /// lease по актуальному состоянию.
-    private func evaluatePreflightOutcome(appAccountID: UUID) throws {
+    private func evaluatePreflightOutcome(
+        appAccountID: UUID,
+        force: Bool,
+        startingGeneration: UInt64,
+        startingVersion: UInt64
+    ) throws {
         guard let state = states[appAccountID] else {
             // Подключение удалено во время preflight.
             return
         }
-        if !Self.accessTokenValid(state.credentials, margin: Self.tokenValidityMargin),
-           let failure = state.lastPreflightFailure {
-            throw CloudCredentialUnavailableError(failure: failure)
+        let versionAdvanced = state.generation != startingGeneration || state.version != startingVersion
+        let tokenInvalid = !Self.accessTokenValid(
+            state.credentials,
+            margin: Self.tokenValidityMargin,
+            now: now()
+        )
+
+        if let failure = state.lastPreflightFailure,
+           tokenInvalid || (force && !versionAdvanced) {
+            let remaining = state.nextPreflightRetryAt.map { max(0, $0.timeIntervalSince(now())) }
+            throw CloudCredentialUnavailableError(
+                failure: failure,
+                retryAfter: remaining,
+                nextRetryAt: state.nextPreflightRetryAt,
+                consecutiveFailures: state.consecutivePreflightFailures,
+                underlyingFailure: failure
+            )
         }
     }
 
@@ -283,30 +472,82 @@ actor CloudCredentialCoordinator {
         generation: UInt64,
         refreshedToken: String
     ) async {
-        guard Self.containsAccessToken(refreshedToken) else { return }
-
         guard var state = states[appAccountID],
-              state.generation == generation,
-              refreshedToken != state.credentials.tokenJSON else {
+              state.generation == generation else {
+            return
+        }
+        guard Self.containsAccessToken(refreshedToken) else {
+            recordPreflightFailure(appAccountID: appAccountID, failure: .network)
+            return
+        }
+        if refreshedToken == state.credentials.tokenJSON {
+            clearBackoffState(appAccountID: appAccountID)
             return
         }
 
         var updated = state.credentials
         updated.tokenJSON = refreshedToken
 
-        guard let serialized = try? updated.serialized() else { return }
+        guard let serialized = try? updated.serialized() else {
+            recordPreflightFailure(appAccountID: appAccountID, failure: .network)
+            return
+        }
         do {
             try store.saveToken(serialized, for: appAccountID)
         } catch {
             // Отказ записи: предыдущая цепочка остаётся в Keychain;
-            // ждущие получат fail-closed по запомненной причине.
-            states[appAccountID]?.lastPreflightFailure = .network
+            // ждущие получат fail-closed по запомненной причине и backoff.
+            recordPreflightFailure(appAccountID: appAccountID, failure: .network)
             return
         }
         state.credentials = updated
         state.version += 1
         state.lastPreflightFailure = nil
+        state.consecutivePreflightFailures = 0
+        state.nextPreflightRetryAt = nil
+        state.lastBackoffDuration = 0
         states[appAccountID] = state
+        onBackoffStateChanged?(appAccountID, nil)
+    }
+
+    private func recordPreflightFailure(appAccountID: UUID, failure: PreflightFailure) {
+        guard var state = states[appAccountID] else { return }
+        state.consecutivePreflightFailures += 1
+        let exponent = Double(min(30, max(0, state.consecutivePreflightFailures - 1)))
+        let delay = min(backoffMaxDelay, backoffBaseDelay * pow(2.0, exponent))
+        state.lastBackoffDuration = delay
+        state.nextPreflightRetryAt = now().addingTimeInterval(delay)
+        state.lastPreflightFailure = failure
+        states[appAccountID] = state
+        onBackoffStateChanged?(appAccountID, makeBackoffState(appAccountID: appAccountID, state: state))
+    }
+
+    private func clearBackoffState(appAccountID: UUID) {
+        guard var state = states[appAccountID] else { return }
+        state.lastPreflightFailure = nil
+        state.consecutivePreflightFailures = 0
+        state.nextPreflightRetryAt = nil
+        state.lastBackoffDuration = 0
+        states[appAccountID] = state
+        onBackoffStateChanged?(appAccountID, nil)
+    }
+
+    private func makeBackoffState(
+        appAccountID: UUID,
+        state: ConnectionState
+    ) -> CloudPreflightBackoffState? {
+        guard let nextRetryAt = state.nextPreflightRetryAt,
+              let failure = state.lastPreflightFailure,
+              state.consecutivePreflightFailures > 0 else {
+            return nil
+        }
+        return CloudPreflightBackoffState(
+            appAccountID: appAccountID,
+            lastFailure: failure,
+            consecutiveFailures: state.consecutivePreflightFailures,
+            nextRetryAt: nextRetryAt,
+            backoffDuration: state.lastBackoffDuration
+        )
     }
 
     // MARK: - Переподключение и удаление
@@ -327,6 +568,7 @@ actor CloudCredentialCoordinator {
         var newState = ConnectionState(credentials: credentials)
         newState.generation = nextGeneration
         states[appAccountID] = newState
+        onBackoffStateChanged?(appAccountID, nil)
     }
 
     /// Удаление подключения: секреты стираются из Keychain, состояние
@@ -334,6 +576,7 @@ actor CloudCredentialCoordinator {
     /// восстанавливают секреты удалённого аккаунта.
     func delete(appAccountID: UUID) throws {
         states.removeValue(forKey: appAccountID)
+        onBackoffStateChanged?(appAccountID, nil)
         try store.deleteToken(for: appAccountID)
     }
 
@@ -353,14 +596,18 @@ actor CloudCredentialCoordinator {
     /// rclone хранит expiry в RFC3339 (Go time.Time, дробные секунды,
     /// смещение зоны). Отсутствие expiry трактуется консервативно:
     /// требуется preflight.
-    static func accessTokenValid(_ credentials: CloudAccountCredentials, margin: TimeInterval) -> Bool {
+    static func accessTokenValid(
+        _ credentials: CloudAccountCredentials,
+        margin: TimeInterval,
+        now: Date = Date()
+    ) -> Bool {
         guard let data = credentials.tokenJSON.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let expiry = object["expiry"] as? String else {
             return false
         }
         guard let date = parseRFC3339(expiry) else { return false }
-        return date.timeIntervalSinceNow > margin
+        return date.timeIntervalSince(now) > margin
     }
 
     static func parseRFC3339(_ text: String) -> Date? {

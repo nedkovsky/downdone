@@ -122,9 +122,17 @@ final class LatestSnapshotBox: @unchecked Sendable {
     }
 }
 
+/// Результат поиска существующей торрент-сессии в выбранной папке назначения.
+enum TorrentExistingSessionMatch: Equatable, Sendable {
+    case matchingJob(DownloadJob)
+    case externalControlFile(URL)
+    case conflictingControlFile(URL)
+}
+
 @MainActor
 final class DownloadManager: ObservableObject {
     typealias ServiceProvider = (String) async throws -> RcloneService
+    typealias LeaseAwareServiceProvider = RcloneDownloadEngine.LeaseAwareServiceProvider
 
     @Published private(set) var jobs: [DownloadJob] = []
     @Published private(set) var historySaveError: String?
@@ -160,6 +168,7 @@ final class DownloadManager: ObservableObject {
     init(
         maxConcurrentDownloads: Int = 1,
         historyStore: DownloadHistoryStore = DownloadHistoryStore(),
+        rcloneEngine: (any DownloadEngine)? = nil,
         publicEngine: PublicDownloadEngine = PublicDownloadEngine(),
         aria2Engine: (any DownloadEngine)? = nil,
         cloudPublicEngine: (any DownloadEngine)? = nil,
@@ -169,6 +178,7 @@ final class DownloadManager: ObservableObject {
         p2pEngine: (any DownloadEngine)? = nil,
         torrentStore: TorrentSessionStore = TorrentSessionStore(),
         maxConcurrentTorrentDownloads: Int? = nil,
+        leaseAwareServiceProvider: LeaseAwareServiceProvider? = nil,
         serviceProvider: @escaping ServiceProvider
     ) {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
@@ -178,8 +188,15 @@ final class DownloadManager: ObservableObject {
         self.maxConcurrentTorrentDownloads = TorrentSettings.clampConcurrency(
             maxConcurrentTorrentDownloads ?? TorrentSettings.load().maxConcurrentDownloads
         )
+        let resolvedRcloneEngine: any DownloadEngine = if let rcloneEngine {
+            rcloneEngine
+        } else if let leaseAwareServiceProvider {
+            RcloneDownloadEngine(leaseAwareServiceProvider: leaseAwareServiceProvider)
+        } else {
+            RcloneDownloadEngine(serviceProvider: serviceProvider)
+        }
         var engines: [DownloadEngineKind: any DownloadEngine] = [
-            .rclone: RcloneDownloadEngine(serviceProvider: serviceProvider),
+            .rclone: resolvedRcloneEngine,
             .publicHTTP: PublicDownloadEngineAdapter(engine: publicEngine),
             .aria2: aria2Engine ?? Aria2DownloadEngine(),
             .torrent: torrentEngine ?? TorrentDownloadEngine(store: torrentStore),
@@ -319,6 +336,11 @@ final class DownloadManager: ObservableObject {
                 if let torrent = job.torrent {
                     try? torrentStore.saveManifest(job.id, info: torrent)
                 }
+                if let overrides = request.torrentNetworkOverrides, !overrides.isEmpty {
+                    try? torrentStore.saveNetworkOverrides(job.id, overrides: overrides)
+                } else if let sourceID = request.torrentSourceJobID {
+                    torrentStore.copyNetworkOverrides(from: sourceID, to: job.id)
+                }
             }
             newJobs.append(job)
             resultingIDs.append(job.id)
@@ -357,8 +379,28 @@ final class DownloadManager: ObservableObject {
             return true
         case .aria2, .cloudPublic:
             return job.metadata["acceptRanges"] != "false"
+        case .torrent:
+            return job.stage != .seeding
         default:
             return true
+        }
+    }
+
+    /// Возвращает true, если торрент-задание находится на этапе раздачи
+    /// и может быть штатно остановлено пользователем.
+    func canStopSeeding(_ job: DownloadJob) -> Bool {
+        job.status.isActive && job.engineID == .torrent && job.stage == .seeding
+    }
+
+    /// Штатно завершает этап раздачи (seeding) без ошибки и без отмены задания.
+    func stopSeeding(jobID: UUID) {
+        guard let job = jobs.first(where: { $0.id == jobID }),
+              canStopSeeding(job),
+              let engine = engines[.torrent] as? any SeedingStoppableEngine else {
+            return
+        }
+        Task {
+            await engine.stopSeeding(jobID: jobID)
         }
     }
 
@@ -422,6 +464,8 @@ final class DownloadManager: ObservableObject {
             job.uploadSpeed = nil
             job.peerCount = nil
             job.seederCount = nil
+            job.uploadedBytes = nil
+            job.seedRatio = nil
             if job.engineID == .torrent {
                 job.metadata["torrentResume"] = "true"
             }
@@ -479,6 +523,8 @@ final class DownloadManager: ObservableObject {
                 job.uploadSpeed = nil
                 job.peerCount = nil
                 job.seederCount = nil
+                job.uploadedBytes = nil
+                job.seedRatio = nil
             }
             persistHistory(force: true)
             startNextIfNeeded()
@@ -524,13 +570,87 @@ final class DownloadManager: ObservableObject {
             }
             return false
         }
+        if job.engineID == .torrent {
+            return job.isRetryable && torrentStore.hasSource(job.id)
+        }
         return job.isRetryable
     }
 
     /// Возвращает true, если завершённое задание можно скачать повторно.
     /// Одноразовые P2P-ссылки сгорают после завершения передачи.
     func canRedownload(_ job: DownloadJob) -> Bool {
-        job.status == .completed && job.engineID != .p2pShare
+        guard job.status == .completed, job.engineID != .p2pShare else { return false }
+        if job.engineID == .torrent {
+            return torrentStore.hasSource(job.id)
+        }
+        return true
+    }
+
+    /// Ищет существующую незавершённую торрент-сессию или `.aria2` control-файл
+    /// в указанной папке назначения.
+    func findExistingTorrentSession(
+        infoHash: String,
+        controlName: String,
+        destinationDirectory: URL
+    ) -> TorrentExistingSessionMatch? {
+        let normalizedDir = destinationDirectory.standardizedFileURL
+        let controlURL = normalizedDir.appendingPathComponent("\(controlName).aria2", isDirectory: false)
+        let controlExists = FileManager.default.fileExists(atPath: controlURL.path)
+
+        if controlExists {
+            guard let controlHash = TorrentControlFile.infoHash(at: controlURL),
+                  controlHash == infoHash else {
+                return .conflictingControlFile(controlURL)
+            }
+        }
+
+        let matching = jobs.filter { job in
+            job.engineID == .torrent
+                && job.status != .completed
+                && job.torrent?.metadata.infoHash == infoHash
+                && job.destinationDirectory.standardizedFileURL == normalizedDir
+        }
+
+        if let activeOrQueued = matching.first(where: { $0.status.isActive || $0.status == .queued }) {
+            return .matchingJob(activeOrQueued)
+        }
+        if let paused = matching.first(where: { $0.status == .paused }) {
+            return .matchingJob(paused)
+        }
+        if let recoverable = matching.last(where: { job in
+            (job.status == .interrupted || job.status == .failed || job.status == .cancelled)
+                && (controlExists || torrentStore.hasSource(job.id))
+        }) {
+            return .matchingJob(recoverable)
+        }
+
+        if controlExists {
+            return .externalControlFile(controlURL)
+        }
+        return nil
+    }
+
+    /// Возобновляет или повторяет существующее торрент-задание из очереди/истории.
+    @discardableResult
+    func resumeOrRetryExistingTorrent(jobID: UUID) -> Bool {
+        guard let job = jobs.first(where: { $0.id == jobID }),
+              job.engineID == .torrent else {
+            return false
+        }
+        switch job.status {
+        case .paused:
+            resume(jobID: jobID)
+            return true
+        case .interrupted, .failed, .cancelled:
+            if canRetry(job) {
+                return retry(jobID: jobID) != nil
+            }
+            return false
+        case .preparing, .downloading, .queued:
+            return true
+        case .completed:
+            return false
+        }
     }
 
     @discardableResult
@@ -607,6 +727,7 @@ final class DownloadManager: ObservableObject {
         let removedJobs = jobs.filter { idsToRemove.contains($0.id) }
         jobs.removeAll { idsToRemove.contains($0.id) }
         cleanupP2PStates(for: removedJobs)
+        cleanupTorrentDirectories(for: removedJobs)
         persistHistory(force: true)
         return true
     }
@@ -617,6 +738,7 @@ final class DownloadManager: ObservableObject {
         let removed = jobs.filter { $0.status == .cancelled || $0.status == .failed }
         jobs.removeAll { $0.status == .cancelled || $0.status == .failed }
         cleanupP2PStates(for: removed)
+        cleanupTorrentDirectories(for: removed)
         persistHistory(force: true)
     }
 
@@ -626,7 +748,40 @@ final class DownloadManager: ObservableObject {
         let removed = jobs.filter { $0.status.isTerminal }
         jobs.removeAll { $0.status.isTerminal }
         cleanupP2PStates(for: removed)
+        cleanupTorrentDirectories(for: removed)
         persistHistory(force: true)
+    }
+
+    /// Идентификаторы всех незавершённых торрент-заданий (активных, в очереди
+    /// и на паузе). Их приватные каталоги метаданных никогда не очищаются.
+    var protectedTorrentJobIDs: Set<UUID> {
+        Set(jobs.filter { !$0.status.isTerminal && $0.engineID == .torrent }.map(\.id))
+    }
+
+    /// Возвращает сводку по приватным копиям метаданных завершённых торрентов,
+    /// доступным для очистки без затрагивания пользовательских файлов.
+    func torrentMetadataCacheSummary(olderThanDays: Int? = nil) -> TorrentCleanupSummary {
+        torrentStore.cleanableSummary(
+            protectedJobIDs: protectedTorrentJobIDs,
+            olderThanDays: olderThanDays
+        )
+    }
+
+    /// Очищает приватные копии метаданных завершённых/удалённых торрентов
+    /// в `torrents/<jobID>/`. Пользовательские файлы и `.torrent` не затрагиваются.
+    @discardableResult
+    func cleanupCompletedTorrentMetadata(olderThanDays: Int? = nil) -> TorrentCleanupSummary {
+        torrentStore.pruneCompletedDirectories(
+            protectedJobIDs: protectedTorrentJobIDs,
+            olderThanDays: olderThanDays
+        )
+    }
+
+    private func cleanupTorrentDirectories(for removedJobs: [DownloadJob]) {
+        let protected = protectedTorrentJobIDs
+        for job in removedJobs where job.engineID == .torrent && !protected.contains(job.id) {
+            _ = torrentStore.removeJobDirectory(job.id)
+        }
     }
 
     private func cleanupP2PStates(for removedJobs: [DownloadJob]) {
@@ -656,10 +811,17 @@ final class DownloadManager: ObservableObject {
     private func startNextIfNeeded() {
         // Слоты разделены по категориям: обычные загрузки не ждут торрент
         // и наоборот. Приостановленный торрент слот не занимает.
+        // Загрузки .rclone одного аккаунта сериализуются (B-1), чтобы
+        // минимизировать конкурентную ротацию OAuth refresh-токенов;
+        // разные аккаунты и браузер остаются параллельными.
         let normalActive = jobs.filter { $0.status.isActive && $0.engineID != .torrent }.count
         let torrentActive = jobs.filter { $0.status.isActive && $0.engineID == .torrent }.count
         var normalSlots = maxConcurrentDownloads - normalActive
         var torrentSlots = maxConcurrentTorrentDownloads - torrentActive
+        var activeRcloneAccounts = Set(
+            jobs.filter { $0.status.isActive && $0.engineID == .rclone && !$0.accountID.isEmpty }
+                .map(\.accountID)
+        )
 
         for candidate in jobs where candidate.status == .queued {
             if candidate.engineID == .torrent {
@@ -667,7 +829,15 @@ final class DownloadManager: ObservableObject {
                 torrentSlots -= 1
             } else {
                 guard normalSlots > 0 else { continue }
+                if candidate.engineID == .rclone,
+                   !candidate.accountID.isEmpty,
+                   activeRcloneAccounts.contains(candidate.accountID) {
+                    continue
+                }
                 normalSlots -= 1
+                if candidate.engineID == .rclone, !candidate.accountID.isEmpty {
+                    activeRcloneAccounts.insert(candidate.accountID)
+                }
             }
             launchJob(candidate.id)
         }
@@ -691,6 +861,11 @@ final class DownloadManager: ObservableObject {
             }
             job.speed = nil
             job.eta = nil
+            job.uploadSpeed = nil
+            job.peerCount = nil
+            job.seederCount = nil
+            job.uploadedBytes = nil
+            job.seedRatio = nil
             job.errorMessage = nil
             job.stage = job.engineID == .ytdlp ? .preparing : nil
             if !job.isDirectory {
@@ -785,6 +960,8 @@ final class DownloadManager: ObservableObject {
             job.uploadSpeed = snapshot.uploadSpeed
             job.peerCount = snapshot.peerCount
             job.seederCount = snapshot.seederCount
+            job.uploadedBytes = snapshot.uploadedBytes
+            job.seedRatio = snapshot.seedRatio
         }
 
         if snapshot.indeterminate {
@@ -852,6 +1029,8 @@ final class DownloadManager: ObservableObject {
             job.uploadSpeed = nil
             job.peerCount = nil
             job.seederCount = nil
+            job.uploadedBytes = nil
+            job.seedRatio = nil
             job.stage = nil
 
             switch status {

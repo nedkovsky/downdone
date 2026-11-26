@@ -59,18 +59,16 @@ enum SecureRcloneConfig {
     }
 
     /// Временный rclone.conf для облачного провайдера (Google Drive, Dropbox,
-    /// OneDrive). После операции rclone мог обновить OAuth-токен —
-    /// rclone записывает обновлённый токен в `--config` файл. Поэтому перед
-    /// удалением временного каталога обновлённый токен передается в
-    /// `tokenSynchronizer`, который сохраняет его в Keychain через
-    /// CloudCredentialCoordinator (проверка поколения и принадлежности
-    /// подключению). Это защищает refresh-токены Microsoft (ротируются
-    /// при каждом обновлении) и Google от потери при следующем запуске.
-    /// Синхронизация выполняется и при ошибке, и при отмене операции:
-    /// refresh мог произойти до падения процесса.
+    /// OneDrive). Во время длительной операции и после её завершения rclone
+    /// может обновить OAuth-токен в `--config` файле. При заданном
+    /// `tokenSyncInterval` фоновый watcher периодически читает конфиг и
+    /// передаёт новый валидный токен в `tokenSynchronizer` (in-flight
+    /// checkpointing, B-2); перед удалением каталога выполняется финальная
+    /// синхронизация (включая ветку ошибки и отмены).
     static func withRemoteConfig<T: Sendable>(
         _ config: RcloneRemoteConfig,
         tokenSynchronizer: (@Sendable (String) async -> Void)? = nil,
+        tokenSyncInterval: TimeInterval? = 15,
         operation: @Sendable (URL) async throws -> T
     ) async throws -> T {
         let sessionDirectory = try RcloneRuntimeSession.configDirectory()
@@ -81,21 +79,53 @@ enum SecureRcloneConfig {
             contents: Data(contents.utf8)
         )
 
+        let lastSynced = SyncedTokenBox(config.tokenJSON)
+        let watcherTask: Task<Void, Never>?
+        if let synchronizer = tokenSynchronizer,
+           let interval = tokenSyncInterval,
+           interval > 0 {
+            let sleepNanos = UInt64(max(0.01, interval) * 1_000_000_000)
+            let remoteName = config.remoteName
+            watcherTask = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: sleepNanos)
+                    guard !Task.isCancelled else { break }
+                    guard let updatedToken = Self.readUpdatedValidToken(
+                        from: configURL,
+                        remoteName: remoteName,
+                        lastSyncedToken: lastSynced.get()
+                    ) else {
+                        continue
+                    }
+                    await synchronizer(updatedToken)
+                    lastSynced.set(updatedToken)
+                }
+            }
+        } else {
+            watcherTask = nil
+        }
+
         do {
             let result = try await operation(configURL)
+            watcherTask?.cancel()
+            await watcherTask?.value
             await synchronizeToken(
                 config: config,
                 configURL: configURL,
+                lastSynced: lastSynced,
                 synchronizer: tokenSynchronizer
             )
             try? FileManager.default.removeItem(at: sessionDirectory)
             return result
         } catch {
-            // Токен мог быть обновлён до того, как операция упала:
-            // сохраняем его и в этом случае, затем пробрасываем ошибку.
+            // Токен мог быть обновлён до того, как операция упала или была отменена:
+            // дожидаемся остановки watcher'а, синхронизируем, затем пробрасываем ошибку.
+            watcherTask?.cancel()
+            await watcherTask?.value
             await synchronizeToken(
                 config: config,
                 configURL: configURL,
+                lastSynced: lastSynced,
                 synchronizer: tokenSynchronizer
             )
             try? FileManager.default.removeItem(at: sessionDirectory)
@@ -103,21 +133,39 @@ enum SecureRcloneConfig {
         }
     }
 
+    private static func readUpdatedValidToken(
+        from configURL: URL,
+        remoteName: String,
+        lastSyncedToken: String
+    ) -> String? {
+        guard let contents = try? String(contentsOf: configURL, encoding: .utf8),
+              let updatedToken = RcloneRemoteConfig.tokenJSON(
+                fromConfigContents: contents,
+                remoteName: remoteName
+              ),
+              updatedToken != lastSyncedToken,
+              CloudCredentialCoordinator.containsAccessToken(updatedToken) else {
+            return nil
+        }
+        return updatedToken
+    }
+
     private static func synchronizeToken(
         config: RcloneRemoteConfig,
         configURL: URL,
+        lastSynced: SyncedTokenBox,
         synchronizer: (@Sendable (String) async -> Void)?
     ) async {
         guard let synchronizer,
-              let contents = try? String(contentsOf: configURL, encoding: .utf8),
-              let updatedToken = RcloneRemoteConfig.tokenJSON(
-                fromConfigContents: contents,
-                remoteName: config.remoteName
-              ),
-              updatedToken != config.tokenJSON else {
+              let updatedToken = readUpdatedValidToken(
+                from: configURL,
+                remoteName: config.remoteName,
+                lastSyncedToken: lastSynced.get()
+              ) else {
             return
         }
         await synchronizer(updatedToken)
+        lastSynced.set(updatedToken)
     }
 
     static func normalizedTokenJSON(_ userToken: String) throws -> String {
@@ -172,5 +220,26 @@ enum SecureRcloneConfig {
 
     static func cleanupStaleConfigs() {
         RcloneRuntimeSession.prepare()
+    }
+}
+
+private final class SyncedTokenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var token: String
+
+    init(_ initial: String) {
+        self.token = initial
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return token
+    }
+
+    func set(_ newToken: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        token = newToken
     }
 }
