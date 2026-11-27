@@ -432,6 +432,7 @@ private actor ReceiverRunCoordinator {
     private var speedAnchorDate: Date?
     private var speedAnchorBytes: UInt64 = 0
     private var smoothedSpeed: Double?
+    private var detectedRoute: P2PTransportRoute?
 
     init(
         jobID: UUID,
@@ -729,6 +730,9 @@ private actor ReceiverRunCoordinator {
                 case .dataChannelOpen:
                     connectTimeoutTask?.cancel()
                     connectTimeoutTask = nil
+                    if let route = transport.selectedRoute {
+                        detectedRoute = route
+                    }
                     try await session.handleTransportOpen()
 
                 case .dataChannelMessage(let data):
@@ -756,6 +760,10 @@ private actor ReceiverRunCoordinator {
                     )
 
                 case .iceStateChanged(let state):
+                    if state == .connected || state == .completed,
+                       let route = transport.selectedRoute {
+                        detectedRoute = route
+                    }
                     if state == .failed && !didCompleteProtocol {
                         throw P2PShareError.natFailure
                     }
@@ -885,7 +893,8 @@ private actor ReceiverRunCoordinator {
             stage: stage,
             deliveredName: deliveredName,
             deliveredDestinationURL: deliveredDestinationURL,
-            deliveredIsDirectory: deliveredIsDirectory
+            deliveredIsDirectory: deliveredIsDirectory,
+            p2pRoute: detectedRoute
         )
         let handler = progressHandler
         Task { @MainActor in

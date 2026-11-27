@@ -706,6 +706,9 @@ private struct ShareSessionCard: View {
                         Text(FileSizeFormatter.string(for: Int64(min(session.totalSize, UInt64(Int64.max)))))
                         Text("·")
                         statusPill
+                        if let route = session.route {
+                            P2PRouteBadge(route: route)
+                        }
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)

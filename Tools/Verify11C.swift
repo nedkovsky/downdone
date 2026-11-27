@@ -905,6 +905,40 @@ struct Verify11C {
             await cancelT.value
             check(restartedManager.jobs.first { $0.id == raceID }?.status == .cancelled, "M4: гонка Pause→Cancel завершает P2P-задание как .cancelled")
             check(!FileManager.default.fileExists(atPath: h1ResumeStore.stateFileURL(for: raceID).path), "M4: гонка Pause→Cancel немедленно удалила p2p-resume/<jobID>.json")
+
+            // LAN vs Direct P2P ICE route classification
+            check(
+                P2PTransportRoute.classify(
+                    localCandidate: "a=candidate:1 1 UDP 2130706431 192.168.1.10 54321 typ host",
+                    remoteCandidate: "candidate:2 1 udp 2130706431 192.168.1.25 51234 typ host"
+                ) == .lan,
+                "Route: оба host-кандидата → .lan"
+            )
+            check(
+                P2PTransportRoute.classify(
+                    localCandidate: "candidate:1 1 udp 2130706431 10.0.0.5 54321 typ host",
+                    remoteCandidate: "candidate:3 1 udp 1853824767 10.0.0.8 51234 typ prflx raddr 0.0.0.0 rport 0"
+                ) == .lan,
+                "Route: host + приватный prflx в LAN → .lan"
+            )
+            check(
+                P2PTransportRoute.classify(
+                    localCandidate: "candidate:1 1 udp 2130706431 192.168.1.10 54321 typ host",
+                    remoteCandidate: "candidate:4 1 udp 1694498815 93.184.216.34 51234 typ srflx raddr 192.168.1.25 rport 51234"
+                ) == .directInternet,
+                "Route: host + публичный srflx → .directInternet"
+            )
+            check(
+                P2PTransportRoute.classify(
+                    localCandidate: "candidate:5 1 udp 1694498815 1.1.1.1 54321 typ srflx raddr 192.168.1.10 rport 54321",
+                    remoteCandidate: "candidate:6 1 udp 1694498815 8.8.8.8 51234 typ srflx raddr 192.168.1.25 rport 51234"
+                ) == .directInternet,
+                "Route: оба srflx → .directInternet"
+            )
+            check(
+                P2PTransportRoute.classify(localCandidate: "", remoteCandidate: "") == nil,
+                "Route: пустые кандидаты → nil"
+            )
         } catch {
             check(false, "Регрессионный тест Security & QA упал: \(error.localizedDescription)")
         }

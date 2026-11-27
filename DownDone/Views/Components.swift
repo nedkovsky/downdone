@@ -411,3 +411,27 @@ extension View {
         modifier(CardModifier())
     }
 }
+
+struct P2PRouteBadge: View {
+    let route: P2PTransportRoute
+
+    private var tint: Color {
+        route == .lan ? .green : .blue
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: route.systemImage)
+                .font(.system(size: 10, weight: .semibold))
+            Text(route.title)
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(
+            Capsule()
+                .fill(tint.opacity(0.12))
+        )
+    }
+}

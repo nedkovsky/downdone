@@ -120,6 +120,35 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
         return _remoteSDP
     }
 
+    var selectedRoute: P2PTransportRoute? {
+        lock.lock()
+        let pcId = pc
+        let closed = _isClosed
+        lock.unlock()
+        guard !closed, pcId >= 0 else { return nil }
+
+        var localBuf = [CChar](repeating: 0, count: 512)
+        var remoteBuf = [CChar](repeating: 0, count: 512)
+        let rc = rtcGetSelectedCandidatePair(
+            pcId,
+            &localBuf,
+            Int32(localBuf.count),
+            &remoteBuf,
+            Int32(remoteBuf.count)
+        )
+        guard rc >= 0 else { return nil }
+
+        let localCand = String(
+            decoding: localBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)),
+            as: UTF8.self
+        )
+        let remoteCand = String(
+            decoding: remoteBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)),
+            as: UTF8.self
+        )
+        return P2PTransportRoute.classify(localCandidate: localCand, remoteCandidate: remoteCand)
+    }
+
     init(iceServers: [String]) throws {
         _ = P2PRtcGlobalLogger.initializeOnce
 

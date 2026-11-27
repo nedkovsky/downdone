@@ -171,16 +171,21 @@ final class P2PShareSessionManager: ObservableObject {
                 if case .interrupted(let exp) = newState {
                     item.resumeExpiresAt = exp
                     item.speedBytesPerSec = nil
+                    item.route = nil
                 }
                 if newState.isTerminal {
                     item.speedBytesPerSec = nil
                     if case .completed = newState {
                         item.bytesSent = item.totalSize
+                    } else {
+                        item.route = nil
                     }
                 }
             case .progress(let bytesSent, let speed):
                 item.bytesSent = bytesSent
                 item.speedBytesPerSec = speed
+            case .route(let route):
+                item.route = route
             }
         }
         if let item = sessions.first(where: { $0.id == id }), item.state.isTerminal {
@@ -208,6 +213,7 @@ final class P2PShareSessionManager: ObservableObject {
 private enum SenderSessionUpdate: Sendable {
     case state(P2PShareSessionState, errorMessage: String?)
     case progress(bytesSent: UInt64, speedBytesPerSec: Double?)
+    case route(P2PTransportRoute?)
 }
 
 /// Координатор ожидания ответа `CLAIMED` от сервера сигналинга без блокировки WS-цикла.
@@ -620,6 +626,9 @@ private actor SenderSessionRunner {
                 case .dataChannelOpen:
                     connectTimeoutTask?.cancel()
                     connectTimeoutTask = nil
+                    if let route = transport.selectedRoute {
+                        onUpdate(.route(route))
+                    }
                     try await proto.handleTransportOpen()
 
                 case .dataChannelMessage(let data):
@@ -648,6 +657,10 @@ private actor SenderSessionRunner {
                     return
 
                 case .iceStateChanged(let state):
+                    if state == .connected || state == .completed,
+                       let route = transport.selectedRoute {
+                        onUpdate(.route(route))
+                    }
                     if state == .failed && !didComplete && !didTerminate {
                         await handlePeerAttemptFailed(
                             message: P2PShareConstants.natFailureMessage,

@@ -19,6 +19,80 @@ enum P2PConnectionState: Int, Sendable, Equatable {
     case closed = 5
 }
 
+/// Фактический маршрут выбранной пары ICE-кандидатов WebRTC.
+enum P2PTransportRoute: String, Sendable, Equatable {
+    case lan
+    case directInternet
+
+    var title: String {
+        switch self {
+        case .lan: L10n.t("LAN")
+        case .directInternet: L10n.t("Direct P2P")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .lan: "wifi"
+        case .directInternet: "globe"
+        }
+    }
+
+    /// Определяет маршрут по строке выбранной пары ICE-кандидатов (`rtcGetSelectedCandidatePair`).
+    /// Не логирует сырые адреса; возвращает `nil`, если пара ещё не выбрана или формат не распознан.
+    static func classify(localCandidate: String, remoteCandidate: String) -> P2PTransportRoute? {
+        guard let local = parseCandidate(localCandidate),
+              let remote = parseCandidate(remoteCandidate) else {
+            return nil
+        }
+        if local.type == "relay" || remote.type == "relay" {
+            return .directInternet
+        }
+        if local.type == "host" && remote.type == "host" {
+            return .lan
+        }
+        let localPrivate = isLocalOrPrivateAddress(local.address)
+        let remotePrivate = isLocalOrPrivateAddress(remote.address)
+        if localPrivate && remotePrivate {
+            return .lan
+        }
+        return .directInternet
+    }
+
+    private struct ParsedCandidate {
+        let address: String
+        let type: String
+    }
+
+    private static func parseCandidate(_ raw: String) -> ParsedCandidate? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.hasPrefix("a=") ? String(trimmed.dropFirst(2)) : trimmed
+        let tokens = normalized.split(whereSeparator: \.isWhitespace).map(String.init)
+        // RFC 5245: candidate:<foundation> <component> <protocol> <priority> <address> <port> typ <type> ...
+        guard tokens.count >= 8,
+              tokens[0].lowercased().hasPrefix("candidate:") else {
+            return nil
+        }
+        guard let typIndex = tokens.firstIndex(where: { $0.lowercased() == "typ" }),
+              typIndex + 1 < tokens.count else {
+            return nil
+        }
+        return ParsedCandidate(
+            address: tokens[4],
+            type: tokens[typIndex + 1].lowercased()
+        )
+    }
+
+    private static func isLocalOrPrivateAddress(_ address: String) -> Bool {
+        let lower = address.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        if lower.hasSuffix(".local") || lower == "localhost" {
+            return true
+        }
+        return HTTPURLPolicy.isForbiddenIPAddress(lower)
+    }
+}
+
 enum P2PTransportEvent: Sendable {
     case localDescription(sdp: String, type: String)
     case localCandidate(candidate: String, sdpMid: String?)
@@ -39,6 +113,7 @@ protocol P2PDataChannelTransport: AnyObject, Sendable {
     var negotiatedMaxMessageSize: Int { get }
     var localSDP: String? { get }
     var remoteSDP: String? { get }
+    var selectedRoute: P2PTransportRoute? { get }
 
     func startOffer(channelLabel: String) throws
     func setRemoteDescription(sdp: String, type: String) throws
@@ -50,6 +125,8 @@ protocol P2PDataChannelTransport: AnyObject, Sendable {
 }
 
 extension P2PDataChannelTransport {
+    var selectedRoute: P2PTransportRoute? { nil }
+
     /// Вычисляет безопасный размер полезной нагрузки CHUNK с учётом 46-байтного оверхеда
     /// (CHUNK 17B + AEAD header 13B + GCM tag 16B < 64B запаса), чтобы итоговый
     /// зашифрованный фрейм НИКОГДА не превышал `negotiatedMaxMessageSize` (включая 16 KiB SCTP-пиры).
@@ -103,6 +180,19 @@ final class InMemoryP2PTransport: P2PDataChannelTransport, @unchecked Sendable {
     private let maxMsgSize: Int
     private let syntheticFingerprint: String
     private var outgoingInterceptor: (@Sendable (Data) -> Data?)?
+    private var _selectedRoute: P2PTransportRoute?
+
+    var selectedRoute: P2PTransportRoute? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _selectedRoute
+    }
+
+    func setSelectedRoute(_ route: P2PTransportRoute?) {
+        lock.lock()
+        _selectedRoute = route
+        lock.unlock()
+    }
 
     var isOpen: Bool {
         lock.lock()

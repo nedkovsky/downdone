@@ -964,6 +964,9 @@ final class DownloadManager: ObservableObject {
             job.uploadedBytes = snapshot.uploadedBytes
             job.seedRatio = snapshot.seedRatio
         }
+        if job.engineID == .p2pShare, let route = snapshot.p2pRoute {
+            job.p2pRoute = route
+        }
 
         if snapshot.indeterminate {
             // Постобработка/проверка: точный прогресс недоступен.
@@ -1032,6 +1035,7 @@ final class DownloadManager: ObservableObject {
             job.seederCount = nil
             job.uploadedBytes = nil
             job.seedRatio = nil
+            job.p2pRoute = nil
             job.stage = nil
 
             switch status {

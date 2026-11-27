@@ -66,5 +66,7 @@
 	<integer>86400</integer>
 	<key>SUAllowsAutomaticUpdates</key>
 	<false/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>DownDone uses the local network to transfer shared files directly between devices on the same Wi-Fi or LAN at full local speed.</string>
 </dict>
 </plist>

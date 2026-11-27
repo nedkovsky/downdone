@@ -21,6 +21,8 @@ struct DownloadEngineProgress: Sendable, Equatable {
     let deliveredName: String?
     let deliveredDestinationURL: URL?
     let deliveredIsDirectory: Bool?
+    /// Живой маршрут P2P-соединения (LAN vs Direct P2P).
+    let p2pRoute: P2PTransportRoute?
 
     init(
         bytes: Int64,
@@ -36,7 +38,8 @@ struct DownloadEngineProgress: Sendable, Equatable {
         seedRatio: Double? = nil,
         deliveredName: String? = nil,
         deliveredDestinationURL: URL? = nil,
-        deliveredIsDirectory: Bool? = nil
+        deliveredIsDirectory: Bool? = nil,
+        p2pRoute: P2PTransportRoute? = nil
     ) {
         self.bytes = bytes
         self.totalBytes = totalBytes
@@ -52,6 +55,7 @@ struct DownloadEngineProgress: Sendable, Equatable {
         self.deliveredName = deliveredName
         self.deliveredDestinationURL = deliveredDestinationURL
         self.deliveredIsDirectory = deliveredIsDirectory
+        self.p2pRoute = p2pRoute
     }
 }
 

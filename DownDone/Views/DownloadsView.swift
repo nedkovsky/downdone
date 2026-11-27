@@ -279,6 +279,10 @@ private struct ActiveDownloadCard: View {
 
                 Spacer(minLength: 12)
 
+                if job.engineID == .p2pShare, let route = job.p2pRoute {
+                    P2PRouteBadge(route: route)
+                }
+
                 StatusBadge(
                     color: isSeeding
                         ? .green

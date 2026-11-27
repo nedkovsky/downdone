@@ -112,6 +112,8 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     var uploadSpeed: Double?
     var uploadedBytes: Int64? = nil
     var seedRatio: Double? = nil
+    /// Живой маршрут P2P-соединения (LAN vs Direct P2P). В историю не пишется.
+    var p2pRoute: P2PTransportRoute? = nil
 
     init(
         id: UUID = UUID(),
