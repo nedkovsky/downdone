@@ -65,6 +65,10 @@ final class LinkDownloadViewModel: ObservableObject {
 
     // MARK: Медиа (этап 9A)
 
+    @Published private(set) var mediaCollection: MediaCollection?
+    @Published var selectedMediaIDs = Set<String>()
+    @Published private(set) var collectionPageLoading = false
+    @Published private(set) var collectionPageError: String?
     @Published private(set) var mediaMetadata: MediaMetadata?
     @Published private(set) var mediaSelection: MediaFormatSelection?
     @Published private(set) var mediaSelectionError: String?
@@ -185,7 +189,33 @@ final class LinkDownloadViewModel: ObservableObject {
         extraNetworkInputError = nil
     }
 
+    func loadMoreMedia() async {
+        guard var collection = mediaCollection, let start = collection.nextIndex,
+              let url = resolvedLink?.normalizedURL,
+              let resolver = registry.resolver(for: url) as? MediaLinkResolver, !collectionPageLoading else { return }
+        let requestID = activeRequestID
+        collectionPageLoading = true
+        collectionPageError = nil
+        defer { if activeRequestID == requestID { collectionPageLoading = false } }
+        do {
+            let page = try await resolver.collectionPage(for: url, start: start)
+            guard activeRequestID == requestID else { return }
+            var existing = Set(collection.items.map(\.id))
+            let additions = page.items.filter { existing.insert($0.id).inserted }
+            collection.items += additions
+            collection.nextIndex = page.nextIndex
+            selectedMediaIDs.formUnion(additions.map(\.id))
+            mediaCollection = collection
+        } catch {
+            if activeRequestID == requestID { collectionPageError = error.localizedDescription }
+        }
+    }
+
     private func clearMediaState() {
+        mediaCollection = nil
+        selectedMediaIDs.removeAll()
+        collectionPageLoading = false
+        collectionPageError = nil
         mediaMetadata = nil
         mediaSelection = nil
         mediaSelectionError = nil
@@ -200,6 +230,7 @@ final class LinkDownloadViewModel: ObservableObject {
         if torrentMetadata != nil {
             return !torrentSelectedIndices.isEmpty
         }
+        if mediaCollection != nil { return !selectedMediaIDs.isEmpty }
         if mediaMetadata != nil {
             return mediaSelection != nil && mediaSelectionError == nil
         }
@@ -264,6 +295,14 @@ final class LinkDownloadViewModel: ObservableObject {
             trace.record("resolver.registry", since: resolveStart)
             guard activeRequestID == requestID else { return }
 
+            if let collection = resolved.mediaCollection {
+                resolvedLink = resolved
+                mediaCollection = collection
+                selectedMediaIDs = Set(collection.items.map(\.id))
+                phase = .resolved
+                trace.record("card.ready")
+                return
+            }
             if let metadata = resolved.mediaMetadata {
                 try await applyMedia(metadata, resolved: resolved, requestID: requestID, trace: trace)
                 return
@@ -872,6 +911,25 @@ final class LinkDownloadViewModel: ObservableObject {
             ]
         }
 
+        if let collection = mediaCollection {
+            return collection.items.compactMap { item in
+                guard selectedMediaIDs.contains(item.id), let platform = MediaPlatform.detect(from: item.pageURL) else { return nil }
+                let base = MediaFileNaming.safeBaseName(item.title)
+                let destination = MediaFileNaming.uniqueDestination(baseName: base, extension: item.photoIndex == nil ? "mp4" : "jpg",
+                                                                   in: destinationDirectory, usedNames: &usedNames)
+                var options = YTDLPDownloadEngine.metadataDictionary(options: MediaDownloadOptions())
+                options["mediaCollectionEntry"] = "true"
+                options["mediaTransferID"] = UUID().uuidString
+                options["platform"] = platform.rawValue
+                options["platformName"] = platform.title
+                if let i = item.photoIndex { options["mediaPhotoIndex"] = String(i) }
+                return DownloadRequest(accountID: "media", remoteName: "", publicKey: nil, providerID: .media, engineID: .ytdlp,
+                                       resourceType: item.photoIndex == nil ? .video : .file, sourcePath: item.pageURL.absoluteString,
+                                       name: base, isDirectory: false, expectedSize: nil, destinationURL: destination,
+                                       allowOverwrite: false, metadata: options)
+            }
+        }
+
         if let metadata = mediaMetadata {
             guard let selection = mediaSelection, mediaSelectionError == nil else { return [] }
             let base = MediaFileNaming.safeBaseName(metadata.title)
@@ -879,9 +937,12 @@ final class LinkDownloadViewModel: ObservableObject {
                 baseName: base,
                 extension: selection.expectedExtension,
                 in: destinationDirectory,
+                options: mediaOptions,
                 usedNames: &usedNames
             )
             var safeMetadata = YTDLPDownloadEngine.metadataDictionary(options: mediaOptions)
+            safeMetadata["mediaTransferID"] = UUID().uuidString
+            if metadata.isLive { safeMetadata["mediaLiveMinutes"] = String(mediaOptions.boundedLiveMinutes) }
             safeMetadata["platform"] = metadata.platform.rawValue
             safeMetadata["platformName"] = metadata.platform.title
             if let duration = metadata.duration {
@@ -905,7 +966,7 @@ final class LinkDownloadViewModel: ObservableObject {
                     sourcePath: metadata.webpageURL.absoluteString,
                     name: base,
                     isDirectory: false,
-                    expectedSize: selection.estimatedSize,
+                    expectedSize: metadata.isLive ? nil : selection.estimatedSize,
                     destinationURL: destination,
                     allowOverwrite: false,
                     metadata: safeMetadata

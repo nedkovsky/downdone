@@ -16,19 +16,21 @@ enum MediaMetadataParser {
             throw MediaError.metadataInvalid
         }
 
+        return try parse(root: root, requestedURL: requestedURL, platform: platform)
+    }
+
+    static func parse(root: [String: Any], requestedURL: URL, platform: MediaPlatform) throws -> MediaMetadata {
         if let type = root["_type"] as? String, type == "playlist" {
-            throw MediaError.playlistNotSupported
+            throw MediaError.collectionNeedsSelection
         }
         if let entries = root["entries"] as? [Any], entries.count > 1 {
-            throw MediaError.playlistNotSupported
+            throw MediaError.collectionNeedsSelection
         }
-        if (root["is_live"] as? Bool) == true {
-            throw MediaError.liveNotSupported
+        let liveStatus = root["live_status"] as? String
+        if liveStatus == "is_upcoming" {
+            throw MediaError.liveUpcoming
         }
-        if let liveStatus = root["live_status"] as? String,
-           ["is_live", "is_upcoming"].contains(liveStatus) {
-            throw MediaError.liveNotSupported
-        }
+        let isLive = liveStatus == "is_live" || (root["is_live"] as? Bool) == true
 
         let extractorKey = root["extractor_key"] as? String
             ?? root["extractor"] as? String
@@ -46,8 +48,7 @@ enum MediaMetadataParser {
             }
         }
 
-        // Некоторые извлекатели (например, Instagram-фото) не дают
-        // ни видео-, ни аудиопотоков. Такие публикации не поддерживаются.
+        // The resolver handles photo posts separately when there are no audio or video tracks.
         guard formats.contains(where: { $0.hasVideo || $0.hasAudio }) else {
             throw MediaError.noMedia
         }
@@ -91,6 +92,7 @@ enum MediaMetadataParser {
             webpageURL: webpage,
             extractorKey: extractorKey,
             formats: formats,
+            isLive: isLive,
             subtitleLanguages: subtitleLanguages.sorted()
         )
     }
@@ -138,7 +140,7 @@ enum MediaMetadataParser {
         let filesizeApprox = int64Value(dict["filesize_approx"])
 
         let formatNote = (dict["format_note"] as? String).map(cleanText)
-        let language = dict["language"] as? String
+        let language = (dict["language"] as? String).flatMap { MediaLanguage.isValid($0) ? $0 : nil }
 
         var hasDRM = false
         if (dict["has_drm"] as? Bool) == true { hasDRM = true }
@@ -159,7 +161,8 @@ enum MediaMetadataParser {
             formatNote: formatNote,
             language: language,
             hasDRM: hasDRM,
-            trackPresence: MediaTrackPresence(video: videoState, audio: audioState)
+            trackPresence: MediaTrackPresence(video: videoState, audio: audioState),
+            isHLS: ["m3u8", "m3u8_native"].contains(dict["protocol"] as? String ?? "")
         )
     }
 
@@ -277,9 +280,6 @@ enum MediaErrorClassifier {
     ) -> MediaError {
         let text = (stderr + "\n" + stdout).lowercased()
 
-        if text.contains("playlist") {
-            return .playlistNotSupported
-        }
         if text.contains("private video")
             || text.contains("login required")
             || text.contains("sign in")
@@ -301,8 +301,8 @@ enum MediaErrorClassifier {
             || text.contains("geo-restricted") {
             return .unavailable(L10n.t("This post is not available in your region."))
         }
-        if text.contains("live event") || text.contains("is live") || text.contains("livestream") {
-            return .liveNotSupported
+        if text.contains("live event will begin") || text.contains("will begin in") || text.contains("premieres in") {
+            return .liveUpcoming
         }
         if text.contains("requested format is not available")
             || text.contains("requested format not available")

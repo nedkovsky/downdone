@@ -35,6 +35,7 @@ struct ResolvedLink: Hashable, Sendable {
     let payload: [String: String]
     /// Полные метаданные медиа для интерфейса. Не сохраняются в историю;
     /// содержат только безопасные поля (без CDN-URL и cookies).
+    let mediaCollection: MediaCollection?
     let mediaMetadata: MediaMetadata?
 
     init(
@@ -47,6 +48,7 @@ struct ResolvedLink: Hashable, Sendable {
         metadata: [String: String] = [:],
         availableActions: LinkAvailableActions,
         payload: [String: String] = [:],
+        mediaCollection: MediaCollection? = nil,
         mediaMetadata: MediaMetadata? = nil
     ) {
         self.providerID = providerID
@@ -58,6 +60,25 @@ struct ResolvedLink: Hashable, Sendable {
         self.metadata = metadata
         self.availableActions = availableActions
         self.payload = payload
+        self.mediaCollection = mediaCollection
         self.mediaMetadata = mediaMetadata
     }
+}
+
+/// Collection entries retain page addresses only. Photo CDN addresses are resolved again at download time.
+struct MediaCollectionItem: Hashable, Identifiable, Sendable {
+    let pageURL: URL
+    let title: String
+    let photoIndex: Int?
+
+    var id: String { "\(pageURL.absoluteString)#\(photoIndex.map(String.init) ?? "video")" }
+}
+
+struct MediaCollection: Hashable, Sendable {
+    static let pageSize = 50
+
+    let title: String
+    var items: [MediaCollectionItem]
+    var nextIndex: Int?
+
 }

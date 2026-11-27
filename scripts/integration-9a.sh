@@ -8,12 +8,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 mkdir -p build/verify
 
-SOURCES=(
-    DownDone/Models/*.swift
-    DownDone/Services/*.swift
-    DownDone/Services/Platform/*.swift
-    DownDone/Utilities/*.swift
-)
+source scripts/verify-core-sources.sh
+SOURCES=("${MODELS[@]}" "${SERVICES_CORE[@]}")
 
 echo "== Компиляция integration-9a"
 if ! swiftc -swift-version 6 -O -o build/verify/integration-9a \
@@ -22,5 +18,5 @@ if ! swiftc -swift-version 6 -O -o build/verify/integration-9a \
     exit 1
 fi
 
-echo "== Реальная проверка (YouTube, короткое публичное видео)"
-./build/verify/integration-9a
+echo "== Реальная проверка медиазагрузок"
+./build/verify/integration-9a "$@"

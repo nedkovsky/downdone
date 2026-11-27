@@ -6,14 +6,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 mkdir -p build/verify
 
-SOURCES=(
-    DownDone/Models/*.swift
-    DownDone/Services/*.swift
-    DownDone/Services/Platform/*.swift
-    DownDone/Utilities/*.swift
-    DownDone/ViewModels/MyDiskViewModel.swift
-    DownDone/ViewModels/LinkDownloadViewModel.swift
-)
+source scripts/verify-core-sources.sh
+SOURCES=("${MODELS[@]}" "${SERVICES_CORE[@]}")
 
 echo "== Компиляция performance-9a2"
 if ! swiftc -swift-version 6 -O -o build/verify/performance-9a2 \

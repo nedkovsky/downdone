@@ -132,6 +132,7 @@ struct MediaFormat: Hashable, Sendable {
     let hasDRM: Bool
     /// nil для старых фикстур: наличие выводится из непустых кодеков.
     var trackPresence: MediaTrackPresence? = nil
+    var isHLS = false
 
     var videoState: MediaTrackState {
         trackPresence?.video ?? (videoCodec == nil ? .absent : .present)
@@ -229,10 +230,21 @@ struct MediaMetadata: Sendable, Hashable {
     let webpageURL: URL
     let extractorKey: String?
     var formats: [MediaFormat]
+    var isLive = false
     var subtitleLanguages: [String] = []
 
     var audioLanguages: [String] {
         Set(audioFormats.compactMap(\.language).filter(MediaLanguage.isValid)).sorted()
+    }
+
+    func selectingAudioLanguage(_ language: String?) -> Self {
+        guard let language else { return self }
+        var result = self
+        let separateAudio = audioOnlyFormats.contains { $0.language == language }
+        result.formats = formats.filter { format in
+            (format.hasAudio && format.language == language) || (separateAudio && format.audioState == .absent)
+        }
+        return result
     }
 
     /// Уникальные реально доступные разрешения (только видео).
@@ -262,11 +274,12 @@ struct MediaMetadata: Sendable, Hashable {
     /// Если подтверждённых разрешений нет, но видео существует — одно
     /// ограниченное «Максимальное доступное» без выдуманного p.
     func videoQualityOptions(options: MediaDownloadOptions? = nil) -> [MediaQualityOption] {
-        let heights = Set(videoFormats.compactMap(\.effectiveHeight))
+        let metadata = selectingAudioLanguage(options?.audioLanguage)
+        let heights = Set(metadata.videoFormats.compactMap(\.effectiveHeight))
             .sorted(by: >)
 
         if heights.isEmpty {
-            guard let best = videoFormats.max(by: { lhs, rhs in
+            guard let best = metadata.videoFormats.max(by: { lhs, rhs in
                 let left = (lhs.fileSize ?? lhs.fileSizeApprox ?? 0, lhs.totalBitrate ?? 0)
                 let right = (rhs.fileSize ?? rhs.fileSizeApprox ?? 0, rhs.totalBitrate ?? 0)
                 return left < right
@@ -286,10 +299,10 @@ struct MediaMetadata: Sendable, Hashable {
 
         var result: [MediaQualityOption] = []
         if let best = heights.first {
-            result.append(makeQuality(height: nil, sourceHeight: best, options: options))
+            result.append(metadata.makeQuality(height: nil, sourceHeight: best, options: options))
         }
         for height in heights {
-            result.append(makeQuality(height: height, sourceHeight: height, options: options))
+            result.append(metadata.makeQuality(height: height, sourceHeight: height, options: options))
         }
         return result
     }
@@ -450,7 +463,7 @@ enum MediaLanguage {
     }
 
     static func displayName(_ tag: String) -> String {
-        Locale.current.localizedString(forIdentifier: tag) ?? tag
+        L10n.locale.localizedString(forIdentifier: tag) ?? tag
     }
 }
 
@@ -476,11 +489,39 @@ struct MediaDownloadOptions: Equatable, Sendable {
     var wavSampleRate: MediaSampleRate = .source
     var wavChannels: MediaChannelCount = .source
 
+    var companionFiles: [(sourceName: String, destinationExtension: String)] {
+        var files: [(String, String)] = []
+        if let language = subtitleLanguage, MediaLanguage.isValid(language) {
+            files.append(("captions.\(language).srt", "\(language).srt"))
+        }
+        if saveCover { files.append(("cover.jpg", "cover.jpg")) }
+        return files
+    }
+
+    var exportMetadata: [String: String] {
+        var fields: [String: String] = [:]
+        fields["mediaAudioLanguage"] = audioLanguage
+        fields["mediaSubtitleLanguage"] = subtitleLanguage
+        if saveCover { fields["mediaSaveCover"] = "true" }
+        if mode == .audio && audioFormat == .wav {
+            if wavSampleRate != .source { fields["mediaWavSampleRate"] = String(wavSampleRate.rawValue) }
+            if wavChannels != .source { fields["mediaWavChannels"] = String(wavChannels.rawValue) }
+        }
+        return fields
+    }
+
+    static let liveDurations = [1, 5, 15, 30, 60, 120, 240]
+    var liveRecordingMinutes = 30
+    var boundedLiveMinutes: Int {
+        Self.liveDurations.contains(liveRecordingMinutes) ? liveRecordingMinutes : 30
+    }
+
     static let mp3Bitrates = [320, 256, 192, 128]
 
     /// Контейнеры, реально доступные для выбранного качества.
     func availableContainers(for metadata: MediaMetadata) -> [MediaContainer] {
         guard mode == .video else { return [] }
+        let metadata = metadata.selectingAudioLanguage(audioLanguage)
         let target = videoQualityHeight ?? metadata.maxEffectiveHeight
         let candidates = metadata.videoFormats.filter {
             target == nil || $0.effectiveHeight == target
@@ -654,7 +695,7 @@ final class MediaMetadataCache: @unchecked Sendable {
         platform: MediaPlatform,
         authContext: String
     ) {
-        guard metadata.formats.count <= Self.maxFormatsPerEntry else { return }
+        guard !metadata.isLive, metadata.formats.count <= Self.maxFormatsPerEntry else { return }
         let key = MediaMetadataCacheKey(
             url: url.absoluteString,
             platformFamily: platform.cacheFamily,
@@ -669,7 +710,8 @@ final class MediaMetadataCache: @unchecked Sendable {
             thumbnailURL: nil,
             webpageURL: metadata.webpageURL,
             extractorKey: metadata.extractorKey,
-            formats: metadata.formats
+            formats: metadata.formats,
+            subtitleLanguages: metadata.subtitleLanguages
         )
         let entry = Entry(
             metadata: sanitized,
@@ -775,8 +817,8 @@ final class MediaMetadataCache: @unchecked Sendable {
 enum MediaError: LocalizedError, Equatable {
     case unsupportedPlatform
     case invalidURL
-    case playlistNotSupported
-    case liveNotSupported
+    case collectionNeedsSelection
+    case liveUpcoming
     case noMedia
     case authenticationRequired(MediaPlatform)
     case unavailable(String)
@@ -798,12 +840,12 @@ enum MediaError: LocalizedError, Equatable {
             L10n.t("This platform is not supported for video downloads.")
         case .invalidURL:
             L10n.t("The link has an invalid format.")
-        case .playlistNotSupported:
-            L10n.t("Playlists and channels are not supported yet. Paste a link to a single video.")
-        case .liveNotSupported:
-            L10n.t("Live streams are not supported yet.")
+        case .collectionNeedsSelection:
+            L10n.t("Select files or folders to download")
+        case .liveUpcoming:
+            L10n.t("This live broadcast has not started yet.")
         case .noMedia:
-            L10n.t("No downloadable video or audio was found in this post.")
+            L10n.t("No downloadable media was found in this post.")
         case .authenticationRequired(let platform):
             L10n.f("This %@ post requires sign-in. Import cookies in the “Download by Link” window or open a public post.", platform.title)
         case .unavailable(let details):
@@ -855,15 +897,12 @@ enum MediaFormatSelector {
                 throw MediaError.formatUnavailable(subtitle)
             }
         }
-        var metadata = metadata
         if let language = options.audioLanguage {
             guard MediaLanguage.isValid(language), metadata.audioLanguages.contains(language) else {
                 throw MediaError.formatUnavailable(language)
             }
-            metadata.formats = metadata.formats.filter {
-                $0.audioState == .absent || ($0.hasAudio && $0.language == language)
-            }
         }
+        let metadata = metadata.selectingAudioLanguage(options.audioLanguage)
         switch options.mode {
         case .video:
             return try selectVideo(metadata: metadata, options: options)
@@ -878,9 +917,7 @@ enum MediaFormatSelector {
         metadata: MediaMetadata,
         options: MediaDownloadOptions
     ) throws -> MediaFormatSelection {
-        let candidates = metadata.videoFormats.filter {
-            options.audioLanguage == nil || $0.hasAudio || !metadata.audioOnlyFormats.isEmpty
-        }
+        let candidates = metadata.videoFormats
         guard !candidates.isEmpty else { throw MediaError.noMedia }
 
         let qualityCandidates = candidates.filter { $0.effectiveHeight != nil }

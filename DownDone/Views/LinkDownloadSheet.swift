@@ -228,6 +228,8 @@ struct LinkDownloadSheet: View {
             .background(cardBackground)
         } else if viewModel.torrentMetadata != nil {
             torrentCard
+        } else if let collection = viewModel.mediaCollection {
+            mediaCollectionCard(collection)
         } else if viewModel.mediaMetadata != nil {
             mediaCard
         } else if let link = viewModel.resolvedLink {
@@ -676,6 +678,14 @@ struct LinkDownloadSheet: View {
                     Spacer(minLength: 0)
                 }
 
+                if metadata.isLive {
+                    Picker(L10n.t("Live recording duration"), selection: $viewModel.mediaOptions.liveRecordingMinutes) {
+                        ForEach(MediaDownloadOptions.liveDurations, id: \.self) { minutes in
+                            Text(L10n.f("%lld min", minutes)).tag(minutes)
+                        }
+                    }
+                }
+
                 Picker(L10n.t("Mode"), selection: $viewModel.mediaOptions.mode) {
                     ForEach(MediaMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
@@ -689,6 +699,8 @@ struct LinkDownloadSheet: View {
                 } else {
                     audioOptions
                 }
+
+                MediaExportOptionsView(metadata: metadata, options: $viewModel.mediaOptions)
 
                 if let error = viewModel.mediaSelectionError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -714,6 +726,49 @@ struct LinkDownloadSheet: View {
             .padding(10)
             .background(cardBackground)
         }
+    }
+
+    private func mediaCollectionCard(_ collection: MediaCollection) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(collection.title).font(.headline).lineLimit(2)
+            HStack {
+                Button(L10n.t("Select All")) { viewModel.selectedMediaIDs = Set(collection.items.map(\.id)) }
+                Button(L10n.t("Deselect All")) { viewModel.selectedMediaIDs.removeAll() }
+                Spacer()
+                Text("\(viewModel.selectedMediaIDs.count) / \(collection.items.count)").monospacedDigit()
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(collection.items) { item in
+                        Toggle(isOn: Binding(
+                            get: { viewModel.selectedMediaIDs.contains(item.id) },
+                            set: { selected in
+                                if selected { viewModel.selectedMediaIDs.insert(item.id) }
+                                else { viewModel.selectedMediaIDs.remove(item.id) }
+                            }
+                        )) {
+                            Label(item.title, systemImage: item.photoIndex == nil ? "film" : "photo")
+                                .lineLimit(1).help(item.title)
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 200)
+            if collection.nextIndex != nil {
+                HStack {
+                    Button(L10n.t("Load more")) { Task { await viewModel.loadMoreMedia() } }
+                        .disabled(viewModel.collectionPageLoading)
+                    if viewModel.collectionPageLoading { ProgressView().controlSize(.small) }
+                }
+            }
+            if let error = viewModel.collectionPageError {
+                Text(error).foregroundStyle(.secondary).font(.caption)
+            }
+        }
+        .padding(10)
+        .background(cardBackground)
     }
 
     private var videoOptions: some View {

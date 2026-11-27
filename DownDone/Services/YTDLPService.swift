@@ -697,6 +697,20 @@ final class YTDLPService: @unchecked Sendable {
         trace: MediaPerformanceTrace? = nil
     ) async throws -> MediaMetadata {
         let trace = trace ?? MediaPerformanceTrace.current
+        let data = try await metadataJSON(for: url, platform: platform, trace: trace)
+        let parseStart = trace?.checkpoint()
+        let metadata = try MediaMetadataParser.parse(data: data, requestedURL: url, platform: platform)
+        if let parseStart { trace?.record("metadata.parse", since: parseStart) }
+        return metadata
+    }
+
+    func metadataJSON(
+        for url: URL,
+        platform: MediaPlatform,
+        collectionStart: Int? = nil,
+        trace: MediaPerformanceTrace? = nil
+    ) async throws -> Data {
+        let trace = trace ?? MediaPerformanceTrace.current
             ?? MediaPerformanceTrace(name: "media-metadata")
         let totalStart = trace.checkpoint()
         defer {
@@ -720,6 +734,9 @@ final class YTDLPService: @unchecked Sendable {
         trace.record("metadata.environment", since: environmentStart)
 
         var arguments = Self.commonArguments(tools: tools, proxyURL: proxy.proxyURL)
+        if let start = collectionStart {
+            arguments += ["--flat-playlist", "--playlist-items", "\(start):\(start + MediaCollection.pageSize)"]
+        }
         arguments += [
             "--skip-download",
             "--dump-single-json",
@@ -774,14 +791,7 @@ final class YTDLPService: @unchecked Sendable {
         guard data.count <= Self.metadataOutputLimit else {
             throw MediaError.metadataInvalid
         }
-        let parseStart = trace.checkpoint()
-        let parsed = try MediaMetadataParser.parse(
-            data: data,
-            requestedURL: url,
-            platform: platform
-        )
-        trace.record("metadata.parse", since: parseStart)
-        return parsed
+        return data
     }
 
     // MARK: Download
@@ -844,14 +854,15 @@ final class YTDLPService: @unchecked Sendable {
             tools: tools,
             proxyURL: proxy.proxyURL,
             workingDirectory: workingDirectory,
-            cookieFile: cookieFile
+            cookieFile: cookieFile,
+            isLive: metadata.isLive
         )
 
         let outputState = DownloadOutputState(
             tracker: MediaProgressTracker(
                 videoFormatID: selection.videoFormat?.formatID,
                 audioFormatID: selection.audioFormat?.formatID,
-                knownTotal: selection.estimatedSize,
+                knownTotal: metadata.isLive ? nil : selection.estimatedSize,
                 mode: options.mode
             )
         )
@@ -864,7 +875,7 @@ final class YTDLPService: @unchecked Sendable {
             result = try await runner.run(
                 executableURL: MediaNetworkSandbox.executableURL,
                 arguments: MediaNetworkSandbox.arguments(executable: tools.ytDlp, proxyPort: proxy.port, arguments: arguments),
-                timeout: 24 * 60 * 60,
+                timeout: metadata.isLive ? TimeInterval(options.boundedLiveMinutes * 60 + 300) : 24 * 60 * 60,
                 environment: environment.variables,
                 outputLimit: Self.downloadOutputLimit,
                 terminateProcessTree: true,
@@ -937,16 +948,17 @@ final class YTDLPService: @unchecked Sendable {
         tools: MediaToolPaths,
         proxyURL: String,
         workingDirectory: URL,
-        cookieFile: URL?
+        cookieFile: URL?,
+        isLive: Bool = false
     ) -> [String] {
-        var arguments = commonArguments(tools: tools, proxyURL: proxyURL)
+        var arguments = commonArguments(tools: tools, proxyURL: proxyURL, live: isLive)
         arguments += [
             "--no-quiet",
             "--newline",
             "--no-colors",
             "--no-simulate",
             "--no-overwrites",
-            "--continue",
+            isLive ? "--no-continue" : "--continue",
             "--paths", workingDirectory.path,
             "--output", "source.%(ext)s",
             "--format", selection.formatExpression,
@@ -956,6 +968,25 @@ final class YTDLPService: @unchecked Sendable {
             "--print", "after_move:DD_FILE %(.{filepath,title,uploader,width,height,duration,ext})j"
         ]
 
+        if isLive {
+            arguments += ["--no-live-from-start", "--no-hls-use-mpegts",
+                          "--downloader-args", "ffmpeg_o:-t \(options.boundedLiveMinutes * 60)"]
+            let selectedFormats = [selection.videoFormat, selection.audioFormat].compactMap { $0 }
+            if !selectedFormats.isEmpty && selectedFormats.allSatisfy(\.isHLS) {
+                // Rebase timestamps when reading near the edge of a rolling HLS window.
+                arguments += ["--downloader-args", "ffmpeg_i:-live_start_index -2 -dts_delta_threshold 1"]
+            }
+        }
+        if let language = options.subtitleLanguage, MediaLanguage.isValid(language) {
+            arguments += [
+                "--write-subs", "--write-auto-subs", "--sub-langs", language,
+                "--sub-format", "srt/vtt/ass/ttml", "--convert-subs", "srt",
+                "--output", "subtitle:captions.%(ext)s"
+            ]
+        }
+        if options.saveCover {
+            arguments += ["--write-thumbnail", "--convert-thumbnails", "jpg", "--output", "thumbnail:cover.%(ext)s"]
+        }
         if let cookieFile {
             arguments += ["--cookies", cookieFile.path]
         }
@@ -992,9 +1023,16 @@ final class YTDLPService: @unchecked Sendable {
             case .flac:
                 arguments += ["--extract-audio", "--audio-format", "flac"]
             case .wav:
+                var waveArguments = "-rf64 auto"
+                if options.wavSampleRate != .source {
+                    waveArguments += " -ar \(options.wavSampleRate.rawValue)"
+                }
+                if options.wavChannels != .source {
+                    waveArguments += " -ac \(options.wavChannels.rawValue)"
+                }
                 arguments += [
                     "--extract-audio", "--audio-format", "wav",
-                    "--ppa", "ExtractAudio+ffmpeg_o:-rf64 auto"
+                    "--ppa", "ExtractAudio+ffmpeg_o:\(waveArguments)"
                 ]
             }
         }
@@ -1003,7 +1041,7 @@ final class YTDLPService: @unchecked Sendable {
         return arguments
     }
 
-    static func commonArguments(tools: MediaToolPaths, proxyURL: String) -> [String] {
+    static func commonArguments(tools: MediaToolPaths, proxyURL: String, live: Bool = false) -> [String] {
         var arguments = [
             "--ignore-config",
             "--no-config-locations",
@@ -1015,7 +1053,7 @@ final class YTDLPService: @unchecked Sendable {
             "--no-mark-watched",
             "--proxy", proxyURL,
             "--geo-verification-proxy", proxyURL,
-            "--downloader", "native",
+            "--downloader", live ? "ffmpeg" : "native",
             "--socket-timeout", "20",
             "--retries", "3",
             "--fragment-retries", "3",

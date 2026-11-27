@@ -7716,6 +7716,112 @@
         }
       }
     },
+    "Audio language": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio language"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Язык аудиодорожки"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音轨语言"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音軌語言"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idioma del audio"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audiosprache"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Langue audio"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声の言語"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오 언어"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idioma do áudio"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lingua audio"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ses dili"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Język ścieżki dźwiękowej"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Мова звукової доріжки"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audiotaal"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bahasa audio"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ngôn ngữ âm thanh"
+          }
+        }
+      }
+    },
     "Authorization": {
       "localizations": {
         "en": {
@@ -58702,108 +58808,214 @@
         }
       }
     },
-    "Live streams are not supported yet.": {
+    "Live recording duration": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Live streams are not supported yet."
+            "value": "Live recording duration"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Прямые трансляции на этом этапе не поддерживаются."
+            "value": "Длительность записи эфира"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "暂不支持直播。"
+            "value": "直播录制时长"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "尚不支援直播串流。"
+            "value": "直播錄製時長"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Las transmisiones en directo aún no son compatibles."
+            "value": "Duración de la grabación en directo"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Live-Streams werden noch nicht unterstützt."
+            "value": "Dauer der Liveaufnahme"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Les flux en direct ne sont pas encore pris en charge."
+            "value": "Durée d’enregistrement du direct"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ライブ配信はまだサポートされていません。"
+            "value": "ライブ録画時間"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "라이브 스트림은 아직 지원되지 않습니다."
+            "value": "라이브 녹화 시간"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Transmissões ao vivo ainda não são suportadas."
+            "value": "Duração da gravação ao vivo"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Le dirette streaming non sono ancora supportate."
+            "value": "Durata della registrazione in diretta"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canlı yayınlar henüz desteklenmiyor."
+            "value": "Canlı yayın kayıt süresi"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Transmisje na żywo nie są jeszcze obsługiwane."
+            "value": "Czas nagrywania transmisji"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Прямі трансляції поки не підтримуються."
+            "value": "Тривалість запису трансляції"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Live streams worden nog niet ondersteund."
+            "value": "Opnameduur livestream"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Siaran langsung belum didukung."
+            "value": "Durasi perekaman siaran langsung"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Phát trực tiếp chưa được hỗ trợ."
+            "value": "Thời lượng ghi trực tiếp"
+          }
+        }
+      }
+    },
+    "Load more": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load more"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Загрузить ещё"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更多"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "載入更多"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cargar más"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mehr laden"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Charger la suite"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "さらに読み込む"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "더 불러오기"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Carregar mais"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Carica altri elementi"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Daha fazla yükle"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wczytaj więcej"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Завантажити ще"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meer laden"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Muat lagi"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tải thêm"
           }
         }
       }
@@ -65168,108 +65380,108 @@
         }
       }
     },
-    "No downloadable video or audio was found in this post.": {
+    "No downloadable media was found in this post.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No downloadable video or audio was found in this post."
+            "value": "No downloadable media was found in this post."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "В публикации не найдено видео или аудио для скачивания."
+            "value": "В этой публикации нет доступных для скачивания медиафайлов."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在此贴中未找到可下载的视频或音频。"
+            "value": "此帖子中没有可下载的媒体文件。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "在此貼文中找不到可下載的影片或音訊。"
+            "value": "這則貼文中沒有可下載的媒體檔案。"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "No se encontró ningún vídeo o audio descargable en esta publicación."
+            "value": "No se encontraron archivos multimedia descargables en esta publicación."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "In diesem Beitrag wurde kein herunterladbares Video oder Audio gefunden."
+            "value": "In diesem Beitrag wurden keine Medien zum Herunterladen gefunden."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aucune vidéo ou audio téléchargeable n'a été trouvé dans cette publication."
+            "value": "Aucun média téléchargeable n’a été trouvé dans cette publication."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この投稿にダウンロード可能な動画または音声が見つかりませんでした。"
+            "value": "この投稿にダウンロードできるメディアが見つかりません。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이 게시물에서 다운로드할 수 있는 비디오나 오디오를 찾을 수 없습니다."
+            "value": "이 게시물에서 다운로드할 수 있는 미디어를 찾지 못했습니다."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nenhum vídeo ou áudio para download foi encontrado nesta postagem."
+            "value": "Nenhum arquivo de mídia disponível para download foi encontrado nesta publicação."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nessun video o audio scaricabile trovato in questo post."
+            "value": "In questo post non sono stati trovati contenuti multimediali scaricabili."
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bu gönderide indirilebilir video veya ses bulunamadı."
+            "value": "Bu gönderide indirilebilecek medya bulunamadı."
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "W tym poście nie znaleziono wideo ani audio do pobrania."
+            "value": "W tym poście nie znaleziono multimediów do pobrania."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "У цьому дописі не знайдено відео чи аудіо для завантаження."
+            "value": "У цьому дописі немає доступних для завантаження медіафайлів."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Er is geen downloadbare video of audio gevonden in dit bericht."
+            "value": "Dit bericht bevat geen downloadbare media."
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tidak ada video atau audio yang dapat diunduh yang ditemukan di postingan ini."
+            "value": "Tidak ada media yang dapat diunduh dalam postingan ini."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Không tìm thấy video hoặc âm thanh có thể tải xuống trong bài đăng này."
+            "value": "Không tìm thấy nội dung đa phương tiện có thể tải xuống trong bài đăng này."
           }
         }
       }
@@ -68980,6 +69192,112 @@
           "stringUnit": {
             "state": "translated",
             "value": "Odnoklassniki"
+          }
+        }
+      }
+    },
+    "Off": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Выкл."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desactivado"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aus"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Désactivé"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "끔"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desativado"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disattivato"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kapalı"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wyłączone"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Вимкнено"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uit"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nonaktif"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tắt"
           }
         }
       }
@@ -75340,112 +75658,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Cá nhân (OneDrive Personal)"
-          }
-        }
-      }
-    },
-    "Playlists and channels are not supported yet. Paste a link to a single video.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Playlists and channels are not supported yet. Paste a link to a single video."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Плейлисты и каналы на этом этапе не поддерживаются. Вставьте ссылку на отдельное видео."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂不支持播放列表和频道。请粘贴单个视频的链接。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "尚不支援播放清單與頻道。請貼上單一影片的連結。"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Las listas de reproducción y los canales aún no son compatibles. Pegue el enlace a un solo vídeo."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Playlists und Kanäle werden noch nicht unterstützt. Fügen Sie den Link zu einem einzelnen Video ein."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les listes de lecture et les chaînes ne sont pas encore prises en charge. Collez le lien d'une seule vidéo."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "プレイリストとチャンネルはまだサポートされていません。単一の動画のリンクを貼り付けてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "재생목록과 채널은 아직 지원되지 않습니다. 단일 동영상 링크를 붙여넣으세요."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Listas de reprodução e canais ainda não são suportados. Cole o link para um único vídeo."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Playlist e canali non sono ancora supportati. Incolla il link a un singolo video."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Oynatma listeleri ve kanallar henüz desteklenmiyor. Tek bir videonun bağlantısını yapıştırın."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Listy odtwarzania i kanały nie są jeszcze obsługiwane. Wklej link do pojedynczego wideo."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Плейлисти та канали поки не підтримуються. Вставте посилання на одне відео."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Afspeellijsten en kanalen worden nog niet ondersteund. Plak een link naar een enkele video."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Daftar putar dan saluran belum didukung. Tempel tautan ke satu video."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Danh sách phát và kênh chưa được hỗ trợ. Hãy dán liên kết tới một video duy nhất."
           }
         }
       }
@@ -83400,6 +83612,112 @@
         }
       }
     },
+    "Save cover image": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save cover image"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сохранить обложку"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存封面图片"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "儲存封面圖片"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guardar imagen de portada"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Titelbild speichern"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enregistrer l’image de couverture"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "カバー画像を保存"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "표지 이미지 저장"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvar imagem de capa"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salva immagine di copertina"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kapak görselini kaydet"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zapisz okładkę"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зберегти обкладинку"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omslagafbeelding opslaan"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Simpan gambar sampul"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lưu ảnh bìa"
+          }
+        }
+      }
+    },
     "Save without verification?": {
       "localizations": {
         "en": {
@@ -90498,6 +90816,112 @@
           "stringUnit": {
             "state": "translated",
             "value": "Các luồng sẽ được hợp nhất/đóng gói lại vào %@ mà không mã hóa lại video."
+          }
+        }
+      }
+    },
+    "Subtitle file": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtitle file"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Файл субтитров"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字幕文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字幕檔案"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archivo de subtítulos"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Untertiteldatei"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fichier de sous-titres"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字幕ファイル"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자막 파일"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arquivo de legendas"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File dei sottotitoli"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Altyazı dosyası"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plik napisów"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Файл субтитрів"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ondertitelbestand"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Berkas takarir"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tệp phụ đề"
           }
         }
       }
@@ -99614,6 +100038,218 @@
           "stringUnit": {
             "state": "translated",
             "value": "Đây là một trang web. Mở trang trong trình duyệt tích hợp để tải xuống tệp."
+          }
+        }
+      }
+    },
+    "This live broadcast has ended.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This live broadcast has ended."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Эфир завершён."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直播已结束。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直播已結束。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La emisión en directo ha terminado."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Liveübertragung ist beendet."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le direct est terminé."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このライブ配信は終了しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브 방송이 종료되었습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta transmissão ao vivo terminou."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La diretta è terminata."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canlı yayın sona erdi."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transmisja zakończyła się."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пряма трансляція завершилася."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De livestream is afgelopen."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Siaran langsung ini telah berakhir."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buổi phát trực tiếp đã kết thúc."
+          }
+        }
+      }
+    },
+    "This live broadcast has not started yet.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This live broadcast has not started yet."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Эфир ещё не начался."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直播尚未开始。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直播尚未開始。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La emisión en directo aún no ha comenzado."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Liveübertragung hat noch nicht begonnen."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le direct n’a pas encore commencé."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このライブ配信はまだ始まっていません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브 방송이 아직 시작되지 않았습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta transmissão ao vivo ainda não começou."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La diretta non è ancora iniziata."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canlı yayın henüz başlamadı."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transmisja jeszcze się nie rozpoczęła."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пряма трансляція ще не почалася."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De livestream is nog niet begonnen."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Siaran langsung ini belum dimulai."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buổi phát trực tiếp chưa bắt đầu."
           }
         }
       }
@@ -110320,6 +110956,324 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tải xuống video và âm thanh từ các nền tảng được hỗ trợ."
+          }
+        }
+      }
+    },
+    "WAV channels": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV channels"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Каналы WAV"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 声道数"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 聲道數"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canales WAV"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV-Kanäle"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canaux WAV"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV のチャンネル数"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 채널 수"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canais WAV"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canali WAV"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV kanal sayısı"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kanały WAV"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Канали WAV"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV-kanalen"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jumlah kanal WAV"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Số kênh WAV"
+          }
+        }
+      }
+    },
+    "WAV sample rate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV sample rate"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Частота дискретизации WAV"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 采样率"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 取樣率"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frecuencia de muestreo WAV"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV-Abtastrate"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fréquence d’échantillonnage WAV"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV のサンプルレート"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 샘플 레이트"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Taxa de amostragem WAV"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frequenza di campionamento WAV"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV örnekleme hızı"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Częstotliwość próbkowania WAV"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Частота дискретизації WAV"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV-samplefrequentie"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Laju sampel WAV"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tần số lấy mẫu WAV"
+          }
+        }
+      }
+    },
+    "WAV sample rate or channel count differs from the selection.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV sample rate or channel count differs from the selection."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Частота дискретизации или число каналов WAV отличается от выбранного значения."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 采样率或声道数与所选值不符。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 取樣率或聲道數與所選值不符。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La frecuencia de muestreo o el número de canales WAV difiere de la selección."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die WAV-Abtastrate oder die Kanalanzahl weicht von der Auswahl ab."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La fréquence d’échantillonnage ou le nombre de canaux WAV diffère de la sélection."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV のサンプルレートまたはチャンネル数が選択した値と一致しません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV 샘플 레이트 또는 채널 수가 선택한 값과 다릅니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A taxa de amostragem ou o número de canais WAV difere da seleção."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La frequenza di campionamento o il numero di canali WAV differisce dalla selezione."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WAV örnekleme hızı veya kanal sayısı seçilen değerden farklı."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Częstotliwość próbkowania lub liczba kanałów WAV różni się od wybranej wartości."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Частота дискретизації або кількість каналів WAV відрізняється від вибраного значення."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De samplefrequentie of het aantal WAV-kanalen wijkt af van de selectie."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Laju sampel atau jumlah kanal WAV berbeda dari pilihan."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tần số lấy mẫu hoặc số kênh WAV khác với giá trị đã chọn."
           }
         }
       }

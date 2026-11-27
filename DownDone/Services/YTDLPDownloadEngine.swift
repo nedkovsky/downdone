@@ -1,5 +1,8 @@
 import CryptoKit
+import Darwin
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - Имена файлов
 
@@ -46,28 +49,26 @@ enum MediaFileNaming {
         baseName: String,
         extension ext: String,
         in directory: URL,
+        options: MediaDownloadOptions = MediaDownloadOptions(),
         usedNames: inout Set<String>
     ) -> URL {
         let safeBase = safeBaseName(baseName)
         let safeExt = ext.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        var candidate = safeExt.isEmpty ? safeBase : "\(safeBase).\(safeExt)"
-        var counter = 2
-
-        func isTaken(_ name: String) -> Bool {
-            usedNames.contains(name.lowercased())
-                || FileManager.default.fileExists(
-                    atPath: directory.appendingPathComponent(name).path
-                )
-        }
-
-        while isTaken(candidate), counter < 1000 {
-            candidate = safeExt.isEmpty
-                ? "\(safeBase) (\(counter))"
-                : "\(safeBase) (\(counter)).\(safeExt)"
+        let companions = options.companionFiles
+        var counter = 1
+        while true {
+            let base = counter == 1 ? safeBase : "\(safeBase) (\(counter))"
+            let name = safeExt.isEmpty ? base : "\(base).\(safeExt)"
+            let names = [name] + companions.map { "\(base).\($0.destinationExtension)" }
+            let occupied = names.contains {
+                usedNames.contains($0.lowercased()) || FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+            }
+            if !occupied {
+                usedNames.formUnion(names.map { $0.lowercased() })
+                return directory.appendingPathComponent(name, isDirectory: false)
+            }
             counter += 1
         }
-        usedNames.insert(candidate.lowercased())
-        return directory.appendingPathComponent(candidate, isDirectory: false)
     }
 }
 
@@ -89,6 +90,12 @@ enum MediaFileFinalizer {
               !isDirectory.boolValue else {
             throw MediaError.outputMissing
         }
+        let resolvedRoot = root.resolvingSymlinksInPath().path + "/"
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard url.resolvingSymlinksInPath().path.hasPrefix(resolvedRoot),
+              values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw MediaError.outputOutsideWorkingDirectory
+        }
         let size = fileSize(atPath: url.path)
         guard size > 0 else {
             throw MediaError.fileVerificationFailed(L10n.t("the file is empty."))
@@ -108,30 +115,104 @@ enum MediaFileFinalizer {
         return directory.appendingPathComponent(name, isDirectory: false)
     }
 
+    static func mediaDestination(job: DownloadJob, actualExtension: String) -> URL {
+        let candidate = destinationURL(job: job, actualExtension: actualExtension)
+        guard job.metadata["mediaCollectionEntry"] == "true", candidate != job.destinationURL, !job.allowOverwrite else { return candidate }
+        var taken = Set<String>()
+        return MediaFileNaming.uniqueDestination(baseName: candidate.deletingPathExtension().lastPathComponent,
+                                                 extension: candidate.pathExtension, in: candidate.deletingLastPathComponent(), usedNames: &taken)
+    }
+
     static func move(from source: URL, to destination: URL, allowOverwrite: Bool) throws {
         let manager = FileManager.default
-        try manager.createDirectory(
-            at: destination.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        if manager.fileExists(atPath: destination.path) {
-            guard allowOverwrite else {
-                throw MediaError.destinationExists(destination.path)
-            }
-            try manager.removeItem(at: destination)
+        let directory = destination.deletingLastPathComponent()
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        func publish(_ temporary: URL) -> Int32 {
+            allowOverwrite ? rename(temporary.path, destination.path)
+                : renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL))
         }
+        func failure(_ code: Int32) -> Error {
+            if code == EEXIST { return MediaError.destinationExists(destination.path) }
+            return NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        }
+
+        if publish(source) == 0 { return }
+        let code = errno
+        guard code == EXDEV else { throw failure(code) }
+        let staging = directory.appendingPathComponent(".downdone-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: staging) }
+        try manager.copyItem(at: source, to: staging)
+        guard fileSize(atPath: source.path) == fileSize(atPath: staging.path) else {
+            throw MediaError.fileVerificationFailed(L10n.t("copy verification failed."))
+        }
+        guard publish(staging) == 0 else { throw failure(errno) }
+        try? manager.removeItem(at: source)
+    }
+
+    static func publishMedia(
+        from source: URL, to destination: URL, in workingDirectory: URL,
+        options: MediaDownloadOptions, allowOverwrite: Bool
+    ) throws {
+        if let language = options.subtitleLanguage, !MediaLanguage.isValid(language) {
+            throw MediaError.invalidURL
+        }
+        let base = destination.deletingPathExtension()
+        let companions = options.companionFiles.map {
+            (workingDirectory.appendingPathComponent($0.sourceName), base.appendingPathExtension($0.destinationExtension))
+        }
+        let manager = FileManager.default
+        var published: [(url: URL, inode: NSNumber)] = []
         do {
-            try manager.moveItem(at: source, to: destination)
-        } catch {
-            // Другой том: копируем с проверкой размера и удаляем исходник.
-            try manager.copyItem(at: source, to: destination)
-            let sourceSize = fileSize(atPath: source.path)
-            let destinationSize = fileSize(atPath: destination.path)
-            guard sourceSize == destinationSize, destinationSize > 0 else {
-                try? manager.removeItem(at: destination)
-                throw MediaError.fileVerificationFailed(L10n.t("copy verification failed."))
+            for (file, target) in companions {
+                let verified = try verifiedSourcePath(reported: file.path, workingDirectory: workingDirectory)
+                let directory = target.deletingLastPathComponent()
+                try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+                let staging = directory.appendingPathComponent(".downdone-\(UUID().uuidString)")
+                defer { try? manager.removeItem(at: staging) }
+                try manager.copyItem(at: verified, to: staging)
+                try verifyCompanion(at: staging, source: verified)
+                let attrs = try manager.attributesOfItem(atPath: staging.path)
+                guard let inode = attrs[.systemFileNumber] as? NSNumber else { throw MediaError.outputMissing }
+                if renamex_np(staging.path, target.path, UInt32(RENAME_EXCL)) == 0 {
+                    published.append((target, inode))
+                } else {
+                    let code = errno
+                    guard code == EEXIST else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+                    let existing = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    guard existing.isRegularFile == true, existing.isSymbolicLink != true,
+                          manager.contentsEqual(atPath: staging.path, andPath: target.path) else {
+                        throw MediaError.destinationExists(target.path)
+                    }
+                }
             }
-            try manager.removeItem(at: source)
+            try move(from: source, to: destination, allowOverwrite: allowOverwrite)
+        } catch {
+            for item in published {
+                let attrs = try? manager.attributesOfItem(atPath: item.url.path)
+                if attrs?[.systemFileNumber] as? NSNumber == item.inode {
+                    try? manager.removeItem(at: item.url)
+                }
+            }
+            throw error
+        }
+    }
+
+    private static func verifyCompanion(at file: URL, source: URL) throws {
+        let invalid = MediaError.fileVerificationFailed(source.lastPathComponent)
+        switch source.pathExtension {
+        case "jpg":
+            guard let image = CGImageSourceCreateWithURL(file as CFURL, nil),
+                  let type = CGImageSourceGetType(image), UTType(type as String) == .jpeg,
+                  CGImageSourceGetStatus(image) == .statusComplete, CGImageSourceGetCount(image) > 0 else { throw invalid }
+        case "srt":
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let prefix = try handle.read(upToCount: 4096) ?? Data()
+            let header = String(decoding: prefix, as: UTF8.self)
+            let cue = #"(?m)^\d{2,}:\d{2}:\d{2},\d{3} --> \d{2,}:\d{2}:\d{2},\d{3}"#
+            guard header.range(of: cue, options: .regularExpression) != nil else { throw invalid }
+        default:
+            throw invalid
         }
     }
 
@@ -147,14 +228,19 @@ enum MediaFileFinalizer {
         url: URL,
         options: MediaDownloadOptions
     ) -> String {
-        let raw = [
+        var parts = [
             url.absoluteString,
             options.mode.rawValue,
             options.videoQualityHeight.map(String.init) ?? "best",
             options.container.rawValue,
             options.audioFormat.rawValue,
             String(options.mp3Bitrate)
-        ].joined(separator: "|")
+        ]
+        let extras = options.exportMetadata
+        for key in extras.keys.sorted() {
+            if let value = extras[key] { parts.append("\(key)=\(value)") }
+        }
+        let raw = parts.joined(separator: "|")
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
@@ -169,6 +255,8 @@ struct ProbedMediaStream: Sendable, Equatable {
     let height: Int?
     let rotation: Int
     let isAttachedPicture: Bool
+    var sampleRate: Int? = nil
+    var channels: Int? = nil
 }
 
 struct ProbedMedia: Sendable, Equatable {
@@ -198,7 +286,9 @@ enum MediaFileVerifier {
                 width: intValue(stream["width"]),
                 height: intValue(stream["height"]),
                 rotation: rotation,
-                isAttachedPicture: attached
+                isAttachedPicture: attached,
+                sampleRate: intValue(stream["sample_rate"]),
+                channels: intValue(stream["channels"])
             )
         }
         let format = object["format"] as? [String: Any]
@@ -380,6 +470,13 @@ enum MediaFileVerifier {
             throw MediaError.fileVerificationFailed(
                 L10n.f("container %@ does not match %@.", formatText, expectedExt.uppercased())
             )
+        }
+
+        if options.audioFormat == .wav {
+            guard options.wavSampleRate == .source || audio.sampleRate == options.wavSampleRate.rawValue,
+                  options.wavChannels == .source || audio.channels == options.wavChannels.rawValue else {
+                throw MediaError.fileVerificationFailed(L10n.t("WAV sample rate or channel count differs from the selection."))
+            }
         }
 
         switch options.audioFormat {
@@ -568,6 +665,7 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
     private let cache: MediaMetadataCache
     private var pauseRequested: Set<UUID> = []
     private var runningTasks: [UUID: Task<Void, Error>] = [:]
+    private var activeDirectories = Set<URL>()
     private let nonPausableJobs = MediaJobIDSetBox()
 
     nonisolated private static let nonPausableStages: Set<DownloadStage> = [
@@ -646,6 +744,14 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
               let platform = MediaPlatform.detect(from: sourceURL) else {
             throw MediaError.unsupportedPlatform
         }
+        if let raw = job.metadata["mediaPhotoIndex"] {
+            guard let index = Int(raw), index >= 0 else { throw MediaError.metadataInvalid }
+            progress(DownloadEngineProgress(bytes: 0, totalBytes: nil, stage: .downloading, indeterminate: true))
+            let (destination, size) = try await PublicPhotoPost.download(page: sourceURL, index: index, job: job)
+            progress(DownloadEngineProgress(bytes: size, totalBytes: size, stage: .finishing,
+                                            deliveredName: destination.lastPathComponent, deliveredDestinationURL: destination))
+            return
+        }
         let options = Self.options(from: job.metadata)
         let trace = performanceTrace ?? MediaPerformanceTrace(name: "media-engine")
         let totalStart = trace.checkpoint()
@@ -668,11 +774,12 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
         // TTL и контекст авторизации проверяются здесь — после ожидания
         // в очереди, а не при постановке задания.
         let authContext = service.metadataCacheContext(for: platform)
+        let requestedLive = job.metadata["mediaLiveMinutes"] != nil
         var metadata: MediaMetadata
         var selection: MediaFormatSelection
         var usedCache = false
 
-        if let cached = cache.lookup(
+        if !requestedLive, let cached = cache.lookup(
             url: sourceURL,
             platform: platform,
             authContext: authContext
@@ -713,6 +820,9 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
                 trace: trace
             )
             trace.record("engine.metadata", since: metadataStart)
+            if requestedLive && !metadata.isLive {
+                throw MediaError.unavailable(L10n.t("This live broadcast has ended."))
+            }
             cache.store(metadata, url: sourceURL, platform: platform, authContext: authContext)
             let selectionStart = trace.checkpoint()
             selection = try MediaFormatSelector.select(metadata: metadata, options: options)
@@ -722,7 +832,19 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
 
         let workingRoot = workingRootProvider()
         let key = MediaFileFinalizer.uniqueDirectoryKey(url: sourceURL, options: options)
-        let workingDirectory = workingRoot.appendingPathComponent(key, isDirectory: true)
+        let recordingLive = metadata.isLive
+        let transferID = job.metadata["mediaTransferID"].flatMap(UUID.init(uuidString:))
+        let resumeDirectory = workingRoot.appendingPathComponent(transferID?.uuidString ?? key, isDirectory: true)
+        // Simultaneous retries of the same history entry must never mutate the same files.
+        let temporary = recordingLive || activeDirectories.contains(resumeDirectory)
+        let workingDirectory = temporary
+            ? workingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            : resumeDirectory
+        activeDirectories.insert(workingDirectory)
+        defer {
+            activeDirectories.remove(workingDirectory)
+            if temporary { try? FileManager.default.removeItem(at: workingDirectory) }
+        }
         let directoryStart = trace.checkpoint()
         try SecureFiles.ensurePrivateDirectory(workingDirectory)
         trace.record("engine.workdir", since: directoryStart)
@@ -830,14 +952,13 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
             stage: .finishing,
             indeterminate: true
         ))
-        let destination = MediaFileFinalizer.destinationURL(
+        let destination = MediaFileFinalizer.mediaDestination(
             job: job,
             actualExtension: actualExt.isEmpty ? selection.expectedExtension : actualExt
         )
         let moveStart = trace.checkpoint()
-        try MediaFileFinalizer.move(
-            from: source,
-            to: destination,
+        try MediaFileFinalizer.publishMedia(
+            from: source, to: destination, in: workingDirectory, options: options,
             allowOverwrite: job.allowOverwrite
         )
         trace.record("engine.move", since: moveStart)
@@ -847,17 +968,16 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
             throw MediaError.fileVerificationFailed(L10n.t("final file is empty after moving."))
         }
 
+        if destination != job.destinationURL {
+            progress(DownloadEngineProgress(bytes: finalSize, totalBytes: finalSize, stage: .finishing,
+                                            deliveredName: destination.lastPathComponent, deliveredDestinationURL: destination))
+        }
         // Успех: рабочая папка с part-файлами больше не нужна.
         try? FileManager.default.removeItem(at: workingDirectory)
     }
 
     func cancelQueued(job: DownloadJob) async {
-        guard let sourceURL = URL(string: job.sourcePath) else { return }
-        let options = Self.options(from: job.metadata)
-        let key = MediaFileFinalizer.uniqueDirectoryKey(url: sourceURL, options: options)
-        let directory = workingRootProvider().appendingPathComponent(key, isDirectory: true)
-        // Частичные файлы не удаляем: повтор сможет продолжить загрузку.
-        _ = directory
+        // Keep partial downloads so the user can resume the saved transfer.
     }
 
     // MARK: - Metadata options
@@ -880,6 +1000,14 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
            MediaDownloadOptions.mp3Bitrates.contains(bitrate) {
             options.mp3Bitrate = bitrate
         }
+        if let minutes = metadata["mediaLiveMinutes"].flatMap(Int.init), MediaDownloadOptions.liveDurations.contains(minutes) {
+            options.liveRecordingMinutes = minutes
+        }
+        options.audioLanguage = metadata["mediaAudioLanguage"]
+        options.subtitleLanguage = metadata["mediaSubtitleLanguage"]
+        options.saveCover = metadata["mediaSaveCover"] == "true"
+        options.wavSampleRate = metadata["mediaWavSampleRate"].flatMap(Int.init).flatMap(MediaSampleRate.init(rawValue:)) ?? .source
+        options.wavChannels = metadata["mediaWavChannels"].flatMap(Int.init).flatMap(MediaChannelCount.init(rawValue:)) ?? .source
         return options
     }
 
@@ -894,6 +1022,7 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
         if options.mode == .audio && options.audioFormat == .mp3 {
             result["mediaMp3Bitrate"] = String(options.mp3Bitrate)
         }
+        result.merge(options.exportMetadata) { _, new in new }
         return result
     }
 
@@ -914,7 +1043,7 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
                     "-v", "error",
                     "-protocol_whitelist", "file",
                     "-show_entries",
-                    "stream=codec_type,codec_name,width,height"
+                    "stream=codec_type,codec_name,width,height,sample_rate,channels"
                         + ":stream_side_data=rotation"
                         + ":stream_tags=rotate:stream_disposition=attached_pic"
                         + ":format=format_name,duration",

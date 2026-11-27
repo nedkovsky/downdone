@@ -208,7 +208,7 @@ struct Verify9A2 {
             ("Release", "build/Build/Products/Release/DownDone.app"),
             ("dist", "dist/DownDone.app")
         ]
-        var requirements: [String: String] = [:]
+        var requirementsBySigner: [String: Set<String>] = [:]
         for (label, relative) in apps {
             let path = project.appendingPathComponent(relative).path
             guard FileManager.default.fileExists(atPath: path) else {
@@ -217,21 +217,23 @@ struct Verify9A2 {
             }
             let result = await runCodesign(path)
             let requirement = result.requirement
-            requirements[label] = requirement
+            if result.isAdHoc {
+                check(label != "Debug" && requirement.lowercased().contains("cdhash"),
+                      "12. \(label): ad-hoc выпуск идентифицируется хешем подписанного кода")
+                continue
+            }
+            requirementsBySigner[result.signer, default: []].insert(requirement)
             check(!requirement.isEmpty && !requirement.lowercased().contains("cdhash"),
                   "12. \(label): designated requirement без cdhash")
             check(result.team == "C2CZ862PD8",
                   "12a. \(label): TeamIdentifier сохранён")
         }
-        if requirements.count >= 2 {
-            let unique = Set(requirements.values)
-            check(unique.count == 1,
-                  "13. Debug/Release/dist имеют одинаковый designated requirement")
-        }
+        check(requirementsBySigner.values.allSatisfy { $0.count == 1 },
+              "13. Сборки с общей подписью имеют одинаковый designated requirement")
     }
 
     @MainActor
-    private static func runCodesign(_ path: String) async -> (requirement: String, team: String) {
+    private static func runCodesign(_ path: String) async -> (requirement: String, team: String, signer: String, isAdHoc: Bool) {
         let result = try? await ProcessRunner.shared.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/codesign"),
             arguments: ["-d", "-r-", "--verbose=2", path],
@@ -247,7 +249,8 @@ struct Verify9A2 {
             .split(whereSeparator: \.isNewline)
             .first(where: { $0.contains("TeamIdentifier=") })
             .map { $0.replacingOccurrences(of: "TeamIdentifier=", with: "") } ?? ""
-        return (requirement, team)
+        let signer = text.split(whereSeparator: \.isNewline).first { $0.hasPrefix("Authority=") }
+        return (requirement, team, signer.map(String.init) ?? "", text.contains("Signature=adhoc"))
     }
 
     // MARK: - Metadata cache

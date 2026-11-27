@@ -366,6 +366,7 @@ final class DownloadManager: ObservableObject {
         }
         switch job.engineID {
         case .ytdlp:
+            if job.metadata["mediaLiveMinutes"] != nil { return false }
             if let stage = job.stage,
                [.merging, .converting, .verifying, .finishing].contains(stage) {
                 return false

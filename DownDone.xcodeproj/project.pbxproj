@@ -92,6 +92,7 @@
 		BC0000000000000000000064 /* LinkClipboardExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000064 /* LinkClipboardExtractor.swift */; };
 		BC0000000000000000000065 /* LinkDownloadViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000065 /* LinkDownloadViewModel.swift */; };
 		BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000066 /* LinkDownloadSheet.swift */; };
+		BC00000000000000000009A4 /* MediaExportOptionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000009A4 /* MediaExportOptionsView.swift */; };
 		BC0000000000000000000051 /* rclone in Copy Helpers */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000001 /* rclone */; };
 		BC0000000000000000000052 /* aria2c in Copy Helpers */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000002 /* aria2c */; };
 		BC0000000000000000000053 /* libssl.4.dylib in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000003 /* libssl.4.dylib */; };
@@ -120,6 +121,7 @@
 		BC0000000000000000000092 /* YTDLPService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000092 /* YTDLPService.swift */; };
 		BC0000000000000000000093 /* MediaCookieStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000093 /* MediaCookieStore.swift */; };
 		BC0000000000000000000094 /* MediaLinkResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000094 /* MediaLinkResolver.swift */; };
+		BC00000000000000000009A3 /* MediaCollection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000009A3 /* MediaCollection.swift */; };
 		BC0000000000000000000095 /* YTDLPDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000095 /* YTDLPDownloadEngine.swift */; };
 		BC0000000000000000000096 /* MediaComponentUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000096 /* MediaComponentUpdater.swift */; };
 		BC00000000000000000000B0 /* P2PShareModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B0 /* P2PShareModels.swift */; };
@@ -232,6 +234,7 @@
 		FB0000000000000000000064 /* LinkClipboardExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkClipboardExtractor.swift; sourceTree = "<group>"; };
 		FB0000000000000000000065 /* LinkDownloadViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkDownloadViewModel.swift; sourceTree = "<group>"; };
 		FB0000000000000000000066 /* LinkDownloadSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkDownloadSheet.swift; sourceTree = "<group>"; };
+		FB00000000000000000009A4 /* MediaExportOptionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaExportOptionsView.swift; sourceTree = "<group>"; };
 		VB0000000000000000000001 /* rclone */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = rclone; sourceTree = "<group>"; };
 		VB0000000000000000000002 /* aria2c */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = aria2c; sourceTree = "<group>"; };
 		VB0000000000000000000003 /* libssl.4.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libssl.4.dylib; sourceTree = "<group>"; };
@@ -261,6 +264,7 @@
 		FB0000000000000000000092 /* YTDLPService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YTDLPService.swift; sourceTree = "<group>"; };
 		FB0000000000000000000093 /* MediaCookieStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaCookieStore.swift; sourceTree = "<group>"; };
 		FB0000000000000000000094 /* MediaLinkResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaLinkResolver.swift; sourceTree = "<group>"; };
+		FB00000000000000000009A3 /* MediaCollection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaCollection.swift; sourceTree = "<group>"; };
 		FB0000000000000000000095 /* YTDLPDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YTDLPDownloadEngine.swift; sourceTree = "<group>"; };
 		FB0000000000000000000096 /* MediaComponentUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaComponentUpdater.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B0 /* P2PShareModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PShareModels.swift; sourceTree = "<group>"; };
@@ -465,6 +469,7 @@
 				FB0000000000000000000096 /* MediaComponentUpdater.swift */,
 				FB0000000000000000000095 /* YTDLPDownloadEngine.swift */,
 				FB0000000000000000000094 /* MediaLinkResolver.swift */,
+				FB00000000000000000009A3 /* MediaCollection.swift */,
 				FB0000000000000000000093 /* MediaCookieStore.swift */,
 				FB0000000000000000000092 /* YTDLPService.swift */,
 				FB0000000000000000000091 /* MediaMetadataParser.swift */,
@@ -526,6 +531,7 @@
 				FB000000000000000000003F /* BrowserDownloadView.swift */,
 				FB000000000000000000005F /* AddCloudAccountView.swift */,
 				FB0000000000000000000066 /* LinkDownloadSheet.swift */,
+				FB00000000000000000009A4 /* MediaExportOptionsView.swift */,
 				FB00000000000000000000AB /* TorrentSelectionView.swift */,
 				FB00000000000000000000AC /* TorrentSettingsSection.swift */,
 				FB00000000000000000000BA /* ShareView.swift */,
@@ -759,6 +765,7 @@
 				BC0000000000000000000092 /* YTDLPService.swift in Sources */,
 				BC0000000000000000000093 /* MediaCookieStore.swift in Sources */,
 				BC0000000000000000000094 /* MediaLinkResolver.swift in Sources */,
+				BC00000000000000000009A3 /* MediaCollection.swift in Sources */,
 				BC0000000000000000000095 /* YTDLPDownloadEngine.swift in Sources */,
 				BC0000000000000000000096 /* MediaComponentUpdater.swift in Sources */,
 				BC00000000000000000000A1 /* TorrentMetadata.swift in Sources */,
@@ -777,6 +784,7 @@
 				BC00000000000000000000AB /* TorrentSelectionView.swift in Sources */,
 				BC00000000000000000000AC /* TorrentSettingsSection.swift in Sources */,
 				BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */,
+				BC00000000000000000009A4 /* MediaExportOptionsView.swift in Sources */,
 				BC00000000000000000000B0 /* P2PShareModels.swift in Sources */,
 				BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */,
 				BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */,

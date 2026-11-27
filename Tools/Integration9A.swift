@@ -20,6 +20,11 @@ struct Integration9A {
             cookieProvider: NoCookies()
         )
 
+        if CommandLine.arguments.contains("--collections") {
+            await verifyCollections(service)
+            return
+        }
+
         let url = URL(string: "https://www.youtube.com/watch?v=jNQXAC9IVRw")!
         let workRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("DownDone-integration9a-\(UUID().uuidString)", isDirectory: true)
@@ -98,6 +103,60 @@ struct Integration9A {
             print("ОШИБКА ИНТЕГРАЦИИ: \(error.localizedDescription)")
             exit(1)
         }
+    }
+
+    @MainActor
+    private static func verifyCollections(_ service: YTDLPService) async {
+        let urls = [
+            ("playlist", "https://www.youtube.com/playlist?list=UU_x5XG1OV2P6uZZ5FSM9Ttw"),
+            ("channel", "https://www.youtube.com/@GoogleDevelopers"),
+            ("watch", "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=UU_x5XG1OV2P6uZZ5FSM9Ttw"),
+            ("pin", "https://www.pinterest.com/pin/142567144448722388/"),
+            ("instagram", "https://www.instagram.com/p/C/")
+        ]
+        let failureCount = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for (kind, address) in urls {
+                group.addTask {
+                    do {
+                        let url = URL(string: address)!
+                        let resolver = MediaLinkResolver(service: service)
+                        let result = try await resolver.resolve(url)
+                        if kind == "watch" {
+                            guard result.mediaMetadata?.formats.isEmpty == false else { throw MediaError.noMedia }
+                            print("PASS \(kind): single video")
+                        } else if kind == "playlist" || kind == "channel" {
+                            guard let page = result.mediaCollection, !page.items.isEmpty else { throw MediaError.noMedia }
+                            guard let start = page.nextIndex else { throw MediaError.metadataInvalid }
+                            let second = try await resolver.collectionPage(for: url, start: start)
+                            guard second.items.contains(where: { item in !page.items.contains(where: { $0.id == item.id }) })
+                            else { throw MediaError.metadataInvalid }
+                            print("PASS \(kind): \(page.items.count) entries, then \(second.items.count) at index \(start)")
+                        } else {
+                            guard let item = result.mediaCollection?.items.first, let index = item.photoIndex else { throw MediaError.noMedia }
+                            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DownDone-photo-smoke-\(UUID())")
+                            defer { try? FileManager.default.removeItem(at: directory) }
+                            let job = makePhotoJob(item, directory: directory)
+                            let (file, size) = try await PublicPhotoPost.download(page: item.pageURL, index: index, job: job)
+                            print("PASS \(kind): \(size) bytes, .\(file.pathExtension)")
+                        }
+                        return true
+                    } catch {
+                        print("FAIL \(kind): \(error.localizedDescription)")
+                        return false
+                    }
+                }
+            }
+            var failures = 0
+            for await success in group where !success { failures += 1 }
+            return failures
+        }
+        if failureCount > 0 { exit(1) }
+    }
+
+    private static func makePhotoJob(_ item: MediaCollectionItem, directory: URL) -> DownloadJob {
+        DownloadJob(accountID: "media", remoteName: "", publicKey: nil, providerID: .media, engineID: .ytdlp,
+                    resourceType: .file, sourcePath: item.pageURL.absoluteString, name: "photo", isDirectory: false,
+                    destinationURL: directory.appendingPathComponent("photo.jpg"), expectedSize: nil, allowOverwrite: false)
     }
 
     @MainActor

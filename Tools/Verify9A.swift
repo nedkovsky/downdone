@@ -16,6 +16,11 @@ struct Verify9A {
             if !condition { failures += 1 }
         }
 
+        await verifyCollections(check)
+        if CommandLine.arguments.contains("--collections") {
+            exit(failures == 0 ? 0 : 1)
+        }
+
         print("================================================================")
         print("— Встроенные компоненты")
         print("================================================================")
@@ -34,6 +39,7 @@ struct Verify9A {
         print("================================================================")
 
         verifyFormatSelection(check, fixtures: fixtures)
+        await verifyMediaExport(check)
 
         print("================================================================")
         print("— Прогресс, постобработка и итоговый файл")
@@ -292,7 +298,7 @@ struct Verify9A {
             _ = try MediaMetadataParser.parse(data: playlist, requestedURL: url, platform: .youtube)
             check(false, "15. Плейлист должен отклоняться")
         } catch let error as MediaError {
-            check(error == .playlistNotSupported, "15. Плейлист → понятная ошибка")
+            check(error == .collectionNeedsSelection, "15. Для отдельной загрузки плейлиста требуется выбор элементов")
         } catch {
             check(false, "15. Неожиданная ошибка плейлиста")
         }
@@ -311,11 +317,19 @@ struct Verify9A {
         }
 
         do {
-            let live = makeJSON(title: "Live", formats: [], extra: ["is_live": true])
-            _ = try MediaMetadataParser.parse(data: live, requestedURL: url, platform: .youtube)
-            check(false, "17. Прямая трансляция должна отклоняться")
+            var format = format("live", ext: "mp4", video: "h264", audio: "aac")
+            format["protocol"] = "m3u8_native"
+            let live = makeJSON(title: "Live", formats: [format], extra: ["is_live": true])
+            let metadata = try MediaMetadataParser.parse(data: live, requestedURL: url, platform: .youtube)
+            check(metadata.isLive && metadata.formats.first?.isHLS == true, "17. Активный HLS-эфир доступен для записи")
+            let cache = MediaMetadataCache()
+            cache.store(metadata, url: url, platform: .youtube, authContext: "test")
+            check(cache.count == 0, "17a. Состояние эфира повторно проверяется перед началом записи")
+            let upcoming = makeJSON(title: "Upcoming", formats: [], extra: ["live_status": "is_upcoming"])
+            _ = try MediaMetadataParser.parse(data: upcoming, requestedURL: url, platform: .youtube)
+            check(false, "17b. Будущий эфир нельзя записывать до начала")
         } catch let error as MediaError {
-            check(error == .liveNotSupported, "17. Live → понятная ошибка")
+            check(error == .liveUpcoming, "17b. Будущий эфир → понятная ошибка")
         } catch {
             check(false, "17. Неожиданная ошибка live")
         }
@@ -606,6 +620,184 @@ struct Verify9A {
     // MARK: - Files
 
     @MainActor
+    private static func verifyMediaExport(_ check: @MainActor (Bool, String) -> Void) async {
+        let page = httpURL("https://www.youtube.com/watch?v=export")
+        let tracks: [[String: Any]] = [
+            ["format_id": "137", "ext": "mp4", "acodec": "none", "vcodec": "avc1", "height": 1080],
+            ["format_id": "140", "ext": "m4a", "acodec": "aac", "vcodec": "none", "language": "en", "abr": 320],
+            ["format_id": "141", "ext": "m4a", "acodec": "aac", "vcodec": "none", "language": "de", "abr": 96]
+        ]
+        let vtt = [["ext": "vtt"]]
+        let input: [String: Any] = ["formats": tracks, "subtitles": ["en": vtt, "../en": vtt, "all": vtt],
+                                    "automatic_captions": ["de": vtt, "ja": [["ext": "unconvertible"]]]]
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+        do {
+            let media = try MediaMetadataParser.parse(data: JSONSerialization.data(withJSONObject: input),
+                                                      requestedURL: page, platform: .youtube)
+            check(media.audioLanguages == ["de", "en"] && media.subtitleLanguages == ["de", "en"],
+                  "Export: only real, safely named audio and subtitle tracks are offered")
+            let cache = MediaMetadataCache()
+            cache.store(media, url: page, platform: .youtube, authContext: "export")
+            check(cache.lookup(url: page, platform: .youtube, authContext: "export")?.subtitleLanguages == ["de", "en"],
+                  "Export: cached metadata retains subtitle choices")
+            var options = MediaDownloadOptions()
+            options.audioLanguage = "de"
+            options.subtitleLanguage = "en"
+            options.saveCover = true
+            let combined = try MediaFormatSelector.select(metadata: media, options: options)
+            check(combined.formatExpression == "137+141", "Export: selected language wins over a higher-bitrate track")
+            options.audioLanguage = "fr"
+            check((try? MediaFormatSelector.select(metadata: media, options: options)) == nil,
+                  "Export: missing audio language fails without silently substituting another")
+            options.audioLanguage = "de"
+            options.subtitleLanguage = "all"
+            check((try? MediaFormatSelector.select(metadata: media, options: options)) == nil,
+                  "Export: subtitle wildcard cannot enter a download")
+            options.subtitleLanguage = "en"
+            options.mode = .audio
+            options.audioFormat = .wav
+            options.wavSampleRate = .hz48000
+            options.wavChannels = .stereo
+            let registry = ProviderRegistry(registerBuiltIns: false)
+            registry.register(provider: ProviderRegistry.mediaProvider, resolver: FakeMediaResolver { _ in media })
+            let vm = LinkDownloadViewModel(registry: registry, initialText: page.absoluteString, cookieStore: FakeCookieStore())
+            await vm.resolveCurrentLink()
+            try manager.createDirectory(at: root, withIntermediateDirectories: true)
+            let existingCover = root.appendingPathComponent(MediaFileNaming.safeBaseName(media.title) + ".cover.jpg")
+            try Data("keep".utf8).write(to: existingCover)
+            vm.destinationDirectory = root
+            vm.mediaOptions = options
+            guard let request = vm.buildDownloadRequests().first else { check(false, "Export: media card failed to enqueue"); return }
+            let job = DownloadJob(request: request)
+            let retry = DownloadRequest(job: job)
+            let transferID = request.metadata["mediaTransferID"]
+            check(request.destinationURL.lastPathComponent.contains("(2)") && (try? Data(contentsOf: existingCover)) == Data("keep".utf8),
+                  "Export: the media card reserves a common basename for the media and sidecars")
+            check(YTDLPDownloadEngine.options(from: retry.metadata) == options && transferID != nil
+                  && retry.metadata["mediaTransferID"] == transferID && vm.buildDownloadRequests().first?.metadata["mediaTransferID"] != transferID,
+                  "Export: separate requests get independent work folders and history retry preserves its folder")
+            let selected = try MediaFormatSelector.select(metadata: media, options: options)
+            check(selected.formatExpression == "141", "Export: audio-only downloads select the requested language")
+            check(YTDLPDownloadEngine.options(from: YTDLPDownloadEngine.metadataDictionary(options: options)) == options,
+                  "Export: queued and retried jobs preserve all export options")
+            check(YTDLPDownloadEngine.options(from: [:]) == MediaDownloadOptions(),
+                  "Export: older jobs retain their default options")
+            check(MediaFileFinalizer.uniqueDirectoryKey(url: page, options: options) !=
+                    MediaFileFinalizer.uniqueDirectoryKey(url: page, options: MediaDownloadOptions()),
+                  "Export: incompatible requests use separate partial downloads")
+            let tool = URL(fileURLWithPath: "/tmp/test-tool")
+            let args = YTDLPService.downloadArguments(url: page, selection: selected, options: options,
+                tools: MediaToolPaths(ytDlp: tool, ffmpeg: tool, ffprobe: tool, quickJS: nil),
+                proxyURL: "http://127.0.0.1:1", workingDirectory: root, cookieFile: nil)
+            check(args.contains("subtitle:captions.%(ext)s") && args.contains("thumbnail:cover.%(ext)s")
+                  && args.contains("ExtractAudio+ffmpeg_o:-rf64 auto -ar 48000 -ac 2"),
+                  "Export: yt-dlp receives stable sidecar names and typed FFmpeg settings")
+            let stream: [String: Any] = ["codec_type": "audio", "codec_name": "pcm_s16le", "channels": 2, "sample_rate": "48000"]
+            let probe = try MediaFileVerifier.parse(JSONSerialization.data(withJSONObject: ["streams": [stream], "format": ["format_name": "wav"]]))
+            try MediaFileVerifier.verify(probe, options: options, selection: selected, actualExtension: "wav")
+            options.wavChannels = .mono
+            check((try? MediaFileVerifier.verify(probe, options: options, selection: selected, actualExtension: "wav")) == nil,
+                  "Export: FFprobe detects a WAV channel count that differs from the selection")
+
+            let work = root.appendingPathComponent("working")
+            try manager.createDirectory(at: work, withIntermediateDirectories: true)
+            let source = work.appendingPathComponent("source.wav")
+            let cover = work.appendingPathComponent("cover.jpg")
+            let captions = work.appendingPathComponent("captions.en.srt")
+            try Data("file".utf8).write(to: source)
+            let validSRT = Data("1\n00:00:00,000 --> 00:00:00,400\nExample\n".utf8)
+            let jpeg = Data(base64Encoded: "/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYzLjI4LjEwMAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABMAAEBAAAAAAAAAAAAAAAAAAAABgEBAQAAAAAAAAAAAAAAAAAABgcQAQAAAAAAAAAAAAAAAAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAACAAIDASIAAhEAAxEA/9oADAMBAAIRAxEAPwCLAFF/f//Z")!
+            try validSRT.write(to: captions)
+            let destination = root.appendingPathComponent("result/Concert.wav")
+            let coverOut = destination.deletingPathExtension().appendingPathExtension("cover.jpg")
+            let captionsOut = destination.deletingPathExtension().appendingPathExtension("en.srt")
+            func publish() throws {
+                try MediaFileFinalizer.publishMedia(from: source, to: destination, in: work,
+                                                    options: options, allowOverwrite: false)
+            }
+            check((try? publish()) == nil && !manager.fileExists(atPath: captionsOut.path)
+                  && !manager.fileExists(atPath: destination.path), "Export: missing cover rolls back staged sidecars")
+            try jpeg.write(to: cover)
+            try Data("someone else's file".utf8).write(to: coverOut)
+            check((try? publish()) == nil && (try? Data(contentsOf: coverOut)) == Data("someone else's file".utf8)
+                  && !manager.fileExists(atPath: captionsOut.path), "Export: a conflicting sidecar remains intact")
+            try manager.removeItem(at: coverOut)
+            try manager.removeItem(at: cover)
+            try manager.createSymbolicLink(at: cover, withDestinationURL: captions)
+            check((try? publish()) == nil && !manager.fileExists(atPath: captionsOut.path),
+                  "Export: a symbolic link cannot be published as a sidecar")
+            try manager.removeItem(at: cover)
+            try jpeg.write(to: cover)
+            try Data("not a subtitle".utf8).write(to: captions)
+            check((try? publish()) == nil && !manager.fileExists(atPath: destination.path),
+                  "Export: malformed subtitle content fails before publishing the media")
+            try validSRT.write(to: captions)
+            try Data("not a JPEG".utf8).write(to: cover)
+            check((try? publish()) == nil && !manager.fileExists(atPath: captionsOut.path),
+                  "Export: malformed cover content rolls back the subtitle")
+            try jpeg.write(to: cover)
+            try publish()
+            let names = try manager.contentsOfDirectory(atPath: destination.deletingLastPathComponent().path).sorted()
+            check(names == ["Concert.cover.jpg", "Concert.en.srt", "Concert.wav"],
+                  "Export: retry publishes the primary file and both companions next to it")
+            options.wavChannels = .stereo
+            try await verifyOfflineMediaExport(in: root, jpeg: jpeg, options: options, selection: selected)
+            check(true, "Export: bundled yt-dlp and FFmpeg rendered JPEG, SRT and a 48 kHz stereo WAV using production arguments")
+        } catch { check(false, "Export failed: \(error)") }
+    }
+
+    @MainActor
+    private static func verifyOfflineMediaExport(
+        in root: URL, jpeg: Data, options: MediaDownloadOptions, selection: MediaFormatSelection
+    ) async throws {
+        let folder = URL(fileURLWithPath: "Vendor/Binaries", isDirectory: true)
+        let tools = MediaToolPaths(ytDlp: folder.appendingPathComponent("yt-dlp"), ffmpeg: folder.appendingPathComponent("ffmpeg"),
+                                   ffprobe: folder.appendingPathComponent("ffprobe"), quickJS: folder.appendingPathComponent("qjs"))
+        let source = root.appendingPathComponent("tone.m4a"), cover = root.appendingPathComponent("art.jpg")
+        let captions = root.appendingPathComponent("English.vtt"), info = root.appendingPathComponent("fixture.json")
+        let work = root.appendingPathComponent("transcoded", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        func run(_ executable: URL, _ args: [String]) async throws -> ProcessResult {
+            let result = try await ProcessRunner.shared.run(executableURL: executable, arguments: args, timeout: 60,
+                environment: ["HOME": root.path, "PATH": tools.helpersDirectory.path + ":/usr/bin:/bin"], terminateProcessTree: true)
+            guard result.exitCode == 0, !result.timedOut else { throw MediaError.downloadFailed(result.stderrText) }
+            return result
+        }
+        _ = try await run(tools.ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "sine=d=0.4", "-c:a", "aac", source.path])
+        try jpeg.write(to: cover)
+        try Data("WEBVTT\n\n00:00:00.000 --> 00:00:00.300\nHello\n".utf8).write(to: captions)
+        let page = httpURL("https://www.youtube.com/watch?v=export")
+        let format = ["format_id": selection.formatExpression, "url": source.absoluteString, "ext": "m4a",
+                      "acodec": "aac", "vcodec": "none", "language": "de"]
+        let json: [String: Any] = ["id": "export", "title": "Concert", "extractor": "Generic", "extractor_key": "Generic",
+                                    "webpage_url": page.absoluteString, "formats": [format], "thumbnail": cover.absoluteString,
+                                    "subtitles": ["en": [["ext": "vtt", "url": captions.absoluteString]]]]
+        try JSONSerialization.data(withJSONObject: json).write(to: info)
+        var args = YTDLPService.downloadArguments(url: page, selection: selection, options: options, tools: tools,
+                                                   proxyURL: "http://127.0.0.1:1", workingDirectory: work, cookieFile: nil)
+        // Only the offline fixture accepts local inputs. The child and FFmpeg have no network access.
+        args.removeLast(2)
+        args += ["--enable-file-urls", "--load-info-json", info.path]
+        let result = try await run(MediaNetworkSandbox.executableURL,
+                                   ["-p", "(version 1)(allow default)(deny network*)", tools.ytDlp.path] + args)
+        guard let reported = result.stdoutText.components(separatedBy: .newlines).compactMap(MediaOutputParser.parse(line:)).last else {
+            throw MediaError.outputMissing
+        }
+        let output = try MediaFileFinalizer.verifiedSourcePath(reported: reported.filePath, workingDirectory: work)
+        let probe = try await run(tools.ffprobe, ["-v", "error", "-protocol_whitelist", "file", "-show_streams", "-show_format", "-of", "json", output.path])
+        try MediaFileVerifier.verify(MediaFileVerifier.parse(probe.stdout), options: options, selection: selection, actualExtension: output.pathExtension)
+        let destination = root.appendingPathComponent("actual/Concert.wav")
+        try MediaFileFinalizer.publishMedia(from: output, to: destination, in: work, options: options, allowOverwrite: false)
+        let directory = destination.deletingLastPathComponent()
+        guard try Data(contentsOf: directory.appendingPathComponent("Concert.cover.jpg")) == jpeg,
+              try String(contentsOf: directory.appendingPathComponent("Concert.en.srt"), encoding: .utf8).contains("Hello") else {
+            throw MediaError.outputMissing
+        }
+    }
+
+    @MainActor
     private static func verifyFileHandling(_ check: @MainActor (Bool, String) -> Void) {
         let badName = MediaFileNaming.safeBaseName("  ../evil/name: test\u{0}  ")
         check(!badName.contains("/") && !badName.contains(":") && !badName.hasPrefix("."),
@@ -843,6 +1035,33 @@ struct Verify9A {
             cookieFile: nil
         )
 
+        var recording = YTDLPDownloadEngine.options(from: ["mediaLiveMinutes": "5"])
+        let liveArgs = YTDLPService.downloadArguments(
+            url: url, selection: selection, options: recording, tools: tools,
+            proxyURL: proxyURL, workingDirectory: workdir, cookieFile: nil, isLive: true
+        )
+        check(liveArgs.contains("ffmpeg_o:-t 300") && liveArgs.contains("--no-continue") &&
+              liveArgs.contains("ffmpeg") && !liveArgs.contains("native"),
+              "Live recording uses FFmpeg and the chosen duration")
+        var hlsMetadata = fixtures.landscape
+        for index in hlsMetadata.formats.indices {
+            hlsMetadata.formats[index].isHLS = true
+        }
+        if let hlsSelection = try? MediaFormatSelector.select(metadata: hlsMetadata, options: options) {
+            let hlsArgs = YTDLPService.downloadArguments(
+                url: url, selection: hlsSelection, options: recording, tools: tools,
+                proxyURL: proxyURL, workingDirectory: workdir, cookieFile: nil, isLive: true
+            )
+            check(hlsArgs.contains("ffmpeg_i:-live_start_index -2 -dts_delta_threshold 1") &&
+                  !liveArgs.contains(where: { $0.contains("live_start_index") }),
+                  "Only live HLS recordings start near the HLS edge and adjust timestamps")
+        } else {
+            check(false, "Live HLS fixture has a downloadable format")
+        }
+        recording.liveRecordingMinutes = Int.max
+        check(recording.boundedLiveMinutes == 30 && YTDLPDownloadEngine.options(from: ["mediaLiveMinutes": "-1"]).boundedLiveMinutes == 30,
+              "59b. Незнакомая длительность заменяется безопасным значением")
+
         check(args.contains("--ignore-config"), "60. Пользовательские конфиги yt-dlp отключены")
         check(args.contains("--no-config-locations"), "60a. Дополнительные конфиги запрещены")
         check(args.contains("--no-plugin-dirs"), "60b. Плагины запрещены")
@@ -1009,6 +1228,87 @@ struct Verify9A {
         } catch {
             check(false, "Проверка медиапрокси: \(error.localizedDescription)")
         }
+    }
+
+    @MainActor
+    private static func verifyCollections(_ check: @MainActor (Bool, String) -> Void) async {
+        let channel = URL(string: "https://www.youtube.com/@test")!
+        let page = URL(string: "https://www.pinterest.com/pin/123/")!
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DownDone-photos-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let rows: [[String: String]] = (1...51).map { i in
+                ["_type": "url", "title": "Item \(i)", "url": "https://www.youtube.com/watch?v=\(i)&tracking=test"]
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["title": "Channel", "entries": rows])
+            guard let first = try MediaCollection.parse(data: data, source: channel, start: 1) else {
+                throw MediaError.metadataInvalid
+            }
+            check(first.items.count == 50 && first.nextIndex == 51 && first.items.last?.pageURL.query == "v=50",
+                  "Collection pagination preserves page order and drops tracking")
+            check(MediaCollection.listingURL(for: channel).lastPathComponent == "videos", "Channel handle opens its videos")
+            let photo = MediaCollectionItem(pageURL: page, title: "Picture", photoIndex: 0)
+            let next = MediaCollection(title: "Channel", items: [first.items[0], photo], nextIndex: nil)
+            let registry = ProviderRegistry(registerBuiltIns: false)
+            registry.register(provider: ProviderRegistry.mediaProvider,
+                              resolver: MediaLinkResolver(service: CollectionPages(first: first, next: next)))
+            let vm = LinkDownloadViewModel(registry: registry, initialText: channel.absoluteString, cookieStore: FakeCookieStore())
+            await vm.resolveCurrentLink()
+            vm.selectedMediaIDs.removeAll()
+            check(!vm.canDownload && vm.buildDownloadRequests().isEmpty, "Empty collection selection cannot enqueue")
+            await vm.loadMoreMedia()
+            check(vm.mediaCollection?.items.count == 51 && vm.selectedMediaIDs == [photo.id],
+                  "Load more deduplicates overlap and preserves earlier selections")
+            vm.destinationDirectory = directory
+            guard let request = vm.buildDownloadRequests().first else { throw MediaError.metadataInvalid }
+            check(request.sourcePath == page.absoluteString && request.metadata["mediaPhotoIndex"] == "0",
+                  "Photo queue entry keeps the page and image index")
+            let html = """
+            <meta property='og:type' content='pinterestapp:pin'>
+            <meta content='https://www.pinterest.com/pin/123/' property='og:url'>
+            <meta property='og:title' content='Picture'>
+            <meta property='og:image' content='https://i.pinimg.com/sample?x=1&amp;y=2'>
+            """
+            let post = try PublicPhotoPost.parse(html: html, page: page)
+            check(post.images.count == 1 && post.images[0].query == "x=1&y=2", "Public photo HTML preserves URL query")
+            check((try? PublicPhotoPost.parse(html: html + "<meta property='og:video' content='video'>", page: page)) == nil,
+                  "Video preview cannot be queued as the photo")
+            let albumPage = URL(string: "https://www.tiktok.com/@owner/photo/123")!
+            let album = """
+            <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">
+            {"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":{"id":"123","desc":"Album",
+            "imagePost":{"images":[{"imageURL":{"urlList":["https://cdn.example/first.jpg"]}},
+            {"imageURL":{"urlList":["https://cdn.example/second.jpg"]}}]}}}}}}
+            </script>
+            """
+            let images = try PublicPhotoPost.parse(html: album, page: albumPage).images
+            check(images.map(\.lastPathComponent) == ["first.jpg", "second.jpg"], "Photo album keeps original slide order")
+            let instagramHTML = """
+            <meta name="medium" content="image"><meta property="og:type" content="article">
+            <meta name="twitter:title" content="Account • Instagram photo">
+            <meta property="og:url" content="https://www.instagram.com/owner/p/C/">
+            <meta property="og:image" content="https://scontent.cdninstagram.com/photo.jpg">
+            """
+            let instagram = URL(string: "https://www.instagram.com/p/C/")!
+            check((try PublicPhotoPost.parse(html: instagramHTML, page: instagram)).images.count == 1,
+                  "Instagram photo matches its author-qualified canonical URL")
+            check((try? PublicPhotoPost.parse(html: instagramHTML.replacingOccurrences(of: "Instagram photo", with: "Instagram video"), page: instagram)) == nil,
+                  "An article sharing a video poster is excluded")
+            let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jS1sAAAAASUVORK5CYII=")!
+            let job = DownloadJob(request: request)
+            let (saved, bytes) = try await PublicPhotoPost.download(page: page, index: 0, job: job) { url, _ in
+                url == page ? Data(html.utf8) : png
+            }
+            let savedBytes = try Data(contentsOf: saved)
+            check(saved.pathExtension == "png" && bytes == png.count && savedBytes == png,
+                  "Photo download finalizes recognized image bytes with their actual extension")
+            let second = try await PublicPhotoPost.download(page: page, index: 0, job: job) { url, _ in
+                url == page ? Data(html.utf8) : png
+            }
+            check(second.0 != saved, "Photo download preserves an existing file when extension changes")
+            check(!(try String(decoding: JSONEncoder().encode(job.persisted), as: UTF8.self)).contains("pinimg"),
+                  "Signed image URL is absent from saved history")
+        } catch { check(false, "Collection integration: \(error)") }
     }
 
     // MARK: - ViewModel
@@ -1497,5 +1797,16 @@ private final class FakeStorageAdapter: StorageBrowserAdapter {
 
     private enum TestError: Error {
         case transient
+    }
+}
+
+private struct CollectionPages: MediaMetadataProviding {
+    let first: MediaCollection
+    let next: MediaCollection
+
+    func metadata(for url: URL, platform: MediaPlatform) async throws -> MediaMetadata { throw MediaError.noMedia }
+
+    func analysis(for url: URL, platform: MediaPlatform, start: Int) async throws -> MediaAnalysis {
+        .collection(start == 1 ? first : next)
     }
 }

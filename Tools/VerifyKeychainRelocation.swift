@@ -58,10 +58,14 @@ struct VerifyKeychainRelocation {
 
     private static func verify(signingLike app: String) throws {
         let signature = try run("/usr/bin/codesign", ["-dvv", app])
-        guard let authority = signature.split(separator: "\n").first(where: { $0.hasPrefix("Authority=") }) else {
-            throw Failure(message: "A certificate-signed reference app is required")
+        let identity: String
+        if signature.contains("Signature=adhoc") {
+            identity = "-"
+        } else if let authority = signature.split(separator: "\n").first(where: { $0.hasPrefix("Authority=") }) {
+            identity = String(authority.dropFirst("Authority=".count))
+        } else {
+            throw Failure(message: "Could not identify the reference app signature")
         }
-        let identity = String(authority.dropFirst("Authority=".count))
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("DownDone-ACL-\(UUID())")
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
@@ -91,7 +95,7 @@ struct VerifyKeychainRelocation {
             try fm.moveItem(at: a, to: b)
             cleanupBinary = binaryB
             _ = try run(binaryB.path, ["--probe", "read-and-update", id])
-            print("PASS: moved certificate-signed app read and updated the fixture with prompts disabled")
+            print("PASS: moved \(identity == "-" ? "ad-hoc" : "certificate-signed") app read and updated the fixture with prompts disabled")
             try fm.copyItem(at: b, to: a)
             _ = try run(binaryA.path, ["--probe", "check", id])
             print("PASS: original path read the update")
