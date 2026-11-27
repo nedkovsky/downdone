@@ -14,6 +14,7 @@ DownDone brings these workflows into one SwiftUI application, with an English so
 - **Direct sharing:** send files and folders over encrypted WebRTC connections; recipients can receive them in a browser.
 - **Download browser:** resolve downloads in an isolated WebKit session.
 - **Desktop controls:** light and dark themes, a compact window, keyboard shortcuts, and sleep prevention during transfers.
+- **Local sharing:** discover devices on the local network and transfer files directly over an encrypted connection.
 
 ## Requirements
 

@@ -7,6 +7,7 @@ struct ConnectionsView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var shareManager: P2PShareSessionManager
     @EnvironmentObject private var torrentShareManager: TorrentShareSessionManager
+    @EnvironmentObject private var lanShareManager: LANShareManager
     @EnvironmentObject private var updater: AppUpdater
     @EnvironmentObject private var localization: LocalizationManager
 
@@ -16,6 +17,7 @@ struct ConnectionsView: View {
     @State private var renamingAccount: Account?
     @State private var reconnectingAccount: Account?
     @State private var renameDraft = ""
+    @State private var deviceNameDraft = ""
     @State private var showingActiveTransfersUpdateConfirm = false
 
     var body: some View {
@@ -24,6 +26,7 @@ struct ConnectionsView: View {
                 updatesCard
                 appearanceCard
                 languageCard
+                localNetworkCard
                 TorrentSettingsSection(isCompact: isCompact)
                 accountsCard
                 if let migrationWarning = accountManager.keychainMigrationWarning {
@@ -72,6 +75,54 @@ struct ConnectionsView: View {
         downloads.hasOngoingJobs
             || shareManager.activeSessionsCount > 0
             || torrentShareManager.activeSessionsCount > 0
+            || lanShareManager.activeTransfersCount > 0
+    }
+
+    private var localNetworkCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(L10n.t("Nearby Devices"), systemImage: "network")
+                .font(.headline)
+
+            Toggle(L10n.t("Receive files on the local network"), isOn: Binding(
+                get: { lanShareManager.receivingEnabled },
+                set: { lanShareManager.setReceivingEnabled($0) }
+            ))
+            .toggleStyle(.switch)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(L10n.t("Name of this device"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    TextField(L10n.t("Name of this device"), text: $deviceNameDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(saveLANDeviceName)
+
+                    Button(L10n.t("Save"), action: saveLANDeviceName)
+                        .disabled(proposedDeviceName.isEmpty || proposedDeviceName == lanShareManager.deviceName)
+                }
+            }
+
+            if let error = lanShareManager.discoveryError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .cardStyle()
+        .onAppear { deviceNameDraft = lanShareManager.deviceName }
+        .onChange(of: lanShareManager.deviceName) { _, name in deviceNameDraft = name }
+    }
+
+    private var proposedDeviceName: String {
+        deviceNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func saveLANDeviceName() {
+        guard !proposedDeviceName.isEmpty, proposedDeviceName != lanShareManager.deviceName else { return }
+        lanShareManager.setDeviceName(proposedDeviceName)
     }
 
     private var updatesCard: some View {

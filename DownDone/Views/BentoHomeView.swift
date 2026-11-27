@@ -899,7 +899,7 @@ private struct BentoActiveDownloadRow: View {
         return switch job.engineID {
         case .torrent: "arrow.down.doc"
         case .ytdlp: "play.rectangle"
-        case .p2pShare: "arrow.left.arrow.right"
+        case .p2pShare, .lanShare: "arrow.left.arrow.right"
         case .rclone, .cloudPublic: job.isDirectory ? "folder" : "cloud"
         default: "arrow.down"
         }

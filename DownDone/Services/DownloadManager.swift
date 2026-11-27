@@ -152,6 +152,7 @@ final class DownloadManager: ObservableObject {
     private let engines: [DownloadEngineKind: any DownloadEngine]
     private let sleepPreventer = SleepPreventer()
     private var runningTasks: [UUID: Task<Void, Never>] = [:]
+    private var lanCancellations: [UUID: @MainActor () async -> Void] = [:]
     private var cancellationRequested: Set<UUID> = []
     private var resumedFromPauseJobIDs: Set<UUID> = []
     private var lastHistorySave: Date = .distantPast
@@ -500,6 +501,10 @@ final class DownloadManager: ObservableObject {
 
         case .preparing, .downloading:
             cancellationRequested.insert(jobID)
+            if let cancelLAN = lanCancellations[jobID] {
+                await cancelLAN()
+                return
+            }
             if let task = runningTasks[jobID] {
                 task.cancel()
                 await task.value
@@ -580,7 +585,9 @@ final class DownloadManager: ObservableObject {
     /// Возвращает true, если завершённое задание можно скачать повторно.
     /// Одноразовые P2P-ссылки сгорают после завершения передачи.
     func canRedownload(_ job: DownloadJob) -> Bool {
-        guard job.status == .completed, job.engineID != .p2pShare else { return false }
+        guard job.status == .completed, job.engineID != .p2pShare, job.engineID != .lanShare else {
+            return false
+        }
         if job.engineID == .torrent {
             return torrentStore.hasSource(job.id)
         }
@@ -809,13 +816,57 @@ final class DownloadManager: ObservableObject {
 
     // MARK: - Execution
 
+    /// An accepted LAN socket is already live, so it uses a separate execution slot.
+    func beginLANReceive(
+        id: UUID, offer: LANOffer, directory: URL, cancel: @escaping @MainActor () async -> Void
+    ) {
+        var job = DownloadJob(
+            id: id, accountID: "", remoteName: "", providerID: .p2pShare, engineID: .lanShare,
+            sourcePath: "", name: offer.shareName, isDirectory: offer.isMultiFile,
+            destinationURL: directory.appendingPathComponent(offer.shareName, isDirectory: offer.isMultiFile),
+            expectedSize: Int64(offer.totalBytes), allowOverwrite: false
+        )
+        job.status = .preparing
+        job.startedAt = Date()
+        job.totalBytes = job.expectedSize
+        lanCancellations[id] = cancel
+        jobs.append(job)
+        persistHistory(force: true)
+        updateSleepAssertion()
+    }
+
+    func updateLANReceive(id: UUID, progress: DownloadEngineProgress) {
+        guard lanCancellations[id] != nil else { return }
+        applyProgress(progress, to: id)
+    }
+
+    func finishLANReceive(id: UUID, result: Result<URL, Error>) {
+        guard lanCancellations.removeValue(forKey: id) != nil else { return }
+        switch result {
+        case .success(let url):
+            updateJob(id) {
+                $0.name = url.lastPathComponent
+                $0.destinationURL = url
+            }
+            finishJob(id, status: .completed)
+        case .failure(let error):
+            if error is CancellationError || cancellationRequested.contains(id) {
+                finishJob(id, status: .cancelled)
+            } else {
+                finishJob(id, status: .failed, errorMessage: error.localizedDescription)
+            }
+        }
+    }
+
     private func startNextIfNeeded() {
         // Слоты разделены по категориям: обычные загрузки не ждут торрент
         // и наоборот. Приостановленный торрент слот не занимает.
         // Загрузки .rclone одного аккаунта сериализуются (B-1), чтобы
         // минимизировать конкурентную ротацию OAuth refresh-токенов;
         // разные аккаунты и браузер остаются параллельными.
-        let normalActive = jobs.filter { $0.status.isActive && $0.engineID != .torrent }.count
+        let normalActive = jobs.filter {
+            $0.status.isActive && $0.engineID != .torrent && $0.engineID != .lanShare
+        }.count
         let torrentActive = jobs.filter { $0.status.isActive && $0.engineID == .torrent }.count
         var normalSlots = maxConcurrentDownloads - normalActive
         var torrentSlots = maxConcurrentTorrentDownloads - torrentActive

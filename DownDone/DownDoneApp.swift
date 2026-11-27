@@ -13,6 +13,7 @@ struct DownDoneApp: App {
                 .environmentObject(appModel.accountManager)
                 .environmentObject(appModel.downloads)
                 .environmentObject(appModel.shareManager)
+                .environmentObject(appModel.lanShareManager)
                 .environmentObject(appModel.torrentShareManager)
                 .environmentObject(updater)
                 .environmentObject(localization)

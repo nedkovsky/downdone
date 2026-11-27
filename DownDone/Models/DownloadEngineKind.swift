@@ -9,6 +9,7 @@ enum DownloadEngineKind: String, Codable, Hashable, Sendable, CaseIterable {
     case ytdlp
     case torrent
     case p2pShare
+    case lanShare
 
     var title: String {
         switch self {
@@ -20,6 +21,7 @@ enum DownloadEngineKind: String, Codable, Hashable, Sendable, CaseIterable {
         case .ytdlp: L10n.t("Video & audio (yt-dlp)")
         case .torrent: "BitTorrent (aria2)"
         case .p2pShare: L10n.t("Direct P2P Transfer")
+        case .lanShare: L10n.t("LAN")
         }
     }
 }

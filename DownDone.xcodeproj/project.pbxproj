@@ -146,6 +146,10 @@
 		BC00000000000000000000BC /* OpenSSL.framework in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000010 /* OpenSSL.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		BC00000000000000000000BE /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BE /* AppIcon.icns */; };
 		BC00000000000000000000BF /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BF /* Localizable.xcstrings */; };
+		BC00000000000000000D0001 /* LANWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0001 /* LANWire.swift */; };
+		BC00000000000000000D0002 /* LANStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0002 /* LANStaging.swift */; };
+		BC00000000000000000D0003 /* LANTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0003 /* LANTransfer.swift */; };
+		BC00000000000000000D0004 /* LANShareManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0004 /* LANShareManager.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -288,6 +292,11 @@
 		FB00000000000000000000BE /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		FB00000000000000000000BF /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		VB0000000000000000000010 /* OpenSSL.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; path = OpenSSL.framework; sourceTree = "<group>"; };
+		FB00000000000000000D0001 /* LANWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANWire.swift; sourceTree = "<group>"; };
+		FB00000000000000000D0002 /* LANStaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANStaging.swift; sourceTree = "<group>"; };
+		FB00000000000000000D0003 /* LANTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANTransfer.swift; sourceTree = "<group>"; };
+		FB00000000000000000D0004 /* LANShareManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANShareManager.swift; sourceTree = "<group>"; };
+		FB00000000000000000D0005 /* Verify11LAN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tools/Verify11LAN.swift; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -307,6 +316,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000006 /* DownDone */,
+				FB00000000000000000D0005 /* Verify11LAN.swift */,
 				AA0000000000000000000005 /* Products */,
 				AA000000000000000000000D /* Vendor */,
 			);
@@ -495,6 +505,10 @@
 				FB00000000000000000000B7 /* P2PShareSessionManager.swift */,
 				FB00000000000000000000B8 /* P2PShareLinkResolver.swift */,
 				FB00000000000000000000B9 /* P2PDownloadEngine.swift */,
+				FB00000000000000000D0001 /* LANWire.swift */,
+				FB00000000000000000D0002 /* LANStaging.swift */,
+				FB00000000000000000D0003 /* LANTransfer.swift */,
+				FB00000000000000000D0004 /* LANShareManager.swift */,
 				AA000000000000000000000C /* Platform */,
 			);
 			path = Services;
@@ -795,6 +809,10 @@
 				BC00000000000000000000B7 /* P2PShareSessionManager.swift in Sources */,
 				BC00000000000000000000B8 /* P2PShareLinkResolver.swift in Sources */,
 				BC00000000000000000000B9 /* P2PDownloadEngine.swift in Sources */,
+				BC00000000000000000D0001 /* LANWire.swift in Sources */,
+				BC00000000000000000D0002 /* LANStaging.swift in Sources */,
+				BC00000000000000000D0003 /* LANTransfer.swift in Sources */,
+				BC00000000000000000D0004 /* LANShareManager.swift in Sources */,
 				BC00000000000000000000BA /* ShareView.swift in Sources */,
 				BC00000000000000000000C3 /* BentoNavigation.swift in Sources */,
 				BC00000000000000000000C4 /* BentoTheme.swift in Sources */,

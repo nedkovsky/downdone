@@ -203,6 +203,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     var isRetryable: Bool {
         guard status.isProblem else { return false }
         if engineID == .webkit { return false }
+        if engineID == .lanShare { return false }
         if engineID == .torrent, torrent == nil { return false }
         if engineID == .p2pShare, transientSourceURL == nil { return false }
         if metadata["browserDownload"] == "true", transientSourceURL == nil { return false }
@@ -258,6 +259,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     }
 
     var accountDisplayName: String {
+        if engineID == .lanShare { return L10n.t("LAN") }
         if isPublic { return L10n.t("Public link") }
         if providerID == .p2pShare { return L10n.t("Direct P2P Transfer") }
         if providerID == .torrent { return "BitTorrent" }

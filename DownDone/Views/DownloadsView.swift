@@ -279,7 +279,9 @@ private struct ActiveDownloadCard: View {
 
                 Spacer(minLength: 12)
 
-                if job.engineID == .p2pShare, let route = job.p2pRoute {
+                if job.engineID == .lanShare {
+                    P2PRouteBadge(route: .lan)
+                } else if job.engineID == .p2pShare, let route = job.p2pRoute {
                     P2PRouteBadge(route: route)
                 }
 
@@ -586,7 +588,7 @@ private struct AttentionDownloadCard: View {
 
                 Spacer(minLength: 12)
 
-                if job.destinationExists {
+                if job.engineID != .lanShare, job.destinationExists {
                     Button(L10n.t("Show in Finder")) {
                         NSWorkspace.shared.activateFileViewerSelecting([job.destinationURL])
                     }
@@ -667,6 +669,10 @@ private struct HistoryDownloadCard: View {
                             .truncationMode(.middle)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
+                        if job.engineID == .lanShare {
+                            P2PRouteBadge(route: .lan)
+                        }
+
                         Circle()
                             .fill(color(for: job.status))
                             .frame(width: 8, height: 8)
@@ -699,14 +705,16 @@ private struct HistoryDownloadCard: View {
             }
 
             HStack(spacing: 8) {
-                Button {
-                    openInFinder(job.destinationURL, isDirectory: job.isDirectory)
-                } label: {
-                    Label(L10n.t("In Finder"), systemImage: "folder")
+                if job.engineID != .lanShare || job.status == .completed {
+                    Button {
+                        openInFinder(job.destinationURL, isDirectory: job.isDirectory)
+                    } label: {
+                        Label(L10n.t("In Finder"), systemImage: "folder")
+                    }
+                    .controlSize(.small)
+                    .disabled(!job.destinationExists)
+                    .help(job.destinationExists ? L10n.t("Show in Finder") : L10n.t("File no longer exists at this path"))
                 }
-                .controlSize(.small)
-                .disabled(!job.destinationExists)
-                .help(job.destinationExists ? L10n.t("Show in Finder") : L10n.t("File no longer exists at this path"))
 
                 if downloads.canRedownload(job) {
                     Button {
@@ -747,7 +755,7 @@ private struct HistoryDownloadCard: View {
     }
 
     private var subtitle: String {
-        var parts: [String] = [job.accountDisplayName]
+        var parts: [String] = job.engineID == .lanShare ? [] : [job.accountDisplayName]
 
         if let size = DownloadFormatter.bytes(job.displayTotalBytes) {
             parts.append(size)

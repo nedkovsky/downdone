@@ -29,6 +29,10 @@ struct ContentView: View {
                 headerBar(isMini: isMini)
                     .zIndex(1)
 
+                if !appModel.showingLinkSheet {
+                    LANIncomingBannerHost()
+                }
+
                 Group {
                     if appModel.activeRoute == .home {
                         BentoHomeView(isMini: isMini)
@@ -62,6 +66,12 @@ struct ContentView: View {
             await appModel.start()
             updater.start()
         }
+        .onChange(of: appModel.activeRoute, initial: true) { _, route in
+            appModel.lanShareManager.setSharingVisible(route == .share)
+        }
+        .onDisappear {
+            appModel.lanShareManager.setSharingVisible(false)
+        }
         .onOpenURL { url in
             NSApp.activate(ignoringOtherApps: true)
             hostWindow?.deminiaturize(nil)
@@ -88,18 +98,22 @@ struct ContentView: View {
             downloads.cancelAllImmediately()
             appModel.shareManager.shutdownAll()
             appModel.torrentShareManager.shutdownAll()
+            appModel.lanShareManager.shutdown()
         }
         .sheet(isPresented: $appModel.showingLinkSheet) {
-            LinkDownloadSheet(
-                registry: appModel.registry,
-                initialURLString: appModel.linkSheetSeedText,
-                initialTorrentURL: appModel.linkSheetSeedFileURL
-            )
-            .id("\(appModel.linkSheetRevision.uuidString)-\(localization.effectiveLanguageCode)")
-            .environmentObject(appModel)
-            .environmentObject(downloads)
-            .environmentObject(localization)
-            .environment(\.locale, localization.locale)
+            VStack(spacing: 0) {
+                LANIncomingBannerHost()
+                LinkDownloadSheet(
+                    registry: appModel.registry,
+                    initialURLString: appModel.linkSheetSeedText,
+                    initialTorrentURL: appModel.linkSheetSeedFileURL
+                )
+                .id("\(appModel.linkSheetRevision.uuidString)-\(localization.effectiveLanguageCode)")
+                .environmentObject(appModel)
+                .environmentObject(downloads)
+                .environmentObject(localization)
+                .environment(\.locale, localization.locale)
+            }
         }
     }
 
@@ -292,6 +306,173 @@ struct ContentView: View {
             AddStorageView()
         case .settings:
             ConnectionsView(isCompact: isMini)
+        }
+    }
+}
+
+private struct LANIncomingBannerHost: View {
+    @EnvironmentObject private var lanShareManager: LANShareManager
+
+    var body: some View {
+        let waiting = lanShareManager.acceptedWaitingTransfers
+        if lanShareManager.incoming != nil || !waiting.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                if let request = lanShareManager.incoming {
+                    LANIncomingBanner(
+                        request: request,
+                        onAccept: { destination in lanShareManager.accept(request.id, destination: destination) },
+                        onDecline: { lanShareManager.decline(request.id) }
+                    )
+                    .id(request.id)
+                }
+
+                if !waiting.isEmpty {
+                    waitingStrip(waiting)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func waitingStrip(_ transfers: [LANTransferItem]) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 16) {
+                ForEach(transfers) { transfer in
+                    if let code = transfer.code {
+                        HStack(spacing: 6) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(L10n.t("Waiting for confirmation…"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                HStack {
+                                    Text(transfer.peerName)
+                                        .lineLimit(1)
+                                    Text(L10n.f("Verification code: %@", code))
+                                        .monospacedDigit()
+                                        .fixedSize()
+                                        .help(L10n.t("Tell the sender this code in person or over a trusted channel."))
+                                }
+                                .font(.callout.weight(.medium))
+                            }
+                            .frame(maxWidth: 230, alignment: .leading)
+
+                            Button {
+                                lanShareManager.cancel(transfer.id)
+                            } label: {
+                                Image(systemName: "xmark.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .help(L10n.t("Cancel"))
+                            .accessibilityLabel(L10n.t("Cancel"))
+                        }
+                    }
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .frame(height: 40)
+        .padding(.horizontal, 12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+    }
+}
+
+private struct LANIncomingBanner: View {
+    let request: LANIncomingRequest
+    let onAccept: (URL) -> Void
+    let onDecline: () -> Void
+
+    @State private var destination = LinkDownloadViewModel.defaultDestination
+    @State private var showingFolderPicker = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: request.offer.os == "macos" ? "laptopcomputer" : "desktopcomputer")
+                    .font(.title2)
+                    .foregroundStyle(.green)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.f("Accept files from %@?", request.offer.senderName))
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(request.offer.shareName)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    HStack(spacing: 5) {
+                        Text(L10n.plural("%lld files", count: request.offer.fileCount, defaultOne: "%lld file", defaultOther: "%lld files"))
+                        Text("·")
+                        Text(FileSizeFormatter.string(for: Int64(clamping: request.offer.totalBytes)))
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 0)
+                P2PRouteBadge(route: .lan)
+            }
+
+            if !request.offer.preview.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(request.offer.preview.enumerated()), id: \.offset) { _, path in
+                            Text(path)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                .frame(height: min(3, CGFloat(request.offer.preview.count)) * 15)
+            }
+
+            Text(L10n.f("Verification code: %@", request.code))
+                .font(.callout.weight(.semibold))
+                .monospacedDigit()
+            Text(L10n.t("Tell the sender this code in person or over a trusted channel."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Label(destination.path, systemImage: "folder")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(destination.path)
+                Spacer(minLength: 0)
+                Button(L10n.t("Choose Download Folder")) { showingFolderPicker = true }
+            }
+
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let seconds = max(0, Int(ceil(request.expiresAt.timeIntervalSince(context.date))))
+                HStack(spacing: 8) {
+                    Text(L10n.f("Request expires in %lld s", seconds))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer(minLength: 0)
+                    Button(L10n.t("Decline"), action: onDecline)
+                    Button(L10n.t("Accept")) { onAccept(destination) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(seconds == 0)
+                }
+            }
+        }
+        .controlSize(.small)
+        .cardStyle()
+        .fileImporter(isPresented: $showingFolderPicker, allowedContentTypes: [.folder]) { result in
+            if case let .success(folder) = result {
+                destination = folder
+            }
         }
     }
 }

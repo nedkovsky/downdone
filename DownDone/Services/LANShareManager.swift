@@ -1,0 +1,732 @@
+import Combine
+import Darwin
+import Foundation
+import Network
+
+struct LANPeer: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let os: String
+    fileprivate let endpoint: NWEndpoint
+}
+
+struct LANIncomingRequest: Identifiable, Sendable {
+    let id: UUID
+    let offer: LANOffer
+    let code: String
+    let expiresAt: Date
+}
+
+struct LANTransferItem: Identifiable, Sendable {
+    enum State: Sendable {
+        case preparing, waiting, transferring, completed, declined, cancelled, failed
+    }
+
+    let id: UUID
+    var name: String
+    let peerName: String
+    let isIncoming: Bool
+    var state: State
+    var code: String?
+    var requiresCodeConfirmation = false
+    var bytes: UInt64 = 0
+    var totalBytes: UInt64 = 0
+    var bytesPerSecond: Double = 0
+    var error: String?
+    var deliveredURL: URL?
+}
+
+@MainActor
+final class LANShareManager: ObservableObject {
+    private static let serviceType = "_downdone._tcp"
+    private static let serviceDomain = "local."
+    private static let idKey = "DownDone.lan.deviceID"
+    private static let nameKey = "DownDone.lan.deviceName"
+    private static let receivingKey = "DownDone.lan.receivingEnabled"
+    private static let connectionTimeout: Duration = .seconds(20)
+    private static let peerDecisionTimeout: Duration = .seconds(75)
+
+    @Published private(set) var receivingEnabled: Bool
+    @Published private(set) var deviceName: String
+    @Published private(set) var peers: [LANPeer] = []
+    @Published private(set) var incoming: LANIncomingRequest?
+    @Published private(set) var transfers: [LANTransferItem] = []
+    @Published private(set) var discoveryError: String?
+
+    var onAccepted: (@MainActor (UUID, LANOffer, URL) -> Void)?
+    var onProgress: (@MainActor (UUID, DownloadEngineProgress) -> Void)?
+    var onFinished: (@MainActor (UUID, Result<URL, Error>) -> Void)?
+
+    var activeTransfersCount: Int {
+        transfers.filter {
+            switch $0.state {
+            case .preparing, .waiting, .transferring: true
+            case .completed, .declined, .cancelled, .failed: false
+            }
+        }.count
+    }
+
+    var acceptedWaitingTransfers: [LANTransferItem] {
+        transfers.filter { $0.state == .waiting && operations[$0.id]?.accepted == true }
+    }
+
+    private let defaults: UserDefaults
+    private let deviceID: String
+    private let clock = ContinuousClock()
+    private let sleepPreventer = SleepPreventer()
+    private var shareVisible = false
+    private var stopped = false
+    private var browser: NWBrowser?
+    private var browserID: UUID?
+    private var listener: NWListener?
+    private var listenerID: UUID?
+    private var browserError: String?
+    private var listenerError: String?
+    private var actionError: String?
+    private var operations: [UUID: Operation] = [:]
+    private var addressAttempts = AttemptLimiter<Data>()
+    private var deviceAttempts = AttemptLimiter<String>()
+
+    private final class Operation {
+        let isIncoming: Bool
+        let address: Data?
+        var peerID: String?
+        var accepted = false
+        var isTransferring = false
+        var connection: LANConnection?
+        var task: Task<Void, Never>?
+        var timeout: Task<Void, Never>?
+        var confirmation: CheckedContinuation<Bool, Error>?
+        var approval: CheckedContinuation<URL?, Error>?
+        var interruption: Error?
+        var progressSample: (instant: ContinuousClock.Instant, bytes: UInt64)?
+
+        init(isIncoming: Bool, address: Data? = nil, peerID: String? = nil) {
+            self.isIncoming = isIncoming
+            self.address = address
+            self.peerID = peerID
+        }
+    }
+
+    private struct AttemptLimiter<Key: Hashable> {
+        private var recent: [Key: [ContinuousClock.Instant]] = [:]
+
+        mutating func admit(_ key: Key, now: ContinuousClock.Instant) -> Bool {
+            let cutoff = now.advanced(by: .seconds(-60))
+            recent = recent.compactMapValues { timestamps in
+                let remaining = timestamps.filter { $0 > cutoff }
+                return remaining.isEmpty ? nil : remaining
+            }
+            let attempts = recent[key] ?? []
+            guard attempts.count < 4, recent[key] != nil || recent.count < 128 else { return false }
+            recent[key] = attempts + [now]
+            return true
+        }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let value = defaults.string(forKey: Self.idKey), let id = UUID(uuidString: value) {
+            deviceID = id.uuidString.lowercased()
+        } else {
+            deviceID = UUID().uuidString.lowercased()
+            defaults.set(deviceID, forKey: Self.idKey)
+        }
+        deviceName = defaults.string(forKey: Self.nameKey).flatMap(Self.validName)
+            ?? Host.current().localizedName.flatMap(Self.validName)
+            ?? L10n.t("This device")
+        receivingEnabled = defaults.bool(forKey: Self.receivingKey)
+    }
+
+    func start() {
+        refreshDiscovery()
+    }
+
+    func setSharingVisible(_ visible: Bool) {
+        shareVisible = visible
+        if !visible { setActionError(nil) }
+        refreshDiscovery()
+    }
+
+    func setReceivingEnabled(_ enabled: Bool) {
+        receivingEnabled = enabled
+        defaults.set(enabled, forKey: Self.receivingKey)
+        setActionError(nil)
+        if !enabled {
+            stopListener()
+            for (id, operation) in operations where operation.isIncoming {
+                interrupt(id, with: CancellationError())
+            }
+        }
+        refreshDiscovery()
+    }
+
+    func setDeviceName(_ rawName: String) {
+        guard let name = Self.validName(rawName) else {
+            setActionError(L10n.t("Enter a shorter device name without control characters."))
+            return
+        }
+        setActionError(nil)
+        guard name != deviceName else { return }
+        deviceName = name
+        defaults.set(name, forKey: Self.nameKey)
+        if let listener { listener.service = advertisedService }
+        refreshDiscovery()
+    }
+
+    func shutdown() {
+        stopped = true
+        stopBrowser()
+        stopListener()
+        for id in Array(operations.keys) {
+            interrupt(id, with: CancellationError())
+        }
+        sleepPreventer.release()
+    }
+
+    func send(_ urls: [URL], to peer: LANPeer) {
+        guard !stopped, !urls.isEmpty, let currentPeer = peers.first(where: { $0.id == peer.id }) else { return }
+        guard operations.values.filter({ !$0.isIncoming }).count < 2,
+              !operations.values.contains(where: { !$0.isIncoming && $0.peerID == peer.id }) else {
+            setActionError(L10n.t("Too many local transfers are active."))
+            return
+        }
+        setActionError(nil)
+
+        let id = UUID()
+        let operation = Operation(isIncoming: false, peerID: peer.id)
+        operations[id] = operation
+        let initialName = urls.count == 1 ? urls[0].lastPathComponent : L10n.t("Local transfer")
+        insertTransfer(LANTransferItem(
+            id: id, name: initialName, peerName: currentPeer.name, isIncoming: false, state: .preparing
+        ))
+        let identity = LANIdentity(id: deviceID, name: deviceName, os: "macos")
+
+        operation.task = Task { [weak self] in
+            guard let self else { return }
+            let preparation = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try P2PFileManifestBuilder.buildForLAN(from: urls)
+            }
+            do {
+                let prepared = try await withTaskCancellationHandler {
+                    try await preparation.value
+                } onCancel: {
+                    preparation.cancel()
+                }
+                try Task.checkCancellation()
+                self.updateTransfer(id) {
+                    $0.name = prepared.manifest.shareName
+                    $0.totalBytes = prepared.manifest.totalSize
+                }
+                self.armTimeout(id, after: Self.connectionTimeout)
+                let socket = try await self.connect(to: currentPeer.endpoint, operation: operation)
+                try await LANTransfer.send(
+                    over: socket, prepared: prepared, identity: identity,
+                    confirmation: { [weak self] code in
+                        guard let self else { throw CancellationError() }
+                        return try await self.requestConfirmation(id, code: code)
+                    },
+                    progress: { [weak self] bytes, total in await self?.recordProgress(id, bytes: bytes, total: total) }
+                )
+                self.finish(id, deliveredURL: nil, error: nil)
+            } catch {
+                self.finish(id, deliveredURL: nil, error: error)
+            }
+        }
+    }
+
+    func confirm(_ id: UUID, code: String) -> Bool {
+        guard code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }),
+              let operation = operations[id], let confirmation = operation.confirmation,
+              let expectedCode = transfers.first(where: { $0.id == id })?.code else { return false }
+        operation.confirmation = nil
+        let matches = code == expectedCode
+        updateTransfer(id) { $0.requiresCodeConfirmation = false }
+        armTimeout(id, after: Self.peerDecisionTimeout)
+        confirmation.resume(returning: matches)
+        return matches
+    }
+
+    func accept(_ id: UUID, destination: URL) {
+        guard destination.isFileURL, let request = incoming, request.id == id,
+              let operation = operations[id], let approval = operation.approval else { return }
+        operation.approval = nil
+        operation.accepted = true
+        incoming = nil
+        armTimeout(id, after: Self.peerDecisionTimeout)
+        onAccepted?(id, request.offer, destination)
+        approval.resume(returning: destination)
+    }
+
+    func decline(_ id: UUID) {
+        guard incoming?.id == id, let operation = operations[id], let approval = operation.approval else { return }
+        operation.approval = nil
+        incoming = nil
+        armTimeout(id, after: Self.connectionTimeout)
+        approval.resume(returning: nil)
+    }
+
+    func cancel(_ id: UUID) {
+        interrupt(id, with: CancellationError())
+    }
+
+    func cancelAndWait(_ id: UUID) async {
+        let task = operations[id]?.task
+        cancel(id)
+        await task?.value
+    }
+
+    func remove(_ id: UUID) {
+        guard operations[id] == nil else { return }
+        transfers.removeAll { $0.id == id }
+    }
+
+    private static func tcpParameters() -> NWParameters {
+        let parameters = NWParameters.tcp
+        parameters.preferNoProxies = true
+        parameters.prohibitedInterfaceTypes = [.cellular]
+        return parameters
+    }
+
+    private func connect(to endpoint: NWEndpoint, operation: Operation) async throws -> LANConnection {
+        try Task.checkCancellation()
+        let rawConnection = NWConnection(to: endpoint, using: Self.tcpParameters())
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            rawConnection.stateUpdateHandler = { [weak rawConnection] state in
+                guard let rawConnection, rawConnection.stateUpdateHandler != nil else { return }
+                switch state {
+                case .ready:
+                    rawConnection.stateUpdateHandler = nil
+                    if Self.isSameSubnet(rawConnection.currentPath) {
+                        continuation.resume()
+                    } else {
+                        continuation.resume(throwing: LANError.disconnected)
+                    }
+                case .failed(let error):
+                    rawConnection.stateUpdateHandler = nil
+                    continuation.resume(throwing: error)
+                case .cancelled:
+                    rawConnection.stateUpdateHandler = nil
+                    continuation.resume(throwing: LANError.disconnected)
+                default:
+                    break
+                }
+            }
+            operation.connection = LANConnection(rawConnection)
+        }
+        try Task.checkCancellation()
+        guard let connection = operation.connection else { throw LANError.disconnected }
+        return connection
+    }
+
+    // A TXT/SRV record can be forged. Check the actual route before sending a handshake or offer.
+    private nonisolated static func isSameSubnet(_ path: NWPath?) -> Bool {
+        guard let path, let localEndpoint = path.localEndpoint, let remoteEndpoint = path.remoteEndpoint,
+              let local = sourceAddress(localEndpoint), let remote = sourceAddress(remoteEndpoint),
+              local.count == remote.count else { return false }
+        let interfaces = Set(path.availableInterfaces.map(\.name))
+        let family = local.count == 4 ? AF_INET : AF_INET6
+        var addresses: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addresses) == 0, let addresses else { return false }
+        defer { freeifaddrs(addresses) }
+        for entry in sequence(first: addresses, next: { $0.pointee.ifa_next }) {
+            let interface = entry.pointee
+            guard interface.ifa_flags & UInt32(IFF_UP) != 0,
+                  interface.ifa_flags & UInt32(IFF_POINTOPOINT) == 0,
+                  let name = interface.ifa_name,
+                  interfaces.isEmpty || interfaces.contains(String(cString: name)),
+                  let address = interface.ifa_addr, Int32(address.pointee.sa_family) == family,
+                  let mask = interface.ifa_netmask,
+                  ipBytes(address, family: family) == local else { continue }
+            let maskBytes = ipBytes(mask, family: family)
+            if maskBytes.contains(where: { $0 != 0 }),
+               zip(zip(local, remote), maskBytes).allSatisfy({ pair, byte in (pair.0 ^ pair.1) & byte == 0 }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func ipBytes(_ address: UnsafePointer<sockaddr>, family: Int32) -> Data {
+        let offset: Int
+        let count: Int
+        if family == AF_INET {
+            offset = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr) ?? 4
+            count = 4
+        } else {
+            offset = MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr) ?? 8
+            count = 16
+        }
+        let bytes = UnsafeRawBufferPointer(start: address, count: Int(address.pointee.sa_len))
+        // A Darwin netmask sockaddr can omit trailing zero bytes.
+        let addressBytes = bytes.dropFirst(offset).prefix(count)
+        var result = Data(addressBytes)
+        result.append(Data(repeating: 0, count: count - addressBytes.count))
+        // Darwin embeds the interface index in bytes 2–3 of a scoped IPv6 link-local address.
+        if family == AF_INET6, result[0] == 0xfe, result[1] & 0xc0 == 0x80 {
+            result[2] = 0
+            result[3] = 0
+        }
+        return result
+    }
+
+    private var advertisedService: NWListener.Service {
+        NWListener.Service(
+            name: "DownDone-\(deviceID)", type: Self.serviceType, domain: Self.serviceDomain,
+            txtRecord: NWTXTRecord(["v": "1", "id": deviceID, "name": deviceName, "os": "macos"])
+        )
+    }
+
+    private func refreshDiscovery() {
+        guard !stopped else { return }
+        if shareVisible || receivingEnabled {
+            if browser == nil { startBrowser() }
+        } else {
+            stopBrowser()
+        }
+        if receivingEnabled, listener == nil { startListener() }
+    }
+
+    private func startBrowser() {
+        let browser = NWBrowser(
+            for: .bonjourWithTXTRecord(type: Self.serviceType, domain: Self.serviceDomain),
+            using: Self.tcpParameters()
+        )
+        let id = UUID()
+        browserID = id
+        self.browser = browser
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.browserID == id else { return }
+                self.updatePeers(results)
+            }
+        }
+        browser.stateUpdateHandler = { [weak self] state in
+            MainActor.assumeIsolated {
+                guard let self, self.browserID == id else { return }
+                switch state {
+                case .ready:
+                    self.browserError = nil
+                case .waiting, .failed:
+                    self.peers = []
+                    self.browserError = L10n.t("Local network discovery is unavailable.")
+                    if case .failed = state {
+                        self.browser = nil
+                        self.browserID = nil
+                    }
+                default:
+                    return
+                }
+                self.refreshError()
+            }
+        }
+        browser.start(queue: .main)
+    }
+
+    private func stopBrowser() {
+        browserID = nil
+        browser?.cancel()
+        browser = nil
+        peers = []
+        browserError = nil
+        refreshError()
+    }
+
+    private func startListener() {
+        do {
+            let parameters = Self.tcpParameters()
+            parameters.acceptLocalOnly = true
+            let listener = try NWListener(using: parameters)
+            let id = UUID()
+            listenerID = id
+            self.listener = listener
+            listener.service = advertisedService
+            listener.newConnectionHandler = { [weak self] connection in
+                MainActor.assumeIsolated {
+                    guard let self, self.listenerID == id else {
+                        connection.forceCancel()
+                        return
+                    }
+                    self.beginReceiving(connection)
+                }
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                MainActor.assumeIsolated {
+                    guard let self, self.listenerID == id else { return }
+                    switch state {
+                    case .ready:
+                        self.listenerError = nil
+                    case .waiting, .failed:
+                        self.listenerError = L10n.t("Local network receiving is unavailable.")
+                        if case .failed = state {
+                            self.listener = nil
+                            self.listenerID = nil
+                        }
+                    default:
+                        return
+                    }
+                    self.refreshError()
+                }
+            }
+            listener.start(queue: .main)
+        } catch {
+            listenerError = L10n.t("Local network receiving is unavailable.")
+            refreshError()
+        }
+    }
+
+    private func stopListener() {
+        listenerID = nil
+        listener?.cancel()
+        listener = nil
+        listenerError = nil
+        refreshError()
+    }
+
+    private func updatePeers(_ results: Set<NWBrowser.Result>) {
+        var unique: [String: LANPeer] = [:]
+        for result in results {
+            guard unique.count < 128, case .bonjour(let txt) = result.metadata, txt["v"] == "1",
+                  let advertisedID = txt["id"], let id = LANIdentity.normalizedID(advertisedID), id != deviceID,
+                  let name = txt["name"].flatMap(Self.validName),
+                  let os = txt["os"], os == "macos" || os == "windows" else { continue }
+            let peer = LANPeer(id: id, name: name, os: os, endpoint: result.endpoint)
+            if let previous = unique[id], previous.endpoint.debugDescription <= peer.endpoint.debugDescription {
+                continue
+            }
+            unique[id] = peer
+        }
+        let sorted = unique.values.sorted { left, right in
+            let order = left.name.localizedStandardCompare(right.name)
+            return order == .orderedSame ? left.id < right.id : order == .orderedAscending
+        }
+        if sorted != peers { peers = sorted }
+    }
+
+    private static func validName(_ rawValue: String) -> String? {
+        let value = rawValue.trimmingCharacters(in: .whitespaces)
+        return LANIdentity.isValidName(value) ? value : nil
+    }
+
+    private nonisolated static func sourceAddress(_ endpoint: NWEndpoint) -> Data? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        switch host {
+        case .ipv4(let address): return address.rawValue
+        case .ipv6(let address): return address.isIPv4Mapped ? address.asIPv4?.rawValue : address.rawValue
+        default: return nil
+        }
+    }
+
+    private func beginReceiving(_ rawConnection: NWConnection) {
+        guard receivingEnabled, !stopped,
+              let address = Self.sourceAddress(rawConnection.endpoint),
+              operations.values.filter(\.isIncoming).count < 4,
+              !operations.values.contains(where: { $0.address == address }),
+              addressAttempts.admit(address, now: clock.now) else {
+            rawConnection.forceCancel()
+            return
+        }
+        let id = UUID()
+        let connection = LANConnection(rawConnection)
+        let operation = Operation(isIncoming: true, address: address)
+        operation.connection = connection
+        operations[id] = operation
+        armTimeout(id, after: Self.connectionTimeout)
+        operation.task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let delivered = try await LANTransfer.receive(
+                    over: connection,
+                    approval: { [weak self] offer, code in
+                        guard let self else { throw CancellationError() }
+                        return try await self.requestApproval(id, offer: offer, code: code)
+                    },
+                    progress: { [weak self] bytes, total in await self?.recordProgress(id, bytes: bytes, total: total) }
+                )
+                self.finish(id, deliveredURL: delivered, error: nil)
+            } catch {
+                self.finish(id, deliveredURL: nil, error: error)
+            }
+        }
+    }
+
+    private func requestConfirmation(_ id: UUID, code: String) async throws -> Bool {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled, let operation = operations[id], operation.interruption == nil else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                operation.confirmation = continuation
+                updateTransfer(id) {
+                    $0.state = .waiting
+                    $0.code = code
+                    $0.requiresCodeConfirmation = true
+                }
+                armTimeout(id, after: .seconds(LANTransfer.approvalSeconds))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelPendingDecision(id) }
+        }
+    }
+
+    private func requestApproval(_ id: UUID, offer: LANOffer, code: String) async throws -> URL? {
+        try Task.checkCancellation()
+        guard receivingEnabled, let operation = operations[id], operation.interruption == nil,
+              let senderID = LANIdentity.normalizedID(offer.senderID), senderID != deviceID,
+              !operations.values.contains(where: { $0.isIncoming && $0.peerID == senderID }),
+              deviceAttempts.admit(senderID, now: clock.now), incoming == nil else { return nil }
+        operation.peerID = senderID
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled, operation.interruption == nil else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                operation.approval = continuation
+                incoming = LANIncomingRequest(
+                    id: id, offer: offer, code: code,
+                    expiresAt: Date().addingTimeInterval(TimeInterval(LANTransfer.approvalSeconds))
+                )
+                insertTransfer(LANTransferItem(
+                    id: id, name: offer.shareName, peerName: offer.senderName, isIncoming: true,
+                    state: .waiting, code: code, totalBytes: offer.totalBytes
+                ))
+                armTimeout(id, after: .seconds(LANTransfer.approvalSeconds))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelPendingDecision(id) }
+        }
+    }
+
+    private func armTimeout(_ id: UUID, after delay: Duration) {
+        guard let operation = operations[id] else { return }
+        operation.timeout?.cancel()
+        operation.timeout = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.interrupt(id, with: LANError.timedOut)
+        }
+    }
+
+    private func interrupt(_ id: UUID, with error: Error) {
+        guard let operation = operations[id], operation.interruption == nil else { return }
+        operation.interruption = error
+        operation.timeout?.cancel()
+        operation.connection?.close()
+        operation.task?.cancel()
+        resumePendingDecisions(id, operation: operation, error: error)
+    }
+
+    private func resumePendingDecisions(_ id: UUID, operation: Operation, error: Error) {
+        if incoming?.id == id { incoming = nil }
+        let confirmation = operation.confirmation
+        let approval = operation.approval
+        operation.confirmation = nil
+        operation.approval = nil
+        confirmation?.resume(throwing: error)
+        approval?.resume(throwing: error)
+    }
+
+    private func cancelPendingDecision(_ id: UUID) {
+        guard let operation = operations[id] else { return }
+        resumePendingDecisions(id, operation: operation, error: CancellationError())
+    }
+
+    private func recordProgress(_ id: UUID, bytes: UInt64, total: UInt64) {
+        guard let operation = operations[id], operation.interruption == nil else { return }
+        let now = clock.now
+        var speed = 0.0
+        if let previous = operation.progressSample {
+            let components = previous.instant.duration(to: now).components
+            let elapsed = Double(components.seconds) + Double(components.attoseconds) / 1e18
+            guard elapsed > 0, elapsed >= 0.15 || bytes == total else { return }
+            speed = Double(bytes - min(bytes, previous.bytes)) / elapsed
+        }
+        operation.progressSample = (now, bytes)
+        if !operation.isTransferring {
+            operation.isTransferring = true
+            operation.timeout?.cancel()
+            updateSleepAssertion()
+        }
+        updateTransfer(id) {
+            $0.state = .transferring
+            $0.code = nil
+            $0.requiresCodeConfirmation = false
+            $0.bytes = bytes
+            $0.totalBytes = total
+            $0.bytesPerSecond = speed
+        }
+        if operation.accepted {
+            onProgress?(id, DownloadEngineProgress(
+                bytes: Int64(clamping: bytes), totalBytes: Int64(clamping: total), speed: speed, p2pRoute: .lan
+            ))
+        }
+    }
+
+    private func finish(_ id: UUID, deliveredURL: URL?, error: Error?) {
+        guard let operation = operations.removeValue(forKey: id) else { return }
+        let failure = error.map { operation.interruption ?? (Task.isCancelled ? CancellationError() : $0) }
+        operation.timeout?.cancel()
+        operation.connection?.close()
+        resumePendingDecisions(id, operation: operation, error: failure ?? CancellationError())
+        updateSleepAssertion()
+        updateTransfer(id) {
+            $0.code = nil
+            $0.requiresCodeConfirmation = false
+            $0.bytesPerSecond = 0
+            $0.deliveredURL = deliveredURL
+            if let failure {
+                if failure is CancellationError {
+                    $0.state = .cancelled
+                } else if (failure as? LANError) == .declined {
+                    $0.state = .declined
+                    $0.error = failure.localizedDescription
+                } else {
+                    $0.state = .failed
+                    $0.error = failure.localizedDescription
+                }
+            } else {
+                $0.state = .completed
+                $0.bytes = $0.totalBytes
+            }
+        }
+        if operation.accepted {
+            if let deliveredURL {
+                onFinished?(id, .success(deliveredURL))
+            } else {
+                onFinished?(id, .failure(failure ?? LANError.disconnected))
+            }
+        }
+    }
+
+    private func updateSleepAssertion() {
+        if operations.values.contains(where: \.isTransferring) {
+            sleepPreventer.acquire()
+        } else {
+            sleepPreventer.release()
+        }
+    }
+
+    private func insertTransfer(_ item: LANTransferItem) {
+        transfers.insert(item, at: 0)
+        if transfers.count > 48, let last = transfers.lastIndex(where: { operations[$0.id] == nil }) {
+            transfers.remove(at: last)
+        }
+    }
+
+    private func updateTransfer(_ id: UUID, _ update: (inout LANTransferItem) -> Void) {
+        guard let index = transfers.firstIndex(where: { $0.id == id }) else { return }
+        update(&transfers[index])
+    }
+
+    private func setActionError(_ error: String?) {
+        actionError = error
+        refreshError()
+    }
+
+    private func refreshError() {
+        discoveryError = actionError ?? listenerError ?? browserError
+    }
+}

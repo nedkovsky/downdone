@@ -9,6 +9,7 @@ struct ShareView: View {
     @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var shareManager: P2PShareSessionManager
     @EnvironmentObject private var torrentShareManager: TorrentShareSessionManager
+    @EnvironmentObject private var lanShareManager: LANShareManager
 
     var isCompact: Bool = false
 
@@ -27,62 +28,66 @@ struct ShareView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: isCompact ? 16 : 22) {
-                dropZoneCard
-
-                if !selectedItems.isEmpty {
-                    selectedItemsCard
-                }
-
-                if let err = activeError {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                        Spacer()
-                        Button {
-                            localError = nil
-                            shareManager.lastError = nil
-                            torrentShareManager.lastError = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(12)
-                    .background(cardBackground)
-                }
-
-                if !shareManager.sessions.isEmpty || !torrentShareManager.sessions.isEmpty {
-                    sessionsSection
-                }
-
-                headerBanner
+        ScrollViewReader { scroll in
+            ScrollView {
+                shareContent
             }
-            .frame(maxWidth: 900, alignment: .leading)
-            .padding(isCompact ? 16 : 24)
-            .frame(maxWidth: .infinity)
+            .onChange(of: lanOutgoing.map(\.id)) { previous, current in
+                guard let firstNewTransfer = current.first(where: { !previous.contains($0) }) else { return }
+                scroll.scrollTo(firstNewTransfer, anchor: .top)
+            }
         }
         .navigationTitle(L10n.t("Share"))
-        .onAppear {
-            let pending = appModel.consumePendingShareURLs()
-            if !pending.isEmpty {
-                addURLs(pending)
-            }
-        }
+        .onAppear(perform: addPendingShareURLs)
         .onChange(of: appModel.pendingShareURLs) { _, newValue in
             guard !newValue.isEmpty else { return }
-            let pending = appModel.consumePendingShareURLs()
-            if !pending.isEmpty {
-                addURLs(pending)
-            }
+            addPendingShareURLs()
         }
+    }
+
+    private var shareContent: some View {
+        VStack(alignment: .leading, spacing: isCompact ? 16 : 22) {
+            dropZoneCard
+
+            if !selectedItems.isEmpty {
+                selectedItemsCard
+            }
+
+            nearbyDevicesCard
+
+            if let err = activeError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button {
+                        localError = nil
+                        shareManager.lastError = nil
+                        torrentShareManager.lastError = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(12)
+                .background(cardBackground)
+            }
+
+            if !shareManager.sessions.isEmpty || !torrentShareManager.sessions.isEmpty || !lanOutgoing.isEmpty {
+                sessionsSection
+            }
+
+            headerBanner
+        }
+        .frame(maxWidth: 900, alignment: .leading)
+        .padding(isCompact ? 16 : 24)
+        .frame(maxWidth: .infinity)
     }
 
     private var activeError: String? {
@@ -290,10 +295,60 @@ struct ShareView: View {
         .overlay(cardBorder)
     }
 
+    private var nearbyDevicesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(L10n.t("Nearby Devices"), systemImage: "network")
+                .font(.headline)
+
+            if let error = lanShareManager.discoveryError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if lanShareManager.peers.isEmpty {
+                Text(L10n.t("No nearby devices found."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !lanShareManager.peers.isEmpty, selectedItems.isEmpty {
+                Text(L10n.t("Select files or folders to share"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !lanShareManager.peers.isEmpty {
+                BentoFlowLayout(spacing: 8) {
+                    ForEach(lanShareManager.peers) { peer in
+                        Button {
+                            lanShareManager.send(selectedItems.map(\.url), to: peer)
+                        } label: {
+                            Label(peer.name, systemImage: peer.os == "macos" ? "laptopcomputer" : "desktopcomputer")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.bordered)
+                        .help(L10n.f("Send to %@", peer.name))
+                        .accessibilityLabel(L10n.f("Send to %@", peer.name))
+                        .disabled(selectedItems.isEmpty)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(cardBackground)
+        .overlay(cardBorder)
+    }
+
     // MARK: - Sessions list
+
+    private var lanOutgoing: [LANTransferItem] {
+        lanShareManager.transfers.filter { !$0.isIncoming }
+    }
 
     private var sessionsSection: some View {
         let totalActive = shareManager.activeSessionsCount + torrentShareManager.activeSessionsCount
+            + lanOutgoing.filter(\.isActiveLANShare).count
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Label(L10n.t("Shares"), systemImage: "arrow.up.circle")
@@ -308,6 +363,16 @@ struct ShareView: View {
             }
 
             VStack(spacing: 12) {
+                ForEach(lanOutgoing) { transfer in
+                    LANOutgoingShareCard(
+                        transfer: transfer,
+                        onConfirm: { enteredCode in _ = lanShareManager.confirm(transfer.id, code: enteredCode) },
+                        onCancel: { lanShareManager.cancel(transfer.id) },
+                        onRemove: { lanShareManager.remove(transfer.id) }
+                    )
+                    .id(transfer.id)
+                }
+
                 ForEach(torrentShareManager.sessions) { session in
                     TorrentShareSessionCard(
                         session: session,
@@ -356,6 +421,13 @@ struct ShareView: View {
     }
 
     // MARK: - Helpers
+
+    private func addPendingShareURLs() {
+        let pending = appModel.consumePendingShareURLs()
+        if !pending.isEmpty {
+            addURLs(pending)
+        }
+    }
 
     private var cardBackground: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -515,6 +587,157 @@ struct ShareView: View {
             if copiedMagnetSessionID == copiedID {
                 copiedMagnetSessionID = nil
             }
+        }
+    }
+}
+
+private extension LANTransferItem {
+    var isActiveLANShare: Bool {
+        switch state {
+        case .preparing, .waiting, .transferring: true
+        case .completed, .declined, .cancelled, .failed: false
+        }
+    }
+
+    var lanShareTitle: String {
+        switch state {
+        case .preparing: L10n.t("Preparing…")
+        case .waiting: L10n.t("Waiting for confirmation…")
+        case .transferring: L10n.t("Sending…")
+        case .completed: L10n.t("Completed")
+        case .declined: L10n.t("Declined")
+        case .cancelled: L10n.t("Cancelled")
+        case .failed: L10n.t("Failed")
+        }
+    }
+}
+
+private struct LANOutgoingShareCard: View {
+    let transfer: LANTransferItem
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
+    let onRemove: () -> Void
+
+    @State private var enteredCode = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "arrow.up.circle")
+                    .font(.title2)
+                    .foregroundStyle(.green)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(transfer.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        Text(transfer.peerName)
+                            .lineLimit(1)
+                        Text("·")
+                        Text(transfer.lanShareTitle)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                P2PRouteBadge(route: .lan)
+                Spacer(minLength: 0)
+
+                if transfer.isActiveLANShare {
+                    ShareActionIconButton(
+                        systemImage: "xmark.circle",
+                        help: L10n.t("Cancel"),
+                        accessibilityLabel: L10n.t("Cancel"),
+                        action: onCancel
+                    )
+                } else {
+                    ShareActionIconButton(
+                        systemImage: "xmark",
+                        help: L10n.t("Remove from list"),
+                        accessibilityLabel: L10n.t("Remove from list"),
+                        action: onRemove
+                    )
+                }
+            }
+
+            if transfer.state == .waiting, let code = transfer.code {
+                Text(L10n.f("Verification code: %@", code))
+                    .font(.callout.weight(.semibold))
+                    .monospacedDigit()
+                if transfer.requiresCodeConfirmation {
+                    verificationControls
+                }
+            }
+
+            if transfer.state == .transferring || transfer.state == .completed {
+                progressRow
+            }
+
+            if let error = transfer.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .cardStyle()
+    }
+
+    private var verificationControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L10n.t("Ask the recipient for the code in person or over a trusted channel."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                TextField(L10n.t("Enter the recipient’s code"), text: $enteredCode)
+                    .textFieldStyle(.roundedBorder)
+                    .monospacedDigit()
+                    .onChange(of: enteredCode) { _, value in
+                        let digits = value.utf8.filter { (48...57).contains($0) }.prefix(6)
+                        let cleanedCode = String(decoding: digits, as: UTF8.self)
+                        if cleanedCode != value {
+                            enteredCode = cleanedCode
+                        }
+                    }
+                    .onSubmit(confirmCode)
+
+                Button(L10n.t("Verify Code"), action: confirmCode)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(enteredCode.count != 6)
+            }
+        }
+    }
+
+    private func confirmCode() {
+        guard enteredCode.count == 6 else { return }
+        onConfirm(enteredCode)
+        enteredCode = ""
+    }
+
+    private var progressRow: some View {
+        let total = Double(max(transfer.totalBytes, 1))
+        let value = transfer.state == .completed ? total : Double(min(transfer.bytes, transfer.totalBytes))
+        return VStack(alignment: .leading, spacing: 4) {
+            ProgressView(value: value, total: total)
+                .progressViewStyle(.linear)
+
+            HStack {
+                let sent = DownloadFormatter.bytes(Int64(clamping: transfer.bytes)) ?? "0 B"
+                let total = DownloadFormatter.bytes(Int64(clamping: transfer.totalBytes)) ?? "0 B"
+                Text(L10n.f("Uploaded %@ / %@", sent, total))
+                Spacer()
+                if transfer.state == .transferring, let speed = DownloadFormatter.speed(transfer.bytesPerSecond) {
+                    Text("↑ \(speed)")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
         }
     }
 }

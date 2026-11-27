@@ -4,6 +4,7 @@
 # Каждый инструмент компилируется вместе с Needed исходными файлами
 # (без GUI). Список поддерживается рядом с этапом: новые файлы
 # добавляются в CORE/EXTRAS, а не в README.
+# Optional suite names run only those checks, e.g. ./scripts/run-verify.sh verify-11lan.
 
 set -uo pipefail
 
@@ -27,9 +28,20 @@ APP_MODEL=(
 )
 
 finish=0
+requested=("$@")
+completed=()
 
 run_tool() {
     local name="$1"; shift
+    if [[ ${#requested[@]} -gt 0 ]]; then
+        local match=""
+        local requested_name
+        for requested_name in "${requested[@]}"; do
+            if [[ "$requested_name" == "$name" ]]; then match=1; break; fi
+        done
+        [[ -n "$match" ]] || return 0
+    fi
+    completed+=("$name")
     local tool_sources=("$@")
     echo
     echo "================================================================"
@@ -39,7 +51,7 @@ run_tool() {
     compile_log="$(mktemp)"
     if ! swiftc -swift-version 6 -O -o "build/verify/$name" "${tool_sources[@]}" >"$compile_log" 2>&1; then
         echo "FAIL: компиляция $name"
-        head -30 "$compile_log"
+        grep -nm 30 'error:' "$compile_log" || head -30 "$compile_log"
         rm -f "$compile_log"
         finish=1
         return
@@ -216,6 +228,10 @@ run_tool verify-11c \
     Tools/Verify11C.swift \
     "${ALL_CORE[@]}"
 
+run_tool verify-11lan \
+    Tools/Verify11LAN.swift \
+    "${ALL_CORE[@]}"
+
 # 24. Этап 11G:Torrent-файл (без сайта) — bencode encoder, TorrentCreator,
 #     round-trip метаданных, защита симлинков и локальная раздача через aria2c
 run_tool verify-11g \
@@ -229,6 +245,18 @@ run_tool verify-l10n \
 
 echo
 echo "================================================================"
+for requested_name in "$@"; do
+    match=""
+    if [[ ${#completed[@]} -gt 0 ]]; then
+        for completed_name in "${completed[@]}"; do
+            if [[ "$requested_name" == "$completed_name" ]]; then match=1; break; fi
+        done
+    fi
+    if [[ -z "$match" ]]; then
+        echo "Unknown verification suite: $requested_name"
+        finish=1
+    fi
+done
 if [[ $finish -eq 0 ]]; then
     echo "ВСЕ ИНСТРУМЕНТЫ ПРОЙДЕНЫ"
 else

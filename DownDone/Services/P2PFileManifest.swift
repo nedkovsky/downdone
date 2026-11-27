@@ -21,7 +21,8 @@ enum P2PPathPolicy {
             throw P2PShareError.pathRejected(L10n.t("Invalid transfer name length"))
         }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !name.contains("/"), !name.contains("\\") else {
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != "..",
+              !name.utf8.contains(0x2f), !name.utf8.contains(0x5c) else {
             throw P2PShareError.pathRejected(L10n.f("Invalid transfer name: %@", name))
         }
         for scalar in name.unicodeScalars {
@@ -39,11 +40,12 @@ enum P2PPathPolicy {
         guard !relPath.isEmpty, relPath.utf8.count <= maxRelPathLength else {
             throw P2PShareError.pathRejected(L10n.t("Invalid path length"))
         }
-        guard !relPath.hasPrefix("/"), !relPath.hasPrefix("\\"), !relPath.contains("\\") else {
+        guard relPath.utf8.first != 0x2f, !relPath.utf8.contains(0x5c) else {
             throw P2PShareError.pathRejected(L10n.t("Path must be relative and use '/' separators"))
         }
-        let chars = Array(relPath)
-        if chars.count >= 2 && chars[1] == ":" && chars[0].isASCII && chars[0].isLetter {
+        let prefix = Array(relPath.utf8.prefix(2))
+        if prefix.count == 2, prefix[1] == 0x3a,
+           (0x41...0x5a).contains(prefix[0]) || (0x61...0x7a).contains(prefix[0]) {
             throw P2PShareError.pathRejected(L10n.t("Path cannot contain a drive letter"))
         }
         for scalar in relPath.unicodeScalars {
@@ -53,7 +55,8 @@ enum P2PPathPolicy {
                 )
             }
         }
-        let segments = relPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let segments = relPath.utf8.split(separator: 0x2f, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
         for seg in segments {
             guard !seg.isEmpty, seg.utf8.count <= maxShareNameLength else {
                 throw P2PShareError.pathRejected(L10n.t("Invalid path segment length"))
@@ -102,6 +105,8 @@ struct P2PFileSnapshot: Equatable, Sendable {
     let size: UInt64
     let mtimeSec: Int
     let mtimeNsec: Int
+    let ctimeSec: Int
+    let ctimeNsec: Int
     let inode: UInt64
     let device: Int32
     let isSymlink: Bool
@@ -111,6 +116,15 @@ struct P2PPreparedShare: Sendable {
     let manifest: P2PManifest
     let filesById: [UInt32: P2PFileSnapshot]
     let orderedSnapshots: [P2PFileSnapshot]
+    let directories: [String]
+
+    init(manifest: P2PManifest, filesById: [UInt32: P2PFileSnapshot],
+         orderedSnapshots: [P2PFileSnapshot], directories: [String] = []) {
+        self.manifest = manifest
+        self.filesById = filesById
+        self.orderedSnapshots = orderedSnapshots
+        self.directories = directories
+    }
 }
 
 /// Строит неизменяемый манифест из выбранных пользователем файлов/папок,
@@ -118,13 +132,24 @@ struct P2PPreparedShare: Sendable {
 enum P2PFileManifestBuilder {
     static let maxFiles = 50_000
 
+    static func buildForLAN(from selectedURLs: [URL]) throws -> P2PPreparedShare {
+        try build(from: selectedURLs, preserveDirectories: true)
+    }
+
     static func build(from selectedURLs: [URL]) throws -> P2PPreparedShare {
+        try build(from: selectedURLs, preserveDirectories: false)
+    }
+
+    private static func build(
+        from selectedURLs: [URL], preserveDirectories: Bool
+    ) throws -> P2PPreparedShare {
         let urls = selectedURLs.map { $0.standardizedFileURL }
         guard !urls.isEmpty else {
             throw P2PShareError.ioError(L10n.t("No files or folders selected."))
         }
 
         var snapshots: [P2PFileSnapshot] = []
+        var directories: [String]? = preserveDirectories ? [] : nil
         var seenNormPaths: Set<String> = []
         var nextId: UInt32 = 0
 
@@ -132,7 +157,7 @@ enum P2PFileManifestBuilder {
         let isMultiFile: Bool
 
         if urls.count == 1 {
-            let rootURL = urls[0]
+            let rootURL = try preserveDirectories ? canonicalSelectionURL(urls[0]) : urls[0]
             var st = stat()
             guard lstat(rootURL.path, &st) == 0 else {
                 throw P2PShareError.ioError(L10n.f("Failed to inspect \"%@\".", rootURL.lastPathComponent))
@@ -144,11 +169,16 @@ enum P2PFileManifestBuilder {
             if mode == S_IFDIR {
                 shareName = try P2PPathPolicy.validateShareName(rootURL.lastPathComponent)
                 isMultiFile = true
-                let canonicalRoot = try realPathString(rootURL.path)
+                let directoryFD = try preserveDirectories
+                    ? openVerifiedDirectory(at: AT_FDCWD, path: rootURL.path, expected: st) : nil
+                defer { if let directoryFD { close(directoryFD) } }
+                let canonicalRoot = try preserveDirectories ? rootURL.path : realPathString(rootURL.path)
                 try collectDirectory(
                     dirURL: rootURL,
                     canonicalRoot: canonicalRoot,
                     relPrefix: "",
+                    directoryFD: directoryFD,
+                    directories: &directories,
                     snapshots: &snapshots,
                     seenNormPaths: &seenNormPaths,
                     nextId: &nextId
@@ -165,6 +195,8 @@ enum P2PFileManifestBuilder {
                     size: UInt64(max(0, st.st_size)),
                     mtimeSec: st.st_mtimespec.tv_sec,
                     mtimeNsec: st.st_mtimespec.tv_nsec,
+                    ctimeSec: st.st_ctimespec.tv_sec,
+                    ctimeNsec: st.st_ctimespec.tv_nsec,
                     inode: st.st_ino,
                     device: st.st_dev,
                     isSymlink: false
@@ -179,7 +211,9 @@ enum P2PFileManifestBuilder {
         } else {
             isMultiFile = true
             shareName = "DownDone-Share"
-            for itemURL in urls {
+            for selection in urls {
+                if preserveDirectories { try Task.checkCancellation() }
+                let itemURL = try preserveDirectories ? canonicalSelectionURL(selection) : selection
                 var st = stat()
                 guard lstat(itemURL.path, &st) == 0 else {
                     throw P2PShareError.ioError(L10n.f("Failed to inspect \"%@\".", itemURL.lastPathComponent))
@@ -190,11 +224,16 @@ enum P2PFileManifestBuilder {
                 }
                 if mode == S_IFDIR {
                     let dirName = try P2PPathPolicy.validateShareName(itemURL.lastPathComponent)
-                    let canonicalRoot = try realPathString(itemURL.path)
+                    let directoryFD = try preserveDirectories
+                        ? openVerifiedDirectory(at: AT_FDCWD, path: itemURL.path, expected: st) : nil
+                    defer { if let directoryFD { close(directoryFD) } }
+                    let canonicalRoot = try preserveDirectories ? itemURL.path : realPathString(itemURL.path)
                     try collectDirectory(
                         dirURL: itemURL,
                         canonicalRoot: canonicalRoot,
                         relPrefix: dirName,
+                        directoryFD: directoryFD,
+                        directories: &directories,
                         snapshots: &snapshots,
                         seenNormPaths: &seenNormPaths,
                         nextId: &nextId
@@ -219,17 +258,21 @@ enum P2PFileManifestBuilder {
                             size: UInt64(max(0, st.st_size)),
                             mtimeSec: st.st_mtimespec.tv_sec,
                             mtimeNsec: st.st_mtimespec.tv_nsec,
+                            ctimeSec: st.st_ctimespec.tv_sec,
+                            ctimeNsec: st.st_ctimespec.tv_nsec,
                             inode: st.st_ino,
                             device: st.st_dev,
                             isSymlink: false
                         )
                     )
                     nextId += 1
+                } else if preserveDirectories {
+                    throw P2PShareError.ioError(L10n.t("The selected item is not a regular file or folder."))
                 }
             }
         }
 
-        guard !snapshots.isEmpty else {
+        guard !snapshots.isEmpty || (preserveDirectories && isMultiFile) else {
             throw P2PShareError.ioError(L10n.t("The selected folder contains no files."))
         }
 
@@ -255,25 +298,43 @@ enum P2PFileManifestBuilder {
             files: entries,
             resumeToken: nil
         )
-        return P2PPreparedShare(manifest: manifest, filesById: byId, orderedSnapshots: snapshots)
+        return P2PPreparedShare(manifest: manifest, filesById: byId,
+                                orderedSnapshots: snapshots, directories: directories ?? [])
     }
 
     private static func collectDirectory(
         dirURL: URL,
         canonicalRoot: String,
         relPrefix: String,
+        directoryFD: Int32?,
+        directories: inout [String]?,
         snapshots: inout [P2PFileSnapshot],
         seenNormPaths: inout Set<String>,
         nextId: inout UInt32
     ) throws {
+        if let count = directories?.count, !relPrefix.isEmpty {
+            guard count < maxFiles else {
+                throw P2PShareError.ioError(L10n.f("Maximum number of files (%lld) exceeded.", maxFiles))
+            }
+            let components = try P2PPathPolicy.validateRelPath(relPrefix)
+            guard components.count <= 64 else {
+                throw P2PShareError.pathRejected(L10n.t("Invalid path length"))
+            }
+            directories?.append(relPrefix)
+        }
         let fm = FileManager.default
         let children: [URL]
         do {
-            children = try fm.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ).sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            let entries: [URL]
+            if let directoryFD {
+                entries = try directoryNames(directoryFD).map { dirURL.appendingPathComponent($0, isDirectory: false) }
+            } else {
+                entries = try fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil,
+                                                     options: [.skipsHiddenFiles])
+            }
+            children = entries.sorted {
+                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+            }
         } catch {
             throw P2PShareError.ioError(
                 L10n.f("Failed to read folder \"%@\".", dirURL.lastPathComponent)
@@ -283,16 +344,23 @@ enum P2PFileManifestBuilder {
         let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
 
         for child in children {
+            if directories != nil { try Task.checkCancellation() }
             let name = child.lastPathComponent
             let relPath = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
 
             var lst = stat()
-            guard lstat(child.path, &lst) == 0 else {
+            let inspected = if let directoryFD {
+                fstatat(directoryFD, name, &lst, AT_SYMLINK_NOFOLLOW)
+            } else {
+                lstat(child.path, &lst)
+            }
+            guard inspected == 0 else {
                 throw P2PShareError.ioError(L10n.f("Failed to verify \"%@\".", relPath))
             }
             let lmode = lst.st_mode & S_IFMT
 
             if lmode == S_IFLNK {
+                guard directoryFD == nil else { throw P2PShareError.symlinkEscape(relPath) }
                 // Проверяем realpath: симлинк, указывающий за пределы выбранного корня, строго отклоняется.
                 guard let resolved = try? realPathString(child.path),
                       resolved == canonicalRoot || resolved.hasPrefix(rootPrefix) else {
@@ -325,6 +393,8 @@ enum P2PFileManifestBuilder {
                         size: UInt64(max(0, targetStat.st_size)),
                         mtimeSec: targetStat.st_mtimespec.tv_sec,
                         mtimeNsec: targetStat.st_mtimespec.tv_nsec,
+                        ctimeSec: targetStat.st_ctimespec.tv_sec,
+                        ctimeNsec: targetStat.st_ctimespec.tv_nsec,
                         inode: targetStat.st_ino,
                         device: targetStat.st_dev,
                         isSymlink: false
@@ -335,14 +405,23 @@ enum P2PFileManifestBuilder {
             }
 
             if lmode == S_IFDIR {
-                let canonicalDir = try realPathString(child.path)
-                guard canonicalDir == canonicalRoot || canonicalDir.hasPrefix(rootPrefix) else {
-                    throw P2PShareError.symlinkEscape(relPath)
+                let childFD: Int32?
+                if let directoryFD {
+                    childFD = try openVerifiedDirectory(at: directoryFD, path: name, expected: lst)
+                } else {
+                    childFD = nil
+                    let canonicalDir = try realPathString(child.path)
+                    guard canonicalDir == canonicalRoot || canonicalDir.hasPrefix(rootPrefix) else {
+                        throw P2PShareError.symlinkEscape(relPath)
+                    }
                 }
+                defer { if let childFD { close(childFD) } }
                 try collectDirectory(
                     dirURL: child,
                     canonicalRoot: canonicalRoot,
                     relPrefix: relPath,
+                    directoryFD: childFD,
+                    directories: &directories,
                     snapshots: &snapshots,
                     seenNormPaths: &seenNormPaths,
                     nextId: &nextId
@@ -366,13 +445,58 @@ enum P2PFileManifestBuilder {
                         size: UInt64(max(0, lst.st_size)),
                         mtimeSec: lst.st_mtimespec.tv_sec,
                         mtimeNsec: lst.st_mtimespec.tv_nsec,
+                        ctimeSec: lst.st_ctimespec.tv_sec,
+                        ctimeNsec: lst.st_ctimespec.tv_nsec,
                         inode: lst.st_ino,
                         device: lst.st_dev,
                         isSymlink: false
                     )
                 )
                 nextId += 1
+            } else if directories != nil {
+                throw P2PShareError.ioError(L10n.t("The selected item is not a regular file or folder."))
             }
+        }
+    }
+
+    private static func canonicalSelectionURL(_ url: URL) throws -> URL {
+        let parent = try realPathString(url.deletingLastPathComponent().path)
+        return URL(fileURLWithPath: parent, isDirectory: true).appendingPathComponent(url.lastPathComponent)
+    }
+
+    private static func openVerifiedDirectory(at parent: Int32, path: String, expected: stat) throws -> Int32 {
+        let fd = Darwin.openat(parent, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        var actual = stat()
+        guard fd >= 0, fstat(fd, &actual) == 0,
+              expected.st_dev == actual.st_dev, expected.st_ino == actual.st_ino else {
+            if fd >= 0 { close(fd) }
+            throw P2PShareError.fileModifiedTOCTOU(URL(fileURLWithPath: path).lastPathComponent)
+        }
+        return fd
+    }
+
+    private static func directoryNames(_ fd: Int32) throws -> [String] {
+        let duplicate = dup(fd)
+        guard duplicate >= 0 else { throw POSIXError(.EMFILE) }
+        guard let stream = fdopendir(duplicate) else {
+            close(duplicate)
+            throw POSIXError(.EIO)
+        }
+        defer { closedir(stream) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw POSIXError(.EIO) }
+                return names
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
+                    String(validatingCString: $0)
+                }
+            }
+            guard let name else { throw POSIXError(.EILSEQ) }
+            if name != "." && name != ".." { names.append(name) }
         }
     }
 
@@ -386,8 +510,9 @@ enum P2PFileManifestBuilder {
 
     /// Открывает файл с `O_RDONLY | O_NOFOLLOW` и проверяет `fstat` на совпадение
     /// со снимком `(size, mtime, inode, device)` (защита от TOCTOU).
-    static func openVerifiedReadDescriptor(for snapshot: P2PFileSnapshot) throws -> Int32 {
-        let fd = Darwin.open(snapshot.localURL.path, O_RDONLY | O_NOFOLLOW)
+    static func openVerifiedReadDescriptor(for snapshot: P2PFileSnapshot, forbidParentSymlinks: Bool = false) throws -> Int32 {
+        let noFollow = forbidParentSymlinks ? O_NOFOLLOW_ANY : O_NOFOLLOW
+        let fd = Darwin.open(snapshot.localURL.path, O_RDONLY | noFollow | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             if errno == ELOOP {
                 throw P2PShareError.symlinkEscape(snapshot.relPath)

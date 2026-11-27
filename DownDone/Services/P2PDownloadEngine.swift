@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Потокобезопасное хранилище активных `#secret` ссылок в оперативной памяти (по `job.id`).
@@ -352,6 +353,41 @@ final class P2PDownloadEngine: P2PResumableEngine {
             }
         }
         return targetRoot
+    }
+
+    /// LAN puts the entire verified tree on the destination volume before publishing it.
+    nonisolated static func finalizeDeliveredFiles(
+        manifest: P2PManifest,
+        privateStagingFD: Int32,
+        contentFD: Int32,
+        destinationFD: Int32,
+        destinationDirectory: URL
+    ) throws -> URL {
+        let isDirectory = manifest.isMultiFile
+        let name = try P2PPathPolicy.validateShareName(manifest.shareName)
+        let ext = isDirectory ? "" : (name as NSString).pathExtension
+        let stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
+        let sourceFD = isDirectory ? privateStagingFD : contentFD
+        let sourceName = isDirectory ? "files" : name
+        for attempt in 1...10_000 {
+            let candidate: String
+            if attempt == 1 {
+                candidate = name
+            } else {
+                let suffix = " (\(attempt))" + (ext.isEmpty ? "" : ".\(ext)")
+                let suffixBytes = suffix.utf8.count > 245 ? " (\(attempt))" : suffix
+                var shortened = stem
+                while shortened.utf8.count + suffixBytes.utf8.count > 255 { shortened.removeLast() }
+                candidate = shortened + suffixBytes
+            }
+            if renameatx_np(sourceFD, sourceName, destinationFD, candidate, UInt32(RENAME_EXCL)) == 0 {
+                return destinationDirectory.appendingPathComponent(candidate, isDirectory: isDirectory)
+            }
+            guard errno == EEXIST else {
+                throw P2PShareError.ioError(L10n.t("Could not save the local transfer."))
+            }
+        }
+        throw P2PShareError.ioError(L10n.t("Could not save the local transfer."))
     }
 
     nonisolated private static func moveFileAtomically(from src: URL, to dst: URL, allowOverwrite: Bool) throws {

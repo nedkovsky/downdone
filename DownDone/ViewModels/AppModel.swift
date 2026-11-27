@@ -142,6 +142,7 @@ final class AppModel: ObservableObject {
     let browserManager: BrowserSessionManager
     let downloads: DownloadManager
     let shareManager: P2PShareSessionManager
+    let lanShareManager: LANShareManager
     let torrentShareManager: TorrentShareSessionManager
     let dependencyManager: DependencyManager
 
@@ -187,6 +188,8 @@ final class AppModel: ObservableObject {
             }
         )
         self.shareManager = P2PShareSessionManager()
+        let lanShareManager = LANShareManager()
+        self.lanShareManager = lanShareManager
         self.torrentShareManager = TorrentShareSessionManager()
         self.downloads = DownloadManager(
             cloudPublicEngine: cloudPublicEngine,
@@ -212,6 +215,19 @@ final class AppModel: ObservableObject {
         self.themePreference = UserDefaults.standard
             .string(forKey: Self.themePreferenceKey)
             .flatMap(AppThemePreference.init(rawValue:)) ?? .system
+
+        let downloads = self.downloads
+        lanShareManager.onAccepted = { [weak downloads, weak lanShareManager] id, offer, directory in
+            downloads?.beginLANReceive(id: id, offer: offer, directory: directory) { [weak lanShareManager] in
+                await lanShareManager?.cancelAndWait(id)
+            }
+        }
+        lanShareManager.onProgress = { [weak downloads] id, progress in
+            downloads?.updateLANReceive(id: id, progress: progress)
+        }
+        lanShareManager.onFinished = { [weak downloads] id, result in
+            downloads?.finishLANReceive(id: id, result: result)
+        }
     }
 
     var service: RcloneService? {
@@ -397,6 +413,7 @@ final class AppModel: ObservableObject {
     func start() async {
         guard !hasStarted else { return }
         hasStarted = true
+        lanShareManager.start()
 
         // Migrate compatible credential entries once, off MainActor so a
         // system permission prompt does not block the interface.

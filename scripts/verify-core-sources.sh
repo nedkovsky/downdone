@@ -94,6 +94,10 @@ SERVICES_CORE=(
     DownDone/Services/P2PShareSessionManager.swift
     DownDone/Services/P2PShareLinkResolver.swift
     DownDone/Services/P2PDownloadEngine.swift
+    DownDone/Services/LANWire.swift
+    DownDone/Services/LANStaging.swift
+    DownDone/Services/LANTransfer.swift
+    DownDone/Services/LANShareManager.swift
     DownDone/Utilities/SecureFiles.swift
     DownDone/Utilities/Formatters.swift
     DownDone/Utilities/Localization.swift
