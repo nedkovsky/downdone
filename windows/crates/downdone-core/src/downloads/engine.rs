@@ -1,0 +1,142 @@
+use crate::models::download_job::{
+    DownloadEngineKind, DownloadJob, LinkResourceType, TorrentJobInfo,
+};
+use async_trait::async_trait;
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use tokio::sync::watch;
+use url::Url;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DownloadEngineProgress {
+    pub bytes_downloaded: i64,
+    pub total_bytes: Option<i64>,
+    pub speed: Option<f64>,
+    pub eta: Option<f64>,
+    pub stage: Option<String>,
+    pub indeterminate: bool,
+    pub upload_speed: Option<f64>,
+    pub peer_count: Option<u32>,
+    pub seeder_count: Option<u32>,
+    pub uploaded_bytes: Option<i64>,
+    pub seed_ratio: Option<f64>,
+    pub delivered_name: Option<String>,
+    pub delivered_destination: Option<PathBuf>,
+    pub delivered_is_directory: Option<bool>,
+    pub p2p_route: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadExecutionOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+    Failed(String),
+}
+#[derive(Clone)]
+pub struct JobControl {
+    pub(crate) sender: watch::Sender<ControlState>,
+}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ControlState {
+    pub cancelled: bool,
+    pub paused: bool,
+}
+impl Default for JobControl {
+    fn default() -> Self {
+        let (sender, _) = watch::channel(ControlState::default());
+        Self { sender }
+    }
+}
+impl JobControl {
+    pub fn is_cancelled(&self) -> bool {
+        self.sender.borrow().cancelled
+    }
+    pub fn is_paused(&self) -> bool {
+        self.sender.borrow().paused
+    }
+    pub(crate) fn cancel(&self) {
+        self.sender.send_modify(|s| s.cancelled = true);
+    }
+    pub(crate) fn pause(&self) {
+        self.sender.send_modify(|s| s.paused = true);
+    }
+    pub async fn cancelled(&self) {
+        let mut r = self.sender.subscribe();
+        while !r.borrow_and_update().cancelled {
+            if r.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+    pub async fn paused(&self) {
+        let mut r = self.sender.subscribe();
+        while !r.borrow_and_update().paused {
+            if r.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+pub type ProgressSink = Arc<dyn Fn(DownloadEngineProgress) + Send + Sync>;
+#[async_trait]
+pub trait DownloadEngine: Send + Sync {
+    fn kind(&self) -> DownloadEngineKind;
+    fn supports_pause(&self, _job: &DownloadJob) -> bool {
+        false
+    }
+    async fn execute(
+        &self,
+        job: &DownloadJob,
+        control: JobControl,
+        on_progress: ProgressSink,
+    ) -> DownloadExecutionOutcome;
+    async fn cancel_queued(&self, _job: &DownloadJob) {}
+    async fn stop_seeding(&self, _job_id: Uuid) {}
+    fn has_resumable_state(&self, _job_id: Uuid) -> bool {
+        false
+    }
+    fn has_torrent_source(&self, _job_id: Uuid) -> bool {
+        false
+    }
+    fn cleanup_private_metadata(&self, _job_id: Uuid) {}
+}
+#[derive(Debug, Clone)]
+pub struct DownloadRequest {
+    pub account_id: String,
+    pub remote_name: String,
+    pub public_key: Option<String>,
+    pub provider_id: String,
+    pub engine_id: DownloadEngineKind,
+    pub is_directory: bool,
+    pub resource_type: LinkResourceType,
+    pub source_path: String,
+    pub name: String,
+    pub local_path: String,
+    pub expected_size: Option<i64>,
+    pub allow_overwrite: bool,
+    pub metadata: BTreeMap<String, String>,
+    pub torrent: Option<TorrentJobInfo>,
+    pub transient_source_url: Option<Url>,
+}
+impl From<&DownloadJob> for DownloadRequest {
+    fn from(j: &DownloadJob) -> Self {
+        let p = &j.persisted;
+        Self {
+            account_id: p.account_id.clone(),
+            remote_name: p.remote_name.clone(),
+            public_key: p.public_key.clone(),
+            provider_id: p.provider_id.clone(),
+            engine_id: p.engine_id,
+            is_directory: p.is_directory,
+            resource_type: p.resource_type,
+            source_path: p.source_path.clone(),
+            name: p.name.clone(),
+            local_path: p.local_path.clone(),
+            expected_size: p.expected_size,
+            allow_overwrite: p.allow_overwrite,
+            metadata: p.metadata.clone(),
+            torrent: p.torrent.clone(),
+            transient_source_url: j.transient_source_url.clone(),
+        }
+    }
+}

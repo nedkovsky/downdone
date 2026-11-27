@@ -1,0 +1,7 @@
+import { useState } from 'react';
+import { api } from '../api/tauri';
+import { createTranslator } from '../i18n/translations';
+import type { AccountDto, Language } from '../types/ipc';
+export interface RenameAccountModalProps { account: AccountDto; language?: Language; onClose: () => void; onSaved: (account: AccountDto) => void }
+export function RenameAccountModal({ account, language = 'system', onClose, onSaved }: RenameAccountModalProps) { const t = createTranslator(language); const [name, setName] = useState(account.displayName); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); async function save() { setBusy(true); setError(''); try { onSaved(await api.renameAccount(account.id, name.trim())); } catch (e) { setError(errorMessage(e)); } finally { setBusy(false); } } return <div className="modal-backdrop"><form className="modal" role="dialog" aria-modal="true" onSubmit={e => { e.preventDefault(); void save(); }}><h2>{t('rename')}</h2><label>{t('displayName')}<input value={name} onChange={e => setName(e.target.value)} autoFocus /></label>{error && <p className="error-text" role="alert">{error}</p>}<div className="modal-actions"><button type="button" onClick={onClose} disabled={busy}>{t('cancel')}</button><button className="primary" disabled={busy || !name.trim()}>{t('save')}</button></div></form></div>; }
+export function errorMessage(error: unknown): string { return typeof error === 'object' && error !== null && 'message' in error ? String(error.message) : String(error); }

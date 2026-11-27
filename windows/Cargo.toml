@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/downdone-core", "crates/downdone-platform-win", "apps/downdone-win/src-tauri"]
+resolver = "2"

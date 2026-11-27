@@ -18,6 +18,9 @@ Vendor/WebRTC/
 node_modules/
 .DS_Store
 
+# Rust / Windows build outputs
+windows/target/
+
 # Local assets, agent instructions, and private development notes
 /.local/
 /AGENTS.md

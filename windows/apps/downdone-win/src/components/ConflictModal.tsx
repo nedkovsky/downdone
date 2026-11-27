@@ -1,0 +1,4 @@
+import type { Language } from '../types/ipc';
+import { createTranslator } from '../i18n/translations';
+export interface ConflictModalProps { paths: string[]; language?: Language; onChoose: (choice: 'cancel' | 'skip' | 'replace') => void }
+export function ConflictModal({ paths, language = 'system', onChoose }: ConflictModalProps) { const t = createTranslator(language); return <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="conflict-title"><h2 id="conflict-title">{t('conflict')}</h2><p>{t('conflictDescription')}</p><ul className="conflict-list">{paths.map((path, index) => <li key={`${path}-${index}`}>{path}</li>)}</ul><div className="modal-actions"><button onClick={() => onChoose('cancel')}>{t('cancelAll')}</button><button onClick={() => onChoose('skip')}>{t('skip')}</button><button className="primary" onClick={() => onChoose('replace')}>{t('replace')}</button></div></section></div>; }

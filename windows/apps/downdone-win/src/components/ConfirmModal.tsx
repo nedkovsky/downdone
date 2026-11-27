@@ -1,0 +1,5 @@
+import type { ReactNode } from 'react';
+import type { Language } from '../types/ipc';
+import { createTranslator } from '../i18n/translations';
+export interface ConfirmModalProps { title: string; children?: ReactNode; confirmLabel?: string; cancelLabel?: string; destructive?: boolean; busy?: boolean; language?: Language; onConfirm: () => void; onCancel: () => void }
+export function ConfirmModal({ title, children, confirmLabel, cancelLabel, destructive, busy, language = 'system', onConfirm, onCancel }: ConfirmModalProps) { const t = createTranslator(language); return <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title"><h2 id="confirm-title">{title}</h2>{children && <div className="modal-copy">{children}</div>}<div className="modal-actions"><button type="button" onClick={onCancel} disabled={busy}>{cancelLabel ?? t('cancel')}</button><button type="button" className={destructive ? 'danger' : 'primary'} onClick={onConfirm} disabled={busy}>{confirmLabel ?? t('save')}</button></div></section></div>; }

@@ -1,0 +1,18 @@
+[package]
+name = "downdone-platform-win"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+downdone-core = { path = "../downdone-core" }
+async-trait = "0.1"
+thiserror = "2"
+uuid = "1"
+tokio = { version = "1", features = ["process", "io-util", "time", "sync", "rt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation", "Win32_Security_Credentials", "Win32_System_JobObjects",
+    "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Shell", "Win32_System_Com",
+    "Win32_Security"
+] }
