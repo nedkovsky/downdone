@@ -174,7 +174,7 @@ pub async fn download(app: &AppHandle, state: &AppState, id: &str) -> Result<(),
 async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(), String> {
     let client = client()?;
     let (mut url, sums, archive, ids, cap) = match id {
-        "rclone" => ("https://downloads.rclone.org/rclone-current-windows-amd64.zip".to_string(), Some("https://downloads.rclone.org/SHA256SUMS"), true, vec!["rclone"], 96 << 20),
+        "rclone" => ("https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-windows-amd64.zip".to_string(), Some("https://downloads.rclone.org/v1.76.0/SHA256SUMS"), true, vec!["rclone"], 96 << 20),
         "aria2" => ("https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip".into(), None, true, vec!["aria2"], 96 << 20),
         "yt-dlp" => ("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe".into(), Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"), false, vec!["yt-dlp"], 96 << 20),
         "ffmpeg" | "ffprobe" => ("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip".into(), Some("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256"), true, vec!["ffmpeg", "ffprobe"], 250 << 20),
