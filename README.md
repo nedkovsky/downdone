@@ -6,25 +6,19 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
 
 [Downloads and release notes](https://github.com/nedkovsky/downdone/releases)
 
-## Platforms and features
+## What you can do
 
-The Windows build is working and currently focuses on cloud downloads and local file sharing. Feature availability differs between platforms.
-
-| Feature | macOS | Windows |
+| Task | How DownDone helps | Available on |
 |---|---|---|
-| Cloud browsing and downloads | Yes | Yes |
-| Download queue and history | Yes | Yes |
-| Encrypted local file sharing | Yes | Yes |
-| Direct HTTP/HTTPS downloads | Yes | Not yet |
-| Video and audio downloads | Yes | Not yet |
-| Magnet links and `.torrent` files | Yes | Not yet |
-| One-time sharing links with browser receiving | Yes | Not yet |
+| Download from cloud storage | Browse connected accounts and download selected files or whole folders. | macOS, Windows |
+| Manage downloads | Follow progress in one queue, retry failed downloads, and revisit completed downloads in history. | macOS, Windows |
+| Send files to a nearby computer | Transfer files and folders directly between Macs and Windows PCs on the same network, with encryption. | macOS, Windows |
+| Download a file by link | Paste an HTTP/HTTPS link and save the file to your computer. Supported public cloud links also work without connecting an account. | macOS |
+| Save video or audio | Choose video quality and format, save an audio track, or download a supported playlist. | macOS |
+| Download torrents | Open a magnet link or `.torrent` file and choose which files to download. | macOS |
+| Share through a link | Create a one-time link so someone can receive your files in their browser without installing DownDone. Keep the sending app open during the transfer. | macOS |
 
-Connect <img src="assets/providers/google-drive.png" width="20" height="20" alt=""> **Google Drive™**, <img src="assets/providers/dropbox.png" width="20" height="20" alt=""> **Dropbox**, <img src="assets/providers/cloud.svg" width="20" height="20" alt=""> **OneDrive**, or <img src="assets/providers/yandex-disk.png" width="20" height="20" alt=""> **Yandex Disk**.
-
-Google Drive requires your own OAuth client; Dropbox and OneDrive authorize through rclone's OAuth clients in your browser, and Yandex Disk uses an OAuth token. The Yandex Disk integration uses Yandex technology.
-
-On macOS, downloads support pause and resume where the source and engine allow it. Media links offer quality and format selection; torrents support individual file selection.
+Pause and resume are available where the download engine and source support them.
 
 ## Getting started
 
@@ -56,5 +50,11 @@ scripts/run-verify.sh
 Windows builds use Rust and Tauri.
 
 </details>
+
+## Supported cloud storage
+
+<img src="assets/providers/google-drive.png" width="20" height="20" alt=""> **Google Drive™** · <img src="assets/providers/dropbox.png" width="20" height="20" alt=""> **Dropbox** · <img src="assets/providers/cloud.svg" width="20" height="20" alt=""> **OneDrive** · <img src="assets/providers/yandex-disk.png" width="20" height="20" alt=""> **Yandex Disk**
+
+Google Drive requires your own OAuth client; Dropbox and OneDrive authorize through rclone's OAuth clients in your browser, and Yandex Disk uses an OAuth token. The Yandex Disk integration uses Yandex technology.
 
 [Privacy Policy](PRIVACY.md) · [Third-party names and trademarks](TRADEMARKS.md) · [Component licenses](Vendor/LICENSES/).
