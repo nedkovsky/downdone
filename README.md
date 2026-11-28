@@ -1,5 +1,7 @@
 # DownDone
 
+![DownDone home screen with example downloads and connected storages](assets/home-screen.png)
+
 A desktop app for downloads, cloud storage, and direct file sharing — available for **macOS and Windows**.
 
 [Downloads and release notes](https://github.com/nedkovsky/downdone/releases)
