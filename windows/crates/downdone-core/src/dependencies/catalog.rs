@@ -65,7 +65,7 @@ impl Default for DependencyCatalog {
                 "yt-dlp.exe",
                 "2026.11.23",
                 "--version",
-                "2026.11.23",
+                "",
                 "ytDlpCustomPath",
                 "Video and audio downloads (yt-dlp).",
             ),

@@ -15,6 +15,7 @@ struct Verify11LAN {
         defer { watchdog.cancel() }
 
         let checks: [(String, () async throws -> Void)] = [
+            ("LAN subnet and interface selection", verifyLANRouting),
             ("framing round trip and strict size limits", verifyFraming),
             ("incomplete and oversized frames over TCP", verifyBadTCPFrames),
             ("deterministic P-256 handshake, SAS, AEAD tamper and replay rejection", verifyCrypto),
@@ -44,6 +45,31 @@ struct Verify11LAN {
         }
         print("\(checks.count - failures)/\(checks.count) LAN checks passed")
         if failures > 0 { exit(1) }
+    }
+
+    private static func verifyLANRouting() throws {
+        func bytes(_ address: String) -> Data {
+            if let v4 = IPv4Address(address) { return v4.rawValue }
+            return IPv6Address(address)!.rawValue
+        }
+        func matches(_ local: String, _ remote: String, _ mask: String) -> Bool {
+            LANShareManager.sameLANSubnet(local: bytes(local), remote: bytes(remote), mask: bytes(mask))
+        }
+        try expect(matches("192.168.1.2", "192.168.1.3", "255.255.255.0"), "Private subnet rejected")
+        try expect(!matches("192.168.1.2", "192.168.2.3", "255.255.255.0"), "Different subnet accepted")
+        try expect(!matches("8.8.8.8", "8.8.8.9", "255.255.255.0"), "Public subnet accepted")
+        try expect(matches("169.254.1.2", "169.254.4.5", "255.255.255.255"), "IPv4 link-local rejected")
+        try expect(matches("fe80::1", "fe80::2", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), "IPv6 link-local rejected")
+        try expect(!matches("fe80::1", "2001:4860::1", "::"), "Public IPv6 accepted")
+        let mapped = NWEndpoint.hostPort(host: .ipv6(IPv6Address("::ffff:192.168.1.2")!), port: 1)
+        try expect(LANShareManager.sourceAddress(mapped) == bytes("192.168.1.2"), "Mapped IPv4 was not unwrapped")
+        try expect(LANShareManager.interfaceRank(name: "en1", type: .wiredEthernet) > LANShareManager.interfaceRank(name: "en0", type: .wifi), "Wired interface not preferred")
+        try expect(LANShareManager.interfaceRank(name: "en0", type: .wifi) > LANShareManager.interfaceRank(name: "bridge0", type: .wiredEthernet), "Bridge preferred over Wi-Fi")
+        try expect(LANShareManager.interfaceRank(name: "utun0", type: .other) < LANShareManager.interfaceRank(name: "en2", type: .other), "Tunnel preferred over local interface")
+        var shortMask = sockaddr()
+        shortMask.sa_len = 2
+        let mask = withUnsafePointer(to: &shortMask) { LANShareManager.ipBytes($0, family: AF_INET6) }
+        try expect(mask == Data(repeating: 0, count: 16), "Short netmask was not zero-padded")
     }
 
     private static func verifyFraming() throws {

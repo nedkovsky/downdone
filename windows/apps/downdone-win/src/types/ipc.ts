@@ -1,4 +1,5 @@
 export interface CommandError { code: string; message: string; retryAfterSeconds: number | null }
+export interface ComponentDownloadProgressDto { id: string; stage: string; downloadedBytes: number; totalBytes: number | null; message: string | null }
 export interface ComponentStatusDto { id: string; displayName: string; state: string; source: string; version: string | null; path: string | null; architecture: string | null; integrity: string; message: string | null; hasCustomPath: boolean }
 export interface AccountDto { id: string; displayName: string; provider: string; remoteName: string; source: string; isDeletable: boolean; status: string; errorMessage: string | null; backoffRemainingSeconds: number | null; needsReconnect: boolean }
 export interface StorageItemDto { id: string; name: string; remotePath: string; isDirectory: boolean; sizeBytes: number | null; modifiedAt: string | null }

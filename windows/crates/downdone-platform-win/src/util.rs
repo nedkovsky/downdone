@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -26,6 +29,26 @@ pub fn known_windows_candidate_paths(
     user_profile: Option<&Path>,
     program_data: Option<&Path>,
 ) -> Vec<PathBuf> {
+    known_windows_candidate_paths_with_path(
+        executable_name,
+        program_files,
+        program_files_x86,
+        local_app_data,
+        user_profile,
+        program_data,
+        None,
+    )
+}
+
+pub fn known_windows_candidate_paths_with_path(
+    executable_name: &str,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    local_app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+    program_data: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Vec<PathBuf> {
     let name = executable_name.to_ascii_lowercase();
     let tool = name.strip_suffix(".exe").unwrap_or(&name);
     if !matches!(
@@ -36,11 +59,18 @@ pub fn known_windows_candidate_paths(
     }
     let exe = format!("{tool}.exe");
     let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut add = |path: PathBuf| {
-        if !paths.contains(&path) {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
             paths.push(path);
         }
     };
+    if let Some(path_env) = path_env {
+        for directory in std::env::split_paths(path_env).filter(|p| !p.as_os_str().is_empty()) {
+            add(directory.join(&exe));
+        }
+    }
     if let Some(root) = local_app_data {
         add(root
             .join("Microsoft")

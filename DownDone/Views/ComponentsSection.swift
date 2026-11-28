@@ -6,6 +6,7 @@ import SwiftUI
 struct ComponentsSection: View {
     @EnvironmentObject private var appModel: AppModel
 
+    @StateObject private var installer = ComponentInstaller()
     @State private var expandedComponents: Set<String> = []
 
     var body: some View {
@@ -16,6 +17,17 @@ struct ComponentsSection: View {
 
                 Spacer()
 
+                Button(L10n.t("Download missing")) {
+                    Task {
+                        for status in appModel.components where !status.isAvailable {
+                            await installer.install(status.id)
+                            await appModel.revalidateComponent(status.id)
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(installer.progress.values.contains(where: { $0.running }))
+
                 Button {
                     Task { await appModel.revalidateComponents() }
                 } label: {
@@ -25,7 +37,7 @@ struct ComponentsSection: View {
                 .disabled(appModel.isDiscoveringComponents)
             }
 
-            Text(L10n.t("rclone, aria2c, yt-dlp, FFmpeg, FFprobe, and QuickJS are bundled with the app: Homebrew, Python, and system-wide installation are not required. A missing component does not disable other downloads."))
+            Text(L10n.t("Components can be bundled, downloaded, or installed separately. A missing component does not disable other downloads."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -107,6 +119,28 @@ struct ComponentsSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if let progress = installer.progress[status.id] {
+                if progress.running {
+                    ProgressView(value: progress.fraction)
+                }
+                Text(progress.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            HStack {
+                if !status.isAvailable {
+                    Button(L10n.t("Download")) {
+                        Task { await installer.install(status.id); await appModel.revalidateComponent(status.id) }
+                    }.disabled(installer.progress[status.id]?.running == true)
+                }
+                if status.source == .downloaded {
+                    Button(L10n.t("Remove")) {
+                        Task {
+                            do { try installer.removeDownloaded(status.id) } catch { return }
+                            await appModel.revalidateComponent(status.id)
+                        }
+                    }.disabled(installer.progress[status.id]?.running == true)
+                }
+            }.controlSize(.small)
 
             if isExpanded(status.id.rawValue) {
                 detail(for: status)

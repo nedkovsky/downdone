@@ -18952,6 +18952,112 @@
         }
       }
     },
+    "Components can be bundled, downloaded, or installed separately. A missing component does not disable other downloads.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Компоненты могут входить в комплект, скачиваться или устанавливаться отдельно. Отсутствие одного компонента не мешает другим загрузкам."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组件可以随应用提供、下载或单独安装。缺少某个组件不会影响其他下载。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元件可以隨應用程式提供、下載或個別安裝。缺少某個元件不會影響其他下載。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los componentes pueden incluirse con la aplicación, descargarse o instalarse por separado. La ausencia de un componente no impide otras descargas."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Komponenten können mitgeliefert, heruntergeladen oder separat installiert werden. Eine fehlende Komponente verhindert andere Downloads nicht."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les composants peuvent être inclus, téléchargés ou installés séparément. L’absence d’un composant n’empêche pas les autres téléchargements."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンポーネントはアプリに同梱するほか、ダウンロードや個別のインストールが可能です。一部がなくても、ほかのダウンロードは利用できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "구성 요소는 앱에 포함되거나 다운로드하거나 별도로 설치할 수 있습니다. 일부 구성 요소가 없어도 다른 다운로드는 사용할 수 있습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Os componentes podem vir incluídos, ser baixados ou instalados separadamente. A ausência de um componente não impede outros downloads."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I componenti possono essere inclusi, scaricati o installati separatamente. L’assenza di un componente non impedisce altri download."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bileşenler uygulamayla birlikte gelebilir, indirilebilir veya ayrı olarak kurulabilir. Bir bileşenin eksik olması diğer indirmeleri engellemez."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Składniki mogą być dołączone, pobrane lub zainstalowane osobno. Brak jednego składnika nie blokuje innych pobrań."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Компоненти можуть входити до комплекту, завантажуватися або встановлюватися окремо. Відсутність одного компонента не заважає іншим завантаженням."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Onderdelen kunnen worden meegeleverd, gedownload of apart geïnstalleerd. Een ontbrekend onderdeel verhindert andere downloads niet."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Komponen dapat disertakan, diunduh, atau dipasang secara terpisah. Komponen yang tidak tersedia tidak menghalangi unduhan lainnya."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Các thành phần có thể được tích hợp, tải xuống hoặc cài đặt riêng. Thiếu một thành phần không ảnh hưởng đến các lượt tải khác."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Components can be bundled, downloaded, or installed separately. A missing component does not disable other downloads."
+          }
+        }
+      }
+    },
     "Concurrent torrents": {
       "localizations": {
         "en": {
@@ -22556,6 +22662,112 @@
         }
       }
     },
+    "Could not check for updates: the internet connection is unavailable.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось проверить обновления: нет подключения к интернету."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法检查更新：互联网连接不可用。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法檢查更新：網際網路連線無法使用。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudieron buscar actualizaciones: la conexión a internet no está disponible."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates konnten nicht gesucht werden: Die Internetverbindung ist nicht verfügbar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de rechercher les mises à jour : la connexion à Internet est indisponible."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートを確認できませんでした。インターネット接続を利用できません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업데이트를 확인할 수 없습니다. 인터넷에 연결되어 있지 않습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível verificar atualizações: a conexão com a internet está indisponível."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile verificare gli aggiornamenti: la connessione a Internet non è disponibile."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Güncellemeler denetlenemedi: internet bağlantısı kullanılamıyor."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie można sprawdzić aktualizacji: połączenie z internetem jest niedostępne."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося перевірити оновлення: немає підключення до інтернету."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan niet op updates controleren: de internetverbinding is niet beschikbaar."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak dapat memeriksa pembaruan: koneksi internet tidak tersedia."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không thể kiểm tra bản cập nhật: không có kết nối internet."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not check for updates: the internet connection is unavailable."
+          }
+        }
+      }
+    },
     "Could not check the new Keychain: %@": {
       "localizations": {
         "en": {
@@ -22662,112 +22874,6 @@
         }
       }
     },
-    "Could not connect to GitHub to check for updates.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Could not connect to GitHub to check for updates."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Не удалось подключиться к GitHub для проверки обновлений."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法连接到 GitHub 以检查更新。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法連線至 GitHub 以檢查更新。"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudo conectar a GitHub para buscar actualizaciones."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Es konnte keine Verbindung zu GitHub hergestellt werden, um nach Updates zu suchen."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de se connecter à GitHub pour rechercher des mises à jour."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アップデートを確認するために GitHub に接続できませんでした。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "업데이트를 확인하기 위해 GitHub에 연결할 수 없습니다."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Não foi possível conectar ao GitHub para verificar atualizações."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossibile connettersi a GitHub per verificare gli aggiornamenti."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Güncellemeleri kontrol etmek için GitHub'a bağlanılamadı."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nie można połączyć się z GitHubem, aby sprawdzić aktualizacje."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Не вдалося підключитися до GitHub для перевірки оновлень."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Kan geen verbinding maken met GitHub om op updates te controleren."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tidak dapat menyambung ke GitHub untuk memeriksa pembaruan."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Không thể kết nối với GitHub để kiểm tra cập nhật."
-          }
-        }
-      }
-    },
     "Could not connect to Yandex Disk. %@": {
       "localizations": {
         "en": {
@@ -22870,6 +22976,218 @@
           "stringUnit": {
             "state": "translated",
             "value": "Không thể kết nối với Yandex Disk. %@"
+          }
+        }
+      }
+    },
+    "Could not connect to the update server. Check your network and DNS settings.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось подключиться к серверу обновлений. Проверьте сеть и настройки DNS."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法连接到更新服务器。请检查网络和 DNS 设置。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法連接更新伺服器。請檢查網路和 DNS 設定。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo conectar con el servidor de actualizaciones. Comprueba la red y la configuración DNS."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verbindung zum Updateserver fehlgeschlagen. Prüfe dein Netzwerk und die DNS-Einstellungen."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de se connecter au serveur de mises à jour. Vérifiez votre réseau et les réglages DNS."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートサーバーに接続できませんでした。ネットワークと DNS 設定を確認してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업데이트 서버에 연결할 수 없습니다. 네트워크 및 DNS 설정을 확인하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível conectar ao servidor de atualizações. Verifique sua rede e as configurações de DNS."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile connettersi al server degli aggiornamenti. Controlla la rete e le impostazioni DNS."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Güncelleme sunucusuna bağlanılamadı. Ağ ve DNS ayarlarınızı kontrol edin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie można połączyć się z serwerem aktualizacji. Sprawdź sieć i ustawienia DNS."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося підключитися до сервера оновлень. Перевірте мережу та налаштування DNS."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan geen verbinding maken met de updateserver. Controleer je netwerk- en DNS-instellingen."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak dapat terhubung ke server pembaruan. Periksa jaringan dan pengaturan DNS Anda."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không thể kết nối với máy chủ cập nhật. Hãy kiểm tra mạng và cài đặt DNS."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not connect to the update server. Check your network and DNS settings."
+          }
+        }
+      }
+    },
+    "Could not connect to the update server: %@": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось подключиться к серверу обновлений: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法连接到更新服务器：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法連接更新伺服器：%@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo conectar con el servidor de actualizaciones: %@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verbindung zum Updateserver fehlgeschlagen: %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de se connecter au serveur de mises à jour : %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートサーバーに接続できませんでした：%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업데이트 서버에 연결할 수 없습니다: %@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível conectar ao servidor de atualizações: %@"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile connettersi al server degli aggiornamenti: %@"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Güncelleme sunucusuna bağlanılamadı: %@"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie można połączyć się z serwerem aktualizacji: %@"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося підключитися до сервера оновлень: %@"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan geen verbinding maken met de updateserver: %@"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak dapat terhubung ke server pembaruan: %@"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không thể kết nối với máy chủ cập nhật: %@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not connect to the update server: %@"
           }
         }
       }
@@ -23612,6 +23930,112 @@
           "stringUnit": {
             "state": "translated",
             "value": "Không thể thiết lập kết nối trực tiếp giữa các mạng (hạn chế từ bộ định tuyến hoặc tường lửa). Tệp không được gửi qua máy chủ."
+          }
+        }
+      }
+    },
+    "Could not establish a secure connection to the update server. Check its TLS certificate.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось установить защищённое соединение с сервером обновлений. Проверьте его TLS-сертификат."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法与更新服务器建立安全连接。请检查其 TLS 证书。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法與更新伺服器建立安全連線。請檢查其 TLS 憑證。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo establecer una conexión segura con el servidor de actualizaciones. Comprueba su certificado TLS."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Es konnte keine sichere Verbindung zum Updateserver hergestellt werden. Prüfe sein TLS-Zertifikat."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible d’établir une connexion sécurisée avec le serveur de mises à jour. Vérifiez son certificat TLS."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートサーバーへの安全な接続を確立できませんでした。TLS 証明書を確認してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업데이트 서버에 보안 연결을 설정할 수 없습니다. TLS 인증서를 확인하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível estabelecer uma conexão segura com o servidor de atualizações. Verifique o certificado TLS dele."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile stabilire una connessione sicura con il server degli aggiornamenti. Controlla il suo certificato TLS."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Güncelleme sunucusuyla güvenli bağlantı kurulamadı. TLS sertifikasını kontrol edin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie można nawiązać bezpiecznego połączenia z serwerem aktualizacji. Sprawdź jego certyfikat TLS."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося встановити захищене з’єднання із сервером оновлень. Перевірте його TLS-сертифікат."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan geen beveiligde verbinding met de updateserver maken. Controleer het TLS-certificaat."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak dapat membuat koneksi aman ke server pembaruan. Periksa sertifikat TLS-nya."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không thể thiết lập kết nối an toàn với máy chủ cập nhật. Hãy kiểm tra chứng chỉ TLS của máy chủ."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not establish a secure connection to the update server. Check its TLS certificate."
           }
         }
       }
@@ -32308,6 +32732,112 @@
         }
       }
     },
+    "Download missing": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скачать недостающие"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载缺失组件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下載缺少的元件"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Descargar los que faltan"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fehlende herunterladen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Télécharger les composants manquants"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不足分をダウンロード"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "누락된 항목 다운로드"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Baixar os que faltam"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scarica i mancanti"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eksikleri indir"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pobierz brakujące"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Завантажити відсутні"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ontbrekende downloaden"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unduh yang belum tersedia"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tải thành phần còn thiếu"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download missing"
+          }
+        }
+      }
+    },
     "Download paused.": {
       "localizations": {
         "en": {
@@ -32940,6 +33470,112 @@
           "stringUnit": {
             "state": "translated",
             "value": "Lượt tải xuống đã chuyển hướng đến một địa chỉ không được phép."
+          }
+        }
+      }
+    },
+    "Downloaded": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скачан"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已下载"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已下載"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Descargado"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Heruntergeladen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Téléchargé"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダウンロード済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다운로드됨"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Baixado"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scaricato"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "İndirildi"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pobrano"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Завантажено"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gedownload"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diunduh"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đã tải xuống"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloaded"
           }
         }
       }
@@ -60712,6 +61348,112 @@
           "stringUnit": {
             "state": "translated",
             "value": "Đang tải nội dung liên kết công khai..."
+          }
+        }
+      }
+    },
+    "Local Network access was denied. Allow DownDone in System Settings > Privacy & Security > Local Network.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Доступ к локальной сети запрещён. Разрешите DownDone доступ в Системных настройках > Конфиденциальность и безопасность > Локальная сеть."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地网络访问被拒绝。请在系统设置 > 隐私与安全性 > 本地网络中允许 DownDone 访问。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本機網路存取遭拒。請在系統設定 > 隱私權與安全性 > 本機網路中允許 DownDone 存取。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se denegó el acceso a la red local. Permite el acceso de DownDone en Ajustes del Sistema > Privacidad y seguridad > Red local."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Zugriff auf das lokale Netzwerk wurde verweigert. Erlaube DownDone den Zugriff unter Systemeinstellungen > Datenschutz & Sicherheit > Lokales Netzwerk."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’accès au réseau local a été refusé. Autorisez DownDone dans Réglages Système > Confidentialité et sécurité > Réseau local."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルネットワークへのアクセスが拒否されました。システム設定 > プライバシーとセキュリティ > ローカルネットワークで DownDone を許可してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 네트워크 접근이 거부되었습니다. 시스템 설정 > 개인정보 보호 및 보안 > 로컬 네트워크에서 DownDone의 접근을 허용하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O acesso à rede local foi negado. Permita o acesso do DownDone em Ajustes do Sistema > Privacidade e Segurança > Rede Local."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’accesso alla rete locale è stato negato. Consenti l’accesso a DownDone in Impostazioni di Sistema > Privacy e sicurezza > Rete locale."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yerel Ağ erişimi reddedildi. Sistem Ayarları > Gizlilik ve Güvenlik > Yerel Ağ bölümünden DownDone’a izin verin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odmówiono dostępu do sieci lokalnej. Zezwól DownDone na dostęp w Ustawieniach systemowych > Prywatność i ochrona > Sieć lokalna."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Доступ до локальної мережі заборонено. Дозвольте DownDone доступ у Системних параметрах > Приватність і безпека > Локальна мережа."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toegang tot het lokale netwerk is geweigerd. Geef DownDone toegang via Systeeminstellingen > Privacy en beveiliging > Lokaal netwerk."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Akses Jaringan Lokal ditolak. Izinkan DownDone di Pengaturan Sistem > Privasi & Keamanan > Jaringan Lokal."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quyền truy cập Mạng cục bộ đã bị từ chối. Hãy cho phép DownDone trong Cài đặt hệ thống > Quyền riêng tư & Bảo mật > Mạng cục bộ."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Network access was denied. Allow DownDone in System Settings > Privacy & Security > Local Network."
           }
         }
       }
@@ -94530,6 +95272,112 @@
         }
       }
     },
+    "The connection to the update server timed out.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Время ожидания соединения с сервером обновлений истекло."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接更新服务器超时。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連接更新伺服器逾時。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se agotó el tiempo de conexión con el servidor de actualizaciones."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeitüberschreitung bei der Verbindung zum Updateserver."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La connexion au serveur de mises à jour a expiré."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートサーバーへの接続がタイムアウトしました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업데이트 서버 연결 시간이 초과되었습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O tempo de conexão com o servidor de atualizações esgotou."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La connessione al server degli aggiornamenti è scaduta."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Güncelleme sunucusuna bağlantı zaman aşımına uğradı."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upłynął limit czasu połączenia z serwerem aktualizacji."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Час очікування з’єднання із сервером оновлень минув."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De verbinding met de updateserver is verlopen."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waktu koneksi ke server pembaruan habis."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kết nối với máy chủ cập nhật đã hết thời gian chờ."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The connection to the update server timed out."
+          }
+        }
+      }
+    },
     "The connection was removed or has not been loaded yet.": {
       "localizations": {
         "en": {
@@ -96540,6 +97388,112 @@
           "stringUnit": {
             "state": "translated",
             "value": "Liên kết đã được xác minh không có cookie. Sau khi xác nhận, trình duyệt sẽ đóng và lượt tải xuống sẽ tham gia hàng đợi chính."
+          }
+        }
+      }
+    },
+    "The local connection timed out while waiting:": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Время ожидания локального соединения истекло на этапе:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待本地连接超时，当前阶段："
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待本機連線逾時，目前階段："
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se agotó el tiempo de espera de la conexión local en la etapa:"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeitüberschreitung beim Warten auf die lokale Verbindung in der Phase:"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La connexion locale a expiré pendant l’attente à l’étape :"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカル接続の待機中にタイムアウトしました。待機段階："
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 연결 대기 시간이 초과되었습니다. 대기 단계:"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O tempo de espera da conexão local esgotou na etapa:"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La connessione locale è scaduta durante l’attesa nella fase:"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yerel bağlantı şu aşamada beklerken zaman aşımına uğradı:"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upłynął limit czasu oczekiwania na połączenie lokalne na etapie:"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Час очікування локального з’єднання минув на етапі:"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De lokale verbinding is verlopen tijdens het wachten in de fase:"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waktu koneksi lokal habis saat menunggu pada tahap:"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kết nối cục bộ đã hết thời gian chờ ở bước:"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The local connection timed out while waiting:"
           }
         }
       }
@@ -100886,6 +101840,218 @@
           "stringUnit": {
             "state": "translated",
             "value": "Torrent tham chiếu đến một địa chỉ cục bộ hoặc được dự trữ: %@."
+          }
+        }
+      }
+    },
+    "The update server returned HTTP %ld.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сервер обновлений вернул HTTP %ld."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新服务器返回 HTTP %ld。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新伺服器傳回 HTTP %ld。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El servidor de actualizaciones devolvió HTTP %ld."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Updateserver hat HTTP %ld zurückgegeben."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le serveur de mises à jour a renvoyé HTTP %ld."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートサーバーから HTTP %ld が返されました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업데이트 서버가 HTTP %ld을 반환했습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O servidor de atualizações retornou HTTP %ld."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il server degli aggiornamenti ha restituito HTTP %ld."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Güncelleme sunucusu HTTP %ld döndürdü."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Serwer aktualizacji zwrócił HTTP %ld."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сервер оновлень повернув HTTP %ld."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De updateserver gaf HTTP %ld terug."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server pembaruan mengembalikan HTTP %ld."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Máy chủ cập nhật trả về HTTP %ld."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The update server returned HTTP %ld."
+          }
+        }
+      }
+    },
+    "The update server returned HTTP 404. The appcast may be missing or the release repository may be private.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сервер обновлений вернул HTTP 404. Возможно, отсутствует appcast или репозиторий релизов закрыт."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新服务器返回 HTTP 404。appcast 可能不存在，或发布仓库为私有。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新伺服器傳回 HTTP 404。appcast 可能不存在，或發行版本儲存庫為私人儲存庫。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El servidor de actualizaciones devolvió HTTP 404. Puede que falte el appcast o que el repositorio de versiones sea privado."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Updateserver hat HTTP 404 zurückgegeben. Möglicherweise fehlt der Appcast oder das Release-Repository ist privat."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le serveur de mises à jour a renvoyé HTTP 404. L’appcast est peut-être absent ou le dépôt des versions est privé."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートサーバーから HTTP 404 が返されました。appcast が存在しないか、リリースのリポジトリが非公開の可能性があります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업데이트 서버가 HTTP 404를 반환했습니다. appcast가 없거나 릴리스 저장소가 비공개일 수 있습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O servidor de atualizações retornou HTTP 404. O appcast pode estar ausente ou o repositório de versões pode ser privado."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il server degli aggiornamenti ha restituito HTTP 404. L’appcast potrebbe essere assente o il repository delle versioni potrebbe essere privato."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Güncelleme sunucusu HTTP 404 döndürdü. Appcast eksik olabilir veya sürüm deposu özel olabilir."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Serwer aktualizacji zwrócił HTTP 404. Może brakować pliku appcast lub repozytorium wydań jest prywatne."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сервер оновлень повернув HTTP 404. Можливо, відсутній appcast або репозиторій випусків приватний."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De updateserver gaf HTTP 404 terug. De appcast ontbreekt mogelijk of de releaserepository is privé."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server pembaruan mengembalikan HTTP 404. Appcast mungkin tidak tersedia atau repositori rilis bersifat privat."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Máy chủ cập nhật trả về HTTP 404. Có thể thiếu appcast hoặc kho bản phát hành ở chế độ riêng tư."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The update server returned HTTP 404. The appcast may be missing or the release repository may be private."
           }
         }
       }
@@ -122408,6 +123574,112 @@
         }
       }
     },
+    "downloaded": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "скачан"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已下载"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已下載"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "descargado"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "heruntergeladen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "téléchargé"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダウンロード済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다운로드됨"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "baixado"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "scaricato"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "indirildi"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "pobrano"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "завантажено"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "gedownload"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "diunduh"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "đã tải xuống"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "downloaded"
+          }
+        }
+      }
+    },
     "e.g., Main Disk": {
       "localizations": {
         "en": {
@@ -130884,112 +132156,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Google 雲端硬碟共用的 rclone client_id 將於 2026 年停用，因此連線需要您自己的「桌面應用程式 (Desktop)」OAuth Client ID（約 2 分鐘）。重要提示：在 Google 的「測試 (Testing)」模式下，權杖每 7 天會過期一次 — 請在 Google Cloud Console 中按一下「發佈應用程式 (Publish App)」（無需驗證）以取得長期存取權限。"
-          }
-        }
-      }
-    },
-    "rclone, aria2c, yt-dlp, FFmpeg, FFprobe, and QuickJS are bundled with the app: Homebrew, Python, and system-wide installation are not required. A missing component does not disable other downloads.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe, and QuickJS are bundled with the app: Homebrew, Python, and system-wide installation are not required. A missing component does not disable other downloads."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe и QuickJS встроены в приложение: Homebrew, Python и установка в систему не требуются. Отсутствие одного компонента не отключает остальные загрузки."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone、aria2c、yt-dlp、FFmpeg、FFprobe 和 QuickJS 已随附于应用中：无需 Homebrew、Python 和系统级安装。缺少某个组件不会禁用其他下载。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone、aria2c、yt-dlp、FFmpeg、FFprobe 與 QuickJS 皆已隨附於應用程式中：不需要 Homebrew、Python 與全系統安裝。缺少某個元件並不會停用其他下載。"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe y QuickJS se incluyen con la aplicación: no se requieren Homebrew, Python ni instalación en todo el sistema. La ausencia de un componente no desactiva las demás descargas."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe und QuickJS sind in der App enthalten: Homebrew, Python und eine systemweite Installation sind nicht erforderlich. Eine fehlende Komponente deaktiviert andere Downloads nicht."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe et QuickJS sont intégrés à l'application : Homebrew, Python et une installation à l'échelle du système ne sont pas requis. L'absence d'un composant ne désactive pas les autres téléchargements."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone、aria2c、yt-dlp、FFmpeg、FFprobe、QuickJS はアプリに同梱されています。Homebrew、Python、システム全体のインストールは必要ありません。コンポーネントが欠落していても、他のダウンロードが無効になることはありません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe, QuickJS는 앱에 번들로 제공되므로 Homebrew, Python 및 시스템 전체 설치가 필요 없습니다. 누락된 구성요소가 있어도 다른 다운로드는 비활성화되지 않습니다."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe e QuickJS vêm embutidos no aplicativo: Homebrew, Python e instalação em todo o sistema não são necessários. A ausência de um componente não desativa os demais downloads."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe e QuickJS sono integrati nell'app: Homebrew, Python e l'installazione a livello di sistema non sono richiesti. La mancanza di un componente non disabilita gli altri download."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe ve QuickJS uygulamayla birlikte gelir: Homebrew, Python ve sistem genelinde kurulum gerekmez. Eksik bir bileşen diğer indirmeleri devre dışı bırakmaz."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Programy rclone, aria2c, yt-dlp, FFmpeg, FFprobe i QuickJS są dołączone do aplikacji: Homebrew, Python oraz instalacja w całym systemie nie są wymagane. Brakujący komponent nie wyłącza innych pobierań."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe та QuickJS постачаються разом із програмою: Homebrew, Python та загальносистемна установка не потрібні. Відсутність одного компонента не вимикає інші завантаження."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe en QuickJS zijn bij de app geleverd: Homebrew, Python en installatie over het hele systeem zijn niet vereist. Een ontbrekende component schakelt andere downloads niet uit."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe, dan QuickJS disertakan dalam aplikasi: Homebrew, Python, dan instalasi seluruh sistem tidak diperlukan. Komponen yang hilang tidak menonaktifkan unduhan lainnya."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone, aria2c, yt-dlp, FFmpeg, FFprobe và QuickJS được tích hợp sẵn trong ứng dụng: Homebrew, Python và cài đặt toàn hệ thống là không bắt buộc. Việc thiếu một thành phần sẽ không vô hiệu hóa các lượt tải xuống khác."
           }
         }
       }

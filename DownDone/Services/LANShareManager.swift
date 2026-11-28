@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Darwin
 import Foundation
@@ -87,7 +88,7 @@ final class LANShareManager: ObservableObject {
     private var addressAttempts = AttemptLimiter<Data>()
     private var deviceAttempts = AttemptLimiter<String>()
 
-    private final class Operation {
+    @MainActor private final class Operation {
         let isIncoming: Bool
         let address: Data?
         var peerID: String?
@@ -98,6 +99,7 @@ final class LANShareManager: ObservableObject {
         var timeout: Task<Void, Never>?
         var confirmation: CheckedContinuation<Bool, Error>?
         var approval: CheckedContinuation<URL?, Error>?
+        var waitingError: NWError?
         var interruption: Error?
         var progressSample: (instant: ContinuousClock.Instant, bytes: UInt64)?
 
@@ -293,24 +295,43 @@ final class LANShareManager: ObservableObject {
         try Task.checkCancellation()
         let rawConnection = NWConnection(to: endpoint, using: Self.tcpParameters())
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            rawConnection.stateUpdateHandler = { [weak rawConnection] state in
-                guard let rawConnection, rawConnection.stateUpdateHandler != nil else { return }
-                switch state {
-                case .ready:
-                    rawConnection.stateUpdateHandler = nil
-                    if Self.isSameSubnet(rawConnection.currentPath) {
-                        continuation.resume()
-                    } else {
-                        continuation.resume(throwing: LANError.disconnected)
-                    }
-                case .failed(let error):
-                    rawConnection.stateUpdateHandler = nil
+            var didResume = false
+            let finish: @MainActor (Result<Void, Error>) -> Void = { result in
+                guard !didResume else { return }
+                didResume = true
+                rawConnection.stateUpdateHandler = nil
+                switch result {
+                case .success:
+                    continuation.resume()
+                case .failure(let error):
                     continuation.resume(throwing: error)
-                case .cancelled:
-                    rawConnection.stateUpdateHandler = nil
-                    continuation.resume(throwing: LANError.disconnected)
-                default:
-                    break
+                }
+            }
+            rawConnection.stateUpdateHandler = { state in
+                Task { @MainActor in
+                    switch state {
+                    case .ready:
+                        operation.waitingError = nil
+                        if Self.isSameSubnet(rawConnection.currentPath) {
+                            finish(.success(()))
+                        } else {
+                            finish(.failure(LANError.disconnected))
+                        }
+                    case .waiting(let error):
+                        operation.waitingError = error
+                        if Self.isPrivacyDenied(error) {
+                            finish(.failure(LANConnectionDiagnostic.privacyDenied))
+                        }
+                    case .failed(let error):
+                        operation.waitingError = nil
+                        finish(.failure(error))
+                    case .cancelled:
+                        finish(.failure(LANError.disconnected))
+                    case .setup, .preparing:
+                        operation.waitingError = nil
+                    default:
+                        break
+                    }
                 }
             }
             operation.connection = LANConnection(rawConnection)
@@ -320,7 +341,29 @@ final class LANShareManager: ObservableObject {
         return connection
     }
 
-    // A TXT/SRV record can be forged. Check the actual route before sending a handshake or offer.
+    private enum LANConnectionDiagnostic: LocalizedError {
+        case privacyDenied
+        case waitingTimeout(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .privacyDenied:
+                return L10n.t("Local Network access was denied. Allow DownDone in System Settings > Privacy & Security > Local Network.")
+            case .waitingTimeout(let reason):
+                return "\(L10n.t("The local connection timed out while waiting:")) \(reason)"
+            }
+        }
+    }
+
+    private nonisolated static func isPrivacyDenied(_ error: NWError) -> Bool {
+        switch error {
+        case .posix(let code): return code == .EPERM
+        case .dns(let code): return code == -65570 // kDNSServiceErr_PolicyDenied
+        default: return false
+        }
+    }
+
+    // A TXT/SRV record can be forged. Check the actual route before sending an offer.
     private nonisolated static func isSameSubnet(_ path: NWPath?) -> Bool {
         guard let path, let localEndpoint = path.localEndpoint, let remoteEndpoint = path.remoteEndpoint,
               let local = sourceAddress(localEndpoint), let remote = sourceAddress(remoteEndpoint),
@@ -333,37 +376,46 @@ final class LANShareManager: ObservableObject {
         for entry in sequence(first: addresses, next: { $0.pointee.ifa_next }) {
             let interface = entry.pointee
             guard interface.ifa_flags & UInt32(IFF_UP) != 0,
-                  interface.ifa_flags & UInt32(IFF_POINTOPOINT) == 0,
+                  interface.ifa_flags & UInt32(IFF_POINTOPOINT | IFF_LOOPBACK) == 0,
                   let name = interface.ifa_name,
                   interfaces.isEmpty || interfaces.contains(String(cString: name)),
                   let address = interface.ifa_addr, Int32(address.pointee.sa_family) == family,
                   let mask = interface.ifa_netmask,
                   ipBytes(address, family: family) == local else { continue }
-            let maskBytes = ipBytes(mask, family: family)
-            if maskBytes.contains(where: { $0 != 0 }),
-               zip(zip(local, remote), maskBytes).allSatisfy({ pair, byte in (pair.0 ^ pair.1) & byte == 0 }) {
-                return true
-            }
+            if sameLANSubnet(local: local, remote: remote, mask: ipBytes(mask, family: family)) { return true }
         }
         return false
     }
 
-    private nonisolated static func ipBytes(_ address: UnsafePointer<sockaddr>, family: Int32) -> Data {
-        let offset: Int
-        let count: Int
-        if family == AF_INET {
-            offset = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr) ?? 4
-            count = 4
-        } else {
-            offset = MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr) ?? 8
-            count = 16
+    nonisolated static func sameLANSubnet(local: Data, remote: Data, mask: Data) -> Bool {
+        guard local.count == remote.count, local.count == mask.count,
+              local.count == 4 || local.count == 16 else { return false }
+        func localRange(_ ip: Data) -> Bool {
+            if ip.count == 4 {
+                return ip[0] == 10 || (ip[0] == 172 && (16...31).contains(ip[1])) ||
+                    (ip[0] == 192 && ip[1] == 168) || (ip[0] == 169 && ip[1] == 254)
+            }
+            return ip[0] & 0xfe == 0xfc || (ip[0] == 0xfe && ip[1] & 0xc0 == 0x80)
         }
-        let bytes = UnsafeRawBufferPointer(start: address, count: Int(address.pointee.sa_len))
-        // A Darwin netmask sockaddr can omit trailing zero bytes.
-        let addressBytes = bytes.dropFirst(offset).prefix(count)
-        var result = Data(addressBytes)
-        result.append(Data(repeating: 0, count: count - addressBytes.count))
-        // Darwin embeds the interface index in bytes 2–3 of a scoped IPv6 link-local address.
+        guard localRange(local), localRange(remote) else { return false }
+        // Link-local addresses are on-link even when Darwin reports a host netmask.
+        if local.count == 4, local[0] == 169, local[1] == 254, remote[0] == 169, remote[1] == 254 { return true }
+        if local.count == 16, local[0] == 0xfe, local[1] & 0xc0 == 0x80,
+           remote[0] == 0xfe, remote[1] & 0xc0 == 0x80 { return true }
+        return mask.contains(where: { $0 != 0 }) &&
+            zip(zip(local, remote), mask).allSatisfy { pair, byte in (pair.0 ^ pair.1) & byte == 0 }
+    }
+
+    nonisolated static func ipBytes(_ address: UnsafePointer<sockaddr>, family: Int32) -> Data {
+        let offset = family == AF_INET ? (MemoryLayout<sockaddr_in>.offset(of: \.sin_addr) ?? 4) :
+            (MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr) ?? 8)
+        let count = family == AF_INET ? 4 : 16
+        let length = max(0, min(count, Int(address.pointee.sa_len) - offset))
+        var result = Data()
+        if length > 0 {
+            result.append(UnsafeRawPointer(address).advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: length)
+        }
+        result.append(Data(repeating: 0, count: count - length))
         if family == AF_INET6, result[0] == 0xfe, result[1] & 0xc0 == 0x80 {
             result[2] = 0
             result[3] = 0
@@ -485,23 +537,34 @@ final class LANShareManager: ObservableObject {
     }
 
     private func updatePeers(_ results: Set<NWBrowser.Result>) {
-        var unique: [String: LANPeer] = [:]
+        var unique: [String: (peer: LANPeer, rank: Int)] = [:]
         for result in results {
-            guard unique.count < 128, case .bonjour(let txt) = result.metadata, txt["v"] == "1",
+            guard case .bonjour(let txt) = result.metadata, txt["v"] == "1",
                   let advertisedID = txt["id"], let id = LANIdentity.normalizedID(advertisedID), id != deviceID,
                   let name = txt["name"].flatMap(Self.validName),
                   let os = txt["os"], os == "macos" || os == "windows" else { continue }
+            guard unique[id] != nil || unique.count < 128 else { continue }
             let peer = LANPeer(id: id, name: name, os: os, endpoint: result.endpoint)
-            if let previous = unique[id], previous.endpoint.debugDescription <= peer.endpoint.debugDescription {
-                continue
-            }
-            unique[id] = peer
+            let rank = result.interfaces.map { Self.interfaceRank(name: $0.name, type: $0.type) }.max() ?? 0
+            if let previous = unique[id], previous.rank > rank ||
+                (previous.rank == rank && previous.peer.endpoint.debugDescription <= peer.endpoint.debugDescription) { continue }
+            unique[id] = (peer, rank)
         }
-        let sorted = unique.values.sorted { left, right in
+        let sorted = unique.values.map(\.peer).sorted { left, right in
             let order = left.name.localizedStandardCompare(right.name)
             return order == .orderedSame ? left.id < right.id : order == .orderedAscending
         }
         if sorted != peers { peers = sorted }
+    }
+
+    nonisolated static func interfaceRank(name: String, type: NWInterface.InterfaceType) -> Int {
+        let lower = name.lowercased()
+        if ["bridge", "utun", "feth", "lo", "awdl", "llw", "gif", "stf", "vmenet"].contains(where: { lower.hasPrefix($0) }) || type == .loopback { return 0 }
+        switch type {
+        case .wiredEthernet: return 3
+        case .wifi: return 2
+        default: return 1
+        }
     }
 
     private static func validName(_ rawValue: String) -> String? {
@@ -509,7 +572,7 @@ final class LANShareManager: ObservableObject {
         return LANIdentity.isValidName(value) ? value : nil
     }
 
-    private nonisolated static func sourceAddress(_ endpoint: NWEndpoint) -> Data? {
+    nonisolated static func sourceAddress(_ endpoint: NWEndpoint) -> Data? {
         guard case .hostPort(let host, _) = endpoint else { return nil }
         switch host {
         case .ipv4(let address): return address.rawValue
@@ -593,6 +656,10 @@ final class LANShareManager: ObservableObject {
                     id: id, name: offer.shareName, peerName: offer.senderName, isIncoming: true,
                     state: .waiting, code: code, totalBytes: offer.totalBytes
                 ))
+                if let app = NSApp, app.activationPolicy() != .prohibited {
+                    app.requestUserAttention(.criticalRequest)
+                    (app.keyWindow ?? app.windows.first(where: { $0.isVisible }))?.makeKeyAndOrderFront(nil)
+                }
                 armTimeout(id, after: .seconds(LANTransfer.approvalSeconds))
             }
         } onCancel: {
@@ -606,7 +673,9 @@ final class LANShareManager: ObservableObject {
         operation.timeout = Task { [weak self] in
             do { try await Task.sleep(for: delay) } catch { return }
             guard !Task.isCancelled else { return }
-            self?.interrupt(id, with: LANError.timedOut)
+            guard let self, let operation = self.operations[id] else { return }
+            let error: Error = operation.waitingError.map { LANConnectionDiagnostic.waitingTimeout($0.localizedDescription) } ?? LANError.timedOut
+            self.interrupt(id, with: error)
         }
     }
 

@@ -1,0 +1,159 @@
+import Combine
+import CryptoKit
+import Foundation
+
+final class DownloadedComponentStore: @unchecked Sendable {
+    static let shared = DownloadedComponentStore()
+    struct Selection: Codable {
+        let version: String
+        let sha256: String
+        let executableName: String
+        let installedAt: Date
+    }
+    func directory(for id: DependencyComponentID) throws -> URL {
+        guard DependencyCatalog.bundled.contains(where: { $0.id == id }) else { throw InstallError.invalid }
+        return try ApplicationPaths.provider.applicationSupportDirectory().appendingPathComponent("Components/\(id.rawValue)", isDirectory: true)
+    }
+    static func validFile(_ url: URL, digest: String) -> Bool {
+        guard digest.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil,
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false,
+              let size = values.fileSize, size > 0, size <= 250 * 1_024 * 1_024,
+              let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return false }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == digest
+    }
+    func candidate(for descriptor: DependencyDescriptor) -> URL? {
+        guard let dir = try? directory(for: descriptor.id) else { return nil }
+        let active = dir.appendingPathComponent("active.json")
+        guard let values = try? active.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false,
+              let size = values.fileSize, size > 0, size < 16_384,
+              let data = try? Data(contentsOf: active), data.count < 16_384,
+              let selection = try? JSONDecoder().decode(Selection.self, from: data),
+              selection.executableName == descriptor.executableName,
+              selection.sha256.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil else { return nil }
+        let file = dir.appendingPathComponent(selection.sha256, isDirectory: true).appendingPathComponent(selection.executableName)
+        return Self.validFile(file, digest: selection.sha256) ? file : nil
+    }
+}
+
+enum InstallError: LocalizedError {
+    case invalid, integrity, executable, archive, aria2
+    var errorDescription: String? {
+        switch self {
+        case .aria2: return "aria2 is not available as an official macOS binary. Install it with Homebrew: brew install aria2, or choose a trusted executable manually."
+        case .invalid: return "The component download failed or exceeded its size limit."
+        case .integrity: return "The component failed its SHA-256 integrity check."
+        case .executable: return "The component is incompatible with this Mac or failed its version check."
+        case .archive: return "The component archive is unsafe or invalid."
+        }
+    }
+}
+
+@MainActor final class ComponentInstaller: ObservableObject {
+    struct Progress { var fraction: Double?; var message: String; var running: Bool }
+    @Published private(set) var progress: [DependencyComponentID: Progress] = [:]
+    private struct Release {
+        let url: String; let archiveHash: String; let member: String?
+    }
+    private func release(_ id: DependencyComponentID) -> Release? {
+        switch id {
+        case .rclone: return Release(url: "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-osx-arm64.zip", archiveHash: "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7", member: "rclone-v1.76.0-osx-arm64/rclone")
+        case .ytDlp: return Release(url: "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos", archiveHash: DependencyCatalog.ytDlpDescriptor.bundledSHA256, member: nil)
+        case .ffmpeg: return Release(url: "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795261780_N-129157-g9ced9e345c/ffmpeg.zip", archiveHash: "db5027ab3575f9bf74440033c3ba7b773caa49c4283c09fd724ef3842c74fc75", member: "ffmpeg")
+        case .ffprobe: return Release(url: "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795261780_N-129157-g9ced9e345c/ffprobe.zip", archiveHash: "0369790df0499904599c52801cb19934c6c99119b6d8fdc6d2c55990e3ef1d21", member: "ffprobe")
+        case .quickJS: return Release(url: "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-darwin-arm64", archiveHash: DependencyCatalog.quickJSDescriptor.bundledSHA256, member: nil)
+        default: return nil
+        }
+    }
+    func install(_ id: DependencyComponentID) async {
+        guard progress[id]?.running != true else { return }
+        progress[id] = Progress(fraction: nil, message: "Downloading…", running: true)
+        do {
+            guard id != .aria2 else { throw InstallError.aria2 }
+            guard let descriptor = DependencyManager.shared.descriptor(for: id), let release = release(id), let url = URL(string: release.url) else { throw InstallError.invalid }
+            let directory = try DownloadedComponentStore.shared.directory(for: id)
+            try SecureFiles.ensurePrivateDirectory(directory)
+            let stage = directory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+            try SecureFiles.ensurePrivateDirectory(stage)
+            defer { try? FileManager.default.removeItem(at: stage) }
+            let archive = stage.appendingPathComponent("download")
+            FileManager.default.createFile(atPath: archive.path, contents: nil)
+            let output = try FileHandle(forWritingTo: archive)
+            defer { try? output.close() }
+            let session = URLSession(configuration: .ephemeral, delegate: ComponentRedirectDelegate(), delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            let (bytes, response) = try await session.bytes(from: url)
+            let limit = (id == .ffmpeg || id == .ffprobe ? 250 : 96) * 1_024 * 1_024
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200, let final = http.url, ComponentRedirectDelegate.allowed(final), response.expectedContentLength <= Int64(limit) else { throw InstallError.invalid }
+            var buffer = Data(); var count = 0
+            for try await byte in bytes {
+                count += 1
+                guard count <= limit else { throw InstallError.invalid }
+                buffer.append(byte)
+                if buffer.count >= 65_536 {
+                    try output.write(contentsOf: buffer); buffer.removeAll(keepingCapacity: true)
+                    progress[id] = Progress(fraction: response.expectedContentLength > 0 ? Double(count) / Double(response.expectedContentLength) : nil, message: "Downloading…", running: true)
+                }
+            }
+            try output.write(contentsOf: buffer); try output.close()
+            guard count > 0, DownloadedComponentStore.validFile(archive, digest: release.archiveHash) else { throw InstallError.integrity }
+            progress[id] = Progress(fraction: nil, message: "Verifying…", running: true)
+            let binary = stage.appendingPathComponent(descriptor.executableName)
+            if let member = release.member {
+                let listing = try await ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/zipinfo"), arguments: ["-1", archive.path], timeout: 15, environment: nil, onOutput: nil)
+                let entries = listing.stdoutText.split(whereSeparator: \.isNewline).map(String.init)
+                guard listing.exitCode == 0, entries.filter({ $0 == member }).count == 1,
+                      entries.allSatisfy({ !$0.hasPrefix("/") && !$0.contains("\\") && !$0.split(separator: "/").contains("..") }) else { throw InstallError.archive }
+                let verbose = try await ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/zipinfo"), arguments: ["-l", archive.path], timeout: 15, environment: nil, onOutput: nil)
+                guard verbose.exitCode == 0, !verbose.stdoutText.split(whereSeparator: \.isNewline).contains(where: { $0.first == "l" }) else { throw InstallError.archive }
+                // Extract only the named entry to stdout, never paths from the archive.
+                let extracted = try await ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/unzip"), arguments: ["-p", archive.path, member], timeout: 60, environment: nil, outputLimit: 250 * 1_024 * 1_024, onOutput: nil)
+                guard extracted.exitCode == 0, !extracted.timedOut else { throw InstallError.archive }
+                try extracted.stdout.write(to: binary)
+            } else { try FileManager.default.moveItem(at: archive, to: binary) }
+            guard DownloadedComponentStore.validFile(binary, digest: descriptor.bundledSHA256) else { throw InstallError.integrity }
+            guard MachOArchitecture.isCompatible(withHost: MachOArchitecture.architectures(ofFileAt: binary)) else { throw InstallError.executable }
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+            let probe = try await ProcessRunner.shared.run(executableURL: binary, arguments: descriptor.versionArguments, timeout: 15, environment: ["PATH": "/usr/bin:/bin", "HOME": stage.path], onOutput: nil)
+            guard probe.exitCode == 0, !probe.timedOut, probe.stdoutText.lowercased().contains(descriptor.versionOutputNeedle.lowercased()) else { throw InstallError.executable }
+            let destination = directory.appendingPathComponent(descriptor.bundledSHA256, isDirectory: true)
+            let existing = destination.appendingPathComponent(descriptor.executableName)
+            let prepared = stage.appendingPathComponent("prepared", isDirectory: true)
+            try FileManager.default.createDirectory(at: prepared, withIntermediateDirectories: false)
+            try FileManager.default.moveItem(at: binary, to: prepared.appendingPathComponent(descriptor.executableName))
+            if FileManager.default.fileExists(atPath: destination.path) {
+                guard DownloadedComponentStore.validFile(existing, digest: descriptor.bundledSHA256) else { throw InstallError.integrity }
+            } else {
+                try FileManager.default.moveItem(at: prepared, to: destination)
+            }
+            if id == .ytDlp {
+                let legacy = directory.appendingPathComponent("active.json")
+                let separate = directory.appendingPathComponent("verified-update.json")
+                if !FileManager.default.fileExists(atPath: separate.path), let data = try? Data(contentsOf: legacy),
+                   (try? JSONDecoder().decode(YTDLPUpdateStore.Release.self, from: data)) != nil {
+                    try SecureFiles.writePrivateAtomic(data, to: separate)
+                }
+            }
+            let selection = DownloadedComponentStore.Selection(version: descriptor.pinnedVersion, sha256: descriptor.bundledSHA256, executableName: descriptor.executableName, installedAt: Date())
+            try SecureFiles.writePrivateAtomic(try JSONEncoder().encode(selection), to: directory.appendingPathComponent("active.json"))
+            progress[id] = Progress(fraction: 1, message: "Downloaded", running: false)
+        } catch { progress[id] = Progress(fraction: nil, message: error.localizedDescription, running: false) }
+    }
+    func removeDownloaded(_ id: DependencyComponentID) throws {
+        guard let descriptor = DependencyManager.shared.descriptor(for: id), let candidate = DownloadedComponentStore.shared.candidate(for: descriptor) else { throw InstallError.invalid }
+        let dir = try DownloadedComponentStore.shared.directory(for: id)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("active.json"))
+        try FileManager.default.removeItem(at: candidate.deletingLastPathComponent())
+        progress[id] = nil
+    }
+}
+
+private final class ComponentRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    static func allowed(_ url: URL) -> Bool {
+        url.scheme == "https" && ["downloads.rclone.org", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "api.github.com", "ffmpeg.martin-riedl.de"].contains(url.host ?? "")
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(request.url.map(Self.allowed) == true ? request : nil)
+    }
+}

@@ -318,10 +318,40 @@ extension AppUpdater: SPUUserDriver {
     }
 
     private static func friendlyErrorMessage(for error: any Error) -> String {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain {
-            return L10n.t("Could not connect to GitHub to check for updates.")
+        var current: NSError? = error as NSError
+        for _ in 0..<8 {
+            guard let nsError = current else { break }
+            if nsError.domain == NSURLErrorDomain {
+                switch nsError.code {
+                case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost:
+                    return L10n.t("Could not check for updates: the internet connection is unavailable.")
+                case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed, NSURLErrorCannotConnectToHost:
+                    return L10n.t("Could not connect to the update server. Check your network and DNS settings.")
+                case NSURLErrorTimedOut:
+                    return L10n.t("The connection to the update server timed out.")
+                case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate,
+                     NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+                     NSURLErrorServerCertificateNotYetValid, NSURLErrorClientCertificateRejected,
+                     NSURLErrorClientCertificateRequired:
+                    return L10n.t("Could not establish a secure connection to the update server. Check its TLS certificate.")
+                default:
+                    return L10n.f("Could not connect to the update server: %@", nsError.localizedDescription)
+                }
+            }
+            if nsError.domain == "SUSparkleErrorDomain" {
+                // SPUDownloader puts the HTTP status at the end of its description, not in the error code.
+                let description = nsError.localizedDescription
+                if description.contains("A network error occurred while downloading "),
+                   let range = description.range(of: #"\(([1-5][0-9]{2})\)$"#, options: .regularExpression),
+                   let status = Int(description[range].dropFirst().dropLast()) {
+                    if status == 404 {
+                        return L10n.t("The update server returned HTTP 404. The appcast may be missing or the release repository may be private.")
+                    }
+                    return L10n.f("The update server returned HTTP %ld.", status)
+                }
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
         }
-        return nsError.localizedDescription
+        return (error as NSError).localizedDescription
     }
 }

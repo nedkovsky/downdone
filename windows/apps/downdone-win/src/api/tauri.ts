@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import type { AccountDto, AppSettings, CloudProvider, ComponentStatusDto, DirectoryListingDto, DownloadEventDto, DownloadJobDto, EnqueueRcloneRequest, OAuthPendingResultDto } from '../types/ipc';
+import type { AccountDto, AppSettings, CloudProvider, ComponentDownloadProgressDto, ComponentStatusDto, DirectoryListingDto, DownloadEventDto, DownloadJobDto, EnqueueRcloneRequest, OAuthPendingResultDto } from '../types/ipc';
 
 export const api = {
   getSettings: () => invoke<AppSettings>('get_settings'),
@@ -12,6 +12,10 @@ export const api = {
   pickExecutable: (initialDir: string | null = null) => invoke<string | null>('pick_executable', { initialDir }),
   revealInExplorer: (path: string) => invoke<void>('reveal_in_explorer', { path }),
   checkPathsExist: (paths: string[]) => invoke<boolean[]>('check_paths_exist', { paths }),
+  downloadComponent: (id: string) => invoke<ComponentStatusDto>('download_component', { id }),
+  downloadMissingComponents: () => invoke<ComponentStatusDto[]>('download_missing_components'),
+  removeDownloadedComponent: (id: string) => invoke<ComponentStatusDto>('remove_downloaded_component', { id }),
+  onComponentsProgress: (callback: (event: ComponentDownloadProgressDto) => void) => listen<ComponentDownloadProgressDto>('components:progress', event => callback(event.payload)),
   listComponents: () => invoke<ComponentStatusDto[]>('list_components'),
   validateAllComponents: () => invoke<ComponentStatusDto[]>('validate_all_components'),
   validateComponent: (id: string) => invoke<ComponentStatusDto>('validate_component', { id }),

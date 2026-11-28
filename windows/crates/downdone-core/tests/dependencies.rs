@@ -234,3 +234,78 @@ async fn registration_and_update() {
         assert!(!runner.calls.lock().unwrap().contains(&link));
     }
 }
+
+#[tokio::test]
+async fn discovery_reports_real_failure_or_clean_missing_message() {
+    let dir = tempdir().unwrap();
+    let (mut manager, _, _, bundled) = setup(dir.path());
+    manager.locator = Arc::new(Locator(vec![dir.path().join("missing-system.exe")]));
+    manager.descriptors[0].bundled_sha256 = Some("wrong".into());
+    let message = manager.validate("rclone").await.message.unwrap();
+    assert!(message.contains("SHA-256 mismatch"), "{message}");
+    fs::remove_file(bundled).unwrap();
+    let message = manager.validate("rclone").await.message.unwrap();
+    assert!(
+        message.ends_with(
+            "Executable not found in bundled helpers, PATH, or standard install folders."
+        ),
+        "{message}"
+    );
+    assert!(!message.contains("missing-system.exe"));
+}
+
+#[tokio::test]
+async fn ytdlp_accepts_other_versions_but_requires_a_version() {
+    let dir = tempdir().unwrap();
+    let (mut manager, runner, _, _) = setup(dir.path());
+    let system = dir.path().join("yt-dlp.exe");
+    fs::write(&system, pe(0x8664, false)).unwrap();
+    manager.locator = Arc::new(Locator(vec![system]));
+    for version in ["2025.03.31", "2027.01.01"] {
+        *runner.output.lock().unwrap() = version.into();
+        let status = manager.validate("yt-dlp").await;
+        assert!(status.is_available, "{:?}", status.message);
+        assert_eq!(status.version.as_deref(), Some(version));
+    }
+    *runner.output.lock().unwrap() = "not a version".into();
+    let status = manager.validate("yt-dlp").await;
+    assert!(!status.is_available);
+    assert!(status
+        .message
+        .unwrap()
+        .contains("File does not behave like yt-dlp."));
+}
+
+#[tokio::test]
+async fn downloaded_activation_tamper_and_removal() {
+    let dir = tempdir().unwrap();
+    let (manager, _, _, bundled) = setup(dir.path());
+    let components = dir.path().join("Components");
+    let manager = manager.with_components_dir(components.clone());
+    let bytes = pe(0x8664, false);
+    let record = DownloadedComponentRecord {
+        version: "1.76.0".into(),
+        sha256: hash(&bytes),
+        executable_name: "rclone.exe".into(),
+        installed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let binary = components
+        .join("rclone")
+        .join(&record.sha256)
+        .join("rclone.exe");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, bytes).unwrap();
+    let store = DownloadedComponentStore::new(components);
+    store.write("rclone", &record).unwrap();
+    assert_eq!(manager.sync_candidate_path("rclone"), Some(binary.clone()));
+    let status = manager.validate("rclone").await;
+    assert_eq!(status.source, Some(DependencyComponentSource::Downloaded));
+    assert!(status.integrity_verified);
+    assert_eq!(status.state, DependencyValidationState::Ready);
+    fs::write(&binary, b"tampered").unwrap();
+    assert!(store.resolve("rclone").is_none());
+    assert_eq!(manager.validate("rclone").await.path, Some(bundled.clone()));
+    store.remove("rclone").unwrap();
+    assert!(!binary.exists());
+    assert_eq!(manager.validate("rclone").await.path, Some(bundled));
+}

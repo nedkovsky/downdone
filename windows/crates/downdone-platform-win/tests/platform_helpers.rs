@@ -1,6 +1,9 @@
 use downdone_platform_win::{
     paths::resolve_data_dir,
-    util::{credential_target_name, known_windows_candidate_paths, to_wide_null, zeroize_bytes},
+    util::{
+        credential_target_name, known_windows_candidate_paths,
+        known_windows_candidate_paths_with_path, to_wide_null, zeroize_bytes,
+    },
 };
 use std::{
     collections::HashSet,
@@ -99,4 +102,26 @@ fn data_directory_prefers_known_folder() {
         PathBuf::from("env").join("DownDone")
     );
     assert!(resolve_data_dir(None, None).is_err());
+}
+
+#[test]
+fn path_candidates_are_included_and_deduplicated() {
+    let root = Path::new("root");
+    let winget = root.join("Microsoft/WinGet/Links");
+    let custom = root.join("custom");
+    let path_env = std::env::join_paths([&custom, &winget, &custom]).unwrap();
+    let paths = known_windows_candidate_paths_with_path(
+        "yt-dlp",
+        Some(root),
+        Some(root),
+        Some(root),
+        Some(root),
+        Some(root),
+        Some(&path_env),
+    );
+    assert!(paths.contains(&custom.join("yt-dlp.exe")));
+    assert!(paths.contains(&winget.join("yt-dlp.exe")));
+    assert!(paths.contains(&root.join("scoop/shims/yt-dlp.exe")));
+    assert!(paths.contains(&root.join("chocolatey/bin/yt-dlp.exe")));
+    assert_eq!(paths.len(), paths.iter().collect::<HashSet<_>>().len());
 }

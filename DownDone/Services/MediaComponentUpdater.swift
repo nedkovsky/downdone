@@ -200,7 +200,8 @@ final class YTDLPUpdateStore: Sendable {
     }
 
     private func readSelection(in directory: URL) -> Release? {
-        let url = selection(in: directory)
+        let preferred = selection(in: directory)
+        let url = FileManager.default.fileExists(atPath: preferred.path) ? preferred : directory.appendingPathComponent("active.json")
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
         guard let data = try? file.read(upToCount: 100_001), data.count <= 100_000 else { return nil }
@@ -208,7 +209,7 @@ final class YTDLPUpdateStore: Sendable {
     }
 
     private func selection(in directory: URL) -> URL {
-        directory.appendingPathComponent("active.json")
+        directory.appendingPathComponent("verified-update.json")
     }
 
     private func binary(named digest: String, in directory: URL) -> URL {

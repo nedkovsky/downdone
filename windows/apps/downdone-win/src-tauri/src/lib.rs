@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod dto;
+pub mod installer;
 #[cfg(not(windows))]
 pub mod platform_fallback;
 pub mod settings;
@@ -52,6 +53,9 @@ pub fn run() {
             commands::pick_executable,
             commands::reveal_in_explorer,
             commands::check_paths_exist,
+            commands::download_component,
+            commands::download_missing_components,
+            commands::remove_downloaded_component,
             commands::list_components,
             commands::validate_all_components,
             commands::validate_component,

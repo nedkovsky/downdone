@@ -220,6 +220,13 @@ final class DependencyManager: @unchecked Sendable {
         if let user = userPath(for: id) {
             result.append((user, .user))
         }
+        if id == .ytDlp, let candidate = ytdlpUpdates?.activeCandidate(newerThan: descriptor.pinnedVersion),
+           DownloadedComponentStore.validFile(candidate.url, digest: candidate.digest) {
+            result.append((candidate.url, .verifiedUpdate))
+        }
+        if let downloaded = DownloadedComponentStore.shared.candidate(for: descriptor) {
+            result.append((downloaded, .downloaded))
+        }
         if let bundled = bundledURL(for: id) {
             result.append((bundled, .bundled))
         }
@@ -340,6 +347,13 @@ final class DependencyManager: @unchecked Sendable {
                 case .failure(let message):
                     notes.append(message)
                 }
+            }
+        }
+
+        if let downloaded = DownloadedComponentStore.shared.candidate(for: descriptor) {
+            switch await validateExecutable(downloaded, descriptor: descriptor, source: .downloaded, integrityVerified: true, additionalWarning: nil) {
+            case .success(let status): return ValidationOutcome(status: status, url: downloaded)
+            case .failure(let message): notes.append(message)
             }
         }
 

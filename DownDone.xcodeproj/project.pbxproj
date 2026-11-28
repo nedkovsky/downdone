@@ -71,6 +71,7 @@
 		BC000000000000000000003E /* BrowserDownloadViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000003E /* BrowserDownloadViewModel.swift */; };
 		BC000000000000000000003F /* BrowserDownloadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000003F /* BrowserDownloadView.swift */; };
 		BC0000000000000000000041 /* DependencyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000041 /* DependencyManager.swift */; };
+		BC00000000000000000D0010 /* ComponentInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0010 /* ComponentInstaller.swift */; };
 		BC0000000000000000000042 /* DependencyCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000042 /* DependencyCatalog.swift */; };
 		BC0000000000000000000043 /* MachOArchitecture.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000043 /* MachOArchitecture.swift */; };
 		BC0000000000000000000044 /* ComponentsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000044 /* ComponentsSection.swift */; };
@@ -217,6 +218,7 @@
 		FB000000000000000000003E /* BrowserDownloadViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserDownloadViewModel.swift; sourceTree = "<group>"; };
 		FB000000000000000000003F /* BrowserDownloadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserDownloadView.swift; sourceTree = "<group>"; };
 		FB0000000000000000000041 /* DependencyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DependencyManager.swift; sourceTree = "<group>"; };
+		FB00000000000000000D0010 /* ComponentInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComponentInstaller.swift; sourceTree = "<group>"; };
 		FB0000000000000000000042 /* DependencyCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DependencyCatalog.swift; sourceTree = "<group>"; };
 		FB0000000000000000000043 /* MachOArchitecture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachOArchitecture.swift; sourceTree = "<group>"; };
 		FB0000000000000000000044 /* ComponentsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComponentsSection.swift; sourceTree = "<group>"; };
@@ -466,6 +468,7 @@
 				FB000000000000000000003C /* WebKitDownloadEngine.swift */,
 				FB000000000000000000003D /* BrowserSessionManager.swift */,
 				FB0000000000000000000041 /* DependencyManager.swift */,
+				FB00000000000000000D0010 /* ComponentInstaller.swift */,
 				FB0000000000000000000042 /* DependencyCatalog.swift */,
 				FB0000000000000000000043 /* MachOArchitecture.swift */,
 				FB000000000000000000005B /* CloudProviderProfiles.swift */,
@@ -754,6 +757,7 @@
 				BC000000000000000000003E /* BrowserDownloadViewModel.swift in Sources */,
 				BC000000000000000000003F /* BrowserDownloadView.swift in Sources */,
 				BC0000000000000000000041 /* DependencyManager.swift in Sources */,
+				BC00000000000000000D0010 /* ComponentInstaller.swift in Sources */,
 				BC0000000000000000000042 /* DependencyCatalog.swift in Sources */,
 				BC0000000000000000000043 /* MachOArchitecture.swift in Sources */,
 				BC0000000000000000000044 /* ComponentsSection.swift in Sources */,

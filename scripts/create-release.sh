@@ -11,6 +11,8 @@
 # Использование:
 #   ./scripts/create-release.sh                # собрать и подготовить dist/release/
 #   ./scripts/create-release.sh --publish      # собрать и опубликовать через gh release create
+#   RELEASE_REPO=owner/repo ./scripts/create-release.sh --version 1.2.3 --build 42
+#   ./scripts/create-release.sh --allow-same-build  # разрешить повторный build
 #   RELEASE_SIGN=local ./scripts/create-release.sh  # локальная подпись (для тестов на своём Mac)
 
 set -euo pipefail
@@ -18,26 +20,56 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-GITHUB_REPO="${GITHUB_REPO:-nedkovsky/downdone}"
+RELEASE_REPO="${RELEASE_REPO:-nedkovsky/downdone}"
 RELEASE_DIR="$REPO_ROOT/dist/release"
 PUBLISH=0
-
-for arg in "$@"; do
-    case "$arg" in
-        --publish) PUBLISH=1 ;;
-        *) echo "Неизвестный аргумент: $arg" >&2; exit 1 ;;
-    esac
-done
+ALLOW_SAME_BUILD=0
+VERSION_OVERRIDE=""
+BUILD_OVERRIDE=""
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
 
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --publish) PUBLISH=1; shift ;;
+        --allow-same-build) ALLOW_SAME_BUILD=1; shift ;;
+        --version|--build)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 требует значение"
+            if [[ "$1" == --version ]]; then VERSION_OVERRIDE="$2"; else BUILD_OVERRIDE="$2"; fi
+            shift 2 ;;
+        *) die "Неизвестный аргумент: $1" ;;
+    esac
+done
+[[ -z "$VERSION_OVERRIDE" || "$VERSION_OVERRIDE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--version должен иметь формат X.Y.Z"
+[[ -z "$BUILD_OVERRIDE" || "$BUILD_OVERRIDE" =~ ^[0-9]+$ ]] || die "--build должен быть целым числом"
+
+BUILD_ARGS=()
+[[ -z "$VERSION_OVERRIDE" ]] || BUILD_ARGS+=(--version "$VERSION_OVERRIDE")
+[[ -z "$BUILD_OVERRIDE" ]] || BUILD_ARGS+=(--build "$BUILD_OVERRIDE")
+if [[ -n "$VERSION_OVERRIDE" || -n "$BUILD_OVERRIDE" ]]; then
+    python3 - "$VERSION_OVERRIDE" "$BUILD_OVERRIDE" <<'PYCODE'
+from pathlib import Path
+import re
+import sys
+
+path = Path("DownDone.xcodeproj/project.pbxproj")
+text = path.read_text()
+for key, value in zip(("MARKETING_VERSION", "CURRENT_PROJECT_VERSION"), sys.argv[1:]):
+    if value:
+        text, count = re.subn(r"(\b" + key + r"\s*=\s*)[^;]+(?=;)", lambda m: m.group(1) + value, text)
+        if not count:
+            raise SystemExit(f"{key} not found in {path}")
+path.write_text(text)
+PYCODE
+fi
+
 # 1. Сборка dist/DownDone.app
 say "1/4. Сборка dist/DownDone.app"
 if [[ -z "${CODESIGN_IDENTITY:-}" && -z "${RELEASE_SIGN:-}" ]]; then
-    RELEASE_SIGN=adhoc ./scripts/build-dist.sh
+    RELEASE_SIGN=adhoc ./scripts/build-dist.sh ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 else
-    ./scripts/build-dist.sh
+    ./scripts/build-dist.sh ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 fi
 
 APP="$REPO_ROOT/dist/DownDone.app"
@@ -48,6 +80,33 @@ BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/
 TAG="v${VERSION}"
 ZIP_NAME="DownDone-${VERSION}-arm64.zip"
 ZIP_PATH="$RELEASE_DIR/$ZIP_NAME"
+
+# Check the built bundle against every existing appcast entry before replacing artifacts.
+if [[ "$ALLOW_SAME_BUILD" -eq 0 && -f "$RELEASE_DIR/appcast.xml" ]]; then
+    python3 - "$RELEASE_DIR/appcast.xml" "$BUILD_NUM" <<'PYCODE'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+path, built = sys.argv[1:]
+def version(value):
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
+        raise SystemExit(f"Cannot compare build version: {value!r}")
+    parts = [int(part) for part in value.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+root = ET.parse(path).getroot()
+key = "{http://www.andymatuschak.org/xml-namespaces/sparkle}version"
+versions = [element.attrib[key] for element in root.iter() if key in element.attrib]
+versions += [element.text.strip() for element in root.iter(key) if element.text and element.text.strip()]
+if versions:
+    highest = max(versions, key=version)
+    if version(built) <= version(highest):
+        raise SystemExit(f"Built CFBundleVersion {built} must exceed appcast version {highest}; use --allow-same-build to override.")
+PYCODE
+fi
 
 # 2. Упаковка .zip для Sparkle (ditto сохраняет симлинки и Sparkle XPCServices)
 say "2/4. Упаковка $ZIP_NAME (версия $VERSION, build $BUILD_NUM)"
@@ -61,7 +120,7 @@ say "3/4. Генерация appcast.xml и EdDSA-подпись"
 GENERATE_APPCAST="$REPO_ROOT/build/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast"
 [[ -x "$GENERATE_APPCAST" ]] || die "generate_appcast не найден: $GENERATE_APPCAST (выполните сборку через xcodebuild)"
 
-DOWNLOAD_PREFIX="https://github.com/${GITHUB_REPO}/releases/download/${TAG}/"
+DOWNLOAD_PREFIX="https://github.com/${RELEASE_REPO}/releases/download/${TAG}/"
 "$GENERATE_APPCAST" \
     --download-url-prefix "$DOWNLOAD_PREFIX" \
     "$RELEASE_DIR"
@@ -82,15 +141,24 @@ done
 
 if [[ "$PUBLISH" -eq 1 ]]; then
     command -v gh >/dev/null || die "Установите GitHub CLI (brew install gh) для --publish"
-    say "Публикация релиза $TAG в $GITHUB_REPO"
+    # Sparkle clients need anonymous access to the configured feed.
+    visibility=$(gh repo view "$RELEASE_REPO" --json visibility --jq .visibility 2>/dev/null || true)
+    feed_url=$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$APP/Contents/Info.plist" 2>/dev/null || true)
+    http_status=$(curl -L -s -o /dev/null -w '%{http_code}' --max-time 15 "$feed_url" 2>/dev/null || true)
+    if [[ "$visibility" == PRIVATE || "$visibility" == INTERNAL || "$http_status" != 200 ]]; then
+        echo "ВНИМАНИЕ: Sparkle требует публичный доступ к appcast.xml (репозиторий: ${visibility:-неизвестно}, HTTP: ${http_status:-неизвестно}). Проверьте доступность $feed_url после публикации." >&2
+    fi
+    say "Публикация релиза $TAG в $RELEASE_REPO"
     gh release create "$TAG" "${ASSETS[@]}" \
-        --repo "$GITHUB_REPO" \
+        --repo "$RELEASE_REPO" \
         --title "DownDone $VERSION" \
         --generate-notes
 else
     echo
     echo "Для публикации на GitHub выполните:"
-    echo "  gh release create $TAG \"${ASSETS[*]}\" --repo $GITHUB_REPO --title \"DownDone $VERSION\" --generate-notes"
+    printf '  gh release create %q' "$TAG"
+    printf ' %q' "${ASSETS[@]}"
+    printf ' --repo %q --title %q --generate-notes\n' "$RELEASE_REPO" "DownDone $VERSION"
     echo
     echo "Подсказка: оставляйте предыдущие .zip в dist/release/, чтобы Sparkle автоматически создавал лёгкие .delta-патчи."
 fi

@@ -14,6 +14,8 @@
 #
 # Использование:
 #   scripts/build-dist.sh                 # Release, ad-hoc подпись
+#   scripts/build-dist.sh --version 1.2.3 --build 42
+#   MARKETING_VERSION=1.2.3 CURRENT_PROJECT_VERSION=42 scripts/build-dist.sh
 #   CONFIGURATION=Debug scripts/build-dist.sh
 #   CODESIGN_IDENTITY="Developer ID Application: ..." scripts/build-dist.sh
 #   NOTARIZE_PROFILE=notarytool-profile KEYCHAIN_PROFILE=... (см. SIGNING)
@@ -28,6 +30,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 CONFIGURATION="${CONFIGURATION:-Release}"
+BUNDLE_COMPONENTS="${BUNDLE_COMPONENTS:-full}"
 DERIVED_DATA="$REPO_ROOT/build"
 DIST_DIR="$REPO_ROOT/dist"
 APP_NAME="DownDone.app"
@@ -38,6 +41,23 @@ VENDOR_WEBRTC="Vendor/WebRTC"
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
+
+VERSION_OVERRIDE="${MARKETING_VERSION:-}"
+BUILD_OVERRIDE="${CURRENT_PROJECT_VERSION:-}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --version|--build)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 требует значение"
+            if [[ "$1" == --version ]]; then VERSION_OVERRIDE="$2"; else BUILD_OVERRIDE="$2"; fi
+            shift 2 ;;
+        --no-bundled-components) BUNDLE_COMPONENTS=none; shift ;;
+        *) die "Неизвестный аргумент: $1" ;;
+    esac
+done
+[[ "$BUNDLE_COMPONENTS" == full || "$BUNDLE_COMPONENTS" == none ]] || die "BUNDLE_COMPONENTS must be full or none"
+BUILD_VERSION_ARGS=()
+[[ -z "$VERSION_OVERRIDE" ]] || BUILD_VERSION_ARGS+=("MARKETING_VERSION=$VERSION_OVERRIDE")
+[[ -z "$BUILD_OVERRIDE" ]] || BUILD_VERSION_ARGS+=("CURRENT_PROJECT_VERSION=$BUILD_OVERRIDE")
 
 command -v python3 >/dev/null || die "python3 не найден (поставляется с Xcode Command Line Tools)"
 command -v xcodebuild >/dev/null || die "xcodebuild не найден"
@@ -86,40 +106,49 @@ QUICKJS_VERSION=$(manifest_value components.quickjs version)
 LIBDC_VERSION=$(manifest_value components.libdatachannel version)
 OPENSSL_VERSION=$(manifest_value components.openssl version)
 
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 [[ -x "$VENDOR_BIN/rclone" ]] || die "$VENDOR_BIN/rclone отсутствует или не исполняется"
 [[ -x "$VENDOR_BIN/aria2c" ]] || die "$VENDOR_BIN/aria2c отсутствует или не исполняется"
 [[ -x "$VENDOR_BIN/yt-dlp" ]] || die "$VENDOR_BIN/yt-dlp отсутствует или не исполняется"
 [[ -x "$VENDOR_BIN/ffmpeg" ]] || die "$VENDOR_BIN/ffmpeg отсутствует или не исполняется"
 [[ -x "$VENDOR_BIN/ffprobe" ]] || die "$VENDOR_BIN/ffprobe отсутствует или не исполняется"
 [[ -x "$VENDOR_BIN/qjs" ]] || die "$VENDOR_BIN/qjs отсутствует или не исполняется"
+fi
 [[ -f "$VENDOR_WEBRTC/libdatachannel.a" ]] || die "$VENDOR_WEBRTC/libdatachannel.a отсутствует"
 [[ -f "$VENDOR_WEBRTC/OpenSSL.framework/Versions/A/OpenSSL" ]] || die "$VENDOR_WEBRTC/OpenSSL.framework/Versions/A/OpenSSL отсутствует"
 
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 actual_rclone=$(hash_of "$VENDOR_BIN/rclone")
 actual_aria2=$(hash_of "$VENDOR_BIN/aria2c")
 actual_ytdlp=$(hash_of "$VENDOR_BIN/yt-dlp")
 actual_ffmpeg=$(hash_of "$VENDOR_BIN/ffmpeg")
 actual_ffprobe=$(hash_of "$VENDOR_BIN/ffprobe")
 actual_qjs=$(hash_of "$VENDOR_BIN/qjs")
+fi
 actual_libdc=$(hash_of "$VENDOR_WEBRTC/libdatachannel.a")
 actual_openssl=$(hash_of "$VENDOR_WEBRTC/OpenSSL.framework/Versions/A/OpenSSL")
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 [[ "$actual_rclone" == "$RCLONE_SHA256" ]] || die "SHA-256 rclone не совпал с манифестом (ожидался $RCLONE_SHA256, получен $actual_rclone)"
 [[ "$actual_aria2" == "$ARIA2_SHA256" ]] || die "SHA-256 aria2c не совпал с манифестом (ожидался $ARIA2_SHA256, получен $actual_aria2)"
 [[ "$actual_ytdlp" == "$YTDLP_SHA256" ]] || die "SHA-256 yt-dlp не совпал с манифестом"
 [[ "$actual_ffmpeg" == "$FFMPEG_SHA256" ]] || die "SHA-256 ffmpeg не совпал с манифестом"
 [[ "$actual_ffprobe" == "$FFPROBE_SHA256" ]] || die "SHA-256 ffprobe не совпал с манифестом"
 [[ "$actual_qjs" == "$QUICKJS_SHA256" ]] || die "SHA-256 qjs не совпал с манифестом"
+fi
 [[ "$actual_libdc" == "$LIBDC_SHA256" ]] || die "SHA-256 libdatachannel.a не совпал с манифестом (ожидался $LIBDC_SHA256, получен $actual_libdc)"
 [[ "$actual_openssl" == "$OPENSSL_SHA256" ]] || die "SHA-256 OpenSSL.framework не совпал с манифестом (ожидался $OPENSSL_SHA256, получен $actual_openssl)"
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 echo "  rclone  $RCLONE_VERSION  SHA-256 OK ($actual_rclone)"
 echo "  aria2c  $ARIA2_VERSION  SHA-256 OK ($actual_aria2)"
 echo "  yt-dlp  $YTDLP_VERSION  SHA-256 OK ($actual_ytdlp)"
 echo "  ffmpeg  $FFMPEG_VERSION  SHA-256 OK ($actual_ffmpeg)"
 echo "  ffprobe $FFMPEG_VERSION  SHA-256 OK ($actual_ffprobe)"
 echo "  qjs     $QUICKJS_VERSION  SHA-256 OK ($actual_qjs)"
+fi
 echo "  libdatachannel $LIBDC_VERSION  SHA-256 OK ($actual_libdc)"
 echo "  OpenSSL $OPENSSL_VERSION  SHA-256 OK ($actual_openssl)"
 
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 for dylib in libssl.4.dylib libcrypto.4.dylib libssh2.1.dylib libcares.2.dylib libsqlite3.dylib libintl.8.dylib; do
     [[ -f "$VENDOR_DYLIBS/$dylib" ]] || die "$VENDOR_DYLIBS/$dylib отсутствует"
     pinned=$(manifest_value components.aria2.dependencies.bundled "$dylib")
@@ -128,29 +157,36 @@ for dylib in libssl.4.dylib libcrypto.4.dylib libssh2.1.dylib libcares.2.dylib l
 done
 echo "  6 dylib для aria2c: SHA-256 OK"
 
+fi
 say "3/7. Архитектура"
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 rclone_arch=$(lipo -info "$VENDOR_BIN/rclone" 2>/dev/null)
 aria2_arch=$(lipo -info "$VENDOR_BIN/aria2c" 2>/dev/null)
 ytdlp_arch=$(lipo -info "$VENDOR_BIN/yt-dlp" 2>/dev/null)
 ffmpeg_arch=$(lipo -info "$VENDOR_BIN/ffmpeg" 2>/dev/null)
 ffprobe_arch=$(lipo -info "$VENDOR_BIN/ffprobe" 2>/dev/null)
 qjs_arch=$(lipo -info "$VENDOR_BIN/qjs" 2>/dev/null)
+fi
 libdc_arch=$(lipo -info "$VENDOR_WEBRTC/libdatachannel.a" 2>/dev/null)
 openssl_arch=$(lipo -info "$VENDOR_WEBRTC/OpenSSL.framework/Versions/A/OpenSSL" 2>/dev/null)
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 echo "  $rclone_arch"
 echo "  $aria2_arch"
 echo "  $ytdlp_arch"
 echo "  $ffmpeg_arch"
 echo "  $ffprobe_arch"
 echo "  $qjs_arch"
+fi
 echo "  $libdc_arch"
 echo "  $openssl_arch"
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 [[ "$rclone_arch" == *arm64* ]] || die "rclone не содержит arm64 — обновите поставку Vendor/"
 [[ "$aria2_arch" == *arm64* ]] || die "aria2c не содержит arm64 — обновите поставку Vendor/"
 [[ "$ytdlp_arch" == *arm64* ]] || die "yt-dlp не содержит arm64 — обновите поставку Vendor/"
 [[ "$ffmpeg_arch" == *arm64* ]] || die "ffmpeg не содержит arm64 — обновите поставку Vendor/"
 [[ "$ffprobe_arch" == *arm64* ]] || die "ffprobe не содержит arm64 — обновите поставку Vendor/"
 [[ "$qjs_arch" == *arm64* ]] || die "qjs не содержит arm64 — обновите поставку Vendor/"
+fi
 [[ "$libdc_arch" == *arm64* ]] || die "libdatachannel.a не содержит arm64 — обновите поставку Vendor/WebRTC/"
 [[ "$openssl_arch" == *arm64* ]] || die "OpenSSL.framework не содержит arm64 — обновите поставку Vendor/WebRTC/"
 
@@ -170,6 +206,7 @@ xcodebuild \
     -configuration "$CONFIGURATION" \
     -derivedDataPath "$DERIVED_DATA" \
     "${BUILD_SIGN_ARGS[@]}" \
+    ${BUILD_VERSION_ARGS[@]+"${BUILD_VERSION_ARGS[@]}"} \
     build | tail -5
 
 APP="$DERIVED_DATA/Build/Products/$CONFIGURATION/$APP_NAME"
@@ -179,6 +216,10 @@ APP="$DERIVED_DATA/Build/Products/$CONFIGURATION/$APP_NAME"
 
 say "5/7. Встраивание компонентов"
 mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Frameworks"
+if [[ "$BUNDLE_COMPONENTS" == none ]]; then
+    rm -f "$APP/Contents/Helpers/"{rclone,aria2c,yt-dlp,ffmpeg,ffprobe,qjs} "$APP/Contents/Frameworks/"{libssl.4,libcrypto.4,libssh2.1,libcares.2,libsqlite3,libintl.8}.dylib
+fi
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 install -m 0755 "$VENDOR_BIN/rclone"  "$APP/Contents/Helpers/rclone"
 install -m 0755 "$VENDOR_BIN/aria2c" "$APP/Contents/Helpers/aria2c"
 install -m 0755 "$VENDOR_BIN/yt-dlp" "$APP/Contents/Helpers/yt-dlp"
@@ -188,12 +229,14 @@ install -m 0755 "$VENDOR_BIN/qjs" "$APP/Contents/Helpers/qjs"
 for dylib in libssl.4.dylib libcrypto.4.dylib libssh2.1.dylib libcares.2.dylib libsqlite3.dylib libintl.8.dylib; do
     install -m 0755 "$VENDOR_DYLIBS/$dylib" "$APP/Contents/Frameworks/$dylib"
 done
+fi
 if [[ ! -d "$APP/Contents/Frameworks/OpenSSL.framework" ]]; then
     cp -R "$VENDOR_WEBRTC/OpenSSL.framework" "$APP/Contents/Frameworks/OpenSSL.framework"
 fi
 rm -rf "$APP/Contents/Resources/LICENSES"
 mkdir -p "$APP/Contents/Resources"
 cp -R "$REPO_ROOT/Vendor/LICENSES" "$APP/Contents/Resources/LICENSES"
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 echo "  $APP/Contents/Helpers/rclone"
 echo "  $APP/Contents/Helpers/aria2c"
 echo "  $APP/Contents/Helpers/yt-dlp"
@@ -201,6 +244,7 @@ echo "  $APP/Contents/Helpers/ffmpeg"
 echo "  $APP/Contents/Helpers/ffprobe"
 echo "  $APP/Contents/Helpers/qjs"
 echo "  $APP/Contents/Frameworks/*.dylib (6)"
+fi
 echo "  $APP/Contents/Frameworks/OpenSSL.framework"
 echo "  $APP/Contents/Resources/LICENSES/"
 
@@ -223,6 +267,7 @@ do
     [[ -f "$APP/Contents/Resources/LICENSES/$license_file" ]] || die "Лицензия $license_file отсутствует в $APP/Contents/Resources/LICENSES"
 done
 echo "  Resources: AppIcon.icns и LICENSES/ OK"
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 bundled_rclone=$(hash_of "$APP/Contents/Helpers/rclone")
 bundled_aria2=$(hash_of "$APP/Contents/Helpers/aria2c")
 bundled_ytdlp=$(hash_of "$APP/Contents/Helpers/yt-dlp")
@@ -276,6 +321,7 @@ if otool -L "$APP/Contents/Helpers/aria2c" | grep -q "/opt/homebrew"; then
     die "aria2c всё ещё ссылается на /opt/homebrew — релокация не применилась"
 fi
 echo "  aria2c: внешних ссылок на /opt/homebrew нет"
+fi
 
 # --- 7. Подпись ----------------------------------------------------------------
 
@@ -284,6 +330,7 @@ say "7/7. Подпись"
 # Встроенные helpers и dylib уже содержат валидную ad-hoc подпись из поставки
 # Vendor/, поэтому повторное подписание НЕ выполняется и хеши из манифеста
 # остаются достоверными. Проверяем, что вложенный код валиден.
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 codesign --verify "$APP/Contents/Helpers/rclone" || die "Встроенный rclone не имеет валидной подписи"
 codesign --verify "$APP/Contents/Helpers/aria2c" || die "Встроенный aria2c не имеет валидной подписи"
 codesign --verify "$APP/Contents/Helpers/yt-dlp" || die "Встроенный yt-dlp не имеет валидной подписи"
@@ -294,6 +341,7 @@ for dylib in libssl.4.dylib libcrypto.4.dylib libssh2.1.dylib libcares.2.dylib l
     codesign --verify "$APP/Contents/Frameworks/$dylib" >/dev/null 2>&1 \
         || codesign -f -s - "$APP/Contents/Frameworks/$dylib"
 done
+fi
 codesign --verify "$APP/Contents/Frameworks/OpenSSL.framework" >/dev/null 2>&1 \
     || codesign -f -s - "$APP/Contents/Frameworks/OpenSSL.framework"
 
@@ -309,6 +357,7 @@ codesign --verify "$APP/Contents/Frameworks/OpenSSL.framework" >/dev/null 2>&1 \
 
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
     echo "  Подпись Developer ID: $CODESIGN_IDENTITY"
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
     for helper in rclone aria2c yt-dlp ffmpeg ffprobe qjs; do
         codesign --force --options runtime --timestamp \
             --sign "$CODESIGN_IDENTITY" "$APP/Contents/Helpers/$helper"
@@ -317,6 +366,7 @@ if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
         codesign --force --options runtime --timestamp \
             --sign "$CODESIGN_IDENTITY" "$APP/Contents/Frameworks/$dylib"
     done
+fi
     codesign --force --options runtime --timestamp \
         --sign "$CODESIGN_IDENTITY" "$APP/Contents/Frameworks/OpenSSL.framework"
     if [[ -d "$APP/Contents/Frameworks/Sparkle.framework" ]]; then

@@ -21,6 +21,7 @@ use std::{
 pub enum DependencyComponentSource {
     Bundled,
     VerifiedUpdate,
+    Downloaded,
     User,
     System,
 }
@@ -52,6 +53,106 @@ pub struct VerifiedUpdateCandidate {
     pub sha256: String,
     pub max_binary_size: u64,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedComponentRecord {
+    pub version: String,
+    pub sha256: String,
+    pub executable_name: String,
+    pub installed_at: String,
+}
+
+pub struct DownloadedComponentStore {
+    pub components_dir: PathBuf,
+}
+impl DownloadedComponentStore {
+    pub fn new(components_dir: PathBuf) -> Self {
+        Self { components_dir }
+    }
+    fn safe_name(name: &str) -> bool {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    }
+    pub fn resolve(&self, id: &str) -> Option<(PathBuf, DownloadedComponentRecord)> {
+        if !Self::safe_name(id)
+            || !fs::symlink_metadata(&self.components_dir)
+                .ok()?
+                .file_type()
+                .is_dir()
+        {
+            return None;
+        }
+        let dir = self.components_dir.join(id);
+        let record_path = dir.join("active.json");
+        if !fs::symlink_metadata(&dir).ok()?.file_type().is_dir()
+            || !fs::symlink_metadata(&record_path)
+                .ok()?
+                .file_type()
+                .is_file()
+        {
+            return None;
+        }
+        let record: DownloadedComponentRecord =
+            serde_json::from_slice(&fs::read(record_path).ok()?).ok()?;
+        if record.sha256.len() != 64
+            || !record
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !Self::safe_name(&record.executable_name)
+        {
+            return None;
+        }
+        let hash_dir = dir.join(&record.sha256);
+        if !fs::symlink_metadata(&hash_dir).ok()?.file_type().is_dir() {
+            return None;
+        }
+        let path = hash_dir.join(&record.executable_name);
+        if !fs::symlink_metadata(&path).ok()?.file_type().is_file()
+            || sha256_file(&path).ok()? != record.sha256
+        {
+            return None;
+        }
+        Some((path, record))
+    }
+    pub fn write(&self, id: &str, record: &DownloadedComponentRecord) -> std::io::Result<()> {
+        if !Self::safe_name(id)
+            || !Self::safe_name(&record.executable_name)
+            || record.sha256.len() != 64
+            || !record
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid component record",
+            ));
+        }
+        let dir = self.components_dir.join(id);
+        fs::create_dir_all(&dir)?;
+        let tmp = dir.join(format!(".active-{}.tmp", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec(record)?)?;
+        fs::rename(&tmp, dir.join("active.json"))
+    }
+    pub fn remove(&self, id: &str) -> std::io::Result<()> {
+        if !Self::safe_name(id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid component id",
+            ));
+        }
+        let path = self.components_dir.join(id);
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
 pub trait UserPathStore: Send + Sync {
     fn get(&self, key: &str) -> Option<PathBuf>;
     fn set(&self, key: &str, path: Option<PathBuf>);
@@ -82,6 +183,7 @@ pub struct DependencyManager {
     pub locator: Arc<dyn DependencyLocating>,
     pub user_paths: Arc<dyn UserPathStore>,
     pub verified_update: Option<VerifiedUpdateCandidate>,
+    pub components_dir: Option<PathBuf>,
     outcomes: Mutex<HashMap<String, ComponentStatus>>,
     in_flight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -101,9 +203,14 @@ impl DependencyManager {
             locator,
             user_paths,
             verified_update: None,
+            components_dir: None,
             outcomes: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
         }
+    }
+    pub fn with_components_dir(mut self, dir: PathBuf) -> Self {
+        self.components_dir = Some(dir);
+        self
     }
     pub fn register(&mut self, descriptor: DependencyDescriptor) {
         if let Some(existing) = self.descriptors.iter_mut().find(|d| d.id == descriptor.id) {
@@ -204,6 +311,21 @@ impl DependencyManager {
                 }
             }
         }
+        if let Some((path, record)) = self
+            .components_dir
+            .as_ref()
+            .and_then(|dir| DownloadedComponentStore::new(dir.clone()).resolve(id))
+        {
+            if record.executable_name == desc.executable_name {
+                candidates.push(Candidate {
+                    path,
+                    source: DependencyComponentSource::Downloaded,
+                    hash: Some(record.sha256),
+                    expected: None,
+                    max_size: None,
+                });
+            }
+        }
         candidates.push(Candidate {
             path: self.app_dir.join(&desc.bundled_relative_path),
             source: DependencyComponentSource::Bundled,
@@ -257,6 +379,7 @@ impl DependencyManager {
                             c.source,
                             DependencyComponentSource::Bundled
                                 | DependencyComponentSource::VerifiedUpdate
+                                | DependencyComponentSource::Downloaded
                         ),
                         source: Some(c.source),
                         is_available: true,
@@ -267,7 +390,14 @@ impl DependencyManager {
                 Err(note) => notes.push(note),
             }
         }
-        let last = notes.last().map_or("No candidate found.", String::as_str);
+        let last = notes
+            .iter()
+            .rev()
+            .find(|note| !note.starts_with("File not found:"))
+            .map_or(
+                "Executable not found in bundled helpers, PATH, or standard install folders.",
+                String::as_str,
+            );
         let message = format!("{} {}", desc.purpose, last);
         ComponentStatus {
             id: id.into(),
@@ -291,7 +421,10 @@ impl DependencyManager {
         expected: Option<&str>,
         max_size: Option<u64>,
     ) -> Result<(Option<String>, String, Vec<String>), String> {
-        let metadata = if matches!(source, DependencyComponentSource::VerifiedUpdate) {
+        let metadata = if matches!(
+            source,
+            DependencyComponentSource::VerifiedUpdate | DependencyComponentSource::Downloaded
+        ) {
             fs::symlink_metadata(path)
         } else {
             fs::metadata(path)
@@ -307,7 +440,9 @@ impl DependencyManager {
         }
         if matches!(
             source,
-            DependencyComponentSource::Bundled | DependencyComponentSource::VerifiedUpdate
+            DependencyComponentSource::Bundled
+                | DependencyComponentSource::VerifiedUpdate
+                | DependencyComponentSource::Downloaded
         ) {
             let valid = hash.is_some_and(|h| sha256_file(path).is_ok_and(|actual| actual == h));
             if !valid {
@@ -351,10 +486,13 @@ impl DependencyManager {
             {
                 return Err("Verified update version does not match.".into());
             }
-        } else if !combined
-            .to_lowercase()
-            .contains(&desc.version_output_needle.to_lowercase())
-        {
+        } else if if desc.version_output_needle.is_empty() {
+            first_semantic_version(&combined).is_none()
+        } else {
+            !combined
+                .to_lowercase()
+                .contains(&desc.version_output_needle.to_lowercase())
+        } {
             return Err(format!("File does not behave like {}.", desc.display_name));
         }
         let version = expected
@@ -386,8 +524,23 @@ impl DependencyManager {
         Ok((version, arch.as_str().into(), warnings))
     }
     pub fn sync_candidate_path(&self, id: &str) -> Option<PathBuf> {
+        let downloaded_available = self
+            .components_dir
+            .as_ref()
+            .and_then(|dir| DownloadedComponentStore::new(dir.clone()).resolve(id))
+            .is_some();
         if let Ok(outcomes) = self.outcomes.lock() {
-            if let Some(status) = outcomes.get(id) {
+            if let Some(status) = outcomes.get(id).filter(|status| {
+                status.source != Some(DependencyComponentSource::Downloaded)
+                    && (!downloaded_available
+                        || matches!(
+                            status.source,
+                            Some(
+                                DependencyComponentSource::User
+                                    | DependencyComponentSource::VerifiedUpdate
+                            )
+                        ))
+            }) {
                 return if status.is_available {
                     status.path.clone()
                 } else {
@@ -401,6 +554,27 @@ impl DependencyManager {
             .get(&desc.user_path_key)
             .into_iter()
             .filter(|p| !p.as_os_str().is_empty())
+            .chain(
+                self.verified_update
+                    .as_ref()
+                    .filter(|c| {
+                        id == "yt-dlp"
+                            && compare_versions(&c.version, &desc.pinned_version)
+                                == Ordering::Greater
+                            && fs::symlink_metadata(&c.path).is_ok_and(|m| {
+                                m.is_file() && m.len() > 0 && m.len() <= c.max_binary_size
+                            })
+                            && sha256_file(&c.path).is_ok_and(|h| h == c.sha256)
+                    })
+                    .map(|c| c.path.clone()),
+            )
+            .chain(
+                self.components_dir
+                    .as_ref()
+                    .and_then(|dir| DownloadedComponentStore::new(dir.clone()).resolve(id))
+                    .filter(|(_, record)| record.executable_name == desc.executable_name)
+                    .map(|(path, _)| path),
+            )
             .chain(std::iter::once(
                 self.app_dir.join(&desc.bundled_relative_path),
             ))

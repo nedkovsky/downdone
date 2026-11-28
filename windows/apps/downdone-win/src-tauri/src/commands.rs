@@ -80,6 +80,7 @@ fn component_dto(state: &AppState, c: ComponentStatus) -> ComponentStatusDto {
         source: match c.source {
             Some(DependencyComponentSource::Bundled) => "bundled",
             Some(DependencyComponentSource::VerifiedUpdate) => "verifiedUpdate",
+            Some(DependencyComponentSource::Downloaded) => "downloaded",
             Some(DependencyComponentSource::User) => "user",
             Some(DependencyComponentSource::System) => "system",
             None => "none",
@@ -258,6 +259,49 @@ pub fn reveal_in_explorer(path: String) -> Result<(), CommandError> {
 #[tauri::command]
 pub fn check_paths_exist(paths: Vec<String>) -> Vec<bool> {
     paths.iter().map(|p| Path::new(p).exists()).collect()
+}
+#[tauri::command]
+pub async fn download_component(
+    app: AppHandle,
+    state: Shared<'_>,
+    id: String,
+) -> Result<ComponentStatusDto, CommandError> {
+    crate::installer::download(&app, &state, &id)
+        .await
+        .map_err(|e| err("component_download", e))?;
+    Ok(component_dto(
+        &state,
+        state.dependencies.validate(&id).await,
+    ))
+}
+#[tauri::command]
+pub async fn download_missing_components(
+    app: AppHandle,
+    state: Shared<'_>,
+) -> Result<Vec<ComponentStatusDto>, CommandError> {
+    let mut result = Vec::new();
+    for id in state.dependencies.component_ids() {
+        let mut status = state.dependencies.validate(&id).await;
+        if !status.is_available {
+            crate::installer::download(&app, &state, &id)
+                .await
+                .map_err(|e| err("component_download", e))?;
+            status = state.dependencies.validate(&id).await;
+        }
+        result.push(component_dto(&state, status));
+    }
+    Ok(result)
+}
+#[tauri::command]
+pub async fn remove_downloaded_component(
+    state: Shared<'_>,
+    id: String,
+) -> Result<ComponentStatusDto, CommandError> {
+    crate::installer::remove_downloaded(&state, &id).map_err(|e| err("component_download", e))?;
+    Ok(component_dto(
+        &state,
+        state.dependencies.validate(&id).await,
+    ))
 }
 #[tauri::command]
 pub async fn list_components(state: Shared<'_>) -> Result<Vec<ComponentStatusDto>, CommandError> {

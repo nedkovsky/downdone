@@ -324,13 +324,16 @@ impl AppState {
             .ok()
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
             .unwrap_or_default();
-        let dependencies = Arc::new(DependencyManager::new(
-            app_dir,
-            HostArch::current(),
-            runner.clone(),
-            locator.clone(),
-            user_paths.clone(),
-        ));
+        let dependencies = Arc::new(
+            DependencyManager::new(
+                app_dir,
+                HostArch::current(),
+                runner.clone(),
+                locator.clone(),
+                user_paths.clone(),
+            )
+            .with_components_dir(dir.join("Components")),
+        );
         let session = Arc::new(
             RcloneRuntimeSession::new(&dir)
                 .map_err(|e| CommandError::new("session", e.to_string()))?,
