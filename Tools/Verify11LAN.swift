@@ -17,6 +17,7 @@ struct Verify11LAN {
         let checks: [(String, () async throws -> Void)] = [
             ("LAN subnet and interface selection", verifyLANRouting),
             ("framing round trip and strict size limits", verifyFraming),
+            ("batched encrypted frames remain independently readable over TCP", verifyBatchedFrames),
             ("incomplete and oversized frames over TCP", verifyBadTCPFrames),
             ("deterministic P-256 handshake, SAS, AEAD tamper and replay rejection", verifyCrypto),
             ("single-file receipt, SHA-256 and no replacement over TCP", verifySingleFile),
@@ -107,6 +108,21 @@ struct Verify11LAN {
             }
             let result = await outcome { try await receiver.receive() }
             _ = try failure(result, "Malformed or incomplete TCP frame reached the protocol")
+        }
+    }
+
+    private static func verifyBatchedFrames() async throws {
+        try await withLoopback { sender, receiver in
+            async let senderChannel = LANChannel.open(sender, role: .sender)
+            async let receiverChannel = LANChannel.open(receiver, role: .receiver)
+            let (outbound, inbound) = try await (senderChannel, receiverChannel)
+            let frames = (0..<4).map { Data(repeating: UInt8($0), count: 256 * 1024) }
+            async let sending: Void = outbound.sendBatch(frames)
+            for expected in frames {
+                let received = try await inbound.receive()
+                try expect(received == expected, "Batched frame changed or arrived out of order")
+            }
+            try await sending
         }
     }
 

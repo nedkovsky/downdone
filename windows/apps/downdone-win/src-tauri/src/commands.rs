@@ -161,8 +161,11 @@ pub fn get_settings(state: Shared<'_>) -> AppSettings {
 #[tauri::command]
 pub fn update_settings(
     state: Shared<'_>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<AppSettings, CommandError> {
+    let current = get_settings(state.clone());
+    settings.lan_device_id = current.lan_device_id;
+    settings.lan_receiving_enabled = current.lan_receiving_enabled;
     state.update_settings(settings)?;
     Ok(get_settings(state))
 }
@@ -759,4 +762,87 @@ pub fn clear_download_history(state: Shared<'_>) {
 #[tauri::command]
 pub fn clear_attention_downloads(state: Shared<'_>) {
     state.download_manager.clear_attention_jobs();
+}
+
+#[tauri::command]
+pub fn lan_get_state(state: Shared<'_>) -> downdone_core::lan::manager::LanSnapshot {
+    state.lan_manager.snapshot()
+}
+#[tauri::command]
+pub async fn lan_set_receiving(state: Shared<'_>, enabled: bool) -> Result<(), CommandError> {
+    state
+        .lan_manager
+        .set_receiving_enabled(enabled)
+        .await
+        .map_err(|e| err("lan", e))?;
+    let mut settings = get_settings(state.clone());
+    settings.lan_receiving_enabled = enabled;
+    if let Err(e) = state.update_settings(settings) {
+        let _ = state.lan_manager.set_receiving_enabled(!enabled).await;
+        return Err(e);
+    }
+    Ok(())
+}
+#[tauri::command]
+pub async fn lan_set_browsing(state: Shared<'_>, enabled: bool) -> Result<(), CommandError> {
+    state
+        .lan_manager
+        .set_browsing_enabled(enabled)
+        .await
+        .map_err(|e| err("lan", e))
+}
+#[tauri::command]
+pub async fn lan_pick_files(app: AppHandle) -> Result<Vec<String>, CommandError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_files(move |paths| {
+        let _ = tx.send(paths);
+    });
+    rx.await
+        .map_err(|e| err("dialog", e))?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            p.into_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .map_err(|e| err("dialog", e))
+        })
+        .collect()
+}
+#[tauri::command]
+pub async fn lan_pick_folder(app: AppHandle) -> Result<Option<String>, CommandError> {
+    pick(app, None, true).await
+}
+#[tauri::command]
+pub async fn lan_send_paths(
+    state: Shared<'_>,
+    peer_id: String,
+    paths: Vec<String>,
+) -> Result<Uuid, CommandError> {
+    state
+        .lan_manager
+        .send_paths(&peer_id, paths.into_iter().map(Into::into).collect())
+        .await
+        .map_err(|e| err("lan", e))
+}
+#[tauri::command]
+pub fn lan_cancel_transfer(state: Shared<'_>, transfer_id: Uuid) {
+    state.lan_manager.cancel_transfer(transfer_id);
+}
+#[tauri::command]
+pub fn lan_accept_incoming(
+    state: Shared<'_>,
+    request_id: Uuid,
+    destination_dir: Option<String>,
+) -> Result<(), CommandError> {
+    let dest = destination_dir
+        .map(Into::into)
+        .unwrap_or_else(|| get_settings(state.clone()).effective_download_dir());
+    state
+        .lan_manager
+        .accept_incoming(request_id, dest)
+        .map_err(|e| err("lan", e))
+}
+#[tauri::command]
+pub fn lan_decline_incoming(state: Shared<'_>, request_id: Uuid) {
+    state.lan_manager.decline_incoming(request_id);
 }

@@ -73,6 +73,7 @@ SERVICES_CORE=(
     DownDone/Services/YTDLPService.swift
     DownDone/Services/YTDLPDownloadEngine.swift
     DownDone/Services/MediaComponentUpdater.swift
+    DownDone/Services/ComponentInstaller.swift
     DownDone/Services/TorrentBencode.swift
     DownDone/Services/TorrentPathPolicy.swift
     DownDone/Services/TorrentMagnet.swift

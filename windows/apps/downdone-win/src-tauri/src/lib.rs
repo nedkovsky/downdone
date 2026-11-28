@@ -18,6 +18,25 @@ pub fn run() {
             let mut events = state.download_manager.subscribe();
             let handle = app.handle().clone();
             app.manage(state.clone());
+            let lan = state.lan_manager.clone();
+            let mut lan_events = lan.subscribe();
+            let lan_handle = app.handle().clone();
+            let receiving = state
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .lan_receiving_enabled;
+            tauri::async_runtime::spawn(async move {
+                if receiving {
+                    if let Err(e) = lan.set_receiving_enabled(true).await {
+                        tracing::warn!("Could not enable LAN receiving: {e}");
+                    }
+                }
+                while lan_events.changed().await.is_ok() {
+                    let snapshot = lan_events.borrow_and_update().clone();
+                    let _ = lan_handle.emit("lan:event", snapshot);
+                }
+            });
             tauri::async_runtime::spawn(async move {
                 while events.changed().await.is_ok() {
                     let jobs = events.borrow_and_update().jobs.clone();
@@ -45,6 +64,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::lan_get_state,
+            commands::lan_set_receiving,
+            commands::lan_set_browsing,
+            commands::lan_pick_files,
+            commands::lan_pick_folder,
+            commands::lan_send_paths,
+            commands::lan_cancel_transfer,
+            commands::lan_accept_incoming,
+            commands::lan_decline_incoming,
             commands::get_settings,
             commands::update_settings,
             commands::get_no_sleep,

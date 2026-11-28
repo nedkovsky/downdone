@@ -366,7 +366,6 @@ struct ShareView: View {
                 ForEach(lanOutgoing) { transfer in
                     LANOutgoingShareCard(
                         transfer: transfer,
-                        onConfirm: { enteredCode in _ = lanShareManager.confirm(transfer.id, code: enteredCode) },
                         onCancel: { lanShareManager.cancel(transfer.id) },
                         onRemove: { lanShareManager.remove(transfer.id) }
                     )
@@ -602,7 +601,7 @@ private extension LANTransferItem {
     var lanShareTitle: String {
         switch state {
         case .preparing: L10n.t("Preparing…")
-        case .waiting: L10n.t("Waiting for confirmation…")
+        case .waiting: L10n.t("Waiting for recipient to accept…")
         case .transferring: L10n.t("Sending…")
         case .completed: L10n.t("Completed")
         case .declined: L10n.t("Declined")
@@ -614,11 +613,8 @@ private extension LANTransferItem {
 
 private struct LANOutgoingShareCard: View {
     let transfer: LANTransferItem
-    let onConfirm: (String) -> Void
     let onCancel: () -> Void
     let onRemove: () -> Void
-
-    @State private var enteredCode = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -662,15 +658,6 @@ private struct LANOutgoingShareCard: View {
                 }
             }
 
-            if transfer.state == .waiting, let code = transfer.code {
-                Text(L10n.f("Verification code: %@", code))
-                    .font(.callout.weight(.semibold))
-                    .monospacedDigit()
-                if transfer.requiresCodeConfirmation {
-                    verificationControls
-                }
-            }
-
             if transfer.state == .transferring || transfer.state == .completed {
                 progressRow
             }
@@ -684,39 +671,6 @@ private struct LANOutgoingShareCard: View {
             }
         }
         .cardStyle()
-    }
-
-    private var verificationControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(L10n.t("Ask the recipient for the code in person or over a trusted channel."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack {
-                TextField(L10n.t("Enter the recipient’s code"), text: $enteredCode)
-                    .textFieldStyle(.roundedBorder)
-                    .monospacedDigit()
-                    .onChange(of: enteredCode) { _, value in
-                        let digits = value.utf8.filter { (48...57).contains($0) }.prefix(6)
-                        let cleanedCode = String(decoding: digits, as: UTF8.self)
-                        if cleanedCode != value {
-                            enteredCode = cleanedCode
-                        }
-                    }
-                    .onSubmit(confirmCode)
-
-                Button(L10n.t("Verify Code"), action: confirmCode)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(enteredCode.count != 6)
-            }
-        }
-    }
-
-    private func confirmCode() {
-        guard enteredCode.count == 6 else { return }
-        onConfirm(enteredCode)
-        enteredCode = ""
     }
 
     private var progressRow: some View {

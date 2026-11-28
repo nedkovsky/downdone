@@ -99,6 +99,14 @@ struct LANChannel: Sendable {
         try await connection.send(keys.encrypt(plaintext))
     }
 
+    func sendBatch(_ plaintexts: [Data]) async throws {
+        var bytes = Data()
+        for plaintext in plaintexts {
+            bytes.append(try LANFrame.encode(keys.encrypt(plaintext)))
+        }
+        try await connection.sendEncoded(bytes)
+    }
+
     func receive(timeout: Duration = .seconds(30)) async throws -> Data {
         try await keys.decrypt(connection.receive(timeout: timeout))
     }
@@ -112,6 +120,8 @@ struct LANChannel: Sendable {
 
 enum LANTransfer {
     static let chunkSize = 256 * 1024
+    // Bound queued data to 1 MiB while amortizing send completions over four wire frames.
+    private static let chunksPerSend = 4
     static let approvalSeconds = 60
     private static let manifestBatchSize = 128
     private static let previewSize = 8
@@ -392,12 +402,17 @@ enum LANTransfer {
         var offset: UInt64 = 0
         while offset < snapshot.size {
             try Task.checkCancellation()
-            try verifySource(fd, snapshot: snapshot)
-            let chunk = try readChunk(fd, maximum: Int(min(UInt64(chunkSize), snapshot.size - offset)),
-                                      path: snapshot.relPath)
-            hash.update(data: chunk)
-            try await channel.send(P2PCrypto.encodeChunkInner(fileId: snapshot.fileId, offset: offset, payload: chunk))
-            offset += UInt64(chunk.count)
+            var frames: [Data] = []
+            for _ in 0..<chunksPerSend where offset < snapshot.size {
+                try Task.checkCancellation()
+                try verifySource(fd, snapshot: snapshot)
+                let chunk = try readChunk(fd, maximum: Int(min(UInt64(chunkSize), snapshot.size - offset)),
+                                          path: snapshot.relPath)
+                hash.update(data: chunk)
+                frames.append(P2PCrypto.encodeChunkInner(fileId: snapshot.fileId, offset: offset, payload: chunk))
+                offset += UInt64(chunk.count)
+            }
+            try await channel.sendBatch(frames)
             await progress(base + offset, total)
         }
         try verifySource(fd, snapshot: snapshot)

@@ -4,6 +4,19 @@ import Darwin
 import Foundation
 import Network
 
+// Keep progress sampling off the main actor so fast transfers do not enqueue UI work for every chunk.
+private actor LANProgressThrottle {
+    private let clock = ContinuousClock()
+    private var last: ContinuousClock.Instant?
+
+    func shouldReport(bytes: UInt64, total: UInt64) -> Bool {
+        let now = clock.now
+        if bytes != total, let last, last.duration(to: now) < .milliseconds(150) { return false }
+        last = now
+        return true
+    }
+}
+
 struct LANPeer: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
@@ -203,6 +216,7 @@ final class LANShareManager: ObservableObject {
             id: id, name: initialName, peerName: currentPeer.name, isIncoming: false, state: .preparing
         ))
         let identity = LANIdentity(id: deviceID, name: deviceName, os: "macos")
+        let progressThrottle = LANProgressThrottle()
 
         operation.task = Task { [weak self] in
             guard let self else { return }
@@ -225,11 +239,18 @@ final class LANShareManager: ObservableObject {
                 let socket = try await self.connect(to: currentPeer.endpoint, operation: operation)
                 try await LANTransfer.send(
                     over: socket, prepared: prepared, identity: identity,
-                    confirmation: { [weak self] code in
+                    confirmation: { [weak self] _ in
                         guard let self else { throw CancellationError() }
-                        return try await self.requestConfirmation(id, code: code)
+                        try Task.checkCancellation()
+                        await self.updateTransfer(id) { $0.state = .waiting }
+                        await self.armTimeout(id, after: Self.peerDecisionTimeout)
+                        return true
                     },
-                    progress: { [weak self] bytes, total in await self?.recordProgress(id, bytes: bytes, total: total) }
+                    progress: { [weak self] bytes, total in
+                        if await progressThrottle.shouldReport(bytes: bytes, total: total) {
+                            await self?.recordProgress(id, bytes: bytes, total: total)
+                        }
+                    }
                 )
                 self.finish(id, deliveredURL: nil, error: nil)
             } catch {
@@ -285,7 +306,9 @@ final class LANShareManager: ObservableObject {
     }
 
     private static func tcpParameters() -> NWParameters {
-        let parameters = NWParameters.tcp
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcp)
         parameters.preferNoProxies = true
         parameters.prohibitedInterfaceTypes = [.cellular]
         return parameters
@@ -596,6 +619,7 @@ final class LANShareManager: ObservableObject {
         operation.connection = connection
         operations[id] = operation
         armTimeout(id, after: Self.connectionTimeout)
+        let progressThrottle = LANProgressThrottle()
         operation.task = Task { [weak self] in
             guard let self else { return }
             do {
@@ -605,7 +629,11 @@ final class LANShareManager: ObservableObject {
                         guard let self else { throw CancellationError() }
                         return try await self.requestApproval(id, offer: offer, code: code)
                     },
-                    progress: { [weak self] bytes, total in await self?.recordProgress(id, bytes: bytes, total: total) }
+                    progress: { [weak self] bytes, total in
+                        if await progressThrottle.shouldReport(bytes: bytes, total: total) {
+                            await self?.recordProgress(id, bytes: bytes, total: total)
+                        }
+                    }
                 )
                 self.finish(id, deliveredURL: delivered, error: nil)
             } catch {

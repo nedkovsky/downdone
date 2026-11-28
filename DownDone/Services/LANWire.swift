@@ -131,7 +131,11 @@ final class LANConnection: Sendable {
     func close() { connection.forceCancel() }
 
     func send(_ frame: Data) async throws {
-        let bytes = try LANFrame.encode(frame)
+        try await sendEncoded(LANFrame.encode(frame))
+    }
+
+    // The caller concatenates complete, individually bounded frames. TCP preserves their order.
+    func sendEncoded(_ bytes: Data) async throws {
         try await perform(timeout: .seconds(30)) {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 self.connection.send(content: bytes, completion: .contentProcessed { error in

@@ -1,0 +1,137 @@
+use downdone_core::lan::{
+    crypto::{Channel, Identity, Role},
+    staging::{validate_component, PathSet},
+};
+use p256::SecretKey;
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn identities() -> (Identity, Identity) {
+    let mut s = [0u8; 32];
+    s[31] = 1;
+    let mut r = [0u8; 32];
+    r[31] = 2;
+    (
+        Identity::new(SecretKey::from_slice(&s).unwrap(), [0x11; 32]),
+        Identity::new(SecretKey::from_slice(&r).unwrap(), [0x22; 32]),
+    )
+}
+#[test]
+fn macos_vector_and_tamper_replay() {
+    let (s, r) = identities();
+    assert_eq!(
+        hex(&s.commit(Role::Sender)),
+        "4b9365b98446f54c4c4ea51da6fde36de9b75ea548cca39851b25c68fbca9db0"
+    );
+    assert_eq!(
+        hex(&r.commit(Role::Receiver)),
+        "f9bf8b447a8bbd9bcb5b7718d9361d19a65ae16648c555680b61323279ea2e30"
+    );
+    let mut sender = Channel::derive(Role::Sender, &s, &r.reveal).unwrap();
+    let mut receiver = Channel::derive(Role::Receiver, &r, &s.reveal).unwrap();
+    assert_eq!(
+        hex(&sender.transcript),
+        "1b679ac706baf3a3b998fdb20dcab545a130b88a0bccc78fcc77eb5b52e4992c"
+    );
+    assert_eq!(sender.sas, "528373");
+    let sr = sender.encrypt(b"authenticated payload").unwrap();
+    assert_eq!(hex(&sr),"1001000000000000000000000006d4c12b0dcaaef9db137575d42fd7558533840610572211010223acbda271f5d5e874d928");
+    let mut corrupt = sr.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(receiver.decrypt(&corrupt).is_err());
+    assert_eq!(receiver.decrypt(&sr).unwrap(), b"authenticated payload");
+    assert!(receiver.decrypt(&sr).is_err());
+    let rs = receiver.encrypt(b"authenticated payload").unwrap();
+    assert_eq!(hex(&rs),"10020000000000000000000000cce5f280dc5efa5a319b29001c14a3ea6bd952589afdd91a976bcceadfe21a58bac272d056");
+    assert_eq!(sender.decrypt(&rs).unwrap(), b"authenticated payload");
+}
+#[test]
+fn path_rules() {
+    for name in ["CON.txt", "COM¹", "x.", "a\\b", "a\u{202e}b"] {
+        assert!(validate_component(name).is_err());
+    }
+    let mut paths = PathSet::default();
+    paths.add_file("Folder/é.txt").unwrap();
+    assert!(paths.add_file("folder/another").is_err());
+    assert!(paths.add_file("Folder/e\u{301}.txt").is_err());
+    assert!(paths.add_file("Folder").is_err());
+}
+
+#[tokio::test]
+async fn duplex_single_and_nested_conflict() {
+    use downdone_core::lan::transfer::{build_manifest, receive_transfer, send_transfer};
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("one.txt"), b"hello").unwrap();
+    for path in [src.path().join("one.txt"), src.path().join("folder")] {
+        if path.ends_with("folder") {
+            std::fs::create_dir_all(path.join("nested/empty")).unwrap();
+            std::fs::write(path.join("nested/data"), b"world").unwrap();
+            std::fs::create_dir(dst.path().join("folder")).unwrap();
+        }
+        let manifest = build_manifest(&[path], "sender".into(), "Sender".into()).unwrap();
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        let target = dst.path().to_owned();
+        let (sent, received) = tokio::join!(
+            send_transfer(a, manifest, |_| async { true }, |_| {}),
+            receive_transfer(b, |_, _| async { Some(target) }, |_| {})
+        );
+        sent.unwrap();
+        let received = received.unwrap();
+        if received.is_dir() {
+            assert!(received.ends_with("folder (1)"));
+            assert!(received.join("nested/empty").is_dir());
+            assert_eq!(
+                std::fs::read(received.join("nested/data")).unwrap(),
+                b"world"
+            );
+        } else {
+            assert_eq!(std::fs::read(received).unwrap(), b"hello");
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplex_decline_and_wrong_sas() {
+    use downdone_core::lan::transfer::{build_manifest, receive_transfer, send_transfer};
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let file = src.path().join("a");
+    std::fs::write(&file, b"a").unwrap();
+    for approve in [false, true] {
+        let manifest = build_manifest(
+            std::slice::from_ref(&file),
+            "sender".into(),
+            "Sender".into(),
+        )
+        .unwrap();
+        let (a, b) = tokio::io::duplex(65536);
+        let target = dst.path().to_owned();
+        let (sent, received) = tokio::join!(
+            send_transfer(a, manifest, move |_| async move { !approve }, |_| {}),
+            receive_transfer(
+                b,
+                move |_, _| async move {
+                    if approve {
+                        Some(target)
+                    } else {
+                        None
+                    }
+                },
+                |_| {}
+            )
+        );
+        assert!(sent.is_err());
+        assert!(received.is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_symlinks() {
+    use downdone_core::lan::transfer::build_manifest;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), b"x").unwrap();
+    std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
+    assert!(build_manifest(&[dir.path().join("link")], "id".into(), "name".into()).is_err());
+}

@@ -345,7 +345,7 @@ impl DependencyManager {
                     max_size: None,
                 }),
         );
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
         for c in candidates {
             match self
                 .check_candidate(
@@ -359,11 +359,15 @@ impl DependencyManager {
                 .await
             {
                 Ok((version, arch, mut warnings)) => {
-                    notes.append(&mut warnings);
-                    let message = if notes.is_empty() {
+                    let mut summary: Vec<String> = notes
+                        .into_iter()
+                        .filter(|n| !n.starts_with("File not found:"))
+                        .collect();
+                    summary.append(&mut warnings);
+                    let message = if summary.is_empty() {
                         None
                     } else {
-                        Some(notes.join(" "))
+                        Some(summary.join(" "))
                     };
                     let state = message.clone().map_or(
                         DependencyValidationState::Ready,
@@ -495,9 +499,16 @@ impl DependencyManager {
         } {
             return Err(format!("File does not behave like {}.", desc.display_name));
         }
-        let version = expected
-            .map(str::to_owned)
-            .or_else(|| first_semantic_version(&combined));
+        let version = expected.map(str::to_owned).or_else(|| {
+            let first_line = combined.lines().find(|l| !l.trim().is_empty());
+            first_line.and_then(first_semantic_version).or_else(|| {
+                if matches!(desc.id.as_str(), "ffmpeg" | "ffprobe") {
+                    None
+                } else {
+                    first_semantic_version(&combined)
+                }
+            })
+        });
         let mut warnings = Vec::new();
         if matches!(
             source,
@@ -505,7 +516,7 @@ impl DependencyManager {
         ) {
             warnings.push("Using an external executable. Make sure you trust its source.".into());
         }
-        if expected.is_none() {
+        if expected.is_none() && !matches!(source, DependencyComponentSource::Downloaded) {
             if let Some(v) = &version {
                 let order = compare_versions(v, &desc.pinned_version);
                 if order != Ordering::Equal {

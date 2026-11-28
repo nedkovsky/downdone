@@ -1,9 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import type { AccountDto, AppSettings, CloudProvider, ComponentDownloadProgressDto, ComponentStatusDto, DirectoryListingDto, DownloadEventDto, DownloadJobDto, EnqueueRcloneRequest, OAuthPendingResultDto } from '../types/ipc';
+import type { LanSnapshot, AccountDto, AppSettings, CloudProvider, ComponentDownloadProgressDto, ComponentStatusDto, DirectoryListingDto, DownloadEventDto, DownloadJobDto, EnqueueRcloneRequest, OAuthPendingResultDto } from '../types/ipc';
 
 export const api = {
+  lanGetState: () => invoke<LanSnapshot>('lan_get_state'),
+  lanSetReceiving: (enabled:boolean) => invoke<void>('lan_set_receiving', {enabled}),
+  lanSetBrowsing: (enabled:boolean) => invoke<void>('lan_set_browsing', {enabled}),
+  lanPickFiles: () => invoke<string[]>('lan_pick_files'),
+  lanPickFolder: () => invoke<string|null>('lan_pick_folder'),
+  lanSendPaths: (peerId:string, paths:string[]) => invoke<string>('lan_send_paths', {peerId, paths}),
+  lanCancelTransfer: (transferId:string) => invoke<void>('lan_cancel_transfer', {transferId}),
+  lanAcceptIncoming: (requestId:string, destinationDir:string|null = null) => invoke<void>('lan_accept_incoming', {requestId, destinationDir}),
+  lanDeclineIncoming: (requestId:string) => invoke<void>('lan_decline_incoming', {requestId}),
+  onLanEvent: (callback:(event:LanSnapshot)=>void) => listen<LanSnapshot>('lan:event', event=>callback(event.payload)),
   getSettings: () => invoke<AppSettings>('get_settings'),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
   getNoSleep: () => invoke<boolean>('get_no_sleep'),

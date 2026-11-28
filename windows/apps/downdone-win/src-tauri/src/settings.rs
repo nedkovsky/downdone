@@ -42,6 +42,8 @@ pub struct AppSettings {
     pub max_concurrent_downloads: usize,
     pub overwrite_behavior: OverwriteBehavior,
     pub prevent_sleep: bool,
+    pub lan_receiving_enabled: bool,
+    pub lan_device_id: Option<String>,
     pub custom_component_paths: BTreeMap<String, String>,
 }
 
@@ -54,6 +56,8 @@ impl Default for AppSettings {
             max_concurrent_downloads: 1,
             overwrite_behavior: OverwriteBehavior::Ask,
             prevent_sleep: true,
+            lan_receiving_enabled: false,
+            lan_device_id: None,
             custom_component_paths: BTreeMap::new(),
         }
     }

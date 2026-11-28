@@ -339,35 +339,26 @@ private struct LANIncomingBannerHost: View {
         ScrollView(.horizontal) {
             HStack(spacing: 16) {
                 ForEach(transfers) { transfer in
-                    if let code = transfer.code {
-                        HStack(spacing: 6) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(L10n.t("Waiting for confirmation…"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-
-                                HStack {
-                                    Text(transfer.peerName)
-                                        .lineLimit(1)
-                                    Text(L10n.f("Verification code: %@", code))
-                                        .monospacedDigit()
-                                        .fixedSize()
-                                        .help(L10n.t("Tell the sender this code in person or over a trusted channel."))
-                                }
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(L10n.t("Waiting for sender…"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(transfer.peerName)
                                 .font(.callout.weight(.medium))
-                            }
-                            .frame(maxWidth: 230, alignment: .leading)
-
-                            Button {
-                                lanShareManager.cancel(transfer.id)
-                            } label: {
-                                Image(systemName: "xmark.circle")
-                            }
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(.secondary)
-                            .help(L10n.t("Cancel"))
-                            .accessibilityLabel(L10n.t("Cancel"))
+                                .lineLimit(1)
                         }
+                        .frame(maxWidth: 230, alignment: .leading)
+
+                        Button {
+                            lanShareManager.cancel(transfer.id)
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .help(L10n.t("Cancel"))
+                        .accessibilityLabel(L10n.t("Cancel"))
                     }
                 }
             }
@@ -432,14 +423,6 @@ private struct LANIncomingBanner: View {
                 }
                 .frame(height: min(3, CGFloat(request.offer.preview.count)) * 15)
             }
-
-            Text(L10n.f("Verification code: %@", request.code))
-                .font(.callout.weight(.semibold))
-                .monospacedDigit()
-            Text(L10n.t("Tell the sender this code in person or over a trusted channel."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
                 Label(destination.path, systemImage: "folder")

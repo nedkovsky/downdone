@@ -8,3 +8,5 @@ pub mod cloud;
 pub mod rclone;
 
 pub mod downloads;
+
+pub mod lan;

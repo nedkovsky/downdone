@@ -1,0 +1,715 @@
+//! Discovery, admission control and lifecycle management for LAN transfers.
+use super::{network, transfer, wire::Offer};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
+use uuid::Uuid;
+
+const SERVICE: &str = "_downdone._tcp.local.";
+const WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanIdentity {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+}
+impl LanIdentity {
+    /// The caller persists `id` and supplies it again when the application starts.
+    pub fn new(id: Uuid, hostname: &str) -> Self {
+        let mut name = String::new();
+        for c in hostname.trim().chars().filter(|c| !network::forbidden(*c)) {
+            if name.len() + c.len_utf8() > 120 {
+                break;
+            }
+            name.push(c);
+        }
+        let name = name.trim().to_owned();
+        Self {
+            id: id.to_string(),
+            name: if name.is_empty() {
+                "DownDone".into()
+            } else {
+                name
+            },
+            os: if cfg!(windows) { "windows" } else { "macos" }.into(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanPeerInfo {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub address: SocketAddr,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanIncomingRequestInfo {
+    pub id: Uuid,
+    pub offer: Offer,
+    pub sas: String,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanTransferInfo {
+    pub id: Uuid,
+    pub peer_id: String,
+    pub direction: String,
+    pub status: String,
+    pub sas: Option<String>,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub current_file: String,
+    pub error: Option<String>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanSnapshot {
+    pub device_id: String,
+    pub device_name: String,
+    pub receiving_enabled: bool,
+    pub browsing_enabled: bool,
+    pub discovery_error: Option<String>,
+    pub peers: Vec<LanPeerInfo>,
+    pub incoming: Vec<LanIncomingRequestInfo>,
+    pub transfers: Vec<LanTransferInfo>,
+}
+
+fn identity_key(id: &str) -> String {
+    Uuid::parse_str(id)
+        .map(|id| id.to_string())
+        .unwrap_or_else(|_| id.to_owned())
+}
+fn same_identity(a: &str, b: &str) -> bool {
+    identity_key(a) == identity_key(b)
+}
+#[derive(Default)]
+struct RateLimits {
+    ips: HashMap<IpAddr, VecDeque<Instant>>,
+    senders: HashMap<String, VecDeque<Instant>>,
+}
+fn attempt<K: std::hash::Hash + Eq>(
+    map: &mut HashMap<K, VecDeque<Instant>>,
+    key: K,
+    now: Instant,
+) -> bool {
+    map.retain(|_, times| {
+        while times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= WINDOW)
+        {
+            times.pop_front();
+        }
+        !times.is_empty()
+    });
+    if !map.contains_key(&key) && map.len() >= 128 {
+        return false;
+    }
+    let times = map.entry(key).or_default();
+    if times.len() >= 3 {
+        return false;
+    }
+    times.push_back(now);
+    true
+}
+struct State {
+    snapshot: LanSnapshot,
+    rates: RateLimits,
+    incoming_ips: HashMap<Uuid, IpAddr>,
+    outgoing: HashMap<Uuid, String>,
+    approvals: HashMap<Uuid, oneshot::Sender<Option<PathBuf>>>,
+    confirms: HashMap<Uuid, (String, oneshot::Sender<bool>)>,
+    cancels: HashMap<Uuid, oneshot::Sender<()>>,
+    peer_names: HashMap<String, String>,
+    listener: Option<JoinHandle<()>>,
+    browser: Option<JoinHandle<()>>,
+    service_name: Option<String>,
+    stopped: bool,
+}
+fn initial_snapshot(identity: &LanIdentity) -> LanSnapshot {
+    LanSnapshot {
+        device_id: identity.id.clone(),
+        device_name: identity.name.clone(),
+        receiving_enabled: false,
+        browsing_enabled: false,
+        discovery_error: None,
+        peers: vec![],
+        incoming: vec![],
+        transfers: vec![],
+    }
+}
+struct Inner {
+    identity: LanIdentity,
+    daemon: Option<ServiceDaemon>,
+    state: Mutex<State>,
+    events: watch::Sender<LanSnapshot>,
+    control: tokio::sync::Mutex<()>,
+}
+#[derive(Clone)]
+pub struct LanShareManager {
+    inner: Arc<Inner>,
+}
+impl LanShareManager {
+    pub fn new(identity: LanIdentity) -> Result<Self, String> {
+        let uuid = Uuid::parse_str(&identity.id).map_err(|e| e.to_string())?;
+        let identity = LanIdentity::new(uuid, &identity.name);
+        let (daemon, discovery_error) = match ServiceDaemon::new() {
+            Ok(daemon) => (Some(daemon), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let mut snapshot = initial_snapshot(&identity);
+        snapshot.discovery_error = discovery_error;
+        let (events, _) = watch::channel(snapshot.clone());
+        Ok(Self {
+            inner: Arc::new(Inner {
+                identity,
+                daemon,
+                events,
+                control: tokio::sync::Mutex::new(()),
+                state: Mutex::new(State {
+                    snapshot,
+                    rates: RateLimits::default(),
+                    incoming_ips: HashMap::new(),
+                    outgoing: HashMap::new(),
+                    approvals: HashMap::new(),
+                    confirms: HashMap::new(),
+                    cancels: HashMap::new(),
+                    peer_names: HashMap::new(),
+                    listener: None,
+                    browser: None,
+                    service_name: None,
+                    stopped: false,
+                }),
+            }),
+        })
+    }
+    fn daemon(&self) -> Result<&ServiceDaemon, String> {
+        self.inner.daemon.as_ref().ok_or_else(|| {
+            self.snapshot()
+                .discovery_error
+                .unwrap_or_else(|| "LAN discovery unavailable".into())
+        })
+    }
+    fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let mut s = self.inner.state.lock().unwrap();
+        let r = f(&mut s);
+        self.inner.events.send_replace(s.snapshot.clone());
+        r
+    }
+    pub fn snapshot(&self) -> LanSnapshot {
+        self.inner.state.lock().unwrap().snapshot.clone()
+    }
+    pub fn subscribe(&self) -> watch::Receiver<LanSnapshot> {
+        self.inner.events.subscribe()
+    }
+    pub async fn set_receiving_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _guard = self.inner.control.lock().await;
+        if self.inner.state.lock().unwrap().stopped {
+            return Err("manager is shut down".into());
+        }
+        if self.snapshot().receiving_enabled == enabled {
+            return Ok(());
+        }
+        if !enabled {
+            let (task, name) = self.update(|s| {
+                s.snapshot.receiving_enabled = false;
+                (s.listener.take(), s.service_name.take())
+            });
+            if let Some(task) = task {
+                task.abort();
+                let _ = task.await;
+            }
+            if let Some(name) = name {
+                self.daemon()?
+                    .unregister(&name)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        let listener = TcpListener::bind(("0.0.0.0", 0))
+            .await
+            .map_err(|e| e.to_string())?;
+        let id = &self.inner.identity;
+        let instance = format!("DownDone-{}", id.id);
+        let host = format!("downdone-{}.local.", id.id);
+        let properties = [
+            ("v", "1"),
+            ("id", id.id.as_str()),
+            ("name", id.name.as_str()),
+            ("os", id.os.as_str()),
+        ];
+        let ipv4_addrs: Vec<IpAddr> = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|iface| match iface.addr {
+                if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_unspecified() => {
+                    Some(IpAddr::V4(v4.ip))
+                }
+                _ => None,
+            })
+            .collect();
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let info = if ipv4_addrs.is_empty() {
+            ServiceInfo::new(SERVICE, &instance, &host, "", port, &properties[..])
+                .map_err(|e| e.to_string())?
+                .enable_addr_auto()
+        } else {
+            ServiceInfo::new(
+                SERVICE,
+                &instance,
+                &host,
+                ipv4_addrs.as_slice(),
+                port,
+                &properties[..],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        let fullname = info.get_fullname().to_owned();
+        self.daemon()?.register(info).map_err(|e| e.to_string())?;
+        let manager = self.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, addr)) = listener.accept().await {
+                manager.incoming_connection(stream, addr);
+            }
+        });
+        self.update(|s| {
+            s.listener = Some(task);
+            s.service_name = Some(fullname);
+            s.snapshot.receiving_enabled = true;
+            s.snapshot.discovery_error = None;
+        });
+        Ok(())
+    }
+    pub async fn set_browsing_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _guard = self.inner.control.lock().await;
+        if self.inner.state.lock().unwrap().stopped {
+            return Err("manager is shut down".into());
+        }
+        if self.snapshot().browsing_enabled == enabled {
+            return Ok(());
+        }
+        if !enabled {
+            let task = self.update(|s| {
+                s.snapshot.browsing_enabled = false;
+                s.snapshot.peers.clear();
+                s.peer_names.clear();
+                s.browser.take()
+            });
+            if let Some(task) = task {
+                task.abort();
+                let _ = task.await;
+            }
+            self.daemon()?
+                .stop_browse(SERVICE)
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let rx = self.daemon()?.browse(SERVICE).map_err(|e| {
+            let message = e.to_string();
+            self.update(|s| s.snapshot.discovery_error = Some(message.clone()));
+            message
+        })?;
+        let manager = self.clone();
+        let task = tokio::spawn(async move {
+            while let Ok(event) = rx.recv_async().await {
+                manager.discovery_event(event);
+            }
+        });
+        self.update(|s| {
+            s.browser = Some(task);
+            s.snapshot.browsing_enabled = true;
+            s.snapshot.discovery_error = None;
+        });
+        Ok(())
+    }
+    fn discovery_event(&self, event: ServiceEvent) {
+        match event {
+            ServiceEvent::ServiceResolved(info) => {
+                let txt: HashMap<String, String> = ["v", "id", "name", "os"]
+                    .iter()
+                    .filter_map(|k| {
+                        info.get_property_val_str(k)
+                            .map(|v| ((*k).to_owned(), v.to_owned()))
+                    })
+                    .collect();
+                let Some(peer) = network::validate_txt(&txt, &self.inner.identity.id) else {
+                    return;
+                };
+                let Some(address) = best_address(info.get_addresses(), info.get_port()) else {
+                    return;
+                };
+                self.update(|s| {
+                    if let Some(existing) = s
+                        .snapshot
+                        .peers
+                        .iter_mut()
+                        .find(|p| same_identity(&p.id, &peer.id))
+                    {
+                        *existing = LanPeerInfo {
+                            id: peer.id.clone(),
+                            name: peer.name,
+                            os: peer.os,
+                            address,
+                        };
+                    } else if s.snapshot.peers.len() < 128 {
+                        s.snapshot.peers.push(LanPeerInfo {
+                            id: peer.id.clone(),
+                            name: peer.name,
+                            os: peer.os,
+                            address,
+                        });
+                    } else {
+                        return;
+                    }
+                    s.peer_names.insert(info.get_fullname().to_owned(), peer.id);
+                });
+            }
+            ServiceEvent::ServiceRemoved(_, name) => {
+                self.update(|s| {
+                    if let Some(id) = s.peer_names.remove(&name) {
+                        s.snapshot.peers.retain(|p| p.id != id);
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+    fn incoming_connection(&self, stream: TcpStream, addr: SocketAddr) {
+        if !network::same_subnet(addr.ip()).unwrap_or(false) || stream.set_nodelay(true).is_err() {
+            return;
+        }
+        let id = Uuid::new_v4();
+        let (cancel, cancelled) = oneshot::channel();
+        let admitted = self.update(|s| {
+            if !attempt(&mut s.rates.ips, addr.ip(), Instant::now())
+                || s.incoming_ips.len() >= 3
+                || s.incoming_ips.values().any(|ip| *ip == addr.ip())
+            {
+                return false;
+            }
+            s.incoming_ips.insert(id, addr.ip());
+            s.cancels.insert(id, cancel);
+            true
+        });
+        if !admitted {
+            return;
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let approval_manager = manager.clone();
+            let progress_manager = manager.clone();
+            let transfer = transfer::receive_transfer(
+                stream,
+                move |offer, sas| async move {
+                    let (tx, rx) = oneshot::channel();
+                    let allowed = approval_manager.update(|s| {
+                        if !attempt(
+                            &mut s.rates.senders,
+                            identity_key(&offer.sender_id),
+                            Instant::now(),
+                        ) {
+                            return false;
+                        }
+                        s.snapshot.incoming.push(LanIncomingRequestInfo {
+                            id,
+                            offer: offer.clone(),
+                            sas,
+                        });
+                        s.snapshot.transfers.push(LanTransferInfo {
+                            id,
+                            peer_id: offer.sender_id,
+                            direction: "incoming".into(),
+                            status: "awaitingApproval".into(),
+                            sas: None,
+                            bytes_transferred: 0,
+                            total_bytes: offer.total_bytes,
+                            current_file: String::new(),
+                            error: None,
+                        });
+                        s.approvals.insert(id, tx);
+                        true
+                    });
+                    if !allowed {
+                        return None;
+                    }
+                    tokio::time::timeout(Duration::from_secs(60), rx)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                },
+                move |p| progress_manager.progress(id, p),
+            );
+            let result = tokio::select! { r = transfer => r.map(|_| ()), _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
+            manager.finish(id, result);
+        });
+    }
+    pub async fn send_paths(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<Uuid, String> {
+        let id = Uuid::new_v4();
+        let (cancel, cancelled) = oneshot::channel();
+        let peer = self.update(|s| {
+            if s.stopped
+                || !s.outgoing.is_empty()
+                || s.outgoing.values().any(|p| same_identity(p, peer_id))
+            {
+                return Err("outgoing transfer limit reached".to_owned());
+            }
+            let peer = s
+                .snapshot
+                .peers
+                .iter()
+                .find(|p| same_identity(&p.id, peer_id))
+                .cloned()
+                .ok_or_else(|| "peer not found".to_owned())?;
+            s.outgoing.insert(id, peer.id.clone());
+            s.cancels.insert(id, cancel);
+            s.snapshot.transfers.push(LanTransferInfo {
+                id,
+                peer_id: peer.id.clone(),
+                direction: "outgoing".into(),
+                status: "preparing".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                error: None,
+            });
+            Ok(peer)
+        })?;
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let work = async {
+                let identity = manager.inner.identity.clone();
+                let mut manifest = tokio::task::spawn_blocking(move || {
+                    transfer::build_manifest(&paths, identity.id, identity.name)
+                })
+                .await
+                .map_err(std::io::Error::other)??;
+                manifest.offer.os = manager.inner.identity.os.clone();
+                manager.update(|s| {
+                    if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                        t.total_bytes = manifest.offer.total_bytes;
+                        t.status = "connecting".into();
+                    }
+                });
+                if !network::same_subnet(peer.address.ip())? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "peer is not on the local subnet",
+                    ));
+                }
+                let stream =
+                    tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(peer.address))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "connection timed out",
+                            )
+                        })??;
+                stream.set_nodelay(true)?;
+                let confirm_manager = manager.clone();
+                let progress_manager = manager.clone();
+                transfer::send_transfer(
+                    stream,
+                    manifest,
+                    move |_sas| async move {
+                        confirm_manager.update(|s| {
+                            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                                t.status = "waitingForReceiver".into();
+                            }
+                        });
+                        true
+                    },
+                    move |p| progress_manager.progress(id, p),
+                )
+                .await
+            };
+            let result = tokio::select! { r = work => r, _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
+            manager.finish(id, result);
+        });
+        Ok(id)
+    }
+    fn progress(&self, id: Uuid, p: transfer::Progress) {
+        self.update(|s| {
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                t.status = "transferring".into();
+                t.bytes_transferred = p.bytes_transferred;
+                t.total_bytes = p.total_bytes;
+                t.current_file = p.current_file;
+            }
+        });
+    }
+    fn finish(&self, id: Uuid, result: std::io::Result<()>) {
+        self.update(|s| {
+            s.incoming_ips.remove(&id);
+            s.outgoing.remove(&id);
+            s.cancels.remove(&id);
+            s.confirms.remove(&id);
+            s.approvals.remove(&id);
+            s.snapshot.incoming.retain(|r| r.id != id);
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                t.sas = None;
+                match result {
+                    Ok(()) => t.status = "completed".into(),
+                    Err(e) => {
+                        t.status = if e.kind() == std::io::ErrorKind::Interrupted {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        }
+                        .into();
+                        t.error = Some(e.to_string());
+                    }
+                }
+            }
+        });
+    }
+    pub fn confirm_outgoing(&self, id: Uuid, code: &str) -> Result<(), String> {
+        self.update(|s| {
+            let (expected, _) = s
+                .confirms
+                .get(&id)
+                .ok_or_else(|| "no pending confirmation".to_owned())?;
+            let code = code.trim();
+            if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) || code != expected {
+                return Err("incorrect confirmation code".into());
+            }
+            let (_, tx) = s.confirms.remove(&id).unwrap();
+            tx.send(true).map_err(|_| "transfer ended".to_owned())?;
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                t.sas = None;
+                t.status = "waitingForReceiver".into();
+            }
+            Ok(())
+        })
+    }
+    pub fn cancel_transfer(&self, id: Uuid) {
+        self.update(|s| {
+            if let Some(tx) = s.cancels.remove(&id) {
+                let _ = tx.send(());
+            }
+        });
+    }
+    pub fn accept_incoming(&self, id: Uuid, dest_dir: PathBuf) -> Result<(), String> {
+        self.update(|s| {
+            let tx = s
+                .approvals
+                .remove(&id)
+                .ok_or_else(|| "no pending request".to_owned())?;
+            tx.send(Some(dest_dir))
+                .map_err(|_| "request expired".to_owned())?;
+            s.snapshot.incoming.retain(|r| r.id != id);
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                t.status = "waitingForSender".into();
+            }
+            Ok(())
+        })
+    }
+    pub fn decline_incoming(&self, id: Uuid) {
+        self.update(|s| {
+            if let Some(tx) = s.approvals.remove(&id) {
+                let _ = tx.send(None);
+            }
+            s.snapshot.incoming.retain(|r| r.id != id);
+        });
+    }
+    pub async fn shutdown(&self) {
+        let _ = self.set_receiving_enabled(false).await;
+        let _ = self.set_browsing_enabled(false).await;
+        self.update(|s| {
+            s.stopped = true;
+            for (_, tx) in s.cancels.drain() {
+                let _ = tx.send(());
+            }
+        });
+        if let Some(daemon) = &self.inner.daemon {
+            let _ = daemon.shutdown();
+        }
+    }
+}
+fn best_address(addresses: &std::collections::HashSet<IpAddr>, port: u16) -> Option<SocketAddr> {
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    addresses
+        .iter()
+        .filter(|ip| network::same_subnet(**ip).unwrap_or(false))
+        .flat_map(|ip| {
+            interfaces.iter().filter_map(move |interface| {
+                let address = match (ip, &interface.addr) {
+                    (IpAddr::V4(peer), if_addrs::IfAddr::V4(local))
+                        if u32::from(*peer) & u32::from(local.netmask)
+                            == u32::from(local.ip) & u32::from(local.netmask) =>
+                    {
+                        SocketAddr::new(*ip, port)
+                    }
+                    (IpAddr::V6(peer), if_addrs::IfAddr::V6(local))
+                        if u128::from(*peer) & u128::from(local.netmask)
+                            == u128::from(local.ip) & u128::from(local.netmask) =>
+                    {
+                        let link_local = peer.segments()[0] & 0xffc0 == 0xfe80;
+                        let scope = if link_local { interface.index? } else { 0 };
+                        SocketAddr::V6(std::net::SocketAddrV6::new(*peer, port, 0, scope))
+                    }
+                    _ => return None,
+                };
+                Some((
+                    network::interface_priority(&interface.name),
+                    address.is_ipv4(),
+                    address,
+                ))
+            })
+        })
+        .max()
+        .map(|(_, _, addr)| addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rate_limit_expires_and_caps_keys() {
+        let mut m = HashMap::new();
+        let now = Instant::now();
+        for _ in 0..3 {
+            assert!(attempt(&mut m, 1, now));
+        }
+        assert!(!attempt(&mut m, 1, now));
+        assert!(attempt(&mut m, 1, now + WINDOW));
+        let mut m = HashMap::new();
+        for i in 0..128 {
+            assert!(attempt(&mut m, i, now));
+        }
+        assert!(!attempt(&mut m, 128, now));
+    }
+    #[test]
+    fn snapshot_and_identity() {
+        let identity = LanIdentity::new(Uuid::new_v4(), "  host\u{202e}name  ");
+        let snapshot = initial_snapshot(&identity);
+        assert_eq!(snapshot.device_name, "hostname");
+        assert!(!snapshot.receiving_enabled && !snapshot.browsing_enabled);
+        assert!(snapshot.peers.is_empty());
+        let (tx, mut rx) = watch::channel(snapshot.clone());
+        let mut updated = snapshot;
+        updated.discovery_error = Some("test".into());
+        tx.send_replace(updated);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            rx.borrow_and_update().discovery_error.as_deref(),
+            Some("test")
+        );
+    }
+}

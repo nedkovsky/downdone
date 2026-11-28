@@ -20,6 +20,7 @@ use downdone_core::{
         DownloadEngine, DownloadExecutionOutcome, DownloadManager, DownloadManagerConfig,
         JobControl, ProgressSink, RcloneDownloadEngine,
     },
+    lan::manager::{LanIdentity, LanShareManager},
     models::{
         account::AccountSource,
         download_job::{DownloadEngineKind, DownloadJob, DownloadStatus},
@@ -261,6 +262,7 @@ pub struct AppState {
     pub account_manager: Arc<AccountManager>,
     pub session: Arc<RcloneRuntimeSession>,
     pub download_manager: Arc<DownloadManager>,
+    pub lan_manager: LanShareManager,
     pub settings_store: Arc<AppSettingsStore>,
     pub settings: Arc<RwLock<AppSettings>>,
     pub user_paths: Arc<SettingsUserPathStore>,
@@ -315,7 +317,30 @@ impl AppState {
             .application_support_directory()
             .map_err(|e| CommandError::new("paths", e.to_string()))?;
         let settings_store = Arc::new(AppSettingsStore::new(&dir));
-        let settings = Arc::new(RwLock::new(settings_store.load()));
+        let mut initial_settings = settings_store.load();
+        let device_id = initial_settings
+            .lan_device_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .unwrap_or_else(Uuid::new_v4);
+        if initial_settings.lan_device_id.as_deref() != Some(&device_id.to_string()) {
+            initial_settings.lan_device_id = Some(device_id.to_string());
+            settings_store
+                .save(&initial_settings)
+                .map_err(|e| CommandError::new("settings", e.to_string()))?;
+        }
+        let hostname = std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .unwrap_or_else(|| "DownDone PC".into());
+        let lan_manager = LanShareManager::new(LanIdentity::new(device_id, &hostname))
+            .map_err(|e| CommandError::new("lan", e))?;
+        let settings = Arc::new(RwLock::new(initial_settings));
         let user_paths = Arc::new(SettingsUserPathStore {
             settings: settings.clone(),
             store: settings_store.clone(),
@@ -402,6 +427,7 @@ impl AppState {
             account_manager,
             session,
             download_manager,
+            lan_manager,
             settings_store,
             settings,
             user_paths,
@@ -665,7 +691,7 @@ mod tests {
         let cancelled = state.store_pending_oauth(make(Utc::now()));
         state.cancel_oauth();
         assert!(state.consume_pending_oauth(&cancelled.session_id).is_none());
-        assert!(!dir.path().join("settings.json").exists());
+        assert!(dir.path().join("settings.json").exists());
     }
     #[test]
     fn active_jobs_prevent_account_deletion() {

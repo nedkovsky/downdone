@@ -10,7 +10,12 @@ export interface OAuthPendingResultDto { sessionId: string; provider: string; su
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type Language = 'system' | 'en' | 'ru';
 export type OverwriteBehavior = 'ask' | 'skip' | 'replace';
-export interface AppSettings { themePreference: ThemePreference; language: Language; defaultDownloadDir: string | null; maxConcurrentDownloads: number; overwriteBehavior: OverwriteBehavior; preventSleep: boolean; customComponentPaths: Record<string, string> }
+export interface AppSettings { themePreference: ThemePreference; language: Language; defaultDownloadDir: string | null; maxConcurrentDownloads: number; overwriteBehavior: OverwriteBehavior; preventSleep: boolean; lanReceivingEnabled: boolean; lanDeviceId: string | null; customComponentPaths: Record<string, string> }
 export interface EnqueueItem { remotePath: string; name: string; isDirectory: boolean; sizeBytes: number | null }
 export interface EnqueueRcloneRequest { accountId: string; destinationDir: string; items: EnqueueItem[]; allowOverwrite?: boolean }
 export type CloudProvider = 'google-drive' | 'dropbox' | 'onedrive';
+
+export interface LanPeerInfo { id:string; name:string; os:string; address:string }
+export interface LanIncomingRequestInfo { id:string; offer:{ senderID:string; senderName:string; os:string; shareName:string; fileCount:number; totalBytes:number; preview:string[]; isMultiFile:boolean; directoryCount:number }; sas:string }
+export interface LanTransferInfo { id:string; peerId:string; direction:string; status:string; sas:string|null; bytesTransferred:number; totalBytes:number; currentFile:string; error:string|null }
+export interface LanSnapshot { deviceId:string; deviceName:string; receivingEnabled:boolean; browsingEnabled:boolean; discoveryError:string|null; peers:LanPeerInfo[]; incoming:LanIncomingRequestInfo[]; transfers:LanTransferInfo[] }

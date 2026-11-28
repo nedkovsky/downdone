@@ -26,8 +26,12 @@ command -v hdiutil >/dev/null || die "hdiutil не найден"
 
 [[ -d "$APP" ]] || die "$APP не найден. Сначала выполните scripts/build-dist.sh"
 [[ -x "$APP/Contents/MacOS/DownDone" ]] || die "Главный исполняемый файл не найден"
-[[ -x "$APP/Contents/Helpers/rclone" ]] || die "Встроенный rclone отсутствует"
-[[ -x "$APP/Contents/Helpers/aria2c" ]] || die "Встроенный aria2c отсутствует"
+if [[ -d "$APP/Contents/Helpers" && -n "$(ls -A "$APP/Contents/Helpers" 2>/dev/null)" ]]; then
+    [[ -x "$APP/Contents/Helpers/rclone" ]] || die "Встроенный rclone отсутствует"
+    [[ -x "$APP/Contents/Helpers/aria2c" ]] || die "Встроенный aria2c отсутствует"
+else
+    say "Лёгкая сборка (без встроенных Helpers): компоненты будут загружены после установки"
+fi
 
 codesign --verify --strict "$APP" || die "Подпись .app не прошла проверку"
 
