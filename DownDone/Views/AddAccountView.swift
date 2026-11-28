@@ -12,6 +12,7 @@ struct AddAccountView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
+                ProviderIcon(providerID: .yandexDisk, size: 26)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.t("New Connection"))
                         .font(.title2.weight(.semibold))

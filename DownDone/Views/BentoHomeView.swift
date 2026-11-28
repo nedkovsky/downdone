@@ -187,6 +187,7 @@ struct BentoHomeView: View {
                         BentoPillButton(
                             title: connection.displayName,
                             dotColor: palette.green,
+                            providerID: connection.providerID,
                             palette: palette
                         ) {
                             appModel.openStorage(connection)
@@ -224,6 +225,7 @@ struct BentoHomeView: View {
                         BentoPillButton(
                             title: connection.displayName,
                             dotColor: palette.green,
+                            providerID: connection.providerID,
                             palette: palette,
                             compact: true
                         ) {

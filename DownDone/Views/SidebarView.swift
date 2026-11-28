@@ -76,9 +76,11 @@ struct SidebarView: View {
 
     private func storageRow(_ connection: StorageConnection) -> some View {
         HStack(spacing: 7) {
-            Image(systemName: appModel.registry.provider(for: connection.providerID)?.systemImage ?? "externaldrive")
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
+            ProviderIcon(
+                providerID: connection.providerID,
+                size: 16,
+                fallbackSystemImage: appModel.registry.provider(for: connection.providerID)?.systemImage ?? "externaldrive"
+            )
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(connection.displayName)

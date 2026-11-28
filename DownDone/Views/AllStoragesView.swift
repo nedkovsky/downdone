@@ -135,7 +135,9 @@ private struct StorageListRow: View {
     var body: some View {
         Button(action: onOpen) {
             HStack(spacing: 12) {
-                BentoIconChip(systemImage: systemImage, palette: palette, size: 34, iconSize: 15)
+                ProviderIcon(providerID: connection.providerID, size: 20, fallbackSystemImage: systemImage)
+                    .frame(width: 34, height: 34)
+                    .background(palette.card, in: RoundedRectangle(cornerRadius: 9))
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {

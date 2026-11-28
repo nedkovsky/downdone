@@ -133,6 +133,16 @@ server {
         proxy_hide_header Referrer-Policy;
     }
 
+    # Legal notices are public even while the download site is protected by a PIN.
+    location ~ ^/(privacy|trademarks)$ {
+        proxy_pass http://127.0.0.1:8780;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_hide_header X-Robots-Tag;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header Referrer-Policy;
+    }
+
     # Protected static site / landing page (custom PIN Gate via auth_request /_auth)
     location / {
         auth_request /_auth;

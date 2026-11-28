@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// Подключение облачного провайдера (Google Drive, Dropbox, OneDrive).
-/// Google Drive требует собственные Client ID/Secret (встроенный клиент
-/// rclone для Drive выводится из эксплуатации в 2026 году).
+/// Google Drive требует собственные Client ID/Secret.
 struct AddCloudAccountView: View {
     @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var accountManager: AccountManager
@@ -35,7 +34,7 @@ struct AddCloudAccountView: View {
             Group {
                 switch viewModel.stage {
                 case .input, .failure:
-                    configurationForm
+                    ScrollView { configurationForm }
                 case .authorizing:
                     authorizingView
                 case .validating:
@@ -64,7 +63,7 @@ struct AddCloudAccountView: View {
             footer
         }
         .padding(22)
-        .frame(width: 560, height: profile.requiresClientCredentials ? 500 : 460)
+        .frame(width: 560, height: profile.requiresClientCredentials ? 580 : 460)
         .sheet(isPresented: $showingGoogleHelp) {
             GoogleDriveOAuthHelpSheet(rcloneGuideURL: profile.helpURL)
         }
@@ -85,9 +84,7 @@ struct AddCloudAccountView: View {
 
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: providerImage)
-                .font(.system(size: 26))
-                .foregroundStyle(Color.accentColor)
+            ProviderIcon(providerID: profile.providerID, size: 26)
             VStack(alignment: .leading, spacing: 3) {
                 Text(L10n.f("Connect to %@", profile.displayName))
                     .font(.title2.weight(.semibold))
@@ -150,7 +147,7 @@ struct AddCloudAccountView: View {
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                                 .padding(.top, 1)
-                            Text(L10n.t("If Google Drive disconnects every 7 days, switch your OAuth app from “Testing” to “In production” (Publish App) in Google Cloud Console — no Google verification is needed for personal use."))
+                            Text(L10n.t("Publishing a project does not replace Google's verification requirements."))
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -197,10 +194,26 @@ struct AddCloudAccountView: View {
                 }
             }
 
-            Text(L10n.t("Your browser will open: grant access on the provider's page and return to DownDone. The token is stored only in macOS Keychain and is not shown after connecting."))
+            Text(L10n.t("Sign in on the provider's website. Cloud files and credentials go to the provider, not to DownDone's server."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { privacyLinks }
+                VStack(alignment: .leading, spacing: 8) { privacyLinks }
+            }
+            .font(.caption)
+        }
+    }
+
+    private var privacyLinks: some View {
+        Group {
+            Link(L10n.t("Privacy Policy"), destination: LegalLinks.privacy)
+            Link(L10n.t("Manage cloud permissions"), destination: profile.permissionsURL)
+            if profile.offersDriveTypeChoice && viewModel.oneDriveType == "business" {
+                Link("Microsoft 365", destination: LegalLinks.microsoftWorkApps)
+            }
         }
     }
 
@@ -353,14 +366,6 @@ struct AddCloudAccountView: View {
         }
     }
 
-    private var providerImage: String {
-        switch profile.providerID {
-        case .googleDrive: return "cloud"
-        case .dropbox: return "shippingbox"
-        case .oneDrive: return "cloud.sun"
-        default: return "cloud.fill"
-        }
-    }
 }
 
 private struct GoogleDriveOAuthHelpSheet: View {
@@ -389,37 +394,15 @@ private struct GoogleDriveOAuthHelpSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(L10n.t("Why Your Own Client ID Is Required"))
-                            .font(.headline)
-                        Text(L10n.t("Google restricts shared OAuth clients for Google Drive, and rclone's built-in Client ID is being retired in 2026. Creating a personal Desktop OAuth client in Google Cloud Console is free and takes about 2 minutes."))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    Text(L10n.t("Use your own Desktop OAuth client. Google's Personal mode is limited to the project creator; public clients may require verification."))
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Link(L10n.t("Open Google Cloud Console"), destination: URL(string: "https://console.cloud.google.com/")!)
+                    if let rcloneGuideURL {
+                        Link(L10n.t("rclone guide for creating a Client ID"), destination: rcloneGuideURL)
                     }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(L10n.t("Step-by-Step Setup in Google Cloud Console"))
-                            .font(.headline)
-
-                        numberedStep(1, L10n.t("Open Google Cloud Console and create a new project (or select an existing one)."))
-                        numberedStep(2, L10n.t("Go to APIs & Services → Library, search for “Google Drive API”, and click Enable."))
-                        numberedStep(3, L10n.t("Open Google Auth Platform → Branding / Audience (or OAuth consent screen), choose External, enter an app name and email, and save."))
-                        numberedStep(4, L10n.t("Open Google Auth Platform → Clients (or APIs & Services → Credentials → Create Credentials → OAuth client ID), select Desktop app, and create it."))
-                        numberedStep(5, L10n.t("Copy the Client ID and Client Secret and paste them into DownDone."))
-
-                        HStack(spacing: 14) {
-                            if let consoleURL = URL(string: "https://console.cloud.google.com/") {
-                                Link(L10n.t("Open Google Cloud Console"), destination: consoleURL)
-                                    .font(.callout)
-                            }
-                            if let rcloneGuideURL {
-                                Link(L10n.t("rclone guide for creating a Client ID"), destination: rcloneGuideURL)
-                                    .font(.callout)
-                            }
-                        }
-                        .padding(.top, 4)
-                    }
+                    Link("Google OAuth", destination: LegalLinks.googleVerification)
 
                     VStack(alignment: .leading, spacing: 8) {
                         Label(L10n.t("Important: Avoid the 7-Day Token Expiry"), systemImage: "exclamationmark.triangle.fill")
@@ -430,13 +413,8 @@ private struct GoogleDriveOAuthHelpSheet: View {
                             .font(.callout)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Text(L10n.t("To make the connection long-lived, open Google Auth Platform → Audience (or OAuth consent screen) and click “Publish App” to switch to “In production”. You do not need to submit the app for Google verification for personal use."))
+                        Text(L10n.t("Publishing a project does not replace Google's verification requirements."))
                             .font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Text(L10n.t("On your first sign-in, Google will show “Google hasn't verified this app”. Click Advanced → Go to your app (unsafe) to approve your own personal client."))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(14)
@@ -457,15 +435,4 @@ private struct GoogleDriveOAuthHelpSheet: View {
         .frame(width: 660, height: 560)
     }
 
-    private func numberedStep(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text("\(number).")
-                .font(.callout.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 18, alignment: .trailing)
-            Text(text)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
 }

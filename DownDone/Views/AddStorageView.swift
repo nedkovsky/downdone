@@ -107,7 +107,7 @@ struct AddStorageView: View {
 
     private func yandexRow(_ provider: StorageProvider) -> some View {
         providerRow(
-            icon: provider.systemImage,
+            providerID: provider.id,
             title: provider.displayName,
             requirementBadge: L10n.t("OAuth token required"),
             summary: L10n.t("Yandex Disk account via rclone. Browse My Disk, download files and folders, view history and queue."),
@@ -121,7 +121,7 @@ struct AddStorageView: View {
 
     private func cloudCard(_ profile: CloudProviderProfile) -> some View {
         providerRow(
-            icon: cloudIcon(profile.providerID),
+            providerID: profile.providerID,
             title: profile.displayName,
             requirementBadge: profile.requiresClientCredentials ? L10n.t("own Client ID required") : nil,
             summary: profile.summary,
@@ -134,7 +134,7 @@ struct AddStorageView: View {
     }
 
     private func providerRow(
-        icon: String,
+        providerID: ProviderID,
         title: String,
         requirementBadge: String?,
         summary: String,
@@ -143,9 +143,7 @@ struct AddStorageView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
-                Image(systemName: icon)
-                    .font(.system(size: 26))
-                    .foregroundStyle(Color.accentColor)
+                ProviderIcon(providerID: providerID, size: 26)
                     .frame(width: 44, height: 44)
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -196,12 +194,4 @@ struct AddStorageView: View {
         .accessibilityLabel(L10n.f("Connect %@", title))
     }
 
-    private func cloudIcon(_ providerID: ProviderID) -> String {
-        switch providerID {
-        case .googleDrive: return "cloud"
-        case .dropbox: return "shippingbox"
-        case .oneDrive: return "cloud.sun"
-        default: return "cloud.fill"
-        }
-    }
 }

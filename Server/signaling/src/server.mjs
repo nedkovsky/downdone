@@ -15,6 +15,11 @@ const PUBLIC_DIR = path.resolve(MODULE_DIR, '..', 'public');
 const ALLOWED_ASSETS = new Map([
   ['share.css', 'text/css; charset=utf-8'],
   ['landing.css', 'text/css; charset=utf-8'],
+  ['legal.css', 'text/css; charset=utf-8'],
+  ['provider-google-drive.png', 'image/png'],
+  ['provider-dropbox.png', 'image/png'],
+  ['provider-yandex-disk.png', 'image/png'],
+  ['provider-cloud.svg', 'image/svg+xml'],
   ['gate.css', 'text/css; charset=utf-8'],
   ['gate.js', 'application/javascript; charset=utf-8'],
   ['share-app.js', 'application/javascript; charset=utf-8'],
@@ -94,13 +99,16 @@ function loadStaticAssets(publicDir) {
   const indexHtml = fs.readFileSync(path.join(publicDir, 'index.html'));
   const shareHtml = fs.readFileSync(path.join(publicDir, 'share.html'));
   const gateHtml = fs.readFileSync(path.join(publicDir, 'gate.html'));
+  const legalPages = new Map(['privacy', 'trademarks'].map((name) => [
+    `/${name}`, fs.readFileSync(path.join(publicDir, `${name}.html`)),
+  ]));
   const assets = new Map();
   const assetsDir = path.join(publicDir, 'assets');
   for (const [name, contentType] of ALLOWED_ASSETS.entries()) {
     const body = fs.readFileSync(path.join(assetsDir, name));
     assets.set(name, { body, contentType });
   }
-  return { indexHtml, shareHtml, gateHtml, assets };
+  return { indexHtml, shareHtml, gateHtml, legalPages, assets };
 }
 
 const REDACTED_LOG_KEYS = new Set([
@@ -478,6 +486,25 @@ export function createSignalingServer(options = {}) {
         'X-Content-Type-Options': 'nosniff',
       });
       res.end(method === 'HEAD' ? undefined : ROBOTS_TXT);
+      return;
+    }
+
+    // Public legal notices must remain accessible without the optional PIN gate.
+    const legalPage = staticFiles.legalPages.get(pathOnly);
+    if (legalPage) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: 'GET, HEAD' });
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': legalPage.length,
+        'Cache-Control': 'no-cache',
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': sharePageCsp,
+      });
+      res.end(method === 'HEAD' ? undefined : legalPage);
       return;
     }
 

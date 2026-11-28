@@ -268,6 +268,7 @@ struct BentoPillButton: View {
     let title: String
     var dotColor: Color? = nil
     var systemImage: String? = nil
+    var providerID: ProviderID? = nil
     let palette: BentoPalette
     var compact: Bool = false
     let action: () -> Void
@@ -284,6 +285,9 @@ struct BentoPillButton: View {
                     Image(systemName: systemImage)
                         .font(.system(size: compact ? 11 : 12, weight: .medium))
                         .foregroundStyle(palette.ink)
+                }
+                if let providerID {
+                    ProviderIcon(providerID: providerID, size: compact ? 14 : 16)
                 }
                 Text(title)
                     .font(.system(size: compact ? 11 : 12, weight: .medium))

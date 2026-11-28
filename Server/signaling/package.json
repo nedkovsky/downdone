@@ -9,6 +9,6 @@
   },
   "scripts": {
     "start": "node src/index.mjs",
-    "test": "node test/verify-11b.mjs"
+    "test": "node test/verify-11b.mjs && node test/verify-legal.mjs"
   }
 }

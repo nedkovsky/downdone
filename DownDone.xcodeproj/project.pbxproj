@@ -151,6 +151,8 @@
 		BC00000000000000000D0002 /* LANStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0002 /* LANStaging.swift */; };
 		BC00000000000000000D0003 /* LANTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0003 /* LANTransfer.swift */; };
 		BC00000000000000000D0004 /* LANShareManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0004 /* LANShareManager.swift */; };
+		BC00000000000000000E1001 /* ProviderIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E1001 /* ProviderIcon.swift */; };
+		BC00000000000000000E1002 /* providers in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E1002 /* providers */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -299,6 +301,8 @@
 		FB00000000000000000D0003 /* LANTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANTransfer.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0004 /* LANShareManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANShareManager.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0005 /* Verify11LAN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tools/Verify11LAN.swift; sourceTree = SOURCE_ROOT; };
+		FB00000000000000000E1001 /* ProviderIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderIcon.swift; sourceTree = "<group>"; };
+		FB00000000000000000E1002 /* providers */ = {isa = PBXFileReference; lastKnownFileType = folder; path = ../../assets/providers; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -352,6 +356,7 @@
 			children = (
 				FB00000000000000000000BE /* AppIcon.icns */,
 				FB00000000000000000000BF /* Localizable.xcstrings */,
+				FB00000000000000000E1002 /* providers */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -545,6 +550,7 @@
 				FB000000000000000000001F /* AddAccountView.swift */,
 				FB0000000000000000000025 /* PublicLinkView.swift */,
 				FB0000000000000000000033 /* AddStorageView.swift */,
+				FB00000000000000000E1001 /* ProviderIcon.swift */,
 				FB000000000000000000003F /* BrowserDownloadView.swift */,
 				FB000000000000000000005F /* AddCloudAccountView.swift */,
 				FB0000000000000000000066 /* LinkDownloadSheet.swift */,
@@ -683,6 +689,7 @@
 			files = (
 				BC00000000000000000000BE /* AppIcon.icns in Resources */,
 				BC00000000000000000000BF /* Localizable.xcstrings in Resources */,
+				BC00000000000000000E1002 /* providers in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -744,6 +751,7 @@
 				BC0000000000000000000031 /* RcloneDownloadEngine.swift in Sources */,
 				BC0000000000000000000032 /* PublicDownloadEngineAdapter.swift in Sources */,
 				BC0000000000000000000033 /* AddStorageView.swift in Sources */,
+				BC00000000000000000E1001 /* ProviderIcon.swift in Sources */,
 				BC0000000000000000000034 /* HTTPURLPolicy.swift in Sources */,
 				BC0000000000000000000035 /* HTTPProbeClient.swift in Sources */,
 				BC0000000000000000000036 /* HTTPResolver.swift in Sources */,

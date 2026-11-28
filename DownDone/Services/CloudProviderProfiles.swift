@@ -10,7 +10,7 @@ struct CloudProviderProfile: Sendable, Identifiable {
     let backendType: String
     let displayName: String
     /// Проводник требует собственный OAuth-клиент пользователя.
-    /// Google: встроенный client_id rclone выводится из эксплуатации в 2026.
+    /// Google: подключение использует собственный Desktop OAuth client пользователя.
     let requiresClientCredentials: Bool
     /// OneDrive: выбор типа диска (personal | business).
     let offersDriveTypeChoice: Bool
@@ -34,7 +34,7 @@ struct CloudProviderProfile: Sendable, Identifiable {
     var clientCredentialsHint: String? {
         switch providerID {
         case .googleDrive:
-            L10n.t("rclone's shared client_id for Google Drive is being retired in 2026, so connecting requires your own Desktop OAuth Client ID (~2 minutes). Important: in Google's “Testing” mode, tokens expire every 7 days — click “Publish App” in Google Cloud Console (no verification needed) for long-lived access.")
+            L10n.t("Use your own Desktop OAuth client. Google's Personal mode is limited to the project creator; public clients may require verification.")
         default:
             nil
         }
@@ -76,6 +76,15 @@ struct CloudProviderProfile: Sendable, Identifiable {
     static var all: [CloudProviderProfile] { [.googleDrive, .dropbox, .oneDrive] }
 
     var id: ProviderID { providerID }
+
+    var permissionsURL: URL {
+        switch providerID {
+        case .googleDrive: URL(string: "https://myaccount.google.com/connections")!
+        case .dropbox: URL(string: "https://www.dropbox.com/account/connected_apps")!
+        case .oneDrive: URL(string: "https://account.live.com/consent/Manage")!
+        default: LegalLinks.privacy
+        }
+    }
 
     /// Опции блоба авторизации: что rclone передаст провайдеру и что попадёт
     /// во временный конфиг. Scopes — минимально необходимые для чтения.
@@ -127,4 +136,11 @@ struct CloudProviderProfile: Sendable, Identifiable {
         }
         return Data(json.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "")
     }
+}
+
+enum LegalLinks {
+    static let privacy = URL(string: "https://downdone.denbych.com/privacy")!
+    static let trademarks = URL(string: "https://downdone.denbych.com/trademarks")!
+    static let microsoftWorkApps = URL(string: "https://myapps.microsoft.com/")!
+    static let googleVerification = URL(string: "https://support.google.com/cloud/answer/13464323")!
 }

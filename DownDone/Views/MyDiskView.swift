@@ -39,6 +39,10 @@ struct StorageBrowserView: View {
     private var browserContent: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
+                if let connection = viewModel.connection {
+                    ProviderIcon(providerID: connection.providerID, size: 18)
+                        .padding(.leading, 12)
+                }
                 BrowserHeader(
                     breadcrumbs: viewModel.breadcrumbs,
                     canGoBack: viewModel.canGoBack,

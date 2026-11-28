@@ -29,6 +29,7 @@ struct ConnectionsView: View {
                 localNetworkCard
                 TorrentSettingsSection(isCompact: isCompact)
                 accountsCard
+                privacyCard
                 if let migrationWarning = accountManager.keychainMigrationWarning {
                     migrationWarningCard(migrationWarning)
                 }
@@ -66,6 +67,39 @@ struct ConnectionsView: View {
             Task {
                 await viewModel.checkAll(accounts: accounts, using: accountManager)
             }
+        }
+    }
+
+    private var privacyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Link(L10n.t("Privacy Policy"), destination: LegalLinks.privacy)
+                .font(.headline)
+            Text(L10n.t("Independent application. No affiliation with the storage providers."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Link(L10n.t("Third-party notices"), destination: LegalLinks.trademarks)
+            Text(L10n.t("Removing a connection does not revoke access at the provider. Manage permissions on the provider's website."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(L10n.t("Manage cloud permissions"))
+                .font(.caption.weight(.semibold))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) { providerPermissionLinks }
+                VStack(alignment: .leading, spacing: 8) { providerPermissionLinks }
+            }
+        }
+        .font(.callout)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var providerPermissionLinks: some View {
+        Group {
+            ForEach(CloudProviderProfile.all) { profile in
+                Link(profile.displayName, destination: profile.permissionsURL)
+            }
+            Link("Microsoft 365", destination: LegalLinks.microsoftWorkApps)
         }
     }
 
@@ -471,9 +505,7 @@ struct ConnectionsView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.accentColor.opacity(0.12))
-                    Image(systemName: "cloud.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(Color.accentColor)
+                    ProviderIcon(providerID: account.providerID, size: 20)
                 }
                 .frame(width: 36, height: 36)
 

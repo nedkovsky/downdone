@@ -22132,112 +22132,6 @@
         }
       }
     },
-    "Copy the Client ID and Client Secret and paste them into DownDone.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Kopieren Sie die Client ID und das Client Secret und fügen Sie sie in DownDone ein."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copy the Client ID and Client Secret and paste them into DownDone."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copie el ID de cliente y el Secreto de cliente y péguelos en DownDone."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copiez le Client ID et le Client Secret et collez-les dans DownDone."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Salin Client ID dan Client Secret, lalu tempelkan ke DownDone."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copia il Client ID e il Client Secret e incollali in DownDone."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "クライアント ID とクライアントシークレットをコピーし、DownDone に貼り付けます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Client ID와 Client Secret을 복사해 DownDone에 붙여넣으세요."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Kopieer het Client ID en Client Secret en plak ze in DownDone."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Skopiuj Client ID oraz Client Secret i wklej je w aplikacji DownDone."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copie o Client ID e o Client Secret e cole-os no DownDone."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Скопируйте Client ID и Client Secret и вставьте их в DownDone."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Client ID ve Client Secret değerlerini kopyalayıp DownDone'a yapıştırın."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Скопіюйте Client ID та Client Secret і вставте їх у DownDone."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sao chép Client ID và Client Secret rồi dán vào DownDone."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "复制 Client ID 和 Client Secret，然后将其粘贴到 DownDone 中。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "複製 Client ID 與 Client Secret，並將其貼到 DownDone 中。"
-          }
-        }
-      }
-    },
     "Copy the OAuth token specifically and paste it into the app.": {
       "localizations": {
         "en": {
@@ -49056,112 +48950,6 @@
         }
       }
     },
-    "Go to APIs & Services → Library, search for “Google Drive API”, and click Enable.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wechseln Sie zu APIs & Services → Library (APIs & Dienste → Bibliothek), suchen Sie nach „Google Drive API“ und klicken Sie auf Aktivieren (Enable)."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Go to APIs & Services → Library, search for “Google Drive API”, and click Enable."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vaya a APIs & Services → Library (API y servicios → Biblioteca), busque «Google Drive API» y haga clic en Habilitar (Enable)."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Accédez à APIs & Services → Library (API et services → Bibliothèque), recherchez « Google Drive API » et cliquez sur Activer (Enable)."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Buka APIs & Services → Library, cari “Google Drive API”, lalu klik Enable."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vai su APIs & Services → Library (API e servizi → Libreria), cerca “Google Drive API” e fai clic su Abilita (Enable)."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「API とサービス (APIs & Services)」→「ライブラリ (Library)」に移動し、「Google Drive API」を検索して「有効にする (Enable)」をクリックします。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 및 서비스(APIs & Services) → 라이브러리(Library)로 이동해 “Google Drive API”를 검색하고 사용(Enable)을 클릭하세요."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ga naar APIs & Services → Library, zoek naar “Google Drive API” en klik op Enable."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Przejdź do APIs & Services → Library (Interfejsy API i usługi → Biblioteka), wyszukaj „Google Drive API” i kliknij Enable (Włącz)."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Acesse APIs & Services → Library, pesquise por “Google Drive API” e clique em Enable."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Перейдите в APIs & Services → Library (API и сервисы → Библиотека), найдите «Google Drive API» и нажмите Enable (Включить)."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "APIs & Services → Library (API'ler ve Hizmetler → Kitaplık) bölümüne gidin, “Google Drive API” araması yapın ve Enable (Etkinleştir) seçeneğine tıklayın."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Перейдіть до APIs & Services → Library (API та сервіси → Бібліотека), знайдіть «Google Drive API» та натисніть Enable (Увімкнути)."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Đi tới APIs & Services → Library, tìm kiếm “Google Drive API” và nhấp vào Enable."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "前往“API 和服务 (APIs & Services)”→“库 (Library)”，搜索“Google Drive API”，然后点击“启用 (Enable)”。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "前往「API 和服務 (APIs & Services)」→「程式庫 (Library)」，搜尋「Google Drive API」，然後按一下「啟用 (Enable)」。"
-          }
-        }
-      }
-    },
     "Go to folder \"%@\"": {
       "localizations": {
         "en": {
@@ -49688,112 +49476,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tệp Google Drive: xác nhận trong trình duyệt"
-          }
-        }
-      }
-    },
-    "Google restricts shared OAuth clients for Google Drive, and rclone's built-in Client ID is being retired in 2026. Creating a personal Desktop OAuth client in Google Cloud Console is free and takes about 2 minutes.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google schränkt gemeinsame OAuth-Clients für Google Drive ein, und die integrierte Client ID von rclone wird 2026 eingestellt. Das Erstellen eines persönlichen Desktop-OAuth-Clients in der Google Cloud Console ist kostenlos und dauert etwa 2 Minuten."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google restricts shared OAuth clients for Google Drive, and rclone's built-in Client ID is being retired in 2026. Creating a personal Desktop OAuth client in Google Cloud Console is free and takes about 2 minutes."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google restringe los clientes OAuth compartidos para Google Drive, y el ID de cliente integrado de rclone se retirará en 2026. Crear un cliente OAuth personal de escritorio en Google Cloud Console es gratuito y toma unos 2 minutos."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google restreint les clients OAuth partagés pour Google Drive, et le Client ID intégré de rclone sera retiré en 2026. La création d'un client OAuth personnel pour application de bureau dans Google Cloud Console est gratuite et prend environ 2 minutes."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google membatasi klien OAuth bersama untuk Google Drive, dan Client ID bawaan rclone akan dihentikan pada tahun 2026. Membuat klien OAuth Desktop pribadi di Google Cloud Console gratis dan hanya memakan waktu sekitar 2 menit."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google limita i client OAuth condivisi per Google Drive e il Client ID integrato di rclone verrà ritirato nel 2026. Creare un client OAuth Desktop personale nella Google Cloud Console è gratuito e richiede circa 2 minuti."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google は Google ドライブでの共有 OAuth クライアントを制限しており、rclone 内蔵のクライアント ID は 2026 年に廃止されます。Google Cloud Console で個人用のデスクトップ OAuth クライアントを作成するのは無料で、約 2 分で完了します。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google은 Google Drive의 공유 OAuth 클라이언트를 제한하고 있으며, rclone의 내장 Client ID는 2026년에 종료됩니다. Google Cloud Console에서 개인용 데스크톱 OAuth 클라이언트를 만드는 것은 무료이며 약 2분 정도 걸립니다."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google beperkt gedeelde OAuth-clients voor Google Drive en het ingebouwde Client ID van rclone wordt in 2026 stopgezet. Het aanmaken van een persoonlijke Desktop OAuth-client in Google Cloud Console is gratis en duurt ongeveer 2 minuten."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google ogranicza współdzielonych klientów OAuth dla Google Drive, a wbudowany Client ID w rclone zostanie wycofany w 2026 roku. Utworzenie osobistego klienta Desktop OAuth w Google Cloud Console jest bezpłatne i zajmuje około 2 minut."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O Google restringe clientes OAuth compartilhados para o Google Drive, e o Client ID integrado do rclone será desativado em 2026. Criar um cliente OAuth para Desktop pessoal no Google Cloud Console é gratuito e leva cerca de 2 minutos."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google ограничивает использование общих OAuth-клиентов для Google Drive, а встроенный Client ID в rclone выводится из эксплуатации в 2026 году. Создание личного клиента Desktop OAuth в Google Cloud Console бесплатно и занимает около 2 минут."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google, Google Drive için paylaşılan OAuth istemcilerini kısıtlamaktadır ve rclone'un yerleşik Client ID'si 2026 yılında kullanımdan kaldırılmaktadır. Google Cloud Console'da kişisel bir Desktop OAuth istemcisi oluşturmak ücretsizdir ve yaklaşık 2 dakika sürer."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google обмежує використання спільних OAuth-клієнтів для Google Drive, а вбудований Client ID у rclone припиняє роботу у 2026 році. Створення особистого клієнта Desktop OAuth у Google Cloud Console безкоштовне і займає близько 2 хвилин."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google hạn chế các ứng dụng khách OAuth dùng chung cho Google Drive và Client ID tích hợp sẵn của rclone sẽ ngừng hoạt động vào năm 2026. Việc tạo ứng dụng khách OAuth Desktop cá nhân trong Google Cloud Console hoàn toàn miễn phí và mất khoảng 2 phút."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google 限制对 Google Drive 使用共享 OAuth 客户端，且 rclone 内置的 Client ID 将于 2026 年退役。在 Google Cloud Console 中创建个人桌面端 OAuth 客户端是免费的，大约需要 2 分钟。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google 限制對 Google 雲端硬碟使用共用 OAuth 用戶端，且 rclone 內建的 Client ID 將於 2026 年停用。在 Google Cloud Console 中建立個人桌面 OAuth 用戶端完全免費，約需 2 分鐘。"
           }
         }
       }
@@ -51066,112 +50748,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Xác định tệp, video hoặc chọn tệp torrent trước"
-          }
-        }
-      }
-    },
-    "If Google Drive disconnects every 7 days, switch your OAuth app from “Testing” to “In production” (Publish App) in Google Cloud Console — no Google verification is needed for personal use.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wenn Google Drive alle 7 Tage getrennt wird, stellen Sie Ihre OAuth-App in der Google Cloud Console von „Testing“ auf „In production“ (Publish App) um — für die persönliche Nutzung ist keine Google-Verifizierung erforderlich."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "If Google Drive disconnects every 7 days, switch your OAuth app from “Testing” to “In production” (Publish App) in Google Cloud Console — no Google verification is needed for personal use."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Si Google Drive se desconecta cada 7 días, cambie su aplicación OAuth de «Testing» a «In production» (Publish App) en Google Cloud Console; no se necesita verificación de Google para uso personal."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Si Google Drive se déconnecte tous les 7 jours, passez votre application OAuth de « Testing » à « In production » (Publish App) dans Google Cloud Console — aucune vérification Google n'est nécessaire pour un usage personnel."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jika Google Drive terputus setiap 7 hari, alihkan aplikasi OAuth Anda dari “Testing” ke “In production” (Publish App) di Google Cloud Console — tidak diperlukan verifikasi Google untuk penggunaan pribadi."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Se Google Drive si disconnette ogni 7 giorni, passa la tua app OAuth da “Testing” a “In production” (Publish App) nella Google Cloud Console — non è necessaria alcuna verifica Google per uso personale."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google ドライブの接続が 7 日ごとに切れる場合は、Google Cloud Console で OAuth アプリを「テスト (Testing)」から「本番環境 (In production)」（アプリを公開 / Publish App）に切り替えてください — 個人利用の場合、Google の審査は不要です。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Drive 연결이 7일마다 끊긴다면 Google Cloud Console에서 OAuth 앱을 “테스트(Testing)”에서 “프로덕션(In production)”(앱 게시 / Publish App)으로 전환하세요 — 개인 사용에는 Google 검증이 필요하지 않습니다."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Als de verbinding met Google Drive elke 7 dagen wordt verbroken, schakelt u uw OAuth-app in Google Cloud Console over van “Testing” naar “In production” (Publish App) — voor persoonlijk gebruik is geen Google-verificatie nodig."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jeśli Google Drive rozłącza się co 7 dni, przełącz aplikację OAuth z trybu „Testing” na „In production” (Publish App) w Google Cloud Console — do użytku osobistego weryfikacja Google nie jest wymagana."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Se o Google Drive desconectar a cada 7 dias, altere seu aplicativo OAuth de “Testing” para “In production” (Publish App) no Google Cloud Console — nenhuma verificação do Google é necessária para uso pessoal."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Если Google Drive отключается каждые 7 дней, переключите ваше OAuth-приложение из режима «Testing» (Тестирование) в «In production» (Publish App) в Google Cloud Console — для личного использования проверка Google не нужна."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Drive bağlantısı her 7 günde bir kopuyorsa, Google Cloud Console'da OAuth uygulamanızı “Testing” modundan “In production” (Publish App) moduna geçirin — kişisel kullanım için Google doğrulaması gerekmez."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Якщо Google Drive відключається кожні 7 днів, перемкніть ваш OAuth-додаток із режиму «Testing» (Тестування) у режим «In production» (Publish App) у Google Cloud Console — для особистого використання перевірка Google не потрібна."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nếu Google Drive bị ngắt kết nối sau mỗi 7 ngày, hãy chuyển ứng dụng OAuth của bạn từ “Testing” sang “In production” (Publish App) trong Google Cloud Console — không cần Google xác minh cho mục đích sử dụng cá nhân."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "如果 Google Drive 每 7 天断开一次连接，请在 Google Cloud Console 中将您的 OAuth 应用从“测试 (Testing)”切换为“正式版 (In production)”（发布应用 / Publish App）— 个人使用无需 Google 验证。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "如果 Google 雲端硬碟每 7 天中斷連線一次，請在 Google Cloud Console 中將您的 OAuth 應用程式從「測試 (Testing)」切換為「正式版 (In production)」（發佈應用程式 / Publish App）— 個人使用無需 Google 驗證。"
           }
         }
       }
@@ -71634,112 +71210,6 @@
         }
       }
     },
-    "On your first sign-in, Google will show “Google hasn't verified this app”. Click Advanced → Go to your app (unsafe) to approve your own personal client.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bei Ihrer ersten Anmeldung zeigt Google die Meldung „Google hasn't verified this app“ (Google hat diese App nicht überprüft). Klicken Sie auf Erweitert → Weiter zu Ihrer App (unsicher), um Ihren persönlichen Client zu autorisieren."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "On your first sign-in, Google will show “Google hasn't verified this app”. Click Advanced → Go to your app (unsafe) to approve your own personal client."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "En su primer inicio de sesión, Google mostrará «Google hasn't verified this app» (Google no ha verificado esta aplicación). Haga clic en Configuración avanzada → Ir a su aplicación (no seguro) para aprobar su propio cliente personal."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Lors de votre première connexion, Google affichera « Google hasn't verified this app » (Google n'a pas validé cette application). Cliquez sur Paramètres avancés → Accéder à votre application (non sécurisé) pour approuver votre propre client personnel."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pada saat masuk pertama kali, Google akan menampilkan “Google hasn't verified this app”. Klik Advanced → Go to your app (unsafe) untuk menyetujui klien pribadi Anda sendiri."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Al primo accesso, Google mostrerà “Google hasn't verified this app” (Google non ha verificato questa app). Fai clic su Avanzate → Vai alla tua app (non sicuro) per approvare il tuo client personale."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "初回サインイン時、Google に「このアプリは Google で確認されていません (Google hasn't verified this app)」と表示されます。「詳細 (Advanced)」→「（アプリ名）に移動（安全ではないページ）(Go to your app (unsafe))」をクリックしてご自身の個人用クライアントを承認してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "처음 로그인할 때 Google에 “Google에서 확인하지 않은 앱(Google hasn't verified this app)” 화면이 표시됩니다. 고급(Advanced) → 앱으로 이동(안전하지 않음)(Go to your app (unsafe))을 클릭하여 개인용 클라이언트를 승인하세요."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bij uw eerste aanmelding toont Google “Google hasn't verified this app”. Klik op Advanced → Go to your app (unsafe) om uw eigen persoonlijke client goed te keuren."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Przy pierwszym logowaniu Google wyświetli komunikat „Google hasn't verified this app” (Google nie zweryfikowało tej aplikacji). Kliknij Advanced → Go to your app (unsafe) (Zaawansowane → Otwórz aplikację (niebezpieczne)), aby zatwierdzić własnego klienta osobistego."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No primeiro login, o Google exibirá “Google hasn't verified this app”. Clique em Advanced → Go to your app (unsafe) para aprovar seu próprio cliente pessoal."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "При первом входе Google покажет предупреждение «Google hasn't verified this app» (Приложение не проверено Google). Нажмите Advanced → Go to your app (unsafe) (Дополнительные настройки → Перейти на страницу … (небезопасно)), чтобы подтвердить собственный личный клиент."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "İlk oturum açmanızda Google, “Google hasn't verified this app” (Google bu uygulamayı doğrulamadı) uyarısını gösterecektir. Kendi kişisel istemcinizi onaylamak için Advanced → Go to your app (unsafe) (Gelişmiş → Uygulamanıza git (güvenli değil)) seçeneğine tıklayın."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Під час першого входу Google покаже попередження «Google hasn't verified this app» (Google не перевірив цей додаток). Натисніть Advanced → Go to your app (unsafe) (Додатково → Перейти на сторінку … (небезпечно)), щоб підтвердити власний особистий клієнт."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Trong lần đăng nhập đầu tiên, Google sẽ hiển thị “Google hasn't verified this app”. Nhấp vào Advanced → Go to your app (unsafe) để phê duyệt ứng dụng khách cá nhân của riêng bạn."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "首次登录时，Google 会显示“Google 尚未验证此应用 (Google hasn't verified this app)”。请点击“高级 (Advanced)”→“转至您的应用（不安全）(Go to your app (unsafe))”以批准您自己的个人客户端。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "首次登入時，Google 會顯示「Google 尚未驗證這個應用程式 (Google hasn't verified this app)」。請按一下「進階 (Advanced)」→「前往您的應用程式（不安全）(Go to your app (unsafe))」以核准您自己的個人用戶端。"
-          }
-        }
-      }
-    },
     "OneDrive File": {
       "localizations": {
         "en": {
@@ -72800,218 +72270,6 @@
         }
       }
     },
-    "Open Google Auth Platform → Branding / Audience (or OAuth consent screen), choose External, enter an app name and email, and save.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Öffnen Sie Google Auth Platform → Branding / Audience (bzw. OAuth-Zustimmungsbildschirm), wählen Sie External (Extern), geben Sie einen App-Namen und eine E-Mail-Adresse ein und speichern Sie."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Google Auth Platform → Branding / Audience (or OAuth consent screen), choose External, enter an app name and email, and save."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Abra Google Auth Platform → Branding / Audience (o Pantalla de consentimiento de OAuth), elija External (Externo), introduzca un nombre de aplicación y un correo electrónico y guarde."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ouvrez Google Auth Platform → Branding / Audience (ou Écran d'autorisation OAuth), choisissez External (Externe), saisissez un nom d'application et une adresse e-mail, puis enregistrez."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Buka Google Auth Platform → Branding / Audience (atau OAuth consent screen), pilih External, masukkan nama aplikasi dan email, lalu simpan."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apri Google Auth Platform → Branding / Audience (o Schermata consenso OAuth), scegli External (Esterno), inserisci il nome dell'app e l'email, quindi salva."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「Google Auth Platform」→「ブランディング (Branding) / 対象 (Audience)」（または「OAuth 同意画面 (OAuth consent screen)」）を開き、「外部 (External)」を選択してアプリ名とメールアドレスを入力し、保存します。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Auth Platform → 브랜딩(Branding) / 대상(Audience)(또는 OAuth 동의 화면)을 열고, 외부(External)를 선택한 뒤 앱 이름과 이메일을 입력하고 저장하세요."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Google Auth Platform → Branding / Audience (of OAuth consent screen), kies External, vul een app-naam en e-mailadres in en sla op."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Otwórz Google Auth Platform → Branding / Audience (lub OAuth consent screen), wybierz External (Zewnętrzna), wpisz nazwę aplikacji oraz adres e-mail i zapisz."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Abra Google Auth Platform → Branding / Audience (ou OAuth consent screen), escolha External, insira um nome de aplicativo e um e-mail e salve."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Откройте Google Auth Platform → Branding / Audience (или OAuth consent screen), выберите External (Внешнее), укажите название приложения и email, затем сохраните."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Auth Platform → Branding / Audience (veya OAuth consent screen) bölümünü açın, External (Harici) seçeneğini seçin, bir uygulama adı ve e-posta adresi girip kaydedin."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Відкрийте Google Auth Platform → Branding / Audience (або OAuth consent screen), виберіть External (Зовнішній), введіть назву додатка й електронну пошту та збережіть."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mở Google Auth Platform → Branding / Audience (hoặc OAuth consent screen), chọn External, nhập tên ứng dụng và email, rồi lưu lại."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开“Google Auth Platform”→“品牌 (Branding) / 目标群体 (Audience)”（或“OAuth 权限请求页面 (OAuth consent screen)”），选择“外部 (External)”，输入应用名称和电子邮件并保存。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "開啟「Google Auth Platform」→「品牌資訊 (Branding) / 目標對象 (Audience)」（或「OAuth 同意畫面 (OAuth consent screen)」），選擇「外部 (External)」，輸入應用程式名稱與電子郵件地址後儲存。"
-          }
-        }
-      }
-    },
-    "Open Google Auth Platform → Clients (or APIs & Services → Credentials → Create Credentials → OAuth client ID), select Desktop app, and create it.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Öffnen Sie Google Auth Platform → Clients (oder APIs & Services → Credentials → Create Credentials → OAuth client ID), wählen Sie Desktop app (Desktop-App) aus und erstellen Sie den Client."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Google Auth Platform → Clients (or APIs & Services → Credentials → Create Credentials → OAuth client ID), select Desktop app, and create it."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Abra Google Auth Platform → Clients (o APIs & Services → Credentials → Create Credentials → OAuth client ID), seleccione Desktop app (Aplicación de escritorio) y créelo."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ouvrez Google Auth Platform → Clients (ou APIs & Services → Credentials → Create Credentials → OAuth client ID), sélectionnez Desktop app (Application de bureau) et créez-le."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Buka Google Auth Platform → Clients (atau APIs & Services → Credentials → Create Credentials → OAuth client ID), pilih Desktop app, lalu buat."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apri Google Auth Platform → Clients (o APIs & Services → Credentials → Create Credentials → OAuth client ID), seleziona Desktop app (App desktop) e crealo."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「Google Auth Platform」→「クライアント (Clients)」（または「API とサービス」→「認証情報 (Credentials)」→「認証情報を作成 (Create Credentials)」→「OAuth クライアント ID (OAuth client ID)」）を開き、「デスクトップ アプリ (Desktop app)」を選択して作成します。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Auth Platform → 클라이언트(Clients)(또는 API 및 서비스 → 사용자 인증 정보 → 사용자 인증 정보 만들기 → OAuth 클라이언트 ID)를 열고, 데스크톱 앱(Desktop app)을 선택해 생성하세요."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Google Auth Platform → Clients (of APIs & Services → Credentials → Create Credentials → OAuth client ID), selecteer Desktop app en maak deze aan."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Otwórz Google Auth Platform → Clients (lub APIs & Services → Credentials → Create Credentials → OAuth client ID), wybierz Desktop app (Aplikacja komputerowa) i utwórz klienta."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Abra Google Auth Platform → Clients (ou APIs & Services → Credentials → Create Credentials → OAuth client ID), selecione Desktop app e crie-o."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Откройте Google Auth Platform → Clients (или APIs & Services → Credentials → Create Credentials → OAuth client ID), выберите Desktop app (Приложение для ПК) и создайте клиент."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Auth Platform → Clients (veya APIs & Services → Credentials → Create Credentials → OAuth client ID) bölümünü açın, Desktop app (Masaüstü uygulaması) seçeneğini seçin ve oluşturun."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Відкрийте Google Auth Platform → Clients (або APIs & Services → Credentials → Create Credentials → OAuth client ID), виберіть Desktop app (Додаток для ПК) і створіть його."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mở Google Auth Platform → Clients (hoặc APIs & Services → Credentials → Create Credentials → OAuth client ID), chọn Desktop app và tạo."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开“Google Auth Platform”→“客户端 (Clients)”（或“API 和服务”→“凭据 (Credentials)”→“创建凭据 (Create Credentials)”→“OAuth 客户端 ID (OAuth client ID)”），选择“桌面应用 (Desktop app)”并创建。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "開啟「Google Auth Platform」→「用戶端 (Clients)」（或「API 和服務」→「憑證 (Credentials)」→「建立憑證 (Create Credentials)」→「OAuth 用戶端 ID (OAuth client ID)」），選取「桌面應用程式 (Desktop app)」並建立。"
-          }
-        }
-      }
-    },
     "Open Google Cloud Console": {
       "localizations": {
         "de": {
@@ -73114,112 +72372,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "開啟 Google Cloud Console"
-          }
-        }
-      }
-    },
-    "Open Google Cloud Console and create a new project (or select an existing one).": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Öffnen Sie die Google Cloud Console und erstellen Sie ein neues Projekt (oder wählen Sie ein bestehendes aus)."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Google Cloud Console and create a new project (or select an existing one)."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Abra Google Cloud Console y cree un nuevo proyecto (o seleccione uno existente)."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ouvrez Google Cloud Console et créez un nouveau projet (ou sélectionnez-en un existant)."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Buka Google Cloud Console dan buat proyek baru (atau pilih proyek yang sudah ada)."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apri la Google Cloud Console e crea un nuovo progetto (o selezionane uno esistente)."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Cloud Console を開き、新しいプロジェクトを作成（または既存のプロジェクトを選択）します。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Cloud Console을 열고 새 프로젝트를 만들거나 기존 프로젝트를 선택하세요."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Google Cloud Console en maak een nieuw project aan (of selecteer een bestaand project)."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Otwórz Google Cloud Console i utwórz nowy projekt (lub wybierz istniejący)."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Abra o Google Cloud Console e crie um novo projeto (ou selecione um existente)."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Откройте Google Cloud Console и создайте новый проект (или выберите существующий)."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Cloud Console'u açın ve yeni bir proje oluşturun (veya mevcut bir projeyi seçin)."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Відкрийте Google Cloud Console та створіть новий проєкт (або виберіть наявний)."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mở Google Cloud Console và tạo một dự án mới (hoặc chọn một dự án hiện có)."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开 Google Cloud Console 并创建一个新项目（或选择现有项目）。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "開啟 Google Cloud Console 並建立新專案（或選取現有專案）。"
           }
         }
       }
@@ -92516,112 +91668,6 @@
         }
       }
     },
-    "Step-by-Step Setup in Google Cloud Console": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Schritt-für-Schritt-Einrichtung in der Google Cloud Console"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Step-by-Step Setup in Google Cloud Console"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Configuración paso a paso en Google Cloud Console"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Configuration étape par étape dans Google Cloud Console"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Panduan Pengaturan Langkah demi Langkah di Google Cloud Console"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Configurazione passo passo nella Google Cloud Console"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Cloud Console での手順別セットアップ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Cloud Console 단계별 설정"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Stapsgewijze configuratie in Google Cloud Console"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Konfiguracja krok po kroku w Google Cloud Console"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Configuração Passo a Passo no Google Cloud Console"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Пошаговая настройка в Google Cloud Console"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Cloud Console'da Adım Adım Kurulum"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Покрокове налаштування в Google Cloud Console"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hướng Dẫn Thiết Lập Từng Bước trong Google Cloud Console"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在 Google Cloud Console 中的分步设置"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Cloud Console 逐步設定指南"
-          }
-        }
-      }
-    },
     "Stop Seeding": {
       "localizations": {
         "de": {
@@ -105554,112 +104600,6 @@
         }
       }
     },
-    "To make the connection long-lived, open Google Auth Platform → Audience (or OAuth consent screen) and click “Publish App” to switch to “In production”. You do not need to submit the app for Google verification for personal use.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Um die Verbindung dauerhaft zu machen, öffnen Sie Google Auth Platform → Audience (bzw. OAuth-Zustimmungsbildschirm) und klicken Sie auf „Publish App“, um auf „In production“ umzustellen. Für die persönliche Nutzung müssen Sie die App nicht zur Google-Verifizierung einreichen."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "To make the connection long-lived, open Google Auth Platform → Audience (or OAuth consent screen) and click “Publish App” to switch to “In production”. You do not need to submit the app for Google verification for personal use."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Para que la conexión sea prolongada, abra Google Auth Platform → Audience (o Pantalla de consentimiento de OAuth) y haga clic en «Publish App» para cambiar a «In production». Para uso personal, no es necesario enviar la aplicación a verificación de Google."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pour rendre la connexion durable, ouvrez Google Auth Platform → Audience (ou Écran d'autorisation OAuth) et cliquez sur « Publish App » pour passer à « In production ». Pour un usage personnel, il n'est pas nécessaire de soumettre l'application à la vérification de Google."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Untuk membuat koneksi bertahan lama, buka Google Auth Platform → Audience (atau OAuth consent screen) dan klik “Publish App” untuk beralih ke “In production”. Anda tidak perlu mengirimkan aplikasi untuk verifikasi Google untuk penggunaan pribadi."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Per rendere la connessione duratura, apri Google Auth Platform → Audience (o Schermata consenso OAuth) e fai clic su “Publish App” per passare a “In production”. Per uso personale non è necessario inviare l'app alla verifica di Google."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "接続を長期有効にするには、「Google Auth Platform」→「対象 (Audience)」（または「OAuth 同意画面」）を開き、「アプリを公開 (Publish App)」をクリックして「本番環境 (In production)」に切り替えます。個人利用の場合、Google の審査にアプリを提出する必要はありません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "연결을 장기적으로 유지하려면 Google Auth Platform → 대상(Audience)(또는 OAuth 동의 화면)을 열고 “앱 게시(Publish App)”를 클릭해 “프로덕션(In production)”으로 전환하세요. 개인 사용 목적이라면 Google 검증을 위해 앱을 제출할 필요가 없습니다."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Om de verbinding langdurig te maken, opent u Google Auth Platform → Audience (of OAuth consent screen) en klikt u op “Publish App” om over te schakelen naar “In production”. Voor persoonlijk gebruik hoeft u de app niet ter verificatie bij Google in te dienen."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aby połączenie było długotrwałe, otwórz Google Auth Platform → Audience (lub OAuth consent screen) i kliknij „Publish App” (Opublikuj aplikację), aby przełączyć tryb na „In production” (W produkcji). Do użytku osobistego nie trzeba przesyłać aplikacji do weryfikacji przez Google."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Para tornar a conexão duradoura, abra Google Auth Platform → Audience (ou OAuth consent screen) e clique em “Publish App” para mudar para “In production”. Não é necessário enviar o aplicativo para verificação do Google para uso pessoal."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Чтобы подключение оставалось постоянным, откройте Google Auth Platform → Audience (или OAuth consent screen) и нажмите «Publish App» (Опубликовать приложение), чтобы переключиться в режим «In production» (В работе). Для личного использования отправлять приложение на проверку Google не нужно."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bağlantının uzun ömürlü olması için Google Auth Platform → Audience (veya OAuth consent screen) bölümünü açın ve “In production” (Üretimde) durumuna geçmek için “Publish App” (Uygulamayı Yayınla) seçeneğine tıklayın. Kişisel kullanım için uygulamayı Google doğrulamasına göndermeniz gerekmez."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Щоб підключення було тривалим, відкрийте Google Auth Platform → Audience (або OAuth consent screen) і натисніть «Publish App» (Опублікувати додаток), щоб перемкнутися в режим «In production» (У роботі). Для особистого використання надсилати додаток на перевірку Google не потрібно."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Để kết nối duy trì lâu dài, hãy mở Google Auth Platform → Audience (hoặc OAuth consent screen) và nhấp vào “Publish App” để chuyển sang “In production”. Bạn không cần gửi ứng dụng để Google xác minh cho mục đích sử dụng cá nhân."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "要使连接长期有效，请打开“Google Auth Platform”→“目标群体 (Audience)”（或“OAuth 权限请求页面”），然后点击“发布应用 (Publish App)”以切换到“正式版 (In production)”。个人使用无需向 Google 提交应用验证。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "若要讓連線長期有效，請開啟「Google Auth Platform」→「目標對象 (Audience)」（或「OAuth 同意畫面」），然後按一下「發佈應用程式 (Publish App)」以切換至「正式版 (In production)」。個人使用無需提交應用程式給 Google 驗證。"
-          }
-        }
-      }
-    },
     "Today": {
       "localizations": {
         "en": {
@@ -117108,112 +116048,6 @@
         }
       }
     },
-    "Why Your Own Client ID Is Required": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Warum eine eigene Client ID erforderlich ist"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Why Your Own Client ID Is Required"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Por qué se requiere su propio ID de cliente"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pourquoi votre propre Client ID est requis"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mengapa Client ID Anda Sendiri Diperlukan"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Perché è necessario il tuo Client ID"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "独自のクライアント ID が必要な理由"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "자체 Client ID가 필요한 이유"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waarom een eigen Client ID vereist is"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Dlaczego wymagany jest własny Client ID"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Por que Seu Próprio Client ID é Necessário"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Зачем нужен собственный Client ID"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Neden Kendi Client ID'niz Gereklidir"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Навіщо потрібен власний Client ID"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tại Sao Cần Có Client ID Của Riêng Bạn"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "为什么需要您自己的 Client ID"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "為什麼需要您自己的 Client ID"
-          }
-        }
-      }
-    },
     "Without FFmpeg, separate streams cannot be merged or audio converted. Single ready-made files can still be downloaded.": {
       "localizations": {
         "en": {
@@ -119118,112 +117952,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Hôm Qua"
-          }
-        }
-      }
-    },
-    "Your browser will open: grant access on the provider's page and return to DownDone. The token is stored only in macOS Keychain and is not shown after connecting.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your browser will open: grant access on the provider's page and return to DownDone. The token is stored only in macOS Keychain and is not shown after connecting."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Откроется браузер: подтвердите доступ на странице провайдера и вернитесь в DownDone. Токен сохраняется только в macOS Keychain и не показывается после подключения."
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "將會開啟您的瀏覽器：請在提供者頁面上授予存取權，然後返回 DownDone。權杖僅會儲存於 macOS 鑰匙圈中，連線後不會顯示。"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Se abrirá su navegador: conceda acceso en la página del proveedor y regrese a DownDone. El token se almacena únicamente en el llavero (Keychain) de macOS y no se muestra después de conectar."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ihr Browser öffnet sich: Gewähren Sie auf der Seite des Anbieters Zugriff und kehren Sie zu DownDone zurück. Das Token wird nur im macOS Keychain gespeichert und nach dem Verbinden nicht angezeigt."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Votre navigateur va s'ouvrir : accordez l'accès sur la page du fournisseur et revenez à DownDone. Le jeton est stocké uniquement dans le Keychain macOS et n'est pas affiché après la connexion."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ブラウザが開きます。プロバイダーのページでアクセスを許可し、DownDone に戻ってください。トークンは macOS Keychain にのみ保存され、接続後は表示されません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "브라우저가 열립니다: 제공업체 페이지에서 접근 권한을 부여하고 DownDone으로 돌아오세요. 토큰은 macOS 키체인에만 저장되며 연결 후 표시되지 않습니다."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Seu navegador será aberto: conceda acesso na página do provedor e retorne ao DownDone. O token é armazenado apenas no Keychain do macOS e não é exibido após a conexão."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Il tuo browser si aprirà: concedi l'accesso sulla pagina del provider e torna a DownDone. Il token viene memorizzato solo nel Keychain di macOS e non viene mostrato dopo la connessione."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tarayıcınız açılacak: sağlayıcının sayfasında erişim izni verin ve DownDone'a geri dönün. Belirteç yalnızca macOS Keychain'de depolanır ve bağlandıktan sonra gösterilmez."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Twoja przeglądarka zostanie otwarta: udziel dostępu na stronie dostawcy i wróć do DownDone. Token jest przechowywany wyłącznie w pęku kluczy macOS (Keychain) i nie jest pokazywany po połączeniu."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Відкриється ваш браузер: надайте доступ на сторінці провайдера та поверніться в DownDone. Токен зберігається лише в macOS Keychain і не відображається після підключення."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Uw browser wordt geopend: verleen toegang op de pagina van de provider en keer terug naar DownDone. Het token wordt alleen opgeslagen in de macOS-sleutelhanger en wordt na verbinding niet getoond."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Browser Anda akan terbuka: berikan akses di halaman penyedia dan kembali ke DownDone. Token hanya disimpan di macOS Keychain dan tidak ditampilkan setelah terhubung."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Trình duyệt của bạn sẽ mở: hãy cấp quyền truy cập trên trang của nhà cung cấp và quay lại DownDone. Mã thông báo chỉ được lưu trữ trong Keychain của macOS và không hiển thị sau khi kết nối."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "浏览器将会打开：请在服务商页面授予访问权限后返回 DownDone。令牌仅保存在 macOS Keychain 中，连接后不会显示。"
           }
         }
       }
@@ -131630,112 +130358,6 @@
         }
       }
     },
-    "rclone's shared client_id for Google Drive is being retired in 2026, so connecting requires your own Desktop OAuth Client ID (~2 minutes). Important: in Google's “Testing” mode, tokens expire every 7 days — click “Publish App” in Google Cloud Console (no verification needed) for long-lived access.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Die gemeinsame client_id von rclone für Google Drive wird 2026 eingestellt, sodass für die Verbindung eine eigene Desktop-OAuth-Client-ID erforderlich ist (~2 Minuten). Wichtig: Im Modus „Testing“ (Testmodus) von Google laufen Tokens alle 7 Tage ab — klicken Sie in der Google Cloud Console auf „Publish App“ (keine Verifizierung erforderlich), um dauerhaften Zugriff zu erhalten."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rclone's shared client_id for Google Drive is being retired in 2026, so connecting requires your own Desktop OAuth Client ID (~2 minutes). Important: in Google's “Testing” mode, tokens expire every 7 days — click “Publish App” in Google Cloud Console (no verification needed) for long-lived access."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "El client_id compartido de rclone para Google Drive se retirará en 2026, por lo que para conectarse necesita su propio ID de cliente OAuth de escritorio (~2 minutos). Importante: en el modo «Testing» (Pruebas) de Google, los tokens caducan cada 7 días; haga clic en «Publish App» en Google Cloud Console (no requiere verificación) para obtener acceso prolongado."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Le client_id partagé de rclone pour Google Drive sera retiré en 2026 ; la connexion nécessite donc votre propre Client ID OAuth pour application de bureau (~2 minutes). Important : en mode « Testing » (Test) de Google, les jetons expirent tous les 7 jours — cliquez sur « Publish App » dans Google Cloud Console (aucune vérification requise) pour un accès durable."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "client_id bersama rclone untuk Google Drive akan dihentikan pada tahun 2026, sehingga untuk menghubungkan diperlukan Client ID OAuth Desktop Anda sendiri (~2 menit). Penting: dalam mode “Testing” Google, token kedaluwarsa setiap 7 hari — klik “Publish App” di Google Cloud Console (tidak perlu verifikasi) untuk akses jangka panjang."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Il client_id condiviso di rclone per Google Drive verrà ritirato nel 2026, quindi per connetterti è necessario il tuo Client ID OAuth Desktop personale (~2 minuti). Importante: nella modalità “Testing” (Test) di Google, i token scadono ogni 7 giorni — fai clic su “Publish App” nella Google Cloud Console (nessuna verifica richiesta) per un accesso duraturo."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google ドライブ用の rclone 共有 client_id は 2026 年に廃止されるため、接続には独自のデスクトップ OAuth クライアント ID が必要です（約 2 分）。重要: Google の「テスト (Testing)」モードではトークンが 7 日ごとに期限切れになります — 長期利用するには Google Cloud Console で「アプリを公開 (Publish App)」をクリックしてください（審査不要）。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Drive용 rclone 공유 client_id가 2026년에 종료되므로 연결하려면 사용자 고유의 데스크톱 OAuth Client ID가 필요합니다(약 2분 소요). 중요: Google의 “테스트(Testing)” 모드에서는 토큰이 7일마다 만료됩니다 — 장기 액세스를 위해 Google Cloud Console에서 “앱 게시(Publish App)”를 클릭하세요(검증 불필요)."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "De gedeelde client_id van rclone voor Google Drive wordt in 2026 stopgezet, dus voor het verbinden heeft u uw eigen Desktop OAuth Client ID nodig (~2 minuten). Belangrijk: in de modus “Testing” van Google verlopen tokens elke 7 dagen — klik op “Publish App” in Google Cloud Console (geen verificatie nodig) voor langdurige toegang."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Współdzielony client_id rclone dla Google Drive zostanie wycofany w 2026 roku, dlatego połączenie wymaga własnego Desktop OAuth Client ID (~2 minuty). Ważne: w trybie „Testing” (Testowanie) Google tokeny wygasają co 7 dni — kliknij „Publish App” (Opublikuj aplikację) w Google Cloud Console (weryfikacja nie jest wymagana), aby uzyskać długotrwały dostęp."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O client_id compartilhado do rclone para o Google Drive será desativado em 2026, portanto a conexão requer seu próprio Client ID OAuth para Desktop (~2 minutos). Importante: no modo “Testing” do Google, os tokens expiram a cada 7 dias — clique em “Publish App” no Google Cloud Console (não é necessária verificação) para ter acesso de longa duração."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Общий client_id rclone для Google Drive выводится из эксплуатации в 2026 году, поэтому для подключения требуется собственный Desktop OAuth Client ID (~2 минуты). Важно: в режиме Google «Testing» (Тестирование) токены истекают каждые 7 дней — нажмите «Publish App» (Опубликовать приложение) в Google Cloud Console (проверка не нужна) для долгосрочного доступа."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Drive için rclone'un paylaşılan client_id'si 2026 yılında kullanımdan kaldırılıyor; bu nedenle bağlanmak için kendi Desktop OAuth Client ID'nize ihtiyacınız var (~2 dakika). Önemli: Google'ın “Testing” (Test) modunda belirteçlerin süresi her 7 günde bir dolar — uzun süreli erişim için Google Cloud Console'da “Publish App” (Uygulamayı Yayınla) seçeneğine tıklayın (doğrulama gerekmez)."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Спільний client_id rclone для Google Drive припиняє роботу у 2026 році, тому для підключення потрібен власний Desktop OAuth Client ID (~2 хвилини). Важливо: у режимі Google «Testing» (Тестування) термін дії токенів закінчується кожні 7 днів — натисніть «Publish App» (Опублікувати додаток) у Google Cloud Console (перевірка не потрібна) для тривалого доступу."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "client_id dùng chung của rclone cho Google Drive sẽ ngừng hoạt động vào năm 2026, vì vậy việc kết nối yêu cầu Client ID OAuth Desktop của riêng bạn (~2 phút). Quan trọng: ở chế độ “Testing” của Google, mã thông báo sẽ hết hạn sau mỗi 7 ngày — hãy nhấp vào “Publish App” trong Google Cloud Console (không cần xác minh) để có quyền truy cập dài hạn."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google Drive 的 rclone 共享 client_id 将于 2026 年退役，因此连接需要您自己的桌面端 (Desktop) OAuth Client ID（约 2 分钟）。重要提示：在 Google 的“测试 (Testing)”模式下，令牌每 7 天过期一次 — 请在 Google Cloud Console 中点击“发布应用 (Publish App)”（无需验证）以获得长期访问权限。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Google 雲端硬碟共用的 rclone client_id 將於 2026 年停用，因此連線需要您自己的「桌面應用程式 (Desktop)」OAuth Client ID（約 2 分鐘）。重要提示：在 Google 的「測試 (Testing)」模式下，權杖每 7 天會過期一次 — 請在 Google Cloud Console 中按一下「發佈應用程式 (Publish App)」（無需驗證）以取得長期存取權限。"
-          }
-        }
-      }
-    },
     "resumeToken is only allowed in initial mode": {
       "localizations": {
         "en": {
@@ -137032,6 +135654,854 @@
           "stringUnit": {
             "state": "translated",
             "value": "“Hủy” sẽ dừng toàn bộ thao tác."
+          }
+        }
+      }
+    },
+    "Privacy Policy": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Политика конфиденциальности"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Datenschutzerklärung"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Politique de confidentialité"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Política de privacidad"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Informativa sulla privacy"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Política de privacidade"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Privacybeleid"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Polityka prywatności"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Політика конфіденційності"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プライバシーポリシー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "개인정보 처리방침"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐私政策"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隱私權政策"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kebijakan privasi"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chính sách quyền riêng tư"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gizlilik politikası"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Privacy Policy"
+          }
+        }
+      }
+    },
+    "Third-party notices": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Уведомления о сторонних сервисах"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hinweise zu Drittanbietern"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mentions des services tiers"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avisos de terceros"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avvisi di terze parti"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avisos de terceiros"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kennisgevingen van derden"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Informacje o usługach zewnętrznych"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повідомлення про сторонні сервіси"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第三者に関する表記"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "타사 관련 고지"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第三方声明"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第三方聲明"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pemberitahuan pihak ketiga"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thông báo về bên thứ ba"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üçüncü taraf bildirimleri"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Third-party notices"
+          }
+        }
+      }
+    },
+    "Independent application. No affiliation with the storage providers.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Независимое приложение. Не связано с поставщиками хранилищ."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unabhängige Anwendung. Keine Verbindung zu den Speicheranbietern."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Application indépendante, sans affiliation avec les fournisseurs de stockage."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aplicación independiente, sin afiliación con los proveedores de almacenamiento."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applicazione indipendente, non affiliata ai fornitori di archiviazione."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aplicativo independente, sem afiliação com os provedores de armazenamento."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Onafhankelijke toepassing, niet verbonden aan de opslagaanbieders."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Niezależna aplikacja, niepowiązana z dostawcami pamięci masowej."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Незалежний застосунок. Не пов’язаний із постачальниками сховищ."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立したアプリです。ストレージ提供元との提携関係はありません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "독립적인 앱이며 저장소 제공업체와 제휴 관계가 없습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立应用，与存储服务提供商无隶属关系。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "獨立應用程式，與儲存服務供應商無隸屬關係。"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aplikasi independen, tanpa afiliasi dengan penyedia penyimpanan."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ứng dụng độc lập, không liên kết với các nhà cung cấp lưu trữ."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bağımsız uygulama. Depolama sağlayıcılarıyla bağlantısı yoktur."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Independent application. No affiliation with the storage providers."
+          }
+        }
+      }
+    },
+    "Removing a connection does not revoke access at the provider. Manage permissions on the provider's website.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Удаление подключения не отзывает доступ у провайдера. Управляйте разрешениями на его сайте."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Entfernen einer Verbindung widerruft den Zugriff beim Anbieter nicht. Verwalten Sie Berechtigungen auf dessen Website."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supprimer une connexion ne révoque pas son accès chez le fournisseur. Gérez les autorisations sur son site."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eliminar una conexión no revoca el acceso en el proveedor. Gestiona los permisos en su sitio web."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rimuovere una connessione non revoca l’accesso presso il fornitore. Gestisci le autorizzazioni sul suo sito."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remover uma conexão não revoga o acesso no provedor. Gerencie as permissões no site dele."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Een verbinding verwijderen trekt de toegang bij de aanbieder niet in. Beheer machtigingen op diens website."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usunięcie połączenia nie cofa dostępu u dostawcy. Zarządzaj uprawnieniami w jego witrynie."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Видалення підключення не відкликає доступ у провайдера. Керуйте дозволами на його сайті."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続を削除しても提供元でのアクセス権は取り消されません。提供元のサイトで権限を管理してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결을 삭제해도 제공업체의 접근 권한은 취소되지 않습니다. 제공업체 웹사이트에서 권한을 관리하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除连接不会撤销服务提供商处的访问权限。请在提供商网站管理权限。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除連線不會撤銷服務供應商端的存取權限。請在供應商網站管理權限。"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menghapus koneksi tidak mencabut akses di penyedia. Kelola izin di situs web penyedia."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Xóa kết nối không thu hồi quyền truy cập tại nhà cung cấp. Hãy quản lý quyền trên trang web của họ."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bir bağlantıyı kaldırmak sağlayıcıdaki erişimi iptal etmez. İzinleri sağlayıcının web sitesinden yönetin."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removing a connection does not revoke access at the provider. Manage permissions on the provider's website."
+          }
+        }
+      }
+    },
+    "Manage cloud permissions": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Разрешения облачных хранилищ"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cloud-Berechtigungen verwalten"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gérer les autorisations cloud"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gestionar permisos de la nube"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gestisci autorizzazioni cloud"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gerenciar permissões da nuvem"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cloudmachtigingen beheren"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zarządzaj uprawnieniami chmury"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дозволи хмарних сховищ"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クラウドの権限を管理"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "클라우드 권한 관리"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理云存储权限"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理雲端儲存權限"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kelola izin cloud"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quản lý quyền truy cập đám mây"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bulut izinlerini yönet"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage cloud permissions"
+          }
+        }
+      }
+    },
+    "Use your own Desktop OAuth client. Google's Personal mode is limited to the project creator; public clients may require verification.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Используйте собственный OAuth-клиент типа Desktop. Режим Personal у Google доступен только создателю проекта; публичным клиентам может требоваться проверка."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verwenden Sie einen eigenen Desktop-OAuth-Client. Googles Modus Personal ist auf den Projektersteller beschränkt; öffentliche Clients müssen eventuell überprüft werden."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Utilisez votre propre client OAuth de type Bureau. Le mode Personal de Google est réservé au créateur du projet ; les clients publics peuvent nécessiter une validation."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usa tu propio cliente OAuth de escritorio. El modo Personal de Google está limitado al creador del proyecto; los clientes públicos pueden necesitar verificación."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usa un tuo client OAuth desktop. La modalità Personal di Google è riservata al creatore del progetto; i client pubblici potrebbero richiedere una verifica."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use seu próprio cliente OAuth para computador. O modo Personal do Google é restrito ao criador do projeto; clientes públicos podem precisar de verificação."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gebruik uw eigen OAuth-desktopclient. De Personal-modus van Google is beperkt tot de projectmaker; openbare clients vereisen mogelijk verificatie."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Użyj własnego klienta OAuth typu Desktop. Tryb Personal Google jest ograniczony do twórcy projektu; klienci publiczni mogą wymagać weryfikacji."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Використовуйте власний OAuth-клієнт типу Desktop. Режим Personal у Google доступний лише творцю проєкту; публічні клієнти можуть потребувати перевірки."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独自のデスクトップ OAuth クライアントを使用してください。Google の Personal モードはプロジェクト作成者専用です。公開クライアントには審査が必要な場合があります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자체 데스크톱 OAuth 클라이언트를 사용하세요. Google의 Personal 모드는 프로젝트 생성자만 사용할 수 있으며 공개 클라이언트는 검증이 필요할 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请使用您自己的桌面 OAuth 客户端。Google 的 Personal 模式仅限项目创建者使用；公开客户端可能需要验证。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請使用自己的桌面 OAuth 用戶端。Google 的 Personal 模式僅限專案建立者使用；公開用戶端可能需要驗證。"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gunakan klien OAuth Desktop Anda sendiri. Mode Personal Google hanya untuk pembuat proyek; klien publik mungkin memerlukan verifikasi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dùng ứng dụng OAuth dành cho máy tính của riêng bạn. Chế độ Personal của Google chỉ dành cho người tạo dự án; ứng dụng công khai có thể cần xác minh."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kendi Masaüstü OAuth istemcinizi kullanın. Google Personal modu yalnızca proje oluşturucusuna açıktır; herkese açık istemciler doğrulama gerektirebilir."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use your own Desktop OAuth client. Google's Personal mode is limited to the project creator; public clients may require verification."
+          }
+        }
+      }
+    },
+    "Publishing a project does not replace Google's verification requirements.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Публикация проекта не отменяет требования Google к проверке."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Veröffentlichung eines Projekts ersetzt nicht die Überprüfungsanforderungen von Google."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publier un projet ne remplace pas les exigences de validation de Google."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publicar un proyecto no sustituye los requisitos de verificación de Google."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pubblicare un progetto non sostituisce i requisiti di verifica di Google."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publicar um projeto não substitui os requisitos de verificação do Google."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Een project publiceren vervangt de verificatievereisten van Google niet."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publikacja projektu nie zastępuje wymagań weryfikacyjnych Google."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Публікація проєкту не скасовує вимоги Google до перевірки."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを公開しても Google の審査要件が免除されるわけではありません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트를 게시해도 Google의 검증 요건이 면제되지 않습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发布项目不能替代 Google 的验证要求。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "發布專案不能取代 Google 的驗證要求。"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memublikasikan proyek tidak menggantikan persyaratan verifikasi Google."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Xuất bản dự án không thay thế các yêu cầu xác minh của Google."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bir projeyi yayınlamak Google’ın doğrulama gereksinimlerinin yerine geçmez."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publishing a project does not replace Google's verification requirements."
+          }
+        }
+      }
+    },
+    "Sign in on the provider's website. Cloud files and credentials go to the provider, not to DownDone's server.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Войдите на сайте провайдера. Облачные файлы и учётные данные передаются провайдеру, а не серверу DownDone."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Melden Sie sich auf der Website des Anbieters an. Cloud-Dateien und Zugangsdaten gehen an den Anbieter, nicht an den DownDone-Server."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connectez-vous sur le site du fournisseur. Les fichiers cloud et identifiants sont transmis au fournisseur, pas au serveur DownDone."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inicia sesión en el sitio del proveedor. Los archivos y credenciales de la nube se envían al proveedor, no al servidor de DownDone."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accedi sul sito del fornitore. File e credenziali cloud vengono inviati al fornitore, non al server di DownDone."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Entre no site do provedor. Arquivos e credenciais da nuvem são enviados ao provedor, não ao servidor do DownDone."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meld u aan op de website van de aanbieder. Cloudbestanden en inloggegevens gaan naar de aanbieder, niet naar de DownDone-server."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zaloguj się w witrynie dostawcy. Pliki i dane uwierzytelniające chmury trafiają do dostawcy, a nie na serwer DownDone."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Увійдіть на сайті провайдера. Хмарні файли та облікові дані передаються провайдеру, а не серверу DownDone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提供元のサイトでログインしてください。クラウドのファイルと認証情報は提供元に送信され、DownDone のサーバーには送信されません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "제공업체 웹사이트에서 로그인하세요. 클라우드 파일과 인증 정보는 제공업체에 전송되며 DownDone 서버에는 전송되지 않습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在服务提供商网站登录。云文件和凭据会发送给提供商，不会发送到 DownDone 服务器。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請在服務供應商網站登入。雲端檔案和憑證會傳送給供應商，不會傳送至 DownDone 伺服器。"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Masuk di situs web penyedia. File dan kredensial cloud dikirim ke penyedia, bukan ke server DownDone."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đăng nhập trên trang web của nhà cung cấp. Tệp và thông tin xác thực đám mây được gửi đến nhà cung cấp, không phải máy chủ DownDone."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sağlayıcının web sitesinde oturum açın. Bulut dosyaları ve kimlik bilgileri DownDone sunucusuna değil, sağlayıcıya gönderilir."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in on the provider's website. Cloud files and credentials go to the provider, not to DownDone's server."
           }
         }
       }

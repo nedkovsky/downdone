@@ -437,3 +437,7 @@ code {
     width: 100%;
   }
 }
+
+.provider-list { display:flex; flex-wrap:wrap; gap:10px 16px; }
+.provider-list span { display:inline-flex; align-items:center; gap:6px; }
+.provider-list img { object-fit:contain; flex-shrink:0; }
