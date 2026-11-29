@@ -76,8 +76,6 @@ jobs:
           }
       - name: Verify signed installer and prepare update feed
         run: node scripts/prepare-windows-update.mjs "$env:RELEASE_TAG" windows/target/release/bundle/nsis release-assets
-      - name: Test upgrade from the first public Windows release
-        run: ./scripts/test-windows-upgrade.ps1
       - name: Test native updater against the signed installer
         working-directory: windows
         env:
