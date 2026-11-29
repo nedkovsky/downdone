@@ -1,0 +1,55 @@
+{
+  "tag": "v1.0.7",
+  "version": "1.0.7",
+  "build": 8,
+  "assets": [
+    {
+      "name": "DownDone-1.0.7-arm64.zip",
+      "url": "https://dd.denbych.com/download/releases/v1.0.7/DownDone-1.0.7-arm64.zip",
+      "sha256": "0ae4ad13fda123c0d3c20421bb1e83567aba058a5e5e4f02d2ab61fdfa3cf1bd",
+      "size": 138862671
+    },
+    {
+      "name": "appcast.xml",
+      "url": "https://dd.denbych.com/download/releases/v1.0.7/appcast.xml",
+      "sha256": "2e553436f5b7bfdea5f8151470428c057220c05e0f3d04521b1900bb92f9e8e7",
+      "size": 2948
+    },
+    {
+      "name": "DownDone-macOS-arm64.dmg",
+      "url": "https://dd.denbych.com/download/releases/v1.0.7/DownDone-macOS-arm64.dmg",
+      "sha256": "f31fc2ff4aadbf88a45d7eda0c475f5563c59c54c32348795738e3d3bd741a1c",
+      "size": 149884847
+    },
+    {
+      "name": "DownDone8-6.delta",
+      "url": "https://dd.denbych.com/download/releases/v1.0.7/DownDone8-6.delta",
+      "sha256": "1d9128ed6d016ea1aa40fab5990f4faf55e3a5f3e5f4071636c8576e6e12dbf5",
+      "size": 500142
+    },
+    {
+      "name": "DownDone8-4.delta",
+      "url": "https://dd.denbych.com/download/releases/v1.0.7/DownDone8-4.delta",
+      "sha256": "151d843ea2ff50e6ab834b0546e5d1f103aaac60592a72017aad017329052848",
+      "size": 499034
+    },
+    {
+      "name": "DownDone8-5.delta",
+      "url": "https://dd.denbych.com/download/releases/v1.0.7/DownDone8-5.delta",
+      "sha256": "669b293c7191f71564446f0648f9556621b1ad4439cd546ccbdd7a4fc2c960e0",
+      "size": 498230
+    },
+    {
+      "name": "DownDone8-7.delta",
+      "url": "https://dd.denbych.com/download/releases/v1.0.7/DownDone8-7.delta",
+      "sha256": "e6550ab16c3c0a4d4a5e801207ca4b914bd9d1ba54d0b3b0e546f0a7d3d775f0",
+      "size": 488258
+    },
+    {
+      "name": "DownDone8-1.delta",
+      "url": "https://dd.denbych.com/download/releases/v1.0.7/DownDone8-1.delta",
+      "sha256": "caa585f867daf0cbdb77722cc391fa614a4c393df1ed69b3c9c183bcba03c296",
+      "size": 915094
+    }
+  ]
+}

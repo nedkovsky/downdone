@@ -61,6 +61,7 @@ struct BentoHomeView: View {
             let leftAreaWidth = max(0, totalWidth - rightColWidth)
             let topRowHeight: CGFloat = 128
             let shareHeight: CGFloat = 158
+            let storagesHeight: CGFloat = 164
 
             HStack(alignment: .top, spacing: gap) {
                 // Левые две колонки: [Скачать | Torrent] сверху, [Активные] снизу на всю оставшуюся высоту.
@@ -79,7 +80,7 @@ struct BentoHomeView: View {
                 // Правая колонка: [Хранилища], [Поделиться], [Завершённые] (растягивается вниз).
                 VStack(spacing: gap) {
                     storagesCard(mini: false)
-                        .frame(height: topRowHeight)
+                        .frame(height: storagesHeight)
 
                     shareCard(mini: false)
                         .frame(height: shareHeight)
@@ -156,7 +157,7 @@ struct BentoHomeView: View {
     // MARK: - Card 3: Хранилища (последние посещённые + кнопка полного списка)
 
     private func storagesCard(mini: Bool) -> some View {
-        let recent = appModel.recentStorages(limit: 4)
+        let recent = appModel.recentStorages(limit: appModel.storageConnections.count)
         let totalCount = appModel.storageConnections.count
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -182,7 +183,7 @@ struct BentoHomeView: View {
                     Spacer(minLength: 0)
                 }
             } else {
-                BentoFlowLayout(spacing: 6) {
+                BentoTwoRowStorageLayout(spacing: 6) {
                     ForEach(recent) { connection in
                         BentoPillButton(
                             title: connection.displayName,
@@ -192,6 +193,9 @@ struct BentoHomeView: View {
                         ) {
                             appModel.openStorage(connection)
                         }
+                    }
+                    BentoPillButton(title: L10n.t("More"), systemImage: "ellipsis", palette: palette) {
+                        appModel.navigate(to: .storages)
                     }
                 }
                 .clipped()

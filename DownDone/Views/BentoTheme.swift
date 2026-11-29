@@ -355,6 +355,55 @@ struct BentoFlowLayout: Layout {
     }
 }
 
+/// Two rows of storage buttons, reserving space for the final More button on overflow.
+struct BentoTwoRowStorageLayout: Layout {
+    var spacing: CGFloat = 6
+
+    private func positions(_ subviews: Subviews, width: CGFloat) -> ([(Int, CGRect)], CGFloat) {
+        guard subviews.count > 1, width > 0 else { return ([], 0) }
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let last = sizes.count - 1
+        let rowHeight = sizes.map(\.height).max() ?? 0
+        func arrange(_ indices: [Int]) -> [(Int, CGRect)]? {
+            var result: [(Int, CGRect)] = []
+            var x: CGFloat = 0
+            var row = 0
+            for index in indices {
+                let itemWidth = min(sizes[index].width, width)
+                if x > 0 && x + itemWidth > width { row += 1; x = 0 }
+                if row >= 2 { return nil }
+                result.append((index, CGRect(x: x, y: CGFloat(row) * (rowHeight + spacing), width: itemWidth, height: sizes[index].height)))
+                x += itemWidth + spacing
+            }
+            return result
+        }
+        let items = Array(0..<last)
+        if let fit = arrange(items) { return (fit, rowHeight * 2 + spacing) }
+        for count in stride(from: last - 1, through: 0, by: -1) {
+            if let fit = arrange(Array(items.prefix(count)) + [last]) { return (fit, rowHeight * 2 + spacing) }
+        }
+        return ([], rowHeight * 2 + spacing)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 0
+        let (_, height) = positions(subviews, width: width)
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let (placed, _) = positions(subviews, width: bounds.width)
+        let byIndex = Dictionary(uniqueKeysWithValues: placed)
+        for index in subviews.indices {
+            guard let rect = byIndex[index] else {
+                subviews[index].place(at: CGPoint(x: bounds.maxX + 1000, y: bounds.maxY + 1000), proposal: .zero)
+                continue
+            }
+            subviews[index].place(at: CGPoint(x: bounds.minX + rect.minX, y: bounds.minY + rect.minY), proposal: ProposedViewSize(width: rect.width, height: rect.height))
+        }
+    }
+}
+
 /// Однострочная раскладка: размещает только те элементы, которые целиком помещаются по ширине.
 struct BentoSingleRowFittingLayout: Layout {
     var spacing: CGFloat = 6
