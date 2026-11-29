@@ -121,6 +121,13 @@ GENERATE_APPCAST="$REPO_ROOT/build/SourcePackages/artifacts/sparkle/Sparkle/bin/
 [[ -x "$GENERATE_APPCAST" ]] || die "generate_appcast не найден: $GENERATE_APPCAST (выполните сборку через xcodebuild)"
 
 DOWNLOAD_PREFIX="https://github.com/${RELEASE_REPO}/releases/download/${TAG}/"
+# Sparkle scans DMGs as well as ZIPs. Keep the site's previous installer outside
+# this directory so it cannot duplicate the same app version's update archive.
+if [[ -f "$RELEASE_DIR/DownDone-macOS-arm64.dmg" ]]; then
+    mkdir -p "$REPO_ROOT/dist/installer-archives"
+    mv "$RELEASE_DIR/DownDone-macOS-arm64.dmg" \
+        "$REPO_ROOT/dist/installer-archives/DownDone-macOS-arm64-$(date +%s)-$$.dmg"
+fi
 "$GENERATE_APPCAST" \
     --download-url-prefix "$DOWNLOAD_PREFIX" \
     "$RELEASE_DIR"

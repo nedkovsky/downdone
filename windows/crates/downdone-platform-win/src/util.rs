@@ -61,7 +61,11 @@ pub fn known_windows_candidate_paths_with_path(
     let mut paths = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut add = |path: PathBuf| {
-        let key = path.to_string_lossy().to_ascii_lowercase();
+        let key = path
+            .components()
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .to_ascii_lowercase();
         if seen.insert(key) {
             paths.push(path);
         }

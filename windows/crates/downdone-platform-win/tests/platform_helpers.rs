@@ -125,3 +125,18 @@ fn path_candidates_are_included_and_deduplicated() {
     assert!(paths.contains(&root.join("chocolatey/bin/yt-dlp.exe")));
     assert_eq!(paths.len(), paths.iter().collect::<HashSet<_>>().len());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_path_separators_and_case_are_deduplicated() {
+    let path_env = std::env::join_paths([
+        Path::new(r"C:\tools"),
+        Path::new("C:/tools"),
+        Path::new(r"c:\TOOLS"),
+    ])
+    .unwrap();
+    let paths = known_windows_candidate_paths_with_path(
+        "yt-dlp", None, None, None, None, None, Some(&path_env),
+    );
+    assert_eq!(paths, vec![Path::new(r"C:\tools").join("yt-dlp.exe")]);
+}
