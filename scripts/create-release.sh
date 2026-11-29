@@ -126,14 +126,36 @@ DOWNLOAD_PREFIX="https://github.com/${RELEASE_REPO}/releases/download/${TAG}/"
     "$RELEASE_DIR"
 
 [[ -f "$RELEASE_DIR/appcast.xml" ]] || die "appcast.xml не создан"
+# Publish only the current release; older archives remain available locally for deltas.
+python3 - "$RELEASE_DIR/appcast.xml" "$BUILD_NUM" <<'PYCODE'
+import sys
+import xml.etree.ElementTree as ET
+path, build = sys.argv[1:]
+namespace = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
+ET.register_namespace('sparkle', namespace)
+tree = ET.parse(path)
+channel = tree.getroot().find('channel')
+for item in list(channel.findall('item')):
+    if item.findtext(f'{{{namespace}}}version') != build:
+        channel.remove(item)
+if len(channel.findall('item')) != 1:
+    raise SystemExit('Expected exactly one current update in appcast.xml')
+ET.indent(tree, space='    ')
+tree.write(path, encoding='utf-8', xml_declaration=True)
+PYCODE
 echo "  Готов: $RELEASE_DIR/appcast.xml"
+
+./scripts/create-dmg.sh
+cp "$REPO_ROOT/dist/DownDone-${VERSION}-arm64.dmg" "$RELEASE_DIR/DownDone-macOS-arm64.dmg"
 
 # 4. Подготовка списка файлов текущего релиза
 say "4/4. Артефакты для GitHub Release ($TAG)"
-ASSETS=("$ZIP_PATH" "$RELEASE_DIR/appcast.xml")
+ASSETS=("$ZIP_PATH" "$RELEASE_DIR/appcast.xml" "$RELEASE_DIR/DownDone-macOS-arm64.dmg")
 while IFS= read -r delta; do
     ASSETS+=("$delta")
 done < <(find "$RELEASE_DIR" -maxdepth 1 -name "*.delta" -newer "$APP" 2>/dev/null || true)
+
+python3 "$REPO_ROOT/scripts/prepare-release-manifest.py" --version "$VERSION" --build "$BUILD_NUM" "${ASSETS[@]}"
 
 for asset in "${ASSETS[@]}"; do
     echo "  - $asset"

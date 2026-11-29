@@ -790,7 +790,8 @@ await runTest('8. HTTP static serving (/, /s/:id, /assets/*), traversal 404, str
     assert.equal(rootRes.headers['content-security-policy'], expectedCsp);
     assert.equal(rootRes.headers['x-robots-tag'], 'noindex, nofollow, noarchive');
     assert.equal(rootRes.headers['x-content-type-options'], 'nosniff');
-    assert.ok(rootRes.body.includes('/download/DownDone-1.0-arm64.dmg'));
+    assert.ok(rootRes.body.includes('https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-arm64.dmg'));
+    assert.ok(rootRes.body.includes('https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-Windows-x64-setup.exe'));
     assert.ok(rootRes.body.includes('What about security and privacy?'));
     assert.ok(rootRes.body.includes('/assets/logo.png'));
     assert.ok(rootRes.body.includes('/assets/favicon.png'));
