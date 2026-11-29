@@ -1,0 +1,43 @@
+{
+  "tag": "v1.0.5",
+  "version": "1.0.5",
+  "build": 6,
+  "assets": [
+    {
+      "name": "DownDone-1.0.5-arm64.zip",
+      "url": "https://downdone.denbych.com/download/releases/v1.0.5/DownDone-1.0.5-arm64.zip",
+      "sha256": "6e8581914e4d7d895c8121a57603b927994bba4c96064e3352e6c36961732221",
+      "size": 138856951
+    },
+    {
+      "name": "appcast.xml",
+      "url": "https://downdone.denbych.com/download/releases/v1.0.5/appcast.xml",
+      "sha256": "8c19980b9f0f2ea496a21d9119d3f6ff2adc567438b1072a48c930c07b7e7d0d",
+      "size": 2142
+    },
+    {
+      "name": "DownDone-macOS-arm64.dmg",
+      "url": "https://downdone.denbych.com/download/releases/v1.0.5/DownDone-macOS-arm64.dmg",
+      "sha256": "794a2f14a433ef6716cbb8cedc768a4ca483c4deb930d948559287b0eff56fd2",
+      "size": 149873113
+    },
+    {
+      "name": "DownDone6-4.delta",
+      "url": "https://downdone.denbych.com/download/releases/v1.0.5/DownDone6-4.delta",
+      "sha256": "cf44b9f9432956ed05df4d769d54ef6b92e7d38b4b97871e175f62cab73fba60",
+      "size": 3514
+    },
+    {
+      "name": "DownDone6-5.delta",
+      "url": "https://downdone.denbych.com/download/releases/v1.0.5/DownDone6-5.delta",
+      "sha256": "cdf1f549b20cd6212af7485c19c433693b555cbdfab14f980b5152bf016193f5",
+      "size": 3518
+    },
+    {
+      "name": "DownDone6-1.delta",
+      "url": "https://downdone.denbych.com/download/releases/v1.0.5/DownDone6-1.delta",
+      "sha256": "ce728ebafa6b9f3f581729d60376f7041f842c3d2ae28bc65d0e8ccb787ab860",
+      "size": 881598
+    }
+  ]
+}

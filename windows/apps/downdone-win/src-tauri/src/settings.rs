@@ -42,6 +42,7 @@ pub struct AppSettings {
     pub max_concurrent_downloads: usize,
     pub overwrite_behavior: OverwriteBehavior,
     pub prevent_sleep: bool,
+    pub automatically_check_for_updates: bool,
     pub lan_receiving_enabled: bool,
     pub lan_device_id: Option<String>,
     pub custom_component_paths: BTreeMap<String, String>,
@@ -56,6 +57,7 @@ impl Default for AppSettings {
             max_concurrent_downloads: 1,
             overwrite_behavior: OverwriteBehavior::Ask,
             prevent_sleep: true,
+            automatically_check_for_updates: true,
             lan_receiving_enabled: false,
             lan_device_id: None,
             custom_component_paths: BTreeMap::new(),
@@ -183,6 +185,20 @@ mod tests {
         assert_eq!(store.load().max_concurrent_downloads, 1);
         fs::write(dir.path().join("settings.json"), b"{").unwrap();
         assert_eq!(store.load(), AppSettings::default());
+    }
+
+    #[test]
+    fn legacy_settings_enable_updates_and_opt_out_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), br#"{"language":"en","defaultDownloadDir":"custom"}"#).unwrap();
+        let store = AppSettingsStore::new(dir.path());
+        let mut settings = store.load();
+        assert!(settings.automatically_check_for_updates);
+        assert_eq!(settings.default_download_dir.as_deref(), Some("custom"));
+        settings.automatically_check_for_updates = false;
+        store.save(&settings).unwrap();
+        assert!(!store.load().automatically_check_for_updates);
+        assert_eq!(store.load().default_download_dir, settings.default_download_dir);
     }
 
     #[test]

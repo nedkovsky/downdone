@@ -32,7 +32,7 @@ BitTorrent downloads connect to peers and trackers, which can see your IP addres
 
 ## Updates, third parties and feedback
 
-Update checks, app downloads and component installation contact the configured update host, GitHub and/or the relevant component publisher. Those services receive normal network request information. Cloud providers, source websites, peers and infrastructure services process data under their own policies. DownDone has no advertising, usage analytics or automatic crash-reporting service.
+Update checks, app downloads and component installation contact the configured update host, GitHub and/or the relevant component publisher. Those services receive normal network request information. Automatic app update checks can be disabled in Settings → Updates; installing an app update requires your action. Cloud providers, source websites, peers and infrastructure services process data under their own policies. DownDone has no advertising, usage analytics or automatic crash-reporting service.
 
 If you post an issue or comment on GitHub, its content, attachments, and your GitHub profile information are visible according to GitHub's settings and policies. The maintainer may use that information to understand the issue. Do not post passwords, tokens, private files, or other personal data in public reports. Posting is voluntary and does not guarantee a response.
 

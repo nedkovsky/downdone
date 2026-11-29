@@ -26,7 +26,6 @@
         <h1 id="intro-title">Download files.<br>Send them directly.</h1>
         <p class="intro-copy">Links, cloud storage, videos and torrents in one app. Keep downloads in a queue, revisit your history and send files between computers.</p>
       </section>
-      <div class="download-stack">
       <section class="card download-card" aria-labelledby="download-title">
         <h2 id="download-title">Get DownDone</h2>
         <a class="button button-primary" href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-arm64.dmg"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg>Download for macOS</a>
@@ -34,12 +33,11 @@
         <a class="button button-secondary" href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-Windows-x64-setup.exe"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg>Download for Windows</a>
         <p class="windows-note">Windows 10+ · x64 · EXE<br>Set up download tools in Settings → Components.</p>
       </section>
-    <aside class="card support-note" aria-labelledby="support-title">
-      <div><h2 id="support-title">Enjoying DownDone?</h2><p>If the app has been useful, you can leave a small thank-you.</p></div>
-      <a class="button button-secondary support-button" href="https://ko-fi.com/denbych" target="_blank" rel="noopener noreferrer">Say thanks on Ko-fi<svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#arrow"></use></svg></a>
-    </aside>
-      </div>
     </div>
+    <aside class="card support-note" aria-label="Support DownDone">
+      <p>Enjoying DownDone? <span>A small thank-you is always appreciated.</span></p>
+      <a class="support-button kofi-button" href="https://ko-fi.com/R5K62BI0VN" target="_blank" rel="noopener noreferrer"><img src="/assets/kofi-cup.png" width="22" height="15" alt="">Say thanks on Ko-fi</a>
+    </aside>
 
     <figure class="app-preview" role="img" aria-label="DownDone interface preview with three active downloads, connected cloud storage and completed downloads">
       <div class="preview-titlebar"><span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>DownDone</div>
@@ -68,8 +66,8 @@
 
     <section class="faq" aria-label="Installation and security">
       <details class="card"><summary>How do I install it on Mac?</summary><div class="answer"><ol><li>Download and open the DMG.</li><li>Drag DownDone into Applications.</li><li>Launch the app. If macOS asks you to confirm the first launch, use Open in the app’s context menu or allow it in Privacy &amp; Security.</li></ol><p>Download engines are included in the macOS build. No Homebrew or Python installation is needed.</p></div></details>
-      <details class="card"><summary>What about security and privacy?</summary><div class="answer"><ul><li>Credentials use macOS Keychain or Windows Credential Manager. Download engines may access them through private temporary configuration files while running.</li><li>Direct transfers are encrypted. The signaling server helps devices connect and does not receive file contents.</li><li>macOS components are verified with SHA-256 checksums, and app updates with a digital signature.</li></ul><p>Internet transfers require a direct connection between devices, which some networks may block. Read more in the <a href="/privacy">Privacy Policy</a>.</p></div></details>
-      <details class="card"><summary>What is available on Windows?</summary><div class="answer"><p>Browse cloud storage, download files, manage your queue and history, and send encrypted files on your local network. Direct links, media, torrents and one-time internet links are currently available on macOS.</p></div></details>
+      <details class="card"><summary>What about security and privacy?</summary><div class="answer"><ul><li>Credentials use macOS Keychain or Windows Credential Manager. Download engines may access them through private temporary configuration files while running.</li><li>Direct transfers are encrypted. The signaling server helps devices connect and does not receive file contents.</li><li>Bundled macOS components are verified with SHA-256 checksums. App updates on macOS and Windows require a verified digital signature.</li></ul><p>Internet transfers require a direct connection between devices, which some networks may block. Read more in the <a href="/privacy">Privacy Policy</a>.</p></div></details>
+      <details class="card"><summary>What is available on Windows?</summary><div class="answer"><p>Browse cloud storage, download files, manage your queue and history, and send encrypted files on your local network. Direct links, media, torrents and one-time internet links are currently available on macOS.</p><p>Windows updates are available in Settings → Updates. Already on 1.0.4? Run the latest installer once to enable in-app updates.</p></div></details>
     </section>
     <section class="site-share" aria-label="Share DownDone">
       <div class="share-bar">

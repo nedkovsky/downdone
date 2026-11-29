@@ -10,7 +10,7 @@ export interface OAuthPendingResultDto { sessionId: string; provider: string; su
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type Language = 'system' | 'en' | 'ru';
 export type OverwriteBehavior = 'ask' | 'skip' | 'replace';
-export interface AppSettings { themePreference: ThemePreference; language: Language; defaultDownloadDir: string | null; maxConcurrentDownloads: number; overwriteBehavior: OverwriteBehavior; preventSleep: boolean; lanReceivingEnabled: boolean; lanDeviceId: string | null; customComponentPaths: Record<string, string> }
+export interface AppSettings { themePreference: ThemePreference; language: Language; defaultDownloadDir: string | null; maxConcurrentDownloads: number; overwriteBehavior: OverwriteBehavior; preventSleep: boolean; automaticallyCheckForUpdates: boolean; lanReceivingEnabled: boolean; lanDeviceId: string | null; customComponentPaths: Record<string, string> }
 export interface EnqueueItem { remotePath: string; name: string; isDirectory: boolean; sizeBytes: number | null }
 export interface EnqueueRcloneRequest { accountId: string; destinationDir: string; items: EnqueueItem[]; allowOverwrite?: boolean }
 export type CloudProvider = 'google-drive' | 'dropbox' | 'onedrive';

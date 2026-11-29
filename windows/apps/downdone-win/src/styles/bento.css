@@ -18,3 +18,10 @@ svg.provider-icon { color:var(--muted); }
 .app-footer a { color:var(--muted); text-decoration:none; text-underline-offset:3px; }
 .app-footer a:hover { color:var(--ink); text-decoration:underline; }
 .app-footer a:focus-visible { outline:2px solid var(--accent); outline-offset:4px; border-radius:2px; }
+
+/* App updates */
+.header-button.icon-button { position: relative; }
+.update-dot { position: absolute; right: 2px; top: 2px; width: 6px; height: 6px; border-radius: 50%; background: #0a84ff; }
+.app-updates .update-notes { white-space: pre-wrap; max-height: 140px; overflow: auto; font-size: 12px; }
+.app-updates progress { width: 100%; accent-color: #0a84ff; }
+.app-updates .toolbar { flex-wrap: wrap; }

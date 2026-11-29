@@ -10,7 +10,7 @@ Direct file transfers are encrypted. Internet sharing uses signaling and STUN to
 
 ## Updates and components
 
-Bundled macOS components are checked against pinned SHA-256 hashes. macOS app updates require verified digital signatures. These checks do not guarantee that upstream software or downloaded content is free of vulnerabilities.
+Bundled macOS components are checked against pinned SHA-256 hashes. App updates on macOS and Windows require verified digital signatures. These checks do not guarantee that upstream software or downloaded content is free of vulnerabilities.
 
 ## GitHub feedback
 

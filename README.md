@@ -55,7 +55,7 @@ Follow progress in one queue, retry failed downloads, and revisit completed down
 ## Getting started
 
 - **macOS:** requires macOS 15+ on Apple Silicon. Open the DMG and drag DownDone to Applications. The interface supports 17 languages.
-- **Windows:** launch the application and install missing tools from **Settings → Components**.
+- **Windows:** launch the application and install missing tools from **Settings → Components**. Updates are available in **Settings → Updates**. If you installed 1.0.4, run the latest installer once to enable in-app updates.
 
 The macOS app includes its download engines; Homebrew and Python setup are not required. Open **Storages → Add Storage** to connect a cloud account, or **Share** to transfer files to nearby devices.
 
@@ -63,7 +63,7 @@ The macOS app includes its download engines; Homebrew and Python setup are not r
 
 - Cloud credentials use system storage: **macOS Keychain** or **Windows Credential Manager**.
 - Direct file transfers are encrypted between devices. One-time internet sharing does not upload file contents to the signaling server.
-- Bundled macOS components are checked against pinned SHA-256 hashes, and macOS app updates require verified digital signatures.
+- Bundled macOS components are checked against pinned SHA-256 hashes, and App updates on macOS and Windows require verified digital signatures.
 
 Internet sharing requires a direct peer connection; restrictive networks can prevent it.
 
