@@ -2,7 +2,7 @@
 # Install path assumption: /srv/denbych/downdone/
 [Unit]
 Description=DownDone P2P STUN-Only UDP Responder
-Documentation=https://downdone.denbych.com
+Documentation=https://dd.denbych.com
 After=network-online.target
 Wants=network-online.target
 

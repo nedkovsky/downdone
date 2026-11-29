@@ -16,7 +16,7 @@ export function AppFooter({ language, run }: {
 
   return <footer className="app-footer">
     <nav aria-label="DownDone">
-      {link(ru ? 'Сайт' : 'Website', 'https://downdone.denbych.com')}
+      {link(ru ? 'Сайт' : 'Website', 'https://dd.denbych.com')}
       {link('GitHub', 'https://github.com/nedkovsky/downdone')}
     </nav>
     <p>{link(ru ? 'Автор — denbych' : 'Made by denbych', 'https://denbych.com')}</p>

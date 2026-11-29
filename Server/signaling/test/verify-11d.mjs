@@ -743,14 +743,14 @@ await runTest('6. index.html, share.html, and gate.html contain zero inline scri
 await runTest('7. parseIceServers & createSignalingServer accept stun: and strictly reject turn:/turns: URLs', async () => {
   assert.deepEqual(parseIceServers(undefined), []);
   assert.deepEqual(parseIceServers(''), []);
-  assert.deepEqual(parseIceServers('stun:downdone.denbych.com:3478, stun:stun.l.google.com:19302'), [
-    { urls: 'stun:downdone.denbych.com:3478' },
+  assert.deepEqual(parseIceServers('stun:dd.denbych.com:3478, stun:stun.l.google.com:19302'), [
+    { urls: 'stun:dd.denbych.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
   ]);
 
   for (const bad of [
-    'turn:downdone.denbych.com:3478',
-    'turns:downdone.denbych.com:5349',
+    'turn:dd.denbych.com:3478',
+    'turns:dd.denbych.com:5349',
     ['stun:ok.example:3478', 'turn:bad.example:3478'],
     [{ urls: 'turn:relay.example:3478' }],
     [{ urls: 'stun:ok.example:3478', username: 'u', credential: 'p' }],
@@ -768,7 +768,7 @@ await runTest('7. parseIceServers & createSignalingServer accept stun: and stric
 // 8. HTTP Serving, Path Traversal Protection, & AUTH_OK iceServers Integration
 // ---------------------------------------------------------------------------
 await runTest('8. HTTP static serving (/, /s/:id, /assets/*), traversal 404, strict CSP, and AUTH_OK iceServers', async () => {
-  const configuredIce = ['stun:downdone.denbych.com:3478'];
+  const configuredIce = ['stun:dd.denbych.com:3478'];
   const app = createSignalingServer({
     iceServers: configuredIce,
     pingIntervalMs: 0,
@@ -870,7 +870,7 @@ await runTest('8. HTTP static serving (/, /s/:id, /assets/*), traversal 404, str
     });
     const senderOk = await senderWs.nextJson();
     assert.equal(senderOk.type, 'AUTH_OK');
-    assert.deepEqual(senderOk.iceServers, [{ urls: 'stun:downdone.denbych.com:3478' }]);
+    assert.deepEqual(senderOk.iceServers, [{ urls: 'stun:dd.denbych.com:3478' }]);
 
     const recvWs = await MiniWs.connect(port);
     await recvWs.nextJson(); // CHALLENGE
@@ -880,7 +880,7 @@ await runTest('8. HTTP static serving (/, /s/:id, /assets/*), traversal 404, str
     assert.equal(recvOk.role, 'receiver');
     assert.equal(recvOk.senderOnline, true);
     assert.match(recvOk.peerId, /^[0-9a-f]{32}$/);
-    assert.deepEqual(recvOk.iceServers, [{ urls: 'stun:downdone.denbych.com:3478' }]);
+    assert.deepEqual(recvOk.iceServers, [{ urls: 'stun:dd.denbych.com:3478' }]);
 
     recvWs.close();
     senderWs.close();

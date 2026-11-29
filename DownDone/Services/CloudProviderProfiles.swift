@@ -139,14 +139,14 @@ struct CloudProviderProfile: Sendable, Identifiable {
 }
 
 enum LegalLinks {
-    static let privacy = URL(string: "https://downdone.denbych.com/privacy")!
-    static let trademarks = URL(string: "https://downdone.denbych.com/trademarks")!
+    static let privacy = URL(string: "https://dd.denbych.com/privacy")!
+    static let trademarks = URL(string: "https://dd.denbych.com/trademarks")!
     static let microsoftWorkApps = URL(string: "https://myapps.microsoft.com/")!
     static let googleVerification = URL(string: "https://support.google.com/cloud/answer/13464323")!
 }
 
 enum ProjectLinks {
-    static let website = URL(string: "https://downdone.denbych.com")!
+    static let website = URL(string: "https://dd.denbych.com")!
     static let repository = URL(string: "https://github.com/nedkovsky/downdone")!
     static let author = URL(string: "https://denbych.com")!
 }

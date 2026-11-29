@@ -36,8 +36,8 @@ export function PrivacyNotice({ language = 'system', provider }: { language?: La
       <p>{text('Removing a connection does not revoke access at the provider. Manage permissions on the provider’s website.', 'Удаление подключения не отзывает доступ у провайдера. Управляйте разрешениями на его сайте.')}</p>
     </>}
     <div className="toolbar">
-      {link(text('Privacy Policy', 'Политика конфиденциальности'), 'https://downdone.denbych.com/privacy')}
-      {!provider && link(text('Third-party notices', 'Уведомления о сторонних сервисах'), 'https://downdone.denbych.com/trademarks')}
+      {link(text('Privacy Policy', 'Политика конфиденциальности'), 'https://dd.denbych.com/privacy')}
+      {!provider && link(text('Third-party notices', 'Уведомления о сторонних сервисах'), 'https://dd.denbych.com/trademarks')}
       {provider ? link(text('Manage cloud permissions', 'Разрешения облачных хранилищ'), permissions[provider]) : <>
         {link('Google Drive', permissions['google-drive'])}
         {link('Dropbox', permissions.dropbox)}

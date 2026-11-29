@@ -2,9 +2,10 @@ import Foundation
 
 /// Константы и общие параметры протокола прямой P2P-передачи DownDone-P2P-v1.
 enum P2PShareConstants {
-    static let productionHost = "downdone.denbych.com"
-    static let defaultBaseURL = URL(string: "https://downdone.denbych.com")!
-    static let defaultStunServers: [String] = ["stun:downdone.denbych.com:3478"]
+    static let productionHost = "dd.denbych.com"
+    static let legacyHost = "downdone.denbych.com"
+    static let defaultBaseURL = URL(string: "https://dd.denbych.com")!
+    static let defaultStunServers: [String] = ["stun:dd.denbych.com:3478"]
 
     static let protocolVersion: UInt8 = 0x01
     static let dataChannelLabel = "downdone-p2p-v1"
@@ -66,7 +67,7 @@ struct P2PShareLink: Hashable, Sendable, CustomStringConvertible, CustomDebugStr
     }
 
     /// Проверяет, относится ли URL к формату одноразовой P2P-ссылки DownDone
-    /// (`https://downdone.denbych.com/s/<id>#<secret>` или `downdone://share?id=<id>#<secret>`,
+    /// (`https://dd.denbych.com/s/<id>#<secret>` или `downdone://share?id=<id>#<secret>`,
     /// а также loopback в DEBUG / тестах).
     static func isShareURL(_ url: URL, allowLoopback: Bool = defaultAllowLoopback) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
@@ -81,7 +82,7 @@ struct P2PShareLink: Hashable, Sendable, CustomStringConvertible, CustomDebugStr
         let rest = path.dropFirst(3)
         guard !rest.isEmpty, !rest.contains("/") else { return false }
 
-        if scheme == "https" && host == P2PShareConstants.productionHost {
+        if scheme == "https" && [P2PShareConstants.productionHost, P2PShareConstants.legacyHost].contains(host) {
             return true
         }
         if allowLoopback && (scheme == "http" || scheme == "https") && isLoopbackHost(host) {
@@ -131,7 +132,7 @@ struct P2PShareLink: Hashable, Sendable, CustomStringConvertible, CustomDebugStr
                 throw P2PShareError.invalidLink(L10n.t("The link is missing a host."))
             }
             let allowedHost: Bool
-            if scheme == "https" && host == P2PShareConstants.productionHost {
+            if scheme == "https" && [P2PShareConstants.productionHost, P2PShareConstants.legacyHost].contains(host) {
                 allowedHost = true
             } else if allowLoopback && (scheme == "http" || scheme == "https") && isLoopbackHost(host) {
                 allowedHost = true

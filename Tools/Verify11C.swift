@@ -543,13 +543,13 @@ struct Verify11C {
             let secretStr = P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 32))
             let resumeTokHex = P2PCrypto.bytesToHex(P2PCrypto.randomBytes(count: 32))
 
-            let httpsShareURL = URL(string: "https://downdone.denbych.com/s/\(sidStr)#\(secretStr)")!
+            let httpsShareURL = URL(string: "https://dd.denbych.com/s/\(sidStr)#\(secretStr)")!
             let deepLinkURL = URL(string: "downdone://share?id=\(sidStr)#\(secretStr)")!
 
             let registry = ProviderRegistry()
             let resolverForHttps = registry.resolver(for: httpsShareURL)
             let resolverForDeep = registry.resolver(for: deepLinkURL)
-            check(resolverForHttps?.providerID == .p2pShare, "ProviderRegistry направляет https://downdone.denbych.com/s/... в P2PShareLinkResolver ДО HTTPResolver")
+            check(resolverForHttps?.providerID == .p2pShare, "ProviderRegistry направляет https://dd.denbych.com/s/... в P2PShareLinkResolver ДО HTTPResolver")
             check(resolverForDeep?.providerID == .p2pShare, "ProviderRegistry направляет downdone://share?id=... в P2PShareLinkResolver")
 
             // Preview-safe resolve (no network needed — finishes instantaneously offline)
@@ -587,7 +587,7 @@ struct Verify11C {
             check(!historyText.contains(resumeTokHex), "download-history.json НЕ содержит resumeToken")
             let reloadedJobs = DownloadHistoryStore(fileURL: historyURL).load()
             check(
-                reloadedJobs.first(where: { $0.id == jobID })?.sourcePath == "https://downdone.denbych.com/s/\(sidStr)",
+                reloadedJobs.first(where: { $0.id == jobID })?.sourcePath == "https://dd.denbych.com/s/\(sidStr)",
                 "download-history.json хранит только redacted URL"
             )
 
@@ -604,7 +604,7 @@ struct Verify11C {
             let state = P2PReceiverResumeState(
                 jobID: jobID,
                 sessionId: sidStr,
-                baseURLString: "https://downdone.denbych.com",
+                baseURLString: "https://dd.denbych.com",
                 secretString: secretStr,
                 resumeTokenHex: resumeTokHex,
                 manifest: sampleManifest,
@@ -804,14 +804,14 @@ struct Verify11C {
                 providerID: .p2pShare,
                 engineID: .p2pShare,
                 resourceType: .file,
-                sourcePath: "https://downdone.denbych.com/s/\(h1Sid)",
+                sourcePath: "https://dd.denbych.com/s/\(h1Sid)",
                 name: "Прямая передача DownDone",
                 isDirectory: false,
                 expectedSize: nil,
                 destinationURL: testRoot.appendingPathComponent("Прямая передача (h1)"),
                 allowOverwrite: false,
                 metadata: ["p2pShare": "true"],
-                transientSourceURL: URL(string: "https://downdone.denbych.com/s/\(h1Sid)#\(h1Sec)")!
+                transientSourceURL: URL(string: "https://dd.denbych.com/s/\(h1Sid)#\(h1Sec)")!
             )
 
             // Attempt 1 fails mid-transfer after saving 0600 resume state
@@ -857,13 +857,13 @@ struct Verify11C {
                     providerID: .p2pShare,
                     engineID: .p2pShare,
                     resourceType: .file,
-                    sourcePath: "https://downdone.denbych.com/s/\(h1Sid)2",
+                    sourcePath: "https://dd.denbych.com/s/\(h1Sid)2",
                     name: "cleanup.bin",
                     isDirectory: false,
                     expectedSize: nil,
                     destinationURL: testRoot.appendingPathComponent("cleanup-p2p.bin"),
                     allowOverwrite: false,
-                    transientSourceURL: URL(string: "https://downdone.denbych.com/s/\(h1Sid)#\(h1Sec)")!
+                    transientSourceURL: URL(string: "https://dd.denbych.com/s/\(h1Sid)#\(h1Sec)")!
                 )
             ])[0]
             _ = await waitUntil11C(timeout: 5) {
@@ -884,13 +884,13 @@ struct Verify11C {
                     providerID: .p2pShare,
                     engineID: .p2pShare,
                     resourceType: .file,
-                    sourcePath: "https://downdone.denbych.com/s/\(h1Sid)3",
+                    sourcePath: "https://dd.denbych.com/s/\(h1Sid)3",
                     name: "race-p2p.bin",
                     isDirectory: false,
                     expectedSize: nil,
                     destinationURL: testRoot.appendingPathComponent("race-p2p.bin"),
                     allowOverwrite: false,
-                    transientSourceURL: URL(string: "https://downdone.denbych.com/s/\(h1Sid)#\(h1Sec)")!
+                    transientSourceURL: URL(string: "https://dd.denbych.com/s/\(h1Sid)#\(h1Sec)")!
                 )
             ])[0]
             _ = await waitUntil11C(timeout: 5) {
@@ -1240,7 +1240,7 @@ private final class MockResumableP2PEngine: P2PResumableEngine {
             let st = P2PReceiverResumeState(
                 jobID: job.id,
                 sessionId: P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 16)),
-                baseURLString: "https://downdone.denbych.com",
+                baseURLString: "https://dd.denbych.com",
                 secretString: P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 32)),
                 resumeTokenHex: P2PCrypto.bytesToHex(P2PCrypto.randomBytes(count: 32)),
                 manifest: m,

@@ -25,7 +25,7 @@ def main():
         name = item['name']
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name) or name in assets:
             raise SystemExit('Invalid or duplicate artifact name')
-        expected_url = f'https://downdone.denbych.com/download/releases/{args.tag}/{name}'
+        expected_url = f'https://dd.denbych.com/download/releases/{args.tag}/{name}'
         if item['url'] != expected_url or not re.fullmatch(r'[a-f0-9]{64}', item['sha256']):
             raise SystemExit('Invalid artifact URL or checksum')
         if not isinstance(item['size'], int) or not 0 < item['size'] <= 1024 ** 3:

@@ -22,7 +22,7 @@ def main():
             raise SystemExit(f'Invalid artifact name: {path.name}')
         with path.open('rb') as source:
             checksum = hashlib.file_digest(source, 'sha256').hexdigest()
-        assets.append({'name': path.name, 'url': f'https://downdone.denbych.com/download/releases/{tag}/{path.name}',
+        assets.append({'name': path.name, 'url': f'https://dd.denbych.com/download/releases/{tag}/{path.name}',
                        'sha256': checksum, 'size': path.stat().st_size})
     if len({item['name'] for item in assets}) != len(assets):
         raise SystemExit('Duplicate artifact names')

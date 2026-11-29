@@ -1,5 +1,5 @@
 # DownDone Nginx Reverse Proxy Configuration Template (EXAMPLE ONLY)
-# Domain: downdone.denbych.com
+# Domain: dd.denbych.com
 #
 # SETUP NOTES:
 # 1. Configure the custom PIN gate in the signaling systemd service environment (never commit secrets):
@@ -21,7 +21,7 @@ log_format downdone_redacted '$remote_addr - [$time_local] "$request_method $uri
 server {
     listen 80;
     listen [::]:80;
-    server_name downdone.denbych.com;
+    server_name dd.denbych.com;
 
     # Allow ACME HTTP-01 challenge if using certbot webroot
     location ^~ /.well-known/acme-challenge/ {
@@ -30,17 +30,17 @@ server {
     }
 
     location / {
-        return 301 https://downdone.denbych.com$request_uri;
+        return 301 https://dd.denbych.com$request_uri;
     }
 }
 
 server {
     listen 443 ssl http2;
     listen [::]:443 ssl http2;
-    server_name downdone.denbych.com;
+    server_name dd.denbych.com;
 
-    ssl_certificate     /etc/letsencrypt/live/downdone.denbych.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/downdone.denbych.com/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/dd.denbych.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/dd.denbych.com/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
     ssl_session_timeout 1d;
