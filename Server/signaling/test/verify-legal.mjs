@@ -12,7 +12,7 @@ try {
   const address = await app.start(0);
   const base = `http://127.0.0.1:${address.port}`;
   assert.equal((await fetch(`${base}/_auth`)).status, 401);
-  for (const route of ['/privacy', '/trademarks']) {
+  for (const route of ['/privacy', '/trademarks', '/branding']) {
     const res = await fetch(base + route);
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type'), /text\/html/);
@@ -22,9 +22,13 @@ try {
     assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
     assert.equal(res.headers.get('set-cookie'), null);
     const body = await res.text();
-    assert.match(body, /hey@denbych\.com|Third-party names and trademarks/);
+    assert.match(body, /DownDone Privacy Policy|Third-party names and trademarks|DownDone branding/);
     assert.match(body, /href="\/assets\/legal\.css"/);
-    assert.doesNotMatch(body, /<script\b|<style\b|\sstyle=|\son\w+=/i);
+    assert.doesNotMatch(body, /<style\b|\sstyle=|\son\w+=/i);
+    const scripts = [...body.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scripts.length, 1);
+    assert.equal(scripts[0][1].trim(), 'src="/assets/site-theme.js"');
+    assert.equal(scripts[0][2].trim(), '');
     const head = await fetch(base + route, { method: 'HEAD' });
     assert.equal(head.status, 200);
     assert.equal(head.headers.get('content-length'), res.headers.get('content-length'));

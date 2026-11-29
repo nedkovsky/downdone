@@ -1,50 +1,32 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <meta name="referrer" content="no-referrer">
-  <title>DOWNDONE — Приватный доступ</title>
+  <title>DownDone — Access code</title>
   <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/site-theme.css">
   <link rel="stylesheet" href="/assets/gate.css">
+  <script src="/assets/site-theme.js"></script>
 </head>
-<body>
+<body class="gate-page">
+  <header class="gate-top"><div class="theme-control" role="group" aria-label="Appearance"><button type="button" data-set-theme="system" aria-pressed="true" aria-label="System theme" title="System theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#auto"></use></svg></button><button type="button" data-set-theme="light" aria-pressed="false" aria-label="Light theme" title="Light theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#sun"></use></svg></button><button type="button" data-set-theme="dark" aria-pressed="false" aria-label="Dark theme" title="Dark theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#moon"></use></svg></button></div></header>
   <main class="gate-wrap">
-    <section class="gate-box" aria-labelledby="gate-brand">
-      <header class="gate-header">
-        <div class="gate-brand-row">
-          <img class="gate-logo" src="/assets/logo.png" alt="" width="56" height="56">
-          <h1 id="gate-brand" class="gate-brand">DOWNDONE</h1>
-        </div>
-        <p class="gate-subtitle">ПРИВАТНЫЙ ДОСТУП</p>
-      </header>
-
+    <section class="card gate-box" aria-labelledby="gate-brand">
+      <header class="gate-header"><img class="gate-logo" src="/assets/logo.png" width="52" height="52" alt=""><h1 id="gate-brand">DownDone</h1><p class="gate-subtitle">Enter your access code to open the site<br>and download the app.</p></header>
       <form id="gate-form" class="gate-form" method="post" action="/gate/api/login" novalidate>
-        <label for="gate-pin" class="gate-label">КОД ДОСТУПА</label>
-        <input
-          id="gate-pin"
-          name="pin"
-          class="gate-input"
-          type="password"
-          inputmode="numeric"
-          pattern="[0-9]*"
-          maxlength="16"
-          autocomplete="one-time-code"
-          autofocus
-          required
-        >
-        <button id="gate-submit" type="submit" class="btn btn-primary">ВОЙТИ</button>
+        <label for="gate-pin" class="gate-label">Access code</label>
+        <input id="gate-pin" name="pin" class="gate-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="16" autocomplete="one-time-code" autofocus required>
+        <button id="gate-submit" type="submit" class="button button-primary">Continue</button>
         <p id="gate-error" class="gate-error" role="alert" aria-live="polite"></p>
       </form>
     </section>
-
-    <noscript>
-      <p class="gate-noscript">Для входа необходимо включить JavaScript.</p>
-    </noscript>
+    <p class="gate-footer"><a href="https://denbych.com" target="_blank" rel="noopener noreferrer">Made by denbych</a></p>
+    <noscript><p class="gate-noscript">Enable JavaScript to sign in.</p></noscript>
   </main>
-
   <script type="module" src="/assets/gate.js"></script>
 </body>
 </html>

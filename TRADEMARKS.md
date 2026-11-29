@@ -11,4 +11,6 @@ Provider names identify their corresponding integrations. Provider logos, where 
 
 Dropbox and OneDrive authorization currently uses OAuth clients distributed with rclone. These clients are separate from DownDone; their availability does not represent a separate approval of DownDone by either provider.
 
-Open-source component licenses and notices are supplied in [Vendor/LICENSES](Vendor/LICENSES/). These notices do not grant a license to DownDone's own source code.
+Original DownDone source code is licensed under MIT OR Apache-2.0. The DownDone name and original logos are covered separately by the [branding policy](BRANDING.md).
+
+Open-source component licenses and notices are supplied in [Vendor/LICENSES](Vendor/LICENSES/). Components and provider marks retain their own terms.

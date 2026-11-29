@@ -728,10 +728,10 @@ await runTest('6. index.html, share.html, and gate.html contain zero inline scri
       assert.match(m[1], /\bsrc\s*=\s*"\/assets\/[^"]+"/, `${filename} <script> must load from /assets/`);
       assert.equal(m[2].trim(), '', `${filename} <script> must have empty body (zero inline JS)`);
     }
-    // Must include noindex, nofollow meta, no-referrer, dark color-scheme, and logo/favicon links
+    // Must include noindex, nofollow meta, no-referrer, supported color schemes, and logo/favicon links
     assert.match(html, /<meta\s+name="robots"\s+content="noindex,\s*nofollow/i);
     assert.match(html, /<meta\s+name="referrer"\s+content="no-referrer"/i);
-    assert.match(html, /<meta\s+name="color-scheme"\s+content="dark"/i);
+    assert.match(html, /<meta\s+name="color-scheme"\s+content="dark(?: light)?"/i);
     assert.ok(html.includes('/assets/favicon.png'), `${filename} must reference /assets/favicon.png`);
     assert.ok(html.includes('/assets/logo.png'), `${filename} must reference /assets/logo.png`);
   }
@@ -791,7 +791,7 @@ await runTest('8. HTTP static serving (/, /s/:id, /assets/*), traversal 404, str
     assert.equal(rootRes.headers['x-robots-tag'], 'noindex, nofollow, noarchive');
     assert.equal(rootRes.headers['x-content-type-options'], 'nosniff');
     assert.ok(rootRes.body.includes('/download/DownDone-1.0-arm64.dmg'));
-    assert.ok(rootRes.body.includes('ТЕХНОЛОГИИ И БЕЗОПАСНОСТЬ'));
+    assert.ok(rootRes.body.includes('What about security and privacy?'));
     assert.ok(rootRes.body.includes('/assets/logo.png'));
     assert.ok(rootRes.body.includes('/assets/favicon.png'));
 
@@ -819,6 +819,10 @@ await runTest('8. HTTP static serving (/, /s/:id, /assets/*), traversal 404, str
       ['landing.css', 'text/css; charset=utf-8'],
       ['gate.css', 'text/css; charset=utf-8'],
       ['gate.js', 'application/javascript; charset=utf-8'],
+      ['site-theme.css', 'text/css; charset=utf-8'],
+      ['site-theme.js', 'application/javascript; charset=utf-8'],
+      ['site-share.js', 'application/javascript; charset=utf-8'],
+      ['site-icons.svg', 'image/svg+xml'],
       ['share-app.js', 'application/javascript; charset=utf-8'],
       ['share-crypto.js', 'application/javascript; charset=utf-8'],
       ['sha256-stream.js', 'application/javascript; charset=utf-8'],
@@ -957,7 +961,7 @@ await runTest('10. Custom PIN Gate enforces auth cookie, rate limit (429 after 5
     assert.equal(pageRes.headers['referrer-policy'], 'no-referrer');
     assert.equal(pageRes.headers['x-content-type-options'], 'nosniff');
     assert.equal(pageRes.headers['content-security-policy'], expectedCsp);
-    assert.ok(pageRes.body.includes('DOWNDONE'));
+    assert.ok(pageRes.body.includes('DownDone'));
     assert.ok(pageRes.body.includes('/assets/logo.png'));
     assert.ok(pageRes.body.includes('/assets/favicon.png'));
 

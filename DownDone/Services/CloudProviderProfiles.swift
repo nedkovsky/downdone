@@ -144,3 +144,9 @@ enum LegalLinks {
     static let microsoftWorkApps = URL(string: "https://myapps.microsoft.com/")!
     static let googleVerification = URL(string: "https://support.google.com/cloud/answer/13464323")!
 }
+
+enum ProjectLinks {
+    static let website = URL(string: "https://downdone.denbych.com")!
+    static let repository = URL(string: "https://github.com/nedkovsky/downdone")!
+    static let author = URL(string: "https://denbych.com")!
+}

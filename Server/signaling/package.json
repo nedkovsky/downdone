@@ -2,6 +2,7 @@
   "name": "downdone-signaling",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "description": "DownDone zero-dependency WebRTC signaling and one-time session server",
   "engines": {

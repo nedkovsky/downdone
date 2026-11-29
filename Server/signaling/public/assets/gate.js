@@ -8,7 +8,7 @@ if (form && pinInput && submitBtn && errorBox) {
     event.preventDefault();
     const pin = pinInput.value.trim();
     if (!pin) {
-      errorBox.textContent = 'Введите код доступа';
+      errorBox.textContent = 'Enter your access code';
       pinInput.focus();
       return;
     }
@@ -34,16 +34,16 @@ if (form && pinInput && submitBtn && errorBox) {
       }
 
       if (res.status === 429) {
-        errorBox.textContent = 'Слишком много попыток. Повторите позже.';
+        errorBox.textContent = 'Too many attempts. Please try again later.';
       } else if (res.status === 401) {
-        errorBox.textContent = 'Неверный код';
+        errorBox.textContent = 'Incorrect access code';
         pinInput.value = '';
         pinInput.focus();
       } else {
-        errorBox.textContent = 'Ошибка авторизации. Попробуйте позже.';
+        errorBox.textContent = 'Sign-in failed. Please try again later.';
       }
     } catch {
-      errorBox.textContent = 'Ошибка соединения. Попробуйте ещё раз.';
+      errorBox.textContent = 'Connection failed. Please try again.';
     } finally {
       submitBtn.disabled = false;
     }

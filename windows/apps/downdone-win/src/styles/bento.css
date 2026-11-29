@@ -12,3 +12,9 @@
 .provider-icon { display:inline-block; flex-shrink:0; object-fit:contain; vertical-align:middle; }
 svg.provider-icon { color:var(--muted); }
 .provider-heading { display:flex; align-items:center; gap:12px; }
+.app-footer { margin-top:20px; padding:20px 8px 8px; border-top:1px solid var(--line); text-align:center; font-size:12px; }
+.app-footer nav { display:flex; justify-content:center; flex-wrap:wrap; gap:18px; }
+.app-footer p { margin:10px 0 0; font-size:11px; }
+.app-footer a { color:var(--muted); text-decoration:none; text-underline-offset:3px; }
+.app-footer a:hover { color:var(--ink); text-decoration:underline; }
+.app-footer a:focus-visible { outline:2px solid var(--accent); outline-offset:4px; border-radius:2px; }

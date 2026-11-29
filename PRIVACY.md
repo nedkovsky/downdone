@@ -1,8 +1,8 @@
 # DownDone Privacy Policy
 
-Last updated: 28 November 2026
+Last updated: 29 November 2026
 
-DownDone is an independent desktop application maintained by denbych. The developer is responsible for how DownDone accesses and handles user data. This policy covers the macOS and Windows apps, the DownDone website, and the optional internet sharing service. Features differ between platforms. Contact: [hey@denbych.com](mailto:hey@denbych.com).
+DownDone is an independent desktop application maintained by denbych. The developer is responsible for how DownDone accesses and handles user data. This policy covers the macOS and Windows apps, the DownDone website, and the optional internet sharing service. Features differ between platforms. Project contact: [GitHub Issues](https://github.com/nedkovsky/downdone/issues).
 
 ## Cloud storage
 
@@ -26,15 +26,15 @@ Local network sharing advertises a device name and connection information to nea
 
 Optional internet sharing uses a DownDone signaling server to establish a direct encrypted connection. The server processes IP addresses, connection times, session identifiers, authentication proofs and connection negotiation messages, including network addresses. It keeps session state in memory with expiration and cleanup. File contents and the link's fragment secret are not uploaded to that server. Peers and STUN servers can learn network addresses; no TURN relay is used. Receiving browsers may retain partial transfers in site storage for resuming until that storage is cleared.
 
-The website and hosting infrastructure process normal request data, including IP addresses, requested paths, times and errors, for delivery, abuse prevention and troubleshooting. Server logs may retain this information according to the hosting configuration and log rotation. An optional site access gate uses an authentication cookie lasting up to 30 days; it is not an advertising cookie. The site does not use advertising trackers or analytics cookies.
+The website and hosting infrastructure process normal request data, including IP addresses, requested paths, times and errors, for delivery, abuse prevention and troubleshooting. Server logs may retain this information according to the hosting configuration and log rotation. The public website does not require an access code. The site stores your chosen appearance (system, light or dark) in your browser. The site does not use advertising trackers or analytics cookies.
 
 BitTorrent downloads connect to peers and trackers, which can see your IP address and information about the torrent you participate in. Direct and media downloads contact the source website and relevant media services.
 
-## Updates, third parties and support
+## Updates, third parties and feedback
 
 Update checks, app downloads and component installation contact the configured update host, GitHub and/or the relevant component publisher. Those services receive normal network request information. Cloud providers, source websites, peers and infrastructure services process data under their own policies. DownDone has no advertising, usage analytics or automatic crash-reporting service.
 
-If you contact the developer, the message, attachments and contact details you provide are used to answer and resolve your request and may be retained as correspondence. Do not send passwords, tokens or private files in public issue reports.
+If you post an issue or comment on GitHub, its content, attachments, and your GitHub profile information are visible according to GitHub's settings and policies. The maintainer may use that information to understand the issue. Do not post passwords, tokens, private files, or other personal data in public reports. Posting is voluntary and does not guarantee a response.
 
 ## Use and sharing of Google data
 
@@ -49,7 +49,7 @@ You can stop transfers, remove app-managed connections, clear download history, 
 - [Microsoft personal account permissions](https://account.live.com/consent/Manage)
 - [Microsoft work or school apps](https://myapps.microsoft.com/)
 
-Revoke access at the provider to invalidate an authorization, including any retained copies of its credentials. Clear the site's storage in your browser to remove browser transfer data and gate cookies. Contact [hey@denbych.com](mailto:hey@denbych.com) about privacy questions, support correspondence, or requests relating to server data; identifying the relevant service and approximate time helps locate records. The developer cannot erase copies held by other peers or independent providers. Rights to access, correct, delete or object to processing may apply under your local law.
+Revoke access at the provider to invalidate an authorization, including any retained copies of its credentials. Clear the site's storage in your browser to remove browser transfer data and gate cookies. Privacy questions or requests relating to server data can be raised through [GitHub Issues](https://github.com/nedkovsky/downdone/issues); start with a general description and do not publish personal identifiers or private data. The developer cannot erase copies held by other peers or independent providers. Rights to access, correct, delete or object to processing may apply under your local law.
 
 ## Changes
 

@@ -33,6 +33,7 @@ struct ConnectionsView: View {
                 if let migrationWarning = accountManager.keychainMigrationWarning {
                     migrationWarningCard(migrationWarning)
                 }
+                projectFooter
             }
             .frame(maxWidth: 860, alignment: .leading)
             .padding(isCompact ? 16 : 24)
@@ -68,6 +69,25 @@ struct ConnectionsView: View {
                 await viewModel.checkAll(accounts: accounts, using: accountManager)
             }
         }
+    }
+
+    private var projectFooter: some View {
+        VStack(spacing: 10) {
+            Divider()
+                .padding(.bottom, 6)
+            HStack(spacing: 18) {
+                Link(L10n.t("Website"), destination: ProjectLinks.website)
+                Link("GitHub", destination: ProjectLinks.repository)
+            }
+            Link(L10n.f("Made by %@", "denbych"), destination: ProjectLinks.author)
+                .font(.caption2)
+        }
+        .font(.caption)
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
     }
 
     private var privacyCard: some View {

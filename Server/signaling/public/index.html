@@ -1,101 +1,90 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <meta name="referrer" content="no-referrer">
-  <title>DOWNDONE — Загрузки и прямая передача файлов</title>
+  <meta name="description" content="DownDone: download from links and cloud storage, save videos and torrents, and transfer files directly. For macOS and Windows.">
+  <title>DownDone — Downloads and direct file transfers</title>
   <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/site-theme.css">
   <link rel="stylesheet" href="/assets/landing.css">
+  <script src="/assets/site-theme.js"></script>
 </head>
 <body>
   <main class="page">
-    <header class="hero">
-      <div class="brand">
-        <div class="brand-row">
-          <img class="brand-logo" src="/assets/logo.png" alt="" width="96" height="96">
-          <h1 class="brand-title">DOWNDONE</h1>
-        </div>
-        <p class="brand-tagline">Менеджер загрузок, облачные хранилища и прямая передача файлов между компьютерами.</p>
-      </div>
-
-      <div class="download-row">
-        <a href="/download/DownDone-1.0-arm64.dmg" class="btn btn-primary" download>
-          СКАЧАТЬ ДЛЯ MACOS
-        </a>
-      </div>
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="DownDone — Home"><img src="/assets/logo.png" width="30" height="30" alt=""><span>DownDone</span></a>
+      <div class="header-actions"><a class="header-link" href="https://github.com/nedkovsky/downdone">GitHub ↗</a><div class="theme-control" role="group" aria-label="Appearance"><button type="button" data-set-theme="system" aria-pressed="true" aria-label="System theme" title="System theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#auto"></use></svg></button><button type="button" data-set-theme="light" aria-pressed="false" aria-label="Light theme" title="Light theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#sun"></use></svg></button><button type="button" data-set-theme="dark" aria-pressed="false" aria-label="Dark theme" title="Dark theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#moon"></use></svg></button></div></div>
     </header>
 
-    <section class="grid-features" aria-label="Возможности">
-      <article class="card feature">
-        <h2>ЗАГРУЗКИ БЕЗ ОБРЫВОВ</h2>
-        <p>Заменяет встроенный загрузчик браузера: скачивает большие файлы из любого источника с паузой, докачкой и проверкой целостности.</p>
-      </article>
-      <article class="card feature">
-        <h2>ОБЛАЧНЫЕ ХРАНИЛИЩА</h2>
-        <p class="provider-list">
-          <span><img src="/assets/provider-google-drive.png" width="20" height="20" alt="">Google Drive™</span>
-          <span><img src="/assets/provider-dropbox.png" width="20" height="20" alt="">Dropbox</span>
-          <span><img src="/assets/provider-cloud.svg" width="20" height="20" alt="">OneDrive</span>
-          <span><img src="/assets/provider-yandex-disk.png" width="20" height="20" alt="">Яндекс Диск</span>
-        </p>
-        <p>Просматривайте папки и скачивайте файлы прямо из одного окна. Интеграция с Яндекс Диском использует технологию Яндекса.</p>
-      </article>
-      <article class="card feature">
-        <h2>ПРЯМАЯ ПЕРЕДАЧА P2P</h2>
-        <p>Делитесь файлами и папками со своего компьютера на другой напрямую по технологии P2P — без загрузки на сторонние серверы.</p>
-      </article>
+    <div class="hero-grid">
+      <section class="card intro" aria-labelledby="intro-title">
+        <p class="eyebrow"><a class="source-badge" href="https://github.com/nedkovsky/downdone"><span class="status-dot"></span>Free &amp; open source</a><span>macOS · Windows</span></p>
+        <h1 id="intro-title">Download files.<br>Send them directly.</h1>
+        <p class="intro-copy">Links, cloud storage, videos and torrents in one app. Keep downloads in a queue, revisit your history and send files between computers.</p>
+      </section>
+      <div class="download-stack">
+      <section class="card download-card" aria-labelledby="download-title">
+        <h2 id="download-title">Get DownDone</h2>
+        <a class="button button-primary" href="/download/DownDone-1.0-arm64.dmg" download><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg>Download for macOS</a>
+        <p class="download-note">macOS 15+ · Apple Silicon · DMG</p>
+        <a class="button button-secondary" href="https://github.com/nedkovsky/downdone">View on GitHub<svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#arrow"></use></svg></a>
+        <p class="windows-note"><strong>Also available for Windows.</strong><br>See the repository for features and setup.</p>
+      </section>
+    <aside class="card support-note" aria-labelledby="support-title">
+      <div><h2 id="support-title">Enjoying DownDone?</h2><p>If the app has been useful, you can leave a small thank-you.</p></div>
+      <a class="button button-secondary support-button" href="https://ko-fi.com/denbych" target="_blank" rel="noopener noreferrer">Say thanks on Ko-fi<svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#arrow"></use></svg></a>
+    </aside>
+      </div>
+    </div>
+
+    <figure class="app-preview" role="img" aria-label="DownDone interface preview with three active downloads, connected cloud storage and completed downloads">
+      <div class="preview-titlebar"><span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>DownDone</div>
+      <div class="preview-workspace" aria-hidden="true">
+        <div class="preview-left">
+          <div class="preview-actions"><div class="card preview-tile"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#link"></use></svg><div><strong>Download</strong><small>From a link</small></div></div><div class="card preview-tile"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#torrent"></use></svg><div><strong>P2P</strong><small>.torrent</small></div></div></div>
+          <div class="card preview-downloads"><h2 class="preview-heading">Active <span>3 downloads</span></h2><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Nature footage.mp4</strong><span>62%</span></div><progress value="62" max="100"></progress><small>310 MB of 500 MB · 8.4 MB/s</small></div></div><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Design assets.zip</strong><span>38%</span></div><progress value="38" max="100"></progress><small>91 MB of 240 MB · 5.2 MB/s</small></div></div><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Project notes.pdf</strong><span>12%</span></div><progress value="12" max="100"></progress><small>2.4 MB of 20 MB · 1.1 MB/s</small></div></div></div>
+        </div>
+        <div class="preview-right">
+          <div class="card preview-storages"><h2 class="preview-heading">Cloud storage <span>2</span></h2><div class="storage-pills"><span><i class="status-dot"></i>Dropbox</span><span><i class="status-dot"></i>OneDrive</span></div></div>
+          <div class="card preview-share"><h2 class="preview-heading">Send files</h2><div class="drop-area"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#share"></use></svg>Directly to another device</div></div>
+          <div class="card preview-completed"><h2 class="preview-heading">Completed <span>History</span></h2><div class="completed-file"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#check"></use></svg><div><strong>Spring photos.zip</strong><small>128 MB · Today</small></div></div><div class="completed-file"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#check"></use></svg><div><strong>Product guide.pdf</strong><small>6.4 MB · Today</small></div></div></div>
+        </div>
+      </div>
+    </figure>
+    <p class="preview-caption">Illustrative interface and sample downloads. Features vary by platform.</p>
+
+    <section aria-labelledby="features-title"><h2 class="section-title" id="features-title">Everything for downloads and transfers</h2><div class="feature-grid"><article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#link"></use></svg><h3>Download from a link</h3><p>Paste a direct or supported public link and choose where to save your file.</p><span class="platform">macOS</span></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#cloud"></use></svg><h3>Browse your cloud storage</h3><p>Connect your accounts, browse folders and download individual files or entire directories.</p><span class="platform">macOS · Windows</span></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#video"></use></svg><h3>Save video and audio</h3><p>Choose the quality and format, extract an audio track or save a supported playlist.</p><span class="platform">macOS</span></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#torrent"></use></svg><h3>Download torrents</h3><p>Open magnet links and .torrent files. Select just the files you need, all within DownDone.</p><span class="platform">macOS</span></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#devices"></use></svg><h3>Send to a nearby computer</h3><p>Send files and folders between Mac and Windows on the same network, directly and with encryption.</p><span class="platform">macOS · Windows</span></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#share"></use></svg><h3>Share a one-time link</h3><p>Recipients download in their browser. Only the sender needs DownDone; keep it open while the transfer runs.</p><span class="platform">macOS</span></article>
+</div></section>
+    <section class="card clouds" aria-labelledby="clouds-title"><h2 id="clouds-title">Your cloud storage. One window.</h2><div class="provider-list"><span><img src="/assets/provider-google-drive.png" width="24" height="24" alt="">Google Drive™</span><span><img src="/assets/provider-dropbox.png" width="24" height="24" alt="">Dropbox</span><span><img src="/assets/provider-cloud.svg" width="24" height="24" alt="">OneDrive</span><span><img src="/assets/provider-yandex-disk.png" width="24" height="24" alt="">Yandex Disk</span></div><p>Google Drive requires your own OAuth client. Connect Dropbox and OneDrive through your browser, and Yandex Disk with an OAuth token. The Yandex Disk integration uses Yandex technology.</p></section>
+
+    <section class="faq" aria-label="Installation and security">
+      <details class="card"><summary>How do I install it on Mac?</summary><div class="answer"><ol><li>Download and open the DMG.</li><li>Drag DownDone into Applications.</li><li>Launch the app. If macOS asks you to confirm the first launch, use Open in the app’s context menu or allow it in Privacy &amp; Security.</li></ol><p>Download engines are included in the macOS build. No Homebrew or Python installation is needed.</p></div></details>
+      <details class="card"><summary>What about security and privacy?</summary><div class="answer"><ul><li>Credentials use macOS Keychain or Windows Credential Manager. Download engines may access them through private temporary configuration files while running.</li><li>Direct transfers are encrypted. The signaling server helps devices connect and does not receive file contents.</li><li>macOS components are verified with SHA-256 checksums, and app updates with a digital signature.</li></ul><p>Internet transfers require a direct connection between devices, which some networks may block. Read more in the <a href="/privacy">Privacy Policy</a>.</p></div></details>
+      <details class="card"><summary>What is available on Windows?</summary><div class="answer"><p>Browse cloud storage, download files, manage your queue and history, and send encrypted files on your local network. Direct links, media, torrents and one-time internet links are currently available on macOS.</p></div></details>
     </section>
-
-    <details class="card tech-details">
-      <summary class="tech-summary">
-        <span>КАК УСТАНОВИТЬ</span>
-        <span class="tech-chevron" aria-hidden="true">+</span>
-      </summary>
-      <div class="tech-body">
-        <div class="tech-block">
-          <h3>MACOS</h3>
-          <p>При первом запуске macOS может показать предупреждение безопасности:</p>
-          <ol class="steps">
-            <li>Перетащите <strong>DownDone.app</strong> в папку <strong>Программы (Applications)</strong>.</li>
-            <li>Нажмите на приложение <strong>правой кнопкой мыши → Открыть</strong> и подтвердите запуск.</li>
-            <li>Если кнопки «Открыть» нет: откройте <strong>Системные настройки → Конфиденциальность и безопасность</strong> и нажмите <strong>«Всё равно открыть»</strong>.</li>
-          </ol>
-        </div>
+    <section class="site-share" aria-label="Share DownDone">
+      <div class="share-bar">
+        <span class="share-label">Share</span>
+        <button type="button" id="copy-site-link"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#copy"></use></svg><span>Copy link</span></button>
+        <a href="https://x.com/intent/tweet?url=https%3A%2F%2Fdowndone.denbych.com%2F&amp;text=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on X">X</a>
+        <a href="https://www.reddit.com/submit?url=https%3A%2F%2Fdowndone.denbych.com%2F&amp;title=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on Reddit">Reddit</a>
+        <a href="https://bsky.app/intent/compose?text=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers%20https%3A%2F%2Fdowndone.denbych.com%2F" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on Bluesky">Bluesky</a>
+        <a href="https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fdowndone.denbych.com%2F" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on LinkedIn">LinkedIn</a>
       </div>
-    </details>
-
-    <details class="card tech-details">
-      <summary class="tech-summary">
-        <span>ТЕХНОЛОГИИ И БЕЗОПАСНОСТЬ</span>
-        <span class="tech-chevron" aria-hidden="true">+</span>
-      </summary>
-      <div class="tech-body">
-        <div class="tech-block">
-          <h3>КАК ЭТО РАБОТАЕТ</h3>
-          <p>DownDone объединяет проверенные open-source движки, встроенные прямо внутрь приложения: <strong>rclone</strong> для облачных хранилищ, <strong>aria2</strong> для многопоточных HTTP-загрузок и BitTorrent, <strong>yt-dlp</strong> и <strong>FFmpeg</strong> для видео и аудио, а также <strong>libdatachannel</strong> (WebRTC DataChannel) для прямой передачи файлов.</p>
-        </div>
-        <div class="tech-block">
-          <h3>ПОЧЕМУ ЭТО БЕЗОПАСНО</h3>
-          <ul class="tech-list">
-            <li><strong>Файлы не хранятся на сервере</strong> — при P2P-передаче данные идут напрямую между компьютерами и шифруются сквозным E2E-шифрованием (ECDH P-256 + AES-256-GCM). Одноразовая ссылка сгорает сразу после скачивания.</li>
-            <li><strong>Токены защищены системой</strong> — доступы к облакам хранятся в системной связке ключей macOS Keychain, а не в текстовых файлах.</li>
-            <li><strong>Контроль целостности и приватность</strong> — встроенные компоненты проверяются по SHA-256 перед запуском; приложение не собирает телеметрию, аналитику и не содержит рекламы.</li>
-          </ul>
-        </div>
-        <div class="tech-block">
-          <h3>ОТКРЫТЫЕ КОМПОНЕНТЫ И ЛИЦЕНЗИИ</h3>
-          <p>Все встроенные движки используются как официальные open-source инструменты в соответствии с их лицензиями: rclone (BSD-3), aria2 (GPL-2.0+), yt-dlp (Unlicense / GPLv3+), FFmpeg/FFprobe (GPLv3), QuickJS-NG (MIT), libdatachannel (MPL-2.0) и OpenSSL (Apache-2.0).</p>
-        </div>
-      </div>
-    </details>
-
-    <footer class="footer">
-      <p><a href="/privacy">Политика конфиденциальности</a> · <a href="/trademarks">Названия сторонних сервисов</a></p>
-      <p>V1.0</p>
-    </footer>
+      <p id="site-share-status" class="sr-only" role="status"></p>
+      <div id="site-share-fallback" class="share-fallback" hidden><label for="site-share-url">Copy this link:</label><input id="site-share-url" type="url" value="https://downdone.denbych.com/" readonly></div>
+    </section>
+    <footer class="site-footer"><a href="https://denbych.com" target="_blank" rel="noopener noreferrer">Made by denbych ↗</a><nav aria-label="Project information"><a href="https://github.com/nedkovsky/downdone">GitHub</a><a href="/privacy">Privacy</a><a href="/trademarks">Third-party notices</a></nav></footer>
   </main>
+  <script src="/assets/site-share.js" defer></script>
 </body>
 </html>

@@ -15,6 +15,10 @@ const PUBLIC_DIR = path.resolve(MODULE_DIR, '..', 'public');
 const ALLOWED_ASSETS = new Map([
   ['share.css', 'text/css; charset=utf-8'],
   ['landing.css', 'text/css; charset=utf-8'],
+  ['site-theme.css', 'text/css; charset=utf-8'],
+  ['site-theme.js', 'application/javascript; charset=utf-8'],
+  ['site-share.js', 'application/javascript; charset=utf-8'],
+  ['site-icons.svg', 'image/svg+xml'],
   ['legal.css', 'text/css; charset=utf-8'],
   ['provider-google-drive.png', 'image/png'],
   ['provider-dropbox.png', 'image/png'],
@@ -99,7 +103,7 @@ function loadStaticAssets(publicDir) {
   const indexHtml = fs.readFileSync(path.join(publicDir, 'index.html'));
   const shareHtml = fs.readFileSync(path.join(publicDir, 'share.html'));
   const gateHtml = fs.readFileSync(path.join(publicDir, 'gate.html'));
-  const legalPages = new Map(['privacy', 'trademarks'].map((name) => [
+  const legalPages = new Map(['privacy', 'trademarks', 'branding'].map((name) => [
     `/${name}`, fs.readFileSync(path.join(publicDir, `${name}.html`)),
   ]));
   const assets = new Map();

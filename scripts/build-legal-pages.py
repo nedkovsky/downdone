@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCUMENTS = {"privacy": "PRIVACY.md", "trademarks": "TRADEMARKS.md"}
+DOCUMENTS = {"privacy": "PRIVACY.md", "trademarks": "TRADEMARKS.md", "branding": "BRANDING.md"}
 
 
 def inline(text):
@@ -17,7 +17,9 @@ def inline(text):
         label, target = match.groups()
         if target == "Vendor/LICENSES/":
             target = "https://github.com/nedkovsky/downdone/tree/main/Vendor/LICENSES"
-        if not target.startswith(("https://", "mailto:")):
+        elif target in DOCUMENTS.values():
+            target = "/" + next(slug for slug, filename in DOCUMENTS.items() if filename == target)
+        if not target.startswith(("https://", "mailto:", "/")):
             raise ValueError(f"Unsupported legal link: {target}")
         return f'<a href="{target}">{label}</a>'
 
@@ -51,9 +53,12 @@ def main():
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark light">
   <title>{title}</title>
   <link rel="icon" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/site-theme.css">
   <link rel="stylesheet" href="/assets/legal.css">
+  <script src="/assets/site-theme.js"></script>
 </head>
 <body>
 <main>

@@ -236,6 +236,9 @@ fi
 rm -rf "$APP/Contents/Resources/LICENSES"
 mkdir -p "$APP/Contents/Resources"
 cp -R "$REPO_ROOT/Vendor/LICENSES" "$APP/Contents/Resources/LICENSES"
+for project_notice in LICENSE-MIT LICENSE-APACHE NOTICE BRANDING.md TRADEMARKS.md; do
+    cp "$REPO_ROOT/$project_notice" "$APP/Contents/Resources/LICENSES/$project_notice"
+done
 if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 echo "  $APP/Contents/Helpers/rclone"
 echo "  $APP/Contents/Helpers/aria2c"
@@ -255,6 +258,11 @@ say "6/7. Проверка bundle"
 [[ -f "$APP/Contents/Frameworks/OpenSSL.framework/Versions/A/OpenSSL" ]] || die "Встроенный OpenSSL.framework отсутствует в bundle"
 [[ -f "$APP/Contents/Resources/AppIcon.icns" ]] || die "Иконка приложения AppIcon.icns отсутствует в bundle"
 for license_file in \
+    LICENSE-MIT \
+    LICENSE-APACHE \
+    NOTICE \
+    BRANDING.md \
+    TRADEMARKS.md \
     THIRD-PARTY-NOTICES.txt \
     aria2-COPYING.GPL \
     ffmpeg-COPYING.GPLv3 \

@@ -1,24 +1,56 @@
 # DownDone
 
+![Platforms: macOS and Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-526475?style=flat-square)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-3a7d44?style=flat-square)](#license-and-credits)
+
 ![DownDone home screen](assets/home-screen.jpg)
 
 A desktop app for downloads, cloud storage, and direct file sharing — available for **macOS and Windows**.
 
 [Downloads and release notes](https://github.com/nedkovsky/downdone/releases)
 
-## What you can do
+## Features
 
-| Task | How DownDone helps | Available on |
-|---|---|---|
-| Download from cloud storage | Browse connected accounts and download selected files or whole folders. | macOS, Windows |
-| Manage downloads | Follow progress in one queue, retry failed downloads, and revisit completed downloads in history. | macOS, Windows |
-| Send files to a nearby computer | Transfer files and folders directly between Macs and Windows PCs on the same network, with encryption. | macOS, Windows |
-| Download a file by link | Paste an HTTP/HTTPS link and save the file to your computer. Supported public cloud links also work without connecting an account. | macOS |
-| Save video or audio | Choose video quality and format, save an audio track, or download a supported playlist. | macOS |
-| Download torrents | Open a magnet link or `.torrent` file and choose which files to download. | macOS |
-| Share through a link | Create a one-time link so someone can receive your files in their browser without installing DownDone. Keep the sending app open during the transfer. | macOS |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>📥 Download by link</h3>
+      <p>Paste an HTTP/HTTPS link and save the file. Supported public cloud links also work without connecting an account.</p>
+      <sub>macOS</sub>
+    </td>
+    <td width="50%" valign="top">
+      <h3>☁️ Browse your clouds</h3>
+      <p>Open your connected storage, browse folders, and choose files or whole folders to download.</p>
+      <sub>macOS · Windows</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🎬 Save video &amp; audio</h3>
+      <p>Choose video quality and format, save an audio track, or download a supported playlist.</p>
+      <sub>macOS</sub>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🧲 Choose your torrent files</h3>
+      <p>Open a magnet link or a .torrent file and select the files you want, without a separate torrent client.</p>
+      <sub>macOS</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>💻 Send to nearby devices</h3>
+      <p>Send files and folders directly between Macs and Windows PCs on the same network, with encryption.</p>
+      <sub>macOS · Windows</sub>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🔗 Share with a browser</h3>
+      <p>Create a one-time link. The recipient downloads in their browser without installing DownDone; keep the sending app open during the transfer.</p>
+      <sub>macOS</sub>
+    </td>
+  </tr>
+</table>
 
-Pause and resume are available where the download engine and source support them.
+Follow progress in one queue, retry failed downloads, and revisit completed downloads in history. Pause and resume are available where the download engine and source support them.
 
 ## Getting started
 
@@ -34,6 +66,8 @@ The macOS app includes its download engines; Homebrew and Python setup are not r
 - Bundled macOS components are checked against pinned SHA-256 hashes, and macOS app updates require verified digital signatures.
 
 Internet sharing requires a direct peer connection; restrictive networks can prevent it.
+
+Read the [Security Policy](SECURITY.md) for credential handling and transfer security.
 
 <details>
 <summary>Build from source</summary>
@@ -57,4 +91,10 @@ Windows builds use Rust and Tauri.
 
 Google Drive requires your own OAuth client; Dropbox and OneDrive authorize through rclone's OAuth clients in your browser, and Yandex Disk uses an OAuth token. The Yandex Disk integration uses Yandex technology.
 
-[Privacy Policy](PRIVACY.md) · [Third-party names and trademarks](TRADEMARKS.md) · [Component licenses](Vendor/LICENSES/).
+## License and credits
+
+DownDone's original source code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Copyright © 2026 denbych and the DownDone contributors. See [NOTICE](NOTICE).
+
+Bundled components and provider icons keep their own licenses and brand terms. The DownDone name and original logos are covered separately by the [branding policy](BRANDING.md).
+
+[Security Policy](SECURITY.md) · [Privacy Policy](PRIVACY.md) · [Third-party names and trademarks](TRADEMARKS.md) · [Component licenses](Vendor/LICENSES/).
