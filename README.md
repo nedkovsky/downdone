@@ -63,7 +63,7 @@ The macOS app includes its download engines; Homebrew and Python setup are not r
 
 - Cloud credentials use system storage: **macOS Keychain** or **Windows Credential Manager**.
 - Direct file transfers are encrypted between devices. One-time internet sharing does not upload file contents to the signaling server.
-- Bundled macOS components are checked against pinned SHA-256 hashes, and App updates on macOS and Windows require verified digital signatures.
+- Bundled macOS components are checked against pinned SHA-256 hashes, and app updates on macOS and Windows require verified digital signatures.
 
 Internet sharing requires a direct peer connection; restrictive networks can prevent it.
 
