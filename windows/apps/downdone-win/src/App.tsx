@@ -22,7 +22,7 @@ import { SettingsView } from './views/SettingsView';
 import { createTranslator, resolveLanguage } from './i18n/translations';
 import { P2pReceiverSession, P2pSenderSession } from './p2p/session';
 import type { P2pSessionSnapshot } from './p2p/session';
-import { DEFAULT_TORRENT_SETTINGS } from './types/ipc';
+import { DEFAULT_SETTINGS, DEFAULT_TORRENT_SETTINGS } from './types/ipc';
 import type {
   AccountDto,
   AppSettings,
@@ -34,20 +34,8 @@ import type {
 } from './types/ipc';
 
 const defaults: AppSettings = {
-  themePreference: 'system',
-  language: 'system',
-  defaultDownloadDir: null,
-  maxConcurrentDownloads: 3,
-  overwriteBehavior: 'ask',
-  preventSleep: false,
-  automaticallyCheckForUpdates: true,
-  lanReceivingEnabled: false,
-  lanDeviceId: null,
-  lanDeviceName: null,
+  ...DEFAULT_SETTINGS,
   torrentSettings: { ...DEFAULT_TORRENT_SETTINGS },
-  torrentNoticeAccepted: false,
-  torrentAssociationPromptDismissed: false,
-  customComponentPaths: {},
 };
 
 function normalizeSettings(raw: AppSettings): AppSettings {
@@ -104,6 +92,8 @@ export default function App() {
   const [modal, setModal] = useState<AppModal>(null);
   const [showTorrentAssocPrompt, setShowTorrentAssocPrompt] = useState(false);
   const [registeringTorrentAssoc, setRegisteringTorrentAssoc] = useState(false);
+  const [showClosePrompt, setShowClosePrompt] = useState(false);
+  const [rememberCloseChoice, setRememberCloseChoice] = useState(false);
   const assocCheckedRef = useRef(false);
   const languageRef = useRef(settings.language);
   languageRef.current = settings.language;
@@ -296,6 +286,33 @@ export default function App() {
       unlisten?.();
     };
   }, [notify]);
+
+  // Window close confirmation prompt (when closeBehavior === 'ask')
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void api
+      .onCloseRequested(() => {
+        setRememberCloseChoice(false);
+        setShowClosePrompt(true);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Synchronize native system tray menu labels with the active language
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    const translate = createTranslator(settings.language);
+    void api.updateTrayLabels(translate('trayOpen'), translate('trayQuit')).catch(() => {});
+  }, [settingsLoaded, settings.language]);
 
   // CLI startup open-target routing (.torrent file or downdone:// P2P link)
   useEffect(() => {
@@ -843,6 +860,65 @@ export default function App() {
             setConflict(null);
           }}
         />
+      )}
+
+      {showClosePrompt && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setShowClosePrompt(false);
+          }}
+        >
+          <div className="modal" role="dialog" aria-modal="true" aria-label={t('closePromptTitle')}>
+            <h2>{t('closePromptTitle')}</h2>
+            <p className="modal-copy">{t('closePromptBody')}</p>
+            <label className="inline-check" style={{ marginTop: 12 }}>
+              <input
+                type="checkbox"
+                checked={rememberCloseChoice}
+                onChange={(e) => setRememberCloseChoice(e.target.checked)}
+              />
+              <span>{t('closePromptRemember')}</span>
+            </label>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setShowClosePrompt(false)}>
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={() => {
+                  const shouldRemember = rememberCloseChoice;
+                  setShowClosePrompt(false);
+                  void (async () => {
+                    if (shouldRemember) {
+                      await update({ ...settings, closeBehavior: 'quit' });
+                    }
+                    await api.quitApp().catch(notify);
+                  })();
+                }}
+              >
+                {t('closePromptQuit')}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  const shouldRemember = rememberCloseChoice;
+                  setShowClosePrompt(false);
+                  void (async () => {
+                    if (shouldRemember) {
+                      await update({ ...settings, closeBehavior: 'minimizeToTray' });
+                    }
+                    await api.hideToTray().catch(notify);
+                  })();
+                }}
+              >
+                {t('closePromptMinimize')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -244,4 +244,16 @@ export const pl: TranslationDict = {
   statusFailed: 'Niepowodzenie',
   statusCancelled: 'Anulowano',
   statusInterrupted: 'Przerwano',
+  // System tray & close prompt
+  closePromptTitle: 'Zamknąć DownDone?',
+  closePromptBody: 'Pozostawić DownDone w zasobniku systemowym, aby pobieranie i transfery mogły trwać nadal, czy zamknąć całkowicie?',
+  closePromptRemember: 'Zapamiętaj mój wybór',
+  closePromptMinimize: 'Minimalizuj do zasobnika',
+  closePromptQuit: 'Zakończ',
+  trayOpen: 'Otwórz DownDone',
+  trayQuit: 'Zakończ DownDone',
+  closeBehaviorLabel: 'Po zamknięciu okna',
+  closeBehaviorAsk: 'Pytaj za każdym razem',
+  closeBehaviorMinimize: 'Minimalizuj do zasobnika',
+  closeBehaviorQuit: 'Zakończ',
 };

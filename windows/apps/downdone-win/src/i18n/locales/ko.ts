@@ -244,4 +244,16 @@ export const ko: TranslationDict = {
   statusFailed: '실패',
   statusCancelled: '취소됨',
   statusInterrupted: '중단됨',
+  // System tray & close prompt
+  closePromptTitle: 'DownDone을 닫으시겠습니까?',
+  closePromptBody: '다운로드와 전송이 계속되도록 시스템 트레이에서 계속 실행할까요, 아니면 완전히 종료할까요?',
+  closePromptRemember: '내 선택 기억하기',
+  closePromptMinimize: '트레이로 최소화',
+  closePromptQuit: '종료',
+  trayOpen: 'DownDone 열기',
+  trayQuit: 'DownDone 종료',
+  closeBehaviorLabel: '창을 닫을 때',
+  closeBehaviorAsk: '매번 묻기',
+  closeBehaviorMinimize: '트레이로 최소화',
+  closeBehaviorQuit: '종료',
 };

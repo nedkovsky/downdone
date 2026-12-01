@@ -6,8 +6,31 @@ pub mod platform_fallback;
 pub mod settings;
 pub mod state;
 
-use std::sync::Arc;
-use tauri::{Emitter, Manager};
+use std::sync::{atomic::Ordering, Arc};
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager,
+};
+
+pub(crate) fn build_tray_menu(
+    app: &tauri::AppHandle,
+    open_label: &str,
+    quit_label: &str,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let open_item = MenuItem::with_id(app, "tray-open", open_label, true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", quit_label, true, None::<&str>)?;
+    Menu::with_items(app, &[&open_item, &separator, &quit_item])
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
 
 pub fn run() {
     let app = tauri::Builder::default()
@@ -19,6 +42,44 @@ pub fn run() {
             let mut events = state.download_manager.subscribe();
             let handle = app.handle().clone();
             app.manage(state.clone());
+
+            let tray_menu = build_tray_menu(app.handle(), "Open DownDone", "Quit DownDone")?;
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("DownDone")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray-open" => {
+                        show_main_window(app);
+                    }
+                    "tray-quit" => {
+                        if let Some(state) = app.try_state::<Arc<state::AppState>>() {
+                            state.force_quit.store(true, Ordering::SeqCst);
+                            state.shutdown();
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        show_main_window(tray.app_handle());
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
+
             let lan = state.lan_manager.clone();
             let mut lan_events = lan.subscribe();
             let lan_handle = app.handle().clone();
@@ -66,12 +127,42 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                if window.label() == "main" {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if let Some(state) = window.try_state::<Arc<state::AppState>>() {
+                        if state.force_quit.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let behavior = state
+                            .settings
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .close_behavior;
+                        match behavior {
+                            settings::CloseBehavior::MinimizeToTray => {
+                                api.prevent_close();
+                                let _ = window.hide();
+                            }
+                            settings::CloseBehavior::Quit => {
+                                state.force_quit.store(true, Ordering::SeqCst);
+                                state.shutdown();
+                            }
+                            settings::CloseBehavior::Ask => {
+                                api.prevent_close();
+                                let _ = window.emit("app:close-requested", ());
+                            }
+                        }
+                    }
+                }
+                tauri::WindowEvent::Destroyed => {
                     if let Some(state) = window.try_state::<Arc<state::AppState>>() {
                         state.shutdown();
                     }
                 }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -162,16 +253,29 @@ pub fn run() {
             commands::take_pending_open_target,
             commands::get_torrent_association_status,
             commands::register_torrent_association,
-            commands::check_ytdlp_update
+            commands::check_ytdlp_update,
+            commands::hide_to_tray,
+            commands::quit_app,
+            commands::update_tray_labels
         ])
         .build(tauri::generate_context!())
         .expect("error while building DownDone");
-    app.run(|app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { code, api, .. } => {
+            if code.is_none() {
+                if let Some(state) = app_handle.try_state::<Arc<state::AppState>>() {
+                    if !state.force_quit.load(Ordering::SeqCst) {
+                        api.prevent_exit();
+                    }
+                }
+            }
+        }
+        tauri::RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<Arc<state::AppState>>() {
                 state.shutdown();
             }
         }
+        _ => {}
     });
 }
 

@@ -244,4 +244,16 @@ export const tr: TranslationDict = {
   statusFailed: 'Başarısız',
   statusCancelled: 'İptal edildi',
   statusInterrupted: 'Kesintiye uğradı',
+  // System tray & close prompt
+  closePromptTitle: 'DownDone kapatılsın mı?',
+  closePromptBody: 'İndirmelerin ve aktarımların devam etmesi için DownDone sistem tepsisinde çalışmaya devam etsin mi, yoksa tamamen çıkılsın mı?',
+  closePromptRemember: 'Seçimimi hatırla',
+  closePromptMinimize: 'Sistem tepsisine küçült',
+  closePromptQuit: 'Çıkış',
+  trayOpen: "DownDone'ı Aç",
+  trayQuit: "DownDone'dan Çık",
+  closeBehaviorLabel: 'Pencere kapatıldığında',
+  closeBehaviorAsk: 'Her seferinde sor',
+  closeBehaviorMinimize: 'Sistem tepsisine küçült',
+  closeBehaviorQuit: 'Çıkış',
 };

@@ -242,6 +242,18 @@ export const en = {
   statusFailed: 'Failed',
   statusCancelled: 'Cancelled',
   statusInterrupted: 'Interrupted',
+  // System tray & close prompt
+  closePromptTitle: 'Close DownDone?',
+  closePromptBody: 'Keep DownDone running in the system tray so downloads and transfers can continue, or quit completely?',
+  closePromptRemember: 'Remember my choice',
+  closePromptMinimize: 'Minimize to Tray',
+  closePromptQuit: 'Quit',
+  trayOpen: 'Open DownDone',
+  trayQuit: 'Quit DownDone',
+  closeBehaviorLabel: 'When closing the window',
+  closeBehaviorAsk: 'Ask every time',
+  closeBehaviorMinimize: 'Minimize to tray',
+  closeBehaviorQuit: 'Quit',
 } as const;
 
 export type TranslationKey = keyof typeof en;

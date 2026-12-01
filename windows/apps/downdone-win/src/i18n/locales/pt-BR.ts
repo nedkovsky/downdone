@@ -244,4 +244,16 @@ export const ptBR: TranslationDict = {
   statusFailed: 'Falhou',
   statusCancelled: 'Cancelado',
   statusInterrupted: 'Interrompido',
+  // System tray & close prompt
+  closePromptTitle: 'Fechar o DownDone?',
+  closePromptBody: 'Manter o DownDone em execução na bandeja do sistema para continuar downloads e transferências, ou sair completamente?',
+  closePromptRemember: 'Lembrar minha escolha',
+  closePromptMinimize: 'Minimizar para a bandeja',
+  closePromptQuit: 'Sair',
+  trayOpen: 'Abrir DownDone',
+  trayQuit: 'Sair do DownDone',
+  closeBehaviorLabel: 'Ao fechar a janela',
+  closeBehaviorAsk: 'Perguntar sempre',
+  closeBehaviorMinimize: 'Minimizar para a bandeja',
+  closeBehaviorQuit: 'Sair',
 };

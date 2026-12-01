@@ -244,4 +244,16 @@ export const it: TranslationDict = {
   statusFailed: 'Non riuscito',
   statusCancelled: 'Annullato',
   statusInterrupted: 'Interrotto',
+  // System tray & close prompt
+  closePromptTitle: 'Chiudere DownDone?',
+  closePromptBody: "Mantenere DownDone in esecuzione nell'area di notifica per continuare download e trasferimenti, oppure uscire completamente?",
+  closePromptRemember: 'Ricorda la mia scelta',
+  closePromptMinimize: "Riduci nell'area di notifica",
+  closePromptQuit: 'Esci',
+  trayOpen: 'Apri DownDone',
+  trayQuit: 'Esci da DownDone',
+  closeBehaviorLabel: 'Alla chiusura della finestra',
+  closeBehaviorAsk: 'Chiedi ogni volta',
+  closeBehaviorMinimize: "Riduci nell'area di notifica",
+  closeBehaviorQuit: 'Esci',
 };

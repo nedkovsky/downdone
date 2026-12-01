@@ -31,6 +31,13 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @Published var closeBehavior: CloseBehavior {
+        didSet {
+            closeBehavior.save()
+            AppTrayController.shared?.closeBehavior = closeBehavior
+        }
+    }
+
     @Published private(set) var selectedConnectionID: UUID?
 
     @Published private(set) var rclonePath: String?
@@ -52,6 +59,7 @@ final class AppModel: ObservableObject {
 
     @Published var showingComponentSetupPrompt = false
     @Published var showingTorrentAssociationPrompt = false
+    @Published var showingClosePrompt = false
 
     @Published var rcloneError: String?
     @Published var remotesError: String?
@@ -223,6 +231,7 @@ final class AppModel: ObservableObject {
         self.themePreference = UserDefaults.standard
             .string(forKey: Self.themePreferenceKey)
             .flatMap(AppThemePreference.init(rawValue:)) ?? .system
+        self.closeBehavior = CloseBehavior.load()
 
         let downloads = self.downloads
         lanShareManager.onAccepted = { [weak downloads, weak lanShareManager] id, offer, directory in

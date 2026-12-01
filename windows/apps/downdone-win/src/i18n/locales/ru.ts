@@ -244,4 +244,16 @@ export const ru: TranslationDict = {
   statusFailed: 'Ошибка',
   statusCancelled: 'Отменено',
   statusInterrupted: 'Прервано',
+  // System tray & close prompt
+  closePromptTitle: 'Закрыть DownDone?',
+  closePromptBody: 'Оставить DownDone работать в системном трее, чтобы загрузки и передачи продолжились, или полностью выйти?',
+  closePromptRemember: 'Запомнить мой выбор',
+  closePromptMinimize: 'Свернуть в трей',
+  closePromptQuit: 'Выйти',
+  trayOpen: 'Открыть DownDone',
+  trayQuit: 'Выйти из DownDone',
+  closeBehaviorLabel: 'При закрытии окна',
+  closeBehaviorAsk: 'Спрашивать каждый раз',
+  closeBehaviorMinimize: 'Сворачивать в трей',
+  closeBehaviorQuit: 'Выходить',
 };

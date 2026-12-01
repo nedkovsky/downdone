@@ -104,6 +104,7 @@ export interface OAuthPendingResultDto {
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type Language = LanguageSetting;
 export type OverwriteBehavior = 'ask' | 'skip' | 'replace';
+export type CloseBehavior = 'ask' | 'minimizeToTray' | 'quit';
 
 export interface TorrentSettings {
   maxConcurrentTorrents: number;
@@ -139,6 +140,7 @@ export interface AppSettings {
   defaultDownloadDir: string | null;
   maxConcurrentDownloads: number;
   overwriteBehavior: OverwriteBehavior;
+  closeBehavior: CloseBehavior;
   preventSleep: boolean;
   automaticallyCheckForUpdates: boolean;
   lanReceivingEnabled: boolean;
@@ -149,6 +151,24 @@ export interface AppSettings {
   torrentAssociationPromptDismissed: boolean;
   customComponentPaths: Record<string, string>;
 }
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  themePreference: 'system',
+  language: 'system',
+  defaultDownloadDir: null,
+  maxConcurrentDownloads: 3,
+  overwriteBehavior: 'ask',
+  closeBehavior: 'ask',
+  preventSleep: false,
+  automaticallyCheckForUpdates: true,
+  lanReceivingEnabled: false,
+  lanDeviceId: null,
+  lanDeviceName: null,
+  torrentSettings: { ...DEFAULT_TORRENT_SETTINGS },
+  torrentNoticeAccepted: false,
+  torrentAssociationPromptDismissed: false,
+  customComponentPaths: {},
+};
 
 export interface EnqueueItem {
   remotePath: string;

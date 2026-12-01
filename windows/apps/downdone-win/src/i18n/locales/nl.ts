@@ -244,4 +244,16 @@ export const nl: TranslationDict = {
   statusFailed: 'Mislukt',
   statusCancelled: 'Geannuleerd',
   statusInterrupted: 'Onderbroken',
+  // System tray & close prompt
+  closePromptTitle: 'DownDone sluiten?',
+  closePromptBody: 'DownDone actief houden in het systeemvak zodat downloads en overdrachten kunnen doorgaan, of volledig afsluiten?',
+  closePromptRemember: 'Mijn keuze onthouden',
+  closePromptMinimize: 'Minimaliseren naar systeemvak',
+  closePromptQuit: 'Afsluiten',
+  trayOpen: 'DownDone openen',
+  trayQuit: 'DownDone afsluiten',
+  closeBehaviorLabel: 'Bij het sluiten van het venster',
+  closeBehaviorAsk: 'Elke keer vragen',
+  closeBehaviorMinimize: 'Minimaliseren naar systeemvak',
+  closeBehaviorQuit: 'Afsluiten',
 };

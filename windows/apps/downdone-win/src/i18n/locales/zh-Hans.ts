@@ -244,4 +244,16 @@ export const zhHans: TranslationDict = {
   statusFailed: '失败',
   statusCancelled: '已取消',
   statusInterrupted: '已中断',
+  // System tray & close prompt
+  closePromptTitle: '关闭 DownDone？',
+  closePromptBody: '让 DownDone 在系统托盘中继续运行以保持下载和传输，还是完全退出？',
+  closePromptRemember: '记住我的选择',
+  closePromptMinimize: '最小化到托盘',
+  closePromptQuit: '退出',
+  trayOpen: '打开 DownDone',
+  trayQuit: '退出 DownDone',
+  closeBehaviorLabel: '关闭窗口时',
+  closeBehaviorAsk: '每次询问',
+  closeBehaviorMinimize: '最小化到托盘',
+  closeBehaviorQuit: '退出',
 };

@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct DownDoneApp: App {
+    @NSApplicationDelegateAdaptor(AppTrayController.self) private var trayController
     @StateObject private var appModel = AppModel()
     @StateObject private var updater = AppUpdater()
     @StateObject private var localization = LocalizationManager.shared

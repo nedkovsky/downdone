@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var hostWindow: NSWindow?
     @State private var savedNormalWidth: CGFloat = 920
     @State private var savedNormalHeight: CGFloat = 600
+    @State private var rememberCloseChoice = false
 
     private static let miniThresholdWidth: CGFloat = 740
     private static let miniTargetWidth: CGFloat = 380
@@ -79,6 +80,13 @@ struct ContentView: View {
         }
         .background(
             BentoWindowAccessor(backgroundColor: palette.canvasNSColor) { window in
+                if let tray = AppTrayController.shared {
+                    let model = appModel
+                    tray.attachWindow(window)
+                    tray.onClosePromptRequested = { [weak model] in
+                        model?.showingClosePrompt = true
+                    }
+                }
                 if hostWindow !== window {
                     DispatchQueue.main.async {
                         hostWindow = window
@@ -86,6 +94,41 @@ struct ContentView: View {
                 }
             }
         )
+        .background(
+            Color.clear
+                .sheet(isPresented: $appModel.showingClosePrompt) {
+                    CloseConfirmationSheet(
+                        rememberChoice: $rememberCloseChoice,
+                        onCancel: {
+                            appModel.showingClosePrompt = false
+                        },
+                        onQuit: {
+                            if rememberCloseChoice {
+                                appModel.closeBehavior = .quit
+                            }
+                            appModel.showingClosePrompt = false
+                            AppTrayController.shared?.quitCompletely()
+                        },
+                        onHideToMenuBar: {
+                            if rememberCloseChoice {
+                                appModel.closeBehavior = .minimizeToTray
+                            }
+                            appModel.showingClosePrompt = false
+                            DispatchQueue.main.async {
+                                AppTrayController.shared?.hideToMenuBar()
+                            }
+                        }
+                    )
+                    .id(localization.effectiveLanguageCode)
+                    .environmentObject(localization)
+                    .environment(\.locale, localization.locale)
+                }
+        )
+        .onChange(of: appModel.showingClosePrompt) { _, isPresented in
+            if isPresented {
+                rememberCloseChoice = false
+            }
+        }
         .ignoresSafeArea(.container, edges: .top)
         .task {
             await appModel.start()
@@ -98,9 +141,13 @@ struct ContentView: View {
             appModel.lanShareManager.setSharingVisible(false)
         }
         .onOpenURL { url in
-            NSApp.activate(ignoringOtherApps: true)
-            hostWindow?.deminiaturize(nil)
-            hostWindow?.makeKeyAndOrderFront(nil)
+            if let tray = AppTrayController.shared {
+                tray.showMainWindow()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                hostWindow?.deminiaturize(nil)
+                hostWindow?.makeKeyAndOrderFront(nil)
+            }
             if P2PShareLink.isShareURL(url) {
                 appModel.openP2PShareLink(url)
             } else if url.isFileURL, url.pathExtension.lowercased() == "torrent" {
@@ -660,6 +707,57 @@ private struct ComponentSetupSheet: View {
         .interactiveDismissDisabled(installer.isBusy)
         .onDisappear {
             appModel.scheduleTorrentAssociationPromptIfNeeded()
+        }
+    }
+}
+
+private struct CloseConfirmationSheet: View {
+    @Binding var rememberChoice: Bool
+    let onCancel: () -> Void
+    let onQuit: () -> Void
+    let onHideToMenuBar: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                if let icon = NSApp.applicationIconImage {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 44, height: 44)
+                        .accessibilityHidden(true)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.t("Close DownDone?"))
+                        .font(.headline)
+                    Text(L10n.t("Keep DownDone running in the menu bar so downloads and transfers can continue, or quit completely?"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Toggle(L10n.t("Remember my choice"), isOn: $rememberChoice)
+                .toggleStyle(.checkbox)
+
+            HStack(spacing: 8) {
+                Button(L10n.t("Cancel"), role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                Button(L10n.t("Quit"), role: .destructive, action: onQuit)
+
+                Button(L10n.t("Hide to Menu Bar"), action: onHideToMenuBar)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .onAppear {
+            rememberChoice = false
         }
     }
 }

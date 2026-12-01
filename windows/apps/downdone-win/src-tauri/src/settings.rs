@@ -66,6 +66,15 @@ pub enum OverwriteBehavior {
     Replace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    MinimizeToTray,
+    Quit,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -74,6 +83,8 @@ pub struct AppSettings {
     pub default_download_dir: Option<String>,
     pub max_concurrent_downloads: usize,
     pub overwrite_behavior: OverwriteBehavior,
+    #[serde(default)]
+    pub close_behavior: CloseBehavior,
     pub prevent_sleep: bool,
     pub automatically_check_for_updates: bool,
     pub lan_receiving_enabled: bool,
@@ -97,6 +108,7 @@ impl Default for AppSettings {
             default_download_dir: None,
             max_concurrent_downloads: 1,
             overwrite_behavior: OverwriteBehavior::Ask,
+            close_behavior: CloseBehavior::Ask,
             prevent_sleep: true,
             automatically_check_for_updates: true,
             lan_receiving_enabled: false,
@@ -348,5 +360,34 @@ mod tests {
         let raw = fs::read_to_string(dir.path().join("settings.json")).unwrap();
         assert!(raw.contains("\"torrentAssociationPromptDismissed\": true"));
         assert!(store.load().torrent_association_prompt_dismissed);
+    }
+
+    #[test]
+    fn close_behavior_defaults_to_ask_and_roundtrips_all_variants() {
+        assert_eq!(CloseBehavior::default(), CloseBehavior::Ask);
+        assert_eq!(AppSettings::default().close_behavior, CloseBehavior::Ask);
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), br#"{"language":"en"}"#).unwrap();
+        let store = AppSettingsStore::new(dir.path());
+        let mut settings = store.load();
+        assert_eq!(settings.close_behavior, CloseBehavior::Ask);
+
+        for (variant, expected_json) in [
+            (CloseBehavior::Ask, "\"ask\""),
+            (CloseBehavior::MinimizeToTray, "\"minimizeToTray\""),
+            (CloseBehavior::Quit, "\"quit\""),
+        ] {
+            let serialized = serde_json::to_string(&variant).unwrap();
+            assert_eq!(serialized, expected_json);
+            let deserialized: CloseBehavior = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(deserialized, variant);
+
+            settings.close_behavior = variant;
+            store.save(&settings).unwrap();
+            let raw = fs::read_to_string(dir.path().join("settings.json")).unwrap();
+            assert!(raw.contains(&format!("\"closeBehavior\": {expected_json}")));
+            assert_eq!(store.load().close_behavior, variant);
+        }
     }
 }

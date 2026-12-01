@@ -244,4 +244,16 @@ export const id: TranslationDict = {
   statusFailed: 'Gagal',
   statusCancelled: 'Dibatalkan',
   statusInterrupted: 'Terputus',
+  // System tray & close prompt
+  closePromptTitle: 'Tutup DownDone?',
+  closePromptBody: 'Biarkan DownDone tetap berjalan di baki sistem agar unduhan dan transfer dapat berlanjut, atau keluar sepenuhnya?',
+  closePromptRemember: 'Ingat pilihan saya',
+  closePromptMinimize: 'Perkecil ke Baki Sistem',
+  closePromptQuit: 'Keluar',
+  trayOpen: 'Buka DownDone',
+  trayQuit: 'Keluar dari DownDone',
+  closeBehaviorLabel: 'Saat menutup jendela',
+  closeBehaviorAsk: 'Tanyakan setiap kali',
+  closeBehaviorMinimize: 'Perkecil ke baki sistem',
+  closeBehaviorQuit: 'Keluar',
 };

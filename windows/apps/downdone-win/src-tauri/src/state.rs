@@ -602,6 +602,7 @@ pub struct AppState {
     pub pending_oauth_sessions: Mutex<HashMap<String, PendingOAuthSession>>,
     pub active_oauth_abort: Mutex<Option<tokio::task::AbortHandle>>,
     pub manual_sleep_enabled: Mutex<bool>,
+    pub force_quit: std::sync::atomic::AtomicBool,
     pub clock: Arc<dyn Clock>,
 }
 type PlatformServices = (
@@ -842,6 +843,7 @@ impl AppState {
             pending_oauth_sessions: Mutex::new(HashMap::new()),
             active_oauth_abort: Mutex::new(None),
             manual_sleep_enabled: Mutex::new(false),
+            force_quit: std::sync::atomic::AtomicBool::new(false),
             clock,
         };
         state.refresh_account_name_cache();

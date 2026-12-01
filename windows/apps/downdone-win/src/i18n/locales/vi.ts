@@ -244,4 +244,16 @@ export const vi: TranslationDict = {
   statusFailed: 'Thất bại',
   statusCancelled: 'Đã hủy',
   statusInterrupted: 'Bị gián đoạn',
+  // System tray & close prompt
+  closePromptTitle: 'Đóng DownDone?',
+  closePromptBody: 'Tiếp tục chạy DownDone trong khay hệ thống để các lượt tải xuống và truyền tệp tiếp tục, hay thoát hoàn toàn?',
+  closePromptRemember: 'Ghi nhớ lựa chọn của tôi',
+  closePromptMinimize: 'Thu nhỏ vào khay hệ thống',
+  closePromptQuit: 'Thoát',
+  trayOpen: 'Mở DownDone',
+  trayQuit: 'Thoát DownDone',
+  closeBehaviorLabel: 'Khi đóng cửa sổ',
+  closeBehaviorAsk: 'Hỏi mỗi lần',
+  closeBehaviorMinimize: 'Thu nhỏ vào khay hệ thống',
+  closeBehaviorQuit: 'Thoát',
 };

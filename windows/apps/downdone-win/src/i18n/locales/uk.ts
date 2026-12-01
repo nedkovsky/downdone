@@ -244,4 +244,16 @@ export const uk: TranslationDict = {
   statusFailed: 'Помилка',
   statusCancelled: 'Скасовано',
   statusInterrupted: 'Перервано',
+  // System tray & close prompt
+  closePromptTitle: 'Закрити DownDone?',
+  closePromptBody: 'Залишити DownDone працювати в системному треї, щоб завантаження й передавання продовжилися, чи повністю вийти?',
+  closePromptRemember: "Запам'ятати мій вибір",
+  closePromptMinimize: 'Згорнути в трей',
+  closePromptQuit: 'Вийти',
+  trayOpen: 'Відкрити DownDone',
+  trayQuit: 'Вийти з DownDone',
+  closeBehaviorLabel: 'Під час закриття вікна',
+  closeBehaviorAsk: 'Запитувати щоразу',
+  closeBehaviorMinimize: 'Згортати в трей',
+  closeBehaviorQuit: 'Виходити',
 };

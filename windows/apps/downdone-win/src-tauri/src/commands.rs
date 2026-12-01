@@ -44,10 +44,10 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
@@ -2452,6 +2452,36 @@ pub async fn check_ytdlp_update(state: Shared<'_>) -> Result<YtdlpUpdateInfoDto,
         latest_version,
         update_available,
     })
+}
+
+#[tauri::command]
+pub fn hide_to_tray(app: AppHandle) -> Result<(), CommandError> {
+    if let Some(window) = app.get_webview_window("main") {
+        window.hide().map_err(|e| err("window", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle, state: Shared<'_>) -> Result<(), CommandError> {
+    state.force_quit.store(true, Ordering::SeqCst);
+    state.shutdown();
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn update_tray_labels(
+    app: AppHandle,
+    open_label: String,
+    quit_label: String,
+) -> Result<(), CommandError> {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let menu = crate::build_tray_menu(&app, &open_label, &quit_label)
+            .map_err(|e| err("tray", e))?;
+        tray.set_menu(Some(menu)).map_err(|e| err("tray", e))?;
+    }
+    Ok(())
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

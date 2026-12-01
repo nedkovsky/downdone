@@ -244,4 +244,16 @@ export const ja: TranslationDict = {
   statusFailed: '失敗',
   statusCancelled: 'キャンセル済み',
   statusInterrupted: '中断',
+  // System tray & close prompt
+  closePromptTitle: 'DownDone を閉じますか？',
+  closePromptBody: 'ダウンロードや転送を継続するためにシステムトレイで実行し続けますか、それとも完全に終了しますか？',
+  closePromptRemember: 'この選択を記憶する',
+  closePromptMinimize: 'トレイに最小化',
+  closePromptQuit: '終了',
+  trayOpen: 'DownDone を開く',
+  trayQuit: 'DownDone を終了',
+  closeBehaviorLabel: 'ウィンドウを閉じるとき',
+  closeBehaviorAsk: '毎回確認する',
+  closeBehaviorMinimize: 'トレイに最小化',
+  closeBehaviorQuit: '終了',
 };

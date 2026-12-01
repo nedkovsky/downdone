@@ -297,6 +297,19 @@ export function SettingsView({
             </select>
           </label>
           <label>
+            {t('closeBehaviorLabel')}{' '}
+            <select
+              value={settings.closeBehavior}
+              onChange={(e) =>
+                patch({ closeBehavior: e.target.value as AppSettings['closeBehavior'] })
+              }
+            >
+              <option value="ask">{t('closeBehaviorAsk')}</option>
+              <option value="minimizeToTray">{t('closeBehaviorMinimize')}</option>
+              <option value="quit">{t('closeBehaviorQuit')}</option>
+            </select>
+          </label>
+          <label>
             <input
               type="checkbox"
               checked={settings.preventSleep}

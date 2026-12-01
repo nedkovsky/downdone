@@ -111,6 +111,7 @@
 		BC00000000000000000000C1 /* TorrentCreator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C1 /* TorrentCreator.swift */; };
 		BC00000000000000000000C2 /* TorrentShareSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C2 /* TorrentShareSessionManager.swift */; };
 		BC00000000000000000D0011 /* TorrentAssociationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0011 /* TorrentAssociationManager.swift */; };
+		BC00000000000000000D0012 /* AppTrayController.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0012 /* AppTrayController.swift */; };
 		BC0000000000000000000091 /* MediaMetadataParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000091 /* MediaMetadataParser.swift */; };
 		BC0000000000000000000092 /* YTDLPService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000092 /* YTDLPService.swift */; };
 		BC0000000000000000000093 /* MediaCookieStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000093 /* MediaCookieStore.swift */; };
@@ -262,6 +263,7 @@
 		FB00000000000000000000C1 /* TorrentCreator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentCreator.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C2 /* TorrentShareSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentShareSessionManager.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0011 /* TorrentAssociationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentAssociationManager.swift; sourceTree = "<group>"; };
+		FB00000000000000000D0012 /* AppTrayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTrayController.swift; sourceTree = "<group>"; };
 		FB0000000000000000000091 /* MediaMetadataParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaMetadataParser.swift; sourceTree = "<group>"; };
 		FB0000000000000000000092 /* YTDLPService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YTDLPService.swift; sourceTree = "<group>"; };
 		FB0000000000000000000093 /* MediaCookieStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaCookieStore.swift; sourceTree = "<group>"; };
@@ -498,6 +500,7 @@
 				FB00000000000000000000C1 /* TorrentCreator.swift */,
 				FB00000000000000000000C2 /* TorrentShareSessionManager.swift */,
 				FB00000000000000000D0011 /* TorrentAssociationManager.swift */,
+				FB00000000000000000D0012 /* AppTrayController.swift */,
 				FB00000000000000000000C7 /* AppUpdater.swift */,
 				FB00000000000000000000B1 /* P2PCryptoProtocol.swift */,
 				FB00000000000000000000B2 /* P2PFileManifest.swift */,
@@ -795,6 +798,7 @@
 				BC00000000000000000000C1 /* TorrentCreator.swift in Sources */,
 				BC00000000000000000000C2 /* TorrentShareSessionManager.swift in Sources */,
 				BC00000000000000000D0011 /* TorrentAssociationManager.swift in Sources */,
+				BC00000000000000000D0012 /* AppTrayController.swift in Sources */,
 				BC00000000000000000000AB /* TorrentSelectionView.swift in Sources */,
 				BC00000000000000000000AC /* TorrentSettingsSection.swift in Sources */,
 				BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */,

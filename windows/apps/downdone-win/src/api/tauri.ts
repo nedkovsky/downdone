@@ -182,5 +182,12 @@ export const api = {
 
   checkYtdlpUpdate: () => invoke<YtdlpUpdateInfoDto>('check_ytdlp_update'),
 
+  hideToTray: () => invoke<void>('hide_to_tray'),
+  quitApp: () => invoke<void>('quit_app'),
+  updateTrayLabels: (openLabel: string, quitLabel: string) =>
+    invoke<void>('update_tray_labels', { openLabel, quitLabel }),
+  onCloseRequested: (callback: () => void) =>
+    listen<void>('app:close-requested', () => callback()),
+
   openUrl,
 };

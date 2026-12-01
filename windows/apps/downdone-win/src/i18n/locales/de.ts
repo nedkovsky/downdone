@@ -244,4 +244,16 @@ export const de: TranslationDict = {
   statusFailed: 'Fehlgeschlagen',
   statusCancelled: 'Abgebrochen',
   statusInterrupted: 'Unterbrochen',
+  // System tray & close prompt
+  closePromptTitle: 'DownDone schließen?',
+  closePromptBody: 'DownDone im Infobereich weiterlaufen lassen, damit Downloads und Übertragungen fortgesetzt werden können, oder vollständig beenden?',
+  closePromptRemember: 'Auswahl merken',
+  closePromptMinimize: 'In den Infobereich minimieren',
+  closePromptQuit: 'Beenden',
+  trayOpen: 'DownDone öffnen',
+  trayQuit: 'DownDone beenden',
+  closeBehaviorLabel: 'Beim Schließen des Fensters',
+  closeBehaviorAsk: 'Jedes Mal fragen',
+  closeBehaviorMinimize: 'In den Infobereich minimieren',
+  closeBehaviorQuit: 'Beenden',
 };

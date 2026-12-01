@@ -346,7 +346,7 @@ struct ConnectionsView: View {
     // MARK: - Appearance
 
     private var appearanceCard: some View {
-        let titleBlock = VStack(alignment: .leading, spacing: 2) {
+        let themeTitle = VStack(alignment: .leading, spacing: 2) {
             Label(L10n.t("Appearance"), systemImage: "paintbrush")
                 .font(.headline)
             Text(L10n.t("System theme automatically matches your macOS appearance."))
@@ -355,7 +355,7 @@ struct ConnectionsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
 
-        let picker = Picker(L10n.t("Theme"), selection: $appModel.themePreference) {
+        let themePicker = Picker(L10n.t("Theme"), selection: $appModel.themePreference) {
             ForEach(AppThemePreference.allCases) { preference in
                 Text(preference.title).tag(preference)
             }
@@ -363,19 +363,53 @@ struct ConnectionsView: View {
         .pickerStyle(.segmented)
         .labelsHidden()
 
-        return Group {
+        let closeTitle = VStack(alignment: .leading, spacing: 2) {
+            Text(L10n.t("When closing window"))
+                .font(.callout.weight(.medium))
+            Text(L10n.t("Choose what happens when you close the main window."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        let closePicker = Picker(L10n.t("When closing window"), selection: $appModel.closeBehavior) {
+            ForEach(CloseBehavior.allCases) { behavior in
+                Text(behavior.title).tag(behavior)
+            }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+
+        return VStack(alignment: .leading, spacing: 14) {
             if isCompact {
                 VStack(alignment: .leading, spacing: 10) {
-                    titleBlock
-                    picker
+                    themeTitle
+                    themePicker
                         .frame(maxWidth: .infinity)
                 }
             } else {
                 HStack(spacing: 12) {
-                    titleBlock
+                    themeTitle
                     Spacer(minLength: 12)
-                    picker
+                    themePicker
                         .frame(width: 250)
+                }
+            }
+
+            Divider()
+
+            if isCompact {
+                VStack(alignment: .leading, spacing: 10) {
+                    closeTitle
+                    closePicker
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    closeTitle
+                    Spacer(minLength: 12)
+                    closePicker
+                        .frame(width: 220, alignment: .trailing)
                 }
             }
         }
