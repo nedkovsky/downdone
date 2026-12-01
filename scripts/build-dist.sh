@@ -16,7 +16,8 @@
 #   scripts/build-dist.sh                       # Release, лёгкая сборка (без встроенных CLI-хелперов), ad-hoc подпись
 #   scripts/build-dist.sh --bundled-components  # Release с полным набором встроенных компонентов из Vendor/Binaries
 #   scripts/build-dist.sh --no-bundled-components
-#   scripts/build-dist.sh --version 1.2.3 --build 42
+#   scripts/build-dist.sh --version 1.2.3       # build 10203 вычисляется автоматически
+#   scripts/build-dist.sh --version 1.2.3 --build 42  # явный локальный override
 #   MARKETING_VERSION=1.2.3 CURRENT_PROJECT_VERSION=42 scripts/build-dist.sh
 #   CONFIGURATION=Debug scripts/build-dist.sh
 #   CODESIGN_IDENTITY="Developer ID Application: ..." scripts/build-dist.sh
@@ -60,11 +61,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ "$BUNDLE_COMPONENTS" == full || "$BUNDLE_COMPONENTS" == none ]] || die "BUNDLE_COMPONENTS must be full or none"
-BUILD_VERSION_ARGS=()
-[[ -z "$VERSION_OVERRIDE" ]] || BUILD_VERSION_ARGS+=("MARKETING_VERSION=$VERSION_OVERRIDE")
-[[ -z "$BUILD_OVERRIDE" ]] || BUILD_VERSION_ARGS+=("CURRENT_PROJECT_VERSION=$BUILD_OVERRIDE")
-
 command -v python3 >/dev/null || die "python3 не найден (поставляется с Xcode Command Line Tools)"
+VERSION_ARGS=()
+[[ -z "$VERSION_OVERRIDE" ]] || VERSION_ARGS+=(--version "$VERSION_OVERRIDE")
+[[ -z "$BUILD_OVERRIDE" ]] || VERSION_ARGS+=(--build "$BUILD_OVERRIDE")
+VERSION_INFO="$(python3 scripts/release_version.py ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"})"
+read -r VERSION_OVERRIDE BUILD_OVERRIDE <<< "$VERSION_INFO"
+BUILD_VERSION_ARGS=("MARKETING_VERSION=$VERSION_OVERRIDE" "CURRENT_PROJECT_VERSION=$BUILD_OVERRIDE")
 command -v xcodebuild >/dev/null || die "xcodebuild не найден"
 command -v codesign >/dev/null || die "codesign не найден"
 command -v lipo >/dev/null || die "lipo не найден"
@@ -201,7 +204,9 @@ say "4/7. Сборка ($CONFIGURATION)"
 # Проект по умолчанию требует Apple Development (стабильный Keychain ACL).
 # На машине без сертификата собираем без подписи и подписываем ad-hoc ниже.
 BUILD_SIGN_ARGS=(CODE_SIGNING_ALLOWED=YES)
-if ! security find-identity -v -p codesigning 2>/dev/null \
+if [[ "${RELEASE_SIGN:-}" == adhoc ]]; then
+    BUILD_SIGN_ARGS=(CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
+elif ! security find-identity -v -p codesigning 2>/dev/null \
     | grep -Eq '"(Apple Development|Developer ID Application)[^"]*"'; then
     BUILD_SIGN_ARGS=(CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
 fi
@@ -210,6 +215,7 @@ xcodebuild \
     -scheme DownDone \
     -configuration "$CONFIGURATION" \
     -derivedDataPath "$DERIVED_DATA" \
+    -destination 'generic/platform=macOS' ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
     "${BUILD_SIGN_ARGS[@]}" \
     ${BUILD_VERSION_ARGS[@]+"${BUILD_VERSION_ARGS[@]}"} \
     build | tail -5

@@ -11,6 +11,7 @@
 # Использование:
 #   ./scripts/create-release.sh                # собрать и подготовить dist/release/
 #   ./scripts/create-release.sh --publish      # собрать и опубликовать через gh release create
+#   ./scripts/create-release.sh --version 1.2.3 # build 10203, --build необязателен
 #   RELEASE_REPO=owner/repo ./scripts/create-release.sh --version 1.2.3 --build 42
 #   ./scripts/create-release.sh --allow-same-build  # разрешить повторный build
 #   RELEASE_SIGN=local ./scripts/create-release.sh  # локальная подпись (для тестов на своём Mac)
@@ -47,6 +48,9 @@ done
 BUILD_ARGS=()
 [[ -z "$VERSION_OVERRIDE" ]] || BUILD_ARGS+=(--version "$VERSION_OVERRIDE")
 [[ -z "$BUILD_OVERRIDE" ]] || BUILD_ARGS+=(--build "$BUILD_OVERRIDE")
+VERSION_INFO="$(python3 scripts/release_version.py ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"})"
+read -r VERSION_OVERRIDE BUILD_OVERRIDE <<< "$VERSION_INFO"
+BUILD_ARGS=(--version "$VERSION_OVERRIDE" --build "$BUILD_OVERRIDE")
 if [[ -n "$VERSION_OVERRIDE" || -n "$BUILD_OVERRIDE" ]]; then
     python3 - "$VERSION_OVERRIDE" "$BUILD_OVERRIDE" <<'PYCODE'
 from pathlib import Path
@@ -128,9 +132,15 @@ if [[ -f "$RELEASE_DIR/DownDone-macOS-arm64.dmg" ]]; then
     mv "$RELEASE_DIR/DownDone-macOS-arm64.dmg" \
         "$REPO_ROOT/dist/installer-archives/DownDone-macOS-arm64-$(date +%s)-$$.dmg"
 fi
-"$GENERATE_APPCAST" \
-    --download-url-prefix "$DOWNLOAD_PREFIX" \
-    "$RELEASE_DIR"
+if [[ -n "${SPARKLE_EDDSA_PRIVATE_KEY:-}" ]]; then
+    # Never pass a private key as a command argument or fall back to Keychain in CI.
+    printf '%s\n' "$SPARKLE_EDDSA_PRIVATE_KEY" | "$GENERATE_APPCAST" \
+        --ed-key-file - --download-url-prefix "$DOWNLOAD_PREFIX" "$RELEASE_DIR"
+elif [[ "${CI:-}" == true ]]; then
+    die "SPARKLE_EDDSA_PRIVATE_KEY is required in CI"
+else
+    "$GENERATE_APPCAST" --download-url-prefix "$DOWNLOAD_PREFIX" "$RELEASE_DIR"
+fi
 
 [[ -f "$RELEASE_DIR/appcast.xml" ]] || die "appcast.xml не создан"
 # Publish only the current release; older archives remain available locally for deltas.

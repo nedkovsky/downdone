@@ -230,7 +230,7 @@ struct ConnectionsView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                    Text(L10n.f("DownDone %@ is up to date.", "\(updater.currentVersionString) (\(updater.currentBuildString))"))
+                    Text(L10n.f("DownDone %@ is up to date.", updater.currentVersionString))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -239,7 +239,7 @@ struct ConnectionsView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.f("Version %@ is available", "\(info.displayVersion) (\(info.buildVersion))"))
+                            Text(L10n.f("Version %@ is available", info.displayVersion))
                                 .font(.callout.weight(.semibold))
                             if info.contentLength > 0 {
                                 Text(L10n.f("Update size: %@", FileSizeFormatter.string(for: Int64(min(info.contentLength, UInt64(Int64.max))))))
@@ -336,7 +336,7 @@ struct ConnectionsView: View {
     }
 
     private var updateSubtitleText: String {
-        var parts = [L10n.f("Current version: %@ (%@)", updater.currentVersionString, updater.currentBuildString)]
+        var parts = [L10n.f("Current version: %@", updater.currentVersionString)]
         if let lastChecked = updater.lastCheckedAt {
             parts.append(L10n.f("checked %@", lastChecked.listDisplayString))
         }

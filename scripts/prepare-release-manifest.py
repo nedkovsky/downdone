@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Record checksums for the signed macOS assets consumed by the Release workflow."""
+"""Record checksums for optional, manually staged macOS release assets."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import re
+from release_version import build_number
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', required=True)
-    parser.add_argument('--build', type=int, required=True)
+    parser.add_argument('--build', type=int)
     parser.add_argument('assets', nargs='+', type=Path)
     args = parser.parse_args()
-    if not re.fullmatch(r'\d+\.\d+\.\d+', args.version) or args.build < 1:
-        raise SystemExit('Expected version X.Y.Z and a positive build number')
+    try:
+        computed = build_number(args.version)
+    except ValueError as error:
+        parser.error(str(error))
+    args.build = args.build if args.build is not None else computed
+    if args.build < 1:
+        parser.error('Expected a positive build number')
     tag = f'v{args.version}'
     assets = []
     for path in args.assets:

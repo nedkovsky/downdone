@@ -2,6 +2,112 @@
   "sourceLanguage": "en",
   "version": "1.0",
   "strings": {
+    "About DownDone": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "About DownDone"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "О программе DownDone"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关于 DownDone"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關於 DownDone"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Acerca de DownDone"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Über DownDone"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "À propos de DownDone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DownDone について"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DownDone 정보"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sobre o DownDone"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Informazioni su DownDone"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DownDone Hakkında"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O DownDone"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Про DownDone"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Over DownDone"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tentang DownDone"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Giới thiệu DownDone"
+          }
+        }
+      }
+    },
     "\"%@\" already exists in the selected folder. Replace it?": {
       "localizations": {
         "en": {
@@ -26902,108 +27008,108 @@
         }
       }
     },
-    "Current version: %@ (%@)": {
+    "Current version: %@": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Current version: %@ (%@)"
+            "value": "Current version: %@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Текущая версия: %@ (%@)"
+            "value": "Текущая версия: %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前版本：%@（%@）"
+            "value": "当前版本：%@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前版本：%@ (%@)"
+            "value": "目前版本：%@"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Versión actual: %@ (%@)"
+            "value": "Versión actual: %@"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aktuelle Version: %@ (%@)"
+            "value": "Aktuelle Version: %@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Version actuelle : %@ (%@)"
+            "value": "Version actuelle : %@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "現在のバージョン: %@ (%@)"
+            "value": "現在のバージョン: %@"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "현재 버전: %@ (%@)"
+            "value": "현재 버전: %@"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Versão atual: %@ (%@)"
+            "value": "Versão atual: %@"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Versione attuale: %@ (%@)"
+            "value": "Versione attuale: %@"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mevcut sürüm: %@ (%@)"
+            "value": "Mevcut sürüm: %@"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aktualna wersja: %@ (%@)"
+            "value": "Aktualna wersja: %@"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Поточна версія: %@ (%@)"
+            "value": "Поточна версія: %@"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Huidige versie: %@ (%@)"
+            "value": "Huidige versie: %@"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Versi saat ini: %@ (%@)"
+            "value": "Versi saat ini: %@"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Phiên bản hiện tại: %@ (%@)"
+            "value": "Phiên bản hiện tại: %@"
           }
         }
       }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Release-time verification only. Installed apps use Tauri's native verifier.
 import { createHash, createPublicKey, verify } from 'node:crypto';
-import { readFileSync, readdirSync, mkdirSync, copyFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync, copyFileSync, writeFileSync } from 'node:fs';
 import { resolve, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -48,7 +48,8 @@ function prepare(tag, bundleDirectory, outputDirectory) {
   const filename = 'DownDone-Windows-x64-setup.exe';
   copyFileSync(installer, resolve(outputDirectory, filename));
   writeFileSync(resolve(outputDirectory, `${filename}.sig`), `${signature}\n`);
-  const notes = readFileSync(`.github/releases/${tag}.md`, 'utf8');
+  const notesPath = `.github/releases/${tag}.md`;
+  const notes = existsSync(notesPath) ? readFileSync(notesPath, 'utf8') : `DownDone ${version}`;
   const platform = { signature, url: `https://github.com/nedkovsky/downdone/releases/download/${tag}/${filename}` };
   writeFileSync(resolve(outputDirectory, 'latest.json'), `${JSON.stringify({ version, notes, pub_date: new Date().toISOString(), platforms: { 'windows-x86_64': platform, 'windows-x86_64-nsis': platform } }, null, 2)}\n`);
   console.log(`Verified ${basename(installer)}: signature, signed version and tamper rejection; prepared Windows update feed.`);

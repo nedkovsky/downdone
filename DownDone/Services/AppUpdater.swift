@@ -62,10 +62,6 @@ final class AppUpdater: NSObject, ObservableObject {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
     }
 
-    var currentBuildString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
-    }
-
     /// Показываем ли ненавязчивую синюю точку возле кнопки «Настройки».
     var hasAvailableUpdate: Bool {
         if case .available = phase { return true }

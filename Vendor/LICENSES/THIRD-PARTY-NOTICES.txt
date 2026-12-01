@@ -81,7 +81,7 @@ XCFramework:  https://github.com/HaishinKit/libdatachannel-xcframework/releases
 ------------------------------------------------------------------------
 8. OpenSSL
 ------------------------------------------------------------------------
-Version:      3.3.3 (OpenSSL.framework for libdatachannel) and
+Version:      3.6.5 (OpenSSL.framework for libdatachannel; OpenSSL-Package 3.6.5000) and
               4.x (libssl.4.dylib / libcrypto.4.dylib bundled for aria2c)
 License:      Apache-2.0
 License file: OpenSSL-Apache-2.0.txt, openssl-LICENSE.txt

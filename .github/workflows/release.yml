@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (for example v1.0.5)
+        description: Release tag (for example v1.0.8)
         required: true
         type: string
       build_only:
@@ -37,10 +37,7 @@ jobs:
           ref: ${{ inputs.build_only && github.ref || inputs.tag || github.ref }}
           persist-credentials: false
       - name: Check release version
-        run: |
-          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag' }
-          $config = Get-Content windows/apps/downdone-win/src-tauri/tauri.conf.json | ConvertFrom-Json
-          if ("v$($config.version)" -ne $env:RELEASE_TAG) { throw 'Tag and Windows version differ' }
+        run: python scripts/release_version.py --check-tag "$env:RELEASE_TAG"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
@@ -88,9 +85,50 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.build_only && github.ref || inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: Check release versions and Xcode
+        run: |
+          python3 scripts/release_version.py --check-tag "$RELEASE_TAG"
+          xcodebuild -version
+      - name: Restore and verify pinned WebRTC dependencies
+        run: python3 scripts/fetch-macos-webrtc.py
+      - name: Check localization
+        run: python3 scripts/check-l10n.py
+      - name: Build lightweight macOS arm64 application
+        env:
+          RELEASE_SIGN: adhoc
+          BUNDLE_COMPONENTS: none
+        run: bash scripts/build-dist.sh
+      - name: Package and sign Sparkle update
+        if: ${{ !inputs.build_only }}
+        env:
+          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+        run: bash scripts/package-macos-release.sh "$RELEASE_TAG"
+      - name: Package without Sparkle signing for build-only validation
+        if: ${{ inputs.build_only }}
+        run: bash scripts/package-macos-release.sh "$RELEASE_TAG" --build-only
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     if: ${{ !inputs.build_only }}
-    needs: windows
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -104,8 +142,16 @@ jobs:
         with:
           name: windows-x64
           path: release-assets
-      - name: Fetch and verify signed macOS artifacts
-        run: python3 scripts/fetch-release-assets.py "$RELEASE_TAG"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-arm64
+          path: release-assets
+      - name: Check complete release assets
+        run: |
+          test -f "release-assets/DownDone-${RELEASE_TAG#v}-arm64.zip"
+          for asset in DownDone-macOS-arm64.dmg appcast.xml DownDone-Windows-x64-setup.exe DownDone-Windows-x64-setup.exe.sig latest.json; do
+            test -s "release-assets/$asset"
+          done
       - name: Create checksums
         run: |
           cd release-assets
@@ -115,11 +161,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          notes=(--generate-notes)
+          if [[ -f ".github/releases/$RELEASE_TAG.md" ]]; then
+            notes=(--notes-file ".github/releases/$RELEASE_TAG.md")
+          fi
           if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > /tmp/downdone-release-state 2>/dev/null; then
             test "$(cat /tmp/downdone-release-state)" = true || { echo 'Release already published'; exit 1; }
             gh release upload "$RELEASE_TAG" release-assets/* --clobber
+            if [[ -f ".github/releases/$RELEASE_TAG.md" ]]; then
+              gh release edit "$RELEASE_TAG" --notes-file ".github/releases/$RELEASE_TAG.md"
+            else
+              gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body > /tmp/downdone-release-notes.md
+              gh release edit "$RELEASE_TAG" --notes-file /tmp/downdone-release-notes.md
+            fi
           else
             gh release create "$RELEASE_TAG" release-assets/* --draft --verify-tag \
-              --title "DownDone ${RELEASE_TAG#v}" --notes-file ".github/releases/$RELEASE_TAG.md"
+              --title "DownDone ${RELEASE_TAG#v}" "${notes[@]}"
           fi
           gh release edit "$RELEASE_TAG" --draft=false --latest

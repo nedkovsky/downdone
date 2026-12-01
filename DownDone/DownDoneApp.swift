@@ -32,6 +32,14 @@ struct DownDoneApp: App {
         .windowStyle(.hiddenTitleBar)
         .handlesExternalEvents(matching: ["*"])
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button(L10n.t("About DownDone")) {
+                    NSApplication.shared.orderFrontStandardAboutPanel(options: [
+                        .applicationVersion: updater.currentVersionString,
+                        .version: ""
+                    ])
+                }
+            }
             CommandMenu(L10n.t("Navigation")) {
                 Button(L10n.t("Back")) {
                     appModel.goBack()

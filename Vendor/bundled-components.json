@@ -109,18 +109,30 @@
       "installPath": "Static-linked into DownDone.app/Contents/MacOS/DownDone",
       "license": "MPL-2.0 (Vendor/LICENSES/libdatachannel-MPL-2.0.txt, Vendor/LICENSES/libdatachannel-THIRD-PARTY-LICENSES.txt, Vendor/LICENSES/libdatachannel-SOURCE-NOTICE.txt)",
       "purpose": "WebRTC DataChannel (DTLS/SCTP + ICE/STUN) для прямой одноразовой P2P-передачи файлов DownDone-P2P-v1 (без TURN-ретрансляции)",
-      "dependencies": "libc++, OpenSSL.framework"
+      "dependencies": "libc++, OpenSSL.framework",
+      "archiveURL": "https://github.com/HaishinKit/libdatachannel-xcframework/releases/download/v0.24.8/libdatachannel.xcframework.zip",
+      "archiveSHA256": "897d5487c6fef1ca20696fc36c8553ee4df6c8828090ea01448442af70930481",
+      "archiveLibrary": "libdatachannel.xcframework/macos-arm64/libdatachannel.a",
+      "archiveHeaders": "libdatachannel.xcframework/macos-arm64/Headers/libdatachannel",
+      "headerSHA256": {
+        "module.modulemap": "184b80e67fed9d3532e4eb49cdf5732182de51199e0790933cec42d3a5a2da26",
+        "rtc/rtc.h": "ad1e7ed7b0c1c6e3bd7c1404959521a3e654a7bccffeb894a4fa1c82194a520d",
+        "rtc/version.h": "147e43e25dd20655af9072d5926aca9ac6d91a993e19fa3e2dc615ca2cb973b4"
+      }
     },
     "openssl": {
-      "version": "3.3.3",
+      "version": "3.6.5",
       "architecture": "arm64",
-      "source": "krzyzanowskim/OpenSSL-Package (OpenSSL.xcframework macos slice, thinned to arm64 via lipo -thin arm64)",
+      "source": "krzyzanowskim/OpenSSL-Package 3.6.5000 (OpenSSL 3.6.5, macos-arm64_x86_64 slice, lipo -thin arm64, codesign --force --sign -)",
       "binarySHA256": "d52354f95876df8d227e1caa4bbfc948bcd2fc58cf2a6cb01c3e445380ad86d4",
       "binary": "Vendor/WebRTC/OpenSSL.framework/Versions/A/OpenSSL",
       "installPath": "DownDone.app/Contents/Frameworks/OpenSSL.framework",
       "license": "Apache-2.0 (Vendor/LICENSES/OpenSSL-Apache-2.0.txt)",
       "purpose": "DTLS backend для libdatachannel в прямой P2P-передаче",
-      "dependencies": "Только системные библиотеки macOS (/usr/lib/libSystem.B.dylib)"
+      "dependencies": "Только системные библиотеки macOS (/usr/lib/libSystem.B.dylib)",
+      "archiveURL": "https://github.com/krzyzanowskim/OpenSSL/releases/download/3.6.5000/OpenSSL.xcframework.zip",
+      "archiveSHA256": "f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea",
+      "archiveFramework": "OpenSSL.xcframework/macos-arm64_x86_64/OpenSSL.framework"
     }
   },
   "future": {
