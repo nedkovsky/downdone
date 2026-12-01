@@ -137,7 +137,11 @@ impl DownloadedComponentStore {
         fs::create_dir_all(&dir)?;
         let tmp = dir.join(format!(".active-{}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec(record)?)?;
-        fs::rename(&tmp, dir.join("active.json"))
+        let result = crate::stores::replace_file(&tmp, &dir.join("active.json"));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
     pub fn remove(&self, id: &str) -> std::io::Result<()> {
         if !Self::safe_name(id) {

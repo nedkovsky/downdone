@@ -1,0 +1,215 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as tsCrypto from '../src/p2p/crypto.ts';
+// Interop against the canonical server web-receiver reference implementation
+// @ts-expect-error untyped ESM JS module in Server/signaling
+import * as refCrypto from '../../../../Server/signaling/public/assets/share-crypto.js';
+
+const SENDER_SDP = [
+  'v=0',
+  'o=- 1 2 IN IP4 127.0.0.1',
+  'a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99',
+  'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+].join('\r\n');
+
+const RECEIVER_SDP = [
+  'v=0',
+  'o=- 3 4 IN IP4 127.0.0.1',
+  'a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF',
+  'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+].join('\r\n');
+
+test('DownDone-P2P-v1 transcript hash, HKDF keys, HMAC auth, and AES-GCM interop with share-crypto.js', async () => {
+  const sessionIdBytes = tsCrypto.randomBytes(16);
+  const secretBytes = tsCrypto.randomBytes(32);
+  const nonceSender = tsCrypto.randomBytes(32);
+  const nonceReceiver = tsCrypto.randomBytes(32);
+
+  // Sender uses TypeScript implementation; receiver uses reference share-crypto.js
+  const senderKp = await tsCrypto.generateEphemeralKeyPair();
+  const receiverKp = await refCrypto.generateEphemeralKeyPair();
+
+  const fpSender = tsCrypto.extractDtlsFingerprint(SENDER_SDP);
+  const fpReceiver = refCrypto.extractDtlsFingerprint(RECEIVER_SDP);
+  assert.equal(fpSender, refCrypto.extractDtlsFingerprint(SENDER_SDP));
+  assert.equal(fpReceiver, tsCrypto.extractDtlsFingerprint(RECEIVER_SDP));
+
+  // HELLO wire encode/decode interop
+  const helloSenderBytes = tsCrypto.encodeHello({
+    type: tsCrypto.MSG_HELLO_SENDER,
+    mode: tsCrypto.MODE_INITIAL,
+    publicKeyBytes: senderKp.publicKeyBytes,
+    nonce: nonceSender,
+  });
+  const decodedSenderHello = refCrypto.decodeHello(helloSenderBytes, refCrypto.MSG_HELLO_SENDER);
+  assert.deepEqual(decodedSenderHello.publicKeyBytes, senderKp.publicKeyBytes);
+  assert.deepEqual(decodedSenderHello.nonce, nonceSender);
+
+  const helloReceiverBytes = refCrypto.encodeHello({
+    type: refCrypto.MSG_HELLO_RECEIVER,
+    mode: refCrypto.MODE_INITIAL,
+    publicKeyBytes: receiverKp.publicKeyBytes,
+    nonce: nonceReceiver,
+  });
+  const decodedReceiverHello = tsCrypto.decodeHello(helloReceiverBytes, tsCrypto.MSG_HELLO_RECEIVER);
+  assert.deepEqual(decodedReceiverHello.publicKeyBytes, receiverKp.publicKeyBytes);
+  assert.deepEqual(decodedReceiverHello.nonce, nonceReceiver);
+
+  // Transcript hash must be byte-for-byte identical
+  const tsTranscript = await tsCrypto.computeTranscriptHash({
+    sessionIdBytes,
+    mode: tsCrypto.MODE_INITIAL,
+    fpSender,
+    fpReceiver,
+    pubSender: senderKp.publicKeyBytes,
+    pubReceiver: receiverKp.publicKeyBytes,
+    nonceSender,
+    nonceReceiver,
+  });
+  const refTranscript = await refCrypto.computeTranscriptHash({
+    sessionIdBytes,
+    mode: refCrypto.MODE_INITIAL,
+    fpSender,
+    fpReceiver,
+    pubSender: senderKp.publicKeyBytes,
+    pubReceiver: receiverKp.publicKeyBytes,
+    nonceSender,
+    nonceReceiver,
+  });
+  assert.deepEqual(tsTranscript, refTranscript);
+
+  // Derive HKDF + ECDH keys on both sides
+  const senderKeys = await tsCrypto.deriveHandshakeKeys({
+    mode: tsCrypto.MODE_INITIAL,
+    sessionIdBytes,
+    secretBytes,
+    localPrivateKey: senderKp.privateKey,
+    remotePublicKeyBytes: receiverKp.publicKeyBytes,
+    transcriptHash: tsTranscript,
+  });
+  const receiverKeys = await refCrypto.deriveHandshakeKeys({
+    mode: refCrypto.MODE_INITIAL,
+    sessionIdBytes,
+    secretBytes,
+    localPrivateKey: receiverKp.privateKey,
+    remotePublicKeyBytes: senderKp.publicKeyBytes,
+    transcriptHash: refTranscript,
+  });
+
+  // Mutual HMAC auth proofs must verify cross-implementation
+  const authReceiverMsg = await refCrypto.computeAuthMessage(receiverKeys.authKey, refTranscript, 'receiver');
+  assert.equal(await tsCrypto.verifyAuthMessage(senderKeys.authKey, tsTranscript, 'receiver', authReceiverMsg), true);
+
+  const authSenderMsg = await tsCrypto.computeAuthMessage(senderKeys.authKey, tsTranscript, 'sender');
+  assert.equal(await refCrypto.verifyAuthMessage(receiverKeys.authKey, refTranscript, 'sender', authSenderMsg), true);
+
+  // Tampered auth message must fail
+  const tamperedAuth = authSenderMsg.slice();
+  tamperedAuth[10] ^= 0xff;
+  assert.equal(await refCrypto.verifyAuthMessage(receiverKeys.authKey, refTranscript, 'sender', tamperedAuth), false);
+
+  // Resume auth key & signaling resume proof interop
+  const resumeToken = tsCrypto.randomBytes(32);
+  assert.deepEqual(
+    await tsCrypto.deriveResumeAuthKey(resumeToken),
+    await refCrypto.deriveResumeAuthKey(resumeToken),
+  );
+  assert.equal(
+    await tsCrypto.computeSignalingResumeProof(resumeToken, 'challenge-nonce-123'),
+    await refCrypto.computeSignalingResumeProof(resumeToken, 'challenge-nonce-123'),
+  );
+
+  // AES-256-GCM SessionCipher round-trip across TS sender <-> JS receiver
+  const senderCipher = new tsCrypto.SessionCipher({
+    sessionKey: senderKeys.sessionKey,
+    sessionIdBytes,
+    localRole: 'sender',
+    epoch: 0,
+  });
+  const receiverCipher = new refCrypto.SessionCipher({
+    sessionKey: receiverKeys.sessionKey,
+    sessionIdBytes,
+    localRole: 'receiver',
+    epoch: 0,
+  });
+
+  const manifestInner = tsCrypto.encodeJsonInner(tsCrypto.INNER_MANIFEST, {
+    version: 1,
+    shareName: 'hello.txt',
+    totalSize: 5,
+    isMultiFile: false,
+    files: [{ id: 0, relPath: 'hello.txt', size: 5 }],
+  });
+  const frame0 = await senderCipher.encrypt(manifestInner);
+  const dec0 = await receiverCipher.decrypt(frame0);
+  const parsedManifest = refCrypto.decodeJsonInner(dec0, refCrypto.INNER_MANIFEST);
+  assert.equal(parsedManifest.shareName, 'hello.txt');
+
+  // Chunk encode/decode round-trip
+  const chunkPayload = new Uint8Array([1, 2, 3, 4, 5]);
+  const chunkInner = tsCrypto.encodeChunkInner(0, 0, chunkPayload);
+  const frame1 = await senderCipher.encrypt(chunkInner);
+  const dec1 = await receiverCipher.decrypt(frame1);
+  const decodedChunk = refCrypto.decodeChunkInner(dec1);
+  assert.equal(decodedChunk.fileId, 0);
+  assert.equal(decodedChunk.offset, 0);
+  assert.deepEqual(decodedChunk.payload, chunkPayload);
+
+  // Reverse direction (receiver -> sender)
+  const ackInner = refCrypto.encodeJsonInner(refCrypto.INNER_CREDIT_UPDATE, { fileId: 0, grantBytes: 1024 });
+  const revFrame0 = await receiverCipher.encrypt(ackInner);
+  const revDec0 = await senderCipher.decrypt(revFrame0);
+  const decodedAck = tsCrypto.decodeJsonInner(revDec0, tsCrypto.INNER_CREDIT_UPDATE);
+  assert.equal(decodedAck.grantBytes, 1024);
+
+  // Sequence replay MUST be rejected
+  await assert.rejects(() => receiverCipher.decrypt(frame0), /Out-of-order or replayed/);
+  await assert.rejects(() => senderCipher.decrypt(revFrame0), /Out-of-order or replayed/);
+
+  // Direction reflection MUST be rejected
+  const frame2 = await senderCipher.encrypt(chunkInner);
+  await assert.rejects(() => senderCipher.decrypt(frame2), /Unexpected frame direction/);
+});
+
+test('STUN-only ICE validator accepts stun: and strictly rejects turn:/turns:/credentials', () => {
+  const valid = tsCrypto.validateStunOnlyIceServers([{ urls: 'stun:dd.denbych.com:3478' }]);
+  assert.deepEqual(valid, [{ urls: 'stun:dd.denbych.com:3478' }]);
+
+  assert.throws(() => tsCrypto.validateStunOnlyIceServers([{ urls: 'turn:relay.example.com:3478' }]), /STUN-only/);
+  assert.throws(() => tsCrypto.validateStunOnlyIceServers([{ urls: 'turns:relay.example.com:5349' }]), /STUN-only/);
+  assert.throws(
+    () =>
+      tsCrypto.validateStunOnlyIceServers([
+        { urls: 'stun:dd.denbych.com:3478', username: 'u', credential: 'p' },
+      ]),
+    /credentials are forbidden/,
+  );
+  assert.throws(() => tsCrypto.validateStunOnlyIceServers([]), /At least one STUN/);
+
+  // sanitizeStunOnlyIceServers drops TURN and falls back to DEFAULT_ICE_SERVERS
+  assert.deepEqual(
+    tsCrypto.sanitizeStunOnlyIceServers([
+      { urls: 'turn:relay.example.com:3478', username: 'a', credential: 'b' },
+      { urls: 'turns:relay.example.com:5349' },
+    ]),
+    [{ urls: 'stun:dd.denbych.com:3478' }],
+  );
+});
+
+test('parseShareLink handles web URLs, deep links, and rejects invalid inputs', () => {
+  const sid = tsCrypto.base64UrlEncode(tsCrypto.randomBytes(16));
+  const sec = tsCrypto.base64UrlEncode(tsCrypto.randomBytes(32));
+
+  const webParsed = tsCrypto.parseShareLink(`https://dd.denbych.com/s/${sid}#${sec}`);
+  assert.equal(webParsed.sessionId, sid);
+  assert.equal(webParsed.secretStr, sec);
+  assert.equal(webParsed.signalingOrigin, 'https://dd.denbych.com');
+
+  const deepParsed = tsCrypto.parseShareLink(`downdone://share?id=${sid}#${sec}`);
+  assert.equal(deepParsed.sessionId, sid);
+  assert.equal(deepParsed.secretStr, sec);
+
+  assert.throws(() => tsCrypto.parseShareLink(`http://dd.denbych.com/s/${sid}#${sec}`), /UNSUPPORTED_SCHEME/);
+  assert.throws(() => tsCrypto.parseShareLink(`https://evil.example.com/s/${sid}#${sec}`), /UNTRUSTED_SIGNALING_HOST/);
+  assert.throws(() => tsCrypto.parseShareLink(`https://dd.denbych.com/s/${sid}`), /MISSING_SECRET/);
+});

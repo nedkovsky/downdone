@@ -1,4 +1,9 @@
-use serde::Serialize;
+use downdone_core::{
+    media::{MediaExportOptions, MediaMetadata},
+    p2p::P2pManifest,
+    torrent::TorrentMetadata,
+};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +99,14 @@ pub struct DownloadJobDto {
     pub can_pause: bool,
     pub can_resume: bool,
     pub can_cancel: bool,
+    pub provider_label: Option<String>,
+    pub torrent_peers: Option<u32>,
+    pub torrent_seeders: Option<u32>,
+    pub upload_speed_bytes_per_sec: Option<f64>,
+    pub share_ratio: Option<f64>,
+    pub is_seeding: bool,
+    pub can_stop_seeding: bool,
+    pub thumbnail_url: Option<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,4 +124,145 @@ pub struct OAuthPendingResultDto {
     pub provider: String,
     pub suggested_display_name: String,
     pub drive_info_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ResolvedAnyLinkDto {
+    DirectHttp {
+        original_url: String,
+        direct_url: String,
+        provider_id: String,
+        provider_name: String,
+        file_name: String,
+        size_bytes: Option<u64>,
+        supports_resume: bool,
+        warning: Option<String>,
+    },
+    CloudPublic {
+        original_url: String,
+        provider_id: String,
+        provider_name: String,
+        file_name: String,
+        size_bytes: Option<u64>,
+        is_folder: bool,
+        folder_item_count: Option<usize>,
+        supports_resume: bool,
+        warning: Option<String>,
+    },
+    HtmlPage {
+        original_url: String,
+        title: Option<String>,
+        warning: Option<String>,
+    },
+    Media {
+        metadata: MediaMetadata,
+        missing_tools: Vec<String>,
+    },
+    MediaToolMissing {
+        original_url: String,
+        platform_id: String,
+        platform_name: String,
+        missing_tools: Vec<String>,
+    },
+    Magnet {
+        info_hash: String,
+        display_name: Option<String>,
+        trackers: Vec<String>,
+        raw_uri: String,
+        aria2_missing: bool,
+    },
+    P2pShare {
+        session_id: String,
+        secret: String,
+        signaling_origin: String,
+        canonical_web_url: String,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueHttpRequest {
+    pub url: String,
+    pub file_name: String,
+    pub destination_dir: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    pub engine_kind: String,
+    #[serde(default)]
+    pub provider_label: Option<String>,
+    #[serde(default)]
+    pub is_folder: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueMediaItem {
+    pub url: String,
+    pub title: String,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub platform_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueMediaRequest {
+    pub items: Vec<EnqueueMediaItem>,
+    pub destination_dir: String,
+    #[serde(default)]
+    pub options: MediaExportOptions,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentInspectionDto {
+    pub metadata: TorrentMetadata,
+    pub torrent_path: String,
+    pub aria2_missing: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueTorrentRequest {
+    pub source_path: String,
+    #[serde(default)]
+    pub torrent_metadata_path: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub total_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub selected_file_indices: Option<Vec<u32>>,
+    pub destination_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedTorrentShareDto {
+    pub torrent_path: String,
+    pub info_hash: String,
+    pub magnet_uri: String,
+    pub name: String,
+    pub total_size_bytes: u64,
+    pub file_count: usize,
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pPreparedSendDto {
+    pub send_id: String,
+    pub manifest: P2pManifest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pReceiveStartedDto {
+    pub receive_id: String,
+    pub job_id: String,
 }

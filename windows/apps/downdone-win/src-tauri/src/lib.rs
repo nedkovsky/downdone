@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -41,8 +41,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 while events.changed().await.is_ok() {
                     let jobs = events.borrow_and_update().jobs.clone();
+                    let account_names = state.account_display_names();
                     for job in jobs {
-                        let dto = commands::job_dto(&state, &job);
+                        let dto = commands::job_dto_with_accounts(&state, &job, &account_names);
                         let _ = handle.emit(
                             "downloads:event",
                             dto::DownloadEventDto {
@@ -64,10 +65,20 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                if window.label() == "main" {
+                    if let Some(state) = window.try_state::<Arc<state::AppState>>() {
+                        state.shutdown();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::lan_get_state,
             commands::lan_set_receiving,
             commands::lan_set_browsing,
+            commands::lan_set_device_name,
             commands::lan_pick_files,
             commands::lan_pick_folder,
             commands::lan_send_paths,
@@ -80,6 +91,8 @@ pub fn run() {
             commands::toggle_no_sleep,
             commands::pick_folder,
             commands::pick_executable,
+            commands::pick_torrent_file,
+            commands::pick_cookies_file,
             commands::reveal_in_explorer,
             commands::check_paths_exist,
             commands::download_component,
@@ -113,15 +126,48 @@ pub fn run() {
             commands::redownload,
             commands::remove_download,
             commands::clear_download_history,
-            commands::clear_attention_downloads
+            commands::clear_attention_downloads,
+            commands::stop_seeding,
+            commands::extract_clipboard_link,
+            commands::resolve_any_link,
+            commands::enqueue_http_download,
+            commands::enqueue_media_downloads,
+            commands::inspect_torrent_file,
+            commands::resolve_magnet_metadata,
+            commands::enqueue_torrent_download,
+            commands::create_torrent_share,
+            commands::clear_torrent_metadata_cache,
+            commands::import_media_cookies,
+            commands::list_media_cookie_families,
+            commands::delete_media_cookies,
+            commands::p2p_prepare_send,
+            commands::p2p_read_chunk,
+            commands::p2p_file_sha256,
+            commands::p2p_close_send,
+            commands::p2p_begin_receive,
+            commands::p2p_write_chunk,
+            commands::p2p_finish_file,
+            commands::p2p_finalize_receive,
+            commands::p2p_abort_receive,
+            commands::p2p_update_receive_progress
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DownDone");
+        .build(tauri::generate_context!())
+        .expect("error while building DownDone");
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<Arc<state::AppState>>() {
+                state.shutdown();
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::dto::{AccountDto, DownloadJobDto, OAuthPendingResultDto};
+    use super::dto::{
+        AccountDto, CreatedTorrentShareDto, DownloadJobDto, OAuthPendingResultDto,
+        P2pReceiveStartedDto, ResolvedAnyLinkDto,
+    };
 
     #[test]
     fn frontend_dtos_use_camel_case_and_exclude_credentials() {
@@ -160,6 +206,14 @@ mod tests {
             can_pause: false,
             can_resume: false,
             can_cancel: true,
+            provider_label: Some("BitTorrent".into()),
+            torrent_peers: Some(5),
+            torrent_seeders: Some(2),
+            upload_speed_bytes_per_sec: Some(128.0),
+            share_ratio: Some(0.5),
+            is_seeding: false,
+            can_stop_seeding: false,
+            thumbnail_url: None,
         };
         let pending = OAuthPendingResultDto {
             session_id: "session".into(),
@@ -167,14 +221,48 @@ mod tests {
             suggested_display_name: "Drive".into(),
             drive_info_summary: None,
         };
+        let resolved = ResolvedAnyLinkDto::DirectHttp {
+            original_url: "https://example.com/a.zip".into(),
+            direct_url: "https://cdn.example.com/a.zip".into(),
+            provider_id: "http".into(),
+            provider_name: "Direct HTTP".into(),
+            file_name: "a.zip".into(),
+            size_bytes: Some(1024),
+            supports_resume: true,
+            warning: None,
+        };
+        let share = CreatedTorrentShareDto {
+            torrent_path: "/tmp/a.torrent".into(),
+            info_hash: "a".repeat(40),
+            magnet_uri: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            name: "a.zip".into(),
+            total_size_bytes: 1024,
+            file_count: 1,
+            job_id: "job-1".into(),
+        };
+        let p2p_started = P2pReceiveStartedDto {
+            receive_id: "recv-1".into(),
+            job_id: "job-2".into(),
+        };
         let account = serde_json::to_value(account).unwrap();
         let job = serde_json::to_value(job).unwrap();
         let pending = serde_json::to_value(pending).unwrap();
+        let resolved = serde_json::to_value(resolved).unwrap();
+        let share = serde_json::to_value(share).unwrap();
+        let p2p_started = serde_json::to_value(p2p_started).unwrap();
         assert_eq!(account["displayName"], "Drive");
         assert_eq!(account["remoteName"], "drive");
         assert_eq!(job["accountId"], "account");
         assert_eq!(job["downloadedBytes"], 0);
+        assert_eq!(job["providerLabel"], "BitTorrent");
+        assert_eq!(job["torrentPeers"], 5);
+        assert_eq!(job["canStopSeeding"], false);
         assert_eq!(pending["sessionId"], "session");
+        assert_eq!(resolved["kind"], "directHttp");
+        assert_eq!(resolved["originalUrl"], "https://example.com/a.zip");
+        assert_eq!(resolved["supportsResume"], true);
+        assert_eq!(share["totalSizeBytes"], 1024);
+        assert_eq!(p2p_started["receiveId"], "recv-1");
         for value in [account, job, pending] {
             let object = value.as_object().unwrap();
             for key in ["token", "accessToken", "refreshToken", "clientSecret"] {

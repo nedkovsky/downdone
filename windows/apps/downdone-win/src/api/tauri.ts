@@ -1,60 +1,151 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import type { LanSnapshot, AccountDto, AppSettings, CloudProvider, ComponentDownloadProgressDto, ComponentStatusDto, DirectoryListingDto, DownloadEventDto, DownloadJobDto, EnqueueRcloneRequest, OAuthPendingResultDto } from '../types/ipc';
+import type {
+  AccountDto,
+  AppSettings,
+  CloudProvider,
+  ComponentDownloadProgressDto,
+  ComponentStatusDto,
+  CreatedTorrentShareDto,
+  DirectoryListingDto,
+  DownloadEventDto,
+  DownloadJobDto,
+  EnqueueHttpRequest,
+  EnqueueMediaRequest,
+  EnqueueRcloneRequest,
+  EnqueueTorrentRequest,
+  LanSnapshot,
+  OAuthPendingResultDto,
+  P2pManifest,
+  P2pPreparedSendDto,
+  P2pReceiveStartedDto,
+  ResolvedAnyLinkDto,
+  TorrentInspectionDto,
+} from '../types/ipc';
 
 export const api = {
   lanGetState: () => invoke<LanSnapshot>('lan_get_state'),
-  lanSetReceiving: (enabled:boolean) => invoke<void>('lan_set_receiving', {enabled}),
-  lanSetBrowsing: (enabled:boolean) => invoke<void>('lan_set_browsing', {enabled}),
+  lanSetReceiving: (enabled: boolean) => invoke<void>('lan_set_receiving', { enabled }),
+  lanSetBrowsing: (enabled: boolean) => invoke<void>('lan_set_browsing', { enabled }),
+  lanSetDeviceName: (name: string) => invoke<LanSnapshot>('lan_set_device_name', { name }),
   lanPickFiles: () => invoke<string[]>('lan_pick_files'),
-  lanPickFolder: () => invoke<string|null>('lan_pick_folder'),
-  lanSendPaths: (peerId:string, paths:string[]) => invoke<string>('lan_send_paths', {peerId, paths}),
-  lanCancelTransfer: (transferId:string) => invoke<void>('lan_cancel_transfer', {transferId}),
-  lanAcceptIncoming: (requestId:string, destinationDir:string|null = null) => invoke<void>('lan_accept_incoming', {requestId, destinationDir}),
-  lanDeclineIncoming: (requestId:string) => invoke<void>('lan_decline_incoming', {requestId}),
-  onLanEvent: (callback:(event:LanSnapshot)=>void) => listen<LanSnapshot>('lan:event', event=>callback(event.payload)),
+  lanPickFolder: () => invoke<string | null>('lan_pick_folder'),
+  lanSendPaths: (peerId: string, paths: string[]) => invoke<string>('lan_send_paths', { peerId, paths }),
+  lanCancelTransfer: (transferId: string) => invoke<void>('lan_cancel_transfer', { transferId }),
+  lanAcceptIncoming: (requestId: string, destinationDir: string | null = null) =>
+    invoke<void>('lan_accept_incoming', { requestId, destinationDir }),
+  lanDeclineIncoming: (requestId: string) => invoke<void>('lan_decline_incoming', { requestId }),
+  onLanEvent: (callback: (event: LanSnapshot) => void) =>
+    listen<LanSnapshot>('lan:event', (event) => callback(event.payload)),
+
   getSettings: () => invoke<AppSettings>('get_settings'),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
   getNoSleep: () => invoke<boolean>('get_no_sleep'),
   toggleNoSleep: () => invoke<boolean>('toggle_no_sleep'),
+
   pickFolder: (initialDir: string | null = null) => invoke<string | null>('pick_folder', { initialDir }),
   pickExecutable: (initialDir: string | null = null) => invoke<string | null>('pick_executable', { initialDir }),
+  pickTorrentFile: () => invoke<string | null>('pick_torrent_file'),
+  pickCookiesFile: () => invoke<string | null>('pick_cookies_file'),
   revealInExplorer: (path: string) => invoke<void>('reveal_in_explorer', { path }),
   checkPathsExist: (paths: string[]) => invoke<boolean[]>('check_paths_exist', { paths }),
+
   downloadComponent: (id: string) => invoke<ComponentStatusDto>('download_component', { id }),
   downloadMissingComponents: () => invoke<ComponentStatusDto[]>('download_missing_components'),
   removeDownloadedComponent: (id: string) => invoke<ComponentStatusDto>('remove_downloaded_component', { id }),
-  onComponentsProgress: (callback: (event: ComponentDownloadProgressDto) => void) => listen<ComponentDownloadProgressDto>('components:progress', event => callback(event.payload)),
+  onComponentsProgress: (callback: (event: ComponentDownloadProgressDto) => void) =>
+    listen<ComponentDownloadProgressDto>('components:progress', (event) => callback(event.payload)),
   listComponents: () => invoke<ComponentStatusDto[]>('list_components'),
   validateAllComponents: () => invoke<ComponentStatusDto[]>('validate_all_components'),
   validateComponent: (id: string) => invoke<ComponentStatusDto>('validate_component', { id }),
-  setCustomComponentPath: (id: string, path: string) => invoke<ComponentStatusDto>('set_custom_component_path', { id, path }),
+  setCustomComponentPath: (id: string, path: string) =>
+    invoke<ComponentStatusDto>('set_custom_component_path', { id, path }),
   resetComponentPath: (id: string) => invoke<ComponentStatusDto>('reset_component_path', { id }),
+
   listAccounts: () => invoke<AccountDto[]>('list_accounts'),
   refreshAccounts: () => invoke<AccountDto[]>('refresh_accounts'),
   checkAccount: (accountId: string) => invoke<AccountDto>('check_account', { accountId }),
   verifyYandexToken: (token: string) => invoke<void>('verify_yandex_token', { token }),
-  addYandexAccount: (displayName: string, token: string) => invoke<AccountDto>('add_yandex_account', { displayName, token }),
-  startCloudOAuth: (provider: CloudProvider, clientId: string | null, clientSecret: string | null, onedriveDriveType: string | null) => invoke<OAuthPendingResultDto>('start_cloud_oauth', { provider, clientId, clientSecret, onedriveDriveType }),
+  addYandexAccount: (displayName: string, token: string) =>
+    invoke<AccountDto>('add_yandex_account', { displayName, token }),
+  startCloudOAuth: (
+    provider: CloudProvider,
+    clientId: string | null,
+    clientSecret: string | null,
+    onedriveDriveType: string | null,
+  ) => invoke<OAuthPendingResultDto>('start_cloud_oauth', { provider, clientId, clientSecret, onedriveDriveType }),
   cancelCloudOAuth: () => invoke<void>('cancel_cloud_oauth'),
-  completeCloudOAuth: (sessionId: string, displayName: string, reconnectAccountId: string | null = null) => invoke<AccountDto>('complete_cloud_oauth', { sessionId, displayName, reconnectAccountId }),
-  renameAccount: (accountId: string, newDisplayName: string) => invoke<AccountDto>('rename_account', { accountId, newDisplayName }),
+  completeCloudOAuth: (sessionId: string, displayName: string, reconnectAccountId: string | null = null) =>
+    invoke<AccountDto>('complete_cloud_oauth', { sessionId, displayName, reconnectAccountId }),
+  renameAccount: (accountId: string, newDisplayName: string) =>
+    invoke<AccountDto>('rename_account', { accountId, newDisplayName }),
   deleteAccount: (accountId: string) => invoke<void>('delete_account', { accountId }),
-  listDirectory: (accountId: string, remotePath: string) => invoke<DirectoryListingDto>('list_directory', { accountId, remotePath }),
+  listDirectory: (accountId: string, remotePath: string) =>
+    invoke<DirectoryListingDto>('list_directory', { accountId, remotePath }),
+
   listDownloads: () => invoke<DownloadJobDto[]>('list_downloads'),
-  enqueueRcloneDownloads: (request: EnqueueRcloneRequest) => invoke<string[]>('enqueue_rclone_downloads', { request }),
+  enqueueRcloneDownloads: (request: EnqueueRcloneRequest) =>
+    invoke<string[]>('enqueue_rclone_downloads', { request }),
   pauseDownload: (jobId: string) => invoke<void>('pause_download', { jobId }),
   resumeDownload: (jobId: string) => invoke<void>('resume_download', { jobId }),
   pauseAllDownloads: () => invoke<void>('pause_all_downloads'),
   resumeAllDownloads: () => invoke<void>('resume_all_downloads'),
   cancelDownload: (jobId: string) => invoke<void>('cancel_download', { jobId }),
   cancelAllDownloads: () => invoke<void>('cancel_all_downloads'),
+  stopSeeding: (jobId: string) => invoke<void>('stop_seeding', { jobId }),
   retryDownload: (jobId: string) => invoke<string | null>('retry_download', { jobId }),
   redownload: (jobId: string) => invoke<string | null>('redownload', { jobId }),
   removeDownload: (jobId: string) => invoke<void>('remove_download', { jobId }),
   clearDownloadHistory: () => invoke<void>('clear_download_history'),
   clearAttentionDownloads: () => invoke<void>('clear_attention_downloads'),
-  onDownloadsEvent: (callback: (event: DownloadEventDto) => void) => listen<DownloadEventDto>('downloads:event', event => callback(event.payload)),
+  onDownloadsEvent: (callback: (event: DownloadEventDto) => void) =>
+    listen<DownloadEventDto>('downloads:event', (event) => callback(event.payload)),
+
+  extractClipboardLink: (text: string) => invoke<string | null>('extract_clipboard_link', { text }),
+  resolveAnyLink: (url: string) => invoke<ResolvedAnyLinkDto>('resolve_any_link', { url }),
+  enqueueHttpDownload: (request: EnqueueHttpRequest) => invoke<string>('enqueue_http_download', { request }),
+  enqueueMediaDownloads: (request: EnqueueMediaRequest) =>
+    invoke<string[]>('enqueue_media_downloads', { request }),
+
+  inspectTorrentFile: (path: string) => invoke<TorrentInspectionDto>('inspect_torrent_file', { path }),
+  resolveMagnetMetadata: (magnetUri: string) =>
+    invoke<TorrentInspectionDto>('resolve_magnet_metadata', { magnetUri }),
+  enqueueTorrentDownload: (request: EnqueueTorrentRequest) =>
+    invoke<string>('enqueue_torrent_download', { request }),
+  createTorrentShare: (sourcePath: string, trackers: string[] = []) =>
+    invoke<CreatedTorrentShareDto>('create_torrent_share', { sourcePath, trackers }),
+  clearTorrentMetadataCache: () => invoke<number>('clear_torrent_metadata_cache'),
+
+  importMediaCookies: (platformFamily: string, filePath: string) =>
+    invoke<number>('import_media_cookies', { platformFamily, filePath }),
+  listMediaCookieFamilies: () => invoke<string[]>('list_media_cookie_families'),
+  deleteMediaCookies: (platformFamily: string) =>
+    invoke<void>('delete_media_cookies', { platformFamily }),
+
+  p2pPrepareSend: (paths: string[]) => invoke<P2pPreparedSendDto>('p2p_prepare_send', { paths }),
+  p2pReadChunk: (sendId: string, fileId: number, offset: number, length: number) =>
+    invoke<string>('p2p_read_chunk', { sendId, fileId, offset, length }),
+  p2pFileSha256: (sendId: string, fileId: number) =>
+    invoke<string>('p2p_file_sha256', { sendId, fileId }),
+  p2pCloseSend: (sendId: string) => invoke<void>('p2p_close_send', { sendId }),
+  p2pBeginReceive: (
+    manifest: P2pManifest,
+    destinationDir: string,
+    jobId: string | null = null,
+  ) => invoke<P2pReceiveStartedDto>('p2p_begin_receive', { manifest, destinationDir, jobId }),
+  p2pWriteChunk: (receiveId: string, fileId: number, dataBase64: string) =>
+    invoke<number>('p2p_write_chunk', { receiveId, fileId, dataBase64 }),
+  p2pFinishFile: (receiveId: string, fileId: number, expectedSha256: string) =>
+    invoke<void>('p2p_finish_file', { receiveId, fileId, expectedSha256 }),
+  p2pFinalizeReceive: (receiveId: string) => invoke<string>('p2p_finalize_receive', { receiveId }),
+  p2pAbortReceive: (receiveId: string, errorMessage: string | null = null) =>
+    invoke<void>('p2p_abort_receive', { receiveId, errorMessage }),
+  p2pUpdateReceiveProgress: (
+    receiveId: string,
+    downloadedBytes: number,
+    speedBytesPerSec: number | null,
+  ) => invoke<void>('p2p_update_receive_progress', { receiveId, downloadedBytes, speedBytesPerSec }),
+
   openUrl,
 };

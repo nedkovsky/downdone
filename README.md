@@ -16,7 +16,7 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
     <td width="50%" valign="top">
       <h3>📥 Download by link</h3>
       <p>Paste an HTTP/HTTPS link and save the file. Supported public cloud links also work without connecting an account.</p>
-      <sub>macOS</sub>
+      <sub>macOS · Windows</sub>
     </td>
     <td width="50%" valign="top">
       <h3>☁️ Browse your clouds</h3>
@@ -28,12 +28,12 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
     <td width="50%" valign="top">
       <h3>🎬 Save video &amp; audio</h3>
       <p>Choose video quality and format, save an audio track, or download a supported playlist.</p>
-      <sub>macOS</sub>
+      <sub>macOS · Windows</sub>
     </td>
     <td width="50%" valign="top">
       <h3>🧲 Choose your torrent files</h3>
       <p>Open a magnet link or a .torrent file and select the files you want, without a separate torrent client.</p>
-      <sub>macOS</sub>
+      <sub>macOS · Windows</sub>
     </td>
   </tr>
   <tr>
@@ -45,7 +45,7 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
     <td width="50%" valign="top">
       <h3>🔗 Share with a browser</h3>
       <p>Create a one-time link. The recipient downloads in their browser without installing DownDone; keep the sending app open during the transfer.</p>
-      <sub>macOS</sub>
+      <sub>macOS · Windows</sub>
     </td>
   </tr>
 </table>

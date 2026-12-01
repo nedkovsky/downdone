@@ -89,6 +89,39 @@ pub struct TorrentJobInfo {
     pub output: TorrentOutputPlan,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TorrentSettings {
+    pub max_concurrent_torrents: usize,
+    pub max_download_limit_kbps: u64,
+    pub max_upload_limit_kbps: u64,
+    pub seed_after_download: bool,
+    pub seed_ratio_limit: f64,
+    pub seed_time_minutes: u32,
+    pub require_encryption: bool,
+    pub trackers_only: bool,
+    pub enable_ipv6_dht: bool,
+    pub listen_port: u16,
+    pub dht_listen_port: u16,
+}
+impl Default for TorrentSettings {
+    fn default() -> Self {
+        Self {
+            max_concurrent_torrents: 2,
+            max_download_limit_kbps: 0,
+            max_upload_limit_kbps: 0,
+            seed_after_download: true,
+            seed_ratio_limit: 1.0,
+            seed_time_minutes: 60,
+            require_encryption: true,
+            trackers_only: false,
+            enable_ipv6_dht: true,
+            listen_port: 0,
+            dht_listen_port: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedDownloadJob {
@@ -131,6 +164,16 @@ pub struct PersistedDownloadJob {
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub torrent: Option<TorrentJobInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_options_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_torrent_files: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_metadata_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_thumbnail_url: Option<String>,
     #[serde(serialize_with = "serialize_version_four")]
     pub schema_version: i32,
 }
@@ -181,6 +224,16 @@ struct JobInput {
     error_message: Option<String>,
     #[serde(default)]
     torrent: Option<TorrentJobInfo>,
+    #[serde(default)]
+    media_options_json: Option<String>,
+    #[serde(default)]
+    selected_torrent_files: Option<Vec<u32>>,
+    #[serde(default)]
+    torrent_metadata_path: Option<String>,
+    #[serde(default)]
+    provider_label: Option<String>,
+    #[serde(default)]
+    media_thumbnail_url: Option<String>,
     #[serde(default = "version_one")]
     schema_version: i32,
 }
@@ -222,6 +275,11 @@ impl<'de> Deserialize<'de> for PersistedDownloadJob {
             total_bytes: j.total_bytes,
             error_message: j.error_message,
             torrent: j.torrent,
+            media_options_json: j.media_options_json,
+            selected_torrent_files: j.selected_torrent_files,
+            torrent_metadata_path: j.torrent_metadata_path,
+            provider_label: j.provider_label,
+            media_thumbnail_url: j.media_thumbnail_url,
             schema_version: j.schema_version,
         })
     }
@@ -258,6 +316,177 @@ impl From<PersistedDownloadJob> for DownloadJob {
     }
 }
 impl DownloadJob {
+    fn base_persisted(
+        provider_id: String,
+        provider_label: Option<String>,
+        engine_id: DownloadEngineKind,
+        resource_type: LinkResourceType,
+        source_path: String,
+        name: String,
+        local_path: String,
+        expected_size: Option<i64>,
+        is_directory: bool,
+    ) -> PersistedDownloadJob {
+        PersistedDownloadJob {
+            id: Uuid::new_v4(),
+            account_id: String::new(),
+            remote_name: String::new(),
+            public_key: None,
+            provider_id,
+            engine_id,
+            is_directory,
+            resource_type,
+            source_path,
+            name,
+            local_path,
+            expected_size,
+            allow_overwrite: false,
+            metadata: BTreeMap::new(),
+            added_at: Utc::now(),
+            status: DownloadStatus::Queued,
+            started_at: None,
+            completed_at: None,
+            bytes_downloaded: 0,
+            total_bytes: if is_directory { None } else { expected_size },
+            error_message: None,
+            torrent: None,
+            media_options_json: None,
+            selected_torrent_files: None,
+            torrent_metadata_path: None,
+            provider_label,
+            media_thumbnail_url: None,
+            schema_version: 4,
+        }
+    }
+
+    pub fn new_http(
+        url: impl Into<String>,
+        name: impl Into<String>,
+        local_path: impl Into<String>,
+        expected_size: Option<i64>,
+    ) -> Self {
+        let source_path = url.into();
+        let transient_source_url = Url::parse(&source_path).ok();
+        let persisted = Self::base_persisted(
+            "http".into(),
+            Some("Direct HTTP".into()),
+            DownloadEngineKind::Aria2,
+            LinkResourceType::File,
+            source_path,
+            name.into(),
+            local_path.into(),
+            expected_size,
+            false,
+        );
+        let mut job = Self::from(persisted);
+        job.transient_source_url = transient_source_url;
+        job
+    }
+
+    pub fn new_cloud_public(
+        provider_id: impl Into<String>,
+        provider_label: impl Into<String>,
+        source_url: impl Into<String>,
+        name: impl Into<String>,
+        local_path: impl Into<String>,
+        expected_size: Option<i64>,
+    ) -> Self {
+        let source_path = source_url.into();
+        let label = provider_label.into();
+        let transient_source_url = Url::parse(&source_path).ok();
+        let mut persisted = Self::base_persisted(
+            provider_id.into(),
+            (!label.is_empty()).then_some(label),
+            DownloadEngineKind::CloudPublic,
+            LinkResourceType::File,
+            source_path.clone(),
+            name.into(),
+            local_path.into(),
+            expected_size,
+            false,
+        );
+        persisted.public_key = Some(source_path);
+        let mut job = Self::from(persisted);
+        job.transient_source_url = transient_source_url;
+        job
+    }
+
+    pub fn new_media(
+        source_url: impl Into<String>,
+        name: impl Into<String>,
+        local_path: impl Into<String>,
+        media_options_json: Option<String>,
+        thumbnail_url: Option<String>,
+    ) -> Self {
+        let source_path = source_url.into();
+        let mut persisted = Self::base_persisted(
+            "media".into(),
+            Some("Media".into()),
+            DownloadEngineKind::Ytdlp,
+            LinkResourceType::Video,
+            source_path,
+            name.into(),
+            local_path.into(),
+            None,
+            false,
+        );
+        persisted.media_options_json = media_options_json;
+        persisted.media_thumbnail_url = thumbnail_url;
+        Self::from(persisted)
+    }
+
+    pub fn new_torrent(
+        source: impl Into<String>,
+        name: impl Into<String>,
+        local_path: impl Into<String>,
+        torrent: Option<TorrentJobInfo>,
+        selected_files: Option<Vec<u32>>,
+        metadata_path: Option<String>,
+    ) -> Self {
+        let is_directory = torrent.as_ref().is_some_and(|t| t.output.is_directory);
+        let expected_size = torrent.as_ref().map(|t| t.metadata.total_size);
+        let mut persisted = Self::base_persisted(
+            "torrent".into(),
+            Some("BitTorrent".into()),
+            DownloadEngineKind::Torrent,
+            LinkResourceType::Torrent,
+            source.into(),
+            name.into(),
+            local_path.into(),
+            expected_size,
+            is_directory,
+        );
+        persisted.total_bytes = expected_size;
+        persisted.torrent = torrent;
+        persisted.selected_torrent_files = selected_files;
+        persisted.torrent_metadata_path = metadata_path;
+        Self::from(persisted)
+    }
+
+    pub fn new_p2p_share(
+        share_url: impl Into<String>,
+        name: impl Into<String>,
+        local_path: impl Into<String>,
+        expected_size: Option<i64>,
+    ) -> Self {
+        let source_path = share_url.into();
+        let transient_source_url = Url::parse(&source_path).ok();
+        let persisted = Self::base_persisted(
+            "p2p-share".into(),
+            Some("P2P Share".into()),
+            DownloadEngineKind::P2pShare,
+            LinkResourceType::File,
+            source_path,
+            name.into(),
+            local_path.into(),
+            expected_size,
+            false,
+        );
+        let mut job = Self::from(persisted);
+        job.transient_source_url = transient_source_url;
+        job
+    }
+
     pub fn source_spec(&self) -> String {
         let remote = self
             .persisted

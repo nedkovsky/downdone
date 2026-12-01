@@ -1,21 +1,420 @@
-export interface CommandError { code: string; message: string; retryAfterSeconds: number | null }
-export interface ComponentDownloadProgressDto { id: string; stage: string; downloadedBytes: number; totalBytes: number | null; message: string | null }
-export interface ComponentStatusDto { id: string; displayName: string; state: string; source: string; version: string | null; path: string | null; architecture: string | null; integrity: string; message: string | null; hasCustomPath: boolean }
-export interface AccountDto { id: string; displayName: string; provider: string; remoteName: string; source: string; isDeletable: boolean; status: string; errorMessage: string | null; backoffRemainingSeconds: number | null; needsReconnect: boolean }
-export interface StorageItemDto { id: string; name: string; remotePath: string; isDirectory: boolean; sizeBytes: number | null; modifiedAt: string | null }
-export interface DirectoryListingDto { accountId: string; remotePath: string; items: StorageItemDto[] }
-export interface DownloadJobDto { id: string; name: string; remotePath: string; accountId: string; accountDisplayName: string; engineKind: string; isDirectory: boolean; destinationPath: string; status: string; downloadedBytes: number; totalBytes: number | null; speedBytesPerSec: number | null; etaSeconds: number | null; errorMessage: string | null; createdAt: string; finishedAt: string | null; destinationExists: boolean; canRetry: boolean; canRedownload: boolean; canPause: boolean; canResume: boolean; canCancel: boolean }
-export interface DownloadEventDto { kind: string; jobId?: string; job?: DownloadJobDto }
-export interface OAuthPendingResultDto { sessionId: string; provider: string; suggestedDisplayName: string; driveInfoSummary: string | null }
+export interface CommandError {
+  code: string;
+  message: string;
+  retryAfterSeconds: number | null;
+}
+
+export interface ComponentDownloadProgressDto {
+  id: string;
+  stage: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  message: string | null;
+}
+
+export interface ComponentStatusDto {
+  id: string;
+  displayName: string;
+  state: string;
+  source: string;
+  version: string | null;
+  path: string | null;
+  architecture: string | null;
+  integrity: string;
+  message: string | null;
+  hasCustomPath: boolean;
+}
+
+export interface AccountDto {
+  id: string;
+  displayName: string;
+  provider: string;
+  remoteName: string;
+  source: string;
+  isDeletable: boolean;
+  status: string;
+  errorMessage: string | null;
+  backoffRemainingSeconds: number | null;
+  needsReconnect: boolean;
+}
+
+export interface StorageItemDto {
+  id: string;
+  name: string;
+  remotePath: string;
+  isDirectory: boolean;
+  sizeBytes: number | null;
+  modifiedAt: string | null;
+}
+
+export interface DirectoryListingDto {
+  accountId: string;
+  remotePath: string;
+  items: StorageItemDto[];
+}
+
+export interface DownloadJobDto {
+  id: string;
+  name: string;
+  remotePath: string;
+  accountId: string;
+  accountDisplayName: string;
+  engineKind: string;
+  isDirectory: boolean;
+  destinationPath: string;
+  status: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  speedBytesPerSec: number | null;
+  etaSeconds: number | null;
+  errorMessage: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+  destinationExists: boolean;
+  canRetry: boolean;
+  canRedownload: boolean;
+  canPause: boolean;
+  canResume: boolean;
+  canCancel: boolean;
+  providerLabel: string | null;
+  torrentPeers: number | null;
+  torrentSeeders: number | null;
+  uploadSpeedBytesPerSec: number | null;
+  shareRatio: number | null;
+  isSeeding: boolean;
+  canStopSeeding: boolean;
+  thumbnailUrl: string | null;
+}
+
+export interface DownloadEventDto {
+  kind: string;
+  jobId?: string;
+  job?: DownloadJobDto;
+}
+
+export interface OAuthPendingResultDto {
+  sessionId: string;
+  provider: string;
+  suggestedDisplayName: string;
+  driveInfoSummary: string | null;
+}
+
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type Language = 'system' | 'en' | 'ru';
 export type OverwriteBehavior = 'ask' | 'skip' | 'replace';
-export interface AppSettings { themePreference: ThemePreference; language: Language; defaultDownloadDir: string | null; maxConcurrentDownloads: number; overwriteBehavior: OverwriteBehavior; preventSleep: boolean; automaticallyCheckForUpdates: boolean; lanReceivingEnabled: boolean; lanDeviceId: string | null; customComponentPaths: Record<string, string> }
-export interface EnqueueItem { remotePath: string; name: string; isDirectory: boolean; sizeBytes: number | null }
-export interface EnqueueRcloneRequest { accountId: string; destinationDir: string; items: EnqueueItem[]; allowOverwrite?: boolean }
+
+export interface TorrentSettings {
+  maxConcurrentTorrents: number;
+  maxDownloadLimitKbps: number;
+  maxUploadLimitKbps: number;
+  seedAfterDownload: boolean;
+  seedRatioLimit: number;
+  seedTimeMinutes: number;
+  requireEncryption: boolean;
+  trackersOnly: boolean;
+  enableIpv6Dht: boolean;
+  listenPort: number;
+  dhtListenPort: number;
+}
+
+export const DEFAULT_TORRENT_SETTINGS: TorrentSettings = {
+  maxConcurrentTorrents: 2,
+  maxDownloadLimitKbps: 0,
+  maxUploadLimitKbps: 0,
+  seedAfterDownload: true,
+  seedRatioLimit: 1.0,
+  seedTimeMinutes: 60,
+  requireEncryption: true,
+  trackersOnly: false,
+  enableIpv6Dht: true,
+  listenPort: 0,
+  dhtListenPort: 0,
+};
+
+export interface AppSettings {
+  themePreference: ThemePreference;
+  language: Language;
+  defaultDownloadDir: string | null;
+  maxConcurrentDownloads: number;
+  overwriteBehavior: OverwriteBehavior;
+  preventSleep: boolean;
+  automaticallyCheckForUpdates: boolean;
+  lanReceivingEnabled: boolean;
+  lanDeviceId: string | null;
+  lanDeviceName: string | null;
+  torrentSettings: TorrentSettings;
+  torrentNoticeAccepted: boolean;
+  customComponentPaths: Record<string, string>;
+}
+
+export interface EnqueueItem {
+  remotePath: string;
+  name: string;
+  isDirectory: boolean;
+  sizeBytes: number | null;
+}
+
+export interface EnqueueRcloneRequest {
+  accountId: string;
+  destinationDir: string;
+  items: EnqueueItem[];
+  allowOverwrite?: boolean;
+}
+
 export type CloudProvider = 'google-drive' | 'dropbox' | 'onedrive';
 
-export interface LanPeerInfo { id:string; name:string; os:string; address:string }
-export interface LanIncomingRequestInfo { id:string; offer:{ senderID:string; senderName:string; os:string; shareName:string; fileCount:number; totalBytes:number; preview:string[]; isMultiFile:boolean; directoryCount:number }; sas:string }
-export interface LanTransferInfo { id:string; peerId:string; direction:string; status:string; sas:string|null; bytesTransferred:number; totalBytes:number; currentFile:string; error:string|null }
-export interface LanSnapshot { deviceId:string; deviceName:string; receivingEnabled:boolean; browsingEnabled:boolean; discoveryError:string|null; peers:LanPeerInfo[]; incoming:LanIncomingRequestInfo[]; transfers:LanTransferInfo[] }
+export interface LanPeerInfo {
+  id: string;
+  name: string;
+  os: string;
+  address: string;
+}
+
+export interface LanIncomingRequestInfo {
+  id: string;
+  offer: {
+    senderID: string;
+    senderName: string;
+    os: string;
+    shareName: string;
+    fileCount: number;
+    totalBytes: number;
+    preview: string[];
+    isMultiFile: boolean;
+    directoryCount: number;
+  };
+  sas: string;
+}
+
+export interface LanTransferInfo {
+  id: string;
+  peerId: string;
+  direction: string;
+  status: string;
+  sas: string | null;
+  bytesTransferred: number;
+  totalBytes: number;
+  currentFile: string;
+  error: string | null;
+}
+
+export interface LanSnapshot {
+  deviceId: string;
+  deviceName: string;
+  receivingEnabled: boolean;
+  browsingEnabled: boolean;
+  discoveryError: string | null;
+  peers: LanPeerInfo[];
+  incoming: LanIncomingRequestInfo[];
+  transfers: LanTransferInfo[];
+}
+
+export type MediaDownloadMode = 'video' | 'audio';
+export type MediaVideoContainer = 'auto' | 'mp4' | 'mkv' | 'webm';
+export type MediaAudioFormat = 'original' | 'mp3' | 'm4a' | 'flac' | 'wav';
+
+export interface MediaExportOptions {
+  mode: MediaDownloadMode;
+  qualityId: string;
+  videoContainer: MediaVideoContainer;
+  audioFormat: MediaAudioFormat;
+  mp3BitrateKbps: number;
+  wavSampleRate?: number | null;
+  wavChannels?: number | null;
+  audioLanguage?: string | null;
+  includeSubtitles: boolean;
+  subtitleLanguage?: string | null;
+  includeThumbnail: boolean;
+  liveDurationSeconds?: number | null;
+}
+
+export interface MediaQualityOption {
+  id: string;
+  label: string;
+  height?: number | null;
+  fps?: number | null;
+  estimatedSizeBytes?: number | null;
+  hasMp4Compatible: boolean;
+  hasWebmCompatible: boolean;
+}
+
+export interface MediaAudioLanguage {
+  code: string;
+  label: string;
+}
+
+export interface MediaPlaylistItem {
+  id: string;
+  title: string;
+  url: string;
+  durationSeconds?: number | null;
+  thumbnailUrl?: string | null;
+}
+
+export interface MediaMetadata {
+  platform: string;
+  platformName: string;
+  sourceUrl: string;
+  title: string;
+  author?: string | null;
+  durationSeconds?: number | null;
+  thumbnailUrl?: string | null;
+  isLive: boolean;
+  isIncompleteMetadata: boolean;
+  videoQualities: MediaQualityOption[];
+  availableContainers: MediaVideoContainer[];
+  audioLanguages: MediaAudioLanguage[];
+  hasSubtitles: boolean;
+  subtitleLanguages?: string[];
+  playlistItems: MediaPlaylistItem[];
+}
+
+export interface TorrentFileEntry {
+  index: number;
+  path: string;
+  sizeBytes: number;
+}
+
+export interface TorrentMetadata {
+  infoHash: string;
+  name: string;
+  totalSizeBytes: number;
+  pieceLength: number;
+  isPrivate: boolean;
+  files: TorrentFileEntry[];
+  trackers: string[];
+  comment?: string | null;
+}
+
+export interface P2pManifestFile {
+  id: number;
+  relativePath: string;
+  sizeBytes: number;
+}
+
+export interface P2pManifest {
+  rootName: string;
+  isDirectory: boolean;
+  totalBytes: number;
+  files: P2pManifestFile[];
+}
+
+export type ResolvedAnyLinkDto =
+  | {
+      kind: 'directHttp';
+      originalUrl: string;
+      directUrl: string;
+      providerId: string;
+      providerName: string;
+      fileName: string;
+      sizeBytes: number | null;
+      supportsResume: boolean;
+      warning: string | null;
+    }
+  | {
+      kind: 'cloudPublic';
+      originalUrl: string;
+      providerId: string;
+      providerName: string;
+      fileName: string;
+      sizeBytes: number | null;
+      isFolder: boolean;
+      folderItemCount: number | null;
+      supportsResume: boolean;
+      warning: string | null;
+    }
+  | {
+      kind: 'htmlPage';
+      originalUrl: string;
+      title: string | null;
+      warning: string | null;
+    }
+  | {
+      kind: 'media';
+      metadata: MediaMetadata;
+      missingTools: string[];
+    }
+  | {
+      kind: 'mediaToolMissing';
+      originalUrl: string;
+      platformId: string;
+      platformName: string;
+      missingTools: string[];
+    }
+  | {
+      kind: 'magnet';
+      infoHash: string;
+      displayName: string | null;
+      trackers: string[];
+      rawUri: string;
+      aria2Missing: boolean;
+    }
+  | {
+      kind: 'p2pShare';
+      sessionId: string;
+      secret: string;
+      signalingOrigin: string;
+      canonicalWebUrl: string;
+    };
+
+export interface EnqueueHttpRequest {
+  url: string;
+  fileName: string;
+  destinationDir: string;
+  sizeBytes?: number | null;
+  engineKind: 'publicHTTP' | 'cloudPublic' | 'aria2';
+  providerLabel?: string | null;
+  isFolder?: boolean;
+}
+
+export interface EnqueueMediaItem {
+  url: string;
+  title: string;
+  thumbnailUrl?: string | null;
+  platformName?: string | null;
+}
+
+export interface EnqueueMediaRequest {
+  items: EnqueueMediaItem[];
+  destinationDir: string;
+  options: MediaExportOptions;
+}
+
+export interface TorrentInspectionDto {
+  metadata: TorrentMetadata;
+  torrentPath: string;
+  aria2Missing: boolean;
+}
+
+export interface EnqueueTorrentRequest {
+  sourcePath: string;
+  torrentMetadataPath?: string | null;
+  name: string;
+  totalSizeBytes?: number | null;
+  selectedFileIndices?: number[] | null;
+  destinationDir: string;
+}
+
+export interface CreatedTorrentShareDto {
+  torrentPath: string;
+  infoHash: string;
+  magnetUri: string;
+  name: string;
+  totalSizeBytes: number;
+  fileCount: number;
+  jobId: string;
+}
+
+export interface P2pPreparedSendDto {
+  sendId: string;
+  manifest: P2pManifest;
+}
+
+export interface P2pReceiveStartedDto {
+  receiveId: string;
+  jobId: string;
+}
+
+export function isComponentUsable(c: ComponentStatusDto): boolean {
+  return c.state === 'ready' || c.state === 'warning';
+}

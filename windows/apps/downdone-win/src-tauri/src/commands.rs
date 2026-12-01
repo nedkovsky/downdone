@@ -1,7 +1,7 @@
 use crate::{
     dto::*,
-    settings::AppSettings,
-    state::{AccountUiStatus, AppState, PendingOAuthSession},
+    settings::{AppSettings, OverwriteBehavior},
+    state::{default_hostname, AccountUiStatus, AppState, PendingOAuthSession},
 };
 use downdone_core::{
     cloud::{
@@ -9,21 +9,38 @@ use downdone_core::{
         oauth::CloudOAuthService,
         providers::{CloudAccountCredentials, CloudProviderKind},
     },
-    dependencies::{
-        ComponentStatus, DependencyComponentSource, DependencyValidationState, UserPathStore,
-    },
+    dependencies::{ComponentStatus, DependencyComponentSource, DependencyValidationState},
     downloads::DownloadRequest,
+    http::{
+        extract_clipboard_url, resolve_link, safe_local_name, validate_public_url,
+        ResolvedLinkKind, SafeHttpProxy,
+    },
+    lan::manager::LanSnapshot,
+    media::{classify_media_url, MediaError},
     models::{
         account::AccountSource,
-        download_job::{DownloadEngineKind, DownloadJob, DownloadStatus, LinkResourceType},
+        download_job::{
+            DownloadEngineKind, DownloadJob, DownloadStatus, LinkResourceType,
+            TorrentFileEntry as JobTorrentFileEntry, TorrentJobInfo,
+            TorrentMetadata as JobTorrentMetadata, TorrentOutputPlan, TorrentSourceKind,
+        },
+    },
+    p2p::{
+        compute_file_sha256, parse_p2p_share_link, prepare_send_manifest, read_verified_chunk,
+        P2pManifest, P2pReceiveSession,
     },
     rclone::{RcloneConfigMode, RcloneService, StorageItemKind},
+    torrent::{
+        clear_metadata_cache, create_torrent_from_path, parse_magnet_uri, parse_torrent_bytes,
+        resolve_magnet_metadata as core_resolve_magnet_metadata, TorrentMetadata,
+    },
 };
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
@@ -66,7 +83,7 @@ fn account_dto(state: &AppState, a: Account) -> AccountDto {
     }
 }
 fn component_dto(state: &AppState, c: ComponentStatus) -> ComponentStatusDto {
-    let has_custom_path = state.user_paths.get(&c.id).is_some();
+    let has_custom_path = state.has_custom_component_path(&c.id);
     let status = match &c.state {
         DependencyValidationState::Ready => "ready",
         DependencyValidationState::Warning(_) => "warning",
@@ -99,15 +116,27 @@ fn component_dto(state: &AppState, c: ComponentStatus) -> ComponentStatusDto {
         has_custom_path,
     }
 }
-pub(crate) fn job_dto(state: &AppState, j: &DownloadJob) -> DownloadJobDto {
+pub(crate) fn job_dto_with_accounts(
+    state: &AppState,
+    j: &DownloadJob,
+    account_names: &HashMap<String, String>,
+) -> DownloadJobDto {
     let p = &j.persisted;
-    let display = state
-        .accounts()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|a| a.id == p.account_id)
-        .map(|a| a.display_name)
-        .unwrap_or_else(|| p.remote_name.clone());
+    let display = account_names
+        .get(&p.account_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            if !p.remote_name.is_empty() {
+                p.remote_name.clone()
+            } else {
+                p.provider_label.clone().unwrap_or_default()
+            }
+        });
+    let is_seeding = matches!(
+        p.status,
+        DownloadStatus::Preparing | DownloadStatus::Downloading
+    ) && j.stage.as_deref() == Some("seeding");
+    let can_stop_seeding = is_seeding && p.engine_id == DownloadEngineKind::Torrent;
     DownloadJobDto {
         id: p.id.to_string(),
         name: p.name.clone(),
@@ -148,6 +177,14 @@ pub(crate) fn job_dto(state: &AppState, j: &DownloadJob) -> DownloadJobDto {
                 | DownloadStatus::Downloading
                 | DownloadStatus::Paused
         ),
+        provider_label: p.provider_label.clone(),
+        torrent_peers: j.peer_count.and_then(|v| u32::try_from(v).ok()),
+        torrent_seeders: j.seeder_count.and_then(|v| u32::try_from(v).ok()),
+        upload_speed_bytes_per_sec: j.upload_speed,
+        share_ratio: j.seed_ratio,
+        is_seeding,
+        can_stop_seeding,
+        thumbnail_url: p.media_thumbnail_url.clone(),
     }
 }
 #[tauri::command]
@@ -338,12 +375,18 @@ pub async fn set_custom_component_path(
     id: String,
     path: String,
 ) -> Result<ComponentStatusDto, CommandError> {
+    let key = state.user_path_key_for_component(&id)?;
     let mut settings = state
         .settings
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    settings.custom_component_paths.insert(id.clone(), path);
+    settings.custom_component_paths.remove(&id);
+    if path.trim().is_empty() {
+        settings.custom_component_paths.remove(&key);
+    } else {
+        settings.custom_component_paths.insert(key, path);
+    }
     state.update_settings(settings)?;
     validate_component(state, id).await
 }
@@ -352,12 +395,14 @@ pub async fn reset_component_path(
     state: Shared<'_>,
     id: String,
 ) -> Result<ComponentStatusDto, CommandError> {
+    let key = state.user_path_key_for_component(&id)?;
     let mut settings = state
         .settings
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     settings.custom_component_paths.remove(&id);
+    settings.custom_component_paths.remove(&key);
     state.update_settings(settings)?;
     validate_component(state, id).await
 }
@@ -463,6 +508,7 @@ pub fn add_yandex_account(
         .account_manager
         .add_yandex_account(&display_name, &token, &existing(&state))
         .map_err(|e| err("account", e))?;
+    state.refresh_account_name_cache();
     Ok(account_dto(&state, a))
 }
 #[tauri::command]
@@ -580,6 +626,7 @@ pub fn complete_cloud_oauth(
             )
             .map_err(|e| err("account", e))?
     };
+    state.refresh_account_name_cache();
     Ok(account_dto(&state, a))
 }
 #[tauri::command]
@@ -592,6 +639,7 @@ pub fn rename_account(
         .account_manager
         .rename_account(&account_id, &new_display_name)
         .map_err(|e| err("account", e))?;
+    state.refresh_account_name_cache();
     Ok(account_dto(&state, a))
 }
 #[tauri::command]
@@ -642,11 +690,12 @@ pub struct EnqueueRcloneRequest {
 }
 #[tauri::command]
 pub fn list_downloads(state: Shared<'_>) -> Vec<DownloadJobDto> {
+    let account_names = state.account_display_names();
     state
         .download_manager
         .jobs()
         .iter()
-        .map(|j| job_dto(&state, j))
+        .map(|j| job_dto_with_accounts(&state, j, &account_names))
         .collect()
 }
 #[tauri::command]
@@ -845,4 +894,1043 @@ pub fn lan_accept_incoming(
 #[tauri::command]
 pub fn lan_decline_incoming(state: Shared<'_>, request_id: Uuid) {
     state.lan_manager.decline_incoming(request_id);
+}
+
+#[tauri::command]
+pub fn lan_set_device_name(state: Shared<'_>, name: String) -> Result<LanSnapshot, CommandError> {
+    let trimmed = name.trim();
+    let mut settings = get_settings(state.clone());
+    settings.lan_device_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    state.update_settings(settings)?;
+    let effective = if trimmed.is_empty() {
+        default_hostname()
+    } else {
+        trimmed.to_string()
+    };
+    state.lan_manager.set_device_name(effective);
+    Ok(state.lan_manager.snapshot())
+}
+
+#[tauri::command]
+pub fn stop_seeding(state: Shared<'_>, job_id: String) -> Result<(), CommandError> {
+    state.download_manager.stop_seeding(id(&job_id)?);
+    Ok(())
+}
+
+async fn pick_filtered_file(
+    app: AppHandle,
+    filter_name: &str,
+    extensions: &[&str],
+) -> Result<Option<String>, CommandError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter(filter_name, extensions)
+        .pick_file(move |path| {
+            let _ = tx.send(path);
+        });
+    rx.await
+        .map_err(|e| err("dialog", e))?
+        .map(|p| {
+            p.into_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .map_err(|e| err("dialog", e))
+        })
+        .transpose()
+}
+
+#[tauri::command]
+pub async fn pick_torrent_file(app: AppHandle) -> Result<Option<String>, CommandError> {
+    pick_filtered_file(app, "BitTorrent", &["torrent"]).await
+}
+
+#[tauri::command]
+pub async fn pick_cookies_file(app: AppHandle) -> Result<Option<String>, CommandError> {
+    pick_filtered_file(app, "Cookies", &["txt"]).await
+}
+
+#[tauri::command]
+pub fn extract_clipboard_link(text: String) -> Option<String> {
+    extract_clipboard_url(&text)
+}
+
+#[tauri::command]
+pub async fn resolve_any_link(
+    state: Shared<'_>,
+    url: String,
+) -> Result<ResolvedAnyLinkDto, CommandError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::new("invalid_url", "URL cannot be empty"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. P2P share link
+    if let Ok(link) = parse_p2p_share_link(trimmed) {
+        return Ok(ResolvedAnyLinkDto::P2pShare {
+            session_id: link.session_id,
+            secret: link.secret,
+            signaling_origin: link.signaling_origin,
+            canonical_web_url: link.canonical_web_url,
+        });
+    }
+    if lower.starts_with("downdone://")
+        || lower.starts_with("https://dd.denbych.com/s/")
+        || lower.starts_with("https://downdone.denbych.com/s/")
+        || lower.starts_with("http://dd.denbych.com/s/")
+        || lower.starts_with("http://downdone.denbych.com/s/")
+    {
+        return Err(parse_p2p_share_link(trimmed)
+            .map_err(|e| err("p2p_link", e))
+            .unwrap_err());
+    }
+
+    // 2. Magnet link
+    if lower.starts_with("magnet:") {
+        let parsed = parse_magnet_uri(trimmed).map_err(|e| err("magnet", e))?;
+        let aria2_missing = state.dependencies.sync_candidate_path("aria2").is_none();
+        return Ok(ResolvedAnyLinkDto::Magnet {
+            info_hash: parsed.info_hash,
+            display_name: parsed.display_name,
+            trackers: parsed.trackers,
+            raw_uri: parsed.raw_uri,
+            aria2_missing,
+        });
+    }
+
+    // 3. Media link (closed 11-platform allowlist)
+    if let Some(matched) = classify_media_url(trimmed) {
+        let mut missing_tools = Vec::new();
+        for tool_id in ["yt-dlp", "ffmpeg", "ffprobe", "quickjs"] {
+            if state.dependencies.sync_candidate_path(tool_id).is_none() {
+                missing_tools.push(tool_id.to_string());
+            }
+        }
+        if missing_tools.iter().any(|t| t == "yt-dlp") {
+            return Ok(ResolvedAnyLinkDto::MediaToolMissing {
+                original_url: matched.normalized_url,
+                platform_id: matched.platform.id().to_string(),
+                platform_name: matched.platform.display_name().to_string(),
+                missing_tools,
+            });
+        }
+        let media_service = state.build_media_service()?;
+        let metadata = media_service
+            .probe_metadata(&matched.normalized_url)
+            .await
+            .map_err(|e| match e {
+                MediaError::AuthenticationRequired(_) => {
+                    CommandError::new("media_auth_required", e.to_string())
+                }
+                other => err("media", other),
+            })?;
+        return Ok(ResolvedAnyLinkDto::Media {
+            metadata,
+            missing_tools,
+        });
+    }
+
+    // 4. Cloud Public & Direct HTTP
+    let resolved = resolve_link(trimmed).await.map_err(|e| err("http", e))?;
+    match resolved.kind {
+        ResolvedLinkKind::DirectHttp => Ok(ResolvedAnyLinkDto::DirectHttp {
+            original_url: resolved.original_url.clone(),
+            direct_url: resolved.direct_url.unwrap_or(resolved.original_url),
+            provider_id: resolved.provider_id,
+            provider_name: resolved.provider_name,
+            file_name: resolved.file_name,
+            size_bytes: resolved.size_bytes,
+            supports_resume: resolved.supports_resume,
+            warning: resolved.warning,
+        }),
+        ResolvedLinkKind::YandexPublicFile
+        | ResolvedLinkKind::YandexPublicFolder
+        | ResolvedLinkKind::GoogleDrivePublic
+        | ResolvedLinkKind::DropboxPublic
+        | ResolvedLinkKind::OneDrivePublic => Ok(ResolvedAnyLinkDto::CloudPublic {
+            original_url: resolved.original_url,
+            provider_id: resolved.provider_id,
+            provider_name: resolved.provider_name,
+            file_name: resolved.file_name,
+            size_bytes: resolved.size_bytes,
+            is_folder: resolved.is_folder,
+            folder_item_count: resolved.folder_items.as_ref().map(Vec::len),
+            supports_resume: resolved.supports_resume,
+            warning: resolved.warning,
+        }),
+        ResolvedLinkKind::HtmlPage { title } => Ok(ResolvedAnyLinkDto::HtmlPage {
+            original_url: resolved.original_url,
+            title,
+            warning: resolved.warning,
+        }),
+    }
+}
+
+#[tauri::command]
+pub fn enqueue_http_download(
+    state: Shared<'_>,
+    request: EnqueueHttpRequest,
+) -> Result<String, CommandError> {
+    if request.destination_dir.trim().is_empty() {
+        return Err(CommandError::new("path", "Destination folder is required"));
+    }
+    validate_public_url(&request.url).map_err(|e| err("http", e))?;
+    let safe_name = safe_local_name(&request.file_name, "download");
+    let local_path = PathBuf::from(&request.destination_dir)
+        .join(&safe_name)
+        .to_string_lossy()
+        .into_owned();
+    let expected_size = request.size_bytes.and_then(|s| i64::try_from(s).ok());
+    let allow_overwrite = matches!(
+        get_settings(state.clone()).overwrite_behavior,
+        OverwriteBehavior::Replace
+    );
+
+    let mut job = match request.engine_kind.as_str() {
+        "cloudPublic" => {
+            let label = request
+                .provider_label
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Cloud Public".into());
+            let mut j = DownloadJob::new_cloud_public(
+                "cloud-public",
+                label,
+                request.url,
+                safe_name,
+                local_path,
+                expected_size,
+            );
+            j.persisted.is_directory = request.is_folder;
+            if request.is_folder {
+                j.persisted.resource_type = LinkResourceType::Folder;
+            }
+            j
+        }
+        "publicHTTP" | "publicHttp" => {
+            let mut j = DownloadJob::new_http(request.url, safe_name, local_path, expected_size);
+            j.persisted.engine_id = DownloadEngineKind::PublicHttp;
+            if let Some(label) = request.provider_label.filter(|s| !s.trim().is_empty()) {
+                j.persisted.provider_label = Some(label);
+            }
+            j
+        }
+        _ => {
+            let mut j = DownloadJob::new_http(request.url, safe_name, local_path, expected_size);
+            if let Some(label) = request.provider_label.filter(|s| !s.trim().is_empty()) {
+                j.persisted.provider_label = Some(label);
+            }
+            j
+        }
+    };
+    job.persisted.allow_overwrite = allow_overwrite;
+
+    let enqueued = state.download_manager.enqueue_job(job);
+    Ok(enqueued.persisted.id.to_string())
+}
+
+#[tauri::command]
+pub fn enqueue_media_downloads(
+    state: Shared<'_>,
+    request: EnqueueMediaRequest,
+) -> Result<Vec<String>, CommandError> {
+    if request.destination_dir.trim().is_empty() {
+        return Err(CommandError::new("path", "Destination folder is required"));
+    }
+    if request.items.is_empty() {
+        return Err(CommandError::new("media", "No media items selected"));
+    }
+    let options_json =
+        serde_json::to_string(&request.options).map_err(|e| err("media", e))?;
+    let allow_overwrite = matches!(
+        get_settings(state.clone()).overwrite_behavior,
+        OverwriteBehavior::Replace
+    );
+
+    let mut ids = Vec::with_capacity(request.items.len());
+    for item in request.items {
+        let matched = classify_media_url(&item.url)
+            .ok_or_else(|| CommandError::new("media", "Unsupported media URL"))?;
+        let safe_name = safe_local_name(&item.title, "media");
+        let local_path = PathBuf::from(&request.destination_dir)
+            .join(&safe_name)
+            .to_string_lossy()
+            .into_owned();
+        let mut job = DownloadJob::new_media(
+            matched.normalized_url,
+            safe_name,
+            local_path,
+            Some(options_json.clone()),
+            item.thumbnail_url,
+        );
+        job.persisted.provider_label = item
+            .platform_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(matched.platform.display_name().to_string()));
+        job.persisted.allow_overwrite = allow_overwrite;
+        if let Some(secs) = request.options.live_duration_seconds {
+            job.persisted
+                .metadata
+                .insert("mediaLiveDurationSeconds".into(), secs.to_string());
+        }
+        let enqueued = state.download_manager.enqueue_job(job);
+        ids.push(enqueued.persisted.id.to_string());
+    }
+    Ok(ids)
+}
+
+const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_torrent_file_checked(path: &Path) -> Result<(Vec<u8>, TorrentMetadata), CommandError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| err("torrent", e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CommandError::new(
+            "torrent",
+            "Torrent path must be a regular file",
+        ));
+    }
+    if meta.len() > MAX_TORRENT_FILE_BYTES {
+        return Err(CommandError::new(
+            "torrent",
+            "Torrent file exceeds maximum allowed size (16 MiB)",
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| err("torrent", e))?;
+    let parsed = parse_torrent_bytes(&bytes).map_err(|e| err("torrent", e))?;
+    Ok((bytes, parsed))
+}
+
+fn build_torrent_job_info(
+    meta: &TorrentMetadata,
+    source_kind: TorrentSourceKind,
+    sanitized_magnet: Option<String>,
+    selected_indices: Option<&[u32]>,
+) -> TorrentJobInfo {
+    let files: Vec<JobTorrentFileEntry> = meta
+        .files
+        .iter()
+        .map(|f| JobTorrentFileEntry {
+            index: i64::from(f.index),
+            path_components: f.path.split('/').map(ToOwned::to_owned).collect(),
+            length: i64::try_from(f.size_bytes).unwrap_or(i64::MAX),
+        })
+        .collect();
+    let is_directory = meta.files.len() > 1
+        || meta
+            .files
+            .first()
+            .is_some_and(|f| f.path.contains('/'));
+    let relative_paths: BTreeMap<i64, String> = meta
+        .files
+        .iter()
+        .map(|f| (i64::from(f.index), f.path.clone()))
+        .collect();
+    let selected: Vec<i64> = match selected_indices {
+        Some(indices) if !indices.is_empty() => indices.iter().map(|&i| i64::from(i)).collect(),
+        _ => meta.files.iter().map(|f| i64::from(f.index)).collect(),
+    };
+    TorrentJobInfo {
+        metadata: JobTorrentMetadata {
+            info_hash: meta.info_hash.clone(),
+            name: meta.name.clone(),
+            control_name: format!("{}.aria2", meta.name),
+            files,
+            total_size: i64::try_from(meta.total_size_bytes).unwrap_or(i64::MAX),
+            piece_length: i64::try_from(meta.piece_length).unwrap_or(i64::MAX),
+            is_private: meta.is_private,
+            source_kind,
+            sanitized_magnet,
+            warnings: Vec::new(),
+        },
+        selected_indices: selected,
+        output: TorrentOutputPlan {
+            root_name: meta.name.clone(),
+            control_name: format!("{}.aria2", meta.name),
+            is_directory,
+            relative_paths,
+            warnings: Vec::new(),
+        },
+    }
+}
+
+#[tauri::command]
+pub fn inspect_torrent_file(
+    state: Shared<'_>,
+    path: String,
+) -> Result<TorrentInspectionDto, CommandError> {
+    let (_, metadata) = read_torrent_file_checked(Path::new(&path))?;
+    let aria2_missing = state.dependencies.sync_candidate_path("aria2").is_none();
+    Ok(TorrentInspectionDto {
+        metadata,
+        torrent_path: path,
+        aria2_missing,
+    })
+}
+
+#[tauri::command]
+pub async fn resolve_magnet_metadata(
+    state: Shared<'_>,
+    magnet_uri: String,
+) -> Result<TorrentInspectionDto, CommandError> {
+    let aria2_path = state
+        .dependencies
+        .sync_candidate_path("aria2")
+        .ok_or_else(|| {
+            CommandError::new(
+                "aria2_missing",
+                "aria2c executable was not found. Install aria2 first.",
+            )
+        })?;
+    let proxy = SafeHttpProxy::start()
+        .await
+        .map_err(|e| err("proxy", e))?;
+    let cache_dir = state.app_support_dir.join("TorrentCache");
+    let (cached_path, metadata) = core_resolve_magnet_metadata(
+        &aria2_path,
+        &magnet_uri,
+        &cache_dir,
+        Some(&proxy.proxy_url()),
+        Duration::from_secs(45),
+    )
+    .await
+    .map_err(|e| err("torrent", e))?;
+    Ok(TorrentInspectionDto {
+        metadata,
+        torrent_path: cached_path.to_string_lossy().into_owned(),
+        aria2_missing: false,
+    })
+}
+
+#[tauri::command]
+pub fn enqueue_torrent_download(
+    state: Shared<'_>,
+    request: EnqueueTorrentRequest,
+) -> Result<String, CommandError> {
+    if request.destination_dir.trim().is_empty() {
+        return Err(CommandError::new("path", "Destination folder is required"));
+    }
+    let dest_dir = PathBuf::from(&request.destination_dir);
+    std::fs::create_dir_all(&dest_dir).map_err(|e| err("path", e))?;
+
+    let is_magnet = request
+        .source_path
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("magnet:");
+    let sanitized_magnet = if is_magnet {
+        Some(
+            parse_magnet_uri(&request.source_path)
+                .map_err(|e| err("magnet", e))?
+                .sanitized_uri(),
+        )
+    } else {
+        None
+    };
+
+    let torrent_file_path = request
+        .torrent_metadata_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| (!is_magnet).then(|| request.source_path.trim().to_string()));
+
+    let torrent_job_info = if let Some(ref tf_path) = torrent_file_path {
+        let (_, meta) = read_torrent_file_checked(Path::new(tf_path))?;
+        Some(build_torrent_job_info(
+            &meta,
+            if is_magnet {
+                TorrentSourceKind::Magnet
+            } else {
+                TorrentSourceKind::TorrentFile
+            },
+            sanitized_magnet.clone(),
+            request.selected_file_indices.as_deref(),
+        ))
+    } else {
+        None
+    };
+
+    let display_name = if request.name.trim().is_empty() {
+        torrent_job_info
+            .as_ref()
+            .map(|t| t.metadata.name.clone())
+            .unwrap_or_else(|| "Torrent Download".into())
+    } else {
+        request.name.trim().to_string()
+    };
+
+    let source_spec = sanitized_magnet
+        .clone()
+        .unwrap_or_else(|| request.source_path.trim().to_string());
+
+    let mut job = DownloadJob::new_torrent(
+        source_spec,
+        display_name,
+        dest_dir.to_string_lossy().into_owned(),
+        torrent_job_info,
+        request.selected_file_indices.clone(),
+        torrent_file_path.clone(),
+    );
+
+    if let Some(size) = request
+        .total_size_bytes
+        .and_then(|s| i64::try_from(s).ok())
+    {
+        job.persisted.expected_size = Some(size);
+        job.persisted.total_bytes = Some(size);
+    }
+
+    if let Some(ref tf_path) = torrent_file_path {
+        job.persisted
+            .metadata
+            .insert("torrentFilePath".into(), tf_path.clone());
+    }
+
+    if let Some(ref indices) = request.selected_file_indices {
+        let valid: Vec<String> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i > 0)
+            .map(|i| i.to_string())
+            .collect();
+        if !valid.is_empty() {
+            job.persisted
+                .metadata
+                .insert("selectedTorrentFiles".into(), valid.join(","));
+        }
+    }
+
+    let enqueued = state.download_manager.enqueue_job(job);
+    Ok(enqueued.persisted.id.to_string())
+}
+
+#[tauri::command]
+pub async fn create_torrent_share(
+    state: Shared<'_>,
+    source_path: String,
+    trackers: Vec<String>,
+) -> Result<CreatedTorrentShareDto, CommandError> {
+    let source = PathBuf::from(&source_path);
+    let parent_dir = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| CommandError::new("torrent", "Source path has no parent directory"))?;
+
+    let shares_dir = state.app_support_dir.join("TorrentShares");
+    std::fs::create_dir_all(&shares_dir).map_err(|e| err("torrent", e))?;
+    let stem = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| safe_local_name(s, "share"))
+        .unwrap_or_else(|| "share".into());
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let output_torrent_path = shares_dir.join(format!("{stem}-{short_id}.torrent"));
+
+    let created = tokio::task::spawn_blocking(move || {
+        create_torrent_from_path(&source, &output_torrent_path, &trackers)
+    })
+    .await
+    .map_err(|e| err("torrent", e))?
+    .map_err(|e| err("torrent", e))?;
+
+    let torrent_path_str = created.torrent_path.to_string_lossy().into_owned();
+    let (_, parsed_meta) = read_torrent_file_checked(&created.torrent_path)?;
+    let job_info = build_torrent_job_info(
+        &parsed_meta,
+        TorrentSourceKind::TorrentFile,
+        Some(created.magnet_uri.clone()),
+        None,
+    );
+
+    let mut job = DownloadJob::new_torrent(
+        torrent_path_str.clone(),
+        created.name.clone(),
+        parent_dir.to_string_lossy().into_owned(),
+        Some(job_info),
+        None,
+        Some(torrent_path_str.clone()),
+    );
+    job.persisted
+        .metadata
+        .insert("torrentFilePath".into(), torrent_path_str.clone());
+    job.persisted
+        .metadata
+        .insert("torrentShareSeed".into(), "true".into());
+    let total_i64 = i64::try_from(created.total_size_bytes).unwrap_or(i64::MAX);
+    job.persisted.expected_size = Some(total_i64);
+    job.persisted.total_bytes = Some(total_i64);
+
+    let enqueued = state.download_manager.enqueue_job(job);
+
+    Ok(CreatedTorrentShareDto {
+        torrent_path: torrent_path_str,
+        info_hash: created.info_hash,
+        magnet_uri: created.magnet_uri,
+        name: created.name,
+        total_size_bytes: created.total_size_bytes,
+        file_count: created.file_count,
+        job_id: enqueued.persisted.id.to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn clear_torrent_metadata_cache(state: Shared<'_>) -> Result<u64, CommandError> {
+    let cache_dir = state.app_support_dir.join("TorrentCache");
+    clear_metadata_cache(&cache_dir).map_err(|e| err("torrent", e))
+}
+
+#[tauri::command]
+pub fn import_media_cookies(
+    state: Shared<'_>,
+    platform_family: String,
+    file_path: String,
+) -> Result<usize, CommandError> {
+    let path = Path::new(&file_path);
+    let meta = std::fs::symlink_metadata(path).map_err(|e| err("media_cookies", e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CommandError::new(
+            "media_cookies",
+            "Cookies path must be a regular file",
+        ));
+    }
+    if meta.len() > 1024 * 1024 {
+        return Err(CommandError::new(
+            "media_cookies",
+            "Cookies file exceeds maximum allowed size",
+        ));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| err("media_cookies", e))?;
+    state
+        .media_cookies
+        .import_cookies(&platform_family, &text)
+        .map_err(|e| err("media_cookies", e))
+}
+
+#[tauri::command]
+pub fn list_media_cookie_families(state: Shared<'_>) -> Result<Vec<String>, CommandError> {
+    state
+        .media_cookies
+        .list_cookie_families()
+        .map_err(|e| err("media_cookies", e))
+}
+
+#[tauri::command]
+pub fn delete_media_cookies(
+    state: Shared<'_>,
+    platform_family: String,
+) -> Result<(), CommandError> {
+    state
+        .media_cookies
+        .delete_cookies(&platform_family)
+        .map_err(|e| err("media_cookies", e))
+}
+
+#[tauri::command]
+pub async fn p2p_prepare_send(
+    state: Shared<'_>,
+    paths: Vec<String>,
+) -> Result<P2pPreparedSendDto, CommandError> {
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let (manifest, sources) =
+        tokio::task::spawn_blocking(move || prepare_send_manifest(&path_bufs))
+            .await
+            .map_err(|e| err("p2p", e))?
+            .map_err(|e| err("p2p", e))?;
+    let send_id = Uuid::new_v4().to_string();
+    state
+        .p2p_sends
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(send_id.clone(), sources);
+    Ok(P2pPreparedSendDto { send_id, manifest })
+}
+
+#[tauri::command]
+pub async fn p2p_read_chunk(
+    state: Shared<'_>,
+    send_id: String,
+    file_id: u32,
+    offset: u64,
+    length: usize,
+) -> Result<String, CommandError> {
+    let source_path = {
+        let sends = state.p2p_sends.lock().unwrap_or_else(|e| e.into_inner());
+        let files = sends
+            .get(&send_id)
+            .ok_or_else(|| CommandError::new("p2p", "Unknown P2P send session"))?;
+        files
+            .get(file_id as usize)
+            .cloned()
+            .ok_or_else(|| CommandError::new("p2p", "Unknown file id in P2P send session"))?
+    };
+    let bytes =
+        tokio::task::spawn_blocking(move || read_verified_chunk(&source_path, offset, length))
+            .await
+            .map_err(|e| err("p2p", e))?
+            .map_err(|e| err("p2p", e))?;
+    Ok(base64_encode(&bytes))
+}
+
+#[tauri::command]
+pub async fn p2p_file_sha256(
+    state: Shared<'_>,
+    send_id: String,
+    file_id: u32,
+) -> Result<String, CommandError> {
+    let source_path = {
+        let sends = state.p2p_sends.lock().unwrap_or_else(|e| e.into_inner());
+        let files = sends
+            .get(&send_id)
+            .ok_or_else(|| CommandError::new("p2p", "Unknown P2P send session"))?;
+        files
+            .get(file_id as usize)
+            .cloned()
+            .ok_or_else(|| CommandError::new("p2p", "Unknown file id in P2P send session"))?
+    };
+    tokio::task::spawn_blocking(move || compute_file_sha256(&source_path))
+        .await
+        .map_err(|e| err("p2p", e))?
+        .map_err(|e| err("p2p", e))
+}
+
+#[tauri::command]
+pub fn p2p_close_send(state: Shared<'_>, send_id: String) -> Result<(), CommandError> {
+    state
+        .p2p_sends
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&send_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn p2p_begin_receive(
+    state: Shared<'_>,
+    manifest: P2pManifest,
+    destination_dir: String,
+    job_id: Option<String>,
+) -> Result<P2pReceiveStartedDto, CommandError> {
+    if destination_dir.trim().is_empty() {
+        return Err(CommandError::new("path", "Destination folder is required"));
+    }
+    let dest = Path::new(&destination_dir);
+    if !dest.exists() {
+        std::fs::create_dir_all(dest).map_err(|e| err("path", e))?;
+    }
+    let session =
+        P2pReceiveSession::new(dest, manifest.clone()).map_err(|e| err("p2p", e))?;
+    let job_uuid = match job_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => id(raw)?,
+        None => Uuid::new_v4(),
+    };
+    let total_bytes = i64::try_from(manifest.total_bytes).ok();
+    let dest_preview = dest
+        .join(&manifest.root_name)
+        .to_string_lossy()
+        .into_owned();
+    state.download_manager.update_external_job(job_uuid, |j| {
+        j.persisted.name = manifest.root_name.clone();
+        j.persisted.local_path = dest_preview;
+        j.persisted.is_directory = manifest.is_directory;
+        j.persisted.resource_type = if manifest.is_directory {
+            LinkResourceType::Folder
+        } else {
+            LinkResourceType::File
+        };
+        j.persisted.provider_id = "p2p-share".into();
+        j.persisted.provider_label = Some("P2P Share".into());
+        j.persisted.engine_id = DownloadEngineKind::P2pShare;
+        j.persisted.expected_size = total_bytes;
+        j.persisted.total_bytes = total_bytes;
+        j.persisted.bytes_downloaded = 0;
+        j.persisted.status = DownloadStatus::Downloading;
+        j.persisted.started_at = Some(state.clock.now());
+        j.persisted.completed_at = None;
+        j.persisted.error_message = None;
+        j.stage = Some("downloading".into());
+    });
+
+    let receive_id = Uuid::new_v4().to_string();
+    state
+        .p2p_receives
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(receive_id.clone(), (job_uuid, session));
+    state
+        .p2p_receive_offsets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(receive_id.clone(), HashMap::new());
+    Ok(P2pReceiveStartedDto {
+        receive_id,
+        job_id: job_uuid.to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn p2p_write_chunk(
+    state: Shared<'_>,
+    receive_id: String,
+    file_id: u32,
+    data_base64: String,
+) -> Result<u64, CommandError> {
+    let bytes = base64_decode(&data_base64).map_err(|e| CommandError::new("p2p", e))?;
+    let mut receives = state
+        .p2p_receives
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_, session) = receives
+        .get_mut(&receive_id)
+        .ok_or_else(|| CommandError::new("p2p", "Unknown P2P receive session"))?;
+    let mut all_offsets = state
+        .p2p_receive_offsets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let offsets = all_offsets.entry(receive_id).or_default();
+    let offset = *offsets.entry(file_id).or_insert(0);
+    let written = session
+        .write_chunk(file_id, offset, &bytes)
+        .map_err(|e| err("p2p", e))?;
+    offsets.insert(file_id, written);
+    Ok(written)
+}
+
+#[tauri::command]
+pub fn p2p_finish_file(
+    state: Shared<'_>,
+    receive_id: String,
+    file_id: u32,
+    expected_sha256: String,
+) -> Result<(), CommandError> {
+    let mut receives = state
+        .p2p_receives
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_, session) = receives
+        .get_mut(&receive_id)
+        .ok_or_else(|| CommandError::new("p2p", "Unknown P2P receive session"))?;
+    session
+        .verify_file(file_id, &expected_sha256)
+        .map_err(|e| err("p2p", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn p2p_finalize_receive(
+    state: Shared<'_>,
+    receive_id: String,
+) -> Result<String, CommandError> {
+    let (job_uuid, session) = state
+        .p2p_receives
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&receive_id)
+        .ok_or_else(|| CommandError::new("p2p", "Unknown P2P receive session"))?;
+    state
+        .p2p_receive_offsets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&receive_id);
+    match session.finalize() {
+        Ok(published) => {
+            let published_str = published.to_string_lossy().into_owned();
+            let delivered_name = published
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned);
+            state.download_manager.update_external_job(job_uuid, |j| {
+                if let Some(name) = delivered_name {
+                    j.persisted.name = name;
+                }
+                j.persisted.local_path = published_str.clone();
+                if let Some(total) = j.persisted.total_bytes {
+                    j.persisted.bytes_downloaded = total;
+                }
+                j.persisted.status = DownloadStatus::Completed;
+                j.persisted.completed_at = Some(state.clock.now());
+                j.persisted.error_message = None;
+                j.speed = None;
+                j.eta = None;
+                j.stage = None;
+            });
+            Ok(published_str)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            state.download_manager.update_external_job(job_uuid, |j| {
+                j.persisted.status = DownloadStatus::Failed;
+                j.persisted.error_message = Some(msg.clone());
+                j.persisted.completed_at = Some(state.clock.now());
+                j.speed = None;
+                j.eta = None;
+                j.stage = None;
+            });
+            Err(CommandError::new("p2p", msg))
+        }
+    }
+}
+
+#[tauri::command]
+pub fn p2p_abort_receive(
+    state: Shared<'_>,
+    receive_id: String,
+    error_message: Option<String>,
+) -> Result<(), CommandError> {
+    let entry = state
+        .p2p_receives
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&receive_id);
+    state
+        .p2p_receive_offsets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&receive_id);
+    if let Some((job_uuid, session)) = entry {
+        session.abort();
+        state.download_manager.update_external_job(job_uuid, |j| {
+            let cleaned_err = error_message.clone().filter(|s| !s.trim().is_empty());
+            j.persisted.status = if cleaned_err.is_some() {
+                DownloadStatus::Failed
+            } else {
+                DownloadStatus::Cancelled
+            };
+            j.persisted.error_message = cleaned_err;
+            j.persisted.completed_at = Some(state.clock.now());
+            j.speed = None;
+            j.eta = None;
+            j.stage = None;
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn p2p_update_receive_progress(
+    state: Shared<'_>,
+    receive_id: String,
+    downloaded_bytes: u64,
+    speed_bytes_per_sec: Option<f64>,
+) -> Result<(), CommandError> {
+    let job_uuid = {
+        let receives = state
+            .p2p_receives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        receives
+            .get(&receive_id)
+            .map(|(job_id, _)| *job_id)
+            .ok_or_else(|| CommandError::new("p2p", "Unknown P2P receive session"))?
+    };
+    state.download_manager.update_external_job(job_uuid, |j| {
+        j.persisted.status = DownloadStatus::Downloading;
+        let bytes = i64::try_from(downloaded_bytes).unwrap_or(i64::MAX);
+        j.persisted.bytes_downloaded = bytes;
+        j.speed = speed_bytes_per_sec.filter(|v| v.is_finite() && *v >= 0.0);
+        j.eta = match (j.persisted.total_bytes, j.speed) {
+            (Some(total), Some(speed)) if speed > 0.0 && total > bytes => {
+                Some((total - bytes) as f64 / speed)
+            }
+            _ => None,
+        };
+        j.stage = Some("downloading".into());
+    });
+    Ok(())
+}
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(B64_TABLE[(b0 >> 2) as usize] as char);
+        out.push(B64_TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.len() % 4 != 0 {
+        return Err("Invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let decode_val = |c: u8| -> Result<u8, String> {
+            match c {
+                b'A'..=b'Z' => Ok(c - b'A'),
+                b'a'..=b'z' => Ok(c - b'a' + 26),
+                b'0'..=b'9' => Ok(c - b'0' + 52),
+                b'+' => Ok(62),
+                b'/' => Ok(63),
+                _ => Err("Invalid base64 character".into()),
+            }
+        };
+        let a = decode_val(chunk[0])?;
+        let b = decode_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("Invalid base64 padding".into());
+            }
+            break;
+        }
+        let c = decode_val(chunk[2])?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err("Invalid base64 padding".into());
+            }
+            break;
+        }
+        let d = decode_val(chunk[3])?;
+        out.push((c << 6) | d);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip_and_rejection() {
+        for sample in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"DownDone P2P chunk!",
+            &[0u8, 1, 2, 127, 128, 254, 255],
+        ] {
+            let encoded = base64_encode(sample);
+            let decoded = base64_decode(&encoded).unwrap();
+            assert_eq!(decoded, sample);
+        }
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("!!!!").is_err());
+        assert!(base64_decode("TQ=A").is_err());
+    }
 }

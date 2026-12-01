@@ -1,7 +1,188 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/tauri';
-import { createTranslator, resolveLanguage } from '../i18n/translations';
-import { formatBytes, formatSpeed, formatEta } from '../utils/format';
+import { createTranslator } from '../i18n/translations';
+import { formatBytes, formatEta, formatSpeed } from '../utils/format';
 import type { DownloadJobDto, Language } from '../types/ipc';
-const active=(j:DownloadJobDto)=>['queued','preparing','downloading','paused'].includes(j.status);
-export function DownloadsView({ jobs, mode, language, run, confirmHistory }: { jobs:DownloadJobDto[]; mode:'active'|'completed'; language:Language; run:(action:()=>Promise<unknown>)=>void; confirmHistory:()=>void }) { const t=createTranslator(language); const ru=resolveLanguage(language)==='ru'; const [filter,setFilter]=useState<'all'|'active'|'completed'|'attention'>(mode); useEffect(()=>setFilter(mode),[mode]); const visible=jobs.filter(j=>filter==='all'||(filter==='active'?active(j):filter==='attention'?['failed','interrupted'].includes(j.status):!active(j)&&!['failed','interrupted'].includes(j.status))); return <main className="page"><section className="bento-card panel"><div className="toolbar"><h2>{mode==='active'?t('active'):t('completed')}</h2>{(['all','active','completed','attention'] as const).map(f=><button className={filter===f?'selected':''} key={f} onClick={()=>setFilter(f)}>{({all:ru?'Все':'All',active:t('active'),completed:t('completed'),attention:ru?'Ошибки':'Attention'})[f]}</button>)}</div><div className="toolbar"><button onClick={()=>run(api.pauseAllDownloads)}>{t('pauseAll')}</button><button onClick={()=>run(api.resumeAllDownloads)}>{t('resumeAll')}</button><button onClick={()=>run(api.cancelAllDownloads)}>{t('cancelAll')}</button><button onClick={()=>run(api.clearAttentionDownloads)}>{ru?'Очистить ошибки':'Clear Attention'}</button><button onClick={confirmHistory}>{ru?'Очистить историю':'Clear History'}</button></div>{!visible.length&&<p className="muted">{t('empty')}</p>}{visible.map(j=>{const pct=j.totalBytes?Math.max(0,Math.min(100,j.downloadedBytes/j.totalBytes*100)):0;return <article className="download-detail" key={j.id}><div className="toolbar"><strong>{j.name}</strong><span className="badge">{j.accountDisplayName}</span><span className="badge">{j.status}</span></div><small className="path">{j.destinationPath}</small><progress max={100} value={pct}/><div className="toolbar metrics"><span>{formatBytes(j.downloadedBytes)} / {formatBytes(j.totalBytes)}</span><span>{Math.round(pct)}%</span><span>{formatSpeed(j.speedBytesPerSec)}</span><span>ETA {formatEta(j.etaSeconds)}</span></div>{j.errorMessage&&<p className="error-text selectable">{j.errorMessage}</p>}<div className="toolbar">{j.canPause&&<button onClick={()=>run(()=>api.pauseDownload(j.id))}>{t('pause')}</button>}{j.canResume&&<button onClick={()=>run(()=>api.resumeDownload(j.id))}>{t('resume')}</button>}{j.canCancel&&<button onClick={()=>run(()=>api.cancelDownload(j.id))}>{t('cancel')}</button>}{j.canRetry&&<button onClick={()=>run(()=>api.retryDownload(j.id))}>{ru?'Повторить':'Retry'}</button>}{j.canRedownload&&<button onClick={()=>run(()=>api.redownload(j.id))}>{ru?'Скачать снова':'Redownload'}</button>}{j.destinationExists&&<button onClick={()=>run(()=>api.revealInExplorer(j.destinationPath))}>{ru?'Показать в проводнике':'Reveal in Explorer'}</button>}{!active(j)&&<button onClick={()=>run(()=>api.removeDownload(j.id))}>{ru?'Удалить':'Remove'}</button>}</div></article>})}</section></main> }
+
+const isActiveJob = (j: DownloadJobDto) =>
+  ['queued', 'preparing', 'downloading', 'paused'].includes(j.status) || j.isSeeding;
+
+export function DownloadsView({
+  jobs,
+  mode,
+  language,
+  run,
+  confirmHistory,
+}: {
+  jobs: DownloadJobDto[];
+  mode: 'active' | 'completed';
+  language: Language;
+  run: (action: () => Promise<unknown>) => void;
+  confirmHistory: () => void;
+}) {
+  const t = createTranslator(language);
+  const [filter, setFilter] = useState<'all' | 'active' | 'completed' | 'attention'>(mode);
+  useEffect(() => setFilter(mode), [mode]);
+
+  const statusLabel = (j: DownloadJobDto): string => {
+    if (j.isSeeding) return t('seeding');
+    switch (j.status) {
+      case 'queued':
+        return t('statusQueued');
+      case 'preparing':
+        return t('statusPreparing');
+      case 'downloading':
+        return t('statusDownloading');
+      case 'paused':
+        return t('statusPaused');
+      case 'completed':
+      case 'finished':
+        return t('statusCompleted');
+      case 'failed':
+        return t('statusFailed');
+      case 'cancelled':
+        return t('statusCancelled');
+      case 'interrupted':
+        return t('statusInterrupted');
+      default:
+        return j.status;
+    }
+  };
+
+  const visible = jobs.filter((j) => {
+    if (filter === 'all') return true;
+    if (filter === 'active') return isActiveJob(j);
+    if (filter === 'attention') return ['failed', 'interrupted'].includes(j.status);
+    return !isActiveJob(j) && !['failed', 'interrupted'].includes(j.status);
+  });
+
+  return (
+    <main className="page">
+      <section className="bento-card panel">
+        <div className="toolbar">
+          <h2>{mode === 'active' ? t('active') : t('completed')}</h2>
+          {(['all', 'active', 'completed', 'attention'] as const).map((f) => (
+            <button
+              className={filter === f ? 'selected' : ''}
+              key={f}
+              onClick={() => setFilter(f)}
+            >
+              {
+                {
+                  all: t('all'),
+                  active: t('active'),
+                  completed: t('completed'),
+                  attention: t('attention'),
+                }[f]
+              }
+            </button>
+          ))}
+        </div>
+
+        <div className="toolbar">
+          <button onClick={() => run(api.pauseAllDownloads)}>{t('pauseAll')}</button>
+          <button onClick={() => run(api.resumeAllDownloads)}>{t('resumeAll')}</button>
+          <button onClick={() => run(api.cancelAllDownloads)}>{t('cancelAll')}</button>
+          <button onClick={() => run(api.clearAttentionDownloads)}>{t('clearAttention')}</button>
+          <button onClick={confirmHistory}>{t('clearHistory')}</button>
+        </div>
+
+        {!visible.length && <p className="muted">{t('empty')}</p>}
+
+        {visible.map((j) => {
+          const pct = j.isSeeding
+            ? 100
+            : j.totalBytes && j.totalBytes > 0
+              ? Math.max(0, Math.min(100, (j.downloadedBytes / j.totalBytes) * 100))
+              : 0;
+          const providerText = j.providerLabel || j.accountDisplayName;
+
+          return (
+            <article className="download-detail" key={j.id}>
+              <div className="toolbar">
+                <strong>{j.name}</strong>
+                {providerText && <span className="badge">{providerText}</span>}
+                <span className="badge">{j.engineKind}</span>
+                <span className={`badge ${j.isSeeding ? 'green-badge' : ''}`}>
+                  {statusLabel(j)}
+                </span>
+              </div>
+
+              <small className="path">{j.destinationPath}</small>
+
+              <progress
+                className={j.isSeeding ? 'seeding' : j.status === 'paused' ? 'paused' : ''}
+                max={100}
+                value={pct}
+              />
+
+              <div className="toolbar metrics">
+                <span>
+                  {formatBytes(j.downloadedBytes)} / {formatBytes(j.totalBytes)}
+                </span>
+                <span>{Math.round(pct)}%</span>
+                {j.speedBytesPerSec != null && <span>{formatSpeed(j.speedBytesPerSec)}</span>}
+                {!j.isSeeding && j.etaSeconds != null && <span>ETA {formatEta(j.etaSeconds)}</span>}
+                {j.torrentSeeders != null && (
+                  <span>
+                    {t('seeders')}: {j.torrentSeeders}
+                  </span>
+                )}
+                {j.torrentPeers != null && (
+                  <span>
+                    {t('peers')}: {j.torrentPeers}
+                  </span>
+                )}
+                {j.uploadSpeedBytesPerSec != null && j.uploadSpeedBytesPerSec > 0 && (
+                  <span>
+                    {t('upload')}: {formatSpeed(j.uploadSpeedBytesPerSec)}
+                  </span>
+                )}
+                {j.shareRatio != null && (
+                  <span>
+                    {t('ratio')}: {j.shareRatio.toFixed(2)}
+                  </span>
+                )}
+              </div>
+
+              {j.errorMessage && <p className="error-text selectable">{j.errorMessage}</p>}
+
+              <div className="toolbar">
+                {j.canStopSeeding && (
+                  <button className="primary" onClick={() => run(() => api.stopSeeding(j.id))}>
+                    {t('stopSeeding')}
+                  </button>
+                )}
+                {j.canPause && !j.isSeeding && (
+                  <button onClick={() => run(() => api.pauseDownload(j.id))}>{t('pause')}</button>
+                )}
+                {j.canResume && (
+                  <button onClick={() => run(() => api.resumeDownload(j.id))}>{t('resume')}</button>
+                )}
+                {j.canCancel && !j.isSeeding && (
+                  <button onClick={() => run(() => api.cancelDownload(j.id))}>{t('cancel')}</button>
+                )}
+                {j.canRetry && (
+                  <button onClick={() => run(() => api.retryDownload(j.id))}>{t('retry')}</button>
+                )}
+                {j.canRedownload && (
+                  <button onClick={() => run(() => api.redownload(j.id))}>
+                    {t('redownload')}
+                  </button>
+                )}
+                {j.destinationExists && (
+                  <button onClick={() => run(() => api.revealInExplorer(j.destinationPath))}>
+                    {t('revealInExplorer')}
+                  </button>
+                )}
+                {!isActiveJob(j) && (
+                  <button onClick={() => run(() => api.removeDownload(j.id))}>{t('remove')}</button>
+                )}
+              </div>
+            </article>
+          );
+        })}
+      </section>
+    </main>
+  );
+}

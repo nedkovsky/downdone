@@ -8,6 +8,7 @@ use downdone_core::{
     },
     models::download_job::{
         DownloadEngineKind as Kind, DownloadJob, DownloadStatus as Status, LinkResourceType,
+        PersistedDownloadJob, TorrentSettings,
     },
     platform::SleepProtecting,
     stores::DownloadHistoryStore,
@@ -15,7 +16,7 @@ use downdone_core::{
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -36,22 +37,29 @@ impl ManualClock {
     }
 }
 #[derive(Default)]
-struct Sleep(AtomicBool);
+struct Sleep {
+    active: AtomicBool,
+    acquire_count: AtomicUsize,
+    release_count: AtomicUsize,
+}
 impl SleepProtecting for Sleep {
     fn acquire(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.acquire_count.fetch_add(1, Ordering::SeqCst);
+        self.active.store(true, Ordering::SeqCst);
     }
     fn release(&self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.release_count.fetch_add(1, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
     }
     fn is_active(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.active.load(Ordering::SeqCst)
     }
 }
 struct Engine {
     kind: Kind,
     done: Notify,
     cancelled: Mutex<Vec<Uuid>>,
+    stopped_seeding: Mutex<Vec<Uuid>>,
     pause: bool,
     fail: AtomicBool,
     resumable: bool,
@@ -62,6 +70,7 @@ impl Engine {
             kind,
             done: Notify::new(),
             cancelled: Mutex::new(Vec::new()),
+            stopped_seeding: Mutex::new(Vec::new()),
             pause: true,
             fail: AtomicBool::new(false),
             resumable: kind == Kind::P2pShare,
@@ -86,6 +95,9 @@ impl DownloadEngine for Engine {
     }
     async fn cancel_queued(&self, j: &DownloadJob) {
         self.cancelled.lock().unwrap().push(j.persisted.id);
+    }
+    async fn stop_seeding(&self, job_id: Uuid) {
+        self.stopped_seeding.lock().unwrap().push(job_id);
     }
     fn has_resumable_state(&self, _: Uuid) -> bool {
         self.resumable
@@ -605,4 +617,286 @@ async fn rclone_engine_completes_and_cancels() {
             }
         );
     }
+}
+
+#[tokio::test]
+async fn sleep_protector_acquires_once_across_ticks_and_releases_once() {
+    let f = Fixture::new(1);
+    let id = f.manager.enqueue(vec![request(Kind::PublicHttp, "tick")])[0];
+    tick().await;
+    assert_eq!(f.sleep.acquire_count.load(Ordering::SeqCst), 1);
+    assert_eq!(f.sleep.release_count.load(Ordering::SeqCst), 0);
+    for bytes in [100, 200, 300, 400, 500] {
+        f.clock.advance(1);
+        f.manager.apply_progress(
+            id,
+            DownloadEngineProgress {
+                bytes_downloaded: bytes,
+                total_bytes: Some(1000),
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(f.sleep.acquire_count.load(Ordering::SeqCst), 1);
+    assert_eq!(f.sleep.release_count.load(Ordering::SeqCst), 0);
+    f.normal.done.notify_one();
+    tick().await;
+    assert_eq!(status(&f.manager, id), Status::Completed);
+    assert_eq!(f.sleep.acquire_count.load(Ordering::SeqCst), 1);
+    assert_eq!(f.sleep.release_count.load(Ordering::SeqCst), 1);
+    assert!(!f.sleep.is_active());
+
+    // Dropping manager while an external active job holds sleep releases it cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let drop_sleep = Arc::new(Sleep::default());
+    let manager = DownloadManager::new(
+        DownloadHistoryStore::new(dir.path()),
+        drop_sleep.clone(),
+        HashMap::new(),
+        Arc::new(ManualClock(Mutex::new(Utc::now()))),
+        DownloadManagerConfig::default(),
+    )
+    .unwrap();
+    let ext_id = Uuid::new_v4();
+    manager.update_external_job(ext_id, |j| {
+        j.persisted.name = "p2p.bin".into();
+        j.persisted.status = Status::Downloading;
+    });
+    assert_eq!(drop_sleep.acquire_count.load(Ordering::SeqCst), 1);
+    assert_eq!(drop_sleep.release_count.load(Ordering::SeqCst), 0);
+    drop(manager);
+    assert_eq!(drop_sleep.release_count.load(Ordering::SeqCst), 1);
+    assert!(!drop_sleep.is_active());
+}
+
+#[tokio::test]
+async fn update_config_starts_waiting_jobs_and_toggles_sleep() {
+    let f = Fixture::new(1);
+    let ids = f.manager.enqueue(vec![
+        request(Kind::PublicHttp, "one"),
+        request(Kind::PublicHttp, "two"),
+        request(Kind::PublicHttp, "three"),
+    ]);
+    tick().await;
+    assert_eq!(status(&f.manager, ids[0]), Status::Preparing);
+    assert_eq!(status(&f.manager, ids[1]), Status::Queued);
+    assert_eq!(status(&f.manager, ids[2]), Status::Queued);
+    assert_eq!(f.sleep.acquire_count.load(Ordering::SeqCst), 1);
+    assert!(f.sleep.is_active());
+
+    let mut cfg = f.manager.config();
+    cfg.max_concurrent_downloads = 3;
+    cfg.prevent_sleep_during_downloads = false;
+    f.manager.update_config(cfg);
+    tick().await;
+
+    assert_eq!(f.manager.config().max_concurrent_downloads, 3);
+    assert!(!f.manager.config().prevent_sleep_during_downloads);
+    assert_eq!(status(&f.manager, ids[1]), Status::Preparing);
+    assert_eq!(status(&f.manager, ids[2]), Status::Preparing);
+    assert!(!f.sleep.is_active());
+    assert_eq!(f.sleep.release_count.load(Ordering::SeqCst), 1);
+
+    let mut cfg = f.manager.config();
+    cfg.prevent_sleep_during_downloads = true;
+    f.manager.update_config(cfg);
+    assert!(f.sleep.is_active());
+    assert_eq!(f.sleep.acquire_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn enqueue_job_and_stop_seeding_behavior() {
+    let f = Fixture::new(2);
+    let http1 = DownloadJob::new_http(
+        "https://example.com/archive.zip",
+        "archive.zip",
+        "/tmp/archive.zip",
+        Some(2048),
+    );
+    let enqueued = f.manager.enqueue_job(http1);
+    assert_eq!(enqueued.persisted.engine_id, Kind::Aria2);
+    assert_eq!(
+        enqueued.persisted.provider_label.as_deref(),
+        Some("Direct HTTP")
+    );
+    // Deduplicates active identical source + dest.
+    let http_dup = DownloadJob::new_http(
+        "https://example.com/archive.zip",
+        "archive.zip",
+        "/tmp/archive.zip",
+        Some(2048),
+    );
+    let dedup = f.manager.enqueue_job(http_dup);
+    assert_eq!(dedup.persisted.id, enqueued.persisted.id);
+
+    // Torrent job: stop_seeding does nothing while downloading, completes cleanly while seeding.
+    let torrent_job = DownloadJob::new_torrent(
+        "magnet:?xt=urn:btih:0123456789abcdef",
+        "linux.iso",
+        "/tmp/linux.iso",
+        None,
+        Some(vec![1, 2]),
+        Some("/tmp/cache.torrent".into()),
+    );
+    let t = f.manager.enqueue_job(torrent_job);
+    tick().await;
+    f.manager.apply_progress(
+        t.persisted.id,
+        DownloadEngineProgress {
+            bytes_downloaded: 500,
+            total_bytes: Some(1000),
+            stage: Some("downloading".into()),
+            ..Default::default()
+        },
+    );
+    f.manager.stop_seeding(t.persisted.id);
+    tick().await;
+    assert_eq!(status(&f.manager, t.persisted.id), Status::Downloading);
+    assert!(f.torrent.stopped_seeding.lock().unwrap().is_empty());
+
+    f.manager.apply_progress(
+        t.persisted.id,
+        DownloadEngineProgress {
+            bytes_downloaded: 1000,
+            total_bytes: Some(1000),
+            stage: Some("seeding".into()),
+            ..Default::default()
+        },
+    );
+    f.manager.stop_seeding(t.persisted.id);
+    tick().await;
+    assert_eq!(
+        *f.torrent.stopped_seeding.lock().unwrap(),
+        vec![t.persisted.id]
+    );
+    assert_eq!(status(&f.manager, t.persisted.id), Status::Completed);
+}
+
+#[tokio::test]
+async fn external_job_and_shutdown() {
+    let f = Fixture::new(1);
+    let ext_id = Uuid::new_v4();
+    f.manager.update_external_job(ext_id, |j| {
+        j.persisted.name = "shared.zip".into();
+        j.persisted.local_path = "/tmp/shared.zip".into();
+        j.persisted.status = Status::Downloading;
+        j.persisted.bytes_downloaded = 50;
+        j.persisted.total_bytes = Some(100);
+    });
+    assert!(f.sleep.is_active());
+    assert_eq!(status(&f.manager, ext_id), Status::Downloading);
+    f.manager.update_external_job(ext_id, |j| {
+        j.persisted.bytes_downloaded = 100;
+        j.persisted.status = Status::Completed;
+    });
+    assert_eq!(status(&f.manager, ext_id), Status::Completed);
+    assert!(!f.sleep.is_active());
+
+    let ids = f.manager.enqueue(vec![
+        request(Kind::PublicHttp, "run"),
+        request(Kind::PublicHttp, "wait"),
+    ]);
+    tick().await;
+    assert!(f.sleep.is_active());
+    f.manager.shutdown();
+    tick().await;
+    assert!(!f.sleep.is_active());
+    assert_eq!(status(&f.manager, ids[0]), Status::Cancelled);
+    assert_eq!(status(&f.manager, ids[1]), Status::Cancelled);
+}
+
+#[test]
+fn persisted_job_backwards_compat_new_fields_and_torrent_settings() {
+    let old_json = serde_json::json!({
+        "id": Uuid::new_v4(),
+        "accountID": "",
+        "remoteName": "",
+        "providerID": "http",
+        "engineID": "aria2",
+        "isDirectory": false,
+        "resourceType": "file",
+        "sourcePath": "https://example.com/file.bin",
+        "name": "file.bin",
+        "localPath": "/tmp/file.bin",
+        "allowOverwrite": false,
+        "metadata": {},
+        "addedAt": "2026-01-01T00:00:00Z",
+        "status": "completed",
+        "bytesDownloaded": 100,
+        "totalBytes": 100,
+        "schemaVersion": 4
+    });
+    let parsed: PersistedDownloadJob = serde_json::from_value(old_json).unwrap();
+    assert!(parsed.media_options_json.is_none());
+    assert!(parsed.selected_torrent_files.is_none());
+    assert!(parsed.torrent_metadata_path.is_none());
+    assert!(parsed.provider_label.is_none());
+    assert!(parsed.media_thumbnail_url.is_none());
+
+    let mut media = DownloadJob::new_media(
+        "https://youtube.com/watch?v=abc",
+        "Demo Video",
+        "/tmp/Demo Video.mp4",
+        Some(r#"{"format":"mp4"}"#.into()),
+        Some("https://img.example.com/thumb.jpg".into()),
+    );
+    media.persisted.provider_label = Some("YouTube".into());
+    media.persisted.selected_torrent_files = Some(vec![1, 3]);
+    media.persisted.torrent_metadata_path = Some("/tmp/meta.torrent".into());
+    let serialized = serde_json::to_string(&media.persisted).unwrap();
+    let roundtrip: PersistedDownloadJob = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(roundtrip.media_options_json.as_deref(), Some(r#"{"format":"mp4"}"#));
+    assert_eq!(roundtrip.selected_torrent_files, Some(vec![1, 3]));
+    assert_eq!(
+        roundtrip.torrent_metadata_path.as_deref(),
+        Some("/tmp/meta.torrent")
+    );
+    assert_eq!(roundtrip.provider_label.as_deref(), Some("YouTube"));
+    assert_eq!(
+        roundtrip.media_thumbnail_url.as_deref(),
+        Some("https://img.example.com/thumb.jpg")
+    );
+
+    let cloud = DownloadJob::new_cloud_public(
+        "google-drive",
+        "Google Drive",
+        "https://drive.google.com/file/d/123",
+        "report.pdf",
+        "/tmp/report.pdf",
+        Some(512),
+    );
+    assert_eq!(cloud.persisted.engine_id, Kind::CloudPublic);
+    assert_eq!(cloud.persisted.provider_label.as_deref(), Some("Google Drive"));
+    assert_eq!(
+        cloud.persisted.public_key.as_deref(),
+        Some("https://drive.google.com/file/d/123")
+    );
+
+    let p2p = DownloadJob::new_p2p_share(
+        "https://share.downdone.app/#token",
+        "bundle.tar",
+        "/tmp/bundle.tar",
+        Some(4096),
+    );
+    assert_eq!(p2p.persisted.engine_id, Kind::P2pShare);
+    assert_eq!(p2p.persisted.provider_label.as_deref(), Some("P2P Share"));
+
+    let defaults = TorrentSettings::default();
+    assert_eq!(defaults.max_concurrent_torrents, 2);
+    assert_eq!(defaults.max_download_limit_kbps, 0);
+    assert_eq!(defaults.max_upload_limit_kbps, 0);
+    assert!(defaults.seed_after_download);
+    assert_eq!(defaults.seed_ratio_limit, 1.0);
+    assert_eq!(defaults.seed_time_minutes, 60);
+    assert!(defaults.require_encryption);
+    assert!(!defaults.trackers_only);
+    assert!(defaults.enable_ipv6_dht);
+    assert_eq!(defaults.listen_port, 0);
+    assert_eq!(defaults.dht_listen_port, 0);
+
+    let partial: TorrentSettings =
+        serde_json::from_str(r#"{"maxConcurrentTorrents":4,"seedAfterDownload":false}"#).unwrap();
+    assert_eq!(partial.max_concurrent_torrents, 4);
+    assert!(!partial.seed_after_download);
+    assert_eq!(partial.seed_time_minutes, 60);
 }

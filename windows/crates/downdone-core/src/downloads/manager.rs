@@ -45,8 +45,12 @@ struct State {
     jobs: Vec<DownloadJob>,
     running: HashMap<Uuid, Running>,
     resumed: HashSet<Uuid>,
+    stopping_seeding: HashSet<Uuid>,
     samples: HashMap<Uuid, (DateTime<Utc>, i64, Option<f64>)>,
     last_save: Option<DateTime<Utc>>,
+    config: DownloadManagerConfig,
+    sleep_held: bool,
+    shutting_down: bool,
 }
 struct Inner {
     state: Mutex<State>,
@@ -54,8 +58,16 @@ struct Inner {
     sleep: Arc<dyn SleepProtecting>,
     engines: HashMap<Kind, Arc<dyn DownloadEngine>>,
     clock: Arc<dyn Clock>,
-    config: DownloadManagerConfig,
     events: watch::Sender<DownloadEvent>,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.sleep_held {
+            self.sleep.release();
+            s.sleep_held = false;
+        }
+    }
 }
 #[derive(Clone)]
 pub struct DownloadManager {
@@ -138,20 +150,41 @@ impl DownloadManager {
                     jobs,
                     running: HashMap::new(),
                     resumed: HashSet::new(),
+                    stopping_seeding: HashSet::new(),
                     samples: HashMap::new(),
                     last_save: None,
+                    config,
+                    sleep_held: false,
+                    shutting_down: false,
                 }),
                 store,
                 sleep,
                 engines,
                 clock,
-                config,
                 events,
             }),
         })
     }
     pub fn subscribe(&self) -> watch::Receiver<DownloadEvent> {
         self.inner.events.subscribe()
+    }
+    pub fn config(&self) -> DownloadManagerConfig {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone()
+    }
+    pub fn update_config(&self, mut config: DownloadManagerConfig) {
+        config.max_concurrent_downloads = config.max_concurrent_downloads.max(1);
+        config.max_concurrent_torrent_downloads = config.max_concurrent_torrent_downloads.max(1);
+        {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.config = config;
+        }
+        self.update_sleep_assertion();
+        self.start_next_if_needed();
     }
     pub fn jobs(&self) -> Vec<DownloadJob> {
         self.inner
@@ -167,18 +200,21 @@ impl DownloadManager {
             || s.last_save.is_none_or(|t| {
                 (now - t)
                     .to_std()
-                    .is_ok_and(|d| d >= self.inner.config.history_save_interval)
+                    .is_ok_and(|d| d >= s.config.history_save_interval)
             }))
             && self.inner.store.save(&s.jobs).is_ok()
         {
             s.last_save = Some(now);
         }
-        if self.inner.config.prevent_sleep_during_downloads
-            && s.jobs.iter().any(|j| active(j.persisted.status))
-        {
-            self.inner.sleep.acquire()
-        } else {
-            self.inner.sleep.release()
+        let should_hold = !s.shutting_down
+            && s.config.prevent_sleep_during_downloads
+            && s.jobs.iter().any(|j| active(j.persisted.status));
+        if should_hold && !s.sleep_held {
+            self.inner.sleep.acquire();
+            s.sleep_held = true;
+        } else if !should_hold && s.sleep_held {
+            self.inner.sleep.release();
+            s.sleep_held = false;
         }
         self.inner.events.send_replace(DownloadEvent {
             jobs: s.jobs.clone(),
@@ -190,6 +226,151 @@ impl DownloadManager {
     }
     pub fn enqueue(&self, requests: Vec<DownloadRequest>) -> Vec<Uuid> {
         self.enqueue_internal(requests, true)
+    }
+    pub fn enqueue_job(&self, mut job: DownloadJob) -> DownloadJob {
+        let id = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = s.jobs.iter().find(|j| {
+                matches!(
+                    j.persisted.status,
+                    Status::Queued | Status::Preparing | Status::Downloading
+                ) && j.persisted.engine_id == job.persisted.engine_id
+                    && j.persisted.source_path == job.persisted.source_path
+                    && j.persisted.local_path == job.persisted.local_path
+            }) {
+                return existing.clone();
+            }
+            if let Some(i) = s.jobs.iter().position(|j| {
+                j.persisted.status == Status::Paused
+                    && j.persisted.engine_id == job.persisted.engine_id
+                    && j.persisted.source_path == job.persisted.source_path
+                    && j.persisted.local_path == job.persisted.local_path
+            }) {
+                let existing_id = s.jobs[i].persisted.id;
+                if job.transient_source_url.is_some() {
+                    s.jobs[i].transient_source_url = job.transient_source_url;
+                }
+                resume_job(&mut s.jobs[i]);
+                s.resumed.insert(existing_id);
+                self.update(&mut s, true);
+                existing_id
+            } else {
+                job.persisted.status = Status::Queued;
+                job.persisted.added_at = self.inner.clock.now();
+                job.persisted.started_at = None;
+                job.persisted.completed_at = None;
+                job.persisted.error_message = None;
+                job.persisted.schema_version = 4;
+                if job.persisted.total_bytes.is_none() && !job.persisted.is_directory {
+                    job.persisted.total_bytes = job.persisted.expected_size;
+                }
+                clear_live(&mut job);
+                let new_id = job.persisted.id;
+                s.jobs.push(job);
+                self.update(&mut s, true);
+                new_id
+            }
+        };
+        self.start_next_if_needed();
+        self.jobs()
+            .into_iter()
+            .find(|j| j.persisted.id == id)
+            .expect("enqueued job must exist in state")
+    }
+    pub fn update_external_job(&self, job_id: Uuid, mutate: impl FnOnce(&mut DownloadJob)) {
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let force = if let Some(j) = s.jobs.iter_mut().find(|j| j.persisted.id == job_id) {
+            let prev_status = j.persisted.status;
+            mutate(j);
+            j.persisted.id = job_id;
+            j.persisted.status != prev_status
+        } else {
+            let mut job = DownloadJob::new_p2p_share("", "", "", None);
+            job.persisted.id = job_id;
+            job.persisted.added_at = self.inner.clock.now();
+            job.persisted.status = Status::Preparing;
+            mutate(&mut job);
+            job.persisted.id = job_id;
+            s.jobs.push(job);
+            true
+        };
+        self.update(&mut s, force);
+    }
+    pub fn stop_seeding(&self, job_id: Uuid) {
+        let action = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(i) = s.jobs.iter().position(|j| {
+                j.persisted.id == job_id
+                    && active(j.persisted.status)
+                    && j.stage.as_deref() == Some("seeding")
+            }) else {
+                return;
+            };
+            let engine_id = s.jobs[i].persisted.engine_id;
+            let engine = self.inner.engines.get(&engine_id).cloned();
+            if let Some((control, done)) = s
+                .running
+                .get(&job_id)
+                .map(|r| (r.control.clone(), r.done.clone()))
+            {
+                s.stopping_seeding.insert(job_id);
+                Some((engine, control, done))
+            } else {
+                let j = &mut s.jobs[i];
+                clear_live(j);
+                j.persisted.error_message = None;
+                j.persisted.status = Status::Completed;
+                j.persisted.completed_at = Some(self.inner.clock.now());
+                self.update(&mut s, true);
+                None
+            }
+        };
+        let Some((engine, control, mut done)) = action else {
+            self.start_next_if_needed();
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(engine) = engine {
+                    engine.stop_seeding(job_id).await;
+                }
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                if !*done.borrow_and_update() {
+                    control.cancel();
+                }
+            });
+        } else {
+            control.cancel();
+        }
+    }
+    pub fn shutdown(&self) {
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.shutting_down = true;
+        let now = self.inner.clock.now();
+        for r in s.running.values() {
+            r.control.cancel();
+        }
+        let running_ids: HashSet<Uuid> = s.running.keys().copied().collect();
+        for job in &mut s.jobs {
+            if job.persisted.status == Status::Queued
+                || (active(job.persisted.status) && !running_ids.contains(&job.persisted.id))
+            {
+                job.persisted.status = Status::Cancelled;
+                job.persisted.completed_at = Some(now);
+                clear_live(job);
+            }
+        }
+        if s.sleep_held {
+            self.inner.sleep.release();
+            s.sleep_held = false;
+        }
+        if self.inner.store.save(&s.jobs).is_ok() {
+            s.last_save = Some(now);
+        }
+        self.inner.events.send_replace(DownloadEvent {
+            jobs: s.jobs.clone(),
+        });
     }
     fn enqueue_internal(&self, requests: Vec<DownloadRequest>, resume_matches: bool) -> Vec<Uuid> {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -235,6 +416,11 @@ impl DownloadManager {
                 },
                 error_message: None,
                 torrent: r.torrent,
+                media_options_json: None,
+                selected_torrent_files: None,
+                torrent_metadata_path: None,
+                provider_label: None,
+                media_thumbnail_url: None,
                 schema_version: 4,
             };
             let mut j = DownloadJob::from(p);
@@ -249,6 +435,9 @@ impl DownloadManager {
     }
     pub fn start_next_if_needed(&self) {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.shutting_down {
+            return;
+        }
         loop {
             let normal = s
                 .jobs
@@ -260,13 +449,15 @@ impl DownloadManager {
                 .iter()
                 .filter(|j| active(j.persisted.status) && j.persisted.engine_id == Kind::Torrent)
                 .count();
+            let max_torrents = s.config.max_concurrent_torrent_downloads;
+            let max_normal = s.config.max_concurrent_downloads;
             let pos = s.jobs.iter().position(|j| {
                 let p = &j.persisted;
                 p.status == Status::Queued
                     && (if p.engine_id == Kind::Torrent {
-                        torrents < self.inner.config.max_concurrent_torrent_downloads
+                        torrents < max_torrents
                     } else {
-                        normal < self.inner.config.max_concurrent_downloads
+                        normal < max_normal
                     })
                     && !(p.engine_id == Kind::Rclone
                         && !p.account_id.is_empty()
@@ -385,12 +576,15 @@ impl DownloadManager {
     }
     fn finish(&self, id: Uuid, control: JobControl, outcome: DownloadExecutionOutcome) {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let stopped_seeding = s.stopping_seeding.remove(&id);
         if let Some(j) = s
             .jobs
             .iter_mut()
             .find(|j| j.persisted.id == id && active(j.persisted.status))
         {
-            let outcome = if control.is_cancelled() {
+            let outcome = if stopped_seeding {
+                DownloadExecutionOutcome::Completed
+            } else if control.is_cancelled() {
                 DownloadExecutionOutcome::Cancelled
             } else if control.is_paused() && !matches!(outcome, DownloadExecutionOutcome::Completed)
             {
@@ -494,13 +688,17 @@ impl DownloadManager {
             };
             let status = s.jobs[i].persisted.status;
             if active(status) {
-                (
-                    s.running.get(&id).map(|r| {
-                        r.control.cancel();
-                        r.done.clone()
-                    }),
-                    None,
-                )
+                if let Some(r) = s.running.get(&id) {
+                    r.control.cancel();
+                    (Some(r.done.clone()), None)
+                } else {
+                    let j = &mut s.jobs[i];
+                    j.persisted.status = Status::Cancelled;
+                    j.persisted.completed_at = Some(self.inner.clock.now());
+                    clear_live(j);
+                    self.update(&mut s, true);
+                    (None, None)
+                }
             } else if matches!(status, Status::Queued | Status::Paused) {
                 let j = &mut s.jobs[i];
                 let old = j.clone();
@@ -531,6 +729,7 @@ impl DownloadManager {
             let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut queued = Vec::new();
             let now = self.inner.clock.now();
+            let running_ids: HashSet<Uuid> = s.running.keys().copied().collect();
             for job in &mut s.jobs {
                 if job.persisted.status == Status::Queued {
                     queued.push(job.clone());
@@ -538,6 +737,10 @@ impl DownloadManager {
                     job.persisted.completed_at = Some(now);
                     job.persisted.error_message =
                         Some("Download cancelled before starting.".into());
+                    clear_live(job);
+                } else if active(job.persisted.status) && !running_ids.contains(&job.persisted.id) {
+                    job.persisted.status = Status::Cancelled;
+                    job.persisted.completed_at = Some(now);
                     clear_live(job);
                 }
             }
@@ -560,7 +763,11 @@ impl DownloadManager {
         for wait in waits {
             wait_done(Some(wait)).await;
         }
-        self.inner.sleep.release();
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.sleep_held {
+            self.inner.sleep.release();
+            s.sleep_held = false;
+        }
     }
     pub fn can_retry(&self, j: &DownloadJob) -> bool {
         let p = &j.persisted;

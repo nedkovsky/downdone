@@ -10,3 +10,11 @@ pub mod rclone;
 pub mod downloads;
 
 pub mod lan;
+
+pub mod http;
+
+pub mod media;
+
+pub mod torrent;
+
+pub mod p2p;

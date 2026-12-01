@@ -1,3 +1,4 @@
+use downdone_core::models::download_job::TorrentSettings;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -33,7 +34,7 @@ pub enum OverwriteBehavior {
     Replace,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub theme_preference: ThemePreference,
@@ -45,6 +46,12 @@ pub struct AppSettings {
     pub automatically_check_for_updates: bool,
     pub lan_receiving_enabled: bool,
     pub lan_device_id: Option<String>,
+    #[serde(default)]
+    pub lan_device_name: Option<String>,
+    #[serde(default)]
+    pub torrent_settings: TorrentSettings,
+    #[serde(default)]
+    pub torrent_notice_accepted: bool,
     pub custom_component_paths: BTreeMap<String, String>,
 }
 
@@ -60,6 +67,9 @@ impl Default for AppSettings {
             automatically_check_for_updates: true,
             lan_receiving_enabled: false,
             lan_device_id: None,
+            lan_device_name: None,
+            torrent_settings: TorrentSettings::default(),
+            torrent_notice_accepted: false,
             custom_component_paths: BTreeMap::new(),
         }
     }
@@ -68,6 +78,23 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn clamp(&mut self) {
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 8);
+        self.torrent_settings.max_concurrent_torrents =
+            self.torrent_settings.max_concurrent_torrents.clamp(1, 8);
+        if !self.torrent_settings.seed_ratio_limit.is_finite()
+            || self.torrent_settings.seed_ratio_limit < 0.0
+        {
+            self.torrent_settings.seed_ratio_limit = 0.0;
+        } else if self.torrent_settings.seed_ratio_limit > 100.0 {
+            self.torrent_settings.seed_ratio_limit = 100.0;
+        }
+        if let Some(ref name) = self.lan_device_name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                self.lan_device_name = None;
+            } else if trimmed.len() != name.len() {
+                self.lan_device_name = Some(trimmed.to_string());
+            }
+        }
     }
 
     pub fn effective_download_dir(&self) -> PathBuf {
@@ -211,5 +238,32 @@ mod tests {
         assert!(AppSettings::default()
             .effective_download_dir()
             .ends_with("Downloads"));
+    }
+
+    #[test]
+    fn legacy_settings_preserve_defaults_for_new_fields_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            br#"{"themePreference":"dark","maxConcurrentDownloads":3}"#,
+        )
+        .unwrap();
+        let store = AppSettingsStore::new(dir.path());
+        let mut settings = store.load();
+        assert_eq!(settings.lan_device_name, None);
+        assert_eq!(settings.torrent_settings, TorrentSettings::default());
+        assert!(!settings.torrent_notice_accepted);
+
+        settings.lan_device_name = Some("  Studio PC  ".into());
+        settings.torrent_settings.max_concurrent_torrents = 99;
+        settings.torrent_settings.seed_ratio_limit = 2.5;
+        settings.torrent_notice_accepted = true;
+        store.save(&settings).unwrap();
+
+        let reloaded = store.load();
+        assert_eq!(reloaded.lan_device_name.as_deref(), Some("Studio PC"));
+        assert_eq!(reloaded.torrent_settings.max_concurrent_torrents, 8);
+        assert_eq!(reloaded.torrent_settings.seed_ratio_limit, 2.5);
+        assert!(reloaded.torrent_notice_accepted);
     }
 }

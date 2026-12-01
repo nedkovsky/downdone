@@ -1,5 +1,6 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useAppUpdater } from './updates/useAppUpdater';
-import { useEffect, useState } from 'react';
 import { api } from './api/tauri';
 import { HeaderBar } from './components/HeaderBar';
 import { DownloadBottomBar } from './components/DownloadBottomBar';
@@ -8,16 +9,719 @@ import { AddCloudOAuthModal } from './components/AddCloudOAuthModal';
 import { RenameAccountModal, errorMessage } from './components/RenameAccountModal';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ConflictModal } from './components/ConflictModal';
+import { LinkDownloadModal } from './components/LinkDownloadModal';
+import { TorrentModal } from './components/TorrentModal';
+import { LanIncomingBanner } from './components/LanIncomingBanner';
 import { BentoHomeView } from './views/BentoHomeView';
 import { StoragesView } from './views/StoragesView';
 import { AddStorageView } from './views/AddStorageView';
 import { StorageBrowserView } from './views/StorageBrowserView';
 import { DownloadsView } from './views/DownloadsView';
 import { ShareView } from './views/ShareView';
-import { LanIncomingBanner } from './components/LanIncomingBanner';
 import { SettingsView } from './views/SettingsView';
 import { createTranslator, resolveLanguage } from './i18n/translations';
-import type { LanSnapshot, AccountDto, AppSettings, CloudProvider, ComponentDownloadProgressDto, ComponentStatusDto, DownloadJobDto } from './types/ipc';
-const defaults:AppSettings={themePreference:'system',language:'system',defaultDownloadDir:null,maxConcurrentDownloads:3,overwriteBehavior:'ask',preventSleep:false,automaticallyCheckForUpdates:true,lanReceivingEnabled:false,lanDeviceId:null,customComponentPaths:{}};
-type Route={name:'home'|'storages'|'addStorage'|'activeDownloads'|'completedDownloads'|'settings'|'share'}|{name:'storage';accountId:string};
-export default function App(){const [settings,setSettings]=useState(defaults);const [settingsLoaded,setSettingsLoaded]=useState(false);const [lan,setLan]=useState<LanSnapshot|null>(null);const [accounts,setAccounts]=useState<AccountDto[]>([]);const [components,setComponents]=useState<ComponentStatusDto[]>([]);const [jobs,setJobs]=useState<DownloadJobDto[]>([]);const [componentProgress,setComponentProgress]=useState<Record<string,ComponentDownloadProgressDto>>({});const [componentDownloading,setComponentDownloading]=useState(false);const [noSleep,setNoSleep]=useState(false);const [history,setHistory]=useState<Route[]>([{name:'home'}]);const [mini,setMini]=useState(false);const [narrow,setNarrow]=useState(window.matchMedia('(max-width: 739px)').matches);const [toast,setToast]=useState('');const [modal,setModal]=useState<null|{kind:'yandex'}|{kind:'cloud';provider:CloudProvider;account?:AccountDto}|{kind:'rename';account:AccountDto}|{kind:'delete';account:AccountDto}|{kind:'history'}>(null);const [conflict,setConflict]=useState<{paths:string[];resolve:(v:'cancel'|'skip'|'replace')=>void}|null>(null);const updater=useAppUpdater(settings.automaticallyCheckForUpdates,settingsLoaded,componentDownloading);const route=history[history.length-1];const t=createTranslator(settings.language);const ru=resolveLanguage(settings.language)==='ru';const go=(r:Route)=>setHistory(h=>[...h,r]);const back=()=>setHistory(h=>h.length>1?h.slice(0,-1):h);const notify=(e:unknown)=>setToast(errorMessage(e));const refresh=async()=>{const results=await Promise.allSettled([api.listAccounts(),api.listComponents(),api.listDownloads(),api.getSettings()]);if(results[0].status==='fulfilled')setAccounts(results[0].value);if(results[1].status==='fulfilled')setComponents(results[1].value);if(results[2].status==='fulfilled')setJobs(results[2].value);if(results[3].status==='fulfilled'){setSettings(results[3].value);setSettingsLoaded(true)};};const run=(action:()=>Promise<unknown>)=>{void (async()=>{try{await action();await refresh()}catch(e){notify(e);await refresh()}})()};const downloadComponents=async(action:()=>Promise<unknown>)=>{setComponentDownloading(true);setComponentProgress({});try{await action()}catch(e){notify(e)}finally{try{setComponents(await api.listComponents())}catch(e){notify(e)}setComponentDownloading(false)}};useEffect(()=>{let disposed=false;let unlisten:(()=>void)|undefined;void api.onLanEvent(setLan).then(fn=>{if(disposed)fn();else {unlisten=fn;void api.lanGetState().then(setLan).catch(notify)}}).catch(notify);return()=>{disposed=true;unlisten?.()}},[]);useEffect(()=>{let disposed=false;let unlisten:(()=>void)|undefined;void api.onComponentsProgress(event=>{setComponentProgress(current=>({...current,[event.id]:event}));if(event.stage==='done')void api.listComponents().then(setComponents).catch(notify)}).then(fn=>{if(disposed)fn();else unlisten=fn}).catch(notify);return()=>{disposed=true;unlisten?.()}},[]);useEffect(()=>{void refresh();void api.getNoSleep().then(setNoSleep).catch(notify);let disposed=false;let unlisten:(()=>void)|undefined;let snapshotBuf:DownloadJobDto[]=[];void api.onDownloadsEvent(event=>{if(event.kind==='snapshot'&&event.job){snapshotBuf.push(event.job)}else if(event.kind==='snapshotComplete'){const next=snapshotBuf;snapshotBuf=[];setJobs(next)}else if(event.job){const job=event.job;setJobs(current=>current.some(j=>j.id===job.id)?current.map(j=>j.id===job.id?job:j):[...current,job])}else void api.listDownloads().then(setJobs).catch(notify)}).then(fn=>{if(disposed)fn();else unlisten=fn}).catch(notify);return()=>{disposed=true;unlisten?.()}},[]);useEffect(()=>{const mq=window.matchMedia('(prefers-color-scheme: dark)');const apply=()=>{document.documentElement.dataset.theme=settings.themePreference==='system'?(mq.matches?'dark':'light'):settings.themePreference};apply();mq.addEventListener('change',apply);return()=>mq.removeEventListener('change',apply)},[settings.themePreference]);useEffect(()=>{const mq=window.matchMedia('(max-width: 739px)');const change=()=>setNarrow(mq.matches);mq.addEventListener('change',change);return()=>mq.removeEventListener('change',change)},[]);useEffect(()=>{if(!toast)return;const id=window.setTimeout(()=>setToast(''),5000);return()=>clearTimeout(id)},[toast]);const update=async(s:AppSettings)=>{setSettings(s);try{setSettings(await api.updateSettings(s))}catch(e){notify(e);try{setSettings(await api.getSettings())}catch(e2){notify(e2)}}};const saved=(a:AccountDto)=>{setAccounts(prev=>[...prev.filter(x=>x.id!==a.id),a]);setModal(null);void api.listAccounts().then(setAccounts).catch(notify)};const title=route.name==='home'?'DownDone':route.name==='share'?'Share':route.name==='storages'?t('storages'):route.name==='addStorage'?t('connectStorage'):route.name==='storage'?accounts.find(a=>a.id===route.accountId)?.displayName??t('storages'):route.name==='activeDownloads'?t('active'):route.name==='completedDownloads'?t('completed'):t('settings');const navigate=(path:string)=>{if(path==='/share')go({name:'share'});else if(path==='/storages')go({name:'storages'});else if(path==='/add-storage')go({name:'addStorage'});else if(path==='/active')go({name:'activeDownloads'});else if(path==='/completed')go({name:'completedDownloads'});else if(path.startsWith('/storage/'))go({name:'storage',accountId:decodeURIComponent(path.slice(9))})};return <div className={`app ${mini?'manual-mini':''}`}><HeaderBar updateAvailable={!!updater.state.availableVersion} title={title} canGoBack={history.length>1} noSleep={noSleep} mini={mini||narrow} language={settings.language} onBack={back} onSettings={()=>go({name:'settings'})} onToggleMini={()=>setMini(!mini)} onToggleNoSleep={()=>void api.toggleNoSleep().then(setNoSleep).catch(notify)}/>{route.name==='home'&&<BentoHomeView lan={lan} accounts={accounts} jobs={jobs} language={settings.language} onNavigate={navigate} onPause={id=>run(()=>api.pauseDownload(id))} onResume={id=>run(()=>api.resumeDownload(id))} onCancel={id=>run(()=>api.cancelDownload(id))} onPauseAll={()=>run(api.pauseAllDownloads)} onResumeAll={()=>run(api.resumeAllDownloads)}/ >}{route.name==='storages'&&<StoragesView accounts={accounts} language={settings.language} onOpen={accountId=>go({name:'storage',accountId})} onAdd={()=>go({name:'addStorage'})}/ >}{route.name==='addStorage'&&<AddStorageView components={components} language={settings.language} onConnect={p=>setModal(p==='yandex'?{kind:'yandex'}:{kind:'cloud',provider:p})}/ >}{route.name==='storage'&&<StorageBrowserView accountId={route.accountId} accounts={accounts} settings={settings} onAccount={accountId=>setHistory(h=>[...h.slice(0,-1),{name:'storage',accountId}])} onSettings={()=>go({name:'settings'})} onConflict={paths=>new Promise(resolve=>setConflict({paths,resolve}))} onToast={setToast}/ >}{(route.name==='activeDownloads'||route.name==='completedDownloads')&&<DownloadsView jobs={jobs} mode={route.name==='activeDownloads'?'active':'completed'} language={settings.language} run={run} confirmHistory={()=>setModal({kind:'history'})}/ >}{route.name==='share'&&<ShareView lan={lan} onError={notify}/ >}{route.name==='settings'&&<SettingsView updater={updater} lan={lan} onLanError={notify} settings={settings} accounts={accounts} components={components} componentProgress={componentProgress} componentDownloading={componentDownloading} downloadComponents={downloadComponents} update={update} run={run} onAdd={()=>go({name:'addStorage'})} onRename={account=>setModal({kind:'rename',account})} onDelete={account=>setModal({kind:'delete',account})} onReconnect={(account,provider)=>setModal({kind:'cloud',provider,account})}/ >}{route.name!=='home'&&<DownloadBottomBar jobs={jobs} language={settings.language} onOpen={()=>go({name:'activeDownloads'})}/ >}{lan?.incoming[0]&&<LanIncomingBanner request={lan.incoming[0]} onError={notify}/ >}{toast&&<div className="global-toast" role="status">{toast}<button onClick={()=>setToast('')} aria-label={t('close')}>×</button></div>}{modal?.kind==='yandex'&&<AddYandexModal language={settings.language} onClose={()=>setModal(null)} onSaved={saved}/ >}{modal?.kind==='cloud'&&<AddCloudOAuthModal provider={modal.provider} reconnectAccount={modal.account} language={settings.language} onClose={()=>setModal(null)} onSaved={saved}/ >}{modal?.kind==='rename'&&<RenameAccountModal account={modal.account} language={settings.language} onClose={()=>setModal(null)} onSaved={saved}/ >}{modal?.kind==='delete'&&<ConfirmModal title={`${ru?'Удалить':'Delete'} ${modal.account.displayName}?`} confirmLabel={ru?'Удалить':'Delete'} destructive language={settings.language} onCancel={()=>setModal(null)} onConfirm={()=>{const id=modal.account.id;setModal(null);run(()=>api.deleteAccount(id))}}/>}{modal?.kind==='history'&&<ConfirmModal title={ru?'Очистить историю?':'Clear history?'} confirmLabel={ru?'Очистить':'Clear'} destructive language={settings.language} onCancel={()=>setModal(null)} onConfirm={()=>{setModal(null);run(api.clearDownloadHistory)}}/>}{conflict&&<ConflictModal paths={conflict.paths} language={settings.language} onChoose={choice=>{conflict.resolve(choice);setConflict(null)}}/>}</div>}
+import { P2pReceiverSession, P2pSenderSession } from './p2p/session';
+import type { P2pSessionSnapshot } from './p2p/session';
+import { DEFAULT_TORRENT_SETTINGS } from './types/ipc';
+import type {
+  AccountDto,
+  AppSettings,
+  CloudProvider,
+  ComponentDownloadProgressDto,
+  ComponentStatusDto,
+  DownloadJobDto,
+  LanSnapshot,
+} from './types/ipc';
+
+const defaults: AppSettings = {
+  themePreference: 'system',
+  language: 'system',
+  defaultDownloadDir: null,
+  maxConcurrentDownloads: 3,
+  overwriteBehavior: 'ask',
+  preventSleep: false,
+  automaticallyCheckForUpdates: true,
+  lanReceivingEnabled: false,
+  lanDeviceId: null,
+  lanDeviceName: null,
+  torrentSettings: { ...DEFAULT_TORRENT_SETTINGS },
+  torrentNoticeAccepted: false,
+  customComponentPaths: {},
+};
+
+function normalizeSettings(raw: AppSettings): AppSettings {
+  return {
+    ...defaults,
+    ...raw,
+    torrentSettings: {
+      ...DEFAULT_TORRENT_SETTINGS,
+      ...(raw.torrentSettings ?? {}),
+    },
+    customComponentPaths: raw.customComponentPaths ?? {},
+  };
+}
+
+type Route =
+  | {
+      name:
+        | 'home'
+        | 'storages'
+        | 'addStorage'
+        | 'activeDownloads'
+        | 'completedDownloads'
+        | 'settings'
+        | 'share';
+    }
+  | { name: 'storage'; accountId: string };
+
+type AppModal =
+  | null
+  | { kind: 'yandex' }
+  | { kind: 'cloud'; provider: CloudProvider; account?: AccountDto }
+  | { kind: 'rename'; account: AccountDto }
+  | { kind: 'delete'; account: AccountDto }
+  | { kind: 'history' }
+  | { kind: 'link' }
+  | { kind: 'torrent'; torrentPath?: string | null; magnetUri?: string | null };
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings>(defaults);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [lan, setLan] = useState<LanSnapshot | null>(null);
+  const [accounts, setAccounts] = useState<AccountDto[]>([]);
+  const [components, setComponents] = useState<ComponentStatusDto[]>([]);
+  const [jobs, setJobs] = useState<DownloadJobDto[]>([]);
+  const [componentProgress, setComponentProgress] = useState<
+    Record<string, ComponentDownloadProgressDto>
+  >({});
+  const [componentDownloading, setComponentDownloading] = useState(false);
+  const [noSleep, setNoSleep] = useState(false);
+  const [history, setHistory] = useState<Route[]>([{ name: 'home' }]);
+  const [mini, setMini] = useState(false);
+  const [narrow, setNarrow] = useState(window.matchMedia('(max-width: 739px)').matches);
+  const [toast, setToast] = useState('');
+  const [modal, setModal] = useState<AppModal>(null);
+  const [conflict, setConflict] = useState<{
+    paths: string[];
+    resolve: (v: 'cancel' | 'skip' | 'replace') => void;
+  } | null>(null);
+
+  // Drag & drop + staged share paths + persistent P2P sessions
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [stagedSharePaths, setStagedSharePaths] = useState<string[]>([]);
+  const [p2pSenderSnap, setP2pSenderSnap] = useState<P2pSessionSnapshot | null>(null);
+  const [p2pReceiverSnap, setP2pReceiverSnap] = useState<P2pSessionSnapshot | null>(null);
+  const p2pSenderRef = useRef<P2pSenderSession | null>(null);
+  const p2pReceiverRef = useRef<P2pReceiverSession | null>(null);
+
+  const updater = useAppUpdater(
+    settings.automaticallyCheckForUpdates,
+    settingsLoaded,
+    componentDownloading,
+  );
+
+  const route = history[history.length - 1];
+  const routeNameRef = useRef(route.name);
+  routeNameRef.current = route.name;
+
+  const t = createTranslator(settings.language);
+  const ru = resolveLanguage(settings.language) === 'ru';
+
+  const go = useCallback((r: Route) => {
+    setHistory((h) => [...h, r]);
+  }, []);
+
+  const back = useCallback(() => {
+    setHistory((h) => (h.length > 1 ? h.slice(0, -1) : h));
+  }, []);
+
+  const notify = useCallback((e: unknown) => {
+    setToast(errorMessage(e));
+  }, []);
+
+  const refresh = useCallback(async () => {
+    const results = await Promise.allSettled([
+      api.listAccounts(),
+      api.listComponents(),
+      api.listDownloads(),
+      api.getSettings(),
+    ]);
+    if (results[0].status === 'fulfilled') setAccounts(results[0].value);
+    if (results[1].status === 'fulfilled') setComponents(results[1].value);
+    if (results[2].status === 'fulfilled') setJobs(results[2].value);
+    if (results[3].status === 'fulfilled') {
+      setSettings(normalizeSettings(results[3].value));
+      setSettingsLoaded(true);
+    }
+  }, []);
+
+  const run = useCallback(
+    (action: () => Promise<unknown>) => {
+      void (async () => {
+        try {
+          await action();
+          await refresh();
+        } catch (e) {
+          notify(e);
+          await refresh();
+        }
+      })();
+    },
+    [notify, refresh],
+  );
+
+  const downloadComponents = useCallback(
+    async (action: () => Promise<unknown>) => {
+      setComponentDownloading(true);
+      setComponentProgress({});
+      try {
+        await action();
+      } catch (e) {
+        notify(e);
+      } finally {
+        try {
+          setComponents(await api.listComponents());
+        } catch (e) {
+          notify(e);
+        }
+        setComponentDownloading(false);
+      }
+    },
+    [notify],
+  );
+
+  // LAN events
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void api
+      .onLanEvent(setLan)
+      .then((fn) => {
+        if (disposed) fn();
+        else {
+          unlisten = fn;
+          void api.lanGetState().then(setLan).catch(notify);
+        }
+      })
+      .catch(notify);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [notify]);
+
+  // Component download progress events
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void api
+      .onComponentsProgress((event) => {
+        setComponentProgress((current) => ({ ...current, [event.id]: event }));
+        if (event.stage === 'done') {
+          void api.listComponents().then(setComponents).catch(notify);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(notify);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [notify]);
+
+  // Downloads events + initial refresh
+  useEffect(() => {
+    void refresh();
+    void api.getNoSleep().then(setNoSleep).catch(notify);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let snapshotBuf: DownloadJobDto[] = [];
+    void api
+      .onDownloadsEvent((event) => {
+        if (event.kind === 'snapshot' && event.job) {
+          snapshotBuf.push(event.job);
+        } else if (event.kind === 'snapshotComplete') {
+          const next = snapshotBuf;
+          snapshotBuf = [];
+          setJobs(next);
+        } else if (event.job) {
+          const job = event.job;
+          setJobs((current) =>
+            current.some((j) => j.id === job.id)
+              ? current.map((j) => (j.id === job.id ? job : j))
+              : [...current, job],
+          );
+        } else {
+          void api.listDownloads().then(setJobs).catch(notify);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(notify);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [notify, refresh]);
+
+  // Native Tauri v2 Drag & Drop
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const payload = event.payload;
+          if (payload.type === 'enter' || payload.type === 'over') {
+            setIsDragOver(true);
+          } else if (payload.type === 'leave') {
+            setIsDragOver(false);
+          } else if (payload.type === 'drop') {
+            setIsDragOver(false);
+            const dropped = payload.paths ?? [];
+            if (dropped.length === 0) return;
+            const torrentFile = dropped.find((p) => p.toLowerCase().endsWith('.torrent'));
+            if (torrentFile) {
+              setModal({ kind: 'torrent', torrentPath: torrentFile });
+              return;
+            }
+            if (routeNameRef.current === 'home' || routeNameRef.current === 'share') {
+              setStagedSharePaths((prev) => [...new Set([...prev, ...dropped])]);
+              if (routeNameRef.current !== 'share') {
+                setHistory((h) => [...h, { name: 'share' }]);
+              }
+            }
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // ignore outside Tauri webview (e.g. vite dev in browser)
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (inEditable) return;
+
+      const key = e.key.toLowerCase();
+      if (key === 'l') {
+        e.preventDefault();
+        setModal({ kind: 'link' });
+      } else if (key === 'o') {
+        e.preventDefault();
+        setModal({ kind: 'torrent' });
+      } else if (key === '1') {
+        e.preventDefault();
+        go({ name: 'activeDownloads' });
+      } else if (key === '2') {
+        e.preventDefault();
+        go({ name: 'completedDownloads' });
+      } else if (key === '3') {
+        e.preventDefault();
+        go({ name: 'share' });
+      } else if (key === '4') {
+        e.preventDefault();
+        go({ name: 'addStorage' });
+      } else if (e.key === ',') {
+        e.preventDefault();
+        go({ name: 'settings' });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [go]);
+
+  // Theme
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const apply = () => {
+      document.documentElement.dataset.theme =
+        settings.themePreference === 'system'
+          ? mq.matches
+            ? 'dark'
+            : 'light'
+          : settings.themePreference;
+    };
+    apply();
+    mq.addEventListener('change', apply);
+    return () => mq.removeEventListener('change', apply);
+  }, [settings.themePreference]);
+
+  // Narrow viewport
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 739px)');
+    const change = () => setNarrow(mq.matches);
+    mq.addEventListener('change', change);
+    return () => mq.removeEventListener('change', change);
+  }, []);
+
+  // Toast auto-dismiss
+  useEffect(() => {
+    if (!toast) return;
+    const id = window.setTimeout(() => setToast(''), 5000);
+    return () => clearTimeout(id);
+  }, [toast]);
+
+  // Cleanup P2P sessions on unmount
+  useEffect(() => {
+    return () => {
+      void p2pSenderRef.current?.cancel();
+      void p2pReceiverRef.current?.cancel();
+    };
+  }, []);
+
+  const update = useCallback(
+    async (s: AppSettings) => {
+      setSettings(s);
+      try {
+        setSettings(normalizeSettings(await api.updateSettings(s)));
+      } catch (e) {
+        notify(e);
+        try {
+          setSettings(normalizeSettings(await api.getSettings()));
+        } catch (e2) {
+          notify(e2);
+        }
+      }
+    },
+    [notify],
+  );
+
+  const handleStartP2pSend = useCallback(async (paths: string[]) => {
+    if (p2pSenderRef.current) {
+      await p2pSenderRef.current.cancel();
+    }
+    const session = new P2pSenderSession((snap) => setP2pSenderSnap(snap));
+    p2pSenderRef.current = session;
+    await session.start(paths);
+  }, []);
+
+  const handleCancelP2pSend = useCallback(async () => {
+    await p2pSenderRef.current?.cancel();
+  }, []);
+
+  const handleStartP2pReceive = useCallback(
+    (
+      link: { sessionId: string; secret: string; signalingOrigin: string },
+      destinationDir: string,
+    ) => {
+      void (async () => {
+        if (p2pReceiverRef.current) {
+          await p2pReceiverRef.current.cancel();
+        }
+        const session = new P2pReceiverSession((snap) => {
+          setP2pReceiverSnap(snap);
+          if (snap.status === 'completed' || snap.status === 'failed') {
+            void api.listDownloads().then(setJobs).catch(() => {});
+          }
+        });
+        p2pReceiverRef.current = session;
+        await session.start(link, destinationDir);
+      })();
+    },
+    [],
+  );
+
+  const handleCancelP2pReceive = useCallback(async () => {
+    await p2pReceiverRef.current?.cancel();
+  }, []);
+
+  const saved = (a: AccountDto) => {
+    setAccounts((prev) => [...prev.filter((x) => x.id !== a.id), a]);
+    setModal(null);
+    void api.listAccounts().then(setAccounts).catch(notify);
+  };
+
+  const title =
+    route.name === 'home'
+      ? 'DownDone'
+      : route.name === 'share'
+        ? t('share')
+        : route.name === 'storages'
+          ? t('storages')
+          : route.name === 'addStorage'
+            ? t('connectStorage')
+            : route.name === 'storage'
+              ? accounts.find((a) => a.id === route.accountId)?.displayName ?? t('storages')
+              : route.name === 'activeDownloads'
+                ? t('active')
+                : route.name === 'completedDownloads'
+                  ? t('completed')
+                  : t('settings');
+
+  const navigate = (path: string) => {
+    if (path === '/share') go({ name: 'share' });
+    else if (path === '/storages') go({ name: 'storages' });
+    else if (path === '/add-storage') go({ name: 'addStorage' });
+    else if (path === '/active') go({ name: 'activeDownloads' });
+    else if (path === '/completed') go({ name: 'completedDownloads' });
+    else if (path.startsWith('/storage/')) {
+      go({ name: 'storage', accountId: decodeURIComponent(path.slice(9)) });
+    }
+  };
+
+  const effectiveMini = mini || narrow;
+
+  return (
+    <div className={`app ${mini ? 'manual-mini' : ''}`}>
+      <HeaderBar
+        updateAvailable={!!updater.state.availableVersion}
+        title={title}
+        canGoBack={history.length > 1}
+        noSleep={noSleep}
+        mini={effectiveMini}
+        language={settings.language}
+        onBack={back}
+        onSettings={() => go({ name: 'settings' })}
+        onToggleMini={() => setMini(!mini)}
+        onToggleNoSleep={() => void api.toggleNoSleep().then(setNoSleep).catch(notify)}
+      />
+
+      {route.name === 'home' && (
+        <BentoHomeView
+          lan={lan}
+          p2pSender={p2pSenderSnap}
+          p2pReceiver={p2pReceiverSnap}
+          accounts={accounts}
+          jobs={jobs}
+          language={settings.language}
+          mini={effectiveMini}
+          isDragOver={isDragOver}
+          onNavigate={navigate}
+          onOpenLink={() => setModal({ kind: 'link' })}
+          onOpenTorrent={() => setModal({ kind: 'torrent' })}
+          onRevealFile={(path) => run(() => api.revealInExplorer(path))}
+          onPause={(id) => run(() => api.pauseDownload(id))}
+          onResume={(id) => run(() => api.resumeDownload(id))}
+          onCancel={(id) => run(() => api.cancelDownload(id))}
+          onStopSeeding={(id) => run(() => api.stopSeeding(id))}
+          onPauseAll={() => run(api.pauseAllDownloads)}
+          onResumeAll={() => run(api.resumeAllDownloads)}
+        />
+      )}
+
+      {route.name === 'storages' && (
+        <StoragesView
+          accounts={accounts}
+          language={settings.language}
+          onOpen={(accountId) => go({ name: 'storage', accountId })}
+          onAdd={() => go({ name: 'addStorage' })}
+        />
+      )}
+
+      {route.name === 'addStorage' && (
+        <AddStorageView
+          components={components}
+          language={settings.language}
+          onConnect={(p) =>
+            setModal(p === 'yandex' ? { kind: 'yandex' } : { kind: 'cloud', provider: p })
+          }
+        />
+      )}
+
+      {route.name === 'storage' && (
+        <StorageBrowserView
+          accountId={route.accountId}
+          accounts={accounts}
+          settings={settings}
+          onAccount={(accountId) =>
+            setHistory((h) => [...h.slice(0, -1), { name: 'storage', accountId }])
+          }
+          onSettings={() => go({ name: 'settings' })}
+          onConflict={(paths) => new Promise((resolve) => setConflict({ paths, resolve }))}
+          onToast={setToast}
+        />
+      )}
+
+      {(route.name === 'activeDownloads' || route.name === 'completedDownloads') && (
+        <DownloadsView
+          jobs={jobs}
+          mode={route.name === 'activeDownloads' ? 'active' : 'completed'}
+          language={settings.language}
+          run={run}
+          confirmHistory={() => setModal({ kind: 'history' })}
+        />
+      )}
+
+      {route.name === 'share' && (
+        <ShareView
+          lan={lan}
+          language={settings.language}
+          stagedPaths={stagedSharePaths}
+          onChangeStagedPaths={setStagedSharePaths}
+          p2pSender={p2pSenderSnap}
+          p2pReceiver={p2pReceiverSnap}
+          onStartP2pSend={handleStartP2pSend}
+          onCancelP2pSend={handleCancelP2pSend}
+          onCancelP2pReceive={handleCancelP2pReceive}
+          onError={notify}
+        />
+      )}
+
+      {route.name === 'settings' && (
+        <SettingsView
+          updater={updater}
+          lan={lan}
+          onLanError={notify}
+          settings={settings}
+          accounts={accounts}
+          components={components}
+          componentProgress={componentProgress}
+          componentDownloading={componentDownloading}
+          downloadComponents={downloadComponents}
+          update={update}
+          onSyncSettings={(s) => setSettings(normalizeSettings(s))}
+          run={run}
+          onToast={setToast}
+          onAdd={() => go({ name: 'addStorage' })}
+          onRename={(account) => setModal({ kind: 'rename', account })}
+          onDelete={(account) => setModal({ kind: 'delete', account })}
+          onReconnect={(account, provider) => setModal({ kind: 'cloud', provider, account })}
+        />
+      )}
+
+      {route.name !== 'home' && (
+        <DownloadBottomBar
+          jobs={jobs}
+          language={settings.language}
+          onOpen={() => go({ name: 'activeDownloads' })}
+        />
+      )}
+
+      {lan?.incoming[0] && (
+        <LanIncomingBanner
+          request={lan.incoming[0]}
+          language={settings.language}
+          onError={notify}
+        />
+      )}
+
+      {toast && (
+        <div className="global-toast" role="status">
+          <span>{toast}</span>
+          <button className="toast-close" onClick={() => setToast('')} aria-label={t('close')}>
+            ×
+          </button>
+        </div>
+      )}
+
+      {modal?.kind === 'link' && (
+        <LinkDownloadModal
+          settings={settings}
+          components={components}
+          componentProgress={componentProgress}
+          componentDownloading={componentDownloading}
+          downloadComponents={downloadComponents}
+          onClose={() => setModal(null)}
+          onEnqueued={() => void refresh()}
+          onOpenMagnet={(magnetUri) => setModal({ kind: 'torrent', magnetUri })}
+          onStartP2pReceive={handleStartP2pReceive}
+        />
+      )}
+
+      {modal?.kind === 'torrent' && (
+        <TorrentModal
+          settings={settings}
+          components={components}
+          componentProgress={componentProgress}
+          componentDownloading={componentDownloading}
+          downloadComponents={downloadComponents}
+          onUpdateSettings={update}
+          initialTorrentPath={modal.torrentPath}
+          initialMagnetUri={modal.magnetUri}
+          onClose={() => setModal(null)}
+          onEnqueued={() => void refresh()}
+        />
+      )}
+
+      {modal?.kind === 'yandex' && (
+        <AddYandexModal
+          language={settings.language}
+          onClose={() => setModal(null)}
+          onSaved={saved}
+        />
+      )}
+
+      {modal?.kind === 'cloud' && (
+        <AddCloudOAuthModal
+          provider={modal.provider}
+          reconnectAccount={modal.account}
+          language={settings.language}
+          onClose={() => setModal(null)}
+          onSaved={saved}
+        />
+      )}
+
+      {modal?.kind === 'rename' && (
+        <RenameAccountModal
+          account={modal.account}
+          language={settings.language}
+          onClose={() => setModal(null)}
+          onSaved={saved}
+        />
+      )}
+
+      {modal?.kind === 'delete' && (
+        <ConfirmModal
+          title={`${ru ? 'Удалить' : 'Delete'} ${modal.account.displayName}?`}
+          confirmLabel={ru ? 'Удалить' : 'Delete'}
+          destructive
+          language={settings.language}
+          onCancel={() => setModal(null)}
+          onConfirm={() => {
+            const id = modal.account.id;
+            setModal(null);
+            run(() => api.deleteAccount(id));
+          }}
+        />
+      )}
+
+      {modal?.kind === 'history' && (
+        <ConfirmModal
+          title={ru ? 'Очистить историю?' : 'Clear history?'}
+          confirmLabel={ru ? 'Очистить' : 'Clear'}
+          destructive
+          language={settings.language}
+          onCancel={() => setModal(null)}
+          onConfirm={() => {
+            setModal(null);
+            run(api.clearDownloadHistory);
+          }}
+        />
+      )}
+
+      {conflict && (
+        <ConflictModal
+          paths={conflict.paths}
+          language={settings.language}
+          onChoose={(choice) => {
+            conflict.resolve(choice);
+            setConflict(null);
+          }}
+        />
+      )}
+    </div>
+  );
+}

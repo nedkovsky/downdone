@@ -13,23 +13,33 @@ use downdone_core::{
         },
         providers::{CloudAccountCredentials, CloudProviderKind},
         rclone_config::{extract_token_json_from_config, RcloneRemoteConfig},
-        runtime_session::RcloneRuntimeSession,
+        runtime_session::{DefaultLivenessChecker, RcloneRuntimeSession},
     },
     dependencies::{DependencyManager, HostArch, UserPathStore},
     downloads::{
         DownloadEngine, DownloadExecutionOutcome, DownloadManager, DownloadManagerConfig,
         JobControl, ProgressSink, RcloneDownloadEngine,
     },
+    http::{
+        Aria2DownloadEngine, Aria2PathResolver, CloudPublicDownloadEngine,
+        PublicHttpDownloadEngine, SafeHttpProxy,
+    },
     lan::manager::{LanIdentity, LanShareManager},
+    media::{
+        MediaCookieStore, MediaError, MediaMetadataCache, MediaProxyFactory, MediaProxyGuard,
+        MediaService, MediaToolPaths, YtdlpDownloadEngine,
+    },
     models::{
         account::AccountSource,
-        download_job::{DownloadEngineKind, DownloadJob, DownloadStatus},
+        download_job::{DownloadEngineKind, DownloadJob, DownloadStatus, TorrentSettings},
     },
+    p2p::P2pReceiveSession,
     platform::{
         ApplicationPathsProvider, DependencyLocating, ProcessRunning, SecretStore, SleepProtecting,
     },
     rclone::{RcloneConfigMode, RcloneService, StorageItem},
     stores::{AccountStore, DownloadHistoryStore},
+    torrent::{TorrentDownloadEngine, TorrentRuntimeConfig},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -39,27 +49,78 @@ use std::{
 };
 use uuid::Uuid;
 
+pub fn component_user_path_key(id_or_key: &str) -> Option<&'static str> {
+    match id_or_key {
+        "rclone" | "rcloneCustomPath" => Some("rcloneCustomPath"),
+        "aria2" | "aria2CustomPath" => Some("aria2CustomPath"),
+        "yt-dlp" | "ytDlpCustomPath" => Some("ytDlpCustomPath"),
+        "ffmpeg" | "ffmpegCustomPath" => Some("ffmpegCustomPath"),
+        "ffprobe" | "ffprobeCustomPath" => Some("ffprobeCustomPath"),
+        "quickjs" | "quickJSCustomPath" => Some("quickJSCustomPath"),
+        _ => None,
+    }
+}
+
+pub fn component_id_for_user_path_key(key: &str) -> Option<&'static str> {
+    match key {
+        "rcloneCustomPath" => Some("rclone"),
+        "aria2CustomPath" => Some("aria2"),
+        "ytDlpCustomPath" => Some("yt-dlp"),
+        "ffmpegCustomPath" => Some("ffmpeg"),
+        "ffprobeCustomPath" => Some("ffprobe"),
+        "quickJSCustomPath" => Some("quickjs"),
+        _ => None,
+    }
+}
+
+pub fn default_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "DownDone PC".into())
+}
+
 pub struct SettingsUserPathStore {
     pub settings: Arc<RwLock<AppSettings>>,
     pub store: Arc<AppSettingsStore>,
 }
 impl UserPathStore for SettingsUserPathStore {
     fn get(&self, key: &str) -> Option<PathBuf> {
-        self.settings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .custom_component_paths
+        let guard = self.settings.read().unwrap_or_else(|e| e.into_inner());
+        let map = &guard.custom_component_paths;
+        let value = map
             .get(key)
-            .map(PathBuf::from)
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                component_user_path_key(key)
+                    .and_then(|canonical| map.get(canonical))
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .or_else(|| {
+                component_id_for_user_path_key(key)
+                    .and_then(|legacy_id| map.get(legacy_id))
+                    .filter(|v| !v.trim().is_empty())
+            });
+        value.map(PathBuf::from)
     }
     fn set(&self, key: &str, path: Option<PathBuf>) {
         let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
         let mut updated = settings.clone();
-        if let Some(path) = path {
+        let canonical_key = component_user_path_key(key).unwrap_or(key);
+        if let Some(legacy_id) = component_id_for_user_path_key(canonical_key) {
+            updated.custom_component_paths.remove(legacy_id);
+        }
+        if let Some(path) = path.filter(|p| !p.as_os_str().is_empty()) {
             updated
                 .custom_component_paths
-                .insert(key.into(), path.to_string_lossy().into_owned());
+                .insert(canonical_key.into(), path.to_string_lossy().into_owned());
         } else {
+            updated.custom_component_paths.remove(canonical_key);
             updated.custom_component_paths.remove(key);
         }
         match self.store.save(&updated) {
@@ -236,6 +297,213 @@ impl DownloadEngine for DynamicRcloneDownloadEngine {
         .await
     }
 }
+
+pub fn safe_media_proxy_factory() -> MediaProxyFactory {
+    Arc::new(|| {
+        Box::pin(async {
+            let proxy = SafeHttpProxy::start()
+                .await
+                .map_err(|e| MediaError::Io(format!("Failed to start safe HTTP proxy: {e}")))?;
+            let url = proxy.proxy_url();
+            Ok(MediaProxyGuard::with_cleanup(url, proxy))
+        })
+    })
+}
+
+pub struct DynamicYtdlpDownloadEngine {
+    pub dependencies: Arc<DependencyManager>,
+    pub cookies: Arc<MediaCookieStore>,
+    pub cache: Arc<MediaMetadataCache>,
+    pub proxy_factory: MediaProxyFactory,
+    pub app_support_dir: PathBuf,
+    pub temp_root: PathBuf,
+    pub active_engines: Mutex<HashMap<Uuid, Arc<YtdlpDownloadEngine>>>,
+}
+
+impl DynamicYtdlpDownloadEngine {
+    fn job_work_dir(&self, job_id: Uuid) -> PathBuf {
+        self.app_support_dir
+            .join("MediaWork")
+            .join(job_id.to_string())
+    }
+}
+
+#[async_trait]
+impl DownloadEngine for DynamicYtdlpDownloadEngine {
+    fn kind(&self) -> DownloadEngineKind {
+        DownloadEngineKind::Ytdlp
+    }
+
+    fn supports_pause(&self, job: &DownloadJob) -> bool {
+        if let Some(engine) = self
+            .active_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&job.persisted.id)
+            .cloned()
+        {
+            return engine.supports_pause(job);
+        }
+        let meta = &job.persisted.metadata;
+        if meta.contains_key("mediaLiveMinutes") || meta.contains_key("mediaLiveDurationSeconds") {
+            return false;
+        }
+        !matches!(
+            job.stage.as_deref(),
+            Some("merging" | "converting" | "verifying" | "finishing")
+        )
+    }
+
+    fn has_resumable_state(&self, job_id: Uuid) -> bool {
+        let dir = self.job_work_dir(job_id);
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".part") || n.ends_with(".ytdl"))
+        })
+    }
+
+    fn cleanup_private_metadata(&self, job_id: Uuid) {
+        let _ = std::fs::remove_dir_all(self.job_work_dir(job_id));
+    }
+
+    async fn execute(
+        &self,
+        job: &DownloadJob,
+        control: JobControl,
+        progress: ProgressSink,
+    ) -> DownloadExecutionOutcome {
+        let Some(yt_dlp) = self.dependencies.sync_candidate_path("yt-dlp") else {
+            return DownloadExecutionOutcome::Failed(
+                "yt-dlp executable was not found. Install yt-dlp or configure its path.".into(),
+            );
+        };
+        let tools = MediaToolPaths {
+            yt_dlp,
+            ffmpeg: self.dependencies.sync_candidate_path("ffmpeg"),
+            ffprobe: self.dependencies.sync_candidate_path("ffprobe"),
+            quickjs: self.dependencies.sync_candidate_path("quickjs"),
+        };
+        let service = Arc::new(
+            MediaService::new(tools, self.cookies.clone(), self.cache.clone())
+                .with_proxy_factory(self.proxy_factory.clone())
+                .with_temp_root(self.temp_root.clone()),
+        );
+        let engine = Arc::new(YtdlpDownloadEngine::new(service, &self.app_support_dir));
+        self.active_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(job.persisted.id, engine.clone());
+        let outcome = engine.execute(job, control, progress).await;
+        self.active_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job.persisted.id);
+        outcome
+    }
+}
+
+pub fn torrent_runtime_config(
+    settings: &TorrentSettings,
+    proxy_url: Option<String>,
+    force_indefinite_seed: bool,
+) -> TorrentRuntimeConfig {
+    TorrentRuntimeConfig {
+        max_download_limit_kbps: settings.max_download_limit_kbps,
+        max_upload_limit_kbps: settings.max_upload_limit_kbps,
+        seed_after_download: force_indefinite_seed || settings.seed_after_download,
+        seed_ratio_limit: if force_indefinite_seed {
+            0.0
+        } else {
+            settings.seed_ratio_limit
+        },
+        seed_time_minutes: if force_indefinite_seed {
+            0
+        } else {
+            u64::from(settings.seed_time_minutes)
+        },
+        require_encryption: settings.require_encryption,
+        trackers_only: settings.trackers_only,
+        enable_ipv6_dht: settings.enable_ipv6_dht,
+        listen_port: (settings.listen_port >= 1024).then_some(settings.listen_port),
+        dht_listen_port: (settings.dht_listen_port >= 1024).then_some(settings.dht_listen_port),
+        proxy_url,
+    }
+}
+
+pub struct DynamicTorrentDownloadEngine {
+    pub dependencies: Arc<DependencyManager>,
+    pub torrent_settings: Arc<RwLock<TorrentSettings>>,
+    pub active_engines: tokio::sync::Mutex<HashMap<Uuid, Arc<TorrentDownloadEngine>>>,
+}
+
+#[async_trait]
+impl DownloadEngine for DynamicTorrentDownloadEngine {
+    fn kind(&self) -> DownloadEngineKind {
+        DownloadEngineKind::Torrent
+    }
+
+    fn supports_pause(&self, _job: &DownloadJob) -> bool {
+        true
+    }
+
+    fn has_torrent_source(&self, _job_id: Uuid) -> bool {
+        true
+    }
+
+    async fn stop_seeding(&self, job_id: Uuid) {
+        let engine = self.active_engines.lock().await.get(&job_id).cloned();
+        if let Some(engine) = engine {
+            engine.stop_seeding(job_id).await;
+        }
+    }
+
+    async fn execute(
+        &self,
+        job: &DownloadJob,
+        control: JobControl,
+        progress: ProgressSink,
+    ) -> DownloadExecutionOutcome {
+        let Some(aria2_path) = self.dependencies.sync_candidate_path("aria2") else {
+            return DownloadExecutionOutcome::Failed(
+                "aria2c executable was not found. Install aria2 or configure its path.".into(),
+            );
+        };
+        let _proxy = match SafeHttpProxy::start().await {
+            Ok(proxy) => proxy,
+            Err(e) => {
+                return DownloadExecutionOutcome::Failed(format!(
+                    "Failed to start safe HTTP proxy for BitTorrent: {e}"
+                ))
+            }
+        };
+        let force_indefinite_seed = job
+            .persisted
+            .metadata
+            .get("torrentShareSeed")
+            .is_some_and(|v| v == "true");
+        let runtime_config = {
+            let settings = self
+                .torrent_settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            torrent_runtime_config(&settings, Some(_proxy.proxy_url()), force_indefinite_seed)
+        };
+        let engine = Arc::new(TorrentDownloadEngine::new(aria2_path, runtime_config));
+        self.active_engines
+            .lock()
+            .await
+            .insert(job.persisted.id, engine.clone());
+        let outcome = engine.execute(job, control, progress).await;
+        self.active_engines.lock().await.remove(&job.persisted.id);
+        outcome
+    }
+}
+
 pub struct PendingOAuthSession {
     pub provider_id: String,
     pub credentials: CloudAccountCredentials,
@@ -253,6 +521,8 @@ pub struct AccountUiStatus {
 
 pub struct AppState {
     pub paths: Arc<dyn ApplicationPathsProvider>,
+    pub app_support_dir: PathBuf,
+    pub temp_dir: PathBuf,
     pub secrets: Arc<dyn SecretStore>,
     pub locator: Arc<dyn DependencyLocating>,
     pub runner: Arc<dyn ProcessRunning>,
@@ -265,8 +535,16 @@ pub struct AppState {
     pub lan_manager: LanShareManager,
     pub settings_store: Arc<AppSettingsStore>,
     pub settings: Arc<RwLock<AppSettings>>,
+    pub torrent_settings: Arc<RwLock<TorrentSettings>>,
     pub user_paths: Arc<SettingsUserPathStore>,
+    pub media_cache: Arc<MediaMetadataCache>,
+    pub media_cookies: Arc<MediaCookieStore>,
+    pub media_service: Arc<MediaService>,
+    pub p2p_sends: Mutex<HashMap<String, Vec<PathBuf>>>,
+    pub p2p_receives: Mutex<HashMap<String, (Uuid, P2pReceiveSession)>>,
+    pub p2p_receive_offsets: Mutex<HashMap<String, HashMap<u32, u64>>>,
     pub system_remotes: Arc<RwLock<Vec<RemoteConnection>>>,
+    pub cached_account_names: RwLock<HashMap<String, String>>,
     pub account_statuses: RwLock<HashMap<String, AccountUiStatus>>,
     pub pending_oauth_sessions: Mutex<HashMap<String, PendingOAuthSession>>,
     pub active_oauth_abort: Mutex<Option<tokio::task::AbortHandle>>,
@@ -316,6 +594,7 @@ impl AppState {
         let dir = paths
             .application_support_directory()
             .map_err(|e| CommandError::new("paths", e.to_string()))?;
+        let temp_dir = paths.temporary_directory();
         let settings_store = Arc::new(AppSettingsStore::new(&dir));
         let mut initial_settings = settings_store.load();
         let device_id = initial_settings
@@ -329,17 +608,14 @@ impl AppState {
                 .save(&initial_settings)
                 .map_err(|e| CommandError::new("settings", e.to_string()))?;
         }
-        let hostname = std::env::var("COMPUTERNAME")
-            .ok()
+        let lan_device_name = initial_settings
+            .lan_device_name
+            .clone()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("HOSTNAME")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
-            .unwrap_or_else(|| "DownDone PC".into());
-        let lan_manager = LanShareManager::new(LanIdentity::new(device_id, &hostname))
+            .unwrap_or_else(default_hostname);
+        let lan_manager = LanShareManager::new(LanIdentity::new(device_id, &lan_device_name))
             .map_err(|e| CommandError::new("lan", e))?;
+        let torrent_settings = Arc::new(RwLock::new(initial_settings.torrent_settings.clone()));
         let settings = Arc::new(RwLock::new(initial_settings));
         let user_paths = Arc::new(SettingsUserPathStore {
             settings: settings.clone(),
@@ -363,6 +639,12 @@ impl AppState {
             RcloneRuntimeSession::new(&dir)
                 .map_err(|e| CommandError::new("session", e.to_string()))?,
         );
+        let account_session = RcloneRuntimeSession::new(&dir)
+            .map_err(|e| CommandError::new("session", e.to_string()))?;
+        let liveness = DefaultLivenessChecker;
+        session.cleanup_stale_sessions(&liveness);
+        account_session.cleanup_stale_sessions(&liveness);
+
         let accounts = AccountStore::new(&dir);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let refresh = Arc::new(RcloneTokenRefreshProvider {
@@ -377,8 +659,6 @@ impl AppState {
             clock.clone(),
             CoordinatorConfig::default(),
         ));
-        let account_session = RcloneRuntimeSession::new(&dir)
-            .map_err(|e| CommandError::new("session", e.to_string()))?;
         let account_manager = Arc::new(AccountManager::new(
             accounts.clone(),
             secrets.clone(),
@@ -387,7 +667,32 @@ impl AppState {
             (*coordinator).clone(),
         ));
         let system_remotes = Arc::new(RwLock::new(Vec::new()));
-        let engine = DynamicRcloneDownloadEngine {
+
+        let media_cache = Arc::new(MediaMetadataCache::new());
+        let media_cookies = Arc::new(MediaCookieStore::with_cache(
+            secrets.clone(),
+            media_cache.clone(),
+        ));
+        let proxy_factory = safe_media_proxy_factory();
+        let initial_media_tools = MediaToolPaths {
+            yt_dlp: dependencies
+                .sync_candidate_path("yt-dlp")
+                .unwrap_or_else(|| PathBuf::from("yt-dlp")),
+            ffmpeg: dependencies.sync_candidate_path("ffmpeg"),
+            ffprobe: dependencies.sync_candidate_path("ffprobe"),
+            quickjs: dependencies.sync_candidate_path("quickjs"),
+        };
+        let media_service = Arc::new(
+            MediaService::new(
+                initial_media_tools,
+                media_cookies.clone(),
+                media_cache.clone(),
+            )
+            .with_proxy_factory(proxy_factory.clone())
+            .with_temp_root(temp_dir.clone()),
+        );
+
+        let rclone_engine = DynamicRcloneDownloadEngine {
             dependencies: dependencies.clone(),
             accounts,
             remotes: system_remotes.clone(),
@@ -396,12 +701,43 @@ impl AppState {
             session: session.clone(),
             coordinator: coordinator.clone(),
         };
+        let deps_for_aria2 = dependencies.clone();
+        let aria2_resolver: Aria2PathResolver =
+            Arc::new(move || deps_for_aria2.sync_candidate_path("aria2"));
+        let aria2_engine = Aria2DownloadEngine::new(aria2_resolver.clone());
+        let public_http_engine = PublicHttpDownloadEngine::new();
+        let cloud_public_engine = CloudPublicDownloadEngine::new(aria2_resolver);
+        let ytdlp_engine = DynamicYtdlpDownloadEngine {
+            dependencies: dependencies.clone(),
+            cookies: media_cookies.clone(),
+            cache: media_cache.clone(),
+            proxy_factory,
+            app_support_dir: dir.clone(),
+            temp_root: temp_dir.clone(),
+            active_engines: Mutex::new(HashMap::new()),
+        };
+        let torrent_engine = DynamicTorrentDownloadEngine {
+            dependencies: dependencies.clone(),
+            torrent_settings: torrent_settings.clone(),
+            active_engines: tokio::sync::Mutex::new(HashMap::new()),
+        };
+
         let mut engines: HashMap<DownloadEngineKind, Arc<dyn DownloadEngine>> = HashMap::new();
-        engines.insert(DownloadEngineKind::Rclone, Arc::new(engine));
+        engines.insert(DownloadEngineKind::Rclone, Arc::new(rclone_engine));
+        engines.insert(DownloadEngineKind::Aria2, Arc::new(aria2_engine));
+        engines.insert(DownloadEngineKind::PublicHttp, Arc::new(public_http_engine));
+        engines.insert(
+            DownloadEngineKind::CloudPublic,
+            Arc::new(cloud_public_engine),
+        );
+        engines.insert(DownloadEngineKind::Ytdlp, Arc::new(ytdlp_engine));
+        engines.insert(DownloadEngineKind::Torrent, Arc::new(torrent_engine));
+
         let config = {
             let s = settings.read().unwrap_or_else(|e| e.into_inner());
             DownloadManagerConfig {
                 max_concurrent_downloads: s.max_concurrent_downloads,
+                max_concurrent_torrent_downloads: s.torrent_settings.max_concurrent_torrents,
                 prevent_sleep_during_downloads: s.prevent_sleep,
                 ..Default::default()
             }
@@ -416,8 +752,10 @@ impl AppState {
             )
             .map_err(|e| CommandError::new("downloads", e.to_string()))?,
         );
-        Ok(Self {
+        let state = Self {
             paths,
+            app_support_dir: dir,
+            temp_dir,
             secrets,
             locator,
             runner,
@@ -430,22 +768,145 @@ impl AppState {
             lan_manager,
             settings_store,
             settings,
+            torrent_settings,
             user_paths,
+            media_cache,
+            media_cookies,
+            media_service,
+            p2p_sends: Mutex::new(HashMap::new()),
+            p2p_receives: Mutex::new(HashMap::new()),
+            p2p_receive_offsets: Mutex::new(HashMap::new()),
             system_remotes,
+            cached_account_names: RwLock::new(HashMap::new()),
             account_statuses: RwLock::new(HashMap::new()),
             pending_oauth_sessions: Mutex::new(HashMap::new()),
             active_oauth_abort: Mutex::new(None),
             manual_sleep_enabled: Mutex::new(false),
             clock,
-        })
+        };
+        state.refresh_account_name_cache();
+        Ok(state)
     }
+
+    pub fn shutdown(&self) {
+        self.download_manager.shutdown();
+        self.lan_manager.shutdown();
+        self.p2p_receives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.p2p_receive_offsets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.p2p_sends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let mut sleep_enabled = self
+            .manual_sleep_enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *sleep_enabled {
+            self.sleep_protector.release();
+            *sleep_enabled = false;
+        }
+    }
+
+    pub fn build_media_service(&self) -> Result<MediaService, CommandError> {
+        let yt_dlp = self
+            .dependencies
+            .sync_candidate_path("yt-dlp")
+            .ok_or_else(|| CommandError::new("media_tool_missing", "yt-dlp is not installed"))?;
+        let tools = MediaToolPaths {
+            yt_dlp,
+            ffmpeg: self.dependencies.sync_candidate_path("ffmpeg"),
+            ffprobe: self.dependencies.sync_candidate_path("ffprobe"),
+            quickjs: self.dependencies.sync_candidate_path("quickjs"),
+        };
+        Ok(
+            MediaService::new(tools, self.media_cookies.clone(), self.media_cache.clone())
+                .with_proxy_factory(safe_media_proxy_factory())
+                .with_temp_root(self.temp_dir.clone()),
+        )
+    }
+
+    pub fn user_path_key_for_component(&self, id: &str) -> Result<String, CommandError> {
+        self.dependencies
+            .descriptors
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.user_path_key.clone())
+            .ok_or_else(|| CommandError::new("component", format!("Unknown component: {id}")))
+    }
+
+    pub fn has_custom_component_path(&self, id: &str) -> bool {
+        let key = self
+            .dependencies
+            .descriptors
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.user_path_key.as_str())
+            .unwrap_or(id);
+        self.user_paths.get(key).is_some()
+    }
+
+    pub fn refresh_account_name_cache(&self) {
+        let mut map = HashMap::new();
+        if let Ok(records) = self.account_manager.store.load() {
+            for r in records {
+                map.insert(r.id.to_string(), r.display_name);
+            }
+        }
+        for remote in self
+            .system_remotes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            map.insert(format!("rclone:{}", remote.name), remote.name.clone());
+        }
+        *self
+            .cached_account_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = map;
+    }
+
+    pub fn account_display_names(&self) -> HashMap<String, String> {
+        self.cached_account_names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn update_settings(&self, mut value: AppSettings) -> Result<(), CommandError> {
         value.clamp();
-        let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
-        self.settings_store
-            .save(&value)
-            .map_err(|e| CommandError::new("settings", e.to_string()))?;
-        *settings = value;
+        let prev_lan_name = {
+            let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
+            let prev_name = settings.lan_device_name.clone();
+            self.settings_store
+                .save(&value)
+                .map_err(|e| CommandError::new("settings", e.to_string()))?;
+            *settings = value.clone();
+            prev_name
+        };
+        *self
+            .torrent_settings
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = value.torrent_settings.clone();
+        let mut dm_config = self.download_manager.config();
+        dm_config.max_concurrent_downloads = value.max_concurrent_downloads;
+        dm_config.max_concurrent_torrent_downloads = value.torrent_settings.max_concurrent_torrents;
+        dm_config.prevent_sleep_during_downloads = value.prevent_sleep;
+        self.download_manager.update_config(dm_config);
+        if prev_lan_name != value.lan_device_name {
+            let effective = value
+                .lan_device_name
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(default_hostname);
+            self.lan_manager.set_device_name(effective);
+        }
         Ok(())
     }
     pub fn set_no_sleep(&self, enabled: bool) {
@@ -515,6 +976,7 @@ impl AppState {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        self.refresh_account_name_cache();
         Ok(())
     }
     pub fn accounts(&self) -> Result<Vec<Account>, CommandError> {
@@ -549,6 +1011,14 @@ impl AppState {
                     is_deletable: false,
                 }),
         );
+        let mut cache = self
+            .cached_account_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+        for a in &accounts {
+            cache.insert(a.id.clone(), a.display_name.clone());
+        }
         Ok(accounts)
     }
     pub async fn refresh_accounts(&self) -> Result<Vec<Account>, CommandError> {
@@ -714,5 +1184,81 @@ mod tests {
             );
             assert!(ensure_deletable(&[job], "other").is_ok());
         }
+    }
+
+    #[test]
+    fn custom_component_path_maps_keys_and_supports_legacy_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = AppSettings::default();
+        initial
+            .custom_component_paths
+            .insert("rclone".into(), "/legacy/rclone".into());
+        AppSettingsStore::new(dir.path()).save(&initial).unwrap();
+
+        let state = state(dir.path().to_owned());
+        assert_eq!(
+            state.user_paths.get("rcloneCustomPath"),
+            Some(PathBuf::from("/legacy/rclone"))
+        );
+        assert!(state.has_custom_component_path("rclone"));
+
+        state
+            .user_paths
+            .set("aria2", Some(PathBuf::from("/custom/aria2c")));
+        assert_eq!(
+            state.user_paths.get("aria2CustomPath"),
+            Some(PathBuf::from("/custom/aria2c"))
+        );
+        assert!(state
+            .settings
+            .read()
+            .unwrap()
+            .custom_component_paths
+            .contains_key("aria2CustomPath"));
+        assert!(!state
+            .settings
+            .read()
+            .unwrap()
+            .custom_component_paths
+            .contains_key("aria2"));
+    }
+
+    #[test]
+    fn update_settings_propagates_live_to_download_manager_and_torrent_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path().to_owned());
+        let mut updated = state.settings.read().unwrap().clone();
+        updated.max_concurrent_downloads = 4;
+        updated.prevent_sleep = false;
+        updated.torrent_settings.max_concurrent_torrents = 3;
+        updated.torrent_settings.max_upload_limit_kbps = 512;
+        updated.lan_device_name = Some("Workstation".into());
+
+        state.update_settings(updated).unwrap();
+
+        let dm_cfg = state.download_manager.config();
+        assert_eq!(dm_cfg.max_concurrent_downloads, 4);
+        assert_eq!(dm_cfg.max_concurrent_torrent_downloads, 3);
+        assert!(!dm_cfg.prevent_sleep_during_downloads);
+        assert_eq!(
+            state.torrent_settings.read().unwrap().max_upload_limit_kbps,
+            512
+        );
+        assert_eq!(state.lan_manager.snapshot().device_name, "Workstation");
+        state.shutdown();
+    }
+
+    #[test]
+    fn startup_cleans_up_stale_runtime_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir
+            .path()
+            .join("RuntimeConfigs")
+            .join(format!("session-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("owner.pid"), "99999999\n").unwrap();
+
+        let _state = state(dir.path().to_owned());
+        assert!(!stale.exists());
     }
 }

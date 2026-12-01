@@ -1,0 +1,1416 @@
+/**
+ * DownDone-P2P-v1 WebRTC Sender & Receiver sessions backed by Tauri Rust disk IPC.
+ * Strictly STUN-only (zero TURN relays), mutual E2EE handshake, AES-256-GCM framing,
+ * credit-window flow control, and per-file SHA-256 integrity verification.
+ */
+
+import { api } from '../api/tauri';
+import type { P2pManifest } from '../types/ipc';
+import {
+  DATA_CHANNEL_LABEL,
+  DEFAULT_SIGNALING_ORIGIN,
+  INNER_CHUNK,
+  INNER_CREDIT_UPDATE,
+  INNER_ERROR_ABORT,
+  INNER_FILE_COMPLETE,
+  INNER_MANIFEST,
+  INNER_RANGE_ACK,
+  INNER_REQUEST_RANGE,
+  INNER_TRANSFER_COMPLETE_ACK,
+  MODE_INITIAL,
+  MSG_HELLO_RECEIVER,
+  MSG_HELLO_SENDER,
+  SessionCipher,
+  base64UrlDecode,
+  base64UrlEncode,
+  bytesToHex,
+  computeAuthMessage,
+  computeTranscriptHash,
+  decodeChunkInner,
+  decodeHello,
+  decodeJsonInner,
+  deriveHandshakeKeys,
+  deriveResumeAuthKey,
+  encodeChunkInner,
+  encodeHello,
+  encodeJsonInner,
+  extractDtlsFingerprint,
+  generateEphemeralKeyPair,
+  randomBytes,
+  validateManifest,
+  validateStunOnlyIceServers,
+  verifyAuthMessage,
+  zeroize,
+} from './crypto';
+import type { EphemeralKeyPair, StunIceServer, ValidatedWireManifest } from './crypto';
+import { SignalingClient, createSignalingSession, revokeSignalingSession } from './signaling';
+
+const SENDER_CHUNK_SIZE = 65_536; // 64 KiB safe WebRTC DataChannel payload
+const SENDER_BUFFERED_HIGH = 2 * 1024 * 1024; // 2 MiB DataChannel buffer ceiling
+const SENDER_BUFFERED_LOW = 512 * 1024; // 512 KiB resume threshold
+const RECEIVER_CREDIT_WINDOW = 4 * 1024 * 1024; // 4 MiB credit window
+const RECEIVER_CREDIT_GRANT_THRESHOLD = 1024 * 1024; // Grant every 1 MiB flushed
+const CONNECT_TIMEOUT_MS = 30_000;
+const PROGRESS_INTERVAL_MS = 150;
+
+export type P2pSessionStatus =
+  | 'idle'
+  | 'preparing'
+  | 'waiting'
+  | 'connecting'
+  | 'handshaking'
+  | 'transferring'
+  | 'verifying'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface P2pSessionSnapshot {
+  role: 'sender' | 'receiver';
+  status: P2pSessionStatus;
+  shareUrl: string | null;
+  sessionId: string | null;
+  shareName: string;
+  fileCount: number;
+  bytesTransferred: number;
+  totalBytes: number;
+  speedBytesPerSec: number | null;
+  currentFile: string;
+  error: string | null;
+  publishedPath: string | null;
+  jobId: string | null;
+}
+
+type SnapshotListener = (snapshot: P2pSessionSnapshot) => void;
+
+function isTerminal(status: P2pSessionStatus): boolean {
+  return status === 'completed' || status === 'cancelled' || status === 'failed';
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let bin = '';
+  for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.byteLength));
+    bin += String.fromCharCode(...slice);
+  }
+  return btoa(bin);
+}
+
+// ============================================================================
+// P2pSenderSession
+// ============================================================================
+
+export class P2pSenderSession {
+  private readonly origin: string;
+  private readonly onUpdate: SnapshotListener;
+
+  private snapshot: P2pSessionSnapshot = {
+    role: 'sender',
+    status: 'idle',
+    shareUrl: null,
+    sessionId: null,
+    shareName: '',
+    fileCount: 0,
+    bytesTransferred: 0,
+    totalBytes: 0,
+    speedBytesPerSec: null,
+    currentFile: '',
+    error: null,
+    publishedPath: null,
+    jobId: null,
+  };
+
+  private sendId: string | null = null;
+  private manifest: P2pManifest | null = null;
+  private sessionId: string | null = null;
+  private sessionIdBytes: Uint8Array | null = null;
+  private senderToken: string | null = null;
+  private secretBytes: Uint8Array | null = null;
+  private resumeTokenBytes: Uint8Array | null = null;
+  private activePeerId: string | null = null;
+
+  private signaling: SignalingClient | null = null;
+  private pc: RTCPeerConnection | null = null;
+  private dc: RTCDataChannel | null = null;
+  private iceServers: StunIceServer[] = [];
+  private pendingIce: RTCIceCandidateInit[] = [];
+
+  private phase: 'idle' | 'wait_hello' | 'wait_auth' | 'ready' | 'streaming' | 'done' = 'idle';
+  private localFp: string | null = null;
+  private remoteFp: string | null = null;
+  private ephemeral: EphemeralKeyPair | null = null;
+  private nonceS: Uint8Array | null = null;
+  private transcriptHash: Uint8Array | null = null;
+  private authKey: CryptoKey | null = null;
+  private cipher: SessionCipher | null = null;
+
+  private dcQueue: Promise<void> = Promise.resolve();
+  private sendQueue: Promise<void> = Promise.resolve();
+  private availableCredit = 0;
+  private creditWaiters: Array<() => void> = [];
+  private bufferWaiters: Array<() => void> = [];
+  private streamingAbort = false;
+  private bytesSentByFile = new Map<number, number>();
+  private transferStartMs = 0;
+  private lastProgressEmitMs = 0;
+
+  constructor(onUpdate: SnapshotListener, origin: string = DEFAULT_SIGNALING_ORIGIN) {
+    this.onUpdate = onUpdate;
+    this.origin = origin;
+  }
+
+  getSnapshot(): P2pSessionSnapshot {
+    return { ...this.snapshot };
+  }
+
+  private emit(patch: Partial<P2pSessionSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...patch };
+    this.onUpdate(this.getSnapshot());
+  }
+
+  async start(paths: string[]): Promise<void> {
+    if (!paths.length) {
+      throw new Error('Select at least one file or folder to share');
+    }
+    this.emit({ status: 'preparing', error: null, bytesTransferred: 0, speedBytesPerSec: null });
+
+    try {
+      const prepared = await api.p2pPrepareSend(paths);
+      this.sendId = prepared.sendId;
+      this.manifest = prepared.manifest;
+
+      this.secretBytes = randomBytes(32);
+      this.resumeTokenBytes = randomBytes(32);
+      const secretStr = base64UrlEncode(this.secretBytes);
+
+      const created = await createSignalingSession(this.origin);
+      this.sessionId = created.sessionId;
+      this.sessionIdBytes = base64UrlDecode(created.sessionId);
+      this.senderToken = created.senderToken;
+
+      const shareUrl = `${this.origin}/s/${created.sessionId}#${secretStr}`;
+      this.emit({
+        status: 'waiting',
+        shareUrl,
+        sessionId: created.sessionId,
+        shareName: prepared.manifest.rootName,
+        fileCount: prepared.manifest.files.length,
+        totalBytes: prepared.manifest.totalBytes,
+      });
+
+      this.signaling = new SignalingClient(
+        {
+          role: 'sender',
+          origin: this.origin,
+          sessionId: created.sessionId,
+          senderToken: created.senderToken,
+        },
+        {
+          onAuthOk: ({ iceServers }) => {
+            this.iceServers = validateStunOnlyIceServers(iceServers);
+          },
+          onPeerJoined: ({ peerId }) => {
+            if (isTerminal(this.snapshot.status)) return;
+            this.activePeerId = peerId ?? null;
+            void this.beginPeerConnection();
+          },
+          onAnswer: (sdp) => {
+            void this.handleAnswer(sdp);
+          },
+          onIceCandidate: (init) => {
+            void this.handleRemoteIce(init);
+          },
+          onPeerDisconnected: () => {
+            if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
+              this.resetPeerConnectionOnly();
+              this.emit({ status: 'waiting', error: null });
+            }
+          },
+          onBye: () => {
+            if (!isTerminal(this.snapshot.status)) {
+              void this.fail('Peer disconnected');
+            }
+          },
+          onSessionTerminal: (ev) => {
+            if (!isTerminal(this.snapshot.status)) {
+              void this.fail(`Session ended (${ev})`);
+            }
+          },
+          onError: (_code, message) => {
+            if (!isTerminal(this.snapshot.status)) {
+              void this.fail(message);
+            }
+          },
+          onClose: () => {
+            if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
+              void this.fail('Signaling connection closed');
+            }
+          },
+        },
+      );
+
+      this.signaling.connect();
+    } catch (err) {
+      await this.fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async beginPeerConnection(): Promise<void> {
+    this.resetPeerConnectionOnly();
+    this.emit({ status: 'connecting', error: null });
+
+    try {
+      const validatedIce = validateStunOnlyIceServers(this.iceServers);
+      const pc = new RTCPeerConnection({ iceServers: validatedIce });
+      this.pc = pc;
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && this.signaling) {
+          this.signaling.sendIceCandidate(ev.candidate);
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (this.pc !== pc || isTerminal(this.snapshot.status)) return;
+        if (pc.iceConnectionState === 'failed') {
+          void this.fail('Direct P2P connection failed (strict NAT or firewall). Files are never relayed.');
+        }
+      };
+
+      const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
+      this.dc = dc;
+      dc.binaryType = 'arraybuffer';
+      dc.bufferedAmountLowThreshold = SENDER_BUFFERED_LOW;
+
+      dc.onbufferedamountlow = () => {
+        const waiters = this.bufferWaiters;
+        this.bufferWaiters = [];
+        for (const w of waiters) w();
+      };
+
+      dc.onopen = () => {
+        if (this.dc !== dc || isTerminal(this.snapshot.status)) return;
+        void this.onDataChannelOpen();
+      };
+
+      dc.onmessage = (event) => {
+        if (this.dc !== dc || isTerminal(this.snapshot.status)) return;
+        this.dcQueue = this.dcQueue.then(() =>
+          this.handleDataChannelMessage(event.data).catch((err) => {
+            void this.abortAndFail('PROTOCOL_ERROR', err instanceof Error ? err.message : String(err));
+          }),
+        );
+      };
+
+      dc.onclose = () => {
+        if (this.dc !== dc || isTerminal(this.snapshot.status)) return;
+        void this.fail('DataChannel closed before transfer completed');
+      };
+
+      dc.onerror = () => {
+        if (this.dc !== dc || isTerminal(this.snapshot.status)) return;
+        void this.fail('WebRTC DataChannel error');
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const localSdp = pc.localDescription?.sdp || offer.sdp;
+      if (!localSdp) throw new Error('Missing local offer SDP');
+      this.localFp = extractDtlsFingerprint(localSdp);
+      this.signaling?.sendOffer(localSdp);
+    } catch (err) {
+      await this.fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async handleAnswer(sdp: string): Promise<void> {
+    if (!this.pc || isTerminal(this.snapshot.status)) return;
+    try {
+      this.remoteFp = extractDtlsFingerprint(sdp);
+      await this.pc.setRemoteDescription({ type: 'answer', sdp });
+      const queued = this.pendingIce;
+      this.pendingIce = [];
+      for (const c of queued) {
+        await this.pc.addIceCandidate(c);
+      }
+    } catch (err) {
+      await this.fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async handleRemoteIce(init: RTCIceCandidateInit): Promise<void> {
+    if (!this.pc || !this.pc.remoteDescription) {
+      this.pendingIce.push(init);
+      return;
+    }
+    try {
+      await this.pc.addIceCandidate(init);
+    } catch {
+      // ignore late/invalid ICE candidates
+    }
+  }
+
+  private async onDataChannelOpen(): Promise<void> {
+    if (!this.dc || this.dc.readyState !== 'open') return;
+    this.emit({ status: 'handshaking' });
+    this.phase = 'wait_hello';
+
+    try {
+      this.ephemeral = await generateEphemeralKeyPair();
+      this.nonceS = randomBytes(32);
+      const hello = encodeHello({
+        type: MSG_HELLO_SENDER,
+        mode: MODE_INITIAL,
+        publicKeyBytes: this.ephemeral.publicKeyBytes,
+        nonce: this.nonceS,
+      });
+      this.dc.send(hello);
+    } catch (err) {
+      await this.fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private sendEncrypted(inner: Uint8Array): Promise<void> {
+    const run = this.sendQueue.then(async () => {
+      if (!this.cipher || !this.dc || this.dc.readyState !== 'open') {
+        throw new Error('Encrypted DataChannel is not open');
+      }
+      const frame = await this.cipher.encrypt(inner);
+      if (!this.dc || this.dc.readyState !== 'open') {
+        throw new Error('DataChannel closed before send');
+      }
+      this.dc.send(frame);
+    });
+    this.sendQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async handleDataChannelMessage(rawData: unknown): Promise<void> {
+    if (isTerminal(this.snapshot.status)) return;
+
+    let bytes: Uint8Array;
+    if (rawData instanceof ArrayBuffer) {
+      bytes = new Uint8Array(rawData);
+    } else if (rawData instanceof Blob) {
+      bytes = new Uint8Array(await rawData.arrayBuffer());
+    } else {
+      throw new Error('Expected binary DataChannel frame');
+    }
+
+    if (this.phase === 'wait_hello') {
+      const hello = decodeHello(bytes, MSG_HELLO_RECEIVER);
+      if (hello.mode !== MODE_INITIAL) {
+        throw new Error('Unsupported handshake mode');
+      }
+      if (!this.sessionIdBytes || !this.secretBytes || !this.localFp || !this.remoteFp || !this.ephemeral || !this.nonceS) {
+        throw new Error('Handshake state not initialized');
+      }
+      this.transcriptHash = await computeTranscriptHash({
+        sessionIdBytes: this.sessionIdBytes,
+        mode: MODE_INITIAL,
+        fpSender: this.localFp,
+        fpReceiver: this.remoteFp,
+        pubSender: this.ephemeral.publicKeyBytes,
+        pubReceiver: hello.publicKeyBytes,
+        nonceSender: this.nonceS,
+        nonceReceiver: hello.nonce,
+      });
+      const derived = await deriveHandshakeKeys({
+        mode: MODE_INITIAL,
+        sessionIdBytes: this.sessionIdBytes,
+        secretBytes: this.secretBytes,
+        localPrivateKey: this.ephemeral.privateKey,
+        remotePublicKeyBytes: hello.publicKeyBytes,
+        transcriptHash: this.transcriptHash,
+      });
+      this.authKey = derived.authKey;
+      this.cipher = new SessionCipher({
+        sessionKey: derived.sessionKey,
+        sessionIdBytes: this.sessionIdBytes,
+        localRole: 'sender',
+        epoch: 0,
+      });
+      this.ephemeral = null;
+      this.phase = 'wait_auth';
+      return;
+    }
+
+    if (this.phase === 'wait_auth') {
+      if (!this.authKey || !this.transcriptHash || !this.cipher || !this.manifest || !this.resumeTokenBytes) {
+        throw new Error('Missing auth state');
+      }
+      const ok = await verifyAuthMessage(this.authKey, this.transcriptHash, 'receiver', bytes);
+      const authKey = this.authKey;
+      this.authKey = null;
+      if (!ok) {
+        this.signaling?.sendAuthRejected();
+        await this.fail('Receiver failed encryption key verification');
+        return;
+      }
+
+      if (this.signaling && this.activePeerId) {
+        const resumeAuthKey = await deriveResumeAuthKey(this.resumeTokenBytes);
+        const resumeAuthKeyHex = bytesToHex(resumeAuthKey);
+        zeroize(resumeAuthKey);
+        await this.signaling.claim(resumeAuthKeyHex, this.activePeerId);
+      }
+
+      const authSender = await computeAuthMessage(authKey, this.transcriptHash, 'sender');
+      if (!this.dc || this.dc.readyState !== 'open') return;
+      this.dc.send(authSender);
+
+      const wireManifest = {
+        version: 1,
+        shareName: this.manifest.rootName,
+        totalSize: this.manifest.totalBytes,
+        isMultiFile: this.manifest.isDirectory,
+        files: this.manifest.files.map((f) => ({
+          id: f.id,
+          relPath: f.relativePath,
+          size: f.sizeBytes,
+        })),
+        resumeToken: bytesToHex(this.resumeTokenBytes),
+      };
+      await this.sendEncrypted(encodeJsonInner(INNER_MANIFEST, wireManifest));
+      this.signaling?.sendTransferStarted();
+      this.phase = 'ready';
+      this.transferStartMs = performance.now();
+      this.emit({ status: 'transferring' });
+      return;
+    }
+
+    if (!this.cipher) throw new Error('Missing session cipher');
+    const pt = await this.cipher.decrypt(bytes);
+    if (pt.byteLength < 1) throw new Error('Empty encrypted inner frame');
+    const innerType = pt[0];
+
+    if (innerType === INNER_ERROR_ABORT) {
+      let reason = 'Receiver aborted the transfer';
+      try {
+        const obj = decodeJsonInner(pt, INNER_ERROR_ABORT);
+        if (typeof obj.message === 'string' && obj.message.length > 0) {
+          reason = obj.message;
+        }
+      } catch {
+        // ignore
+      }
+      await this.fail(reason);
+      return;
+    }
+
+    if (innerType === INNER_CREDIT_UPDATE) {
+      const upd = decodeJsonInner<{ fileId: number; grantBytes: number }>(pt, INNER_CREDIT_UPDATE);
+      if (typeof upd.grantBytes !== 'number' || upd.grantBytes <= 0) {
+        throw new Error('Invalid CREDIT_UPDATE');
+      }
+      this.availableCredit += upd.grantBytes;
+      const waiters = this.creditWaiters;
+      this.creditWaiters = [];
+      for (const w of waiters) w();
+      return;
+    }
+
+    if (innerType === INNER_REQUEST_RANGE) {
+      if (this.phase !== 'ready') {
+        throw new Error('Unexpected REQUEST_RANGE while streaming');
+      }
+      const req = decodeJsonInner<{
+        fileId: number;
+        offset: number;
+        creditBytes: number;
+      }>(pt, INNER_REQUEST_RANGE);
+      await this.handleRequestRange(req);
+      return;
+    }
+
+    if (innerType === INNER_TRANSFER_COMPLETE_ACK) {
+      if (this.phase !== 'ready') {
+        throw new Error('Unexpected TRANSFER_COMPLETE_ACK');
+      }
+      this.phase = 'done';
+      this.signaling?.sendComplete();
+      this.emit({
+        status: 'completed',
+        bytesTransferred: this.manifest?.totalBytes ?? this.snapshot.bytesTransferred,
+        speedBytesPerSec: null,
+      });
+      await this.cleanup(false);
+      return;
+    }
+
+    throw new Error(`Unexpected inner message 0x${innerType.toString(16)}`);
+  }
+
+  private async handleRequestRange(req: {
+    fileId: number;
+    offset: number;
+    creditBytes: number;
+  }): Promise<void> {
+    if (!this.manifest || !this.sendId) throw new Error('Missing send manifest');
+    const file = this.manifest.files.find((f) => f.id === req.fileId);
+    if (!file || !Number.isSafeInteger(req.offset) || req.offset < 0 || req.offset > file.sizeBytes || req.creditBytes <= 0) {
+      await this.sendEncrypted(
+        encodeJsonInner(INNER_RANGE_ACK, {
+          fileId: req.fileId,
+          ok: false,
+          reason: 'Invalid fileId, offset, or creditBytes',
+          acceptedOffset: 0,
+          chunkSize: SENDER_CHUNK_SIZE,
+        }),
+      );
+      return;
+    }
+
+    await this.sendEncrypted(
+      encodeJsonInner(INNER_RANGE_ACK, {
+        fileId: file.id,
+        ok: true,
+        acceptedOffset: req.offset,
+        chunkSize: SENDER_CHUNK_SIZE,
+      }),
+    );
+
+    this.phase = 'streaming';
+    this.availableCredit = req.creditBytes;
+    this.streamingAbort = false;
+    this.bytesSentByFile.set(file.id, req.offset);
+    this.emit({ currentFile: file.relativePath });
+
+    // Stream asynchronously so dc.onmessage continues receiving CREDIT_UPDATE / ERROR_ABORT
+    void this.streamFile(file.id, file.sizeBytes, req.offset).catch((err) => {
+      if (!isTerminal(this.snapshot.status)) {
+        void this.abortAndFail('STREAM_ERROR', err instanceof Error ? err.message : String(err));
+      }
+    });
+  }
+
+  private async waitForCredit(needed: number): Promise<void> {
+    while (!this.streamingAbort && this.availableCredit < needed) {
+      await new Promise<void>((resolve) => {
+        this.creditWaiters.push(resolve);
+      });
+    }
+  }
+
+  private async waitForBufferDrain(): Promise<void> {
+    while (!this.streamingAbort && this.dc && this.dc.readyState === 'open' && this.dc.bufferedAmount > SENDER_BUFFERED_HIGH) {
+      await new Promise<void>((resolve) => {
+        this.bufferWaiters.push(resolve);
+      });
+    }
+  }
+
+  private async streamFile(fileId: number, totalSize: number, startOffset: number): Promise<void> {
+    if (!this.sendId) return;
+    let offset = startOffset;
+
+    while (offset < totalSize) {
+      if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+      const toRead = Math.min(SENDER_CHUNK_SIZE, totalSize - offset);
+      await this.waitForCredit(toRead);
+      if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+      await this.waitForBufferDrain();
+      if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+
+      const chunkB64 = await api.p2pReadChunk(this.sendId, fileId, offset, toRead);
+      const chunkBytes = base64ToBytes(chunkB64);
+      if (chunkBytes.byteLength === 0) {
+        throw new Error('Unexpected EOF reading file chunk');
+      }
+
+      this.availableCredit = Math.max(0, this.availableCredit - chunkBytes.byteLength);
+      await this.sendEncrypted(encodeChunkInner(fileId, offset, chunkBytes));
+      offset += chunkBytes.byteLength;
+      this.bytesSentByFile.set(fileId, offset);
+      this.reportProgress(false);
+    }
+
+    if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+    const sha256 = await api.p2pFileSha256(this.sendId, fileId);
+    if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+
+    await this.sendEncrypted(
+      encodeJsonInner(INNER_FILE_COMPLETE, {
+        fileId,
+        totalBytes: totalSize,
+        sha256,
+      }),
+    );
+
+    this.phase = 'ready';
+    this.reportProgress(true);
+  }
+
+  private reportProgress(force: boolean): void {
+    const now = performance.now();
+    if (!force && now - this.lastProgressEmitMs < PROGRESS_INTERVAL_MS) return;
+    this.lastProgressEmitMs = now;
+    let totalSent = 0;
+    for (const v of this.bytesSentByFile.values()) totalSent += v;
+    const elapsedSec = Math.max(0.1, (now - this.transferStartMs) / 1000);
+    const speed = totalSent > 0 ? totalSent / elapsedSec : null;
+    this.emit({ bytesTransferred: totalSent, speedBytesPerSec: speed });
+  }
+
+  private wakeWaiters(): void {
+    this.streamingAbort = true;
+    for (const w of this.creditWaiters) w();
+    this.creditWaiters = [];
+    for (const w of this.bufferWaiters) w();
+    this.bufferWaiters = [];
+  }
+
+  private resetPeerConnectionOnly(): void {
+    this.wakeWaiters();
+    if (this.dc) {
+      this.dc.onmessage = null;
+      this.dc.onopen = null;
+      this.dc.onclose = null;
+      this.dc.onerror = null;
+      this.dc.onbufferedamountlow = null;
+      try {
+        this.dc.close();
+      } catch {
+        // ignore
+      }
+      this.dc = null;
+    }
+    if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.oniceconnectionstatechange = null;
+      try {
+        this.pc.close();
+      } catch {
+        // ignore
+      }
+      this.pc = null;
+    }
+    this.pendingIce = [];
+    this.localFp = null;
+    this.remoteFp = null;
+    this.ephemeral = null;
+    if (this.nonceS) {
+      zeroize(this.nonceS);
+      this.nonceS = null;
+    }
+    this.transcriptHash = null;
+    this.authKey = null;
+    this.cipher = null;
+    this.phase = 'idle';
+  }
+
+  private async abortAndFail(code: string, message: string): Promise<void> {
+    if (this.cipher && this.dc && this.dc.readyState === 'open') {
+      try {
+        await this.sendEncrypted(
+          encodeJsonInner(INNER_ERROR_ABORT, { code, message: message.slice(0, 200) }),
+        );
+      } catch {
+        // best effort
+      }
+    }
+    await this.fail(message);
+  }
+
+  private async fail(message: string): Promise<void> {
+    if (isTerminal(this.snapshot.status)) return;
+    this.emit({ status: 'failed', error: message, speedBytesPerSec: null });
+    await this.cleanup(true);
+  }
+
+  async cancel(): Promise<void> {
+    if (isTerminal(this.snapshot.status)) return;
+    this.emit({ status: 'cancelled', speedBytesPerSec: null });
+    if (this.cipher && this.dc && this.dc.readyState === 'open') {
+      try {
+        await this.sendEncrypted(
+          encodeJsonInner(INNER_ERROR_ABORT, { code: 'USER_CANCELLED', message: 'Sender stopped sharing' }),
+        );
+      } catch {
+        // best effort
+      }
+    }
+    this.signaling?.sendBye('SENDER_CANCELLED');
+    await this.cleanup(true);
+  }
+
+  private async cleanup(revokeOnServer: boolean): Promise<void> {
+    this.resetPeerConnectionOnly();
+    if (this.signaling) {
+      this.signaling.close();
+      this.signaling = null;
+    }
+    if (revokeOnServer && this.sessionId && this.senderToken) {
+      const sid = this.sessionId;
+      const tok = this.senderToken;
+      this.sessionId = null;
+      this.senderToken = null;
+      await revokeSignalingSession(this.origin, sid, tok);
+    }
+    if (this.secretBytes) {
+      zeroize(this.secretBytes);
+      this.secretBytes = null;
+    }
+    if (this.resumeTokenBytes) {
+      zeroize(this.resumeTokenBytes);
+      this.resumeTokenBytes = null;
+    }
+    if (this.sendId) {
+      const sid = this.sendId;
+      this.sendId = null;
+      await api.p2pCloseSend(sid).catch(() => {});
+    }
+  }
+}
+
+// ============================================================================
+// P2pReceiverSession
+// ============================================================================
+
+export class P2pReceiverSession {
+  private readonly onUpdate: SnapshotListener;
+
+  private snapshot: P2pSessionSnapshot = {
+    role: 'receiver',
+    status: 'idle',
+    shareUrl: null,
+    sessionId: null,
+    shareName: '',
+    fileCount: 0,
+    bytesTransferred: 0,
+    totalBytes: 0,
+    speedBytesPerSec: null,
+    currentFile: '',
+    error: null,
+    publishedPath: null,
+    jobId: null,
+  };
+
+  private destinationDir = '';
+  private sessionIdBytes: Uint8Array | null = null;
+  private secretBytes: Uint8Array | null = null;
+  private resumeTokenBytes: Uint8Array | null = null;
+
+  private signaling: SignalingClient | null = null;
+  private pc: RTCPeerConnection | null = null;
+  private dc: RTCDataChannel | null = null;
+  private pendingIce: RTCIceCandidateInit[] = [];
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private phase: 'idle' | 'wait_hello' | 'wait_auth' | 'wait_manifest' | 'wait_range_ack' | 'receiving' | 'done' = 'idle';
+  private localFp: string | null = null;
+  private remoteFp: string | null = null;
+  private ephemeral: EphemeralKeyPair | null = null;
+  private nonceR: Uint8Array | null = null;
+  private transcriptHash: Uint8Array | null = null;
+  private authKey: CryptoKey | null = null;
+  private cipher: SessionCipher | null = null;
+
+  private manifest: ValidatedWireManifest | null = null;
+  private receiveId: string | null = null;
+  private currentFileIndex = 0;
+  private expectedFileOffset = 0;
+  private totalReceivedBytes = 0;
+  private outstandingCredit = 0;
+  private ungrantedFlushedBytes = 0;
+  private verifiedFiles: Array<{ fileId: number; size: number; sha256: string }> = [];
+  private transferStartMs = 0;
+  private lastProgressMs = 0;
+  private dcQueue: Promise<void> = Promise.resolve();
+  private sendQueue: Promise<void> = Promise.resolve();
+
+  constructor(onUpdate: SnapshotListener) {
+    this.onUpdate = onUpdate;
+  }
+
+  getSnapshot(): P2pSessionSnapshot {
+    return { ...this.snapshot };
+  }
+
+  private emit(patch: Partial<P2pSessionSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...patch };
+    this.onUpdate(this.getSnapshot());
+  }
+
+  async start(
+    link: { sessionId: string; secret: string; signalingOrigin?: string },
+    destinationDir: string,
+  ): Promise<void> {
+    this.destinationDir = destinationDir;
+    this.emit({
+      status: 'connecting',
+      sessionId: link.sessionId,
+      error: null,
+      bytesTransferred: 0,
+      speedBytesPerSec: null,
+    });
+
+    try {
+      this.sessionIdBytes = base64UrlDecode(link.sessionId);
+      this.secretBytes = base64UrlDecode(link.secret);
+      if (this.sessionIdBytes.byteLength !== 16 || this.secretBytes.byteLength !== 32) {
+        throw new Error('Invalid P2P share link credentials');
+      }
+
+      const origin = link.signalingOrigin || DEFAULT_SIGNALING_ORIGIN;
+      this.signaling = new SignalingClient(
+        {
+          role: 'receiver',
+          origin,
+          sessionId: link.sessionId,
+          mode: 'initial',
+        },
+        {
+          onAuthOk: ({ iceServers }) => {
+            const validatedIce = validateStunOnlyIceServers(iceServers);
+            this.setupPeerConnection(validatedIce);
+          },
+          onOffer: (sdp) => {
+            void this.handleOffer(sdp);
+          },
+          onIceCandidate: (init) => {
+            void this.handleRemoteIce(init);
+          },
+          onBye: () => {
+            if (!isTerminal(this.snapshot.status)) {
+              void this.fail('Sender closed the session');
+            }
+          },
+          onPeerDisconnected: () => {
+            if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
+              void this.fail('Sender disconnected before connection was established');
+            }
+          },
+          onSessionTerminal: (ev) => {
+            if (!isTerminal(this.snapshot.status)) {
+              void this.fail(`Session unavailable (${ev})`);
+            }
+          },
+          onError: (_code, message) => {
+            if (!isTerminal(this.snapshot.status)) {
+              void this.fail(message);
+            }
+          },
+          onClose: () => {
+            if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
+              void this.fail('Signaling connection closed');
+            }
+          },
+        },
+      );
+
+      this.signaling.connect();
+    } catch (err) {
+      await this.fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private setupPeerConnection(iceServers: StunIceServer[]): void {
+    const pc = new RTCPeerConnection({ iceServers });
+    this.pc = pc;
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && this.signaling) {
+        this.signaling.sendIceCandidate(ev.candidate);
+      }
+    };
+
+    pc.ondatachannel = (ev) => {
+      const ch = ev.channel;
+      if (!ch || ch.label !== DATA_CHANNEL_LABEL || this.dc) {
+        try {
+          ch?.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.attachDataChannel(ch);
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (this.pc !== pc || isTerminal(this.snapshot.status)) return;
+      if (pc.iceConnectionState === 'failed') {
+        void this.fail('Direct P2P connection failed (strict NAT or firewall). Files are never relayed.');
+      }
+    };
+
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
+        void this.fail('Timed out establishing direct P2P connection');
+      }
+    }, CONNECT_TIMEOUT_MS);
+  }
+
+  private async handleOffer(sdp: string): Promise<void> {
+    if (!this.pc || isTerminal(this.snapshot.status)) return;
+    try {
+      this.remoteFp = extractDtlsFingerprint(sdp);
+      await this.pc.setRemoteDescription({ type: 'offer', sdp });
+      const queued = this.pendingIce;
+      this.pendingIce = [];
+      for (const c of queued) {
+        await this.pc.addIceCandidate(c);
+      }
+      const answer = await this.pc.createAnswer();
+      await this.pc.setLocalDescription(answer);
+      const localSdp = this.pc.localDescription?.sdp || answer.sdp;
+      if (!localSdp) throw new Error('Missing local answer SDP');
+      this.localFp = extractDtlsFingerprint(localSdp);
+      this.signaling?.sendAnswer(localSdp);
+    } catch (err) {
+      await this.fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async handleRemoteIce(init: RTCIceCandidateInit): Promise<void> {
+    if (!this.pc || !this.pc.remoteDescription) {
+      this.pendingIce.push(init);
+      return;
+    }
+    try {
+      await this.pc.addIceCandidate(init);
+    } catch {
+      // ignore
+    }
+  }
+
+  private attachDataChannel(channel: RTCDataChannel): void {
+    this.dc = channel;
+    channel.binaryType = 'arraybuffer';
+
+    channel.onmessage = (event) => {
+      if (this.dc !== channel || isTerminal(this.snapshot.status)) return;
+      this.dcQueue = this.dcQueue.then(() =>
+        this.handleDataChannelMessage(event.data).catch((err) => {
+          void this.abortAndFail('PROTOCOL_ERROR', err instanceof Error ? err.message : String(err));
+        }),
+      );
+    };
+
+    channel.onclose = () => {
+      if (this.dc !== channel || isTerminal(this.snapshot.status)) return;
+      void this.fail('DataChannel closed before download completed');
+    };
+
+    channel.onerror = () => {
+      if (this.dc !== channel || isTerminal(this.snapshot.status)) return;
+      void this.fail('WebRTC DataChannel error');
+    };
+
+    if (channel.readyState === 'open') {
+      void this.onDataChannelOpen();
+    } else {
+      channel.onopen = () => {
+        void this.onDataChannelOpen();
+      };
+    }
+  }
+
+  private async onDataChannelOpen(): Promise<void> {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    if (!this.dc || this.dc.readyState !== 'open') return;
+    this.phase = 'wait_hello';
+    this.emit({ status: 'handshaking' });
+
+    try {
+      this.ephemeral = await generateEphemeralKeyPair();
+      this.nonceR = randomBytes(32);
+      const hello = encodeHello({
+        type: MSG_HELLO_RECEIVER,
+        mode: MODE_INITIAL,
+        publicKeyBytes: this.ephemeral.publicKeyBytes,
+        nonce: this.nonceR,
+      });
+      this.dc.send(hello);
+    } catch (err) {
+      await this.fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private sendEncrypted(inner: Uint8Array): Promise<void> {
+    const run = this.sendQueue.then(async () => {
+      if (!this.cipher || !this.dc || this.dc.readyState !== 'open') {
+        throw new Error('Encrypted DataChannel is not open');
+      }
+      const frame = await this.cipher.encrypt(inner);
+      if (!this.dc || this.dc.readyState !== 'open') {
+        throw new Error('DataChannel closed before send');
+      }
+      this.dc.send(frame);
+    });
+    this.sendQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async handleDataChannelMessage(rawData: unknown): Promise<void> {
+    if (isTerminal(this.snapshot.status)) return;
+
+    let bytes: Uint8Array;
+    if (rawData instanceof ArrayBuffer) {
+      bytes = new Uint8Array(rawData);
+    } else if (rawData instanceof Blob) {
+      bytes = new Uint8Array(await rawData.arrayBuffer());
+    } else {
+      throw new Error('Expected binary DataChannel frame');
+    }
+
+    if (this.phase === 'wait_hello') {
+      const hello = decodeHello(bytes, MSG_HELLO_SENDER);
+      if (hello.mode !== MODE_INITIAL) {
+        throw new Error('Sender handshake mode mismatch');
+      }
+      if (!this.sessionIdBytes || !this.secretBytes || !this.localFp || !this.remoteFp || !this.ephemeral || !this.nonceR) {
+        throw new Error('Receiver handshake state missing');
+      }
+      this.transcriptHash = await computeTranscriptHash({
+        sessionIdBytes: this.sessionIdBytes,
+        mode: MODE_INITIAL,
+        fpSender: this.remoteFp,
+        fpReceiver: this.localFp,
+        pubSender: hello.publicKeyBytes,
+        pubReceiver: this.ephemeral.publicKeyBytes,
+        nonceSender: hello.nonce,
+        nonceReceiver: this.nonceR,
+      });
+      const derived = await deriveHandshakeKeys({
+        mode: MODE_INITIAL,
+        sessionIdBytes: this.sessionIdBytes,
+        secretBytes: this.secretBytes,
+        localPrivateKey: this.ephemeral.privateKey,
+        remotePublicKeyBytes: hello.publicKeyBytes,
+        transcriptHash: this.transcriptHash,
+      });
+      this.authKey = derived.authKey;
+      this.cipher = new SessionCipher({
+        sessionKey: derived.sessionKey,
+        sessionIdBytes: this.sessionIdBytes,
+        localRole: 'receiver',
+        epoch: 0,
+      });
+      this.ephemeral = null;
+
+      const authReceiver = await computeAuthMessage(this.authKey, this.transcriptHash, 'receiver');
+      if (!this.dc || this.dc.readyState !== 'open') return;
+      this.dc.send(authReceiver);
+      this.phase = 'wait_auth';
+      return;
+    }
+
+    if (this.phase === 'wait_auth') {
+      if (!this.authKey || !this.transcriptHash) throw new Error('Missing auth state');
+      const ok = await verifyAuthMessage(this.authKey, this.transcriptHash, 'sender', bytes);
+      this.authKey = null;
+      if (!ok) {
+        await this.fail('Sender authentication failed (check link integrity)');
+        return;
+      }
+      this.phase = 'wait_manifest';
+      return;
+    }
+
+    if (!this.cipher) throw new Error('Missing session cipher');
+    const pt = await this.cipher.decrypt(bytes);
+    if (pt.byteLength < 1) throw new Error('Empty encrypted message');
+    const innerType = pt[0];
+
+    if (innerType === INNER_ERROR_ABORT) {
+      let reason = 'Sender aborted transfer';
+      try {
+        const obj = decodeJsonInner(pt, INNER_ERROR_ABORT);
+        if (typeof obj.message === 'string' && obj.message.length > 0) reason = obj.message;
+      } catch {
+        // ignore
+      }
+      await this.fail(reason);
+      return;
+    }
+
+    if (this.phase === 'wait_manifest') {
+      if (innerType !== INNER_MANIFEST) {
+        throw new Error('Expected MANIFEST');
+      }
+      const rawManifest = decodeJsonInner(pt, INNER_MANIFEST);
+      const validated = validateManifest(rawManifest, MODE_INITIAL);
+      this.manifest = validated;
+      this.resumeTokenBytes = validated.resumeTokenBytes;
+
+      const rustManifest: P2pManifest = {
+        rootName: validated.shareName,
+        isDirectory: validated.isMultiFile,
+        totalBytes: validated.totalSize,
+        files: validated.files.map((f) => ({
+          id: f.id,
+          relativePath: f.relPath,
+          sizeBytes: f.size,
+        })),
+      };
+
+      const started = await api.p2pBeginReceive(rustManifest, this.destinationDir);
+      this.receiveId = started.receiveId;
+      this.transferStartMs = performance.now();
+      this.emit({
+        status: 'transferring',
+        shareName: validated.shareName,
+        fileCount: validated.files.length,
+        totalBytes: validated.totalSize,
+        jobId: started.jobId,
+      });
+
+      await this.requestCurrentFile();
+      return;
+    }
+
+    if (this.phase === 'wait_range_ack') {
+      if (innerType !== INNER_RANGE_ACK) {
+        throw new Error('Expected RANGE_ACK');
+      }
+      const ack = decodeJsonInner<{
+        fileId: number;
+        ok: boolean;
+        reason?: string;
+        acceptedOffset: number;
+        chunkSize: number;
+      }>(pt, INNER_RANGE_ACK);
+      const file = this.manifest?.files[this.currentFileIndex];
+      if (!file || ack.fileId !== file.id || !ack.ok || ack.acceptedOffset !== 0) {
+        throw new Error(ack.reason || 'Sender rejected range request');
+      }
+      this.phase = 'receiving';
+      this.emit({ currentFile: file.relPath });
+      return;
+    }
+
+    if (this.phase === 'receiving') {
+      if (innerType === INNER_CHUNK) {
+        await this.handleChunk(pt);
+        return;
+      }
+      if (innerType === INNER_FILE_COMPLETE) {
+        const obj = decodeJsonInner<{ fileId: number; totalBytes: number; sha256: string }>(
+          pt,
+          INNER_FILE_COMPLETE,
+        );
+        await this.handleFileComplete(obj);
+        return;
+      }
+      throw new Error(`Unexpected inner message 0x${innerType.toString(16)} while receiving`);
+    }
+  }
+
+  private async requestCurrentFile(): Promise<void> {
+    if (!this.manifest) return;
+    const file = this.manifest.files[this.currentFileIndex];
+    if (!file) throw new Error('Invalid file index');
+
+    this.phase = 'wait_range_ack';
+    this.expectedFileOffset = 0;
+    this.outstandingCredit = RECEIVER_CREDIT_WINDOW;
+    this.ungrantedFlushedBytes = 0;
+
+    await this.sendEncrypted(
+      encodeJsonInner(INNER_REQUEST_RANGE, {
+        fileId: file.id,
+        offset: 0,
+        creditBytes: RECEIVER_CREDIT_WINDOW,
+      }),
+    );
+  }
+
+  private async handleChunk(pt: Uint8Array): Promise<void> {
+    if (!this.manifest || !this.receiveId) return;
+    const file = this.manifest.files[this.currentFileIndex];
+    const chunk = decodeChunkInner(pt);
+
+    if (chunk.length <= 0 || chunk.fileId !== file.id || chunk.offset !== this.expectedFileOffset) {
+      throw new Error('Invalid or out-of-order CHUNK');
+    }
+    if (chunk.offset + chunk.length > file.size) {
+      throw new Error('CHUNK exceeds declared file size');
+    }
+    if (chunk.length > this.outstandingCredit) {
+      throw new Error('Sender exceeded credit window');
+    }
+
+    this.outstandingCredit -= chunk.length;
+    await api.p2pWriteChunk(this.receiveId, file.id, bytesToBase64(chunk.payload));
+
+    this.expectedFileOffset += chunk.length;
+    this.totalReceivedBytes += chunk.length;
+    this.ungrantedFlushedBytes += chunk.length;
+
+    const now = performance.now();
+    if (now - this.lastProgressMs >= PROGRESS_INTERVAL_MS) {
+      this.lastProgressMs = now;
+      const elapsedSec = Math.max(0.1, (now - this.transferStartMs) / 1000);
+      const speed = this.totalReceivedBytes / elapsedSec;
+      this.emit({ bytesTransferred: this.totalReceivedBytes, speedBytesPerSec: speed });
+      void api.p2pUpdateReceiveProgress(this.receiveId, this.totalReceivedBytes, speed).catch(() => {});
+    }
+
+    if (this.ungrantedFlushedBytes >= RECEIVER_CREDIT_GRANT_THRESHOLD && this.expectedFileOffset < file.size) {
+      const grantBytes = this.ungrantedFlushedBytes;
+      this.ungrantedFlushedBytes = 0;
+      this.outstandingCredit += grantBytes;
+      await this.sendEncrypted(
+        encodeJsonInner(INNER_CREDIT_UPDATE, { fileId: file.id, grantBytes }),
+      );
+    }
+  }
+
+  private async handleFileComplete(payload: {
+    fileId: number;
+    totalBytes: number;
+    sha256: string;
+  }): Promise<void> {
+    if (!this.manifest || !this.receiveId) return;
+    const file = this.manifest.files[this.currentFileIndex];
+    if (payload.fileId !== file.id || payload.totalBytes !== file.size || this.expectedFileOffset !== file.size) {
+      throw new Error('File size mismatch on FILE_COMPLETE');
+    }
+
+    this.emit({ status: 'verifying' });
+    await api.p2pFinishFile(this.receiveId, file.id, payload.sha256);
+    this.verifiedFiles.push({ fileId: file.id, size: file.size, sha256: payload.sha256.toLowerCase() });
+
+    this.currentFileIndex += 1;
+    this.expectedFileOffset = 0;
+
+    if (this.currentFileIndex < this.manifest.files.length) {
+      this.emit({ status: 'transferring' });
+      await this.requestCurrentFile();
+      return;
+    }
+
+    const publishedPath = await api.p2pFinalizeReceive(this.receiveId);
+    this.receiveId = null;
+
+    await this.sendEncrypted(
+      encodeJsonInner(INNER_TRANSFER_COMPLETE_ACK, {
+        mode: 'disk_saved',
+        verifiedFiles: this.verifiedFiles,
+      }),
+    );
+
+    this.phase = 'done';
+    this.emit({
+      status: 'completed',
+      bytesTransferred: this.manifest.totalSize,
+      speedBytesPerSec: null,
+      publishedPath,
+    });
+
+    setTimeout(() => {
+      this.closeTransportOnly();
+    }, 250);
+  }
+
+  private closeTransportOnly(): void {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    if (this.dc) {
+      this.dc.onmessage = null;
+      this.dc.onopen = null;
+      this.dc.onclose = null;
+      this.dc.onerror = null;
+      try {
+        this.dc.close();
+      } catch {
+        // ignore
+      }
+      this.dc = null;
+    }
+    if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.ondatachannel = null;
+      this.pc.oniceconnectionstatechange = null;
+      try {
+        this.pc.close();
+      } catch {
+        // ignore
+      }
+      this.pc = null;
+    }
+    if (this.signaling) {
+      this.signaling.close();
+      this.signaling = null;
+    }
+    if (this.secretBytes) {
+      zeroize(this.secretBytes);
+      this.secretBytes = null;
+    }
+    if (this.resumeTokenBytes) {
+      zeroize(this.resumeTokenBytes);
+      this.resumeTokenBytes = null;
+    }
+    if (this.nonceR) {
+      zeroize(this.nonceR);
+      this.nonceR = null;
+    }
+    this.ephemeral = null;
+    this.transcriptHash = null;
+    this.authKey = null;
+    this.cipher = null;
+  }
+
+  private async abortAndFail(code: string, message: string): Promise<void> {
+    if (this.cipher && this.dc && this.dc.readyState === 'open') {
+      try {
+        await this.sendEncrypted(
+          encodeJsonInner(INNER_ERROR_ABORT, { code, message: message.slice(0, 200) }),
+        );
+      } catch {
+        // ignore
+      }
+    }
+    await this.fail(message);
+  }
+
+  private async fail(message: string): Promise<void> {
+    if (isTerminal(this.snapshot.status)) return;
+    this.emit({ status: 'failed', error: message, speedBytesPerSec: null });
+    this.closeTransportOnly();
+    if (this.receiveId) {
+      const rid = this.receiveId;
+      this.receiveId = null;
+      await api.p2pAbortReceive(rid, message).catch(() => {});
+    }
+  }
+
+  async cancel(): Promise<void> {
+    if (isTerminal(this.snapshot.status)) return;
+    this.emit({ status: 'cancelled', speedBytesPerSec: null });
+    if (this.cipher && this.dc && this.dc.readyState === 'open') {
+      try {
+        await this.sendEncrypted(
+          encodeJsonInner(INNER_ERROR_ABORT, { code: 'USER_CANCELLED', message: 'Receiver cancelled' }),
+        );
+      } catch {
+        // ignore
+      }
+    }
+    this.signaling?.sendBye('RECEIVER_CANCELLED');
+    this.closeTransportOnly();
+    if (this.receiveId) {
+      const rid = this.receiveId;
+      this.receiveId = null;
+      await api.p2pAbortReceive(rid, 'Cancelled by user').catch(() => {});
+    }
+  }
+}

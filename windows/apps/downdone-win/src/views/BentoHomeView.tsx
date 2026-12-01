@@ -1,8 +1,652 @@
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowLeftRight,
+  ArrowUpFromLine,
+  Check,
+  ChevronRight,
+  Clock3,
+  Cloud,
+  Ellipsis,
+  FileDown,
+  Folder,
+  Link2,
+  Pause,
+  Play,
+  PlaySquare,
+  Plus,
+  Square,
+  X,
+} from 'lucide-react';
 import { ProviderIcon } from '../components/ProviderIcon';
-import { useState } from 'react';
-import { ArrowDown, Radio, Pause, Play, X, CheckCircle2, AlertCircle, Clock3, ChevronRight } from 'lucide-react';
 import { createTranslator } from '../i18n/translations';
-import { formatBytes, formatRelativeDate, formatSpeed } from '../utils/format';
+import { formatBytes, formatEta, formatRelativeDate, formatSpeed } from '../utils/format';
 import type { AccountDto, DownloadJobDto, Language, LanSnapshot } from '../types/ipc';
-export interface BentoHomeViewProps { lan:LanSnapshot|null; accounts: AccountDto[]; jobs: DownloadJobDto[]; language?: Language; onNavigate: (route: string) => void; onPause: (id: string) => void; onResume: (id: string) => void; onCancel: (id: string) => void; onPauseAll: () => void; onResumeAll: () => void }
-export function BentoHomeView({ lan, accounts, jobs, language = 'system', onNavigate, onPause, onResume, onCancel, onPauseAll, onResumeAll }: BentoHomeViewProps) { const t = createTranslator(language); const [hint, setHint] = useState(''); const active = jobs.filter(j => ['queued','preparing','downloading','paused'].includes(j.status)); const completed = jobs.filter(j => ['completed','finished','failed','interrupted'].includes(j.status)).sort((a,b) => (b.finishedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.createdAt)); const speed = active.reduce((n,j) => n + (j.speedBytesPerSec ?? 0), 0); const allPaused = active.length > 0 && active.every(j => j.status === 'paused'); return <main className="bento-home"><div className="home-left"><div className="home-tiles"><button className="bento-card action-tile" onClick={() => setHint(t('availableW2'))}><ArrowDown size={24}/><span><strong>{t('download')}</strong><small>{t('anyLinks')}</small></span></button><button className="bento-card action-tile" onClick={() => setHint(t('availableW4'))}><Radio size={24}/><span><strong>{t('p2p')}</strong><small>{t('torrent')}</small></span></button></div><section className="bento-card active-card"><div className="card-heading"><button className="heading-link" onClick={() => onNavigate('/active')}>{t('active')} <span className="count">{active.length}</span><ChevronRight size={15}/></button>{active.length > 0 && <span className="live-status"><span className={`status-dot ${allPaused ? 'orange' : 'green'}`}/>{allPaused ? t('paused') : formatSpeed(speed)}</span>}</div><div className="card-content">{!active.length ? <div className="empty-state">{t('empty')}</div> : <div className="job-list">{active.slice(0,10).map(job => { const percent = job.totalBytes && job.totalBytes > 0 ? Math.min(100, Math.max(0, job.downloadedBytes / job.totalBytes * 100)) : 0; return <div className="active-row" key={job.id}><div className="job-main"><div className="job-title"><span title={job.name}>{job.name}</span><span>{Math.round(percent)}%</span></div><progress max="100" value={percent} aria-label={job.name}/></div>{job.canPause && <button className="round-button" aria-label={t('pause')} onClick={() => onPause(job.id)}><Pause size={14}/></button>}{job.canResume && <button className="round-button" aria-label={t('resume')} onClick={() => onResume(job.id)}><Play size={14}/></button>}{job.canCancel && <button className="round-button" aria-label={t('cancel')} onClick={() => onCancel(job.id)}><X size={14}/></button>}</div>; })}{active.length > 10 && <button className="pill" onClick={() => onNavigate('/active')}>{active.length - 10} {t('more')}</button>}</div>}</div><footer className="card-footer"><span>{active.length} {t('downloads')}</span>{active.length > 0 && <button className="text-button" onClick={allPaused ? onResumeAll : onPauseAll}>{allPaused ? t('resumeAll') : t('pauseAll')}</button>}</footer></section></div><div className="home-right"><section className="bento-card storages-card"><button className="card-heading heading-link" onClick={() => onNavigate('/storages')}>{t('storages')} <ChevronRight size={15}/></button><div className="storage-pills">{accounts.map(a => <button className="pill" key={a.id} onClick={() => onNavigate(`/storage/${encodeURIComponent(a.id)}`)}><ProviderIcon provider={a.provider} size={16}/><span className={`status-dot ${a.status === 'connected' ? 'green' : a.status === 'error' ? 'red' : 'orange'}`}/>{a.displayName}</button>)}<button className="pill" onClick={() => onNavigate('/add-storage')}>+ {t('connectStorage')}</button></div></section><section className="bento-card share-card"><button className="card-heading heading-link" onClick={() => onNavigate('/share')}>{t('share')} <ChevronRight size={15}/></button><div className="empty-state">{lan?.peers.length ?? 0} nearby devices</div><footer className="card-footer">{lan?.receivingEnabled ? "Visible on local network" : "Not visible"} {lan?.transfers.some(t=>!["completed","failed","cancelled"].includes(t.status)) && " · Transfer active"}</footer></section><section className="bento-card completed-card"><button className="card-heading heading-link" onClick={() => onNavigate('/completed')}>{t('completed')} <ChevronRight size={15}/></button><div className="completed-list">{completed.slice(0,20).map(job => <button className="completed-row" key={job.id} onClick={() => onNavigate('/completed')}>{job.status === 'failed' ? <AlertCircle size={18} className="error-text"/> : job.status === 'interrupted' ? <Clock3 size={18}/> : <CheckCircle2 size={18} className="success-text"/>}<span><strong title={job.name}>{job.name}</strong><small>{formatBytes(job.totalBytes)} · {formatRelativeDate(job.finishedAt ?? job.createdAt, language)}</small></span></button>)}</div></section></div>{hint && <div className="toast" role="status"><span>{hint}</span><button aria-label={t('close')} onClick={() => setHint('')}><X size={14}/></button></div>}</main>; }
+import type { P2pSessionSnapshot } from '../p2p/session';
+
+export interface BentoHomeViewProps {
+  lan: LanSnapshot | null;
+  p2pSender: P2pSessionSnapshot | null;
+  p2pReceiver: P2pSessionSnapshot | null;
+  accounts: AccountDto[];
+  jobs: DownloadJobDto[];
+  language?: Language;
+  mini?: boolean;
+  isDragOver?: boolean;
+  onNavigate: (route: string) => void;
+  onOpenLink: () => void;
+  onOpenTorrent: () => void;
+  onRevealFile: (path: string) => void;
+  onPause: (id: string) => void;
+  onResume: (id: string) => void;
+  onCancel: (id: string) => void;
+  onStopSeeding: (id: string) => void;
+  onPauseAll: () => void;
+  onResumeAll: () => void;
+}
+
+function JobEngineIcon({ job, size = 15 }: { job: DownloadJobDto; size?: number }) {
+  if (job.isSeeding) return <ArrowUpFromLine size={size} />;
+  switch (job.engineKind) {
+    case 'torrent':
+      return <FileDown size={size} />;
+    case 'ytdlp':
+      return <PlaySquare size={size} />;
+    case 'p2pShare':
+    case 'lanShare':
+      return <ArrowLeftRight size={size} />;
+    case 'rclone':
+    case 'cloudPublic':
+      return job.isDirectory ? <Folder size={size} /> : <Cloud size={size} />;
+    default:
+      return <ArrowDown size={size} />;
+  }
+}
+
+/**
+ * True two-row storage pill layout matching macOS BentoTwoRowStorageLayout (commit bed27e3):
+ * measures available width and fits pills across at most 2 rows without scrolling,
+ * reserving space for a dynamic localized "More" (…) pill when accounts overflow.
+ */
+function TwoRowStoragePills({
+  accounts,
+  language,
+  onOpenStorage,
+  onOpenAll,
+}: {
+  accounts: AccountDto[];
+  language: Language;
+  onOpenStorage: (accountId: string) => void;
+  onOpenAll: () => void;
+}) {
+  const t = createTranslator(language);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState(260);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = el.clientWidth;
+      if (w > 0) setContainerWidth(w);
+    };
+    update();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, []);
+
+  const { visibleAccounts, hasOverflow } = useMemo(() => {
+    const gap = 6;
+    const moreLabel = t('more');
+    const moreWidth = 34 + moreLabel.length * 7;
+    const estimatePillWidth = (name: string) => {
+      const clampedChars = Math.min(name.length, 18);
+      return Math.min(186, 46 + clampedChars * 7.2);
+    };
+
+    const fitsInTwoRows = (items: AccountDto[], includeMore: boolean): boolean => {
+      let row = 0;
+      let x = 0;
+      const widths = items.map((a) => estimatePillWidth(a.displayName));
+      if (includeMore) widths.push(moreWidth);
+
+      for (const w of widths) {
+        const needed = x === 0 ? w : x + gap + w;
+        if (needed <= containerWidth) {
+          x = needed;
+        } else if (row === 0) {
+          row = 1;
+          x = w;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (fitsInTwoRows(accounts, false)) {
+      return { visibleAccounts: accounts, hasOverflow: false };
+    }
+
+    let count = accounts.length;
+    while (count > 0 && !fitsInTwoRows(accounts.slice(0, count), true)) {
+      count -= 1;
+    }
+    return { visibleAccounts: accounts.slice(0, count), hasOverflow: true };
+  }, [accounts, containerWidth, t]);
+
+  return (
+    <div className="storage-pills-grid" ref={containerRef}>
+      {visibleAccounts.map((a) => (
+        <button
+          className="pill"
+          key={a.id}
+          title={a.displayName}
+          onClick={() => onOpenStorage(a.id)}
+        >
+          <ProviderIcon provider={a.provider} size={15} />
+          <span
+            className={`status-dot ${
+              a.status === 'connected' ? 'green' : a.status === 'error' ? 'red' : 'orange'
+            }`}
+          />
+          <span className="pill-label">{a.displayName}</span>
+        </button>
+      ))}
+      {hasOverflow && (
+        <button className="pill" onClick={onOpenAll} title={t('allStorages')}>
+          <Ellipsis size={14} />
+          <span>{t('more')}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function BentoHomeView({
+  lan,
+  p2pSender,
+  p2pReceiver,
+  accounts,
+  jobs,
+  language = 'system',
+  mini = false,
+  isDragOver = false,
+  onNavigate,
+  onOpenLink,
+  onOpenTorrent,
+  onRevealFile,
+  onPause,
+  onResume,
+  onCancel,
+  onStopSeeding,
+  onPauseAll,
+  onResumeAll,
+}: BentoHomeViewProps) {
+  const t = createTranslator(language);
+  const [showAllActive, setShowAllActive] = useState(false);
+
+  const active = useMemo(
+    () =>
+      jobs.filter(
+        (j) => ['queued', 'preparing', 'downloading', 'paused'].includes(j.status) || j.isSeeding,
+      ),
+    [jobs],
+  );
+
+  const completed = useMemo(
+    () =>
+      jobs
+        .filter(
+          (j) =>
+            !j.isSeeding &&
+            ['completed', 'finished', 'failed', 'cancelled', 'interrupted'].includes(j.status),
+        )
+        .sort((a, b) => (b.finishedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.createdAt)),
+    [jobs],
+  );
+
+  const totalSpeed = active.reduce((n, j) => n + (j.speedBytesPerSec ?? 0), 0);
+  const hasDownloading = active.some((j) =>
+    ['queued', 'preparing', 'downloading'].includes(j.status),
+  );
+  const allPaused = active.length > 0 && active.every((j) => j.status === 'paused' && !j.isSeeding);
+  const displayedActive = showAllActive ? active : active.slice(0, 10);
+  const hiddenActiveCount = Math.max(0, active.length - displayedActive.length);
+
+  const lanActiveTransfers =
+    lan?.transfers.filter((tr) => !['completed', 'failed', 'cancelled'].includes(tr.status))
+      .length ?? 0;
+  const p2pSenderActive =
+    p2pSender != null &&
+    ['preparing', 'waiting', 'connecting', 'handshaking', 'transferring', 'verifying'].includes(
+      p2pSender.status,
+    );
+  const p2pReceiverActive =
+    p2pReceiver != null &&
+    ['connecting', 'handshaking', 'transferring', 'verifying'].includes(p2pReceiver.status);
+  const hasActiveShare = lanActiveTransfers > 0 || p2pSenderActive || p2pReceiverActive;
+
+  const shareStatusText = () => {
+    if (p2pSenderActive) {
+      return `${t('shareInternetTab')} · ${p2pSender.fileCount} ${p2pSender.fileCount === 1 ? t('file') : t('files')}`;
+    }
+    if (p2pReceiverActive) {
+      return `${t('shareInternetTab')} · ${t('transferActive')}`;
+    }
+    if (lanActiveTransfers > 0) {
+      return `${lan?.receivingEnabled ? t('visibleOnLan') : t('notVisibleOnLan')} · ${t('transferActive')}`;
+    }
+    return lan?.receivingEnabled ? t('visibleOnLan') : t('notVisibleOnLan');
+  };
+
+  const formatJobSizeText = (j: DownloadJobDto): string => {
+    if (j.isSeeding) {
+      const up = j.uploadSpeedBytesPerSec ? formatSpeed(j.uploadSpeedBytesPerSec) : null;
+      return [t('seeding'), up, j.shareRatio != null ? `${t('ratio')} ${j.shareRatio.toFixed(2)}` : null]
+        .filter(Boolean)
+        .join(' · ');
+    }
+    if (j.downloadedBytes > 0 && j.totalBytes) {
+      return `${formatBytes(j.downloadedBytes)} / ${formatBytes(j.totalBytes)}`;
+    }
+    if (j.totalBytes) return formatBytes(j.totalBytes);
+    if (j.downloadedBytes > 0) return formatBytes(j.downloadedBytes);
+    return j.providerLabel || j.accountDisplayName || '';
+  };
+
+  const formatJobRightText = (j: DownloadJobDto): string => {
+    if (j.isSeeding) {
+      return j.torrentPeers != null ? `${t('peers')}: ${j.torrentPeers}` : t('seeding');
+    }
+    if (j.status === 'paused') return t('paused');
+    if (j.status === 'queued') return t('queued');
+    if (j.status === 'preparing') return t('preparing');
+    const parts: string[] = [];
+    if (j.speedBytesPerSec && j.speedBytesPerSec > 0) parts.push(formatSpeed(j.speedBytesPerSec));
+    if (j.etaSeconds != null && j.etaSeconds > 0) parts.push(formatEta(j.etaSeconds));
+    return parts.length > 0 ? parts.join(' · ') : t('downloading');
+  };
+
+  const activeCard = (
+    <section className="bento-card active-card">
+      <div className="card-heading">
+        <button className="heading-link" onClick={() => onNavigate('/active')}>
+          <span>{t('active')}</span>
+          {active.length > 0 && <span className="count">{active.length}</span>}
+        </button>
+
+        {totalSpeed > 0 ? (
+          <span className="live-status">
+            <span className="status-dot green" />
+            {formatSpeed(totalSpeed)}
+          </span>
+        ) : hasDownloading ? (
+          <span className="live-status">
+            <span className="status-dot green" />
+            {t('downloading')}
+          </span>
+        ) : allPaused ? (
+          <span className="live-status">
+            <span className="status-dot orange" />
+            {t('paused')}
+          </span>
+        ) : null}
+      </div>
+
+      <div className="card-content">
+        {!active.length ? (
+          <div className="empty-state">{t('empty')}</div>
+        ) : (
+          <div className="job-list">
+            {displayedActive.map((job) => {
+              const percent = job.isSeeding
+                ? 100
+                : job.totalBytes && job.totalBytes > 0
+                  ? Math.min(100, Math.max(0, (job.downloadedBytes / job.totalBytes) * 100))
+                  : null;
+              return (
+                <div className="active-row" key={job.id}>
+                  {!mini && (
+                    <span className={`icon-chip ${job.isSeeding ? 'seeding' : ''}`}>
+                      <JobEngineIcon job={job} />
+                    </span>
+                  )}
+
+                  <div className="job-main">
+                    <div className="job-name" title={job.name}>
+                      {job.name}
+                    </div>
+                    <div className="job-sub">
+                      <span className={job.isSeeding ? 'seeding-text' : ''}>
+                        {formatJobSizeText(job)}
+                      </span>
+                      <span className={job.isSeeding ? 'seeding-text' : ''}>
+                        {formatJobRightText(job)}
+                      </span>
+                    </div>
+                    <progress
+                      className={job.isSeeding ? 'seeding' : job.status === 'paused' ? 'paused' : ''}
+                      max="100"
+                      value={percent ?? undefined}
+                      aria-label={job.name}
+                    />
+                  </div>
+
+                  {!job.isSeeding && percent != null && (
+                    <span className="job-pct">{Math.round(percent)}%</span>
+                  )}
+
+                  <div className="row-actions">
+                    {job.canStopSeeding ? (
+                      <button
+                        className={`round-button ${mini ? 'sm' : ''}`}
+                        aria-label={t('stopSeeding')}
+                        title={t('stopSeeding')}
+                        onClick={() => onStopSeeding(job.id)}
+                      >
+                        <Square size={mini ? 10 : 12} />
+                      </button>
+                    ) : (
+                      <>
+                        {job.canPause && (
+                          <button
+                            className={`round-button ${mini ? 'sm' : ''}`}
+                            aria-label={t('pause')}
+                            title={t('pause')}
+                            onClick={() => onPause(job.id)}
+                          >
+                            <Pause size={mini ? 11 : 13} />
+                          </button>
+                        )}
+                        {job.canResume && (
+                          <button
+                            className={`round-button ${mini ? 'sm' : ''}`}
+                            aria-label={t('resume')}
+                            title={t('resume')}
+                            onClick={() => onResume(job.id)}
+                          >
+                            <Play size={mini ? 11 : 13} />
+                          </button>
+                        )}
+                        {job.canCancel && (
+                          <button
+                            className={`round-button ${mini ? 'sm' : ''}`}
+                            aria-label={t('cancel')}
+                            title={t('cancel')}
+                            onClick={() => onCancel(job.id)}
+                          >
+                            <X size={mini ? 11 : 13} />
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {hiddenActiveCount > 0 && (
+              <div style={{ paddingTop: 10, paddingBottom: 4 }}>
+                <button className="pill" onClick={() => setShowAllActive(true)}>
+                  {hiddenActiveCount} {t('moreLower')}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Footer hidden when active list is empty (matches macOS bed27e3) */}
+      {active.length > 0 && (
+        <footer className="card-footer">
+          <span>
+            {active.length} {active.length === 1 ? t('downloadOne') : t('downloads')}
+          </span>
+          <button className="text-button" onClick={allPaused ? onResumeAll : onPauseAll}>
+            {allPaused ? t('resumeAll') : t('pauseAll')}
+          </button>
+        </footer>
+      )}
+    </section>
+  );
+
+  // Compact Mini Mode layout (matching macOS bed27e3)
+  if (mini) {
+    return (
+      <main className="bento-mini">
+        <div className="mini-tiles">
+          <button className="bento-card action-tile" onClick={onOpenLink}>
+            <span className="icon-chip sm">
+              <Link2 size={13} />
+            </span>
+            <strong>{t('download')}</strong>
+          </button>
+          <button
+            className={`bento-card action-tile ${isDragOver ? 'drop-target' : ''}`}
+            onClick={onOpenTorrent}
+          >
+            <span className="icon-chip sm">
+              <FileDown size={13} />
+            </span>
+            <strong>{t('p2p')}</strong>
+          </button>
+        </div>
+
+        {activeCard}
+
+        {/* Collapsed 44px Completed bar */}
+        <button className="mini-link-tile" onClick={() => onNavigate('/completed')}>
+          <strong>{t('completed')}</strong>
+          {completed.length > 0 && <span className="mini-badge">{completed.length}</span>}
+          <ChevronRight size={14} className="mini-chevron" />
+        </button>
+
+        {/* Collapsed 44px Storages bar */}
+        <div className="mini-bar">
+          <div className="mini-storages-row">
+            {accounts.length === 0 ? (
+              <button className="pill compact" onClick={() => onNavigate('/add-storage')}>
+                <Plus size={12} />
+                <span>{t('connectStorage')}</span>
+              </button>
+            ) : (
+              accounts.slice(0, 4).map((a) => (
+                <button
+                  className="pill compact"
+                  key={a.id}
+                  onClick={() => onNavigate(`/storage/${encodeURIComponent(a.id)}`)}
+                >
+                  <ProviderIcon provider={a.provider} size={13} />
+                  <span
+                    className={`status-dot ${
+                      a.status === 'connected' ? 'green' : a.status === 'error' ? 'red' : 'orange'
+                    }`}
+                  />
+                  <span className="pill-label">{a.displayName}</span>
+                </button>
+              ))
+            )}
+          </div>
+          <button
+            className="round-button sm"
+            aria-label={t('allStorages')}
+            title={t('allStorages')}
+            onClick={() => onNavigate('/storages')}
+          >
+            <ChevronRight size={13} />
+          </button>
+        </div>
+
+        {/* Collapsed 44px Share bar */}
+        <button className="mini-link-tile" onClick={() => onNavigate('/share')}>
+          <strong>{t('share')}</strong>
+          {hasActiveShare && <span className="status-dot red" />}
+          <span className="mini-badge">
+            {hasActiveShare ? t('transferActive') : lan?.receivingEnabled ? t('visibleOnLan') : ''}
+          </span>
+          <ChevronRight size={14} className="mini-chevron" />
+        </button>
+      </main>
+    );
+  }
+
+  // Normal 3-column Bento v5 layout
+  return (
+    <main className="bento-home">
+      <div className="home-left">
+        <div className="home-tiles">
+          <button className="bento-card action-tile" onClick={onOpenLink}>
+            <span className="icon-chip">
+              <Link2 size={16} />
+            </span>
+            <span className="action-tile-copy">
+              <strong>{t('download')}</strong>
+              <small>{t('anyLinks')}</small>
+            </span>
+          </button>
+
+          <button
+            className={`bento-card action-tile ${isDragOver ? 'drop-target' : ''}`}
+            onClick={onOpenTorrent}
+          >
+            <span className="icon-chip">
+              <FileDown size={16} />
+            </span>
+            <span className="action-tile-copy">
+              <strong>{t('p2p')}</strong>
+              <small>{t('torrent')}</small>
+            </span>
+          </button>
+        </div>
+
+        {activeCard}
+      </div>
+
+      <div className="home-right">
+        {/* Storages Card: 164px height, 2-row pill layout + overflow More pill */}
+        <section className="bento-card storages-card">
+          <button
+            className="card-heading heading-link"
+            onClick={() => onNavigate('/storages')}
+            title={t('allStorages')}
+          >
+            <span>{t('storages')}</span>
+            {accounts.length > 0 && <span className="count">{accounts.length}</span>}
+            <span className="drill-icon">
+              <ChevronRight size={13} />
+            </span>
+          </button>
+
+          {accounts.length === 0 ? (
+            <div style={{ marginTop: 'auto' }}>
+              <button className="pill" onClick={() => onNavigate('/add-storage')}>
+                <Plus size={14} />
+                <span>{t('connectStorage')}</span>
+              </button>
+            </div>
+          ) : (
+            <TwoRowStoragePills
+              accounts={accounts}
+              language={language}
+              onOpenStorage={(id) => onNavigate(`/storage/${encodeURIComponent(id)}`)}
+              onOpenAll={() => onNavigate('/storages')}
+            />
+          )}
+        </section>
+
+        {/* Share Card: interactive drop zone + localized status dot */}
+        <section className={`bento-card share-card ${isDragOver ? 'drop-target' : ''}`}>
+          <button
+            className="card-heading heading-link"
+            onClick={() => onNavigate('/share')}
+            title={t('allShares')}
+          >
+            <span>{t('share')}</span>
+            <span className="drill-icon">
+              <ChevronRight size={13} />
+            </span>
+          </button>
+
+          <button className="share-drop-btn" onClick={() => onNavigate('/share')}>
+            {t('dropToShare')}
+          </button>
+
+          <div className="share-status-row">
+            <span className={`status-dot ${hasActiveShare ? 'red' : lan?.receivingEnabled ? 'green' : ''}`} />
+            <span>{shareStatusText()}</span>
+          </div>
+        </section>
+
+        {/* Completed Card: count badge, empty state, click-to-reveal */}
+        <section className="bento-card completed-card">
+          <button
+            className="card-heading heading-link"
+            onClick={() => onNavigate('/completed')}
+            title={t('completed')}
+          >
+            <span>{t('completed')}</span>
+            {completed.length > 0 && <span className="count">{completed.length}</span>}
+            <span className="drill-icon">
+              <ChevronRight size={13} />
+            </span>
+          </button>
+
+          {completed.length === 0 ? (
+            <div className="empty-subtle">{t('noCompletedYet')}</div>
+          ) : (
+            <div className="completed-list">
+              {completed.slice(0, 20).map((job) => {
+                const isDone = job.status === 'completed' || job.status === 'finished';
+                const canReveal = isDone && job.destinationExists;
+                return (
+                  <button
+                    className="completed-row"
+                    key={job.id}
+                    title={canReveal ? t('revealInExplorer') : job.name}
+                    onClick={() => {
+                      if (canReveal) {
+                        onRevealFile(job.destinationPath);
+                      } else {
+                        onNavigate('/completed');
+                      }
+                    }}
+                  >
+                    {job.status === 'failed' ? (
+                      <AlertCircle size={16} className="error-text" />
+                    ) : job.status === 'cancelled' || job.status === 'interrupted' ? (
+                      <Clock3 size={16} className="warning-text" />
+                    ) : (
+                      <Check size={16} />
+                    )}
+                    <span>
+                      <strong title={job.name}>{job.name}</strong>
+                      <small>
+                        {[
+                          formatBytes(job.totalBytes ?? (job.downloadedBytes > 0 ? job.downloadedBytes : null)),
+                          isDone
+                            ? formatRelativeDate(job.finishedAt ?? job.createdAt, language)
+                            : job.status === 'failed'
+                              ? t('statusFailed')
+                              : job.status === 'cancelled'
+                                ? t('statusCancelled')
+                                : t('statusInterrupted'),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </small>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}

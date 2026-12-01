@@ -19,6 +19,22 @@ use uuid::Uuid;
 const SERVICE: &str = "_downdone._tcp.local.";
 const WINDOW: Duration = Duration::from_secs(60);
 
+fn sanitize_device_name(hostname: &str) -> String {
+    let mut name = String::new();
+    for c in hostname.trim().chars().filter(|c| !network::forbidden(*c)) {
+        if name.len() + c.len_utf8() > 120 {
+            break;
+        }
+        name.push(c);
+    }
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        "DownDone".into()
+    } else {
+        name
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanIdentity {
@@ -29,21 +45,9 @@ pub struct LanIdentity {
 impl LanIdentity {
     /// The caller persists `id` and supplies it again when the application starts.
     pub fn new(id: Uuid, hostname: &str) -> Self {
-        let mut name = String::new();
-        for c in hostname.trim().chars().filter(|c| !network::forbidden(*c)) {
-            if name.len() + c.len_utf8() > 120 {
-                break;
-            }
-            name.push(c);
-        }
-        let name = name.trim().to_owned();
         Self {
             id: id.to_string(),
-            name: if name.is_empty() {
-                "DownDone".into()
-            } else {
-                name
-            },
+            name: sanitize_device_name(hostname),
             os: if cfg!(windows) { "windows" } else { "macos" }.into(),
         }
     }
@@ -138,6 +142,7 @@ struct State {
     listener: Option<JoinHandle<()>>,
     browser: Option<JoinHandle<()>>,
     service_name: Option<String>,
+    listen_port: Option<u16>,
     stopped: bool,
 }
 fn initial_snapshot(identity: &LanIdentity) -> LanSnapshot {
@@ -192,6 +197,7 @@ impl LanShareManager {
                     listener: None,
                     browser: None,
                     service_name: None,
+                    listen_port: None,
                     stopped: false,
                 }),
             }),
@@ -216,40 +222,14 @@ impl LanShareManager {
     pub fn subscribe(&self) -> watch::Receiver<LanSnapshot> {
         self.inner.events.subscribe()
     }
-    pub async fn set_receiving_enabled(&self, enabled: bool) -> Result<(), String> {
-        let _guard = self.inner.control.lock().await;
-        if self.inner.state.lock().unwrap().stopped {
-            return Err("manager is shut down".into());
-        }
-        if self.snapshot().receiving_enabled == enabled {
-            return Ok(());
-        }
-        if !enabled {
-            let (task, name) = self.update(|s| {
-                s.snapshot.receiving_enabled = false;
-                (s.listener.take(), s.service_name.take())
-            });
-            if let Some(task) = task {
-                task.abort();
-                let _ = task.await;
-            }
-            if let Some(name) = name {
-                self.daemon()?
-                    .unregister(&name)
-                    .map_err(|e| e.to_string())?;
-            }
-            return Ok(());
-        }
-        let listener = TcpListener::bind(("0.0.0.0", 0))
-            .await
-            .map_err(|e| e.to_string())?;
+    fn register_mdns_service(&self, device_name: &str, port: u16) -> Result<String, String> {
         let id = &self.inner.identity;
         let instance = format!("DownDone-{}", id.id);
         let host = format!("downdone-{}.local.", id.id);
         let properties = [
             ("v", "1"),
             ("id", id.id.as_str()),
-            ("name", id.name.as_str()),
+            ("name", device_name),
             ("os", id.os.as_str()),
         ];
         let ipv4_addrs: Vec<IpAddr> = if_addrs::get_if_addrs()
@@ -262,7 +242,6 @@ impl LanShareManager {
                 _ => None,
             })
             .collect();
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let info = if ipv4_addrs.is_empty() {
             ServiceInfo::new(SERVICE, &instance, &host, "", port, &properties[..])
                 .map_err(|e| e.to_string())?
@@ -280,6 +259,68 @@ impl LanShareManager {
         };
         let fullname = info.get_fullname().to_owned();
         self.daemon()?.register(info).map_err(|e| e.to_string())?;
+        Ok(fullname)
+    }
+    pub fn set_device_name(&self, name: String) {
+        let sanitized = sanitize_device_name(&name);
+        let reregister = self.update(|s| {
+            if s.snapshot.device_name == sanitized {
+                return None;
+            }
+            s.snapshot.device_name = sanitized.clone();
+            if s.snapshot.receiving_enabled && !s.stopped {
+                s.listen_port.map(|port| (port, sanitized))
+            } else {
+                None
+            }
+        });
+        if let Some((port, new_name)) = reregister {
+            match self.register_mdns_service(&new_name, port) {
+                Ok(fullname) => {
+                    self.update(|s| {
+                        s.service_name = Some(fullname);
+                        s.snapshot.discovery_error = None;
+                    });
+                }
+                Err(error) => {
+                    self.update(|s| {
+                        s.snapshot.discovery_error = Some(error);
+                    });
+                }
+            }
+        }
+    }
+    pub async fn set_receiving_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _guard = self.inner.control.lock().await;
+        if self.inner.state.lock().unwrap().stopped {
+            return Err("manager is shut down".into());
+        }
+        if self.snapshot().receiving_enabled == enabled {
+            return Ok(());
+        }
+        if !enabled {
+            let (task, name) = self.update(|s| {
+                s.snapshot.receiving_enabled = false;
+                s.listen_port = None;
+                (s.listener.take(), s.service_name.take())
+            });
+            if let Some(task) = task {
+                task.abort();
+                let _ = task.await;
+            }
+            if let Some(name) = name {
+                self.daemon()?
+                    .unregister(&name)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        let listener = TcpListener::bind(("0.0.0.0", 0))
+            .await
+            .map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let device_name = self.snapshot().device_name;
+        let fullname = self.register_mdns_service(&device_name, port)?;
         let manager = self.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, addr)) = listener.accept().await {
@@ -289,6 +330,7 @@ impl LanShareManager {
         self.update(|s| {
             s.listener = Some(task);
             s.service_name = Some(fullname);
+            s.listen_port = Some(port);
             s.snapshot.receiving_enabled = true;
             s.snapshot.discovery_error = None;
         });
@@ -493,9 +535,10 @@ impl LanShareManager {
         let manager = self.clone();
         tokio::spawn(async move {
             let work = async {
-                let identity = manager.inner.identity.clone();
+                let identity_id = manager.inner.identity.id.clone();
+                let device_name = manager.snapshot().device_name;
                 let mut manifest = tokio::task::spawn_blocking(move || {
-                    transfer::build_manifest(&paths, identity.id, identity.name)
+                    transfer::build_manifest(&paths, identity_id, device_name)
                 })
                 .await
                 .map_err(std::io::Error::other)??;
@@ -628,16 +671,45 @@ impl LanShareManager {
             s.snapshot.incoming.retain(|r| r.id != id);
         });
     }
-    pub async fn shutdown(&self) {
-        let _ = self.set_receiving_enabled(false).await;
-        let _ = self.set_browsing_enabled(false).await;
-        self.update(|s| {
+    pub fn shutdown(&self) {
+        let (listener, browser, service_name, was_browsing) = self.update(|s| {
             s.stopped = true;
+            let was_browsing = s.snapshot.browsing_enabled;
+            s.snapshot.receiving_enabled = false;
+            s.snapshot.browsing_enabled = false;
+            s.snapshot.peers.clear();
+            s.snapshot.incoming.clear();
+            s.peer_names.clear();
+            s.listen_port = None;
+            for (_, tx) in s.approvals.drain() {
+                let _ = tx.send(None);
+            }
+            for (_, (_, tx)) in s.confirms.drain() {
+                let _ = tx.send(false);
+            }
             for (_, tx) in s.cancels.drain() {
                 let _ = tx.send(());
             }
+            (
+                s.listener.take(),
+                s.browser.take(),
+                s.service_name.take(),
+                was_browsing,
+            )
         });
+        if let Some(task) = listener {
+            task.abort();
+        }
+        if let Some(task) = browser {
+            task.abort();
+        }
         if let Some(daemon) = &self.inner.daemon {
+            if let Some(name) = service_name {
+                let _ = daemon.unregister(&name);
+            }
+            if was_browsing {
+                let _ = daemon.stop_browse(SERVICE);
+            }
             let _ = daemon.shutdown();
         }
     }
@@ -711,5 +783,21 @@ mod tests {
             rx.borrow_and_update().discovery_error.as_deref(),
             Some("test")
         );
+    }
+    #[test]
+    fn set_device_name_and_shutdown() {
+        let manager = LanShareManager::new(LanIdentity::new(Uuid::new_v4(), "Initial PC")).unwrap();
+        let mut rx = manager.subscribe();
+        assert_eq!(manager.snapshot().device_name, "Initial PC");
+        manager.set_device_name("  New\u{202e} Laptop  ".into());
+        assert_eq!(manager.snapshot().device_name, "New Laptop");
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(rx.borrow_and_update().device_name, "New Laptop");
+        manager.set_device_name("   ".into());
+        assert_eq!(manager.snapshot().device_name, "DownDone");
+        manager.shutdown();
+        assert!(manager.inner.state.lock().unwrap().stopped);
+        assert!(!manager.snapshot().receiving_enabled);
+        assert!(!manager.snapshot().browsing_enabled);
     }
 }

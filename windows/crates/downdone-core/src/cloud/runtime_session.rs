@@ -3,8 +3,21 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 use uuid::Uuid;
+
+#[cfg_attr(unix, allow(dead_code))]
+const STALE_SESSION_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
+#[cfg_attr(unix, allow(dead_code))]
+fn is_older_than(path: &Path, max_age: Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|elapsed| elapsed >= max_age)
+}
 
 pub trait SessionLivenessChecker: Send + Sync {
     fn is_pid_alive(&self, pid: u32) -> bool;
@@ -29,8 +42,7 @@ impl SessionLivenessChecker for DefaultLivenessChecker {
         }
         #[cfg(not(unix))]
         {
-            let _ = pid;
-            true
+            pid == std::process::id()
         }
     }
     fn is_path_in_use(&self, _session_dir: &Path) -> bool {
@@ -126,12 +138,21 @@ impl RcloneRuntimeSession {
                 continue;
             }
             let path = entry.path();
-            if liveness.is_path_in_use(&path)
-                || fs::read_to_string(path.join("owner.pid"))
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                    .is_some_and(|pid| liveness.is_pid_alive(pid))
-            {
+            if liveness.is_path_in_use(&path) {
+                continue;
+            }
+            let owner_pid: Option<u32> = fs::read_to_string(path.join("owner.pid"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            #[cfg(unix)]
+            let is_live = owner_pid.is_some_and(|pid| liveness.is_pid_alive(pid));
+            #[cfg(not(unix))]
+            let is_live = owner_pid.is_some_and(|pid| {
+                pid == std::process::id()
+                    || liveness.is_pid_alive(pid)
+                    || !is_older_than(&path, STALE_SESSION_MAX_AGE)
+            });
+            if is_live {
                 continue;
             }
             if fs::remove_dir_all(path).is_ok() {
