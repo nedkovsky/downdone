@@ -55,7 +55,9 @@ def main():
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="dark light">
   <title>{title}</title>
-  <link rel="icon" href="/assets/favicon.png">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
   <link rel="stylesheet" href="/assets/site-theme.css">
   <link rel="stylesheet" href="/assets/legal.css">
   <script src="/assets/site-theme.js"></script>

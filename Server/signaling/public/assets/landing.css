@@ -55,7 +55,7 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 4px; }
 .feature { padding: 25px; display: flex; flex-direction: column; align-items: flex-start; }
 .feature > .icon { color: var(--muted); width: 24px; height: 24px; margin-bottom: 19px; }
 .feature h3 { margin: 0 0 9px; font-size: 16px; font-weight: 600; letter-spacing: -.25px; }
-.feature p { margin: 0 0 19px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.feature p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .platform { display: inline-block; margin-top: auto; font-size: 10px; color: var(--muted); padding: 4px 7px; background: var(--soft); border-radius: 5px; }
 .clouds { margin-top: 6px; padding: 25px; }
 .clouds h2 { margin: 0 0 18px; font-size: 16px; letter-spacing: -.3px; font-weight: 600; }
