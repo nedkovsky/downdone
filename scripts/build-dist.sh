@@ -105,7 +105,7 @@ FFMPEG_SHA256=$(manifest_value components.ffmpeg binarySHA256)
 FFPROBE_SHA256=$(manifest_value components.ffprobe binarySHA256)
 QUICKJS_SHA256=$(manifest_value components.quickjs binarySHA256)
 LIBDC_SHA256=$(manifest_value components.libdatachannel binarySHA256)
-OPENSSL_SHA256=$(manifest_value components.openssl binarySHA256)
+OPENSSL_UNSIGNED_SHA256=$(manifest_value components.openssl unsignedBinarySHA256)
 RCLONE_VERSION=$(manifest_value components.rclone version)
 ARIA2_VERSION=$(manifest_value components.aria2 version)
 YTDLP_VERSION=$(manifest_value components.yt-dlp version)
@@ -134,7 +134,13 @@ actual_ffprobe=$(hash_of "$VENDOR_BIN/ffprobe")
 actual_qjs=$(hash_of "$VENDOR_BIN/qjs")
 fi
 actual_libdc=$(hash_of "$VENDOR_WEBRTC/libdatachannel.a")
-actual_openssl=$(hash_of "$VENDOR_WEBRTC/OpenSSL.framework/Versions/A/OpenSSL")
+openssl_tmp="$(mktemp /tmp/downdone-openssl-XXXXXX)"
+trap 'rm -f "$openssl_tmp"' EXIT
+cp "$VENDOR_WEBRTC/OpenSSL.framework/Versions/A/OpenSSL" "$openssl_tmp"
+codesign --remove-signature "$openssl_tmp" >/dev/null 2>&1
+actual_openssl=$(hash_of "$openssl_tmp")
+rm -f "$openssl_tmp"
+trap - EXIT
 if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 [[ "$actual_rclone" == "$RCLONE_SHA256" ]] || die "SHA-256 rclone не совпал с манифестом (ожидался $RCLONE_SHA256, получен $actual_rclone)"
 [[ "$actual_aria2" == "$ARIA2_SHA256" ]] || die "SHA-256 aria2c не совпал с манифестом (ожидался $ARIA2_SHA256, получен $actual_aria2)"
@@ -144,7 +150,8 @@ if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 [[ "$actual_qjs" == "$QUICKJS_SHA256" ]] || die "SHA-256 qjs не совпал с манифестом"
 fi
 [[ "$actual_libdc" == "$LIBDC_SHA256" ]] || die "SHA-256 libdatachannel.a не совпал с манифестом (ожидался $LIBDC_SHA256, получен $actual_libdc)"
-[[ "$actual_openssl" == "$OPENSSL_SHA256" ]] || die "SHA-256 OpenSSL.framework не совпал с манифестом (ожидался $OPENSSL_SHA256, получен $actual_openssl)"
+[[ "$actual_openssl" == "$OPENSSL_UNSIGNED_SHA256" ]] || die "SHA-256 OpenSSL.framework (unsigned arm64) не совпал с манифестом (ожидался $OPENSSL_UNSIGNED_SHA256, получен $actual_openssl)"
+codesign --verify --strict "$VENDOR_WEBRTC/OpenSSL.framework" >/dev/null 2>&1 || die "Подпись OpenSSL.framework невалидна"
 if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 echo "  rclone  $RCLONE_VERSION  SHA-256 OK ($actual_rclone)"
 echo "  aria2c  $ARIA2_VERSION  SHA-256 OK ($actual_aria2)"

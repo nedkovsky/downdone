@@ -23,12 +23,26 @@ def verify_hash(path, expected):
         raise ValueError(f'SHA-256 mismatch or missing file: {path}')
 
 
+def verify_unsigned_macho_hash(path, expected):
+    if not path.is_file():
+        raise ValueError(f'Missing file: {path}')
+    with tempfile.TemporaryDirectory(prefix='downdone-macho-') as temp:
+        copy = Path(temp) / path.name
+        shutil.copy2(path, copy)
+        subprocess.run(['codesign', '--remove-signature', str(copy)], check=True)
+        if sha256(copy) != expected:
+            raise ValueError(f'Unsigned Mach-O SHA-256 mismatch: {path}')
+
+
 def verify(destination, components):
     verify_hash(destination / 'libdatachannel.a', components['libdatachannel']['binarySHA256'])
     for name, checksum in components['libdatachannel']['headerSHA256'].items():
         verify_hash(destination / 'include' / name, checksum)
     framework = destination / 'OpenSSL.framework'
-    verify_hash(framework / 'Versions/A/OpenSSL', components['openssl']['binarySHA256'])
+    verify_unsigned_macho_hash(
+        framework / 'Versions/A/OpenSSL',
+        components['openssl']['unsignedBinarySHA256'],
+    )
     # Also validates all OpenSSL headers/resources sealed by its ad-hoc signature.
     subprocess.run(['codesign', '--verify', '--strict', str(framework)], check=True)
 

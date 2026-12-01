@@ -125,6 +125,7 @@
       "architecture": "arm64",
       "source": "krzyzanowskim/OpenSSL-Package 3.6.5000 (OpenSSL 3.6.5, macos-arm64_x86_64 slice, lipo -thin arm64, codesign --force --sign -)",
       "binarySHA256": "d52354f95876df8d227e1caa4bbfc948bcd2fc58cf2a6cb01c3e445380ad86d4",
+      "unsignedBinarySHA256": "28698e6eb5a01f4126d9018484f3b7f4dd24409f92eaf479f7415e3faa5d29f6",
       "binary": "Vendor/WebRTC/OpenSSL.framework/Versions/A/OpenSSL",
       "installPath": "DownDone.app/Contents/Frameworks/OpenSSL.framework",
       "license": "Apache-2.0 (Vendor/LICENSES/OpenSSL-Apache-2.0.txt)",
