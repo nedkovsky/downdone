@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import urllib.request
@@ -23,15 +24,39 @@ def verify_hash(path, expected):
         raise ValueError(f'SHA-256 mismatch or missing file: {path}')
 
 
-def verify_unsigned_macho_hash(path, expected):
+def verify_macho_payload(path, expected_uuid, expected_sha256):
     if not path.is_file():
         raise ValueError(f'Missing file: {path}')
-    with tempfile.TemporaryDirectory(prefix='downdone-macho-') as temp:
-        copy = Path(temp) / path.name
-        shutil.copy2(path, copy)
-        subprocess.run(['codesign', '--remove-signature', str(copy)], check=True)
-        if sha256(copy) != expected:
-            raise ValueError(f'Unsigned Mach-O SHA-256 mismatch: {path}')
+    data = path.read_bytes()
+    if len(data) < 32:
+        raise ValueError(f'Truncated Mach-O file: {path}')
+    magic, cputype, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', data, 0)
+    if magic != 0xFEEDFACF or cputype != 0x0100000C:
+        raise ValueError(f'Expected arm64 64-bit Mach-O: {path}')
+    offset = 32
+    found_uuid = None
+    text_start = None
+    sym_end = None
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from('<II', data, offset)
+        if cmd == 0x1B:  # LC_UUID
+            found_uuid = data[offset + 8:offset + 24].hex()
+        elif cmd == 0x02:  # LC_SYMTAB
+            _, _, stroff, strsize = struct.unpack_from('<IIII', data, offset + 8)
+            sym_end = stroff + strsize
+        elif cmd == 0x19:  # LC_SEGMENT_64
+            segname, _, _, _, _, _, _, nsects, _ = struct.unpack_from('<16sQQQQIIII', data, offset + 8)
+            if segname.split(b'\0', 1)[0] == b'__TEXT' and nsects > 0:
+                _, _, _, _, sectoff = struct.unpack_from('<16s16sQQI', data, offset + 72)
+                text_start = sectoff
+        offset += cmdsize
+    if found_uuid != expected_uuid:
+        raise ValueError(f'Mach-O UUID mismatch for {path}: got {found_uuid}')
+    if text_start is None or sym_end is None or not (0 < text_start < sym_end <= len(data)):
+        raise ValueError(f'Invalid Mach-O section/symtab layout: {path}')
+    actual = hashlib.sha256(data[text_start:sym_end]).hexdigest()
+    if actual != expected_sha256:
+        raise ValueError(f'Mach-O payload SHA-256 mismatch for {path}: got {actual}')
 
 
 def verify(destination, components):
@@ -39,9 +64,10 @@ def verify(destination, components):
     for name, checksum in components['libdatachannel']['headerSHA256'].items():
         verify_hash(destination / 'include' / name, checksum)
     framework = destination / 'OpenSSL.framework'
-    verify_unsigned_macho_hash(
+    verify_macho_payload(
         framework / 'Versions/A/OpenSSL',
-        components['openssl']['unsignedBinarySHA256'],
+        components['openssl']['machoUUID'],
+        components['openssl']['machoPayloadSHA256'],
     )
     # Also validates all OpenSSL headers/resources sealed by its ad-hoc signature.
     subprocess.run(['codesign', '--verify', '--strict', str(framework)], check=True)
