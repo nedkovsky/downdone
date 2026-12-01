@@ -1,0 +1,110 @@
+name: Retry macOS Release Runner
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: retry-macos-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-macos-queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt < 8
+    steps:
+      - name: Check whether macOS failed due to runner acquisition timeout
+        id: inspect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          run_id = os.environ["RUN_ID"]
+          attempt = os.environ["ATTEMPT"]
+
+          def gh_json(endpoint):
+              out = subprocess.check_output(
+                  ["gh", "api", endpoint],
+                  text=True,
+              )
+              return json.loads(out)
+
+          jobs_data = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs")
+          jobs = jobs_data.get("jobs", [])
+
+          macos_jobs = [j for j in jobs if j.get("name") == "macos"]
+          other_failures = [
+              j["name"]
+              for j in jobs
+              if j.get("name") != "macos" and j.get("conclusion") == "failure"
+          ]
+
+          if other_failures:
+              print(f"Skipping retry: non-macOS jobs failed: {other_failures}")
+              sys.exit(0)
+
+          if len(macos_jobs) != 1:
+              print(f"Skipping retry: expected 1 macos job, found {len(macos_jobs)}")
+              sys.exit(0)
+
+          macos = macos_jobs[0]
+          conclusion = macos.get("conclusion")
+          steps = macos.get("steps") or []
+          job_id = macos["id"]
+
+          if conclusion not in ("cancelled", "failure") or len(steps) > 0:
+              print(
+                  f"Skipping retry: macos conclusion={conclusion!r}, executed_steps={len(steps)}"
+              )
+              sys.exit(0)
+
+          annotations = gh_json(f"repos/{repo}/check-runs/{job_id}/annotations")
+          messages = [a.get("message", "") for a in annotations]
+          runner_queue_error = any(
+              "not acquired by Runner of type hosted" in msg
+              or "capacity constraints" in msg
+              for msg in messages
+          )
+
+          if not runner_queue_error:
+              print(f"Skipping retry: no hosted-runner acquisition error in annotations: {messages}")
+              sys.exit(0)
+
+          print(
+              f"Detected macOS hosted runner queue timeout on attempt {attempt} "
+              f"(job {job_id}); scheduling rerun of failed jobs."
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("should_retry=true\n")
+          PY
+
+      - name: Back off and rerun failed macOS job
+        if: steps.inspect.outputs.should_retry == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          echo "Waiting 90s before retrying failed jobs for run $RUN_ID (after attempt $ATTEMPT)..."
+          sleep 90
+          gh run rerun "$RUN_ID" --repo "$REPO" --failed
