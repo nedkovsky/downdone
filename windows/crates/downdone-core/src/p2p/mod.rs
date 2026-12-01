@@ -3,6 +3,7 @@
 
 pub mod link;
 pub mod manifest;
+pub mod resume;
 
 use thiserror::Error;
 
@@ -79,4 +80,8 @@ pub use link::{
 pub use manifest::{
     compute_file_sha256, prepare_send_manifest, read_verified_chunk, P2pManifest, P2pManifestFile,
     P2pReceiveSession, MAX_CHUNK_SIZE,
+};
+pub use resume::{
+    compute_tail_hash, verify_sender_tail_hash, P2pResumeCheckpoint, P2pResumeStore,
+    P2P_RESUME_WINDOW_SECS, P2P_TAIL_HASH_LEN,
 };

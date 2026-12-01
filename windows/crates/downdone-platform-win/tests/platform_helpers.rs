@@ -1,4 +1,8 @@
 use downdone_platform_win::{
+    associations::{
+        get_torrent_association_status, parse_reg_query_value, register_torrent_and_protocol,
+        TorrentAssociationStatus, TORRENT_PROG_ID,
+    },
     paths::resolve_data_dir,
     util::{
         credential_target_name, known_windows_candidate_paths,
@@ -139,4 +143,72 @@ fn windows_path_separators_and_case_are_deduplicated() {
         "yt-dlp", None, None, None, None, None, Some(&path_env),
     );
     assert_eq!(paths, vec![Path::new(r"C:\tools").join("yt-dlp.exe")]);
+}
+
+#[test]
+fn reg_query_parser_extracts_named_default_and_quoted_values() {
+    let user_choice_out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.torrent\\UserChoice\r\n    Hash    REG_SZ    AbCdEf12345=\r\n    ProgId    REG_SZ    DownDone.Torrent\r\n\r\n";
+    assert_eq!(
+        parse_reg_query_value(user_choice_out, "ProgId").as_deref(),
+        Some(TORRENT_PROG_ID)
+    );
+    assert_eq!(
+        parse_reg_query_value(user_choice_out, "progid").as_deref(),
+        Some(TORRENT_PROG_ID)
+    );
+    assert_eq!(
+        parse_reg_query_value(user_choice_out, "Hash").as_deref(),
+        Some("AbCdEf12345=")
+    );
+    assert_eq!(parse_reg_query_value(user_choice_out, "Missing"), None);
+
+    let default_cmd_out = r#"
+HKEY_CURRENT_USER\Software\Classes\DownDone.Torrent\shell\open\command
+    (Default)    REG_SZ    "C:\Program Files\DownDone\DownDone.exe" "%1"
+"#;
+    assert_eq!(
+        parse_reg_query_value(default_cmd_out, "(Default)").as_deref(),
+        Some(r#""C:\Program Files\DownDone\DownDone.exe" "%1""#)
+    );
+    assert_eq!(
+        parse_reg_query_value(default_cmd_out, "").as_deref(),
+        Some(r#""C:\Program Files\DownDone\DownDone.exe" "%1""#)
+    );
+
+    // Value name with spaces and REG_EXPAND_SZ
+    let multi_word_out = r#"
+HKEY_CURRENT_USER\Software\DownDone\Capabilities
+    Application Name    REG_EXPAND_SZ    DownDone Manager
+    Empty Val    REG_SZ    
+"#;
+    assert_eq!(
+        parse_reg_query_value(multi_word_out, "Application Name").as_deref(),
+        Some("DownDone Manager")
+    );
+    assert_eq!(parse_reg_query_value(multi_word_out, "Empty Val"), None);
+
+    // Error / empty output returns None
+    assert_eq!(
+        parse_reg_query_value(
+            "ERROR: The system was unable to find the specified registry key or value.",
+            "ProgId"
+        ),
+        None
+    );
+    assert_eq!(parse_reg_query_value("", "ProgId"), None);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn non_windows_association_helpers_return_clean_fallback() {
+    let expected = TorrentAssociationStatus {
+        is_default: false,
+        current_prog_id: None,
+        registered: false,
+    };
+    assert_eq!(get_torrent_association_status(), expected);
+    assert_eq!(
+        register_torrent_and_protocol(Path::new("/usr/local/bin/downdone")).unwrap(),
+        expected
+    );
 }

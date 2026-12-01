@@ -50,6 +50,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var availableYTDLPVersion: String?
     @Published private(set) var isCheckingYTDLPUpdate = false
 
+    @Published var showingComponentSetupPrompt = false
+    @Published var showingTorrentAssociationPrompt = false
+
     @Published var rcloneError: String?
     @Published var remotesError: String?
     @Published var aria2Error: String?
@@ -145,12 +148,16 @@ final class AppModel: ObservableObject {
     let lanShareManager: LANShareManager
     let torrentShareManager: TorrentShareSessionManager
     let dependencyManager: DependencyManager
+    let componentInstaller: ComponentInstaller
 
     private let browsers: BrowserStore
     private var hasStarted = false
+    private var hasEvaluatedComponentPrompt = false
+    private var hasEvaluatedTorrentPrompt = false
     private static let selectedConnectionKey = "selectedStorageConnectionID"
     private static let recentStoragesKey = "DownDone.recentStorageIDs"
     private static let themePreferenceKey = "DownDone.themePreference"
+    private static let componentSetupPromptDismissedKey = "DownDone.componentSetupPromptDismissed"
 
     init() {
         let accountManager = AccountManager()
@@ -174,6 +181,7 @@ final class AppModel: ObservableObject {
         let browserManager = BrowserSessionManager()
         self.browserManager = browserManager
         self.dependencyManager = DependencyManager.shared
+        self.componentInstaller = ComponentInstaller()
 
         // Этап 7B: движок публичных ссылок облачных провайдеров.
         // При каждом запуске задания повторно разрешает исходную публичную
@@ -438,6 +446,71 @@ final class AppModel: ObservableObject {
         await refreshRemotes()
         finishInitialSelection()
         await loadSelectedBrowserIfNeeded()
+        evaluateStartupPrompts()
+    }
+
+    // MARK: - Startup Prompts
+
+    var missingDownloadableComponents: [ComponentStatus] {
+        components.filter { !$0.isAvailable && ComponentInstaller.isDownloadable($0.id) }
+    }
+
+    private func evaluateStartupPrompts() {
+        guard !hasEvaluatedComponentPrompt else { return }
+        hasEvaluatedComponentPrompt = true
+
+        let dismissed = UserDefaults.standard.bool(forKey: Self.componentSetupPromptDismissedKey)
+        if !missingDownloadableComponents.isEmpty && !dismissed {
+            showingComponentSetupPrompt = true
+            return
+        }
+        evaluateTorrentAssociationPromptIfNeeded()
+    }
+
+    func downloadMissingComponents() async {
+        await componentInstaller.installMissing()
+        await validateComponents()
+        if isRcloneAvailable {
+            await refreshRemotes()
+            finishInitialSelection()
+        }
+        if showingComponentSetupPrompt && missingDownloadableComponents.isEmpty {
+            showingComponentSetupPrompt = false
+            scheduleTorrentAssociationPromptIfNeeded()
+        }
+    }
+
+    func dismissComponentSetupPrompt(dontAskAgain: Bool) {
+        if dontAskAgain {
+            UserDefaults.standard.set(true, forKey: Self.componentSetupPromptDismissedKey)
+        }
+        showingComponentSetupPrompt = false
+        scheduleTorrentAssociationPromptIfNeeded()
+    }
+
+    func scheduleTorrentAssociationPromptIfNeeded() {
+        guard !hasEvaluatedTorrentPrompt else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            self.evaluateTorrentAssociationPromptIfNeeded()
+        }
+    }
+
+    private func evaluateTorrentAssociationPromptIfNeeded() {
+        guard !hasEvaluatedTorrentPrompt else { return }
+        hasEvaluatedTorrentPrompt = true
+        guard !TorrentAssociationManager.shared.isDefaultTorrentHandler(),
+              !TorrentAssociationManager.shared.isPromptDismissed else {
+            return
+        }
+        showingTorrentAssociationPrompt = true
+    }
+
+    func dismissTorrentAssociationPrompt(dontAskAgain: Bool) {
+        if dontAskAgain {
+            TorrentAssociationManager.shared.isPromptDismissed = true
+        }
+        showingTorrentAssociationPrompt = false
     }
 
     // MARK: - Components (DependencyManager)

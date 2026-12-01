@@ -5,7 +5,7 @@
  */
 
 import { api } from '../api/tauri';
-import type { P2pManifest } from '../types/ipc';
+import type { P2pManifest, P2pResumeCheckpoint } from '../types/ipc';
 import {
   DATA_CHANNEL_LABEL,
   DEFAULT_SIGNALING_ORIGIN,
@@ -18,6 +18,7 @@ import {
   INNER_REQUEST_RANGE,
   INNER_TRANSFER_COMPLETE_ACK,
   MODE_INITIAL,
+  MODE_RESUME,
   MSG_HELLO_RECEIVER,
   MSG_HELLO_SENDER,
   SessionCipher,
@@ -36,6 +37,7 @@ import {
   encodeJsonInner,
   extractDtlsFingerprint,
   generateEphemeralKeyPair,
+  hexToBytes,
   randomBytes,
   validateManifest,
   validateStunOnlyIceServers,
@@ -52,6 +54,8 @@ const RECEIVER_CREDIT_WINDOW = 4 * 1024 * 1024; // 4 MiB credit window
 const RECEIVER_CREDIT_GRANT_THRESHOLD = 1024 * 1024; // Grant every 1 MiB flushed
 const CONNECT_TIMEOUT_MS = 30_000;
 const PROGRESS_INTERVAL_MS = 150;
+const CHECKPOINT_SAVE_INTERVAL_MS = 5_000;
+const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 
 export type P2pSessionStatus =
   | 'idle'
@@ -79,6 +83,7 @@ export interface P2pSessionSnapshot {
   error: string | null;
   publishedPath: string | null;
   jobId: string | null;
+  isResuming?: boolean;
 }
 
 type SnapshotListener = (snapshot: P2pSessionSnapshot) => void;
@@ -138,6 +143,8 @@ export class P2pSenderSession {
   private secretBytes: Uint8Array | null = null;
   private resumeTokenBytes: Uint8Array | null = null;
   private activePeerId: string | null = null;
+  private currentMode: number = MODE_INITIAL;
+  private claimed = false;
 
   private signaling: SignalingClient | null = null;
   private pc: RTCPeerConnection | null = null;
@@ -219,9 +226,10 @@ export class P2pSenderSession {
           onAuthOk: ({ iceServers }) => {
             this.iceServers = validateStunOnlyIceServers(iceServers);
           },
-          onPeerJoined: ({ peerId }) => {
+          onPeerJoined: ({ mode, peerId }) => {
             if (isTerminal(this.snapshot.status)) return;
             this.activePeerId = peerId ?? null;
+            this.currentMode = mode === 'resume' ? MODE_RESUME : MODE_INITIAL;
             void this.beginPeerConnection();
           },
           onAnswer: (sdp) => {
@@ -233,12 +241,19 @@ export class P2pSenderSession {
           onPeerDisconnected: () => {
             if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
               this.resetPeerConnectionOnly();
-              this.emit({ status: 'waiting', error: null });
+              this.emit({ status: 'waiting', speedBytesPerSec: null, error: null });
             }
           },
-          onBye: () => {
+          onBye: (reason) => {
             if (!isTerminal(this.snapshot.status)) {
-              void this.fail('Peer disconnected');
+              if (reason === 'RECEIVER_CANCELLED') {
+                void this.fail('Receiver cancelled the transfer');
+              } else if (this.claimed && this.signaling) {
+                this.resetPeerConnectionOnly();
+                this.emit({ status: 'waiting', speedBytesPerSec: null, error: null });
+              } else {
+                void this.fail('Peer disconnected');
+              }
             }
           },
           onSessionTerminal: (ev) => {
@@ -283,7 +298,12 @@ export class P2pSenderSession {
       pc.oniceconnectionstatechange = () => {
         if (this.pc !== pc || isTerminal(this.snapshot.status)) return;
         if (pc.iceConnectionState === 'failed') {
-          void this.fail('Direct P2P connection failed (strict NAT or firewall). Files are never relayed.');
+          if (this.claimed && this.signaling) {
+            this.resetPeerConnectionOnly();
+            this.emit({ status: 'waiting', speedBytesPerSec: null, error: null });
+          } else {
+            void this.fail('Direct P2P connection failed (strict NAT or firewall). Files are never relayed.');
+          }
         }
       };
 
@@ -314,7 +334,12 @@ export class P2pSenderSession {
 
       dc.onclose = () => {
         if (this.dc !== dc || isTerminal(this.snapshot.status)) return;
-        void this.fail('DataChannel closed before transfer completed');
+        if (this.claimed && this.signaling && this.phase !== 'done') {
+          this.resetPeerConnectionOnly();
+          this.emit({ status: 'waiting', speedBytesPerSec: null, error: null });
+        } else {
+          void this.fail('DataChannel closed before transfer completed');
+        }
       };
 
       dc.onerror = () => {
@@ -370,7 +395,7 @@ export class P2pSenderSession {
       this.nonceS = randomBytes(32);
       const hello = encodeHello({
         type: MSG_HELLO_SENDER,
-        mode: MODE_INITIAL,
+        mode: this.currentMode,
         publicKeyBytes: this.ephemeral.publicKeyBytes,
         nonce: this.nonceS,
       });
@@ -409,15 +434,15 @@ export class P2pSenderSession {
 
     if (this.phase === 'wait_hello') {
       const hello = decodeHello(bytes, MSG_HELLO_RECEIVER);
-      if (hello.mode !== MODE_INITIAL) {
-        throw new Error('Unsupported handshake mode');
+      if (hello.mode !== this.currentMode) {
+        throw new Error('Unsupported or mismatched handshake mode');
       }
       if (!this.sessionIdBytes || !this.secretBytes || !this.localFp || !this.remoteFp || !this.ephemeral || !this.nonceS) {
         throw new Error('Handshake state not initialized');
       }
       this.transcriptHash = await computeTranscriptHash({
         sessionIdBytes: this.sessionIdBytes,
-        mode: MODE_INITIAL,
+        mode: this.currentMode,
         fpSender: this.localFp,
         fpReceiver: this.remoteFp,
         pubSender: this.ephemeral.publicKeyBytes,
@@ -426,9 +451,10 @@ export class P2pSenderSession {
         nonceReceiver: hello.nonce,
       });
       const derived = await deriveHandshakeKeys({
-        mode: MODE_INITIAL,
+        mode: this.currentMode,
         sessionIdBytes: this.sessionIdBytes,
         secretBytes: this.secretBytes,
+        resumeTokenBytes: this.currentMode === MODE_RESUME ? this.resumeTokenBytes : null,
         localPrivateKey: this.ephemeral.privateKey,
         remotePublicKeyBytes: hello.publicKeyBytes,
         transcriptHash: this.transcriptHash,
@@ -458,18 +484,19 @@ export class P2pSenderSession {
         return;
       }
 
-      if (this.signaling && this.activePeerId) {
+      if (this.currentMode === MODE_INITIAL && !this.claimed && this.signaling && this.activePeerId) {
         const resumeAuthKey = await deriveResumeAuthKey(this.resumeTokenBytes);
         const resumeAuthKeyHex = bytesToHex(resumeAuthKey);
         zeroize(resumeAuthKey);
         await this.signaling.claim(resumeAuthKeyHex, this.activePeerId);
+        this.claimed = true;
       }
 
       const authSender = await computeAuthMessage(authKey, this.transcriptHash, 'sender');
       if (!this.dc || this.dc.readyState !== 'open') return;
       this.dc.send(authSender);
 
-      const wireManifest = {
+      const wireManifest: Record<string, unknown> = {
         version: 1,
         shareName: this.manifest.rootName,
         totalSize: this.manifest.totalBytes,
@@ -479,13 +506,17 @@ export class P2pSenderSession {
           relPath: f.relativePath,
           size: f.sizeBytes,
         })),
-        resumeToken: bytesToHex(this.resumeTokenBytes),
       };
+      if (this.currentMode === MODE_INITIAL) {
+        wireManifest.resumeToken = bytesToHex(this.resumeTokenBytes);
+      }
       await this.sendEncrypted(encodeJsonInner(INNER_MANIFEST, wireManifest));
-      this.signaling?.sendTransferStarted();
+      if (this.currentMode === MODE_INITIAL) {
+        this.signaling?.sendTransferStarted();
+      }
       this.phase = 'ready';
       this.transferStartMs = performance.now();
-      this.emit({ status: 'transferring' });
+      this.emit({ status: 'transferring', isResuming: this.currentMode === MODE_RESUME });
       return;
     }
 
@@ -528,6 +559,7 @@ export class P2pSenderSession {
         fileId: number;
         offset: number;
         creditBytes: number;
+        tailHash?: string | null;
       }>(pt, INNER_REQUEST_RANGE);
       await this.handleRequestRange(req);
       return;
@@ -555,6 +587,7 @@ export class P2pSenderSession {
     fileId: number;
     offset: number;
     creditBytes: number;
+    tailHash?: string | null;
   }): Promise<void> {
     if (!this.manifest || !this.sendId) throw new Error('Missing send manifest');
     const file = this.manifest.files.find((f) => f.id === req.fileId);
@@ -571,11 +604,29 @@ export class P2pSenderSession {
       return;
     }
 
+    let acceptedOffset = 0;
+    if (req.offset > 0) {
+      const expectedTailHash = typeof req.tailHash === 'string' ? req.tailHash.trim() : '';
+      if (expectedTailHash.length > 0) {
+        try {
+          const matches = await api.p2pVerifySenderTailHash(
+            this.sendId,
+            file.id,
+            req.offset,
+            expectedTailHash,
+          );
+          acceptedOffset = matches ? req.offset : 0;
+        } catch {
+          acceptedOffset = 0;
+        }
+      }
+    }
+
     await this.sendEncrypted(
       encodeJsonInner(INNER_RANGE_ACK, {
         fileId: file.id,
         ok: true,
-        acceptedOffset: req.offset,
+        acceptedOffset,
         chunkSize: SENDER_CHUNK_SIZE,
       }),
     );
@@ -583,11 +634,11 @@ export class P2pSenderSession {
     this.phase = 'streaming';
     this.availableCredit = req.creditBytes;
     this.streamingAbort = false;
-    this.bytesSentByFile.set(file.id, req.offset);
+    this.bytesSentByFile.set(file.id, acceptedOffset);
     this.emit({ currentFile: file.relativePath });
 
     // Stream asynchronously so dc.onmessage continues receiving CREDIT_UPDATE / ERROR_ABORT
-    void this.streamFile(file.id, file.sizeBytes, req.offset).catch((err) => {
+    void this.streamFile(file.id, file.sizeBytes, acceptedOffset).catch((err) => {
       if (!isTerminal(this.snapshot.status)) {
         void this.abortAndFail('STREAM_ERROR', err instanceof Error ? err.message : String(err));
       }
@@ -797,9 +848,14 @@ export class P2pReceiverSession {
   };
 
   private destinationDir = '';
+  private sessionId: string | null = null;
   private sessionIdBytes: Uint8Array | null = null;
   private secretBytes: Uint8Array | null = null;
   private resumeTokenBytes: Uint8Array | null = null;
+  private resumeTokenHex: string | null = null;
+  private resumeAuthKeyHex: string | null = null;
+  private currentMode: number = MODE_INITIAL;
+  private resumeCheckpoint: P2pResumeCheckpoint | null = null;
 
   private signaling: SignalingClient | null = null;
   private pc: RTCPeerConnection | null = null;
@@ -818,7 +874,10 @@ export class P2pReceiverSession {
 
   private manifest: ValidatedWireManifest | null = null;
   private receiveId: string | null = null;
+  private completedFileIds = new Set<number>();
   private currentFileIndex = 0;
+  private currentFileId: number | null = null;
+  private requestedOffset = 0;
   private expectedFileOffset = 0;
   private totalReceivedBytes = 0;
   private outstandingCredit = 0;
@@ -826,6 +885,7 @@ export class P2pReceiverSession {
   private verifiedFiles: Array<{ fileId: number; size: number; sha256: string }> = [];
   private transferStartMs = 0;
   private lastProgressMs = 0;
+  private lastCheckpointSaveMs = 0;
   private dcQueue: Promise<void> = Promise.resolve();
   private sendQueue: Promise<void> = Promise.resolve();
 
@@ -842,10 +902,30 @@ export class P2pReceiverSession {
     this.onUpdate(this.getSnapshot());
   }
 
+  private manifestsMatch(saved: P2pManifest, wire: ValidatedWireManifest): boolean {
+    if (
+      saved.rootName !== wire.shareName ||
+      saved.isDirectory !== wire.isMultiFile ||
+      saved.totalBytes !== wire.totalSize ||
+      saved.files.length !== wire.files.length
+    ) {
+      return false;
+    }
+    for (let i = 0; i < saved.files.length; i += 1) {
+      const a = saved.files[i];
+      const b = wire.files[i];
+      if (a.id !== b.id || a.relativePath !== b.relPath || a.sizeBytes !== b.size) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   async start(
     link: { sessionId: string; secret: string; signalingOrigin?: string },
     destinationDir: string,
   ): Promise<void> {
+    this.sessionId = link.sessionId;
     this.destinationDir = destinationDir;
     this.emit({
       status: 'connecting',
@@ -853,6 +933,7 @@ export class P2pReceiverSession {
       error: null,
       bytesTransferred: 0,
       speedBytesPerSec: null,
+      isResuming: false,
     });
 
     try {
@@ -862,13 +943,49 @@ export class P2pReceiverSession {
         throw new Error('Invalid P2P share link credentials');
       }
 
+      let checkpoint: P2pResumeCheckpoint | null = null;
+      try {
+        checkpoint = await api.p2pLoadResumeState(link.sessionId);
+      } catch {
+        checkpoint = null;
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (
+        checkpoint &&
+        checkpoint.expiresAtUnix > nowSec &&
+        HEX_64_RE.test(checkpoint.resumeTokenHex) &&
+        HEX_64_RE.test(checkpoint.resumeAuthKeyHex)
+      ) {
+        this.resumeCheckpoint = checkpoint;
+        this.currentMode = MODE_RESUME;
+        this.resumeTokenHex = checkpoint.resumeTokenHex.toLowerCase();
+        this.resumeAuthKeyHex = checkpoint.resumeAuthKeyHex.toLowerCase();
+        this.resumeTokenBytes = hexToBytes(this.resumeTokenHex);
+        this.completedFileIds = new Set(checkpoint.completedFileIds);
+        if (checkpoint.destinationDir) {
+          this.destinationDir = checkpoint.destinationDir;
+        }
+        this.emit({
+          isResuming: true,
+          shareName: checkpoint.manifest.rootName,
+          fileCount: checkpoint.manifest.files.length,
+          totalBytes: checkpoint.manifest.totalBytes,
+        });
+      } else {
+        this.resumeCheckpoint = null;
+        this.currentMode = MODE_INITIAL;
+        this.completedFileIds.clear();
+      }
+
       const origin = link.signalingOrigin || DEFAULT_SIGNALING_ORIGIN;
       this.signaling = new SignalingClient(
         {
           role: 'receiver',
           origin,
           sessionId: link.sessionId,
-          mode: 'initial',
+          mode: this.currentMode === MODE_RESUME ? 'resume' : 'initial',
+          resumeTokenBytes: this.currentMode === MODE_RESUME ? this.resumeTokenBytes : null,
         },
         {
           onAuthOk: ({ iceServers }) => {
@@ -883,27 +1000,27 @@ export class P2pReceiverSession {
           },
           onBye: () => {
             if (!isTerminal(this.snapshot.status)) {
-              void this.fail('Sender closed the session');
+              void this.fail('Sender closed the session', true);
             }
           },
           onPeerDisconnected: () => {
             if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
-              void this.fail('Sender disconnected before connection was established');
+              void this.fail('Sender disconnected before connection was established', true);
             }
           },
           onSessionTerminal: (ev) => {
             if (!isTerminal(this.snapshot.status)) {
-              void this.fail(`Session unavailable (${ev})`);
+              void this.fail(`Session unavailable (${ev})`, false);
             }
           },
           onError: (_code, message) => {
             if (!isTerminal(this.snapshot.status)) {
-              void this.fail(message);
+              void this.fail(message, false);
             }
           },
           onClose: () => {
             if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
-              void this.fail('Signaling connection closed');
+              void this.fail('Signaling connection closed', true);
             }
           },
         },
@@ -911,7 +1028,7 @@ export class P2pReceiverSession {
 
       this.signaling.connect();
     } catch (err) {
-      await this.fail(err instanceof Error ? err.message : String(err));
+      await this.fail(err instanceof Error ? err.message : String(err), false);
     }
   }
 
@@ -941,14 +1058,17 @@ export class P2pReceiverSession {
     pc.oniceconnectionstatechange = () => {
       if (this.pc !== pc || isTerminal(this.snapshot.status)) return;
       if (pc.iceConnectionState === 'failed') {
-        void this.fail('Direct P2P connection failed (strict NAT or firewall). Files are never relayed.');
+        void this.fail(
+          'Direct P2P connection failed (strict NAT or firewall). Files are never relayed.',
+          true,
+        );
       }
     };
 
     this.connectTimer = setTimeout(() => {
       this.connectTimer = null;
       if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
-        void this.fail('Timed out establishing direct P2P connection');
+        void this.fail('Timed out establishing direct P2P connection', true);
       }
     }, CONNECT_TIMEOUT_MS);
   }
@@ -1001,12 +1121,12 @@ export class P2pReceiverSession {
 
     channel.onclose = () => {
       if (this.dc !== channel || isTerminal(this.snapshot.status)) return;
-      void this.fail('DataChannel closed before download completed');
+      void this.fail('DataChannel closed before download completed', true);
     };
 
     channel.onerror = () => {
       if (this.dc !== channel || isTerminal(this.snapshot.status)) return;
-      void this.fail('WebRTC DataChannel error');
+      void this.fail('WebRTC DataChannel error', true);
     };
 
     if (channel.readyState === 'open') {
@@ -1032,13 +1152,13 @@ export class P2pReceiverSession {
       this.nonceR = randomBytes(32);
       const hello = encodeHello({
         type: MSG_HELLO_RECEIVER,
-        mode: MODE_INITIAL,
+        mode: this.currentMode,
         publicKeyBytes: this.ephemeral.publicKeyBytes,
         nonce: this.nonceR,
       });
       this.dc.send(hello);
     } catch (err) {
-      await this.fail(err instanceof Error ? err.message : String(err));
+      await this.fail(err instanceof Error ? err.message : String(err), false);
     }
   }
 
@@ -1071,7 +1191,7 @@ export class P2pReceiverSession {
 
     if (this.phase === 'wait_hello') {
       const hello = decodeHello(bytes, MSG_HELLO_SENDER);
-      if (hello.mode !== MODE_INITIAL) {
+      if (hello.mode !== this.currentMode) {
         throw new Error('Sender handshake mode mismatch');
       }
       if (!this.sessionIdBytes || !this.secretBytes || !this.localFp || !this.remoteFp || !this.ephemeral || !this.nonceR) {
@@ -1079,7 +1199,7 @@ export class P2pReceiverSession {
       }
       this.transcriptHash = await computeTranscriptHash({
         sessionIdBytes: this.sessionIdBytes,
-        mode: MODE_INITIAL,
+        mode: this.currentMode,
         fpSender: this.remoteFp,
         fpReceiver: this.localFp,
         pubSender: hello.publicKeyBytes,
@@ -1088,9 +1208,10 @@ export class P2pReceiverSession {
         nonceReceiver: this.nonceR,
       });
       const derived = await deriveHandshakeKeys({
-        mode: MODE_INITIAL,
+        mode: this.currentMode,
         sessionIdBytes: this.sessionIdBytes,
         secretBytes: this.secretBytes,
+        resumeTokenBytes: this.currentMode === MODE_RESUME ? this.resumeTokenBytes : null,
         localPrivateKey: this.ephemeral.privateKey,
         remotePublicKeyBytes: hello.publicKeyBytes,
         transcriptHash: this.transcriptHash,
@@ -1116,7 +1237,7 @@ export class P2pReceiverSession {
       const ok = await verifyAuthMessage(this.authKey, this.transcriptHash, 'sender', bytes);
       this.authKey = null;
       if (!ok) {
-        await this.fail('Sender authentication failed (check link integrity)');
+        await this.fail('Sender authentication failed (check link integrity)', false);
         return;
       }
       this.phase = 'wait_manifest';
@@ -1136,7 +1257,7 @@ export class P2pReceiverSession {
       } catch {
         // ignore
       }
-      await this.fail(reason);
+      await this.fail(reason, false);
       return;
     }
 
@@ -1145,9 +1266,77 @@ export class P2pReceiverSession {
         throw new Error('Expected MANIFEST');
       }
       const rawManifest = decodeJsonInner(pt, INNER_MANIFEST);
-      const validated = validateManifest(rawManifest, MODE_INITIAL);
+      const validated = validateManifest(rawManifest, this.currentMode);
       this.manifest = validated;
+
+      if (this.currentMode === MODE_RESUME) {
+        if (!this.resumeCheckpoint || !this.sessionId) {
+          throw new Error('Missing local resume checkpoint');
+        }
+        if (!this.manifestsMatch(this.resumeCheckpoint.manifest, validated)) {
+          throw new Error('Sender manifest does not match saved resume checkpoint');
+        }
+        const started = await api.p2pBeginResumeReceive(this.sessionId);
+        this.receiveId = started.receiveId;
+        this.transferStartMs = performance.now();
+
+        let completedBytes = 0;
+        let firstIncomplete = -1;
+        for (let i = 0; i < validated.files.length; i += 1) {
+          const f = validated.files[i];
+          if (this.completedFileIds.has(f.id)) {
+            completedBytes += f.size;
+          } else if (firstIncomplete === -1) {
+            firstIncomplete = i;
+          }
+        }
+
+        if (firstIncomplete === -1) {
+          this.totalReceivedBytes = completedBytes;
+          this.emit({
+            status: 'transferring',
+            shareName: validated.shareName,
+            fileCount: validated.files.length,
+            bytesTransferred: completedBytes,
+            totalBytes: validated.totalSize,
+            jobId: started.jobId,
+            isResuming: true,
+          });
+          await this.finalizeAllFiles();
+          return;
+        }
+
+        this.currentFileIndex = firstIncomplete;
+        const activeFile = validated.files[firstIncomplete];
+        if (this.resumeCheckpoint.currentFileId === activeFile.id) {
+          this.expectedFileOffset = Math.max(
+            0,
+            Math.min(this.resumeCheckpoint.currentFileOffset, activeFile.size),
+          );
+        } else {
+          this.expectedFileOffset = 0;
+        }
+        this.totalReceivedBytes = completedBytes + this.expectedFileOffset;
+        this.emit({
+          status: 'transferring',
+          shareName: validated.shareName,
+          fileCount: validated.files.length,
+          bytesTransferred: this.totalReceivedBytes,
+          totalBytes: validated.totalSize,
+          jobId: started.jobId,
+          isResuming: true,
+        });
+        await this.requestCurrentFile();
+        return;
+      }
+
       this.resumeTokenBytes = validated.resumeTokenBytes;
+      if (validated.resumeTokenBytes) {
+        this.resumeTokenHex = bytesToHex(validated.resumeTokenBytes);
+        const authKeyBytes = await deriveResumeAuthKey(validated.resumeTokenBytes);
+        this.resumeAuthKeyHex = bytesToHex(authKeyBytes);
+        zeroize(authKeyBytes);
+      }
 
       const rustManifest: P2pManifest = {
         rootName: validated.shareName,
@@ -1162,6 +1351,9 @@ export class P2pReceiverSession {
 
       const started = await api.p2pBeginReceive(rustManifest, this.destinationDir);
       this.receiveId = started.receiveId;
+      this.currentFileIndex = 0;
+      this.expectedFileOffset = 0;
+      this.totalReceivedBytes = 0;
       this.transferStartMs = performance.now();
       this.emit({
         status: 'transferring',
@@ -1169,6 +1361,7 @@ export class P2pReceiverSession {
         fileCount: validated.files.length,
         totalBytes: validated.totalSize,
         jobId: started.jobId,
+        isResuming: false,
       });
 
       await this.requestCurrentFile();
@@ -1187,11 +1380,30 @@ export class P2pReceiverSession {
         chunkSize: number;
       }>(pt, INNER_RANGE_ACK);
       const file = this.manifest?.files[this.currentFileIndex];
-      if (!file || ack.fileId !== file.id || !ack.ok || ack.acceptedOffset !== 0) {
+      if (
+        !file ||
+        ack.fileId !== file.id ||
+        !ack.ok ||
+        !Number.isSafeInteger(ack.acceptedOffset) ||
+        ack.acceptedOffset < 0 ||
+        ack.acceptedOffset > this.requestedOffset ||
+        ack.acceptedOffset > file.size
+      ) {
         throw new Error(ack.reason || 'Sender rejected range request');
       }
+
+      if (ack.acceptedOffset < this.expectedFileOffset) {
+        const rolledBack = this.expectedFileOffset - ack.acceptedOffset;
+        this.totalReceivedBytes = Math.max(0, this.totalReceivedBytes - rolledBack);
+        this.expectedFileOffset = ack.acceptedOffset;
+      }
+
+      if (this.receiveId && (this.currentMode === MODE_RESUME || this.requestedOffset > 0)) {
+        await api.p2pTruncateReceiveFile(this.receiveId, file.id, ack.acceptedOffset);
+      }
+
       this.phase = 'receiving';
-      this.emit({ currentFile: file.relPath });
+      this.emit({ currentFile: file.relPath, bytesTransferred: this.totalReceivedBytes });
       return;
     }
 
@@ -1214,21 +1426,68 @@ export class P2pReceiverSession {
 
   private async requestCurrentFile(): Promise<void> {
     if (!this.manifest) return;
-    const file = this.manifest.files[this.currentFileIndex];
-    if (!file) throw new Error('Invalid file index');
+    while (
+      this.currentFileIndex < this.manifest.files.length &&
+      this.completedFileIds.has(this.manifest.files[this.currentFileIndex].id)
+    ) {
+      this.currentFileIndex += 1;
+      this.expectedFileOffset = 0;
+    }
+    if (this.currentFileIndex >= this.manifest.files.length) {
+      await this.finalizeAllFiles();
+      return;
+    }
 
+    const file = this.manifest.files[this.currentFileIndex];
+    this.currentFileId = file.id;
     this.phase = 'wait_range_ack';
-    this.expectedFileOffset = 0;
+    this.requestedOffset = this.expectedFileOffset;
     this.outstandingCredit = RECEIVER_CREDIT_WINDOW;
     this.ungrantedFlushedBytes = 0;
 
-    await this.sendEncrypted(
-      encodeJsonInner(INNER_REQUEST_RANGE, {
-        fileId: file.id,
-        offset: 0,
-        creditBytes: RECEIVER_CREDIT_WINDOW,
-      }),
-    );
+    let tailHash: string | null = null;
+    if (this.requestedOffset > 0 && this.receiveId) {
+      try {
+        tailHash = await api.p2pTailHash(this.receiveId, file.id, this.requestedOffset);
+      } catch {
+        tailHash = null;
+      }
+      if (!tailHash) {
+        this.totalReceivedBytes = Math.max(0, this.totalReceivedBytes - this.requestedOffset);
+        this.requestedOffset = 0;
+        this.expectedFileOffset = 0;
+      }
+    }
+
+    const reqPayload: Record<string, unknown> = {
+      fileId: file.id,
+      offset: this.requestedOffset,
+      creditBytes: RECEIVER_CREDIT_WINDOW,
+    };
+    if (tailHash) {
+      reqPayload.tailHash = tailHash;
+    }
+
+    await this.sendEncrypted(encodeJsonInner(INNER_REQUEST_RANGE, reqPayload));
+  }
+
+  private saveInFlightCheckpoint(): void {
+    if (
+      !this.resumeCheckpoint ||
+      !this.sessionId ||
+      !this.resumeTokenHex ||
+      !this.resumeAuthKeyHex
+    ) {
+      return;
+    }
+    const updated: P2pResumeCheckpoint = {
+      ...this.resumeCheckpoint,
+      completedFileIds: Array.from(this.completedFileIds),
+      currentFileId: this.currentFileId,
+      currentFileOffset: this.expectedFileOffset,
+    };
+    this.resumeCheckpoint = updated;
+    void api.p2pSaveResumeState(updated).catch(() => {});
   }
 
   private async handleChunk(pt: Uint8Array): Promise<void> {
@@ -1262,6 +1521,11 @@ export class P2pReceiverSession {
       void api.p2pUpdateReceiveProgress(this.receiveId, this.totalReceivedBytes, speed).catch(() => {});
     }
 
+    if (now - this.lastCheckpointSaveMs >= CHECKPOINT_SAVE_INTERVAL_MS) {
+      this.lastCheckpointSaveMs = now;
+      this.saveInFlightCheckpoint();
+    }
+
     if (this.ungrantedFlushedBytes >= RECEIVER_CREDIT_GRANT_THRESHOLD && this.expectedFileOffset < file.size) {
       const grantBytes = this.ungrantedFlushedBytes;
       this.ungrantedFlushedBytes = 0;
@@ -1285,10 +1549,13 @@ export class P2pReceiverSession {
 
     this.emit({ status: 'verifying' });
     await api.p2pFinishFile(this.receiveId, file.id, payload.sha256);
+    this.completedFileIds.add(file.id);
     this.verifiedFiles.push({ fileId: file.id, size: file.size, sha256: payload.sha256.toLowerCase() });
 
     this.currentFileIndex += 1;
     this.expectedFileOffset = 0;
+    this.currentFileId = this.manifest.files[this.currentFileIndex]?.id ?? null;
+    this.saveInFlightCheckpoint();
 
     if (this.currentFileIndex < this.manifest.files.length) {
       this.emit({ status: 'transferring' });
@@ -1296,8 +1563,16 @@ export class P2pReceiverSession {
       return;
     }
 
+    await this.finalizeAllFiles();
+  }
+
+  private async finalizeAllFiles(): Promise<void> {
+    if (!this.manifest || !this.receiveId) return;
     const publishedPath = await api.p2pFinalizeReceive(this.receiveId);
     this.receiveId = null;
+    if (this.sessionId) {
+      await api.p2pClearResumeState(this.sessionId).catch(() => {});
+    }
 
     await this.sendEncrypted(
       encodeJsonInner(INNER_TRANSFER_COMPLETE_ACK, {
@@ -1379,17 +1654,41 @@ export class P2pReceiverSession {
         // ignore
       }
     }
-    await this.fail(message);
+    await this.fail(message, false);
   }
 
-  private async fail(message: string): Promise<void> {
+  private async fail(message: string, preserveForResume = false): Promise<void> {
     if (isTerminal(this.snapshot.status)) return;
     this.emit({ status: 'failed', error: message, speedBytesPerSec: null });
     this.closeTransportOnly();
     if (this.receiveId) {
       const rid = this.receiveId;
       this.receiveId = null;
+      if (
+        preserveForResume &&
+        this.sessionId &&
+        this.resumeTokenHex &&
+        this.resumeAuthKeyHex
+      ) {
+        try {
+          await api.p2pPauseReceiveForResume({
+            receiveId: rid,
+            sessionId: this.sessionId,
+            resumeTokenHex: this.resumeTokenHex,
+            resumeAuthKeyHex: this.resumeAuthKeyHex,
+            completedFileIds: Array.from(this.completedFileIds),
+            currentFileId: this.currentFileId,
+            currentFileOffset: this.expectedFileOffset,
+          });
+          return;
+        } catch {
+          // Fall back to aborting receive if checkpoint pause fails
+        }
+      }
       await api.p2pAbortReceive(rid, message).catch(() => {});
+      if (!preserveForResume && this.sessionId) {
+        await api.p2pClearResumeState(this.sessionId).catch(() => {});
+      }
     }
   }
 
@@ -1411,6 +1710,9 @@ export class P2pReceiverSession {
       const rid = this.receiveId;
       this.receiveId = null;
       await api.p2pAbortReceive(rid, 'Cancelled by user').catch(() => {});
+    }
+    if (this.sessionId) {
+      await api.p2pClearResumeState(this.sessionId).catch(() => {});
     }
   }
 }

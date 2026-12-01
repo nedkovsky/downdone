@@ -5,7 +5,7 @@ import { AppFooter } from '../components/AppFooter';
 import { ProviderIcon } from '../components/ProviderIcon';
 import { PrivacyNotice } from '../components/PrivacyNotice';
 import { api } from '../api/tauri';
-import { createTranslator, resolveLanguage } from '../i18n/translations';
+import { SUPPORTED_LANGUAGES, createTranslator, resolveLanguage } from '../i18n/translations';
 import { formatBytes } from '../utils/format';
 import { isComponentUsable } from '../types/ipc';
 import type {
@@ -15,7 +15,9 @@ import type {
   ComponentDownloadProgressDto,
   ComponentStatusDto,
   LanSnapshot,
+  TorrentAssociationStatusDto,
   TorrentSettings,
+  YtdlpUpdateInfoDto,
 } from '../types/ipc';
 
 const MEDIA_COOKIE_FAMILIES: ReadonlyArray<{ id: string; label: string }> = [
@@ -76,6 +78,10 @@ export function SettingsView({
   const [savingDeviceName, setSavingDeviceName] = useState(false);
   const [cookieFamilies, setCookieFamilies] = useState<string[]>([]);
   const [clearingCache, setClearingCache] = useState(false);
+  const [torrentAssoc, setTorrentAssoc] = useState<TorrentAssociationStatusDto | null>(null);
+  const [registeringAssoc, setRegisteringAssoc] = useState(false);
+  const [checkingYtdlp, setCheckingYtdlp] = useState(false);
+  const [ytdlpUpdateInfo, setYtdlpUpdateInfo] = useState<YtdlpUpdateInfoDto | null>(null);
 
   useEffect(() => {
     setDeviceNameInput(settings.lanDeviceName ?? lan?.deviceName ?? '');
@@ -87,6 +93,12 @@ export function SettingsView({
       .listMediaCookieFamilies()
       .then((list) => {
         if (active) setCookieFamilies(list);
+      })
+      .catch(() => {});
+    void api
+      .getTorrentAssociationStatus()
+      .then((status) => {
+        if (active) setTorrentAssoc(status);
       })
       .catch(() => {});
     return () => {
@@ -155,6 +167,45 @@ export function SettingsView({
     }
   };
 
+  const handleRegisterTorrentAssoc = async () => {
+    setRegisteringAssoc(true);
+    try {
+      const updated = await api.registerTorrentAssociation();
+      setTorrentAssoc(updated);
+      onToast(
+        updated.isDefault ? t('torrentAssocIsDefault') : t('torrentAssocRegisteredHint'),
+      );
+    } catch (e) {
+      onLanError(e);
+    } finally {
+      setRegisteringAssoc(false);
+    }
+  };
+
+  const handleCheckYtdlpUpdate = async () => {
+    setCheckingYtdlp(true);
+    try {
+      const info = await api.checkYtdlpUpdate();
+      setYtdlpUpdateInfo(info);
+      if (!info.updateAvailable) {
+        onToast(
+          t('ytdlpUpToDate', {
+            version: info.installedVersion || info.latestVersion,
+          }),
+        );
+      }
+    } catch (e) {
+      onLanError(e);
+    } finally {
+      setCheckingYtdlp(false);
+    }
+  };
+
+  const handleInstallYtdlpUpdate = async () => {
+    await downloadComponents(() => api.downloadComponent('yt-dlp'));
+    setYtdlpUpdateInfo(null);
+  };
+
   const ts = settings.torrentSettings;
 
   return (
@@ -183,9 +234,12 @@ export function SettingsView({
               value={settings.language}
               onChange={(e) => patch({ language: e.target.value as AppSettings['language'] })}
             >
-              <option value="system">{text('System', 'Системный')}</option>
-              <option value="en">English</option>
-              <option value="ru">Русский</option>
+              <option value="system">{t('systemLanguage')}</option>
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.nativeName}
+                </option>
+              ))}
             </select>
           </label>
         </section>
@@ -427,6 +481,24 @@ export function SettingsView({
             />{' '}
             {t('enableIpv6Dht')}
           </label>
+
+          {torrentAssoc?.supported && (
+            <div className="settings-row toolbar" style={{ marginTop: 12 }}>
+              <strong>{t('torrentAssocDefaultLabel')}</strong>
+              <span className={`badge ${torrentAssoc.isDefault ? 'green-badge' : ''}`}>
+                {torrentAssoc.isDefault ? t('torrentAssocIsDefault') : t('torrentAssocNotDefault')}
+              </span>
+              <div style={{ marginLeft: 'auto' }}>
+                <button
+                  className={torrentAssoc.isDefault ? '' : 'primary'}
+                  disabled={registeringAssoc}
+                  onClick={() => void handleRegisterTorrentAssoc()}
+                >
+                  {t('torrentAssocSetDefault')}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Media Cookies section */}
@@ -602,7 +674,39 @@ export function SettingsView({
                     {text('Reset to bundled', 'Вернуть встроенный')}
                   </button>
                 )}
+                {c.id === 'yt-dlp' && (
+                  <button
+                    disabled={checkingYtdlp || componentDownloading}
+                    onClick={() => void handleCheckYtdlpUpdate()}
+                  >
+                    {checkingYtdlp ? t('checking') : t('checkYtdlpUpdate')}
+                  </button>
+                )}
               </div>
+              {c.id === 'yt-dlp' && ytdlpUpdateInfo && (
+                <div className="toolbar" style={{ marginTop: 8, marginBottom: 0 }}>
+                  {ytdlpUpdateInfo.updateAvailable ? (
+                    <>
+                      <span className="badge accent">
+                        {t('ytdlpUpdateAvailable', { version: ytdlpUpdateInfo.latestVersion })}
+                      </span>
+                      <button
+                        className="primary"
+                        disabled={componentDownloading}
+                        onClick={() => void handleInstallYtdlpUpdate()}
+                      >
+                        {t('installYtdlpUpdate')}
+                      </button>
+                    </>
+                  ) : (
+                    <span className="badge green-badge">
+                      {t('ytdlpUpToDate', {
+                        version: ytdlpUpdateInfo.installedVersion || ytdlpUpdateInfo.latestVersion,
+                      })}
+                    </span>
+                  )}
+                </div>
+              )}
             </details>
           ))}
         </section>

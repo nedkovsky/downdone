@@ -34,7 +34,7 @@ extension AppThemePreference {
     }
 }
 
-/// Палитра Bento v5: чёрная подложка в тёмной теме, тёмно-серая в светлой + контрастные карточки.
+/// Палитра Bento v5: чёрная подложка в тёмной теме, светло-серая (#D8D8D8) в светлой + контрастные карточки.
 struct BentoPalette {
     let colorScheme: ColorScheme
 
@@ -45,13 +45,13 @@ struct BentoPalette {
     var canvas: Color {
         colorScheme == .dark
             ? .black
-            : Color(red: 0x28 / 255, green: 0x28 / 255, blue: 0x2A / 255)
+            : Color(red: 0xD8 / 255, green: 0xD8 / 255, blue: 0xD8 / 255)
     }
 
     var canvasNSColor: NSColor {
         colorScheme == .dark
             ? .black
-            : NSColor(srgbRed: 0x28 / 255, green: 0x28 / 255, blue: 0x2A / 255, alpha: 1)
+            : NSColor(srgbRed: 0xD8 / 255, green: 0xD8 / 255, blue: 0xD8 / 255, alpha: 1)
     }
 
     var card: Color {
@@ -91,11 +91,11 @@ struct BentoPalette {
     }
 
     var headerText: Color {
-        colorScheme == .dark ? Color(white: 0.67) : Color(white: 0.78)
+        colorScheme == .dark ? Color(white: 0.67) : Color(white: 0.25)
     }
 
     var headerHover: Color {
-        colorScheme == .dark ? Color(white: 0.14) : Color.white.opacity(0.11)
+        colorScheme == .dark ? Color(white: 0.14) : Color.black.opacity(0.08)
     }
 
     var green: Color {

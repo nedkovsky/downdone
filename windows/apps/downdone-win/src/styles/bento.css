@@ -8,6 +8,7 @@
   --ink: #F5F5F5;
   --muted: #A1A1A6;
   --header-text: #ABABAB;
+  --header-ink: #ABABAB;
   --header-hover: #242424;
   --green: #42A66D;
   --orange: #FF9637;
@@ -25,15 +26,16 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --canvas: #28282A;
+  --canvas: #D8D8D8;
   --card: #FFFFFF;
   --soft: #F0F0F0;
   --soft-hover: #E5E5E7;
-  --line: #E9E9E9;
+  --line: #E5E5E7;
   --ink: #171717;
-  --muted: #777777;
-  --header-text: #C7C7C7;
-  --header-hover: rgba(255, 255, 255, .11);
+  --muted: #666666;
+  --header-text: #3A3A3C;
+  --header-ink: #171717;
+  --header-hover: rgba(0, 0, 0, .08);
 }
 
 * { box-sizing: border-box; }
@@ -67,7 +69,7 @@ button.danger { background: var(--red) !important; color: white; }
 }
 .header-side { display: flex; align-items: center; min-width: 0; }
 .header-right { justify-content: flex-end; }
-.header-title { font-weight: 600; }
+.header-title { font-weight: 600; color: var(--header-ink); }
 .header-button {
   display: inline-flex;
   gap: 4px;
@@ -77,8 +79,9 @@ button.danger { background: var(--red) !important; color: white; }
   background: transparent;
   color: var(--header-text);
 }
-.header-button:hover { background: var(--header-hover); }
+.header-button:hover { background: var(--header-hover); color: var(--header-ink); }
 .header-button.no-sleep-active { color: var(--orange); background: rgba(255, 150, 55, .15); }
+[data-theme="light"] .header-button.no-sleep-active { color: #C96A00; background: rgba(255, 150, 55, .20); }
 .icon-button { padding: 5px; }
 
 /* Bento v5 Home (matching macOS bed27e3) */

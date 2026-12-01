@@ -206,101 +206,18 @@ pub struct P2pReceiveSession {
     manifest: P2pManifest,
     files: Vec<ReceiveFileState>,
     id_to_index: HashMap<u32, usize>,
+    keep_staging_on_drop: bool,
 }
 
 impl P2pReceiveSession {
     pub fn new(dest_dir: &Path, manifest: P2pManifest) -> Result<Self, P2pError> {
-        let dest_meta = fs::symlink_metadata(dest_dir)?;
-        if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
-            return Err(P2pError::UnsafePath(
-                "destination must be an existing non-symlink directory".into(),
-            ));
-        }
-
-        // Validate root_name as a single safe component.
-        path_policy::validate_relative_path(std::slice::from_ref(&manifest.root_name))
-            .map_err(|e| P2pError::UnsafePath(e.to_string()))?;
-
-        if manifest.files.is_empty() {
-            return Err(P2pError::InvalidManifest("manifest contains no files".into()));
-        }
-        if manifest.files.len() > MAX_MANIFEST_FILES {
-            return Err(P2pError::InvalidManifest(format!(
-                "manifest exceeds maximum file count ({MAX_MANIFEST_FILES})"
-            )));
-        }
-        if !manifest.is_directory && manifest.files.len() != 1 {
-            return Err(P2pError::InvalidManifest(
-                "single-file manifest must contain exactly one file entry".into(),
-            ));
-        }
-
-        let mut id_to_index = HashMap::with_capacity(manifest.files.len());
-        let mut seen_file_keys = HashSet::new();
-        let mut seen_dir_keys = HashSet::new();
-        let mut computed_total: u64 = 0;
+        validate_destination_dir(dest_dir)?;
 
         let staging_root = dest_dir.join(format!(".downdone-p2p-{}", Uuid::new_v4()));
         let staging_files_dir = staging_root.join("files");
 
-        let mut file_states = Vec::with_capacity(manifest.files.len());
-
-        for (idx, entry) in manifest.files.iter().enumerate() {
-            if id_to_index.insert(entry.id, idx).is_some() {
-                return Err(P2pError::InvalidManifest(format!(
-                    "duplicate file id {}",
-                    entry.id
-                )));
-            }
-
-            let components: Vec<String> = entry
-                .relative_path
-                .split('/')
-                .map(str::to_string)
-                .collect();
-            let validated_rel = path_policy::validate_relative_path(&components)
-                .map_err(|e| P2pError::UnsafePath(e.to_string()))?;
-
-            // Detect case/NFC collisions and file-vs-directory prefix conflicts.
-            for depth in 1..components.len() {
-                let dir_prefix = components[..depth].join("/");
-                let dir_key = collision_key(&dir_prefix);
-                if seen_file_keys.contains(&dir_key) {
-                    return Err(P2pError::UnsafePath(format!(
-                        "path conflict between file and directory at '{dir_prefix}'"
-                    )));
-                }
-                seen_dir_keys.insert(dir_key);
-            }
-            let file_key = collision_key(&entry.relative_path);
-            if seen_dir_keys.contains(&file_key) || !seen_file_keys.insert(file_key) {
-                return Err(P2pError::UnsafePath(format!(
-                    "duplicate or colliding manifest path '{}'",
-                    entry.relative_path
-                )));
-            }
-
-            computed_total = computed_total
-                .checked_add(entry.size_bytes)
-                .ok_or_else(|| P2pError::InvalidManifest("manifest total_bytes overflow".into()))?;
-
-            let staged_path = staging_files_dir.join(&validated_rel);
-            file_states.push(ReceiveFileState {
-                entry: entry.clone(),
-                staged_path,
-                handle: None,
-                bytes_written: 0,
-                hasher: Sha256::new(),
-                verified: false,
-            });
-        }
-
-        if computed_total != manifest.total_bytes {
-            return Err(P2pError::InvalidManifest(format!(
-                "manifest total_bytes ({}) does not match sum of files ({computed_total})",
-                manifest.total_bytes
-            )));
-        }
+        let (file_states, id_to_index) =
+            validate_manifest_and_build_states(&manifest, &staging_files_dir)?;
 
         fs::create_dir(&staging_root)?;
         if let Err(e) = fs::create_dir(&staging_files_dir) {
@@ -315,6 +232,79 @@ impl P2pReceiveSession {
             manifest,
             files: file_states,
             id_to_index,
+            keep_staging_on_drop: false,
+        })
+    }
+
+    /// Reopens an existing staged P2P receive session from disk for 6-hour resume.
+    ///
+    /// Every file in `completed_file_ids` must already exist on disk inside `staging_dir/files`
+    /// with its full declared byte length and is marked verified. In-progress files should
+    /// have their offset validated via `compute_file_tail_hash` and re-aligned via
+    /// `truncate_file_to` before resuming `write_chunk`.
+    pub fn resume_existing(
+        manifest: P2pManifest,
+        destination_dir: &Path,
+        staging_dir: &Path,
+        completed_file_ids: &[u32],
+    ) -> Result<Self, P2pError> {
+        validate_destination_dir(destination_dir)?;
+
+        let staging_meta = fs::symlink_metadata(staging_dir)?;
+        if staging_meta.file_type().is_symlink() || !staging_meta.is_dir() {
+            return Err(P2pError::UnsafePath(
+                "staging directory must be an existing non-symlink directory".into(),
+            ));
+        }
+
+        let staging_files_dir = staging_dir.join("files");
+        let files_meta = fs::symlink_metadata(&staging_files_dir)?;
+        if files_meta.file_type().is_symlink() || !files_meta.is_dir() {
+            return Err(P2pError::UnsafePath(
+                "staging files directory must be an existing non-symlink directory".into(),
+            ));
+        }
+
+        let (mut file_states, id_to_index) =
+            validate_manifest_and_build_states(&manifest, &staging_files_dir)?;
+
+        for &file_id in completed_file_ids {
+            let idx = *id_to_index
+                .get(&file_id)
+                .ok_or(P2pError::UnknownFileId(file_id))?;
+            let state = &mut file_states[idx];
+            let meta = fs::symlink_metadata(&state.staged_path)?;
+            if meta.file_type().is_symlink() {
+                return Err(P2pError::SymlinkRejected(
+                    state.staged_path.display().to_string(),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(P2pError::UnsafePath(format!(
+                    "completed staged entry is not a regular file: {}",
+                    state.staged_path.display()
+                )));
+            }
+            let on_disk_len = meta.len();
+            if on_disk_len != state.entry.size_bytes {
+                return Err(P2pError::IncompleteTransfer {
+                    file_id,
+                    written: on_disk_len,
+                    expected: state.entry.size_bytes,
+                });
+            }
+            state.bytes_written = on_disk_len;
+            state.verified = true;
+        }
+
+        Ok(Self {
+            dest_dir: destination_dir.to_path_buf(),
+            staging_root: staging_dir.to_path_buf(),
+            staging_files_dir,
+            manifest,
+            files: file_states,
+            id_to_index,
+            keep_staging_on_drop: false,
         })
     }
 
@@ -322,8 +312,131 @@ impl P2pReceiveSession {
         &self.staging_root
     }
 
+    /// Returns the staged path on disk for `file_id`.
+    pub fn file_stage_path(&self, file_id: u32) -> Result<&Path, P2pError> {
+        let idx = *self
+            .id_to_index
+            .get(&file_id)
+            .ok_or(P2pError::UnknownFileId(file_id))?;
+        Ok(&self.files[idx].staged_path)
+    }
+
+    /// Controls whether the staging directory is preserved when this session is dropped
+    /// (for example, when persisting a 6-hour resume checkpoint after a disconnect).
+    pub fn keep_staging_on_drop(&mut self, keep: bool) {
+        self.keep_staging_on_drop = keep;
+    }
+
     pub fn manifest(&self) -> &P2pManifest {
         &self.manifest
+    }
+
+    /// Computes the SHA-256 tail hash of the last `min(offset, P2P_TAIL_HASH_LEN)` bytes
+    /// of the staged file for `file_id`.
+    pub fn compute_file_tail_hash(
+        &self,
+        file_id: u32,
+        offset: u64,
+    ) -> Result<Option<String>, P2pError> {
+        let idx = *self
+            .id_to_index
+            .get(&file_id)
+            .ok_or(P2pError::UnknownFileId(file_id))?;
+        let state = &self.files[idx];
+        if offset > state.entry.size_bytes {
+            return Err(P2pError::OutOfBounds(format!(
+                "tail-hash offset {offset} exceeds declared file size {}",
+                state.entry.size_bytes
+            )));
+        }
+        super::resume::compute_tail_hash(&state.staged_path, offset)
+    }
+
+    /// Truncates the staged partial file for `file_id` to `offset`, re-hashes `[0..offset)`
+    /// into its incremental SHA-256 hasher so `verify_file`/`finish_file` checks the full-file
+    /// SHA-256, and positions the file handle at `offset` ready for subsequent `write_chunk` calls.
+    pub fn truncate_file_to(&mut self, file_id: u32, offset: u64) -> Result<(), P2pError> {
+        let idx = *self
+            .id_to_index
+            .get(&file_id)
+            .ok_or(P2pError::UnknownFileId(file_id))?;
+        let state = &mut self.files[idx];
+
+        if state.verified {
+            return Err(P2pError::InvalidState(format!(
+                "file {file_id} is already finalized and verified"
+            )));
+        }
+        if offset > state.entry.size_bytes {
+            return Err(P2pError::OutOfBounds(format!(
+                "truncate offset {offset} exceeds declared file size {}",
+                state.entry.size_bytes
+            )));
+        }
+
+        if let Some(mut existing) = state.handle.take() {
+            existing.flush()?;
+        }
+
+        if offset == 0 {
+            match fs::symlink_metadata(&state.staged_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(P2pError::SymlinkRejected(
+                            state.staged_path.display().to_string(),
+                        ));
+                    }
+                    if !meta.is_file() {
+                        return Err(P2pError::UnsafePath(format!(
+                            "staged path is not a regular file: {}",
+                            state.staged_path.display()
+                        )));
+                    }
+                    fs::remove_file(&state.staged_path)?;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(P2pError::Io(err)),
+            }
+            state.bytes_written = 0;
+            state.hasher = Sha256::new();
+            state.handle = None;
+            return Ok(());
+        }
+
+        let mut file = open_regular_nofollow_rw(&state.staged_path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < offset {
+            return Err(P2pError::OutOfBounds(format!(
+                "staged file length {file_len} is smaller than resume offset {offset}"
+            )));
+        }
+
+        if file_len > offset {
+            file.set_len(offset)?;
+        }
+
+        file.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; MAX_CHUNK_SIZE];
+        let mut remaining = offset;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..to_read])?;
+            if n == 0 {
+                return Err(P2pError::Io(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF while re-hashing resumed P2P file",
+                )));
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+
+        file.seek(SeekFrom::Start(offset))?;
+        state.hasher = hasher;
+        state.bytes_written = offset;
+        state.handle = Some(file);
+        Ok(())
     }
 
     /// Writes a chunk sequentially to the staged file and updates its incremental SHA-256 hasher.
@@ -442,6 +555,15 @@ impl P2pReceiveSession {
         Ok(actual)
     }
 
+    /// Alias for `verify_file` that finalizes and verifies full-file SHA-256 for `file_id`.
+    pub fn finish_file(
+        &mut self,
+        file_id: u32,
+        expected_sha256_hex: &str,
+    ) -> Result<String, P2pError> {
+        self.verify_file(file_id, expected_sha256_hex)
+    }
+
     /// Atomically publishes the completed & verified file or folder into `dest_dir`,
     /// applying conflict suffixing (`" (2)"`, `" (3)"`, ...) if a destination already exists,
     /// and removes the staging directory.
@@ -476,12 +598,14 @@ impl P2pReceiveSession {
             self.manifest.is_directory,
         )?;
 
+        self.keep_staging_on_drop = false;
         let _ = fs::remove_dir_all(&self.staging_root);
         Ok(published)
     }
 
     /// Aborts the session and removes all staged data.
-    pub fn abort(self) {
+    pub fn abort(mut self) {
+        self.keep_staging_on_drop = false;
         drop(self);
     }
 }
@@ -492,8 +616,108 @@ impl Drop for P2pReceiveSession {
         for state in &mut self.files {
             let _ = state.handle.take();
         }
-        let _ = fs::remove_dir_all(&self.staging_root);
+        if !self.keep_staging_on_drop {
+            let _ = fs::remove_dir_all(&self.staging_root);
+        }
     }
+}
+
+fn validate_destination_dir(dest_dir: &Path) -> Result<(), P2pError> {
+    let dest_meta = fs::symlink_metadata(dest_dir)?;
+    if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+        return Err(P2pError::UnsafePath(
+            "destination must be an existing non-symlink directory".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_manifest_and_build_states(
+    manifest: &P2pManifest,
+    staging_files_dir: &Path,
+) -> Result<(Vec<ReceiveFileState>, HashMap<u32, usize>), P2pError> {
+    // Validate root_name as a single safe component.
+    path_policy::validate_relative_path(std::slice::from_ref(&manifest.root_name))
+        .map_err(|e| P2pError::UnsafePath(e.to_string()))?;
+
+    if manifest.files.is_empty() {
+        return Err(P2pError::InvalidManifest("manifest contains no files".into()));
+    }
+    if manifest.files.len() > MAX_MANIFEST_FILES {
+        return Err(P2pError::InvalidManifest(format!(
+            "manifest exceeds maximum file count ({MAX_MANIFEST_FILES})"
+        )));
+    }
+    if !manifest.is_directory && manifest.files.len() != 1 {
+        return Err(P2pError::InvalidManifest(
+            "single-file manifest must contain exactly one file entry".into(),
+        ));
+    }
+
+    let mut id_to_index = HashMap::with_capacity(manifest.files.len());
+    let mut seen_file_keys = HashSet::new();
+    let mut seen_dir_keys = HashSet::new();
+    let mut computed_total: u64 = 0;
+    let mut file_states = Vec::with_capacity(manifest.files.len());
+
+    for (idx, entry) in manifest.files.iter().enumerate() {
+        if id_to_index.insert(entry.id, idx).is_some() {
+            return Err(P2pError::InvalidManifest(format!(
+                "duplicate file id {}",
+                entry.id
+            )));
+        }
+
+        let components: Vec<String> = entry
+            .relative_path
+            .split('/')
+            .map(str::to_string)
+            .collect();
+        let validated_rel = path_policy::validate_relative_path(&components)
+            .map_err(|e| P2pError::UnsafePath(e.to_string()))?;
+
+        // Detect case/NFC collisions and file-vs-directory prefix conflicts.
+        for depth in 1..components.len() {
+            let dir_prefix = components[..depth].join("/");
+            let dir_key = collision_key(&dir_prefix);
+            if seen_file_keys.contains(&dir_key) {
+                return Err(P2pError::UnsafePath(format!(
+                    "path conflict between file and directory at '{dir_prefix}'"
+                )));
+            }
+            seen_dir_keys.insert(dir_key);
+        }
+        let file_key = collision_key(&entry.relative_path);
+        if seen_dir_keys.contains(&file_key) || !seen_file_keys.insert(file_key) {
+            return Err(P2pError::UnsafePath(format!(
+                "duplicate or colliding manifest path '{}'",
+                entry.relative_path
+            )));
+        }
+
+        computed_total = computed_total
+            .checked_add(entry.size_bytes)
+            .ok_or_else(|| P2pError::InvalidManifest("manifest total_bytes overflow".into()))?;
+
+        let staged_path = staging_files_dir.join(&validated_rel);
+        file_states.push(ReceiveFileState {
+            entry: entry.clone(),
+            staged_path,
+            handle: None,
+            bytes_written: 0,
+            hasher: Sha256::new(),
+            verified: false,
+        });
+    }
+
+    if computed_total != manifest.total_bytes {
+        return Err(P2pError::InvalidManifest(format!(
+            "manifest total_bytes ({}) does not match sum of files ({computed_total})",
+            manifest.total_bytes
+        )));
+    }
+
+    Ok((file_states, id_to_index))
 }
 
 fn collect_directory(
@@ -612,7 +836,15 @@ fn extract_valid_name(path: &Path) -> Result<String, P2pError> {
     Ok(name)
 }
 
-fn open_regular_nofollow(path: &Path) -> Result<File, P2pError> {
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, P2pError> {
+    open_regular_nofollow_with_mode(path, false)
+}
+
+fn open_regular_nofollow_rw(path: &Path) -> Result<File, P2pError> {
+    open_regular_nofollow_with_mode(path, true)
+}
+
+fn open_regular_nofollow_with_mode(path: &Path, writable: bool) -> Result<File, P2pError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(P2pError::SymlinkRejected(path.display().to_string()));
@@ -625,7 +857,7 @@ fn open_regular_nofollow(path: &Path) -> Result<File, P2pError> {
     }
 
     let mut opts = OpenOptions::new();
-    opts.read(true);
+    opts.read(true).write(writable);
 
     #[cfg(unix)]
     {
@@ -763,7 +995,7 @@ fn collision_key(path: &str) -> String {
     path.nfc().collect::<String>().to_lowercase()
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -773,7 +1005,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

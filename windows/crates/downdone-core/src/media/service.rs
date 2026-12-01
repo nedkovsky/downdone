@@ -2,6 +2,7 @@ use crate::media::{
     cache::MediaMetadataCache,
     cookies::{ensure_private_dir, MediaCookieStore},
     metadata::{parse_ytdlp_json, MediaMetadata, MAX_METADATA_JSON_BYTES},
+    photo::{load_photo_post, supports_photo_post_url},
     platforms::{classify_media_url, youtube_channel_listing_url, MediaPlatform, MediaUrlKind},
     MediaError,
 };
@@ -480,20 +481,83 @@ impl MediaService {
             }
         }
 
-        let probe_url = if matched.kind == MediaUrlKind::Channel {
-            youtube_channel_listing_url(&matched.normalized_url)
+        let photo_platform = supports_photo_post_url(&matched.normalized_url);
+        if photo_platform == Some(MediaPlatform::Tiktok) {
+            let post = load_photo_post(&matched.normalized_url).await?;
+            let metadata = post.to_media_metadata();
+            self.cache.put(
+                &matched.normalized_url,
+                matched.platform,
+                auth_revision,
+                metadata.clone(),
+            );
+            return Ok(metadata);
+        }
+
+        let ytdlp_result = self
+            .probe_via_ytdlp(&matched.normalized_url, matched.platform, matched.kind, matched.is_collection)
+            .await;
+
+        let metadata = match ytdlp_result {
+            Ok(meta)
+                if photo_platform.is_some()
+                    && meta.video_qualities.is_empty()
+                    && meta.playlist_items.is_empty() =>
+            {
+                if let Ok(post) = load_photo_post(&matched.normalized_url).await {
+                    post.to_media_metadata()
+                } else {
+                    meta
+                }
+            }
+            Ok(meta) => meta,
+            Err(err) => {
+                if photo_platform.is_some() {
+                    if let Ok(post) = load_photo_post(&matched.normalized_url).await {
+                        let meta = post.to_media_metadata();
+                        self.cache.put(
+                            &matched.normalized_url,
+                            matched.platform,
+                            auth_revision,
+                            meta.clone(),
+                        );
+                        return Ok(meta);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        self.cache.put(
+            &matched.normalized_url,
+            matched.platform,
+            auth_revision,
+            metadata.clone(),
+        );
+        Ok(metadata)
+    }
+
+    async fn probe_via_ytdlp(
+        &self,
+        normalized_url: &str,
+        platform: MediaPlatform,
+        kind: MediaUrlKind,
+        is_collection: bool,
+    ) -> Result<MediaMetadata, MediaError> {
+        let probe_url = if kind == MediaUrlKind::Channel {
+            youtube_channel_listing_url(normalized_url)
         } else {
-            matched.normalized_url.clone()
+            normalized_url.to_string()
         };
 
         let proxy_guard = self.acquire_proxy().await?;
         let env = IsolatedYtdlpEnv::create(&self.temp_root)?;
         let temp_cookie = self
             .cookies
-            .materialize_temp_cookie_file(matched.platform.family(), env.root())?;
+            .materialize_temp_cookie_file(platform.family(), env.root())?;
 
         let mut extra_args = Vec::new();
-        if matched.is_collection {
+        if is_collection {
             extra_args.extend([
                 "--flat-playlist".to_string(),
                 "--playlist-items".to_string(),
@@ -511,7 +575,7 @@ impl MediaService {
             proxy_url: proxy_guard.as_ref().map(MediaProxyGuard::proxy_url),
             cookie_file: temp_cookie.as_ref().map(|c| c.path()),
             is_live: false,
-            no_playlist: !matched.is_collection,
+            no_playlist: !is_collection,
             extra_args: &extra_args,
             url: &probe_url,
         });
@@ -581,20 +645,9 @@ impl MediaService {
         if !status.success() {
             let stderr_str = String::from_utf8_lossy(&stderr);
             let stdout_str = String::from_utf8_lossy(&stdout);
-            return Err(classify_ytdlp_error(
-                &stderr_str,
-                &stdout_str,
-                matched.platform,
-            ));
+            return Err(classify_ytdlp_error(&stderr_str, &stdout_str, platform));
         }
 
-        let metadata = parse_ytdlp_json(&stdout, matched.platform, &matched.normalized_url)?;
-        self.cache.put(
-            &matched.normalized_url,
-            matched.platform,
-            auth_revision,
-            metadata.clone(),
-        );
-        Ok(metadata)
+        parse_ytdlp_json(&stdout, platform, normalized_url)
     }
 }

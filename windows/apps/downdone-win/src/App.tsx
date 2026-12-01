@@ -46,6 +46,7 @@ const defaults: AppSettings = {
   lanDeviceName: null,
   torrentSettings: { ...DEFAULT_TORRENT_SETTINGS },
   torrentNoticeAccepted: false,
+  torrentAssociationPromptDismissed: false,
   customComponentPaths: {},
 };
 
@@ -81,7 +82,7 @@ type AppModal =
   | { kind: 'rename'; account: AccountDto }
   | { kind: 'delete'; account: AccountDto }
   | { kind: 'history' }
-  | { kind: 'link' }
+  | { kind: 'link'; initialUrl?: string | null }
   | { kind: 'torrent'; torrentPath?: string | null; magnetUri?: string | null };
 
 export default function App() {
@@ -101,6 +102,11 @@ export default function App() {
   const [narrow, setNarrow] = useState(window.matchMedia('(max-width: 739px)').matches);
   const [toast, setToast] = useState('');
   const [modal, setModal] = useState<AppModal>(null);
+  const [showTorrentAssocPrompt, setShowTorrentAssocPrompt] = useState(false);
+  const [registeringTorrentAssoc, setRegisteringTorrentAssoc] = useState(false);
+  const assocCheckedRef = useRef(false);
+  const languageRef = useRef(settings.language);
+  languageRef.current = settings.language;
   const [conflict, setConflict] = useState<{
     paths: string[];
     resolve: (v: 'cancel' | 'skip' | 'replace') => void;
@@ -268,6 +274,66 @@ export default function App() {
       unlisten?.();
     };
   }, [notify, refresh]);
+
+  // Built-in browser download-started events
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void api
+      .onBrowserDownloadStarted((event) => {
+        const translate = createTranslator(languageRef.current);
+        const base = translate('browserDownloadStarted');
+        setToast(event.fileName ? `${base}: ${event.fileName}` : base);
+        void api.listDownloads().then(setJobs).catch(notify);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [notify]);
+
+  // CLI startup open-target routing (.torrent file or downdone:// P2P link)
+  useEffect(() => {
+    let disposed = false;
+    void api
+      .takePendingOpenTarget()
+      .then((target) => {
+        if (disposed || !target) return;
+        if (target.kind === 'torrentFile') {
+          setModal({ kind: 'torrent', torrentPath: target.value });
+        } else if (target.kind === 'p2pShare') {
+          setModal({ kind: 'link', initialUrl: target.value });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  // Startup .torrent default-app prompt (non-intrusive, once per session)
+  useEffect(() => {
+    if (!settingsLoaded || assocCheckedRef.current) return;
+    assocCheckedRef.current = true;
+    if (settings.torrentAssociationPromptDismissed) return;
+    let disposed = false;
+    void api
+      .getTorrentAssociationStatus()
+      .then((status) => {
+        if (!disposed && status.supported && !status.isDefault) {
+          setShowTorrentAssocPrompt(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, [settingsLoaded, settings.torrentAssociationPromptDismissed]);
 
   // Native Tauri v2 Drag & Drop
   useEffect(() => {
@@ -634,6 +700,7 @@ export default function App() {
           componentProgress={componentProgress}
           componentDownloading={componentDownloading}
           downloadComponents={downloadComponents}
+          initialUrl={modal.initialUrl}
           onClose={() => setModal(null)}
           onEnqueued={() => void refresh()}
           onOpenMagnet={(magnetUri) => setModal({ kind: 'torrent', magnetUri })}
@@ -710,6 +777,61 @@ export default function App() {
             run(api.clearDownloadHistory);
           }}
         />
+      )}
+
+      {showTorrentAssocPrompt && !modal && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setShowTorrentAssocPrompt(false);
+          }}
+        >
+          <div className="modal" role="dialog" aria-modal="true" aria-label={t('torrentAssocTitle')}>
+            <h2>{t('torrentAssocTitle')}</h2>
+            <p className="modal-copy">{t('torrentAssocBody')}</p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                disabled={registeringTorrentAssoc}
+                onClick={() => {
+                  setShowTorrentAssocPrompt(false);
+                  void update({ ...settings, torrentAssociationPromptDismissed: true });
+                }}
+              >
+                {t('torrentAssocDontAsk')}
+              </button>
+              <button
+                type="button"
+                disabled={registeringTorrentAssoc}
+                onClick={() => setShowTorrentAssocPrompt(false)}
+              >
+                {t('torrentAssocNotNow')}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={registeringTorrentAssoc}
+                onClick={() => {
+                  setRegisteringTorrentAssoc(true);
+                  void api
+                    .registerTorrentAssociation()
+                    .then((res) => {
+                      setToast(
+                        res.isDefault
+                          ? t('torrentAssocIsDefault')
+                          : t('torrentAssocRegisteredHint'),
+                      );
+                      setShowTorrentAssocPrompt(false);
+                    })
+                    .catch(notify)
+                    .finally(() => setRegisteringTorrentAssoc(false));
+                }}
+              >
+                {t('torrentAssocSetDefault')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {conflict && (

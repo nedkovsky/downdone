@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Компактная секция BitTorrent в настройках. Не меняет HTTP-лимиты.
 struct TorrentSettingsSection: View {
@@ -593,54 +592,18 @@ struct TorrentSettingsSection: View {
         }
     }
 
-    private static var torrentContentTypes: [UTType] {
-        var types: [UTType] = []
-        if let byExtension = UTType(filenameExtension: "torrent") {
-            types.append(byExtension)
-        }
-        if let declared = UTType("org.bittorrent.torrent"),
-           !types.contains(declared) {
-            types.append(declared)
-        }
-        return types
-    }
-
     private func refreshTorrentAssociation() {
-        let currentAppBundleURL = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath()
-        let primaryType = Self.torrentContentTypes.first ?? UTType("org.bittorrent.torrent")
-        guard let primaryType,
-              let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: primaryType) else {
-            isDefaultTorrentHandler = false
-            currentTorrentHandlerName = nil
-            return
-        }
-
-        let resolvedHandler = handlerURL.standardizedFileURL.resolvingSymlinksInPath()
-        if resolvedHandler == currentAppBundleURL {
-            isDefaultTorrentHandler = true
-            currentTorrentHandlerName = nil
-        } else {
-            isDefaultTorrentHandler = false
-            currentTorrentHandlerName = FileManager.default.displayName(atPath: handlerURL.path)
-                .replacingOccurrences(of: ".app", with: "")
-        }
+        isDefaultTorrentHandler = TorrentAssociationManager.shared.isDefaultTorrentHandler()
+        currentTorrentHandlerName = TorrentAssociationManager.shared.currentTorrentHandlerName()
     }
 
     private func associateTorrentFiles() async {
-        let types = Self.torrentContentTypes
-        guard !types.isEmpty else { return }
-
         isUpdatingAssociation = true
         associationError = nil
         defer { isUpdatingAssociation = false }
 
         do {
-            for type in types {
-                try await NSWorkspace.shared.setDefaultApplication(
-                    at: Bundle.main.bundleURL,
-                    toOpen: type
-                )
-            }
+            try await TorrentAssociationManager.shared.setAsDefaultTorrentHandler()
             refreshTorrentAssociation()
         } catch {
             associationError = L10n.f(

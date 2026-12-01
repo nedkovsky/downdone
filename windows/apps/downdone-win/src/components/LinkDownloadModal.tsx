@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ExternalLink, Folder, FolderOpen, Globe, Link2, Magnet, Radio, ShieldCheck, X } from 'lucide-react';
+import { ExternalLink, Folder, FolderOpen, Globe, Image as ImageIcon, Link2, Magnet, Radio, ShieldCheck, X } from 'lucide-react';
 import { api } from '../api/tauri';
 import { createTranslator } from '../i18n/translations';
 import { errorMessage } from './RenameAccountModal';
@@ -22,6 +22,7 @@ export interface LinkDownloadModalProps {
   componentProgress: Record<string, ComponentDownloadProgressDto>;
   componentDownloading: boolean;
   downloadComponents: (action: () => Promise<unknown>) => Promise<void>;
+  initialUrl?: string | null;
   onClose: () => void;
   onEnqueued: (message?: string) => void;
   onOpenMagnet: (magnetUri: string) => void;
@@ -52,13 +53,14 @@ export function LinkDownloadModal({
   componentProgress,
   componentDownloading,
   downloadComponents,
+  initialUrl = null,
   onClose,
   onEnqueued,
   onOpenMagnet,
   onStartP2pReceive,
 }: LinkDownloadModalProps) {
   const t = createTranslator(settings.language);
-  const [urlInput, setUrlInput] = useState('');
+  const [urlInput, setUrlInput] = useState(initialUrl ?? '');
   const [resolving, setResolving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -68,6 +70,7 @@ export function LinkDownloadModal({
   // Media options state
   const [mediaOpts, setMediaOpts] = useState<MediaExportOptions>(DEFAULT_MEDIA_OPTIONS);
   const [selectedPlaylistIds, setSelectedPlaylistIds] = useState<Set<string>>(new Set());
+  const [selectedPhotoIds, setSelectedPhotoIds] = useState<Set<string>>(new Set());
 
   const reqSeqRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -101,6 +104,7 @@ export function LinkDownloadModal({
           liveDurationSeconds: meta.isLive ? 1800 : null,
         });
         setSelectedPlaylistIds(new Set(meta.playlistItems.map((it) => it.id)));
+        setSelectedPhotoIds(new Set((meta.photoItems ?? []).map((it) => it.id)));
       }
     } catch (err) {
       if (reqSeqRef.current !== mySeq) return;
@@ -112,10 +116,16 @@ export function LinkDownloadModal({
     }
   }, []);
 
-  // Auto-read clipboard on mount
+  // Auto-resolve initialUrl or auto-read clipboard on mount
   useEffect(() => {
     let active = true;
     void (async () => {
+      if (initialUrl && initialUrl.trim()) {
+        const trimmed = initialUrl.trim();
+        setUrlInput(trimmed);
+        await resolveLink(trimmed);
+        return;
+      }
       try {
         if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
           const clipText = await navigator.clipboard.readText();
@@ -133,7 +143,7 @@ export function LinkDownloadModal({
       active = false;
       reqSeqRef.current += 1;
     };
-  }, [resolveLink]);
+  }, [initialUrl, resolveLink]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -229,27 +239,61 @@ export function LinkDownloadModal({
     }
   };
 
+  const handleOpenBuiltInBrowser = async (url: string) => {
+    setError('');
+    try {
+      const dest = (destinationDir || settings.defaultDownloadDir || '').trim() || null;
+      await api.openBrowserDownload(url, dest);
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
   const handleDownloadMedia = async () => {
     if (!resolved || resolved.kind !== 'media') return;
     const meta = resolved.metadata;
-    const isPlaylist = meta.playlistItems.length > 0;
-    const items = isPlaylist
-      ? meta.playlistItems
-          .filter((it) => selectedPlaylistIds.has(it.id))
-          .map((it) => ({
-            url: it.url,
-            title: it.title,
-            thumbnailUrl: it.thumbnailUrl ?? meta.thumbnailUrl ?? null,
-            platformName: meta.platformName,
-          }))
-      : [
-          {
-            url: meta.sourceUrl,
-            title: meta.title,
-            thumbnailUrl: meta.thumbnailUrl ?? null,
-            platformName: meta.platformName,
-          },
-        ];
+    const isPhotoPost = Boolean(meta.isPhotoPost);
+    const photoItems = meta.photoItems ?? [];
+    const isPlaylist = !isPhotoPost && meta.playlistItems.length > 0;
+    const items = isPhotoPost
+      ? photoItems.length > 0
+        ? photoItems
+            .map((it, idx) => ({ it, idx }))
+            .filter(({ it }) => selectedPhotoIds.has(it.id))
+            .map(({ it, idx }) => ({
+              url: it.url || meta.sourceUrl,
+              title: it.title,
+              thumbnailUrl: it.thumbnailUrl ?? meta.thumbnailUrl ?? null,
+              platformName: meta.platformName,
+              photoIndex: it.photoIndex ?? idx + 1,
+            }))
+        : [
+            {
+              url: meta.sourceUrl,
+              title: meta.title,
+              thumbnailUrl: meta.thumbnailUrl ?? null,
+              platformName: meta.platformName,
+              photoIndex: 1,
+            },
+          ]
+      : isPlaylist
+        ? meta.playlistItems
+            .filter((it) => selectedPlaylistIds.has(it.id))
+            .map((it) => ({
+              url: it.url,
+              title: it.title,
+              thumbnailUrl: it.thumbnailUrl ?? meta.thumbnailUrl ?? null,
+              platformName: meta.platformName,
+            }))
+        : [
+            {
+              url: meta.sourceUrl,
+              title: meta.title,
+              thumbnailUrl: meta.thumbnailUrl ?? null,
+              platformName: meta.platformName,
+            },
+          ];
     if (items.length === 0) return;
 
     setSubmitting(true);
@@ -394,7 +438,36 @@ export function LinkDownloadModal({
               <h3 title={resolved.fileName}>{resolved.fileName}</h3>
             </div>
 
-            {resolved.warning && <div className="banner-warn">{resolved.warning}</div>}
+            {resolved.warning && (
+              <div className="banner-warn">
+                <span>{resolved.warning}</span>
+                {resolved.kind === 'cloudPublic' && resolved.isFolder && (
+                  <>
+                    <small className="muted">{t('browserDownloadHint')}</small>
+                    <div className="toolbar" style={{ marginBottom: 0 }}>
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => void handleOpenBuiltInBrowser(resolved.originalUrl)}
+                      >
+                        <Globe size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                        {t('openBuiltInBrowser')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void api.openUrl(resolved.originalUrl);
+                          onClose();
+                        }}
+                      >
+                        <ExternalLink size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                        {t('openSystemBrowser')}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
 
             {renderDestPicker()}
 
@@ -430,8 +503,13 @@ export function LinkDownloadModal({
                 <h3>{resolved.metadata.title}</h3>
                 <div className="media-meta-row">
                   <span className="badge accent">{resolved.metadata.platformName}</span>
+                  {resolved.metadata.isPhotoPost && (
+                    <span className="badge green-badge">
+                      <ImageIcon size={11} /> {t('photoPost')}
+                    </span>
+                  )}
                   {resolved.metadata.author && <span>{resolved.metadata.author}</span>}
-                  {resolved.metadata.durationSeconds != null && (
+                  {resolved.metadata.durationSeconds != null && !resolved.metadata.isPhotoPost && (
                     <span>{formatEta(resolved.metadata.durationSeconds)}</span>
                   )}
                   {resolved.metadata.isLive && <span className="badge">LIVE</span>}
@@ -456,6 +534,8 @@ export function LinkDownloadModal({
               </div>
             )}
 
+            {!resolved.metadata.isPhotoPost && (
+              <>
             {/* Video | Audio toggle */}
             <div className="segmented" role="tablist">
               {(['video', 'audio'] as MediaDownloadMode[]).map((mode) => (
@@ -669,9 +749,81 @@ export function LinkDownloadModal({
                 <span>{t('includeThumbnail')}</span>
               </label>
             </div>
+              </>
+            )}
+
+            {/* Photo post items */}
+            {resolved.metadata.isPhotoPost &&
+              resolved.metadata.photoItems &&
+              resolved.metadata.photoItems.length > 0 && (
+                <div>
+                  <div className="toolbar" style={{ marginBottom: 6 }}>
+                    <strong style={{ fontSize: 12.5 }}>
+                      {t('photoItemsSelected', { count: selectedPhotoIds.size })} (
+                      {selectedPhotoIds.size}/{resolved.metadata.photoItems.length})
+                    </strong>
+                    <button
+                      type="button"
+                      style={{ padding: '4px 8px', fontSize: 11.5 }}
+                      onClick={() =>
+                        setSelectedPhotoIds(
+                          new Set((resolved.metadata.photoItems ?? []).map((it) => it.id)),
+                        )
+                      }
+                    >
+                      {t('selectAll')}
+                    </button>
+                    <button
+                      type="button"
+                      style={{ padding: '4px 8px', fontSize: 11.5 }}
+                      onClick={() => setSelectedPhotoIds(new Set())}
+                    >
+                      {t('deselectAll')}
+                    </button>
+                  </div>
+                  <div className="check-list">
+                    {resolved.metadata.photoItems.map((item) => {
+                      const checked = selectedPhotoIds.has(item.id);
+                      return (
+                        <label key={item.id} className="check-row">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setSelectedPhotoIds((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(item.id);
+                                else next.delete(item.id);
+                                return next;
+                              });
+                            }}
+                          />
+                          {item.thumbnailUrl && (
+                            <img
+                              src={item.thumbnailUrl}
+                              alt=""
+                              referrerPolicy="no-referrer"
+                              style={{
+                                width: 32,
+                                height: 32,
+                                borderRadius: 4,
+                                objectFit: 'cover',
+                                flex: 'none',
+                              }}
+                            />
+                          )}
+                          <span className="check-row-name" title={item.title}>
+                            {item.title}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
             {/* Playlist / Channel items */}
-            {resolved.metadata.playlistItems.length > 0 && (
+            {!resolved.metadata.isPhotoPost && resolved.metadata.playlistItems.length > 0 && (
               <div>
                 <div className="toolbar" style={{ marginBottom: 6 }}>
                   <strong style={{ fontSize: 12.5 }}>
@@ -737,7 +889,9 @@ export function LinkDownloadModal({
                 className="primary"
                 disabled={
                   submitting ||
-                  (resolved.metadata.playlistItems.length > 0 && selectedPlaylistIds.size === 0)
+                  (resolved.metadata.isPhotoPost
+                    ? (resolved.metadata.photoItems?.length ?? 0) > 0 && selectedPhotoIds.size === 0
+                    : resolved.metadata.playlistItems.length > 0 && selectedPlaylistIds.size === 0)
                 }
                 onClick={() => void handleDownloadMedia()}
               >
@@ -843,21 +997,34 @@ export function LinkDownloadModal({
               </div>
               <h3>{resolved.title || t('htmlPageDetected')}</h3>
               <p className="modal-copy">{t('htmlPageDetectedDesc')}</p>
+              <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
+                {t('browserDownloadHint')}
+              </p>
             </div>
+
+            {renderDestPicker()}
+
             <div className="modal-actions" style={{ marginTop: 4 }}>
               <button type="button" onClick={onClose}>
                 {t('close')}
               </button>
               <button
                 type="button"
-                className="primary"
                 onClick={() => {
                   void api.openUrl(resolved.originalUrl);
                   onClose();
                 }}
               >
                 <ExternalLink size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-                {t('openInBrowser')}
+                {t('openSystemBrowser')}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void handleOpenBuiltInBrowser(resolved.originalUrl)}
+              >
+                <Globe size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                {t('openBuiltInBrowser')}
               </button>
             </div>
           </div>

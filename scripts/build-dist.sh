@@ -13,16 +13,20 @@
 #      подготовленный полный контур (см. секцию SIGNING ниже).
 #
 # Использование:
-#   scripts/build-dist.sh                 # Release, ad-hoc подпись
+#   scripts/build-dist.sh                       # Release, лёгкая сборка (без встроенных CLI-хелперов), ad-hoc подпись
+#   scripts/build-dist.sh --bundled-components  # Release с полным набором встроенных компонентов из Vendor/Binaries
+#   scripts/build-dist.sh --no-bundled-components
 #   scripts/build-dist.sh --version 1.2.3 --build 42
 #   MARKETING_VERSION=1.2.3 CURRENT_PROJECT_VERSION=42 scripts/build-dist.sh
 #   CONFIGURATION=Debug scripts/build-dist.sh
 #   CODESIGN_IDENTITY="Developer ID Application: ..." scripts/build-dist.sh
 #   NOTARIZE_PROFILE=notarytool-profile KEYCHAIN_PROFILE=... (см. SIGNING)
 #
-# Бинарники не скачиваются: поставка зафиксирована в Vendor/ (файлы —
-# из официальных релизов, см. bundled-components.json). Случайные источники
-# не используются.
+# По умолчанию собирается лёгкий бандл (BUNDLE_COMPONENTS=none): встраиваются
+# только OpenSSL.framework (для libdatachannel) и Contents/Resources/LICENSES/,
+# а CLI-компоненты (rclone, yt-dlp, ffmpeg, ffprobe, qjs) скачиваются по
+# требованию из приложения. С флагом --bundled-components (BUNDLE_COMPONENTS=full)
+# встраиваются бинарники из Vendor/Binaries (см. Vendor/bundled-components.json).
 
 set -euo pipefail
 
@@ -30,7 +34,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 CONFIGURATION="${CONFIGURATION:-Release}"
-BUNDLE_COMPONENTS="${BUNDLE_COMPONENTS:-full}"
+BUNDLE_COMPONENTS="${BUNDLE_COMPONENTS:-none}"
 DERIVED_DATA="$REPO_ROOT/build"
 DIST_DIR="$REPO_ROOT/dist"
 APP_NAME="DownDone.app"
@@ -50,6 +54,7 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 требует значение"
             if [[ "$1" == --version ]]; then VERSION_OVERRIDE="$2"; else BUILD_OVERRIDE="$2"; fi
             shift 2 ;;
+        --bundled-components) BUNDLE_COMPONENTS=full; shift ;;
         --no-bundled-components) BUNDLE_COMPONENTS=none; shift ;;
         *) die "Неизвестный аргумент: $1" ;;
     esac
@@ -215,11 +220,13 @@ APP="$DERIVED_DATA/Build/Products/$CONFIGURATION/$APP_NAME"
 # --- 5. Компоненты в bundle ---------------------------------------------------
 
 say "5/7. Встраивание компонентов"
-mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Frameworks"
+mkdir -p "$APP/Contents/Frameworks"
 if [[ "$BUNDLE_COMPONENTS" == none ]]; then
-    rm -f "$APP/Contents/Helpers/"{rclone,aria2c,yt-dlp,ffmpeg,ffprobe,qjs} "$APP/Contents/Frameworks/"{libssl.4,libcrypto.4,libssh2.1,libcares.2,libsqlite3,libintl.8}.dylib
+    rm -rf "$APP/Contents/Helpers"
+    rm -f "$APP/Contents/Frameworks/"{libssl.4,libcrypto.4,libssh2.1,libcares.2,libsqlite3,libintl.8}.dylib
 fi
 if [[ "$BUNDLE_COMPONENTS" == full ]]; then
+mkdir -p "$APP/Contents/Helpers"
 install -m 0755 "$VENDOR_BIN/rclone"  "$APP/Contents/Helpers/rclone"
 install -m 0755 "$VENDOR_BIN/aria2c" "$APP/Contents/Helpers/aria2c"
 install -m 0755 "$VENDOR_BIN/yt-dlp" "$APP/Contents/Helpers/yt-dlp"
@@ -329,6 +336,11 @@ if otool -L "$APP/Contents/Helpers/aria2c" | grep -q "/opt/homebrew"; then
     die "aria2c всё ещё ссылается на /opt/homebrew — релокация не применилась"
 fi
 echo "  aria2c: внешних ссылок на /opt/homebrew нет"
+else
+    if [[ -d "$APP/Contents/Helpers" ]] && [[ -n "$(ls -A "$APP/Contents/Helpers")" ]]; then
+        die "Лёгкая сборка не должна содержать бинарники в $APP/Contents/Helpers"
+    fi
+    echo "  Helpers: не встроены (лёгкая сборка; скачиваются по требованию)"
 fi
 
 # --- 7. Подпись ----------------------------------------------------------------
@@ -423,6 +435,10 @@ rm -rf "$DIST_DIR/$APP_NAME"
 cp -R "$APP" "$DIST_DIR/$APP_NAME"
 echo "----------------------------------------------------------------"
 echo "Готово: $DIST_DIR/$APP_NAME"
-echo "Компоненты: rclone $RCLONE_VERSION, aria2 $ARIA2_VERSION, yt-dlp $YTDLP_VERSION,"
-echo "            FFmpeg/FFprobe $FFMPEG_VERSION, QuickJS $QUICKJS_VERSION (arm64/universal)"
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
+    echo "Компоненты: rclone $RCLONE_VERSION, aria2 $ARIA2_VERSION, yt-dlp $YTDLP_VERSION,"
+    echo "            FFmpeg/FFprobe $FFMPEG_VERSION, QuickJS $QUICKJS_VERSION (arm64/universal)"
+else
+    echo "Компоненты: лёгкая сборка (CLI-компоненты скачиваются по требованию; OpenSSL.framework встроен)"
+fi
 echo "Далее: scripts/create-dmg.sh"

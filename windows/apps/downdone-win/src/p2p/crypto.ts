@@ -525,6 +525,37 @@ export async function deriveResumeAuthKey(resumeTokenBytes: Uint8Array): Promise
 }
 
 /**
+ * Compute signaling resume proof = hex(HMAC-SHA256(raw32(resumeAuthKey), UTF8(nonce)))
+ * directly from a pre-derived 32-byte resumeAuthKey.
+ */
+export async function computeSignalingResumeProofFromAuthKey(
+  resumeAuthKey: Uint8Array,
+  nonce: string,
+): Promise<string> {
+  if (!(resumeAuthKey instanceof Uint8Array) || resumeAuthKey.byteLength !== 32) {
+    throw new Error('resumeAuthKey must be 32 bytes');
+  }
+  if (typeof nonce !== 'string' || nonce.length === 0) {
+    throw new Error('nonce must be a non-empty string');
+  }
+  const subtle = getSubtle();
+  const keyBytes = asOwnedBytes(resumeAuthKey);
+  try {
+    const hmacKey = await subtle.importKey(
+      'raw',
+      keyBytes,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const sig = await subtle.sign('HMAC', hmacKey, utf8Encode(nonce));
+    return bytesToHex(new Uint8Array(sig));
+  } finally {
+    zeroize(keyBytes);
+  }
+}
+
+/**
  * Compute signaling resume proof = hex(HMAC-SHA256(raw32(resumeAuthKey), UTF8(nonce))).
  */
 export async function computeSignalingResumeProof(
@@ -534,18 +565,9 @@ export async function computeSignalingResumeProof(
   if (typeof nonce !== 'string' || nonce.length === 0) {
     throw new Error('nonce must be a non-empty string');
   }
-  const subtle = getSubtle();
   const resumeAuthKey = await deriveResumeAuthKey(resumeTokenBytes);
   try {
-    const hmacKey = await subtle.importKey(
-      'raw',
-      resumeAuthKey,
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign'],
-    );
-    const sig = await subtle.sign('HMAC', hmacKey, utf8Encode(nonce));
-    return bytesToHex(new Uint8Array(sig));
+    return await computeSignalingResumeProofFromAuthKey(resumeAuthKey, nonce);
   } finally {
     zeroize(resumeAuthKey);
   }

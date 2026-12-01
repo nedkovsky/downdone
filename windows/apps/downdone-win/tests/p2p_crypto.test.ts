@@ -213,3 +213,214 @@ test('parseShareLink handles web URLs, deep links, and rejects invalid inputs', 
   assert.throws(() => tsCrypto.parseShareLink(`https://evil.example.com/s/${sid}#${sec}`), /UNTRUSTED_SIGNALING_HOST/);
   assert.throws(() => tsCrypto.parseShareLink(`https://dd.denbych.com/s/${sid}`), /MISSING_SECRET/);
 });
+
+test('DownDone-P2P-v1 MODE_RESUME byte-for-byte interop with share-crypto.js', async () => {
+  const sessionIdBytes = tsCrypto.randomBytes(16);
+  const secretBytes = tsCrypto.randomBytes(32);
+  const resumeTokenBytes = tsCrypto.randomBytes(32);
+  const nonceSender = tsCrypto.randomBytes(32);
+  const nonceReceiver = tsCrypto.randomBytes(32);
+
+  // 1. deriveResumeAuthKey & computeSignalingResumeProof interop
+  const tsAuthKey = await tsCrypto.deriveResumeAuthKey(resumeTokenBytes);
+  const refAuthKey = await refCrypto.deriveResumeAuthKey(resumeTokenBytes);
+  assert.deepEqual(tsAuthKey, refAuthKey);
+  assert.equal(tsAuthKey.byteLength, 32);
+
+  const challengeNonce = 'resume-nonce-9f8e7d6c5b4a';
+  const tsProof = await tsCrypto.computeSignalingResumeProof(resumeTokenBytes, challengeNonce);
+  const tsProofDirect = await tsCrypto.computeSignalingResumeProofFromAuthKey(tsAuthKey, challengeNonce);
+  const refProof = await refCrypto.computeSignalingResumeProof(resumeTokenBytes, challengeNonce);
+  assert.equal(tsProof, refProof);
+  assert.equal(tsProofDirect, refProof);
+
+  // 2. HELLO encode/decode in MODE_RESUME across TS sender <-> JS receiver
+  const senderKp = await tsCrypto.generateEphemeralKeyPair();
+  const receiverKp = await refCrypto.generateEphemeralKeyPair();
+
+  const fpSender = tsCrypto.extractDtlsFingerprint(SENDER_SDP);
+  const fpReceiver = refCrypto.extractDtlsFingerprint(RECEIVER_SDP);
+
+  const helloSenderBytes = tsCrypto.encodeHello({
+    type: tsCrypto.MSG_HELLO_SENDER,
+    mode: tsCrypto.MODE_RESUME,
+    publicKeyBytes: senderKp.publicKeyBytes,
+    nonce: nonceSender,
+  });
+  const decodedSenderHello = refCrypto.decodeHello(helloSenderBytes, refCrypto.MSG_HELLO_SENDER);
+  assert.equal(decodedSenderHello.mode, refCrypto.MODE_RESUME);
+  assert.deepEqual(decodedSenderHello.publicKeyBytes, senderKp.publicKeyBytes);
+  assert.deepEqual(decodedSenderHello.nonce, nonceSender);
+
+  const helloReceiverBytes = refCrypto.encodeHello({
+    type: refCrypto.MSG_HELLO_RECEIVER,
+    mode: refCrypto.MODE_RESUME,
+    publicKeyBytes: receiverKp.publicKeyBytes,
+    nonce: nonceReceiver,
+  });
+  const decodedReceiverHello = tsCrypto.decodeHello(helloReceiverBytes, tsCrypto.MSG_HELLO_RECEIVER);
+  assert.equal(decodedReceiverHello.mode, tsCrypto.MODE_RESUME);
+  assert.deepEqual(decodedReceiverHello.publicKeyBytes, receiverKp.publicKeyBytes);
+  assert.deepEqual(decodedReceiverHello.nonce, nonceReceiver);
+
+  // 3. Resume transcript hash matches share-crypto.js and differs from MODE_INITIAL
+  const tsTranscript = await tsCrypto.computeTranscriptHash({
+    sessionIdBytes,
+    mode: tsCrypto.MODE_RESUME,
+    fpSender,
+    fpReceiver,
+    pubSender: senderKp.publicKeyBytes,
+    pubReceiver: receiverKp.publicKeyBytes,
+    nonceSender,
+    nonceReceiver,
+  });
+  const refTranscript = await refCrypto.computeTranscriptHash({
+    sessionIdBytes,
+    mode: refCrypto.MODE_RESUME,
+    fpSender,
+    fpReceiver,
+    pubSender: senderKp.publicKeyBytes,
+    pubReceiver: receiverKp.publicKeyBytes,
+    nonceSender,
+    nonceReceiver,
+  });
+  assert.deepEqual(tsTranscript, refTranscript);
+
+  const initialTranscript = await tsCrypto.computeTranscriptHash({
+    sessionIdBytes,
+    mode: tsCrypto.MODE_INITIAL,
+    fpSender,
+    fpReceiver,
+    pubSender: senderKp.publicKeyBytes,
+    pubReceiver: receiverKp.publicKeyBytes,
+    nonceSender,
+    nonceReceiver,
+  });
+  assert.notDeepEqual(tsTranscript, initialTranscript);
+
+  // 4. Resume HKDF + ECDH key derivation (must require 32-byte resumeTokenBytes)
+  await assert.rejects(
+    () =>
+      tsCrypto.deriveHandshakeKeys({
+        mode: tsCrypto.MODE_RESUME,
+        sessionIdBytes,
+        secretBytes,
+        resumeTokenBytes: null,
+        localPrivateKey: senderKp.privateKey,
+        remotePublicKeyBytes: receiverKp.publicKeyBytes,
+        transcriptHash: tsTranscript,
+      }),
+    /resumeTokenBytes/,
+  );
+
+  const senderKeys = await tsCrypto.deriveHandshakeKeys({
+    mode: tsCrypto.MODE_RESUME,
+    sessionIdBytes,
+    secretBytes,
+    resumeTokenBytes,
+    localPrivateKey: senderKp.privateKey,
+    remotePublicKeyBytes: receiverKp.publicKeyBytes,
+    transcriptHash: tsTranscript,
+  });
+  const receiverKeys = await refCrypto.deriveHandshakeKeys({
+    mode: refCrypto.MODE_RESUME,
+    sessionIdBytes,
+    secretBytes,
+    resumeTokenBytes,
+    localPrivateKey: receiverKp.privateKey,
+    remotePublicKeyBytes: senderKp.publicKeyBytes,
+    transcriptHash: refTranscript,
+  });
+
+  // 5. Resume HMAC auth cross-verification (and wrong resumeToken rejection)
+  const authReceiverMsg = await refCrypto.computeAuthMessage(receiverKeys.authKey, refTranscript, 'receiver');
+  assert.equal(await tsCrypto.verifyAuthMessage(senderKeys.authKey, tsTranscript, 'receiver', authReceiverMsg), true);
+
+  const authSenderMsg = await tsCrypto.computeAuthMessage(senderKeys.authKey, tsTranscript, 'sender');
+  assert.equal(await refCrypto.verifyAuthMessage(receiverKeys.authKey, refTranscript, 'sender', authSenderMsg), true);
+
+  const wrongToken = tsCrypto.randomBytes(32);
+  const wrongReceiverKeys = await refCrypto.deriveHandshakeKeys({
+    mode: refCrypto.MODE_RESUME,
+    sessionIdBytes,
+    secretBytes,
+    resumeTokenBytes: wrongToken,
+    localPrivateKey: receiverKp.privateKey,
+    remotePublicKeyBytes: senderKp.publicKeyBytes,
+    transcriptHash: refTranscript,
+  });
+  const badAuthReceiverMsg = await refCrypto.computeAuthMessage(
+    wrongReceiverKeys.authKey,
+    refTranscript,
+    'receiver',
+  );
+  assert.equal(
+    await tsCrypto.verifyAuthMessage(senderKeys.authKey, tsTranscript, 'receiver', badAuthReceiverMsg),
+    false,
+  );
+
+  // 6. AES-256-GCM round-trip under MODE_RESUME keys (both directions)
+  const senderCipher = new tsCrypto.SessionCipher({
+    sessionKey: senderKeys.sessionKey,
+    sessionIdBytes,
+    localRole: 'sender',
+    epoch: 0,
+  });
+  const receiverCipher = new refCrypto.SessionCipher({
+    sessionKey: receiverKeys.sessionKey,
+    sessionIdBytes,
+    localRole: 'receiver',
+    epoch: 0,
+  });
+
+  const resumeManifestObj = {
+    version: 1,
+    shareName: 'resumed.bin',
+    totalSize: 131072,
+    isMultiFile: false,
+    files: [{ id: 0, relPath: 'resumed.bin', size: 131072 }],
+  };
+  const manifestFrame = await senderCipher.encrypt(
+    tsCrypto.encodeJsonInner(tsCrypto.INNER_MANIFEST, resumeManifestObj),
+  );
+  const decManifest = refCrypto.decodeJsonInner(await receiverCipher.decrypt(manifestFrame), refCrypto.INNER_MANIFEST);
+  const validatedResumeManifest = tsCrypto.validateManifest(decManifest, tsCrypto.MODE_RESUME);
+  assert.equal(validatedResumeManifest.shareName, 'resumed.bin');
+  assert.equal(validatedResumeManifest.resumeTokenBytes, null);
+
+  // Manifest with resumeToken MUST be rejected in MODE_RESUME, accepted in MODE_INITIAL
+  const manifestWithToken = { ...resumeManifestObj, resumeToken: tsCrypto.bytesToHex(resumeTokenBytes) };
+  assert.throws(
+    () => tsCrypto.validateManifest(manifestWithToken, tsCrypto.MODE_RESUME),
+    /only allowed in initial mode/,
+  );
+  assert.deepEqual(
+    tsCrypto.validateManifest(manifestWithToken, tsCrypto.MODE_INITIAL).resumeTokenBytes,
+    resumeTokenBytes,
+  );
+
+  // REQUEST_RANGE with offset + tailHash (receiver -> sender) and RANGE_ACK (sender -> receiver)
+  const tailHash = tsCrypto.bytesToHex(tsCrypto.randomBytes(32));
+  const reqFrame = await receiverCipher.encrypt(
+    refCrypto.encodeJsonInner(refCrypto.INNER_REQUEST_RANGE, {
+      fileId: 0,
+      offset: 65536,
+      creditBytes: 4 * 1024 * 1024,
+      tailHash,
+    }),
+  );
+  const decReq = tsCrypto.decodeJsonInner(await senderCipher.decrypt(reqFrame), tsCrypto.INNER_REQUEST_RANGE);
+  assert.equal(decReq.offset, 65536);
+  assert.equal(decReq.tailHash, tailHash);
+
+  const ackFrame = await senderCipher.encrypt(
+    tsCrypto.encodeJsonInner(tsCrypto.INNER_RANGE_ACK, {
+      fileId: 0,
+      ok: true,
+      acceptedOffset: 65536,
+      chunkSize: 65536,
+    }),
+  );
+  const decAck = refCrypto.decodeJsonInner(await receiverCipher.decrypt(ackFrame), refCrypto.INNER_RANGE_ACK);
+  assert.equal(decAck.acceptedOffset, 65536);
+});

@@ -43,7 +43,22 @@
     "targets": [
       "nsis"
     ],
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "fileAssociations": [
+      {
+        "ext": [
+          "torrent"
+        ],
+        "name": "DownDone.torrent",
+        "description": "BitTorrent Document",
+        "mimeType": "application/x-bittorrent"
+      }
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis/hooks.nsh"
+      }
+    }
   },
   "plugins": {
     "updater": {

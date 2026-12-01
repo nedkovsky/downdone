@@ -358,6 +358,71 @@ pub fn remove_downloaded(state: &AppState, id: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+pub async fn check_ytdlp_latest_version() -> Result<String, String> {
+    let client = client()?;
+    let url = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+    if !allowed(&parsed) {
+        return Err("Untrusted update check URL".into());
+    }
+    let mut response = client
+        .get(parsed)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    let cap: u64 = 2 << 20;
+    if response.content_length().is_some_and(|n| n > cap) {
+        return Err("Release metadata exceeds size limit".into());
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if data.len() as u64 + chunk.len() as u64 > cap {
+            return Err("Release metadata exceeds size limit".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let value: serde_json::Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    let tag = value["tag_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Latest yt-dlp release tag missing".to_string())?;
+    Ok(tag.to_string())
+}
+
+pub fn is_newer_ytdlp_version(installed: &str, latest: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let inst = norm(installed);
+    let lat = norm(latest);
+    if inst.is_empty() || lat.is_empty() || inst == lat {
+        return false;
+    }
+    let parse_parts = |s: &str| -> Option<Vec<u64>> {
+        s.split('.').map(|p| p.parse::<u64>().ok()).collect()
+    };
+    if let (Some(a), Some(b)) = (parse_parts(&inst), parse_parts(&lat)) {
+        let len = a.len().max(b.len());
+        for i in 0..len {
+            let av = a.get(i).copied().unwrap_or(0);
+            let bv = b.get(i).copied().unwrap_or(0);
+            if bv != av {
+                return bv > av;
+            }
+        }
+        return false;
+    }
+    inst != lat
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +457,13 @@ mod tests {
         writer.write_all(b"x").unwrap();
         let data = writer.finish().unwrap().into_inner();
         assert!(extract(&data, &["evil.exe"], 1024).is_err());
+    }
+    #[test]
+    fn compares_ytdlp_calendar_versions() {
+        assert!(is_newer_ytdlp_version("2025.01.15", "2025.03.31"));
+        assert!(is_newer_ytdlp_version("2025.03.31", "2025.03.31.1"));
+        assert!(!is_newer_ytdlp_version("2025.03.31", "2025.03.31"));
+        assert!(!is_newer_ytdlp_version("2025.03.31", "2025.01.15"));
+        assert!(!is_newer_ytdlp_version("2025.03.31", "v2025.03.31"));
     }
 }

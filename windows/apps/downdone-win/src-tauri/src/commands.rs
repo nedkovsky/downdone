@@ -1,7 +1,9 @@
 use crate::{
     dto::*,
     settings::{AppSettings, OverwriteBehavior},
-    state::{default_hostname, AccountUiStatus, AppState, PendingOAuthSession},
+    state::{
+        default_hostname, AccountUiStatus, ActiveP2pReceive, AppState, PendingOAuthSession,
+    },
 };
 use downdone_core::{
     cloud::{
@@ -16,7 +18,9 @@ use downdone_core::{
         ResolvedLinkKind, SafeHttpProxy,
     },
     lan::manager::LanSnapshot,
-    media::{classify_media_url, MediaError},
+    media::{
+        classify_media_url, load_photo_post, supports_photo_post_url, MediaError, MediaPlatform,
+    },
     models::{
         account::AccountSource,
         download_job::{
@@ -27,7 +31,8 @@ use downdone_core::{
     },
     p2p::{
         compute_file_sha256, parse_p2p_share_link, prepare_send_manifest, read_verified_chunk,
-        P2pManifest, P2pReceiveSession,
+        verify_sender_tail_hash, P2pManifest, P2pReceiveSession, P2pResumeCheckpoint,
+        P2P_RESUME_WINDOW_SECS,
     },
     rclone::{RcloneConfigMode, RcloneService, StorageItemKind},
     torrent::{
@@ -39,10 +44,10 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
@@ -1006,7 +1011,25 @@ pub async fn resolve_any_link(
                 missing_tools.push(tool_id.to_string());
             }
         }
+        let photo_platform = supports_photo_post_url(&matched.normalized_url);
         if missing_tools.iter().any(|t| t == "yt-dlp") {
+            if let Some(photo_plat) = photo_platform {
+                if photo_plat == MediaPlatform::Tiktok {
+                    let post = load_photo_post(&matched.normalized_url)
+                        .await
+                        .map_err(|e| err("media", e))?;
+                    return Ok(ResolvedAnyLinkDto::Media {
+                        metadata: post.to_media_metadata(),
+                        missing_tools,
+                    });
+                }
+                if let Ok(post) = load_photo_post(&matched.normalized_url).await {
+                    return Ok(ResolvedAnyLinkDto::Media {
+                        metadata: post.to_media_metadata(),
+                        missing_tools,
+                    });
+                }
+            }
             return Ok(ResolvedAnyLinkDto::MediaToolMissing {
                 original_url: matched.normalized_url,
                 platform_id: matched.platform.id().to_string(),
@@ -1140,8 +1163,6 @@ pub fn enqueue_media_downloads(
     if request.items.is_empty() {
         return Err(CommandError::new("media", "No media items selected"));
     }
-    let options_json =
-        serde_json::to_string(&request.options).map_err(|e| err("media", e))?;
     let allow_overwrite = matches!(
         get_settings(state.clone()).overwrite_behavior,
         OverwriteBehavior::Replace
@@ -1151,6 +1172,12 @@ pub fn enqueue_media_downloads(
     for item in request.items {
         let matched = classify_media_url(&item.url)
             .ok_or_else(|| CommandError::new("media", "Unsupported media URL"))?;
+        let mut item_options = request.options.clone();
+        if item.photo_index.is_some() {
+            item_options.photo_index = item.photo_index;
+        }
+        let options_json =
+            serde_json::to_string(&item_options).map_err(|e| err("media", e))?;
         let safe_name = safe_local_name(&item.title, "media");
         let local_path = PathBuf::from(&request.destination_dir)
             .join(&safe_name)
@@ -1160,7 +1187,7 @@ pub fn enqueue_media_downloads(
             matched.normalized_url,
             safe_name,
             local_path,
-            Some(options_json.clone()),
+            Some(options_json),
             item.thumbnail_url,
         );
         job.persisted.provider_label = item
@@ -1168,10 +1195,15 @@ pub fn enqueue_media_downloads(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| Some(matched.platform.display_name().to_string()));
         job.persisted.allow_overwrite = allow_overwrite;
-        if let Some(secs) = request.options.live_duration_seconds {
+        if let Some(secs) = item_options.live_duration_seconds {
             job.persisted
                 .metadata
                 .insert("mediaLiveDurationSeconds".into(), secs.to_string());
+        }
+        if let Some(photo_idx) = item_options.photo_index {
+            job.persisted
+                .metadata
+                .insert("mediaPhotoIndex".into(), photo_idx.to_string());
         }
         let enqueued = state.download_manager.enqueue_job(job);
         ids.push(enqueued.persisted.id.to_string());
@@ -1657,7 +1689,14 @@ pub fn p2p_begin_receive(
         .p2p_receives
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(receive_id.clone(), (job_uuid, session));
+        .insert(
+            receive_id.clone(),
+            ActiveP2pReceive {
+                job_id: job_uuid,
+                destination_dir: dest.to_path_buf(),
+                session,
+            },
+        );
     state
         .p2p_receive_offsets
         .lock()
@@ -1681,7 +1720,7 @@ pub fn p2p_write_chunk(
         .p2p_receives
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let (_, session) = receives
+    let active = receives
         .get_mut(&receive_id)
         .ok_or_else(|| CommandError::new("p2p", "Unknown P2P receive session"))?;
     let mut all_offsets = state
@@ -1690,7 +1729,8 @@ pub fn p2p_write_chunk(
         .unwrap_or_else(|e| e.into_inner());
     let offsets = all_offsets.entry(receive_id).or_default();
     let offset = *offsets.entry(file_id).or_insert(0);
-    let written = session
+    let written = active
+        .session
         .write_chunk(file_id, offset, &bytes)
         .map_err(|e| err("p2p", e))?;
     offsets.insert(file_id, written);
@@ -1708,10 +1748,11 @@ pub fn p2p_finish_file(
         .p2p_receives
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let (_, session) = receives
+    let active = receives
         .get_mut(&receive_id)
         .ok_or_else(|| CommandError::new("p2p", "Unknown P2P receive session"))?;
-    session
+    active
+        .session
         .verify_file(file_id, &expected_sha256)
         .map_err(|e| err("p2p", e))?;
     Ok(())
@@ -1722,12 +1763,14 @@ pub fn p2p_finalize_receive(
     state: Shared<'_>,
     receive_id: String,
 ) -> Result<String, CommandError> {
-    let (job_uuid, session) = state
+    let active = state
         .p2p_receives
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&receive_id)
         .ok_or_else(|| CommandError::new("p2p", "Unknown P2P receive session"))?;
+    let job_uuid = active.job_id;
+    let session = active.session;
     state
         .p2p_receive_offsets
         .lock()
@@ -1788,8 +1831,9 @@ pub fn p2p_abort_receive(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&receive_id);
-    if let Some((job_uuid, session)) = entry {
-        session.abort();
+    if let Some(active) = entry {
+        let job_uuid = active.job_id;
+        active.session.abort();
         state.download_manager.update_external_job(job_uuid, |j| {
             let cleaned_err = error_message.clone().filter(|s| !s.trim().is_empty());
             j.persisted.status = if cleaned_err.is_some() {
@@ -1821,7 +1865,7 @@ pub fn p2p_update_receive_progress(
             .unwrap_or_else(|e| e.into_inner());
         receives
             .get(&receive_id)
-            .map(|(job_id, _)| *job_id)
+            .map(|active| active.job_id)
             .ok_or_else(|| CommandError::new("p2p", "Unknown P2P receive session"))?
     };
     state.download_manager.update_external_job(job_uuid, |j| {
@@ -1838,6 +1882,576 @@ pub fn p2p_update_receive_progress(
         j.stage = Some("downloading".into());
     });
     Ok(())
+}
+
+#[tauri::command]
+pub fn p2p_load_resume_state(
+    state: Shared<'_>,
+    session_id: String,
+) -> Result<Option<P2pResumeCheckpoint>, CommandError> {
+    state
+        .p2p_resume_store
+        .load(&session_id)
+        .map_err(|e| err("p2p_resume", e))
+}
+
+#[tauri::command]
+pub fn p2p_save_resume_state(
+    state: Shared<'_>,
+    checkpoint: P2pResumeCheckpoint,
+) -> Result<(), CommandError> {
+    state
+        .p2p_resume_store
+        .save(&checkpoint)
+        .map_err(|e| err("p2p_resume", e))
+}
+
+#[tauri::command]
+pub fn p2p_clear_resume_state(
+    state: Shared<'_>,
+    session_id: String,
+) -> Result<(), CommandError> {
+    if let Ok(Some(cp)) = state.p2p_resume_store.load(&session_id) {
+        let in_use = state
+            .p2p_receives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|active| active.session.staging_dir() == cp.staging_dir);
+        if !in_use {
+            if let Some(name) = cp.staging_dir.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with(".downdone-p2p-") {
+                    if let Ok(meta) = std::fs::symlink_metadata(&cp.staging_dir) {
+                        if !meta.file_type().is_symlink() && meta.is_dir() {
+                            let _ = std::fs::remove_dir_all(&cp.staging_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    state
+        .p2p_resume_store
+        .remove(&session_id)
+        .map_err(|e| err("p2p_resume", e))
+}
+
+#[tauri::command]
+pub fn p2p_begin_resume_receive(
+    state: Shared<'_>,
+    session_id: String,
+    job_id: Option<String>,
+) -> Result<P2pReceiveStartedDto, CommandError> {
+    let checkpoint = state
+        .p2p_resume_store
+        .load(&session_id)
+        .map_err(|e| err("p2p_resume", e))?
+        .ok_or_else(|| {
+            CommandError::new(
+                "p2p_resume",
+                "No valid P2P resume checkpoint found (missing or expired)",
+            )
+        })?;
+    let session = P2pReceiveSession::resume_existing(
+        checkpoint.manifest.clone(),
+        &checkpoint.destination_dir,
+        &checkpoint.staging_dir,
+        &checkpoint.completed_file_ids,
+    )
+    .map_err(|e| err("p2p_resume", e))?;
+    let job_uuid = match job_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => id(raw)?,
+        None => Uuid::new_v4(),
+    };
+
+    let completed_set: HashSet<u32> = checkpoint.completed_file_ids.iter().copied().collect();
+    let mut offsets = HashMap::new();
+    let mut resumed_bytes: u64 = 0;
+    for file in &checkpoint.manifest.files {
+        if completed_set.contains(&file.id) {
+            offsets.insert(file.id, file.size_bytes);
+            resumed_bytes = resumed_bytes.saturating_add(file.size_bytes);
+        }
+    }
+    if let Some(cur_id) = checkpoint.current_file_id {
+        if !completed_set.contains(&cur_id) {
+            offsets.insert(cur_id, checkpoint.current_file_offset);
+            resumed_bytes = resumed_bytes.saturating_add(checkpoint.current_file_offset);
+        }
+    }
+    let clamped_bytes = resumed_bytes.min(checkpoint.manifest.total_bytes);
+    let total_bytes = i64::try_from(checkpoint.manifest.total_bytes).ok();
+    let initial_bytes = i64::try_from(clamped_bytes).unwrap_or(i64::MAX);
+    let dest_preview = checkpoint
+        .destination_dir
+        .join(&checkpoint.manifest.root_name)
+        .to_string_lossy()
+        .into_owned();
+
+    state.download_manager.update_external_job(job_uuid, |j| {
+        j.persisted.name = checkpoint.manifest.root_name.clone();
+        j.persisted.local_path = dest_preview;
+        j.persisted.is_directory = checkpoint.manifest.is_directory;
+        j.persisted.resource_type = if checkpoint.manifest.is_directory {
+            LinkResourceType::Folder
+        } else {
+            LinkResourceType::File
+        };
+        j.persisted.provider_id = "p2p-share".into();
+        j.persisted.provider_label = Some("P2P Share".into());
+        j.persisted.engine_id = DownloadEngineKind::P2pShare;
+        j.persisted.expected_size = total_bytes;
+        j.persisted.total_bytes = total_bytes;
+        j.persisted.bytes_downloaded = initial_bytes;
+        j.persisted.status = DownloadStatus::Downloading;
+        j.persisted.started_at = Some(state.clock.now());
+        j.persisted.completed_at = None;
+        j.persisted.error_message = None;
+        j.stage = Some("downloading".into());
+    });
+
+    let receive_id = Uuid::new_v4().to_string();
+    state
+        .p2p_receives
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            receive_id.clone(),
+            ActiveP2pReceive {
+                job_id: job_uuid,
+                destination_dir: checkpoint.destination_dir,
+                session,
+            },
+        );
+    state
+        .p2p_receive_offsets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(receive_id.clone(), offsets);
+
+    Ok(P2pReceiveStartedDto {
+        receive_id,
+        job_id: job_uuid.to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn p2p_tail_hash(
+    state: Shared<'_>,
+    receive_id: String,
+    file_id: u32,
+    offset: u64,
+) -> Result<Option<String>, CommandError> {
+    let state_arc = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let receives = state_arc
+            .p2p_receives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = receives
+            .get(&receive_id)
+            .ok_or_else(|| CommandError::new("p2p_resume", "Unknown P2P receive session"))?;
+        active
+            .session
+            .compute_file_tail_hash(file_id, offset)
+            .map_err(|e| err("p2p_resume", e))
+    })
+    .await
+    .map_err(|e| err("p2p_resume", e))?
+}
+
+#[tauri::command]
+pub async fn p2p_truncate_receive_file(
+    state: Shared<'_>,
+    receive_id: String,
+    file_id: u32,
+    offset: u64,
+) -> Result<u64, CommandError> {
+    let state_arc = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let mut receives = state_arc
+            .p2p_receives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = receives
+            .get_mut(&receive_id)
+            .ok_or_else(|| CommandError::new("p2p_resume", "Unknown P2P receive session"))?;
+        active
+            .session
+            .truncate_file_to(file_id, offset)
+            .map_err(|e| err("p2p_resume", e))?;
+        let mut all_offsets = state_arc
+            .p2p_receive_offsets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        all_offsets
+            .entry(receive_id)
+            .or_default()
+            .insert(file_id, offset);
+        Ok(offset)
+    })
+    .await
+    .map_err(|e| err("p2p_resume", e))?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn p2p_pause_receive_for_resume(
+    state: Shared<'_>,
+    receive_id: String,
+    session_id: String,
+    resume_token_hex: String,
+    resume_auth_key_hex: String,
+    completed_file_ids: Vec<u32>,
+    current_file_id: Option<u32>,
+    current_file_offset: u64,
+) -> Result<(), CommandError> {
+    let mut active = state
+        .p2p_receives
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&receive_id)
+        .ok_or_else(|| CommandError::new("p2p_resume", "Unknown P2P receive session"))?;
+    state
+        .p2p_receive_offsets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&receive_id);
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let checkpoint = P2pResumeCheckpoint {
+        session_id,
+        resume_token_hex,
+        resume_auth_key_hex,
+        manifest: active.session.manifest().clone(),
+        destination_dir: active.destination_dir.clone(),
+        staging_dir: active.session.staging_dir().to_path_buf(),
+        completed_file_ids,
+        current_file_id,
+        current_file_offset,
+        created_at_unix: now_unix,
+        expires_at_unix: now_unix.saturating_add(P2P_RESUME_WINDOW_SECS),
+    };
+    state
+        .p2p_resume_store
+        .save(&checkpoint)
+        .map_err(|e| err("p2p_resume", e))?;
+
+    active.session.keep_staging_on_drop(true);
+    let job_uuid = active.job_id;
+    drop(active);
+
+    state.download_manager.update_external_job(job_uuid, |j| {
+        j.persisted.status = DownloadStatus::Paused;
+        j.persisted.error_message = None;
+        j.speed = None;
+        j.eta = None;
+        j.stage = Some("paused".into());
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn p2p_verify_sender_tail_hash(
+    state: Shared<'_>,
+    send_id: String,
+    file_id: u32,
+    offset: u64,
+    expected_hex: String,
+) -> Result<bool, CommandError> {
+    let source_path = {
+        let sends = state.p2p_sends.lock().unwrap_or_else(|e| e.into_inner());
+        let files = sends
+            .get(&send_id)
+            .ok_or_else(|| CommandError::new("p2p_resume", "Unknown P2P send session"))?;
+        files
+            .get(file_id as usize)
+            .cloned()
+            .ok_or_else(|| {
+                CommandError::new("p2p_resume", "Unknown file id in P2P send session")
+            })?
+    };
+    tokio::task::spawn_blocking(move || verify_sender_tail_hash(&source_path, offset, &expected_hex))
+        .await
+        .map_err(|e| err("p2p_resume", e))?
+        .map_err(|e| err("p2p_resume", e))
+}
+
+fn unique_target_path(dir: &Path, safe_name: &str) -> PathBuf {
+    let initial = dir.join(safe_name);
+    if !initial.exists() {
+        return initial;
+    }
+    let candidate = Path::new(safe_name);
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(safe_name);
+    let ext = candidate.extension().and_then(|e| e.to_str());
+    for n in 2..10_000u32 {
+        let name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let path = dir.join(name);
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(format!("{stem}-{}", Uuid::new_v4().simple()))
+}
+
+#[tauri::command]
+pub async fn open_browser_download(
+    app: AppHandle,
+    state: Shared<'_>,
+    url: String,
+    destination_dir: Option<String>,
+) -> Result<(), CommandError> {
+    let validated = validate_public_url(&url).map_err(|e| err("browser", e))?;
+    let parsed_url = tauri::Url::parse(validated.as_str()).map_err(|e| err("browser", e))?;
+    let target_dir = destination_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.effective_download_dir());
+    std::fs::create_dir_all(&target_dir).map_err(|e| err("path", e))?;
+
+    let label = format!("browser-{}", Uuid::new_v4().simple());
+    let in_flight: Arc<Mutex<HashMap<String, (Uuid, PathBuf)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let state_for_dl = state.inner().clone();
+    let app_for_dl = app.clone();
+
+    tauri::webview::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed_url))
+        .title("DownDone Browser")
+        .inner_size(1040.0, 720.0)
+        .resizable(true)
+        .incognito(true)
+        .on_navigation(|nav_url| validate_public_url(nav_url.as_str()).is_ok())
+        .on_download(move |webview, event| match event {
+            tauri::webview::DownloadEvent::Requested {
+                url: dl_url,
+                destination,
+            } => {
+                if validate_public_url(dl_url.as_str()).is_err() {
+                    return false;
+                }
+                let raw_name = destination
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        dl_url
+                            .path_segments()
+                            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_else(|| "download".into());
+                let safe_name = safe_local_name(&raw_name, "download");
+                let final_path = unique_target_path(&target_dir, &safe_name);
+                let final_file_name = final_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&safe_name)
+                    .to_string();
+                *destination = final_path.clone();
+
+                let job_id = Uuid::new_v4();
+                let dl_url_str = dl_url.as_str().to_string();
+                let final_path_str = final_path.to_string_lossy().into_owned();
+                state_for_dl.download_manager.update_external_job(job_id, |j| {
+                    j.persisted.name = final_file_name.clone();
+                    j.persisted.source_path = dl_url_str.clone();
+                    j.persisted.local_path = final_path_str;
+                    j.persisted.is_directory = false;
+                    j.persisted.resource_type = LinkResourceType::File;
+                    j.persisted.provider_id = "browser".into();
+                    j.persisted.provider_label = Some("Browser".into());
+                    j.persisted.engine_id = DownloadEngineKind::Webkit;
+                    j.persisted.expected_size = None;
+                    j.persisted.total_bytes = None;
+                    j.persisted.bytes_downloaded = 0;
+                    j.persisted.status = DownloadStatus::Downloading;
+                    j.persisted.started_at = Some(state_for_dl.clock.now());
+                    j.persisted.completed_at = None;
+                    j.persisted.error_message = None;
+                    j.persisted
+                        .metadata
+                        .insert("browserDownload".into(), "true".into());
+                    j.stage = Some("downloading".into());
+                });
+
+                in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(dl_url_str.clone(), (job_id, final_path));
+
+                let _ = app_for_dl.emit(
+                    "browser:download-started",
+                    BrowserDownloadStartedDto {
+                        job_id: job_id.to_string(),
+                        file_name: final_file_name,
+                        url: dl_url_str,
+                    },
+                );
+                true
+            }
+            tauri::webview::DownloadEvent::Finished {
+                url: dl_url,
+                path,
+                success,
+            } => {
+                let (entry, has_more) = {
+                    let mut map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = map.remove(dl_url.as_str());
+                    (entry, !map.is_empty())
+                };
+                if let Some((job_id, fallback_path)) = entry {
+                    let actual_path = path.unwrap_or(fallback_path);
+                    let actual_path_str = actual_path.to_string_lossy().into_owned();
+                    let final_name = actual_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("download")
+                        .to_string();
+                    let error_msg = if success {
+                        None
+                    } else {
+                        Some("Browser download failed or was cancelled.".to_string())
+                    };
+                    let file_size = if success {
+                        std::fs::metadata(&actual_path)
+                            .ok()
+                            .and_then(|m| i64::try_from(m.len()).ok())
+                    } else {
+                        None
+                    };
+                    state_for_dl.download_manager.update_external_job(job_id, |j| {
+                        j.persisted.name = final_name.clone();
+                        j.persisted.local_path = actual_path_str.clone();
+                        if success {
+                            if let Some(bytes) = file_size {
+                                j.persisted.bytes_downloaded = bytes;
+                                j.persisted.total_bytes = Some(bytes);
+                            }
+                            j.persisted.status = DownloadStatus::Completed;
+                            j.persisted.error_message = None;
+                        } else {
+                            j.persisted.status = DownloadStatus::Failed;
+                            j.persisted.error_message = error_msg.clone();
+                        }
+                        j.persisted.completed_at = Some(state_for_dl.clock.now());
+                        j.speed = None;
+                        j.eta = None;
+                        j.stage = None;
+                    });
+                    let _ = app_for_dl.emit(
+                        "browser:download-finished",
+                        BrowserDownloadFinishedDto {
+                            job_id: job_id.to_string(),
+                            file_name: final_name,
+                            path: success.then_some(actual_path_str),
+                            success,
+                            error_message: error_msg,
+                        },
+                    );
+                }
+                if !has_more {
+                    let _ = webview.window().close();
+                }
+                true
+            }
+            _ => true,
+        })
+        .build()
+        .map_err(|e| err("browser", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn take_pending_open_target(state: Shared<'_>) -> Option<PendingOpenTargetDto> {
+    state.take_pending_open_target()
+}
+
+#[tauri::command]
+pub fn get_torrent_association_status() -> TorrentAssociationStatusDto {
+    #[cfg(windows)]
+    {
+        let status = downdone_platform_win::associations::get_torrent_association_status();
+        TorrentAssociationStatusDto {
+            is_default: status.is_default,
+            current_prog_id: status.current_prog_id,
+            registered: status.registered,
+            supported: true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        TorrentAssociationStatusDto {
+            is_default: false,
+            current_prog_id: None,
+            registered: false,
+            supported: false,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn register_torrent_association(
+    app: AppHandle,
+) -> Result<TorrentAssociationStatusDto, CommandError> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| err("associations", e))?;
+        let status = downdone_platform_win::associations::register_torrent_and_protocol(&exe)
+            .map_err(|e| err("associations", e))?;
+        if !status.is_default {
+            use tauri_plugin_opener::OpenerExt;
+            let _ = app
+                .opener()
+                .open_url("ms-settings:defaultapps", None::<&str>);
+        }
+        Ok(TorrentAssociationStatusDto {
+            is_default: status.is_default,
+            current_prog_id: status.current_prog_id,
+            registered: status.registered,
+            supported: true,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Ok(TorrentAssociationStatusDto {
+            is_default: false,
+            current_prog_id: None,
+            registered: false,
+            supported: false,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn check_ytdlp_update(state: Shared<'_>) -> Result<YtdlpUpdateInfoDto, CommandError> {
+    let status = state.dependencies.validate("yt-dlp").await;
+    let installed_version = status.version.filter(|v| !v.trim().is_empty());
+    let latest_version = crate::installer::check_ytdlp_latest_version()
+        .await
+        .map_err(|e| err("ytdlp_update", e))?;
+    let update_available = installed_version
+        .as_deref()
+        .is_some_and(|inst| crate::installer::is_newer_ytdlp_version(inst, &latest_version));
+    Ok(YtdlpUpdateInfoDto {
+        installed_version,
+        latest_version,
+        update_available,
+    })
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

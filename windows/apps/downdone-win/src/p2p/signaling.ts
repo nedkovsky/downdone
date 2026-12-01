@@ -7,6 +7,7 @@ import {
   DEFAULT_SIGNALING_ORIGIN,
   computeSenderAuthProof,
   computeSignalingResumeProof,
+  computeSignalingResumeProofFromAuthKey,
   sanitizeStunOnlyIceServers,
 } from './crypto';
 import type { PeerRole, StunIceServer } from './crypto';
@@ -51,6 +52,7 @@ export type SignalingAuthConfig =
       sessionId: string;
       mode: 'initial' | 'resume';
       resumeTokenBytes?: Uint8Array | null;
+      resumeAuthKeyBytes?: Uint8Array | null;
     };
 
 function normalizeOrigin(origin: string): string {
@@ -193,8 +195,13 @@ export class SignalingClient {
               sessionId: this.config.sessionId,
               proof,
             });
-          } else if (this.config.mode === 'resume' && this.config.resumeTokenBytes) {
-            const proof = await computeSignalingResumeProof(this.config.resumeTokenBytes, nonce);
+          } else if (
+            this.config.mode === 'resume' &&
+            (this.config.resumeTokenBytes || this.config.resumeAuthKeyBytes)
+          ) {
+            const proof = this.config.resumeTokenBytes
+              ? await computeSignalingResumeProof(this.config.resumeTokenBytes, nonce)
+              : await computeSignalingResumeProofFromAuthKey(this.config.resumeAuthKeyBytes!, nonce);
             if (this.closed) return;
             this.sendJson({
               type: 'AUTH_RECEIVER',
@@ -232,7 +239,7 @@ export class SignalingClient {
       case 'PEER_JOINED':
       case 'PEER_CONNECTED': {
         this.events.onPeerJoined?.({
-          mode: 'initial',
+          mode: msg.mode === 'resume' ? 'resume' : 'initial',
           peerId: typeof msg.peerId === 'string' ? msg.peerId : undefined,
         });
         break;

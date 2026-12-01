@@ -9,6 +9,7 @@ use crate::{
             MediaDownloadMode, MediaExportOptions, MediaVideoContainer, MAX_LIVE_DURATION_SECONDS,
             MIN_LIVE_DURATION_SECONDS,
         },
+        photo::download_photo_item,
         platforms::classify_media_url,
         service::{
             apply_no_window, build_hardened_ytdlp_args, classify_ytdlp_error, read_bounded,
@@ -1179,6 +1180,70 @@ impl YtdlpDownloadEngine {
             .as_deref()
             .and_then(|raw| serde_json::from_str::<MediaExportOptions>(raw).ok())
             .unwrap_or_else(|| MediaExportOptions::from_job_metadata(&job.persisted.metadata));
+        if let Some(photo_index) = options.photo_index {
+            if control.is_cancelled() {
+                return Ok(DownloadExecutionOutcome::Cancelled);
+            }
+            self.mark_non_pausable(job.persisted.id);
+            on_progress(DownloadEngineProgress {
+                bytes_downloaded: 0,
+                total_bytes: job.persisted.expected_size,
+                stage: Some("downloading".to_string()),
+                indeterminate: true,
+                ..Default::default()
+            });
+
+            let local_target = PathBuf::from(&job.persisted.local_path);
+            let (dest_dir, base_name) = if local_target.is_dir() || job.persisted.is_directory {
+                (local_target, job.persisted.name.clone())
+            } else {
+                let parent = local_target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let stem = local_target
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| job.persisted.name.clone());
+                (parent, stem)
+            };
+
+            let (destination, final_size) = tokio::select! {
+                _ = control.cancelled() => return Ok(DownloadExecutionOutcome::Cancelled),
+                res = download_photo_item(
+                    &matched.normalized_url,
+                    photo_index,
+                    &dest_dir,
+                    &base_name,
+                    job.persisted.allow_overwrite,
+                ) => res?,
+            };
+
+            if control.is_cancelled() {
+                return Ok(DownloadExecutionOutcome::Cancelled);
+            }
+
+            let delivered_name = destination
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned);
+            let final_i64 = i64::try_from(final_size).unwrap_or(i64::MAX);
+            on_progress(DownloadEngineProgress {
+                bytes_downloaded: final_i64,
+                total_bytes: Some(final_i64),
+                stage: Some("finishing".to_string()),
+                indeterminate: false,
+                delivered_name,
+                delivered_destination: Some(destination),
+                delivered_is_directory: Some(false),
+                ..Default::default()
+            });
+            return Ok(DownloadExecutionOutcome::Completed);
+        }
+
         let requested_live = options.live_duration_seconds.is_some();
 
         if control.is_cancelled() {
@@ -1457,7 +1522,19 @@ impl DownloadEngine for YtdlpDownloadEngine {
 
     fn supports_pause(&self, job: &DownloadJob) -> bool {
         let meta = &job.persisted.metadata;
-        if meta.contains_key("mediaLiveMinutes") || meta.contains_key("mediaLiveDurationSeconds") {
+        if meta.contains_key("mediaLiveMinutes")
+            || meta.contains_key("mediaLiveDurationSeconds")
+            || meta.contains_key("mediaPhotoIndex")
+        {
+            return false;
+        }
+        if job
+            .persisted
+            .media_options_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<MediaExportOptions>(raw).ok())
+            .is_some_and(|opts| opts.photo_index.is_some())
+        {
             return false;
         }
         if matches!(

@@ -17,12 +17,44 @@ pub enum ThemePreference {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
 pub enum Language {
     #[default]
+    #[serde(rename = "system")]
     System,
+    #[serde(rename = "en")]
     En,
+    #[serde(rename = "ru")]
     Ru,
+    #[serde(rename = "zh-Hans")]
+    ZhHans,
+    #[serde(rename = "zh-Hant")]
+    ZhHant,
+    #[serde(rename = "es")]
+    Es,
+    #[serde(rename = "de")]
+    De,
+    #[serde(rename = "fr")]
+    Fr,
+    #[serde(rename = "ja")]
+    Ja,
+    #[serde(rename = "ko")]
+    Ko,
+    #[serde(rename = "pt-BR")]
+    PtBr,
+    #[serde(rename = "it")]
+    It,
+    #[serde(rename = "tr")]
+    Tr,
+    #[serde(rename = "pl")]
+    Pl,
+    #[serde(rename = "uk")]
+    Uk,
+    #[serde(rename = "nl")]
+    Nl,
+    #[serde(rename = "id")]
+    Id,
+    #[serde(rename = "vi")]
+    Vi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -52,6 +84,8 @@ pub struct AppSettings {
     pub torrent_settings: TorrentSettings,
     #[serde(default)]
     pub torrent_notice_accepted: bool,
+    #[serde(default)]
+    pub torrent_association_prompt_dismissed: bool,
     pub custom_component_paths: BTreeMap<String, String>,
 }
 
@@ -70,6 +104,7 @@ impl Default for AppSettings {
             lan_device_name: None,
             torrent_settings: TorrentSettings::default(),
             torrent_notice_accepted: false,
+            torrent_association_prompt_dismissed: false,
             custom_component_paths: BTreeMap::new(),
         }
     }
@@ -265,5 +300,53 @@ mod tests {
         assert_eq!(reloaded.torrent_settings.max_concurrent_torrents, 8);
         assert_eq!(reloaded.torrent_settings.seed_ratio_limit, 2.5);
         assert!(reloaded.torrent_notice_accepted);
+        assert!(!reloaded.torrent_association_prompt_dismissed);
+    }
+
+    #[test]
+    fn all_17_languages_and_system_roundtrip_exact_bcp47_tags() {
+        let expected = [
+            (Language::System, "system"),
+            (Language::En, "en"),
+            (Language::Ru, "ru"),
+            (Language::ZhHans, "zh-Hans"),
+            (Language::ZhHant, "zh-Hant"),
+            (Language::Es, "es"),
+            (Language::De, "de"),
+            (Language::Fr, "fr"),
+            (Language::Ja, "ja"),
+            (Language::Ko, "ko"),
+            (Language::PtBr, "pt-BR"),
+            (Language::It, "it"),
+            (Language::Tr, "tr"),
+            (Language::Pl, "pl"),
+            (Language::Uk, "uk"),
+            (Language::Nl, "nl"),
+            (Language::Id, "id"),
+            (Language::Vi, "vi"),
+        ];
+        assert_eq!(expected.len(), 18);
+        for (variant, tag) in expected {
+            let serialized = serde_json::to_string(&variant).unwrap();
+            assert_eq!(serialized, format!("\"{tag}\""));
+            let deserialized: Language = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(deserialized, variant);
+        }
+    }
+
+    #[test]
+    fn torrent_association_prompt_dismissed_defaults_false_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), br#"{"language":"pt-BR"}"#).unwrap();
+        let store = AppSettingsStore::new(dir.path());
+        let mut settings = store.load();
+        assert_eq!(settings.language, Language::PtBr);
+        assert!(!settings.torrent_association_prompt_dismissed);
+
+        settings.torrent_association_prompt_dismissed = true;
+        store.save(&settings).unwrap();
+        let raw = fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(raw.contains("\"torrentAssociationPromptDismissed\": true"));
+        assert!(store.load().torrent_association_prompt_dismissed);
     }
 }

@@ -1,3 +1,5 @@
+import type { LanguageSetting } from '../i18n/translations';
+
 export interface CommandError {
   code: string;
   message: string;
@@ -100,7 +102,7 @@ export interface OAuthPendingResultDto {
 }
 
 export type ThemePreference = 'system' | 'light' | 'dark';
-export type Language = 'system' | 'en' | 'ru';
+export type Language = LanguageSetting;
 export type OverwriteBehavior = 'ask' | 'skip' | 'replace';
 
 export interface TorrentSettings {
@@ -144,6 +146,7 @@ export interface AppSettings {
   lanDeviceName: string | null;
   torrentSettings: TorrentSettings;
   torrentNoticeAccepted: boolean;
+  torrentAssociationPromptDismissed: boolean;
   customComponentPaths: Record<string, string>;
 }
 
@@ -226,6 +229,7 @@ export interface MediaExportOptions {
   subtitleLanguage?: string | null;
   includeThumbnail: boolean;
   liveDurationSeconds?: number | null;
+  photoIndex?: number | null;
 }
 
 export interface MediaQualityOption {
@@ -249,6 +253,7 @@ export interface MediaPlaylistItem {
   url: string;
   durationSeconds?: number | null;
   thumbnailUrl?: string | null;
+  photoIndex?: number | null;
 }
 
 export interface MediaMetadata {
@@ -267,6 +272,8 @@ export interface MediaMetadata {
   hasSubtitles: boolean;
   subtitleLanguages?: string[];
   playlistItems: MediaPlaylistItem[];
+  isPhotoPost?: boolean;
+  photoItems?: MediaPlaylistItem[];
 }
 
 export interface TorrentFileEntry {
@@ -372,6 +379,7 @@ export interface EnqueueMediaItem {
   title: string;
   thumbnailUrl?: string | null;
   platformName?: string | null;
+  photoIndex?: number | null;
 }
 
 export interface EnqueueMediaRequest {
@@ -413,6 +421,54 @@ export interface P2pPreparedSendDto {
 export interface P2pReceiveStartedDto {
   receiveId: string;
   jobId: string;
+}
+
+export interface TorrentAssociationStatusDto {
+  isDefault: boolean;
+  currentProgId: string | null;
+  registered: boolean;
+  supported: boolean;
+}
+
+export interface PendingOpenTargetDto {
+  kind: 'torrentFile' | 'p2pShare';
+  value: string;
+}
+
+export interface BrowserDownloadStartedDto {
+  jobId: string;
+  fileName: string;
+  url: string;
+}
+
+export interface YtdlpUpdateInfoDto {
+  installedVersion: string | null;
+  latestVersion: string;
+  updateAvailable: boolean;
+}
+
+export interface P2pResumeCheckpoint {
+  sessionId: string;
+  resumeTokenHex: string;
+  resumeAuthKeyHex: string;
+  manifest: P2pManifest;
+  destinationDir: string;
+  stagingDir: string;
+  completedFileIds: number[];
+  currentFileId: number | null;
+  currentFileOffset: number;
+  createdAtUnix: number;
+  expiresAtUnix: number;
+}
+
+export interface P2pPauseReceiveForResumeParams {
+  receiveId: string;
+  sessionId: string;
+  resumeTokenHex: string;
+  resumeAuthKeyHex: string;
+  completedFileIds: number[];
+  currentFileId: number | null;
+  currentFileOffset: number;
 }
 
 export function isComponentUsable(c: ComponentStatusDto): boolean {

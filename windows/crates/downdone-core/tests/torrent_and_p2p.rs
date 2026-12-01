@@ -2,9 +2,11 @@ use downdone_core::{
     downloads::engine::DownloadEngine,
     models::download_job::DownloadEngineKind,
     p2p::{
-        compute_file_sha256, parse_p2p_share_link, prepare_send_manifest, read_verified_chunk,
-        validate_ice_servers, P2pError, P2pManifest, P2pManifestFile, P2pReceiveSession,
-        DEFAULT_SIGNALING_ORIGIN, DEFAULT_STUN_URL, MAX_CHUNK_SIZE,
+        compute_file_sha256, compute_tail_hash, parse_p2p_share_link, prepare_send_manifest,
+        read_verified_chunk, validate_ice_servers, verify_sender_tail_hash, P2pError, P2pManifest,
+        P2pManifestFile, P2pReceiveSession, P2pResumeCheckpoint, P2pResumeStore,
+        DEFAULT_SIGNALING_ORIGIN, DEFAULT_STUN_URL, MAX_CHUNK_SIZE, P2P_RESUME_WINDOW_SECS,
+        P2P_TAIL_HASH_LEN,
     },
     torrent::{
         bencode::{self, BencodeValue},
@@ -683,5 +685,295 @@ fn p2p_rejects_symlinks_and_unsafe_manifest_paths() {
     assert!(matches!(
         P2pReceiveSession::new(dst_dir.path(), reserved_manifest),
         Err(P2pError::UnsafePath(_))
+    ));
+}
+
+// ============================================================================
+// 9. 6-Hour P2P Resume Store, Tail-Hash & Resumed Staged Receiver Tests
+// ============================================================================
+
+#[test]
+fn p2p_resume_store_saves_loads_expires_and_prunes_checkpoints() {
+    let tmp = TempDir::new().unwrap();
+    let store = P2pResumeStore::new(tmp.path());
+
+    assert_eq!(P2P_RESUME_WINDOW_SECS, 6 * 3600);
+    assert_eq!(P2P_TAIL_HASH_LEN, 65_536);
+
+    let manifest = P2pManifest {
+        root_name: "archive.tar".into(),
+        is_directory: false,
+        total_bytes: 1_000_000,
+        files: vec![P2pManifestFile {
+            id: 0,
+            relative_path: "archive.tar".into(),
+            size_bytes: 1_000_000,
+        }],
+    };
+
+    let created_at = 1_700_000_000u64;
+    let checkpoint = P2pResumeCheckpoint {
+        session_id: "Session_AbC-123".into(),
+        resume_token_hex: "aa".repeat(32),
+        resume_auth_key_hex: "bb".repeat(32),
+        manifest: manifest.clone(),
+        destination_dir: tmp.path().join("dest"),
+        staging_dir: tmp.path().join("dest/.downdone-p2p-stage"),
+        completed_file_ids: vec![],
+        current_file_id: Some(0),
+        current_file_offset: 131_072,
+        created_at_unix: created_at,
+        expires_at_unix: created_at + P2P_RESUME_WINDOW_SECS,
+    };
+
+    store.save(&checkpoint).unwrap();
+
+    // Verify camelCase JSON format and Unix 0600 permissions
+    let cp_path = store.checkpoint_path(&checkpoint.session_id).unwrap();
+    assert!(cp_path.is_file());
+    let raw_json = fs::read_to_string(&cp_path).unwrap();
+    assert!(raw_json.contains("\"sessionId\""));
+    assert!(raw_json.contains("\"resumeTokenHex\""));
+    assert!(raw_json.contains("\"resumeAuthKeyHex\""));
+    assert!(raw_json.contains("\"currentFileOffset\""));
+    assert!(raw_json.contains("\"expiresAtUnix\""));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cp_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Active within 6-hour window -> loads identically
+    let loaded = store
+        .load_at(&checkpoint.session_id, created_at + P2P_RESUME_WINDOW_SECS - 1)
+        .unwrap()
+        .expect("checkpoint should be valid before expiry");
+    assert_eq!(loaded, checkpoint);
+
+    // At or past expiry -> returns None and deletes file from disk
+    let expired = store
+        .load_at(&checkpoint.session_id, created_at + P2P_RESUME_WINDOW_SECS)
+        .unwrap();
+    assert!(expired.is_none());
+    assert!(
+        !cp_path.exists(),
+        "expired checkpoint file must be deleted on load"
+    );
+
+    // prune_expired_at deletes only expired checkpoints and preserves fresh ones
+    let mut old_cp = checkpoint.clone();
+    old_cp.session_id = "old_session_01".into();
+    old_cp.expires_at_unix = created_at + 100;
+
+    let mut fresh_cp = checkpoint;
+    fresh_cp.session_id = "fresh_session_02".into();
+    fresh_cp.expires_at_unix = created_at + P2P_RESUME_WINDOW_SECS;
+
+    store.save(&old_cp).unwrap();
+    store.save(&fresh_cp).unwrap();
+
+    let pruned = store.prune_expired_at(created_at + 100).unwrap();
+    assert_eq!(pruned, 1);
+    assert!(store.load_at(&old_cp.session_id, created_at).unwrap().is_none());
+    assert!(store
+        .load_at(&fresh_cp.session_id, created_at + 100)
+        .unwrap()
+        .is_some());
+
+    store.remove(&fresh_cp.session_id).unwrap();
+    assert!(store
+        .load_at(&fresh_cp.session_id, created_at + 100)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn p2p_tail_hash_computes_and_verifies_match_and_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let src_path = tmp.path().join("payload.bin");
+    let data: Vec<u8> = (0..150_000).map(|i| ((i * 31) % 251) as u8).collect();
+    fs::write(&src_path, &data).unwrap();
+
+    // Offset 0 -> None
+    assert_eq!(compute_tail_hash(&src_path, 0).unwrap(), None);
+    assert!(verify_sender_tail_hash(&src_path, 0, "").unwrap());
+    assert!(!verify_sender_tail_hash(&src_path, 0, &"00".repeat(32)).unwrap());
+
+    // Offset smaller than 64 KiB -> hashes [0..offset)
+    let small_offset = 10_000u64;
+    let small_hash = compute_tail_hash(&src_path, small_offset)
+        .unwrap()
+        .expect("non-zero offset must return a tail hash");
+    assert_eq!(small_hash.len(), 64);
+    assert!(verify_sender_tail_hash(&src_path, small_offset, &small_hash).unwrap());
+    assert!(verify_sender_tail_hash(&src_path, small_offset, &small_hash.to_uppercase()).unwrap());
+
+    // Offset larger than 64 KiB -> hashes exact last 65,536 bytes [offset-65536..offset)
+    let large_offset = 120_000u64;
+    let large_hash = compute_tail_hash(&src_path, large_offset)
+        .unwrap()
+        .expect("large offset must return a tail hash");
+    assert!(verify_sender_tail_hash(&src_path, large_offset, &large_hash).unwrap());
+
+    // Mutate a byte inside the 64 KiB tail window -> mismatch!
+    let mut tampered_tail = data.clone();
+    tampered_tail[(large_offset as usize) - 10] ^= 0xFF;
+    let tampered_path = tmp.path().join("tampered.bin");
+    fs::write(&tampered_path, &tampered_tail).unwrap();
+    assert!(!verify_sender_tail_hash(&tampered_path, large_offset, &large_hash).unwrap());
+
+    // Malformed / wrong-length hex -> false
+    assert!(!verify_sender_tail_hash(&src_path, large_offset, "deadbeef").unwrap());
+    assert!(!verify_sender_tail_hash(&src_path, large_offset, &"z".repeat(64)).unwrap());
+
+    // Offset past file length -> OutOfBounds error
+    assert!(matches!(
+        compute_tail_hash(&src_path, data.len() as u64 + 1),
+        Err(P2pError::OutOfBounds(_))
+    ));
+}
+
+#[test]
+fn p2p_partial_receive_resumes_truncates_and_verifies_full_sha256() {
+    let src_dir = TempDir::new().unwrap();
+    let dst_dir = TempDir::new().unwrap();
+
+    let bundle = src_dir.path().join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+
+    let file0_path = bundle.join("alpha.bin");
+    let file1_path = bundle.join("beta.bin");
+    let payload0: Vec<u8> = (0..40_000).map(|i| (i % 173) as u8).collect();
+    let payload1: Vec<u8> = (0..220_000).map(|i| ((i * 7) % 241) as u8).collect();
+    fs::write(&file0_path, &payload0).unwrap();
+    fs::write(&file1_path, &payload1).unwrap();
+
+    let (manifest, sources) = prepare_send_manifest(&[bundle.clone()]).unwrap();
+    let sha0 = compute_file_sha256(&sources[0]).unwrap();
+    let sha1 = compute_file_sha256(&sources[1]).unwrap();
+
+    // Phase 1: Receive file 0 completely, receive 130,000 bytes of file 1, then simulate disconnect.
+    let staging_dir;
+    let checkpoint_offset = 100_000u64;
+    {
+        let mut session = P2pReceiveSession::new(dst_dir.path(), manifest.clone()).unwrap();
+        staging_dir = session.staging_dir().to_path_buf();
+
+        // Complete & verify file 0
+        let c0 = read_verified_chunk(&sources[0], 0, payload0.len()).unwrap();
+        session.write_chunk(0, 0, &c0).unwrap();
+        assert_eq!(session.finish_file(0, &sha0).unwrap(), sha0);
+
+        // Partially write file 1: write 100,000 valid bytes + 10,000 trailing bytes (simulating
+        // unacknowledged/dirty tail beyond checkpoint_offset that truncate_file_to must strip!)
+        let part_a = read_verified_chunk(&sources[1], 0, checkpoint_offset as usize).unwrap();
+        session.write_chunk(1, 0, &part_a).unwrap();
+        let dirty_tail = vec![0xEEu8; 10_000];
+        session.write_chunk(1, checkpoint_offset, &dirty_tail).unwrap();
+
+        assert!(session.file_stage_path(1).unwrap().is_file());
+
+        // Preserve staging on drop for 6-hour resume
+        session.keep_staging_on_drop(true);
+    }
+    assert!(
+        staging_dir.is_dir(),
+        "staging directory must survive drop when keep_staging_on_drop(true)"
+    );
+
+    // Phase 2: Reopen session via resume_existing, verify tail hash at checkpoint_offset,
+    // truncate dirty tail, stream remaining bytes, verify full-file SHA-256, and finalize!
+    let mut resumed =
+        P2pReceiveSession::resume_existing(manifest.clone(), dst_dir.path(), &staging_dir, &[0])
+            .unwrap();
+
+    let tail_hash = resumed
+        .compute_file_tail_hash(1, checkpoint_offset)
+        .unwrap()
+        .expect("tail hash must be present for non-zero offset");
+    assert!(verify_sender_tail_hash(&sources[1], checkpoint_offset, &tail_hash).unwrap());
+
+    resumed.truncate_file_to(1, checkpoint_offset).unwrap();
+    assert_eq!(
+        fs::metadata(resumed.file_stage_path(1).unwrap())
+            .unwrap()
+            .len(),
+        checkpoint_offset
+    );
+
+    let mut offset = checkpoint_offset;
+    while offset < payload1.len() as u64 {
+        let len = ((payload1.len() as u64 - offset) as usize).min(32_768);
+        let chunk = read_verified_chunk(&sources[1], offset, len).unwrap();
+        let written = resumed.write_chunk(1, offset, &chunk).unwrap();
+        offset += len as u64;
+        assert_eq!(written, offset);
+    }
+
+    // finish_file must check full-file SHA-256 across [0..checkpoint_offset) + [checkpoint_offset..end)
+    let verified_sha1 = resumed.finish_file(1, &sha1).unwrap();
+    assert_eq!(verified_sha1, sha1);
+
+    let published = resumed.finalize().unwrap();
+    assert_eq!(published, dst_dir.path().join("bundle"));
+    assert!(!staging_dir.exists(), "staging dir must be removed on finalize");
+    assert_eq!(fs::read(published.join("alpha.bin")).unwrap(), payload0);
+    assert_eq!(fs::read(published.join("beta.bin")).unwrap(), payload1);
+}
+
+#[test]
+fn p2p_resumed_file_with_tampered_prefix_fails_full_sha256_verification() {
+    let src_dir = TempDir::new().unwrap();
+    let dst_dir = TempDir::new().unwrap();
+
+    let file_path = src_dir.path().join("video.bin");
+    let payload: Vec<u8> = (0..180_000).map(|i| (i % 223) as u8).collect();
+    fs::write(&file_path, &payload).unwrap();
+
+    let (manifest, sources) = prepare_send_manifest(&[file_path]).unwrap();
+    let expected_sha = compute_file_sha256(&sources[0]).unwrap();
+
+    let resume_offset = 100_000u64;
+    let staging_dir;
+    let stage_file_path;
+    {
+        let mut session = P2pReceiveSession::new(dst_dir.path(), manifest.clone()).unwrap();
+        staging_dir = session.staging_dir().to_path_buf();
+        stage_file_path = session.file_stage_path(0).unwrap().to_path_buf();
+        let first_part = read_verified_chunk(&sources[0], 0, resume_offset as usize).unwrap();
+        session.write_chunk(0, 0, &first_part).unwrap();
+        session.keep_staging_on_drop(true);
+    }
+
+    // Tamper with byte 0 (BEFORE the 64 KiB tail window, so tail hash at 100_000 still matches,
+    // proving why truncate_file_to MUST re-hash [0..offset) for full-file SHA-256!)
+    let mut staged_bytes = fs::read(&stage_file_path).unwrap();
+    staged_bytes[0] ^= 0xFF;
+    fs::write(&stage_file_path, &staged_bytes).unwrap();
+
+    let mut resumed =
+        P2pReceiveSession::resume_existing(manifest, dst_dir.path(), &staging_dir, &[]).unwrap();
+
+    // Tail hash at 100_000 covers [34_464..100_000) so it matches the sender
+    let tail_hash = resumed
+        .compute_file_tail_hash(0, resume_offset)
+        .unwrap()
+        .unwrap();
+    assert!(verify_sender_tail_hash(&sources[0], resume_offset, &tail_hash).unwrap());
+
+    resumed.truncate_file_to(0, resume_offset).unwrap();
+    let remainder = read_verified_chunk(
+        &sources[0],
+        resume_offset,
+        payload.len() - resume_offset as usize,
+    )
+    .unwrap();
+    resumed.write_chunk(0, resume_offset, &remainder).unwrap();
+
+    // Full-file SHA-256 MUST catch the tampered byte 0!
+    assert!(matches!(
+        resumed.finish_file(0, &expected_sha),
+        Err(P2pError::ChecksumMismatch { file_id: 0, .. })
     ));
 }

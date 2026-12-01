@@ -51,6 +51,31 @@ struct ContentView: View {
                     savedNormalHeight = newSize.height
                 }
             }
+            .sheet(isPresented: $appModel.showingComponentSetupPrompt) {
+                ComponentSetupSheet(installer: appModel.componentInstaller)
+                    .environmentObject(appModel)
+                    .environmentObject(localization)
+                    .environment(\.locale, localization.locale)
+            }
+            .alert(
+                L10n.t("Use DownDone for .torrent files?"),
+                isPresented: $appModel.showingTorrentAssociationPrompt
+            ) {
+                Button(L10n.t("Set as Default")) {
+                    Task {
+                        try? await TorrentAssociationManager.shared.setAsDefaultTorrentHandler()
+                        appModel.dismissTorrentAssociationPrompt(dontAskAgain: false)
+                    }
+                }
+                Button(L10n.t("Not Now"), role: .cancel) {
+                    appModel.dismissTorrentAssociationPrompt(dontAskAgain: false)
+                }
+                Button(L10n.t("Don't Ask Again")) {
+                    appModel.dismissTorrentAssociationPrompt(dontAskAgain: true)
+                }
+            } message: {
+                Text(L10n.t("Double-clicking a .torrent file in Finder will open it directly in DownDone."))
+            }
         }
         .background(
             BentoWindowAccessor(backgroundColor: palette.canvasNSColor) { window in
@@ -527,7 +552,7 @@ private struct BentoHeaderButton<Content: View>: View {
     var body: some View {
         Button(action: action) {
             content()
-                .foregroundStyle(isActive ? Color.white : palette.headerText)
+                .foregroundStyle(isActive ? palette.ink : palette.headerText)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(
@@ -539,6 +564,103 @@ private struct BentoHeaderButton<Content: View>: View {
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .help(help)
+    }
+}
+
+private struct ComponentSetupSheet: View {
+    @EnvironmentObject private var appModel: AppModel
+    @ObservedObject var installer: ComponentInstaller
+
+    private var relevantComponents: [ComponentStatus] {
+        appModel.components.filter { status in
+            ComponentInstaller.isDownloadable(status.id)
+                && (!status.isAvailable || installer.progress[status.id] != nil)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "shippingbox")
+                    .font(.title2)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("Download Components"))
+                        .font(.headline)
+                    Text(L10n.t("Some optional download components are not installed yet. Download them now to enable cloud, video, and audio downloads."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(relevantComponents, id: \.id.rawValue) { status in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(status.displayName)
+                                .font(.callout.weight(.medium))
+                            Spacer()
+                            if let progress = installer.progress[status.id] {
+                                Text(progress.message)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if status.isAvailable {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            } else {
+                                Text(L10n.t("Not found"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if let progress = installer.progress[status.id], progress.running {
+                            ProgressView(value: progress.fraction)
+                                .progressViewStyle(.linear)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                }
+            }
+
+            if !appModel.isAria2Available {
+                Text(L10n.t("For direct HTTP and BitTorrent downloads, install aria2 via Homebrew (brew install aria2) or choose an executable in Settings → Components."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button(L10n.t("Don't Ask Again")) {
+                    appModel.dismissComponentSetupPrompt(dontAskAgain: true)
+                }
+                .disabled(installer.isBusy)
+
+                Spacer()
+
+                Button(L10n.t("Later")) {
+                    appModel.dismissComponentSetupPrompt(dontAskAgain: false)
+                }
+                .disabled(installer.isBusy)
+
+                Button(L10n.t("Download Components")) {
+                    Task { await appModel.downloadMissingComponents() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(installer.isBusy || appModel.missingDownloadableComponents.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .interactiveDismissDisabled(installer.isBusy)
+        .onDisappear {
+            appModel.scheduleTorrentAssociationPromptIfNeeded()
+        }
     }
 }
 

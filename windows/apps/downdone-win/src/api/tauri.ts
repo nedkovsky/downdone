@@ -4,6 +4,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
   AccountDto,
   AppSettings,
+  BrowserDownloadStartedDto,
   CloudProvider,
   ComponentDownloadProgressDto,
   ComponentStatusDto,
@@ -18,10 +19,15 @@ import type {
   LanSnapshot,
   OAuthPendingResultDto,
   P2pManifest,
+  P2pPauseReceiveForResumeParams,
   P2pPreparedSendDto,
   P2pReceiveStartedDto,
+  P2pResumeCheckpoint,
+  PendingOpenTargetDto,
   ResolvedAnyLinkDto,
+  TorrentAssociationStatusDto,
   TorrentInspectionDto,
+  YtdlpUpdateInfoDto,
 } from '../types/ipc';
 
 export const api = {
@@ -146,6 +152,35 @@ export const api = {
     downloadedBytes: number,
     speedBytesPerSec: number | null,
   ) => invoke<void>('p2p_update_receive_progress', { receiveId, downloadedBytes, speedBytesPerSec }),
+  p2pLoadResumeState: (sessionId: string) =>
+    invoke<P2pResumeCheckpoint | null>('p2p_load_resume_state', { sessionId }),
+  p2pSaveResumeState: (checkpoint: P2pResumeCheckpoint) =>
+    invoke<void>('p2p_save_resume_state', { checkpoint }),
+  p2pClearResumeState: (sessionId: string) =>
+    invoke<void>('p2p_clear_resume_state', { sessionId }),
+  p2pBeginResumeReceive: (sessionId: string, jobId: string | null = null) =>
+    invoke<P2pReceiveStartedDto>('p2p_begin_resume_receive', { sessionId, jobId }),
+  p2pTailHash: (receiveId: string, fileId: number, offset: number) =>
+    invoke<string | null>('p2p_tail_hash', { receiveId, fileId, offset }),
+  p2pTruncateReceiveFile: (receiveId: string, fileId: number, offset: number) =>
+    invoke<number>('p2p_truncate_receive_file', { receiveId, fileId, offset }),
+  p2pPauseReceiveForResume: (params: P2pPauseReceiveForResumeParams) =>
+    invoke<void>('p2p_pause_receive_for_resume', { ...params }),
+  p2pVerifySenderTailHash: (sendId: string, fileId: number, offset: number, expectedHex: string) =>
+    invoke<boolean>('p2p_verify_sender_tail_hash', { sendId, fileId, offset, expectedHex }),
+
+  openBrowserDownload: (url: string, destinationDir: string | null = null) =>
+    invoke<void>('open_browser_download', { url, destinationDir }),
+  onBrowserDownloadStarted: (callback: (event: BrowserDownloadStartedDto) => void) =>
+    listen<BrowserDownloadStartedDto>('browser:download-started', (event) => callback(event.payload)),
+
+  getTorrentAssociationStatus: () =>
+    invoke<TorrentAssociationStatusDto>('get_torrent_association_status'),
+  registerTorrentAssociation: () =>
+    invoke<TorrentAssociationStatusDto>('register_torrent_association'),
+  takePendingOpenTarget: () => invoke<PendingOpenTargetDto | null>('take_pending_open_target'),
+
+  checkYtdlpUpdate: () => invoke<YtdlpUpdateInfoDto>('check_ytdlp_update'),
 
   openUrl,
 };

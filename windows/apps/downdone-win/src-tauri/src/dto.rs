@@ -208,6 +208,8 @@ pub struct EnqueueMediaItem {
     pub thumbnail_url: Option<String>,
     #[serde(default)]
     pub platform_name: Option<String>,
+    #[serde(default)]
+    pub photo_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -265,4 +267,46 @@ pub struct P2pPreparedSendDto {
 pub struct P2pReceiveStartedDto {
     pub receive_id: String,
     pub job_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOpenTargetDto {
+    pub kind: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentAssociationStatusDto {
+    pub is_default: bool,
+    pub current_prog_id: Option<String>,
+    pub registered: bool,
+    pub supported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtdlpUpdateInfoDto {
+    pub installed_version: Option<String>,
+    pub latest_version: String,
+    pub update_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDownloadStartedDto {
+    pub job_id: String,
+    pub file_name: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDownloadFinishedDto {
+    pub job_id: String,
+    pub file_name: String,
+    pub path: Option<String>,
+    pub success: bool,
+    pub error_message: Option<String>,
 }

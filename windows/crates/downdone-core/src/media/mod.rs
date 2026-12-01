@@ -4,6 +4,7 @@ pub mod cache;
 pub mod cookies;
 pub mod engine;
 pub mod metadata;
+pub mod photo;
 pub mod platforms;
 pub mod service;
 
@@ -67,6 +68,11 @@ pub use metadata::{
     build_format_selector, parse_ytdlp_json, FormatPlan, MediaAudioFormat, MediaAudioLanguage,
     MediaDownloadMode, MediaExportOptions, MediaMetadata, MediaPlaylistItem, MediaQualityOption,
     MediaStreamFormat, MediaTrackState, MediaVideoContainer,
+};
+pub use photo::{
+    detect_image_extension, download_photo_item, load_photo_post, parse_photo_post_html,
+    supports_photo_post_url, PhotoPost, PhotoPostItem, MAX_PHOTO_HTML_BYTES, MAX_PHOTO_IMAGE_BYTES,
+    MAX_PHOTO_REDIRECTS,
 };
 pub use platforms::{classify_media_url, MediaPlatform, MediaPlatformMatch, MediaUrlKind};
 pub use service::{

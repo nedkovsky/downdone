@@ -222,6 +222,8 @@ pub struct MediaPlaylistItem {
     pub duration_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_index: Option<usize>,
 }
 
 /// Safe domain metadata returned to UI and cached in memory.
@@ -249,6 +251,10 @@ pub struct MediaMetadata {
     pub subtitle_languages: Vec<String>,
     #[serde(default)]
     pub playlist_items: Vec<MediaPlaylistItem>,
+    #[serde(default)]
+    pub is_photo_post: bool,
+    #[serde(default)]
+    pub photo_items: Vec<MediaPlaylistItem>,
     /// Safe parsed stream list used by `build_format_selector` and cache budgeting.
     #[serde(default, skip_serializing)]
     pub formats: Vec<MediaStreamFormat>,
@@ -287,6 +293,8 @@ pub struct MediaExportOptions {
     pub include_thumbnail: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_duration_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_index: Option<usize>,
 }
 
 fn default_quality_id() -> String {
@@ -312,6 +320,7 @@ impl Default for MediaExportOptions {
             subtitle_language: None,
             include_thumbnail: false,
             live_duration_seconds: None,
+            photo_index: None,
         }
     }
 }
@@ -411,6 +420,12 @@ impl MediaExportOptions {
             opts.live_duration_seconds =
                 Some(secs.clamp(MIN_LIVE_DURATION_SECONDS, MAX_LIVE_DURATION_SECONDS));
         }
+        if let Some(idx) = meta
+            .get("mediaPhotoIndex")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            opts.photo_index = Some(idx);
+        }
         opts
     }
 
@@ -460,6 +475,9 @@ impl MediaExportOptions {
             let clamped = secs.clamp(MIN_LIVE_DURATION_SECONDS, MAX_LIVE_DURATION_SECONDS);
             map.insert("mediaLiveDurationSeconds".into(), clamped.to_string());
             map.insert("mediaLiveMinutes".into(), (clamped / 60).max(1).to_string());
+        }
+        if let Some(idx) = self.photo_index {
+            map.insert("mediaPhotoIndex".into(), idx.to_string());
         }
         map
     }
@@ -886,6 +904,7 @@ fn parse_playlist_items(
             url: safe_url,
             duration_seconds,
             thumbnail_url,
+            photo_index: None,
         });
     }
 
@@ -1130,6 +1149,8 @@ pub fn parse_ytdlp_json(
             has_subtitles: false,
             subtitle_languages: Vec::new(),
             playlist_items,
+            is_photo_post: false,
+            photo_items: Vec::new(),
             formats: Vec::new(),
         });
     }
@@ -1350,6 +1371,8 @@ pub fn parse_ytdlp_json(
         has_subtitles: !subtitle_languages.is_empty(),
         subtitle_languages,
         playlist_items,
+        is_photo_post: false,
+        photo_items: Vec::new(),
         formats,
     })
 }

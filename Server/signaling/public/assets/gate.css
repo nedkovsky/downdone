@@ -14,5 +14,5 @@
 .gate-error { margin: 12px 0 0; color: var(--red); font-size: 12px; text-align: center; min-height: 18px; }
 .gate-footer, .gate-noscript { margin: 22px 0 0; text-align: center; color: var(--header); font-size: 11px; }
 .gate-footer a { text-decoration: none; }
-.gate-footer a:hover { color: #fff; }
+.gate-footer a:hover { color: var(--header-hover); }
 @media (max-width: 420px) { .gate-page { padding: 80px 16px; } .gate-box { padding: 30px 25px 20px; } .gate-top { top: 18px; right: 18px; } }

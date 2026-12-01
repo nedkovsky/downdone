@@ -149,7 +149,20 @@ pub fn run() {
             commands::p2p_finish_file,
             commands::p2p_finalize_receive,
             commands::p2p_abort_receive,
-            commands::p2p_update_receive_progress
+            commands::p2p_update_receive_progress,
+            commands::p2p_load_resume_state,
+            commands::p2p_save_resume_state,
+            commands::p2p_clear_resume_state,
+            commands::p2p_begin_resume_receive,
+            commands::p2p_tail_hash,
+            commands::p2p_truncate_receive_file,
+            commands::p2p_pause_receive_for_resume,
+            commands::p2p_verify_sender_tail_hash,
+            commands::open_browser_download,
+            commands::take_pending_open_target,
+            commands::get_torrent_association_status,
+            commands::register_torrent_association,
+            commands::check_ytdlp_update
         ])
         .build(tauri::generate_context!())
         .expect("error while building DownDone");
@@ -166,7 +179,8 @@ pub fn run() {
 mod tests {
     use super::dto::{
         AccountDto, CreatedTorrentShareDto, DownloadJobDto, OAuthPendingResultDto,
-        P2pReceiveStartedDto, ResolvedAnyLinkDto,
+        P2pReceiveStartedDto, PendingOpenTargetDto, ResolvedAnyLinkDto,
+        TorrentAssociationStatusDto, YtdlpUpdateInfoDto,
     };
 
     #[test]
@@ -269,5 +283,46 @@ mod tests {
                 assert!(!object.contains_key(key));
             }
         }
+    }
+
+    #[test]
+    fn pending_open_target_and_ytdlp_update_dtos_serialize_camel_case() {
+        let open_target = PendingOpenTargetDto {
+            kind: "p2pShare".into(),
+            value: "downdone://s/abc#secret".into(),
+        };
+        let open_json = serde_json::to_value(&open_target).unwrap();
+        assert_eq!(open_json["kind"], "p2pShare");
+        assert_eq!(open_json["value"], "downdone://s/abc#secret");
+        assert_eq!(
+            serde_json::from_value::<PendingOpenTargetDto>(open_json).unwrap(),
+            open_target
+        );
+
+        let update_info = YtdlpUpdateInfoDto {
+            installed_version: Some("2025.01.15".into()),
+            latest_version: "2025.03.31".into(),
+            update_available: true,
+        };
+        let update_json = serde_json::to_value(&update_info).unwrap();
+        assert_eq!(update_json["installedVersion"], "2025.01.15");
+        assert_eq!(update_json["latestVersion"], "2025.03.31");
+        assert_eq!(update_json["updateAvailable"], true);
+        assert_eq!(
+            serde_json::from_value::<YtdlpUpdateInfoDto>(update_json).unwrap(),
+            update_info
+        );
+
+        let assoc = TorrentAssociationStatusDto {
+            is_default: false,
+            current_prog_id: Some("DownDone.Torrent".into()),
+            registered: true,
+            supported: true,
+        };
+        let assoc_json = serde_json::to_value(&assoc).unwrap();
+        assert_eq!(assoc_json["isDefault"], false);
+        assert_eq!(assoc_json["currentProgId"], "DownDone.Torrent");
+        assert_eq!(assoc_json["registered"], true);
+        assert_eq!(assoc_json["supported"], true);
     }
 }

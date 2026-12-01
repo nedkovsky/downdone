@@ -136823,6 +136823,1596 @@
           }
         }
       }
+    },
+    "Don't Ask Again": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Don't Ask Again"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Больше не спрашивать"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不再询问"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不要再詢問"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No volver a preguntar"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nicht mehr fragen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ne plus demander"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今後表示しない"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다시 묻지 않기"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não perguntar novamente"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non chiedere più"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bir daha sorma"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie pytaj ponownie"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Більше не питати"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Niet meer vragen"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jangan tanya lagi"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không hỏi lại"
+          }
+        }
+      }
+    },
+    "Download Components": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download Components"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скачать компоненты"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载组件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下載元件"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Descargar componentes"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Komponenten herunterladen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Télécharger les composants"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンポーネントをダウンロード"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "구성요소 다운로드"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Baixar componentes"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scarica componenti"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bileşenleri İndir"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pobierz komponenty"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Завантажити компоненти"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Componenten downloaden"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unduh Komponen"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tải thành phần"
+          }
+        }
+      }
+    },
+    "For direct HTTP and BitTorrent downloads, install aria2 via Homebrew (brew install aria2) or choose an executable in Settings → Components.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For direct HTTP and BitTorrent downloads, install aria2 via Homebrew (brew install aria2) or choose an executable in Settings → Components."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для прямых HTTP- и BitTorrent-загрузок установите aria2 через Homebrew (brew install aria2) или выберите исполняемый файл в разделе Настройки → Компоненты."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如需使用直接 HTTP 和 BitTorrent 下载，请通过 Homebrew 安装 aria2（brew install aria2），或在「设置 → 组件」中选择可执行文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如需使用直接 HTTP 與 BitTorrent 下載，請透過 Homebrew 安裝 aria2（brew install aria2），或在「設定 → 元件」中選擇可執行檔。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para descargas directas HTTP y BitTorrent, instala aria2 con Homebrew (brew install aria2) o elige un ejecutable en Ajustes → Componentes."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für direkte HTTP- und BitTorrent-Downloads installiere aria2 über Homebrew (brew install aria2) oder wähle unter Einstellungen → Komponenten eine ausführbare Datei aus."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pour les téléchargements directs HTTP et BitTorrent, installez aria2 via Homebrew (brew install aria2) ou choisissez un exécutable dans Paramètres → Composants."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接 HTTP や BitTorrent ダウンロードを使うには、Homebrew で aria2 をインストールする（brew install aria2）か、「設定 → コンポーネント」で実行ファイルを選択してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "직접 HTTP 및 BitTorrent 다운로드를 사용하려면 Homebrew로 aria2를 설치하거나(brew install aria2) 설정 → 구성요소에서 실행 파일을 선택하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para downloads diretos HTTP e BitTorrent, instale o aria2 pelo Homebrew (brew install aria2) ou escolha um executável em Ajustes → Componentes."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Per i download diretti HTTP e BitTorrent, installa aria2 tramite Homebrew (brew install aria2) oppure scegli un eseguibile in Impostazioni → Componenti."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doğrudan HTTP ve BitTorrent indirmeleri için Homebrew ile aria2 yükleyin (brew install aria2) veya Ayarlar → Bileşenler bölümünden bir yürütülebilir dosya seçin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aby pobierać bezpośrednio przez HTTP i BitTorrent, zainstaluj aria2 przez Homebrew (brew install aria2) lub wybierz plik wykonywalny w Ustawienia → Komponenty."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для прямих HTTP- та BitTorrent-завантажень встановіть aria2 через Homebrew (brew install aria2) або виберіть виконуваний файл у Налаштування → Компоненти."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installeer aria2 via Homebrew (brew install aria2) voor directe HTTP- en BitTorrent-downloads, of kies een uitvoerbaar bestand in Instellingen → Componenten."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Untuk unduhan langsung HTTP dan BitTorrent, instal aria2 melalui Homebrew (brew install aria2) atau pilih file eksekusi di Pengaturan → Komponen."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Để tải trực tiếp qua HTTP và BitTorrent, hãy cài đặt aria2 qua Homebrew (brew install aria2) hoặc chọn tệp thực thi trong Cài Đặt → Thành Phần."
+          }
+        }
+      }
+    },
+    "Install with Homebrew (brew install aria2) or choose a trusted executable.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install with Homebrew (brew install aria2) or choose a trusted executable."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Установите через Homebrew (brew install aria2) или выберите доверенный исполняемый файл."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 Homebrew 安装（brew install aria2）或选择受信任的可执行文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 Homebrew 安裝（brew install aria2）或選擇受信任的可執行檔。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instala con Homebrew (brew install aria2) o elige un ejecutable de confianza."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mit Homebrew installieren (brew install aria2) oder eine vertrauenswürdige ausführbare Datei auswählen."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installez avec Homebrew (brew install aria2) ou choisissez un exécutable fiable."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Homebrew でインストール（brew install aria2）するか、信頼できる実行ファイルを選択してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Homebrew로 설치(brew install aria2)하거나 신뢰할 수 있는 실행 파일을 선택하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instale com o Homebrew (brew install aria2) ou escolha um executável confiável."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installa con Homebrew (brew install aria2) oppure scegli un eseguibile affidabile."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Homebrew ile yükleyin (brew install aria2) veya güvenilir bir yürütülebilir dosya seçin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zainstaluj przez Homebrew (brew install aria2) lub wybierz zaufany plik wykonywalny."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Встановіть через Homebrew (brew install aria2) або виберіть довірений виконуваний файл."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installeer via Homebrew (brew install aria2) of kies een vertrouwd uitvoerbaar bestand."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instal dengan Homebrew (brew install aria2) atau pilih file eksekusi tepercaya."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cài đặt bằng Homebrew (brew install aria2) hoặc chọn tệp thực thi đáng tin cậy."
+          }
+        }
+      }
+    },
+    "Later": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Later"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Позже"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍后"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍後"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Más tarde"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Später"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus tard"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "後で"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "나중에"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mais tarde"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Più tardi"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Daha sonra"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Później"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пізніше"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Later"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nanti"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Để sau"
+          }
+        }
+      }
+    },
+    "Not Now": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not Now"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не сейчас"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂不"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫時不要"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ahora no"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nicht jetzt"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pas maintenant"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今はしない"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "나중에"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agora não"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non ora"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Şimdi değil"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie teraz"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не зараз"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Niet nu"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak sekarang"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Không phải bây giờ"
+          }
+        }
+      }
+    },
+    "Some optional download components are not installed yet. Download them now to enable cloud, video, and audio downloads.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some optional download components are not installed yet. Download them now to enable cloud, video, and audio downloads."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Некоторые дополнительные компоненты загрузки ещё не установлены. Скачайте их сейчас, чтобы включить загрузки из облака, видео и аудио."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分可选下载组件尚未安装。立即下载以启用云盘、视频和音频下载功能。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分選用下載元件尚未安裝。立即下載以啟用雲端、影片與音訊下載功能。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Algunos componentes de descarga opcionales aún no están instalados. Descárgalos ahora para habilitar las descargas desde la nube, de vídeo y de audio."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einige optionale Download-Komponenten sind noch nicht installiert. Lade sie jetzt herunter, um Cloud-, Video- und Audio-Downloads zu aktivieren."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Certains composants de téléchargement facultatifs ne sont pas encore installés. Téléchargez-les maintenant pour activer les téléchargements cloud, vidéo et audio."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部のオプションダウンロードコンポーネントがまだインストールされていません。今すぐダウンロードして、クラウド・動画・音声のダウンロードを有効にします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일부 선택적 다운로드 구성요소가 아직 설치되지 않았습니다. 지금 다운로드하여 클라우드, 동영상 및 오디오 다운로드를 활성화하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alguns componentes opcionais de download ainda não estão instalados. Baixe-os agora para ativar downloads de nuvem, vídeo e áudio."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alcuni componenti opzionali di download non sono ancora installati. Scaricali ora per abilitare i download da cloud, video e audio."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bazı isteğe bağlı indirme bileşenleri henüz yüklenmedi. Bulut, video ve ses indirmelerini etkinleştirmek için şimdi indirin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Niektóre opcjonalne komponenty pobierania nie są jeszcze zainstalowane. Pobierz je teraz, aby włączyć pobieranie z chmury, wideo i audio."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Деякі додаткові компоненти завантаження ще не встановлені. Завантажте їх зараз, щоб увімкнути завантаження з хмари, відео та аудіо."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sommige optionele downloadcomponenten zijn nog niet geïnstalleerd. Download ze nu om cloud-, video- en audiodownloads in te schakelen."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beberapa komponen unduhan opsional belum terpasang. Unduh sekarang untuk mengaktifkan unduhan cloud, video, dan audio."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Một số thành phần tải xuống tùy chọn chưa được cài đặt. Tải ngay để bật tính năng tải đám mây, video và âm thanh."
+          }
+        }
+      }
+    },
+    "The component archive is unsafe or invalid.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The component archive is unsafe or invalid."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Архив компонента небезопасен или повреждён."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组件压缩包不安全或无效。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元件封存檔不安全或無效。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El archivo del componente no es seguro o no es válido."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Komponentenarchiv ist unsicher oder ungültig."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’archive du composant est dangereuse ou invalide."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンポーネントのアーカイブが安全ではないか無効です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "구성요소 아카이브가 안전하지 않거나 유효하지 않습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O arquivo compactado do componente não é seguro ou é inválido."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’archivio del componente non è sicuro o non è valido."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bileşen arşivi güvenli değil veya geçersiz."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archiwum komponentu jest niebezpieczne lub nieprawidłowe."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Архів компонента небезпечний або пошкоджений."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Het componentarchief is onveilig of ongeldig."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arsip komponen tidak aman atau tidak valid."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tệp lưu trữ thành phần không an toàn hoặc không hợp lệ."
+          }
+        }
+      }
+    },
+    "The component download failed or exceeded its size limit.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The component download failed or exceeded its size limit."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось скачать компонент или превышен допустимый размер файла."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组件下载失败或超出了大小限制。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元件下載失敗或超出大小限制。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La descarga del componente falló o superó el límite de tamaño."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Download der Komponente ist fehlgeschlagen oder hat das Größenlimit überschritten."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le téléchargement du composant a échoué ou a dépassé la taille maximale autorisée."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンポーネントのダウンロードに失敗したか、サイズ上限を超えました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "구성요소 다운로드에 실패했거나 크기 제한을 초과했습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O download do componente falhou ou excedeu o limite de tamanho."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il download del componente non è riuscito o ha superato il limite di dimensione."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bileşen indirilemedi veya boyut sınırını aştı."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pobieranie komponentu nie powiodło się lub przekroczyło limit rozmiaru."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося завантажити компонент або перевищено допустимий розмір."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Het downloaden van de component is mislukt of heeft de groottelimiet overschreden."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unduhan komponen gagal atau melebihi batas ukuran."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tải thành phần thất bại hoặc vượt quá giới hạn kích thước."
+          }
+        }
+      }
+    },
+    "The component failed its SHA-256 integrity check.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The component failed its SHA-256 integrity check."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Компонент не прошёл проверку целостности SHA-256."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组件未通过 SHA-256 完整性校验。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元件未通過 SHA-256 完整性驗證。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El componente no superó la comprobación de integridad SHA-256."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die SHA-256-Integritätsprüfung der Komponente ist fehlgeschlagen."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le composant n’a pas réussi la vérification d’intégrité SHA-256."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンポーネントの SHA-256 整合性チェックに失敗しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "구성요소가 SHA-256 무결성 검사를 통과하지 못했습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O componente falhou na verificação de integridade SHA-256."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il componente non ha superato il controllo di integrità SHA-256."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bileşen SHA-256 bütünlük doğrulamasından geçemedi."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Komponent nie przeszedł weryfikacji integralności SHA-256."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Компонент не пройшов перевірку цілісності SHA-256."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De component heeft de SHA-256-integriteitscontrole niet doorstaan."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Komponen gagal melewati pemeriksaan integritas SHA-256."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thành phần không vượt qua bước kiểm tra toàn vẹn SHA-256."
+          }
+        }
+      }
+    },
+    "The component is incompatible with this Mac or failed its version check.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The component is incompatible with this Mac or failed its version check."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Компонент несовместим с этим Mac или не прошёл проверку версии."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该组件与此 Mac 不兼容或未通过版本检查。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此元件與這部 Mac 不相容或未通過版本檢查。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El componente no es compatible con este Mac o no superó la comprobación de versión."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Komponente ist mit diesem Mac nicht kompatibel oder hat die Versionsprüfung nicht bestanden."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le composant est incompatible avec ce Mac ou a échoué à la vérification de version."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンポーネントはこの Mac と互換性がないか、バージョン確認に失敗しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "구성요소가 이 Mac과 호환되지 않거나 버전 확인에 실패했습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O componente é incompatível com este Mac ou falhou na verificação de versão."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il componente non è compatibile con questo Mac o non ha superato il controllo della versione."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bileşen bu Mac ile uyumlu değil veya sürüm denetiminden geçemedi."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Komponent jest niezgodny z tym Makiem lub nie przeszedł weryfikacji wersji."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Компонент несумісний із цим Mac або не пройшов перевірку версії."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De component is niet compatibel met deze Mac of heeft de versiecontrole niet doorstaan."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Komponen tidak kompatibel dengan Mac ini atau gagal pemeriksaan versi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thành phần không tương thích với máy Mac này hoặc không vượt qua kiểm tra phiên bản."
+          }
+        }
+      }
+    },
+    "Use DownDone for .torrent files?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use DownDone for .torrent files?"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Использовать DownDone для .torrent-файлов?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 DownDone 打开 .torrent 文件？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 DownDone 開啟 .torrent 檔案？"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Usar DownDone para archivos .torrent?"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DownDone für .torrent-Dateien verwenden?"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Utiliser DownDone pour les fichiers .torrent ?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".torrent ファイルに DownDone を使用しますか？"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".torrent 파일에 DownDone을 사용하시겠습니까?"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usar o DownDone para arquivos .torrent?"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usare DownDone per i file .torrent?"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".torrent dosyaları için DownDone kullanılsın mı?"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Używać DownDone do plików .torrent?"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Використовувати DownDone для .torrent-файлів?"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DownDone gebruiken voor .torrent-bestanden?"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gunakan DownDone untuk file .torrent?"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dùng DownDone cho tệp .torrent?"
+          }
+        }
+      }
+    },
+    "Verified (SHA-256 matched)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified (SHA-256 matched)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Проверено (SHA-256 совпал)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已验证（SHA-256 匹配）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已驗證（SHA-256 相符）"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verificado (SHA-256 coincidente)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geprüft (SHA-256 stimmt überein)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vérifié (SHA-256 conforme)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認済み（SHA-256 一致）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인됨 (SHA-256 일치)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verificado (SHA-256 compatível)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verificato (SHA-256 corrispondente)"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doğrulandı (SHA-256 eşleşti)"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zweryfikowano (SHA-256 zgodny)"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перевірено (SHA-256 збігається)"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geverifieerd (SHA-256 komt overeen)"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terverifikasi (SHA-256 cocok)"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đã xác minh (khớp SHA-256)"
+          }
+        }
+      }
+    },
+    "Verifying…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying…"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Проверка…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在验证…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在驗證…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verificando…"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wird geprüft…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vérification en cours…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認中…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인 중…"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verificando…"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifica in corso…"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doğrulanıyor…"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weryfikacja…"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перевірка…"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifiëren…"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memverifikasi…"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đang xác minh…"
+          }
+        }
+      }
+    },
+    "aria2 is not available as an official macOS binary. Install it with Homebrew: brew install aria2, or choose a trusted executable manually.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 is not available as an official macOS binary. Install it with Homebrew: brew install aria2, or choose a trusted executable manually."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для aria2 нет официального бинарного файла для macOS. Установите его через Homebrew: brew install aria2, или выберите доверенный исполняемый файл вручную."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 没有官方 macOS 二进制文件。请通过 Homebrew 安装：brew install aria2，或手动选择受信任的可执行文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 沒有官方 macOS 執行檔。請透過 Homebrew 安裝：brew install aria2，或手動選擇受信任的可執行檔。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 no está disponible como binario oficial para macOS. Instálalo con Homebrew: brew install aria2, o elige manualmente un ejecutable de confianza."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 ist nicht als offizielle macOS-Binärdatei verfügbar. Installiere es mit Homebrew: brew install aria2, oder wähle manuell eine vertrauenswürdige ausführbare Datei aus."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 n’est pas disponible sous forme de binaire officiel pour macOS. Installez-le avec Homebrew : brew install aria2, ou sélectionnez manuellement un exécutable fiable."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 には公式の macOS バイナリがありません。Homebrew でインストールする（brew install aria2）か、信頼できる実行ファイルを手動で選択してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2는 공식 macOS 바이너리로 제공되지 않습니다. Homebrew로 설치하거나(brew install aria2) 신뢰할 수 있는 실행 파일을 직접 선택하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O aria2 não está disponível como binário oficial para macOS. Instale-o com o Homebrew: brew install aria2, ou escolha manualmente um executável confiável."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 non è disponibile come binario ufficiale per macOS. Installalo con Homebrew: brew install aria2, oppure scegli manualmente un eseguibile affidabile."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 resmi bir macOS ikili dosyası olarak sunulmamaktadır. Homebrew ile yükleyin: brew install aria2 veya güvenilir bir yürütülebilir dosyayı elle seçin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 nie jest dostępny jako oficjalny plik binarny dla macOS. Zainstaluj go przez Homebrew: brew install aria2 lub ręcznie wybierz zaufany plik wykonywalny."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для aria2 немає офіційного бінарного файлу для macOS. Встановіть його через Homebrew: brew install aria2, або вручну виберіть довірений виконуваний файл."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 is niet beschikbaar als officiële macOS-binary. Installeer het met Homebrew: brew install aria2, of kies handmatig een vertrouwd uitvoerbaar bestand."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 tidak tersedia sebagai biner resmi macOS. Instal dengan Homebrew: brew install aria2, atau pilih file eksekusi tepercaya secara manual."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 không có bản nhị phân chính thức cho macOS. Hãy cài đặt bằng Homebrew: brew install aria2, hoặc chọn thủ công tệp thực thi đáng tin cậy."
+          }
+        }
+      }
     }
   }
 }

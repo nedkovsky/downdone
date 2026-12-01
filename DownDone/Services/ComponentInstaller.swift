@@ -41,18 +41,29 @@ enum InstallError: LocalizedError {
     case invalid, integrity, executable, archive, aria2
     var errorDescription: String? {
         switch self {
-        case .aria2: return "aria2 is not available as an official macOS binary. Install it with Homebrew: brew install aria2, or choose a trusted executable manually."
-        case .invalid: return "The component download failed or exceeded its size limit."
-        case .integrity: return "The component failed its SHA-256 integrity check."
-        case .executable: return "The component is incompatible with this Mac or failed its version check."
-        case .archive: return "The component archive is unsafe or invalid."
+        case .aria2: return L10n.t("aria2 is not available as an official macOS binary. Install it with Homebrew: brew install aria2, or choose a trusted executable manually.")
+        case .invalid: return L10n.t("The component download failed or exceeded its size limit.")
+        case .integrity: return L10n.t("The component failed its SHA-256 integrity check.")
+        case .executable: return L10n.t("The component is incompatible with this Mac or failed its version check.")
+        case .archive: return L10n.t("The component archive is unsafe or invalid.")
         }
     }
 }
 
 @MainActor final class ComponentInstaller: ObservableObject {
+    static let downloadableIDs: [DependencyComponentID] = [.rclone, .ytDlp, .ffmpeg, .ffprobe, .quickJS]
+    static func isDownloadable(_ id: DependencyComponentID) -> Bool {
+        downloadableIDs.contains(id)
+    }
+
     struct Progress { var fraction: Double?; var message: String; var running: Bool }
     @Published private(set) var progress: [DependencyComponentID: Progress] = [:]
+    @Published private(set) var isInstallingMissing = false
+
+    var isBusy: Bool {
+        isInstallingMissing || progress.values.contains(where: { $0.running })
+    }
+
     private struct Release {
         let url: String; let archiveHash: String; let member: String?
     }
@@ -66,9 +77,25 @@ enum InstallError: LocalizedError {
         default: return nil
         }
     }
+
+    func installMissing() async {
+        guard !isInstallingMissing else { return }
+        isInstallingMissing = true
+        defer { isInstallingMissing = false }
+
+        for id in Self.downloadableIDs {
+            if DependencyManager.shared.status(for: id).isAvailable {
+                continue
+            }
+            await install(id)
+            await DependencyManager.shared.validate(id, waitForCurrent: true)
+        }
+        await DependencyManager.shared.validateAll()
+    }
+
     func install(_ id: DependencyComponentID) async {
         guard progress[id]?.running != true else { return }
-        progress[id] = Progress(fraction: nil, message: "Downloading…", running: true)
+        progress[id] = Progress(fraction: nil, message: L10n.t("Downloading…"), running: true)
         do {
             guard id != .aria2 else { throw InstallError.aria2 }
             guard let descriptor = DependencyManager.shared.descriptor(for: id), let release = release(id), let url = URL(string: release.url) else { throw InstallError.invalid }
@@ -93,12 +120,12 @@ enum InstallError: LocalizedError {
                 buffer.append(byte)
                 if buffer.count >= 65_536 {
                     try output.write(contentsOf: buffer); buffer.removeAll(keepingCapacity: true)
-                    progress[id] = Progress(fraction: response.expectedContentLength > 0 ? Double(count) / Double(response.expectedContentLength) : nil, message: "Downloading…", running: true)
+                    progress[id] = Progress(fraction: response.expectedContentLength > 0 ? Double(count) / Double(response.expectedContentLength) : nil, message: L10n.t("Downloading…"), running: true)
                 }
             }
             try output.write(contentsOf: buffer); try output.close()
             guard count > 0, DownloadedComponentStore.validFile(archive, digest: release.archiveHash) else { throw InstallError.integrity }
-            progress[id] = Progress(fraction: nil, message: "Verifying…", running: true)
+            progress[id] = Progress(fraction: nil, message: L10n.t("Verifying…"), running: true)
             let binary = stage.appendingPathComponent(descriptor.executableName)
             if let member = release.member {
                 let listing = try await ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/zipinfo"), arguments: ["-1", archive.path], timeout: 15, environment: nil, onOutput: nil)
@@ -137,7 +164,7 @@ enum InstallError: LocalizedError {
             }
             let selection = DownloadedComponentStore.Selection(version: descriptor.pinnedVersion, sha256: descriptor.bundledSHA256, executableName: descriptor.executableName, installedAt: Date())
             try SecureFiles.writePrivateAtomic(try JSONEncoder().encode(selection), to: directory.appendingPathComponent("active.json"))
-            progress[id] = Progress(fraction: 1, message: "Downloaded", running: false)
+            progress[id] = Progress(fraction: 1, message: L10n.t("Downloaded"), running: false)
         } catch { progress[id] = Progress(fraction: nil, message: error.localizedDescription, running: false) }
     }
     func removeDownloaded(_ id: DependencyComponentID) throws {

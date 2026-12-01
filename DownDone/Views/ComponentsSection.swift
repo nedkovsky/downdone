@@ -6,7 +6,15 @@ import SwiftUI
 struct ComponentsSection: View {
     @EnvironmentObject private var appModel: AppModel
 
-    @StateObject private var installer = ComponentInstaller()
+    var body: some View {
+        ComponentsSectionContent(installer: appModel.componentInstaller)
+    }
+}
+
+private struct ComponentsSectionContent: View {
+    @EnvironmentObject private var appModel: AppModel
+    @ObservedObject var installer: ComponentInstaller
+
     @State private var expandedComponents: Set<String> = []
 
     var body: some View {
@@ -19,14 +27,11 @@ struct ComponentsSection: View {
 
                 Button(L10n.t("Download missing")) {
                     Task {
-                        for status in appModel.components where !status.isAvailable {
-                            await installer.install(status.id)
-                            await appModel.revalidateComponent(status.id)
-                        }
+                        await appModel.downloadMissingComponents()
                     }
                 }
                 .controlSize(.small)
-                .disabled(installer.progress.values.contains(where: { $0.running }))
+                .disabled(installer.isBusy || appModel.missingDownloadableComponents.isEmpty)
 
                 Button {
                     Task { await appModel.revalidateComponents() }
@@ -126,31 +131,58 @@ struct ComponentsSection: View {
                 }
                 Text(progress.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            HStack {
-                if !status.isAvailable {
-                    Button(L10n.t("Download")) {
-                        Task { await installer.install(status.id); await appModel.revalidateComponent(status.id) }
-                    }.disabled(installer.progress[status.id]?.running == true)
+            if !status.isAvailable && status.id == .aria2 {
+                HStack(spacing: 8) {
+                    Text(L10n.t("Install with Homebrew (brew install aria2) or choose a trusted executable."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(L10n.t("Choose file…")) {
+                        appModel.chooseComponentExecutable(.aria2)
+                    }
+                    .controlSize(.small)
                 }
-                if status.source == .downloaded {
-                    Button(L10n.t("Remove")) {
-                        Task {
-                            do { try installer.removeDownloaded(status.id) } catch { return }
-                            await appModel.revalidateComponent(status.id)
-                        }
-                    }.disabled(installer.progress[status.id]?.running == true)
+                .padding(.leading, 20)
+            } else if !status.isAvailable || status.source == .downloaded {
+                HStack {
+                    if !status.isAvailable && ComponentInstaller.isDownloadable(status.id) {
+                        Button(L10n.t("Download")) {
+                            Task {
+                                await installer.install(status.id)
+                                await appModel.revalidateComponent(status.id)
+                                if status.id == .rclone && appModel.isRcloneAvailable {
+                                    await appModel.refreshRemotes()
+                                }
+                            }
+                        }.disabled(installer.progress[status.id]?.running == true || installer.isInstallingMissing)
+                    }
+                    if status.source == .downloaded {
+                        Button(L10n.t("Remove")) {
+                            Task {
+                                do { try installer.removeDownloaded(status.id) } catch { return }
+                                await appModel.revalidateComponent(status.id)
+                            }
+                        }.disabled(installer.progress[status.id]?.running == true || installer.isInstallingMissing)
+                    }
                 }
-            }.controlSize(.small)
+                .controlSize(.small)
+                .padding(.leading, 20)
+            }
 
             if isExpanded(status.id.rawValue) {
                 detail(for: status)
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+                .fill(Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06))
         )
     }
 
@@ -171,6 +203,12 @@ struct ComponentsSection: View {
                     status.integrityVerified
                         ? L10n.t("Verified (SHA-256 matched; signed with the app)")
                         : L10n.t("Not verified")
+                )
+            }
+            if status.source == .downloaded {
+                labeledRow(
+                    L10n.t("Integrity"),
+                    L10n.t("Verified (SHA-256 matched)")
                 )
             }
             if status.source == .verifiedUpdate {
@@ -263,7 +301,7 @@ struct ComponentsSection: View {
     private func sourceBadge(_ source: DependencyComponentSource?) -> some View {
         if let source {
             HStack(spacing: 4) {
-                Image(systemName: source == .bundled ? "shippingbox.fill" : (source == .user ? "person.fill" : "desktopcomputer"))
+                Image(systemName: sourceIcon(for: source))
                     .font(.caption2)
                 Text(source.title)
             }
@@ -273,6 +311,16 @@ struct ComponentsSection: View {
             Text("—")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func sourceIcon(for source: DependencyComponentSource) -> String {
+        switch source {
+        case .bundled: "shippingbox.fill"
+        case .downloaded: "arrow.down.circle.fill"
+        case .verifiedUpdate: "checkmark.seal.fill"
+        case .user: "person.fill"
+        case .system: "desktopcomputer"
         }
     }
 

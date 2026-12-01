@@ -4,12 +4,13 @@ use downdone_core::{
     },
     media::{
         build_format_selector, build_hardened_ytdlp_args, classify_media_url,
-        classify_ytdlp_error,
+        classify_ytdlp_error, detect_image_extension,
         engine::{
             build_download_args, parse_ffprobe_json, resolve_destination_path, safe_base_name,
             verify_probed_media, MediaProgressParser,
         },
-        parse_ytdlp_json, sanitize_error_message, MediaAudioFormat, MediaCookieStore,
+        parse_photo_post_html, parse_ytdlp_json, photo::download_photo_item_with_fetcher,
+        sanitize_error_message, supports_photo_post_url, MediaAudioFormat, MediaCookieStore,
         MediaDownloadMode, MediaError, MediaExportOptions, MediaMetadataCache, MediaPlatform,
         MediaService, MediaToolPaths, MediaUrlKind, MediaVideoContainer, YtdlpArgsConfig,
         YtdlpDownloadEngine,
@@ -1392,4 +1393,343 @@ exit 0
         2,
         "cookie import must invalidate cache and re-probe"
     );
+}
+
+// MARK: - 9. Photo-Post Detection, Parsing, Magic Bytes & Download Tests
+
+#[test]
+fn photo_post_url_detection_matches_supported_platforms_and_rejects_videos() {
+    // Supported public photo-post URLs
+    assert_eq!(
+        supports_photo_post_url("https://www.pinterest.com/pin/123456789/"),
+        Some(MediaPlatform::Pinterest)
+    );
+    assert_eq!(
+        supports_photo_post_url("https://www.pinterest.com/pin/minimal-desk--987654321/"),
+        Some(MediaPlatform::Pinterest)
+    );
+    assert_eq!(
+        supports_photo_post_url("https://pin.it/abc123XYZ"),
+        Some(MediaPlatform::Pinterest)
+    );
+    assert_eq!(
+        supports_photo_post_url("https://www.instagram.com/p/CxYz12345/"),
+        Some(MediaPlatform::Instagram)
+    );
+    assert_eq!(
+        supports_photo_post_url("https://www.instagram.com/photographer/p/CxYz12345/"),
+        Some(MediaPlatform::Instagram)
+    );
+    assert_eq!(
+        supports_photo_post_url("https://www.tiktok.com/@creator/photo/7345678901234567890"),
+        Some(MediaPlatform::Tiktok)
+    );
+
+    // Non-photo / video URLs MUST be rejected
+    let rejected = [
+        "https://www.instagram.com/reel/CxYz12345/",
+        "https://www.instagram.com/tv/CxYz12345/",
+        "https://www.instagram.com/photographer/",
+        "https://www.tiktok.com/@creator/video/7345678901234567890",
+        "https://www.pinterest.com/user/board-name/",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/shorts/abc123",
+        "https://evil-pinterest.com/pin/123456789/",
+        "https://127.0.0.1/pin/123456789/",
+    ];
+    for url in rejected {
+        assert_eq!(
+            supports_photo_post_url(url),
+            None,
+            "expected non-photo URL to be rejected: {url}"
+        );
+    }
+}
+
+#[test]
+fn photo_post_html_meta_and_tiktok_json_parsing_and_video_rejection() {
+    // 1. Pinterest OpenGraph pin (including pin.it short URL -> canonical /pin/<id>)
+    let pin_html = r#"<!doctype html><html><head>
+        <meta property="og:type" content="pinterestapp:pin" />
+        <meta property="og:url" content="https://www.pinterest.com/pin/123456789/" />
+        <meta property="og:title" content="Nordic Desk &amp; Lamp &#x27;26" />
+        <meta property="og:image" content="https://i.pinimg.com/originals/aa/bb/cc/photo.jpg?foo=1&amp;bar=2" />
+        <meta property="og:image" content="https://i.pinimg.com/originals/aa/bb/cc/photo.jpg?foo=1&amp;bar=2" />
+    </head><body></body></html>"#;
+
+    let pin_post = parse_photo_post_html(
+        pin_html,
+        "https://pin.it/shortPin1",
+        MediaPlatform::Pinterest,
+    )
+    .expect("pin.it OpenGraph photo post should parse");
+    assert_eq!(pin_post.platform, MediaPlatform::Pinterest);
+    assert_eq!(pin_post.title, "Nordic Desk & Lamp '26");
+    assert_eq!(
+        pin_post.images,
+        vec!["https://i.pinimg.com/originals/aa/bb/cc/photo.jpg?foo=1&bar=2"]
+    );
+
+    // 2. Instagram OpenGraph article+image post and safe MediaMetadata conversion
+    let ig_html = r#"<html><head>
+        <meta property="og:type" content="article">
+        <meta name="medium" content="image">
+        <meta property="og:url" content="https://www.instagram.com/p/CxYz12345/">
+        <meta property="og:title" content="Sunset &quot;Alps&quot;">
+        <meta name="twitter:title" content="Photographer on Instagram">
+        <meta property="og:image" content="https://scontent.cdninstagram.com/v/photo1.jpg">
+        <meta property="og:image" content="http://insecure.example/ignore.jpg">
+        <meta property="og:image" content="https://scontent.cdninstagram.com/v/photo2.jpg">
+    </head></html>"#;
+
+    let ig_post = parse_photo_post_html(
+        ig_html,
+        "https://www.instagram.com/p/CxYz12345/",
+        MediaPlatform::Instagram,
+    )
+    .expect("Instagram photo post should parse");
+    assert_eq!(ig_post.title, "Sunset \"Alps\"");
+    assert_eq!(ig_post.images.len(), 2);
+
+    let meta = ig_post.to_media_metadata();
+    assert!(meta.is_photo_post);
+    assert_eq!(meta.photo_items.len(), 2);
+    assert_eq!(meta.photo_items[0].photo_index, Some(0));
+    assert_eq!(meta.photo_items[1].photo_index, Some(1));
+    assert_eq!(meta.photo_items[0].title, "Sunset \"Alps\" (1)");
+    assert_eq!(meta.photo_items[1].title, "Sunset \"Alps\" (2)");
+    // Source URL stays the canonical page URL, never a signed CDN URL
+    assert_eq!(
+        meta.photo_items[0].url,
+        "https://www.instagram.com/p/CxYz12345/"
+    );
+
+    // 3. TikTok __UNIVERSAL_DATA_FOR_REHYDRATION__ photo carousel parsing
+    let tiktok_html = r#"<html><head>
+        <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{
+            "__DEFAULT_SCOPE__": {
+                "webapp.video-detail": {
+                    "itemInfo": {
+                        "itemStruct": {
+                            "id": "7345678901234567890",
+                            "desc": "Tokyo Street Slideshow",
+                            "imagePost": {
+                                "images": [
+                                    { "imageURL": { "urlList": ["http://bad.example/1.jpg", "https://p16-sign.tiktokcdn.com/slide1.webp"] } },
+                                    { "imageURL": { "urlList": ["https://p16-sign.tiktokcdn.com/slide2.webp"] } },
+                                    { "imageURL": { "urlList": ["https://p16-sign.tiktokcdn.com/slide2.webp"] } }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }</script>
+    </head></html>"#;
+
+    let tt_post = parse_photo_post_html(
+        tiktok_html,
+        "https://www.tiktok.com/@creator/photo/7345678901234567890",
+        MediaPlatform::Tiktok,
+    )
+    .expect("TikTok photo carousel should parse");
+    assert_eq!(tt_post.platform, MediaPlatform::Tiktok);
+    assert_eq!(tt_post.title, "Tokyo Street Slideshow");
+    assert_eq!(
+        tt_post.images,
+        vec![
+            "https://p16-sign.tiktokcdn.com/slide1.webp",
+            "https://p16-sign.tiktokcdn.com/slide2.webp",
+        ]
+    );
+
+    // 4. Reject video posts across platforms
+    // 4a. Pinterest/Instagram page exposing og:video must be rejected
+    let og_video_html = r#"<html><head>
+        <meta property="og:type" content="pinterestapp:pin" />
+        <meta property="og:url" content="https://www.pinterest.com/pin/123456789/" />
+        <meta property="og:image" content="https://i.pinimg.com/poster.jpg" />
+        <meta property="og:video:url" content="https://v1.pinimg.com/videos/mc/720p.mp4" />
+    </head></html>"#;
+    assert_eq!(
+        parse_photo_post_html(
+            og_video_html,
+            "https://www.pinterest.com/pin/123456789/",
+            MediaPlatform::Pinterest,
+        ),
+        Err(MediaError::NoMedia)
+    );
+
+    // 4b. Instagram article post with twitter:title indicating video/reel must be rejected
+    let ig_video_html = r#"<html><head>
+        <meta property="og:type" content="article" />
+        <meta name="medium" content="image" />
+        <meta property="og:url" content="https://www.instagram.com/p/CxYz12345/" />
+        <meta name="twitter:title" content="Creator on Instagram: Clip • Instagram video" />
+        <meta property="og:image" content="https://scontent.cdninstagram.com/v/poster.jpg" />
+    </head></html>"#;
+    assert_eq!(
+        parse_photo_post_html(
+            ig_video_html,
+            "https://www.instagram.com/p/CxYz12345/",
+            MediaPlatform::Instagram,
+        ),
+        Err(MediaError::NoMedia)
+    );
+
+    // 4c. TikTok JSON lacking imagePost (normal video) must be rejected
+    let tiktok_video_html = r#"<html><head>
+        <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{
+            "__DEFAULT_SCOPE__": {
+                "webapp.video-detail": {
+                    "itemInfo": {
+                        "itemStruct": {
+                            "id": "7345678901234567890",
+                            "desc": "Video Only"
+                        }
+                    }
+                }
+            }
+        }</script>
+    </head></html>"#;
+    assert_eq!(
+        parse_photo_post_html(
+            tiktok_video_html,
+            "https://www.tiktok.com/@creator/photo/7345678901234567890",
+            MediaPlatform::Tiktok,
+        ),
+        Err(MediaError::NoMedia)
+    );
+
+    // 4d. Mismatched canonical post ID must be rejected
+    assert_eq!(
+        parse_photo_post_html(
+            pin_html,
+            "https://www.pinterest.com/pin/999999999/",
+            MediaPlatform::Pinterest,
+        ),
+        Err(MediaError::NoMedia)
+    );
+}
+
+#[test]
+fn photo_magic_bytes_detects_all_supported_image_formats_and_rejects_non_images() {
+    // JPEG
+    assert_eq!(detect_image_extension(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+    // PNG
+    assert_eq!(
+        detect_image_extension(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+        Some("png")
+    );
+    // GIF87a & GIF89a
+    assert_eq!(detect_image_extension(b"GIF87a\x01\x00"), Some("gif"));
+    assert_eq!(detect_image_extension(b"GIF89a\x01\x00"), Some("gif"));
+    // WebP
+    assert_eq!(
+        detect_image_extension(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+        Some("webp")
+    );
+    // HEIC direct brand (`heic`, `heix`) and `mif1` compatible brand
+    assert_eq!(
+        detect_image_extension(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heic"),
+        Some("heic")
+    );
+    assert_eq!(
+        detect_image_extension(b"\x00\x00\x00\x18ftypheix\x00\x00\x00\x00heix"),
+        Some("heic")
+    );
+    assert_eq!(
+        detect_image_extension(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heic"),
+        Some("heic")
+    );
+    // AVIF direct brand (`avif`, `avis`) and `mif1` compatible brand `avif`
+    assert_eq!(
+        detect_image_extension(b"\x00\x00\x00\x1Cftypavif\x00\x00\x00\x00mif1avif"),
+        Some("avif")
+    );
+    assert_eq!(
+        detect_image_extension(b"\x00\x00\x00\x1Cftypavis\x00\x00\x00\x00avis"),
+        Some("avif")
+    );
+    assert_eq!(
+        detect_image_extension(b"\x00\x00\x00\x1Cftypmif1\x00\x00\x00\x00miafavif"),
+        Some("avif")
+    );
+
+    // Non-images / HTML / MP4 / truncated data must be rejected
+    assert_eq!(detect_image_extension(b""), None);
+    assert_eq!(detect_image_extension(b"<!DOCTYPE html><html>"), None);
+    assert_eq!(detect_image_extension(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isom"), None);
+    assert_eq!(detect_image_extension(&[0xFF, 0xD8]), None);
+}
+
+#[tokio::test]
+async fn photo_item_download_verifies_magic_bytes_and_delivers_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let dest_dir = tmp.path().join("photos");
+
+    let page_url = "https://www.pinterest.com/pin/123456789/";
+    let image_url = "https://i.pinimg.com/originals/test/sample.png";
+    let html = format!(
+        r#"<html><head>
+            <meta property="og:type" content="pinterestapp:pin" />
+            <meta property="og:url" content="{page_url}" />
+            <meta property="og:title" content="Sample Pin" />
+            <meta property="og:image" content="{image_url}" />
+        </head></html>"#
+    );
+    let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+    let html_clone = html.clone();
+    let png_clone = png_bytes.clone();
+    let (saved_path, size) = download_photo_item_with_fetcher(
+        page_url,
+        0,
+        &dest_dir,
+        "Sample Pin",
+        false,
+        move |url, _limit| {
+            let html = html_clone.clone();
+            let png = png_clone.clone();
+            async move {
+                if url == page_url {
+                    Ok(html.into_bytes())
+                } else if url == image_url {
+                    Ok(png)
+                } else {
+                    Err(MediaError::NoMedia)
+                }
+            }
+        },
+    )
+    .await
+    .expect("valid PNG photo should download and save");
+
+    assert_eq!(saved_path, dest_dir.join("Sample Pin.png"));
+    assert_eq!(size, png_bytes.len() as u64);
+    assert_eq!(std::fs::read(&saved_path).unwrap(), png_bytes);
+
+    // Invalid image payload (HTML error page instead of image bytes) must fail verification
+    let html_clone = html.clone();
+    let err = download_photo_item_with_fetcher(
+        page_url,
+        0,
+        &dest_dir,
+        "Bad Pin",
+        false,
+        move |url, _limit| {
+            let html = html_clone.clone();
+            async move {
+                if url == page_url {
+                    Ok(html.into_bytes())
+                } else {
+                    Ok(b"<html>403 Forbidden</html>".to_vec())
+                }
+            }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, MediaError::FileVerificationFailed(_)));
+    assert!(!dest_dir.join("Bad Pin.png").exists());
 }

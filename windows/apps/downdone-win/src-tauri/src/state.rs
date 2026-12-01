@@ -1,5 +1,5 @@
 use crate::{
-    dto::{CommandError, OAuthPendingResultDto},
+    dto::{CommandError, OAuthPendingResultDto, PendingOpenTargetDto},
     settings::{AppSettings, AppSettingsStore},
 };
 use async_trait::async_trait;
@@ -26,14 +26,14 @@ use downdone_core::{
     },
     lan::manager::{LanIdentity, LanShareManager},
     media::{
-        MediaCookieStore, MediaError, MediaMetadataCache, MediaProxyFactory, MediaProxyGuard,
-        MediaService, MediaToolPaths, YtdlpDownloadEngine,
+        MediaCookieStore, MediaError, MediaExportOptions, MediaMetadataCache, MediaProxyFactory,
+        MediaProxyGuard, MediaService, MediaToolPaths, YtdlpDownloadEngine,
     },
     models::{
         account::AccountSource,
         download_job::{DownloadEngineKind, DownloadJob, DownloadStatus, TorrentSettings},
     },
-    p2p::P2pReceiveSession,
+    p2p::{P2pReceiveSession, P2pResumeStore},
     platform::{
         ApplicationPathsProvider, DependencyLocating, ProcessRunning, SecretStore, SleepProtecting,
     },
@@ -377,10 +377,21 @@ impl DownloadEngine for DynamicYtdlpDownloadEngine {
         control: JobControl,
         progress: ProgressSink,
     ) -> DownloadExecutionOutcome {
-        let Some(yt_dlp) = self.dependencies.sync_candidate_path("yt-dlp") else {
-            return DownloadExecutionOutcome::Failed(
-                "yt-dlp executable was not found. Install yt-dlp or configure its path.".into(),
-            );
+        let is_photo_job = job
+            .persisted
+            .media_options_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<MediaExportOptions>(raw).ok())
+            .map(|o| o.photo_index.is_some())
+            .unwrap_or_else(|| job.persisted.metadata.contains_key("mediaPhotoIndex"));
+        let yt_dlp = match self.dependencies.sync_candidate_path("yt-dlp") {
+            Some(path) => path,
+            None if is_photo_job => PathBuf::from("yt-dlp"),
+            None => {
+                return DownloadExecutionOutcome::Failed(
+                    "yt-dlp executable was not found. Install yt-dlp or configure its path.".into(),
+                );
+            }
         };
         let tools = MediaToolPaths {
             yt_dlp,
@@ -519,6 +530,46 @@ pub struct AccountUiStatus {
     pub needs_reconnect: bool,
 }
 
+pub struct ActiveP2pReceive {
+    pub job_id: Uuid,
+    pub destination_dir: PathBuf,
+    pub session: P2pReceiveSession,
+}
+
+pub fn detect_open_target_from_args<I, S>(args: I) -> Option<PendingOpenTargetDto>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for raw in args {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("downdone://") {
+            return Some(PendingOpenTargetDto {
+                kind: "p2pShare".into(),
+                value: trimmed.to_string(),
+            });
+        }
+        let path = std::path::Path::new(trimmed);
+        let is_torrent_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("torrent"));
+        if is_torrent_ext
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        {
+            return Some(PendingOpenTargetDto {
+                kind: "torrentFile".into(),
+                value: trimmed.to_string(),
+            });
+        }
+    }
+    None
+}
+
 pub struct AppState {
     pub paths: Arc<dyn ApplicationPathsProvider>,
     pub app_support_dir: PathBuf,
@@ -541,8 +592,10 @@ pub struct AppState {
     pub media_cookies: Arc<MediaCookieStore>,
     pub media_service: Arc<MediaService>,
     pub p2p_sends: Mutex<HashMap<String, Vec<PathBuf>>>,
-    pub p2p_receives: Mutex<HashMap<String, (Uuid, P2pReceiveSession)>>,
+    pub p2p_receives: Mutex<HashMap<String, ActiveP2pReceive>>,
     pub p2p_receive_offsets: Mutex<HashMap<String, HashMap<u32, u64>>>,
+    pub p2p_resume_store: P2pResumeStore,
+    pub pending_open_target: Mutex<Option<PendingOpenTargetDto>>,
     pub system_remotes: Arc<RwLock<Vec<RemoteConnection>>>,
     pub cached_account_names: RwLock<HashMap<String, String>>,
     pub account_statuses: RwLock<HashMap<String, AccountUiStatus>>,
@@ -752,6 +805,11 @@ impl AppState {
             )
             .map_err(|e| CommandError::new("downloads", e.to_string()))?,
         );
+        let p2p_resume_store = P2pResumeStore::new(&dir);
+        if let Err(e) = p2p_resume_store.prune_expired() {
+            tracing::warn!("Could not prune expired P2P resume checkpoints: {e}");
+        }
+        let pending_open_target = detect_open_target_from_args(std::env::args().skip(1));
         let state = Self {
             paths,
             app_support_dir: dir,
@@ -776,6 +834,8 @@ impl AppState {
             p2p_sends: Mutex::new(HashMap::new()),
             p2p_receives: Mutex::new(HashMap::new()),
             p2p_receive_offsets: Mutex::new(HashMap::new()),
+            p2p_resume_store,
+            pending_open_target: Mutex::new(pending_open_target),
             system_remotes,
             cached_account_names: RwLock::new(HashMap::new()),
             account_statuses: RwLock::new(HashMap::new()),
@@ -786,6 +846,20 @@ impl AppState {
         };
         state.refresh_account_name_cache();
         Ok(state)
+    }
+
+    pub fn effective_download_dir(&self) -> PathBuf {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective_download_dir()
+    }
+
+    pub fn take_pending_open_target(&self) -> Option<PendingOpenTargetDto> {
+        self.pending_open_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn shutdown(&self) {
@@ -1260,5 +1334,35 @@ mod tests {
 
         let _state = state(dir.path().to_owned());
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn detects_startup_p2p_and_torrent_open_targets() {
+        let p2p = detect_open_target_from_args(["--flag", "DOWNDONE://s/abc#secret"]);
+        assert_eq!(
+            p2p,
+            Some(PendingOpenTargetDto {
+                kind: "p2pShare".into(),
+                value: "DOWNDONE://s/abc#secret".into(),
+            })
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let torrent_path = dir.path().join("ubuntu.torrent");
+        std::fs::write(&torrent_path, b"d4:infod4:name1:ae").unwrap();
+        let torrent_str = torrent_path.to_string_lossy().into_owned();
+        let detected = detect_open_target_from_args([torrent_str.as_str()]);
+        assert_eq!(
+            detected,
+            Some(PendingOpenTargetDto {
+                kind: "torrentFile".into(),
+                value: torrent_str,
+            })
+        );
+
+        assert_eq!(
+            detect_open_target_from_args(["/nonexistent/path/missing.torrent"]),
+            None
+        );
     }
 }
