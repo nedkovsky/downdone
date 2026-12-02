@@ -21,11 +21,11 @@
       "revision": "Homebrew 1.37.0_3",
       "architecture": "arm64",
       "source": "Официальные исходники aria2 release-1.37.0 (github.com/aria2/aria2), собраны Homebrew из формулы https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/a/aria2.rb. Официальные бинарные релизы aria2 для macOS не выпускаются (только Windows/Android/исходники).",
-      "upstreamArchiveURL": "https://github.com/nedkovsky/downdone/releases/download/deps-macos-arm64-1/aria2-1.37.0-macos-arm64.tar.gz",
-      "upstreamArchiveSHA256": "18e87d482acb6ac529917f6b9c6e88f21a620b422fa68224ca1a563785e18e58",
+      "upstreamArchiveURL": "https://github.com/nedkovsky/downdone/releases/download/deps-macos-arm64-2/aria2-1.37.0-macos15-arm64.tar.gz",
+      "upstreamArchiveSHA256": "068f73ffd4ce8d84ba9c4d58fc64943c0be49a7ce09ff094ba94c6d23bc2b6c0",
       "brewCellarPath": "/opt/homebrew/Cellar/aria2/1.37.0_3/bin/aria2c",
       "pristineBrewSHA256": "503c7b58b64e76af21ac9f0f96cca8749617c25f997739b8346cdf7c47fd99e3",
-      "binarySHA256": "6bd49b29fb5bf18333f80b36b410d8d9afd4d0cd43a56394de84554baeb36bbc",
+      "binarySHA256": "c378fbcdafec7c78e8d3e4d482accc9d745d6f000b736e71241a9f2dce2b01a8",
       "binary": "Vendor/Binaries/aria2c",
       "installPath": "DownDone.app/Contents/Helpers/aria2c",
       "relocation": "install_name_tool: ссылки /opt/homebrew/* заменены на @rpath/*, добавлен LC_RPATH @loader_path/../Frameworks; ad-hoc подпись обновлена. Полный набор шагов — scripts/vendor-aria2.sh.",
@@ -42,12 +42,12 @@
         ],
         "bundled": {
           "installed": "DownDone.app/Contents/Frameworks/",
-          "libssl.4.dylib": "427ad2dda1f9abe66276ba89ebc0b1cf4c4a16b4f60d385fc393f1e478bdfb34",
-          "libcrypto.4.dylib": "efb00fbd817f6f81d59427129d191cc5cfd408671b59c715569e5ebafc81454e",
-          "libssh2.1.dylib": "a6ec992f0fb71c87b361cadbfa81db0098c8a94a4a45fb6e246f57597e0669b3",
-          "libcares.2.dylib": "55f1821b0ff54fbba4dc0763cca5b70dbcbc68a3698d6bb3506f142b03ce2331",
-          "libsqlite3.dylib": "8e2b26e30e657ee09d430f15b691e73ed8003e1b888159b04a8906ccef944587",
-          "libintl.8.dylib": "0c6d618e75fea85cc3d631e164a71766fba9341d19ce1f723300c52e63037c51"
+          "libssl.4.dylib": "5bdca9a447141481a88a037041e7801584c9212434878dd320f25f2f6b70b714",
+          "libcrypto.4.dylib": "a3934c997032a821d1ee7ccf4ba945e9956a07e1d64c214b468a642a7539931e",
+          "libssh2.1.dylib": "eba5f15c0287f6e0285ea60b88f449081f66e6b19e3f093c38b91c0eea7466d2",
+          "libcares.2.dylib": "19998ec589f6210d900417652a8a27c277901df13f1f2444304be58981a12fd4",
+          "libsqlite3.dylib": "0e8b45a2704d4e653c1fdfc0804041c74a0ed7c43c59acedc16861cf24dfcd6e",
+          "libintl.8.dylib": "6607c5ba8f1d19916e151b5f72c27ee91d311a57d43cdb6ca9fed70d75b06aa0"
         }
       }
     },

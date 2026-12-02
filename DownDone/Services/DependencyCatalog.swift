@@ -149,7 +149,7 @@ enum DependencyCatalog {
             displayName: "aria2",
             executableName: "aria2c",
             pinnedVersion: "1.37.0",
-            bundledSHA256: "6bd49b29fb5bf18333f80b36b410d8d9afd4d0cd43a56394de84554baeb36bbc",
+            bundledSHA256: "c378fbcdafec7c78e8d3e4d482accc9d745d6f000b736e71241a9f2dce2b01a8",
             bundledRelativePath: "Contents/Helpers/aria2c",
             versionArguments: ["--version"],
             versionOutputNeedle: "aria2 version",
