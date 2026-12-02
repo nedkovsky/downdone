@@ -10,7 +10,7 @@
       "upstreamArchiveURL": "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-osx-arm64.zip",
       "upstreamArchiveSHA256": "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7",
       "binarySubpath": "rclone-v1.76.0-osx-arm64/rclone",
-      "binarySHA256": "15450ecf96d1c47cce6f8bf020ac78ca37ff63a05a2be8072d96984e9f2073f0",
+      "binarySHA256": "da7c43d491e41966f4af7f5f4ac34f7dac2c8866e3675393ef0316ebc57ccd42",
       "binary": "Vendor/Binaries/rclone",
       "installPath": "DownDone.app/Contents/Helpers/rclone",
       "license": "BSD-3-Clause (Vendor/LICENSES/rclone-BSD-3-COPYING)",

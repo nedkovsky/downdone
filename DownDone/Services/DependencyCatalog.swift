@@ -132,7 +132,7 @@ enum DependencyCatalog {
             displayName: "rclone",
             executableName: "rclone",
             pinnedVersion: "1.76.0",
-            bundledSHA256: "15450ecf96d1c47cce6f8bf020ac78ca37ff63a05a2be8072d96984e9f2073f0",
+            bundledSHA256: "da7c43d491e41966f4af7f5f4ac34f7dac2c8866e3675393ef0316ebc57ccd42",
             bundledRelativePath: "Contents/Helpers/rclone",
             versionArguments: ["--version"],
             versionOutputNeedle: "rclone v",
