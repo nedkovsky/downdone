@@ -21,6 +21,8 @@
       "revision": "Homebrew 1.37.0_3",
       "architecture": "arm64",
       "source": "Официальные исходники aria2 release-1.37.0 (github.com/aria2/aria2), собраны Homebrew из формулы https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/a/aria2.rb. Официальные бинарные релизы aria2 для macOS не выпускаются (только Windows/Android/исходники).",
+      "upstreamArchiveURL": "https://github.com/nedkovsky/downdone/releases/download/deps-macos-arm64-1/aria2-1.37.0-macos-arm64.tar.gz",
+      "upstreamArchiveSHA256": "18e87d482acb6ac529917f6b9c6e88f21a620b422fa68224ca1a563785e18e58",
       "brewCellarPath": "/opt/homebrew/Cellar/aria2/1.37.0_3/bin/aria2c",
       "pristineBrewSHA256": "503c7b58b64e76af21ac9f0f96cca8749617c25f997739b8346cdf7c47fd99e3",
       "binarySHA256": "6bd49b29fb5bf18333f80b36b410d8d9afd4d0cd43a56394de84554baeb36bbc",

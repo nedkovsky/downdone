@@ -19,6 +19,12 @@ APP=dist/DownDone.app
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")" == "$BUILD" ]]
 codesign --verify --deep --strict "$APP"
 [[ "$(lipo -archs "$APP/Contents/MacOS/DownDone")" == arm64 ]]
+for helper in rclone aria2c yt-dlp ffmpeg ffprobe qjs; do
+    [[ -x "$APP/Contents/Helpers/$helper" ]] || { echo "Missing bundled helper: $helper" >&2; exit 1; }
+done
+for dylib in libssl.4.dylib libcrypto.4.dylib libssh2.1.dylib libcares.2.dylib libsqlite3.dylib libintl.8.dylib; do
+    [[ -f "$APP/Contents/Frameworks/$dylib" ]] || { echo "Missing bundled aria2 dylib: $dylib" >&2; exit 1; }
+done
 mkdir -p release-assets
 [[ -z "$(ls -A release-assets)" ]] || { echo 'release-assets must be empty; refusing to mix releases' >&2; exit 1; }
 ZIP="release-assets/DownDone-${VERSION}-arm64.zip"

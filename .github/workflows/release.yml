@@ -102,12 +102,14 @@ jobs:
           xcodebuild -version
       - name: Restore and verify pinned WebRTC dependencies
         run: python3 scripts/fetch-macos-webrtc.py
+      - name: Restore and verify pinned macOS bundled components
+        run: python3 scripts/fetch-macos-components.py
       - name: Check localization
         run: python3 scripts/check-l10n.py
-      - name: Build lightweight macOS arm64 application
+      - name: Build macOS arm64 application with bundled components
         env:
           RELEASE_SIGN: adhoc
-          BUNDLE_COMPONENTS: none
+          BUNDLE_COMPONENTS: full
         run: bash scripts/build-dist.sh
       - name: Package and sign Sparkle update
         if: ${{ !inputs.build_only }}

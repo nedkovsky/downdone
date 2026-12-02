@@ -17,6 +17,9 @@
   WriteRegStr HKCU "Software\DownDone\Capabilities\FileAssociations" ".torrent" "DownDone.torrent"
   WriteRegStr HKCU "Software\DownDone\Capabilities\URLAssociations" "downdone" "downdone"
   WriteRegStr HKCU "Software\RegisteredApplications" "DownDone" "Software\DownDone\Capabilities"
+
+  ; Notify Windows Shell so cached .exe / shortcut / file-association icons refresh after upgrades
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -25,4 +28,5 @@
   DeleteRegValue HKCU "Software\Classes\.torrent\OpenWithProgids" "DownDone.torrent"
   DeleteRegKey HKCU "Software\DownDone"
   DeleteRegValue HKCU "Software\RegisteredApplications" "DownDone"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 !macroend

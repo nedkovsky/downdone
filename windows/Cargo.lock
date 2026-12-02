@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "downdone-win"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "chrono",
