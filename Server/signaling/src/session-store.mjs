@@ -4,6 +4,9 @@ export const DEFAULT_IDLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const DEFAULT_RESUME_WINDOW_MS = 6 * 60 * 60 * 1000; // 6 hours (21_600_000 ms)
 export const DEFAULT_MAX_LIFETIME_MS = 48 * 60 * 60 * 1000; // 48 hours absolute ceiling
 export const DEFAULT_MAX_SESSIONS = 1000;
+export const DEFAULT_MAX_SESSIONS_PER_IP = 32;
+export const DEFAULT_PENDING_TTL_MS = 60_000;
+export const DEFAULT_RECEIVER_HANDSHAKE_TIMEOUT_MS = 60_000;
 export const DEFAULT_MAX_FAILED_ATTEMPTS = 5;
 export const DEFAULT_TERMINAL_RETENTION_MS = 60 * 60 * 1000; // 1 hour key-free tombstone
 
@@ -64,6 +67,9 @@ export class SessionStore {
     this.resumeWindowMs = options.resumeWindowMs ?? DEFAULT_RESUME_WINDOW_MS;
     this.maxLifetimeMs = options.maxLifetimeMs ?? DEFAULT_MAX_LIFETIME_MS;
     this.maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
+    this.maxSessionsPerIp = options.maxSessionsPerIp ?? DEFAULT_MAX_SESSIONS_PER_IP;
+    this.pendingTTLMs = options.pendingTTLMs ?? DEFAULT_PENDING_TTL_MS;
+    this.receiverHandshakeTimeoutMs = options.receiverHandshakeTimeoutMs ?? DEFAULT_RECEIVER_HANDSHAKE_TIMEOUT_MS;
     this.maxTombstones = options.maxTombstones ?? this.maxSessions * 2;
     this.maxFailedAttempts = options.maxFailedAttempts ?? DEFAULT_MAX_FAILED_ATTEMPTS;
     this.terminalRetentionMs = options.terminalRetentionMs ?? DEFAULT_TERMINAL_RETENTION_MS;
@@ -74,6 +80,7 @@ export class SessionStore {
     /** @type {Set<string>} FIFO order of terminal tombstones */
     this._tombstoneOrder = new Set();
     this._activeCount = 0;
+    this._activeByIp = new Map();
   }
 
   activeSessionCount() {
@@ -88,12 +95,16 @@ export class SessionStore {
    * Create a new one-time session.
    * Returns plaintext senderToken ONCE; stores only SHA-256(senderToken).
    */
-  createSession() {
+  createSession({ clientIp, initialReceiverKey } = {}) {
     const now = this.now();
-    if (this._activeCount >= this.maxSessions) {
+    const ipCount = () => this._activeByIp.get(clientIp) ?? 0;
+    if (this._activeCount >= this.maxSessions || ipCount() >= this.maxSessionsPerIp) {
       this.sweep(now);
       if (this._activeCount >= this.maxSessions) {
         return { ok: false, code: 'CAPACITY_EXCEEDED' };
+      }
+      if (ipCount() >= this.maxSessionsPerIp) {
+        return { ok: false, code: 'SESSION_QUOTA_EXCEEDED' };
       }
     }
 
@@ -109,6 +120,8 @@ export class SessionStore {
       sessionTag,
       state: 'created',
       createdAt: now,
+      clientIp,
+      pendingExpiresAt: now + this.pendingTTLMs,
       idleExpiresAt,
       hardExpiresAt,
       resumeWindowMs: this.resumeWindowMs,
@@ -116,15 +129,20 @@ export class SessionStore {
       claimedAt: null,
       terminalAt: null,
       senderTokenHash,
+      initialReceiverKey: initialReceiverKey ?? null,
       resumeAuthKey: null,
       senderSocket: null,
       receiverSocket: null,
       receiverPeerId: null,
+      receiverHandshakeExpiresAt: null,
       failedAttempts: 0,
     };
 
     this.sessions.set(sessionId, session);
     this._activeCount += 1;
+    if (clientIp !== undefined) {
+      this._activeByIp.set(clientIp, ipCount() + 1);
+    }
     this.onEvent('session_created', { sessionTag });
 
     return {
@@ -135,6 +153,7 @@ export class SessionStore {
         senderToken,
         idleExpiresAt: new Date(idleExpiresAt).toISOString(),
         resumeWindowSeconds: Math.floor(this.resumeWindowMs / 1000),
+        ...(initialReceiverKey ? { initialReceiverAuth: true } : {}),
       },
     };
   }
@@ -209,6 +228,7 @@ export class SessionStore {
     }
 
     const previousSender = session.senderSocket;
+    session.pendingExpiresAt = null;
     session.senderSocket = ws;
     if (previousSender && previousSender !== ws) {
       previousSender.close(4009, 'SENDER_REPLACED');
@@ -221,7 +241,7 @@ export class SessionStore {
    * Authenticate receiver in initial mode (atomic single-receiver lock).
    * Assigns a fresh peerId to prevent TOCTOU receiver-swap before CLAIM.
    */
-  authenticateReceiverInitial(sessionId, ws) {
+  authenticateReceiverInitial(sessionId, nonce, proofHex, ws) {
     if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
       return { ok: false, code: 'SESSION_NOT_FOUND', message: 'Invalid session ID' };
     }
@@ -249,6 +269,13 @@ export class SessionStore {
       };
     }
 
+    if (session.initialReceiverKey) {
+      const expected = crypto.createHmac('sha256', session.initialReceiverKey).update(nonce, 'utf8').digest();
+      if (!timingSafeHexEqual(expected, proofHex)) {
+        return { ok: false, code: 'INVALID_AUTH', message: 'Invalid initial receiver proof' };
+      }
+    }
+
     if (!session.senderSocket) {
       return {
         ok: false,
@@ -269,6 +296,7 @@ export class SessionStore {
     // Synchronous atomic assignment in single-threaded JS event loop
     session.receiverSocket = ws;
     session.receiverPeerId = peerId;
+    session.receiverHandshakeExpiresAt = now + this.receiverHandshakeTimeoutMs;
     return { ok: true, session, peerId };
   }
 
@@ -404,6 +432,9 @@ export class SessionStore {
     session.resumeAuthKey = Buffer.from(resumeAuthKeyHex, 'hex');
     session.state = 'claimed';
     session.claimedAt = now;
+    session.receiverHandshakeExpiresAt = null;
+    scrubBuffer(session.initialReceiverKey);
+    session.initialReceiverKey = null;
     this.onEvent('session_claimed', { sessionTag: session.sessionTag, state: session.state });
 
     return { ok: true, session };
@@ -531,6 +562,7 @@ export class SessionStore {
       const badReceiver = session.receiverSocket;
       session.receiverSocket = null;
       session.receiverPeerId = null;
+      session.receiverHandshakeExpiresAt = null;
       badReceiver.sendJson({ type: 'ERROR', code: 'AUTH_REJECTED', message: 'Peer rejected authentication' });
       badReceiver.close(4003, 'AUTH_REJECTED');
     }
@@ -610,6 +642,7 @@ export class SessionStore {
     if (role === 'receiver' && session.receiverSocket === ws) {
       session.receiverSocket = null;
       session.receiverPeerId = null;
+      session.receiverHandshakeExpiresAt = null;
       if (session.state === 'claimed' || session.state === 'transferring') {
         session.state = 'interrupted';
         session.resumeExpiresAt = now + session.resumeWindowMs;
@@ -677,8 +710,10 @@ export class SessionStore {
       session.receiverSocket = null;
       session.receiverPeerId = null;
       scrubBuffer(session.senderTokenHash);
+      scrubBuffer(session.initialReceiverKey);
       scrubBuffer(session.resumeAuthKey);
       session.senderTokenHash = null;
+      session.initialReceiverKey = null;
       session.resumeAuthKey = null;
       if (s) s.close(1001, 'SERVER_SHUTDOWN');
       if (r) r.close(1001, 'SERVER_SHUTDOWN');
@@ -686,6 +721,7 @@ export class SessionStore {
     this.sessions.clear();
     this._tombstoneOrder.clear();
     this._activeCount = 0;
+    this._activeByIp.clear();
   }
 
   _checkExpiration(session, now) {
@@ -697,6 +733,13 @@ export class SessionStore {
     if (now >= session.hardExpiresAt) {
       this._transitionTerminal(session, 'expired', 4008, 'SESSION_EXPIRED', now, {
         reason: 'MAX_LIFETIME_EXCEEDED',
+      });
+      return;
+    }
+
+    if (session.pendingExpiresAt !== null && now >= session.pendingExpiresAt) {
+      this._transitionTerminal(session, 'expired', 4008, 'SESSION_EXPIRED', now, {
+        reason: 'SENDER_AUTH_TIMEOUT',
       });
       return;
     }
@@ -713,6 +756,12 @@ export class SessionStore {
       this._transitionTerminal(session, 'expired', 4008, 'SESSION_EXPIRED', now, {
         reason: 'RESUME_WINDOW_EXPIRED',
       });
+    } else if (session.receiverHandshakeExpiresAt !== null && now >= session.receiverHandshakeExpiresAt) {
+      const receiver = session.receiverSocket;
+      const result = this.handleDisconnect(session.sessionId, 'receiver', receiver);
+      result?.peer?.sendJson(result.event);
+      receiver?.sendJson({ type: 'ERROR', code: 'HANDSHAKE_TIMEOUT', message: 'Receiver handshake timed out' });
+      receiver?.close(4008, 'HANDSHAKE_TIMEOUT');
     }
   }
 
@@ -724,11 +773,22 @@ export class SessionStore {
     session.state = terminalState;
     session.terminalAt = now;
     this._activeCount = Math.max(0, this._activeCount - 1);
+    if (session.clientIp !== undefined) {
+      const count = this._activeByIp.get(session.clientIp) ?? 0;
+      if (count <= 1) {
+        this._activeByIp.delete(session.clientIp);
+      } else {
+        this._activeByIp.set(session.clientIp, count - 1);
+      }
+      session.clientIp = undefined;
+    }
 
     // Immediately scrub all auth hashes and keys
     scrubBuffer(session.senderTokenHash);
+    scrubBuffer(session.initialReceiverKey);
     scrubBuffer(session.resumeAuthKey);
     session.senderTokenHash = null;
+    session.initialReceiverKey = null;
     session.resumeAuthKey = null;
 
     // Detach sockets BEFORE closing so close listeners cannot trigger interrupted transitions

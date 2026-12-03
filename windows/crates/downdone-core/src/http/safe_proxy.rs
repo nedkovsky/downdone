@@ -14,8 +14,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Loopback HTTP/HTTPS proxy with per-session Basic authentication, SSRF host/IP
-/// filtering, and DNS IP pinning.
+/// Loopback HTTP/HTTPS proxy with public-address filtering and DNS IP pinning.
 pub struct SafeHttpProxy {
     addr: SocketAddr,
     token: String,
@@ -29,9 +28,18 @@ impl SafeHttpProxy {
         Self::start_with_policy(false).await
     }
 
-    /// Starts the safe proxy with configurable private-IP policy.
-    /// Production callers MUST use [`SafeHttpProxy::start`].
+    /// Starts the authenticated engine proxy with a private-IP override for tests.
     pub async fn start_with_policy(allow_private: bool) -> Result<Self, HttpError> {
+        Self::bind(allow_private, true).await
+    }
+
+    /// Browser command-line proxy settings do not support supplying credentials.
+    /// Use an ephemeral browser-owned listener on loopback with public egress only.
+    pub async fn start_for_browser() -> Result<Self, HttpError> {
+        Self::bind(false, false).await
+    }
+
+    async fn bind(allow_private: bool, require_auth: bool) -> Result<Self, HttpError> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| HttpError::Proxy(format!("failed to bind loopback proxy: {e}")))?;
@@ -40,11 +48,12 @@ impl SafeHttpProxy {
             .map_err(|e| HttpError::Proxy(format!("failed to inspect proxy address: {e}")))?;
 
         let token = generate_hex_token(32);
-        let expected_auth = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("dd:{token}"))
-        );
-        let expected_auth = Arc::new(expected_auth);
+        let expected_auth = require_auth.then(|| {
+            Arc::new(format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("dd:{token}"))
+            ))
+        });
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let accept_task = tokio::spawn(async move {
@@ -60,7 +69,7 @@ impl SafeHttpProxy {
                         let Ok((stream, _peer)) = accepted else {
                             break;
                         };
-                        let auth = Arc::clone(&expected_auth);
+                        let auth = expected_auth.clone();
                         let mut conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
                             tokio::select! {
@@ -228,7 +237,7 @@ async fn write_error_response(
 
 async fn handle_client(
     mut client: TcpStream,
-    expected_auth: Arc<String>,
+    expected_auth: Option<Arc<String>>,
     allow_private: bool,
 ) {
     let Ok(req) = read_proxy_request(&mut client).await else {
@@ -236,9 +245,10 @@ async fn handle_client(
         return;
     };
 
-    let authorized = req
-        .header_value("proxy-authorization")
-        .is_some_and(|val| constant_time_eq(val.as_bytes(), expected_auth.as_bytes()));
+    let authorized = expected_auth.is_none_or(|expected| {
+        req.header_value("proxy-authorization")
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
+    });
 
     if !authorized {
         write_error_response(

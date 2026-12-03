@@ -428,7 +428,7 @@ async fn torrent_engine_config_and_metadata_cache_work() {
     assert_eq!(engine.kind(), DownloadEngineKind::Torrent);
 
     let args = build_aria2_args(&cfg, 6800, "secret123", tmp.path(), false);
-    assert!(args.contains(&"--enable-upnp=false".to_string()));
+    assert!(args.contains(&"--no-conf=true".to_string()));
     assert!(args.contains(&"--bt-enable-lpd=false".to_string()));
     assert!(args.contains(&"--bt-require-crypto=true".to_string()));
     assert!(args.contains(&"--enable-dht=false".to_string())); // trackers_only disables DHT
@@ -440,7 +440,10 @@ async fn torrent_engine_config_and_metadata_cache_work() {
     assert!(args.contains(&"--max-overall-upload-limit=512K".to_string()));
     assert!(args.contains(&"--listen-port=51413".to_string()));
     assert!(args.contains(&"--dht-listen-port=51414".to_string()));
-    assert!(args.contains(&"--all-proxy=http://127.0.0.1:8118".to_string()));
+    assert!(args.contains(&"--http-proxy=http://127.0.0.1:8118".to_string()));
+    assert!(args.contains(&"--https-proxy=http://127.0.0.1:8118".to_string()));
+    assert!(args.contains(&"--ftp-proxy=http://127.0.0.1:8118".to_string()));
+    assert!(args.contains(&"--no-proxy=".to_string()));
 }
 
 // ============================================================================

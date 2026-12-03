@@ -5,10 +5,14 @@
 
 import {
   DEFAULT_SIGNALING_ORIGIN,
+  bytesToHex,
   computeSenderAuthProof,
+  computeSignalingInitialProof,
+  computeSignalingProofFromAuthKey,
   computeSignalingResumeProof,
-  computeSignalingResumeProofFromAuthKey,
+  deriveInitialReceiverKey,
   sanitizeStunOnlyIceServers,
+  zeroize,
 } from './crypto';
 import type { PeerRole, StunIceServer } from './crypto';
 
@@ -51,6 +55,7 @@ export type SignalingAuthConfig =
       origin: string;
       sessionId: string;
       mode: 'initial' | 'resume';
+      secretBytes: Uint8Array;
       resumeTokenBytes?: Uint8Array | null;
       resumeAuthKeyBytes?: Uint8Array | null;
     };
@@ -70,18 +75,26 @@ function toWsUrl(origin: string): string {
 }
 
 export async function createSignalingSession(
+  secretBytes: Uint8Array,
   origin: string = DEFAULT_SIGNALING_ORIGIN,
 ): Promise<CreatedSignalingSession> {
   const base = normalizeOrigin(origin);
+  const key = await deriveInitialReceiverKey(secretBytes);
+  const body = JSON.stringify({ initialReceiverKey: bytesToHex(key) });
+  zeroize(key);
   const res = await fetch(`${base}/api/v1/sessions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: '{}',
+    body,
   });
   const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (!res.ok || !data || typeof data.sessionId !== 'string' || typeof data.senderToken !== 'string') {
     const code = data && typeof data.error === 'string' ? data.error : `HTTP_${res.status}`;
     throw new Error(`Signaling session creation failed: ${code}`);
+  }
+  if (data.initialReceiverAuth !== true) {
+    await revokeSignalingSession(base, data.sessionId, data.senderToken).catch(() => {});
+    throw new Error('The signaling server must be updated.');
   }
   return {
     sessionId: data.sessionId,
@@ -201,7 +214,7 @@ export class SignalingClient {
           ) {
             const proof = this.config.resumeTokenBytes
               ? await computeSignalingResumeProof(this.config.resumeTokenBytes, nonce)
-              : await computeSignalingResumeProofFromAuthKey(this.config.resumeAuthKeyBytes!, nonce);
+              : await computeSignalingProofFromAuthKey(this.config.resumeAuthKeyBytes!, nonce);
             if (this.closed) return;
             this.sendJson({
               type: 'AUTH_RECEIVER',
@@ -210,10 +223,13 @@ export class SignalingClient {
               proof,
             });
           } else {
+            const proof = await computeSignalingInitialProof(this.config.secretBytes, nonce);
+            if (this.closed) return;
             this.sendJson({
               type: 'AUTH_RECEIVER',
               sessionId: this.config.sessionId,
               mode: 'initial',
+              proof,
             });
           }
         } catch (err) {

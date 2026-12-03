@@ -88,6 +88,7 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true });
 
 const TRANSCRIPT_DOMAIN = textEncoder.encode('DownDone-P2P-v1-Transcript');
 const SIGNAL_RESUME_DOMAIN = textEncoder.encode('downdone-p2p-v1-signal-resume');
+const SIGNAL_INITIAL_DOMAIN = textEncoder.encode('downdone-p2p-v1-signal-initial');
 const INFO_INITIAL_AUTH = textEncoder.encode('downdone-p2p-v1-auth');
 const INFO_INITIAL_PSK = textEncoder.encode('downdone-p2p-v1-psk');
 const INFO_RESUME_AUTH = textEncoder.encode('downdone-p2p-v1-resume-auth');
@@ -511,11 +512,19 @@ export async function computeSenderAuthProof(senderToken: string, nonce: string)
  * Derive signaling resumeAuthKey = SHA-256(UTF8("downdone-p2p-v1-signal-resume") || raw32(resumeToken)).
  */
 export async function deriveResumeAuthKey(resumeTokenBytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
-  if (!(resumeTokenBytes instanceof Uint8Array) || resumeTokenBytes.byteLength !== 32) {
-    throw new Error('resumeTokenBytes must be 32 bytes');
+  return deriveSignalingAuthKey(SIGNAL_RESUME_DOMAIN, resumeTokenBytes);
+}
+
+export async function deriveInitialReceiverKey(secretBytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+  return deriveSignalingAuthKey(SIGNAL_INITIAL_DOMAIN, secretBytes);
+}
+
+async function deriveSignalingAuthKey(domain: Uint8Array, secretBytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+  if (!(secretBytes instanceof Uint8Array) || secretBytes.byteLength !== 32) {
+    throw new Error('Signaling secret must be 32 bytes');
   }
   const subtle = getSubtle();
-  const input = concatBytes(SIGNAL_RESUME_DOMAIN, resumeTokenBytes);
+  const input = concatBytes(domain, secretBytes);
   try {
     const hash = await subtle.digest('SHA-256', input);
     return new Uint8Array(hash);
@@ -525,21 +534,20 @@ export async function deriveResumeAuthKey(resumeTokenBytes: Uint8Array): Promise
 }
 
 /**
- * Compute signaling resume proof = hex(HMAC-SHA256(raw32(resumeAuthKey), UTF8(nonce)))
- * directly from a pre-derived 32-byte resumeAuthKey.
+ * Compute a signaling receiver proof from a pre-derived authentication key.
  */
-export async function computeSignalingResumeProofFromAuthKey(
-  resumeAuthKey: Uint8Array,
+export async function computeSignalingProofFromAuthKey(
+  authKey: Uint8Array,
   nonce: string,
 ): Promise<string> {
-  if (!(resumeAuthKey instanceof Uint8Array) || resumeAuthKey.byteLength !== 32) {
-    throw new Error('resumeAuthKey must be 32 bytes');
+  if (!(authKey instanceof Uint8Array) || authKey.byteLength !== 32) {
+    throw new Error('Authentication key must be 32 bytes');
   }
   if (typeof nonce !== 'string' || nonce.length === 0) {
     throw new Error('nonce must be a non-empty string');
   }
   const subtle = getSubtle();
-  const keyBytes = asOwnedBytes(resumeAuthKey);
+  const keyBytes = asOwnedBytes(authKey);
   try {
     const hmacKey = await subtle.importKey(
       'raw',
@@ -567,9 +575,18 @@ export async function computeSignalingResumeProof(
   }
   const resumeAuthKey = await deriveResumeAuthKey(resumeTokenBytes);
   try {
-    return await computeSignalingResumeProofFromAuthKey(resumeAuthKey, nonce);
+    return await computeSignalingProofFromAuthKey(resumeAuthKey, nonce);
   } finally {
     zeroize(resumeAuthKey);
+  }
+}
+
+export async function computeSignalingInitialProof(secretBytes: Uint8Array, nonce: string): Promise<string> {
+  const authKey = await deriveInitialReceiverKey(secretBytes);
+  try {
+    return await computeSignalingProofFromAuthKey(authKey, nonce);
+  } finally {
+    zeroize(authKey);
   }
 }
 

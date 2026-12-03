@@ -3,15 +3,69 @@ use downdone_core::dependencies::{
     first_semantic_version, inspect_pe_file, DownloadedComponentRecord, DownloadedComponentStore,
     PeArch,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     fs,
     io::{Cursor, Read},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
+
+mod ytdlp_signature;
+
+const YTDLP_LATEST_RELEASE: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+const YTDLP_MINIMUM_VERSION: &str = "2026.11.23";
+const COMPONENT_SIZE_LIMIT: u64 = 96 << 20;
+
+struct ReleaseAsset {
+    url: Cow<'static, str>,
+    sha256: Cow<'static, str>,
+    archive_components: &'static [&'static str],
+    size_limit: u64,
+    ytdlp_version: Option<String>,
+}
+
+fn pinned_release(id: &str) -> Option<ReleaseAsset> {
+    // Archive digests are copied from the reviewed upstream releases at build time.
+    // The older aria2 asset does not publish a digest, so its original ZIP was hashed directly.
+    let (url, sha256, archive_components, size_limit): (_, _, &[_], _) = match id {
+        "rclone" => (
+            "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-windows-amd64.zip",
+            "8b4fd2737ade4e70c057ef4a49deb7cffe94b0fb9d7587c189d149823f21a1dc",
+            &["rclone"],
+            COMPONENT_SIZE_LIMIT,
+        ),
+        "aria2" => (
+            "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
+            "67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288",
+            &["aria2"],
+            COMPONENT_SIZE_LIMIT,
+        ),
+        "ffmpeg" | "ffprobe" => (
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.zip",
+            "f9a83be8f97b8989a223a15e4af234accd0842bacf7c126af5a3aae759785e48",
+            &["ffmpeg", "ffprobe"],
+            270 << 20,
+        ),
+        "quickjs" => (
+            "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe",
+            "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7",
+            &[],
+            COMPONENT_SIZE_LIMIT,
+        ),
+        _ => return None,
+    };
+    Some(ReleaseAsset {
+        url: url.into(),
+        sha256: sha256.into(),
+        archive_components,
+        size_limit,
+        ytdlp_version: None,
+    })
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,17 +127,19 @@ fn client() -> Result<reqwest::Client, String> {
 }
 async fn fetch(
     client: &reqwest::Client,
-    app: &AppHandle,
-    id: &str,
     url: &str,
     cap: u64,
+    component: Option<(&AppHandle, &str)>,
 ) -> Result<Vec<u8>, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
     if !allowed(&parsed) {
         return Err("Untrusted download URL".into());
     }
-    let mut response = client
-        .get(parsed)
+    let mut request = client.get(parsed);
+    if component.is_none() {
+        request = request.timeout(Duration::from_secs(15));
+    }
+    let mut response = request
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -99,32 +155,28 @@ async fn fetch(
             return Err("Download exceeds size limit".into());
         }
         data.extend_from_slice(&chunk);
-        progress(app, id, "downloading", data.len() as u64, total, None);
+        if let Some((app, id)) = component {
+            progress(app, id, "downloading", data.len() as u64, total, None);
+        }
     }
     Ok(data)
 }
-fn checksum(contents: &str, filename: &str) -> Option<String> {
-    contents.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts
-            .next()?
-            .trim_start_matches('*')
-            .trim_start_matches("./");
-        (name == filename && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| hash.to_ascii_lowercase())
-    })
+fn verify_digest(data: &[u8], expected: &str) -> Result<(), String> {
+    if format!("{:x}", Sha256::digest(data)) != expected {
+        return Err("Download checksum mismatch".into());
+    }
+    Ok(())
 }
 fn extract(data: &[u8], names: &[&str], cap: u64) -> Result<Vec<Vec<u8>>, String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(|e| e.to_string())?;
     let mut result: Vec<Option<Vec<u8>>> = vec![None; names.len()];
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let raw = entry.name();
+        let raw = entry.name().map_err(|e| e.to_string())?;
         if raw.contains('\\')
             || raw.starts_with('/')
             || raw.split('/').any(|p| p == ".." || p.contains(':'))
-            || Path::new(raw)
+            || Path::new(raw.as_ref())
                 .components()
                 .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
             || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000)
@@ -173,32 +225,31 @@ pub async fn download(app: &AppHandle, state: &AppState, id: &str) -> Result<(),
 }
 async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(), String> {
     let client = client()?;
-    let (mut url, sums, archive, ids, cap) = match id {
-        "rclone" => ("https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-windows-amd64.zip".to_string(), Some("https://downloads.rclone.org/v1.76.0/SHA256SUMS"), true, vec!["rclone"], 96 << 20),
-        "aria2" => ("https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip".into(), None, true, vec!["aria2"], 96 << 20),
-        "yt-dlp" => ("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe".into(), Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"), false, vec!["yt-dlp"], 96 << 20),
-        "ffmpeg" | "ffprobe" => ("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip".into(), Some("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256"), true, vec!["ffmpeg", "ffprobe"], 250 << 20),
-        "quickjs" => ("https://api.github.com/repos/quickjs-ng/quickjs/releases/latest".into(), None, false, vec!["quickjs"], 96 << 20),
-        _ => return Err("Unknown component".into()),
+    let root = state
+        .dependencies
+        .components_dir
+        .as_ref()
+        .ok_or("Component directory unavailable")?;
+    let component_store = DownloadedComponentStore::new(root.clone());
+    let release = if id == "yt-dlp" {
+        let (version, sha256, base) = latest_ytdlp_release(&client).await?;
+        if component_store
+            .resolve(id)
+            .is_some_and(|(_, installed)| is_newer_ytdlp_version(&version, &installed.version))
+        {
+            return Err("Refusing to install an older version of yt-dlp".into());
+        }
+        ReleaseAsset {
+            url: format!("{base}/{}", ytdlp_signature::ASSET_NAME).into(),
+            sha256: sha256.into(),
+            archive_components: &[],
+            size_limit: COMPONENT_SIZE_LIMIT,
+            ytdlp_version: Some(version),
+        }
+    } else {
+        pinned_release(id).ok_or("Unknown component")?
     };
-    if id == "quickjs" {
-        let json = fetch(&client, app, id, &url, 2 << 20).await?;
-        let value: serde_json::Value = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
-        url = value["assets"]
-            .as_array()
-            .and_then(|a| {
-                a.iter().find(|v| {
-                    matches!(
-                        v["name"].as_str(),
-                        Some("qjs-windows-x86_64.exe" | "qjs-win-x86_64.exe")
-                    )
-                })
-            })
-            .and_then(|v| v["browser_download_url"].as_str())
-            .ok_or("QuickJS Windows asset not found")?
-            .into();
-    }
-    let data = fetch(&client, app, id, &url, cap).await?;
+    let data = fetch(&client, &release.url, release.size_limit, Some((app, id))).await?;
     progress(
         app,
         id,
@@ -207,18 +258,14 @@ async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(
         Some(data.len() as u64),
         None,
     );
-    if let Some(sums) = sums {
-        let content = fetch(&client, app, id, sums, 8 << 20).await?;
-        let name = url.rsplit('/').next().ok_or("Invalid URL")?;
-        let expected = checksum(
-            std::str::from_utf8(&content).map_err(|e| e.to_string())?,
-            name,
-        )
-        .ok_or("Checksum missing")?;
-        if format!("{:x}", Sha256::digest(&data)) != expected {
-            return Err("Download checksum mismatch".into());
-        }
-    }
+    // Verify the complete artifact before parsing ZIP/PE bytes, writing, or probing a binary.
+    verify_digest(&data, &release.sha256)?;
+    let archive = !release.archive_components.is_empty();
+    let ids = if archive {
+        release.archive_components
+    } else {
+        std::slice::from_ref(&id)
+    };
     let descriptors: Vec<_> = ids
         .iter()
         .map(|id| {
@@ -226,7 +273,7 @@ async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(
                 .dependencies
                 .descriptors
                 .iter()
-                .find(|d| &d.id == id)
+                .find(|d| d.id == *id)
                 .ok_or("Component descriptor missing")
         })
         .collect::<Result<_, _>>()?;
@@ -236,15 +283,10 @@ async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(
         .collect();
     progress(app, id, "extracting", 0, None, None);
     let binaries = if archive {
-        extract(&data, &names, cap)?
+        extract(&data, &names, release.size_limit)?
     } else {
         vec![data]
     };
-    let root = state
-        .dependencies
-        .components_dir
-        .as_ref()
-        .ok_or("Component directory unavailable")?;
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     if !fs::symlink_metadata(root)
         .map_err(|e| e.to_string())?
@@ -265,15 +307,18 @@ async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(
         {
             return Err("Executable is not x86_64 PE".into());
         }
+        let arguments = if release.ytdlp_version.is_some() {
+            vec![
+                "--ignore-config".into(),
+                "--no-plugin-dirs".into(),
+                "--version".into(),
+            ]
+        } else {
+            desc.version_args.clone()
+        };
         let output = state
             .runner
-            .run(
-                &path,
-                &desc.version_args,
-                Duration::from_secs(15),
-                None,
-                None,
-            )
+            .run(&path, &arguments, Duration::from_secs(15), None, None)
             .await
             .map_err(|e| e.to_string())?;
         let text = format!(
@@ -290,10 +335,14 @@ async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(
         {
             return Err("Version probe failed".into());
         }
-        let version = first_semantic_version(&text).unwrap_or_else(|| "unknown".into());
-        if desc.version_output_needle.is_empty() && version == "unknown" {
-            return Err("Version probe failed".into());
-        }
+        let version = if let Some(expected) = release.ytdlp_version.as_ref() {
+            if String::from_utf8_lossy(&output.stdout).trim() != expected {
+                return Err("Verified yt-dlp executable has an unexpected release version".into());
+            }
+            expected.clone()
+        } else {
+            first_semantic_version(&text).unwrap_or_else(|| "unknown".into())
+        };
         let hash = format!("{:x}", Sha256::digest(&bytes));
         installs.push((
             desc,
@@ -336,7 +385,7 @@ async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(
         if !existing_valid {
             fs::rename(path, binary).map_err(|e| e.to_string())?;
         }
-        DownloadedComponentStore::new(root.clone())
+        component_store
             .write(&desc.id, &record)
             .map_err(|e| e.to_string())?;
         progress(app, &desc.id, "done", 0, None, None);
@@ -360,38 +409,67 @@ pub fn remove_downloaded(state: &AppState, id: &str) -> Result<(), String> {
 
 pub async fn check_ytdlp_latest_version() -> Result<String, String> {
     let client = client()?;
-    let url = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
-    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-    if !allowed(&parsed) {
-        return Err("Untrusted update check URL".into());
+    let (version, _, _) = latest_ytdlp_release(&client).await?;
+    Ok(version)
+}
+
+fn is_ytdlp_release_tag(tag: &str) -> bool {
+    let mut parts = tag.split('.');
+    let numeric =
+        |part: &str, len| part.len() == len && part.bytes().all(|byte| byte.is_ascii_digit());
+    parts.next().is_some_and(|part| numeric(part, 4))
+        && parts.next().is_some_and(|part| numeric(part, 2))
+        && parts.next().is_some_and(|part| numeric(part, 2))
+        && parts
+            .next()
+            .is_none_or(|part| (1..=3).contains(&part.len()) && numeric(part, part.len()))
+        && parts.next().is_none()
+}
+
+async fn latest_ytdlp_release(
+    client: &reqwest::Client,
+) -> Result<(String, String, String), String> {
+    #[derive(Deserialize)]
+    struct LatestRelease {
+        tag_name: String,
+        draft: bool,
+        prerelease: bool,
     }
-    let mut response = client
-        .get(parsed)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
-    let cap: u64 = 2 << 20;
-    if response.content_length().is_some_and(|n| n > cap) {
-        return Err("Release metadata exceeds size limit".into());
+
+    let data = fetch(client, YTDLP_LATEST_RELEASE, 2 << 20, None).await?;
+    let LatestRelease {
+        tag_name: version,
+        draft,
+        prerelease,
+    } = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    if draft
+        || prerelease
+        || !is_ytdlp_release_tag(&version)
+        || is_newer_ytdlp_version(&version, YTDLP_MINIMUM_VERSION)
+    {
+        return Err("No supported stable yt-dlp release was announced".into());
     }
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if data.len() as u64 + chunk.len() as u64 > cap {
-            return Err("Release metadata exceeds size limit".into());
-        }
-        data.extend_from_slice(&chunk);
-    }
-    let value: serde_json::Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-    let tag = value["tag_name"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Latest yt-dlp release tag missing".to_string())?;
-    Ok(tag.to_string())
+
+    let base = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{version}");
+    let checksums_url = format!("{base}/SHA2-256SUMS");
+    let signature_url = format!("{checksums_url}.sig");
+    let (checksums, signature) = tokio::try_join!(
+        fetch(
+            client,
+            &checksums_url,
+            ytdlp_signature::CHECKSUM_LIMIT,
+            None
+        ),
+        fetch(
+            client,
+            &signature_url,
+            ytdlp_signature::SIGNATURE_LIMIT,
+            None
+        ),
+    )?;
+    let sha256 = ytdlp_signature::verified_digest(&checksums, &signature)
+        .ok_or("Could not verify yt-dlp publisher signature and asset checksum")?;
+    Ok((version, sha256, base))
 }
 
 pub fn is_newer_ytdlp_version(installed: &str, latest: &str) -> bool {
@@ -406,9 +484,8 @@ pub fn is_newer_ytdlp_version(installed: &str, latest: &str) -> bool {
     if inst.is_empty() || lat.is_empty() || inst == lat {
         return false;
     }
-    let parse_parts = |s: &str| -> Option<Vec<u64>> {
-        s.split('.').map(|p| p.parse::<u64>().ok()).collect()
-    };
+    let parse_parts =
+        |s: &str| -> Option<Vec<u64>> { s.split('.').map(|p| p.parse::<u64>().ok()).collect() };
     if let (Some(a), Some(b)) = (parse_parts(&inst), parse_parts(&lat)) {
         let len = a.len().max(b.len());
         for i in 0..len {
@@ -439,13 +516,57 @@ mod tests {
         ));
     }
     #[test]
-    fn parses_checksums() {
-        let hash = "a".repeat(64);
+    fn checks_digest_for_all_fixed_releases_and_rejects_changed_bytes() {
+        for id in ["rclone", "aria2", "ffmpeg", "ffprobe", "quickjs"] {
+            let release = pinned_release(id).unwrap();
+            assert!(allowed(&reqwest::Url::parse(&release.url).unwrap()));
+            assert!(!release.url.contains("/latest/"));
+            assert_eq!(release.sha256.len(), 64);
+            assert!(release.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert!(verify_digest(b"different bytes", &release.sha256).is_err());
+        }
+        assert!(verify_digest(
+            b"approved bytes",
+            &format!("{:x}", Sha256::digest(b"approved bytes"))
+        )
+        .is_ok());
         assert_eq!(
-            checksum(&format!("{hash} *file.exe\n"), "file.exe"),
-            Some(hash)
+            pinned_release("ffmpeg").unwrap().sha256,
+            pinned_release("ffprobe").unwrap().sha256
         );
-        assert_eq!(checksum("bad file.exe", "file.exe"), None);
+    }
+    #[test]
+    fn accepts_only_stable_ytdlp_tag_syntax() {
+        assert!(is_ytdlp_release_tag("2026.11.23"));
+        assert!(is_ytdlp_release_tag("2026.11.23.1"));
+        for unsafe_tag in [
+            "latest",
+            "2026.11.23-nightly",
+            "../2026.11.23",
+            "2026.11.23.1.2",
+        ] {
+            assert!(!is_ytdlp_release_tag(unsafe_tag));
+        }
+    }
+    #[test]
+    fn extracts_both_executables_from_a_deflated_archive() {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["ffmpeg.exe", "ffprobe.exe"] {
+            writer
+                .start_file(
+                    format!("release/bin/{name}"),
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(name.as_bytes()).unwrap();
+        }
+        let archive = writer.finish().unwrap().into_inner();
+        assert_eq!(
+            extract(&archive, &["ffmpeg.exe", "ffprobe.exe"], 1024).unwrap(),
+            [b"ffmpeg.exe".to_vec(), b"ffprobe.exe".to_vec()]
+        );
     }
     #[test]
     fn rejects_zip_slip() {

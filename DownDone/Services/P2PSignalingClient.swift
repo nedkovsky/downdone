@@ -173,12 +173,16 @@ final class P2PSignalingClient: @unchecked Sendable {
 
     // MARK: - REST API
 
-    func createSession() async throws -> P2PSignalingSessionCreated {
+    func createSession(secretBytes: Data) async throws -> P2PSignalingSessionCreated {
         let url = baseURL.appendingPathComponent("api/v1/sessions")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = Data("{}".utf8)
+        var key = try P2PCrypto.deriveInitialReceiverKey(secretBytes: secretBytes)
+        defer { P2PCrypto.zeroize(&key) }
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "initialReceiverKey": P2PCrypto.bytesToHex(key)
+        ])
 
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -200,6 +204,13 @@ final class P2PSignalingClient: @unchecked Sendable {
             throw P2PShareError.signalingFailed(
                 code: "INVALID_RESPONSE",
                 message: L10n.t("Invalid session creation JSON.")
+            )
+        }
+        guard obj["initialReceiverAuth"] as? Bool == true else {
+            try? await revokeSession(sessionId: sessionId, senderToken: senderToken)
+            throw P2PShareError.signalingFailed(
+                code: "INITIAL_RECEIVER_AUTH_UNSUPPORTED",
+                message: L10n.t("Invalid response from signaling server.")
             )
         }
         let idleExpiresAt = (obj["idleExpiresAt"] as? String).flatMap(Self.parseISO8601)
@@ -314,11 +325,13 @@ final class P2PSignalingClient: @unchecked Sendable {
         ])
     }
 
-    func sendAuthReceiverInitial(sessionId: String) async throws {
+    func sendAuthReceiverInitial(sessionId: String, secretBytes: Data, nonce: String) async throws {
+        let proof = try P2PCrypto.computeSignalingInitialProof(secretBytes: secretBytes, nonce: nonce)
         try await sendJSON([
             "type": "AUTH_RECEIVER",
             "sessionId": sessionId,
-            "mode": "initial"
+            "mode": "initial",
+            "proof": proof
         ])
     }
 

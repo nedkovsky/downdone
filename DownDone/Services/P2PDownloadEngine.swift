@@ -568,7 +568,11 @@ private actor ReceiverRunCoordinator {
                             nonce: nonce
                         )
                     } else {
-                        try await client.sendAuthReceiverInitial(sessionId: link.sessionId)
+                        try await client.sendAuthReceiverInitial(
+                            sessionId: link.sessionId,
+                            secretBytes: link.secretBytes,
+                            nonce: nonce
+                        )
                     }
 
                 case .authOK(let role, _, _, _, _, _, let servers):

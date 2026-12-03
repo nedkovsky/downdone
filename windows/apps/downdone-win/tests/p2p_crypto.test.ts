@@ -214,6 +214,15 @@ test('parseShareLink handles web URLs, deep links, and rejects invalid inputs', 
   assert.throws(() => tsCrypto.parseShareLink(`https://dd.denbych.com/s/${sid}`), /MISSING_SECRET/);
 });
 
+test('Initial receiver proof matches the browser and native test vector', async () => {
+  const secret = Uint8Array.from({ length: 32 }, (_, index) => index + 0x20);
+  const nonce = 'deadbeef0123456789';
+  const proof = await tsCrypto.computeSignalingInitialProof(secret, nonce);
+  assert.equal(proof, '4055ead45828e2972c45e44aeacb92ef6de49d1282bb2af7cf03bbdd43656cef');
+  assert.equal(proof, await refCrypto.computeSignalingInitialProof(secret, nonce));
+  assert.notEqual(proof, await tsCrypto.computeSignalingResumeProof(secret, nonce));
+});
+
 test('DownDone-P2P-v1 MODE_RESUME byte-for-byte interop with share-crypto.js', async () => {
   const sessionIdBytes = tsCrypto.randomBytes(16);
   const secretBytes = tsCrypto.randomBytes(32);
@@ -229,7 +238,7 @@ test('DownDone-P2P-v1 MODE_RESUME byte-for-byte interop with share-crypto.js', a
 
   const challengeNonce = 'resume-nonce-9f8e7d6c5b4a';
   const tsProof = await tsCrypto.computeSignalingResumeProof(resumeTokenBytes, challengeNonce);
-  const tsProofDirect = await tsCrypto.computeSignalingResumeProofFromAuthKey(tsAuthKey, challengeNonce);
+  const tsProofDirect = await tsCrypto.computeSignalingProofFromAuthKey(tsAuthKey, challengeNonce);
   const refProof = await refCrypto.computeSignalingResumeProof(resumeTokenBytes, challengeNonce);
   assert.equal(tsProof, refProof);
   assert.equal(tsProofDirect, refProof);

@@ -5,7 +5,8 @@ import http from 'node:http';
 import net from 'node:net';
 import { createSignalingServer } from '../src/server.mjs';
 import { createStunServer } from '../src/stun-server.mjs';
-import { sha256Buffer, computeHmacHex } from '../src/session-store.mjs';
+import { SessionStore, sha256Buffer, computeHmacHex } from '../src/session-store.mjs';
+import { computeSignalingInitialProof } from '../public/assets/share-crypto.js';
 import { extractClientIp } from '../src/rate-limiter.mjs';
 
 // ---------------------------------------------------------------------------
@@ -330,8 +331,10 @@ async function runTest(name, fn) {
   }
 }
 
-async function createTestSession() {
-  const res = await httpRequest(port, 'POST', '/api/v1/sessions');
+async function createTestSession(body) {
+  const res = await httpRequest(port, 'POST', '/api/v1/sessions', {
+    body: body ? JSON.stringify(body) : null,
+  });
   assert.equal(res.status, 201, `Expected 201 creating session, got ${res.status}`);
   const data = JSON.parse(res.body);
   assert.match(data.sessionId, /^[A-Za-z0-9_-]{22}$/);
@@ -1283,6 +1286,52 @@ try {
     } finally {
       await hoApp.stop();
     }
+  });
+
+  await runTest('Protected initial receiver proves possession before taking the slot', async () => {
+    const secret = crypto.randomBytes(32);
+    const key = crypto.createHash('sha256').update('downdone-p2p-v1-signal-initial').update(secret).digest('hex');
+    recordSecret(key);
+    const { sessionId, senderToken, initialReceiverAuth } = await createTestSession({ initialReceiverKey: key });
+    assert.equal(initialReceiverAuth, true);
+    const sender = await connectAndAuthSender(sessionId, senderToken);
+    const rejected = await TestWsClient.connect(port);
+    await rejected.nextJson();
+    rejected.sendJson({ type: 'AUTH_RECEIVER', mode: 'initial', sessionId });
+    assert.equal((await rejected.nextJson()).code, 'INVALID_AUTH');
+
+    const receiver = await TestWsClient.connect(port);
+    const { nonce } = await receiver.nextJson();
+    const proof = await computeSignalingInitialProof(secret, nonce);
+    recordSecret(proof);
+    receiver.sendJson({ type: 'AUTH_RECEIVER', mode: 'initial', sessionId, proof });
+    assert.equal((await receiver.nextJson()).type, 'AUTH_OK');
+    assert.equal((await sender.nextJson()).type, 'PEER_JOINED');
+    virtualNow += 60_001;
+    app.sessionStore.sweep();
+    assert.equal((await receiver.nextJson()).code, 'HANDSHAKE_TIMEOUT');
+    assert.equal((await sender.nextJson()).type, 'PEER_DISCONNECTED');
+    receiver.close();
+    rejected.close();
+    sender.close();
+  });
+
+  await runTest('Pending sessions expire and release their per-IP quota', () => {
+    let now = 10_000;
+    const store = new SessionStore({ maxSessionsPerIp: 1, pendingTTLMs: 100, now: () => now });
+    const first = store.createSession({ clientIp: '192.0.2.1' });
+    assert.equal(first.ok, true);
+    assert.equal(store.createSession({ clientIp: '192.0.2.1' }).code, 'SESSION_QUOTA_EXCEEDED');
+    const second = store.createSession({ clientIp: '192.0.2.2' });
+    assert.equal(second.ok, true);
+    const { sessionId, senderToken } = second.response;
+    const socket = { close() {}, sendJson() {} };
+    assert.equal(store.authenticateSender(sessionId, 'challenge', senderProof(senderToken, 'challenge'), socket).ok, true);
+    now += 100;
+    assert.equal(store.sweep().expiredCount, 1);
+    assert.equal(store.createSession({ clientIp: '192.0.2.1' }).ok, true);
+    assert.equal(store.createSession({ clientIp: '192.0.2.2' }).code, 'SESSION_QUOTA_EXCEEDED');
+    store.shutdown();
   });
 
   // 17. Captured server logs contain ZERO occurrences of senderToken, resumeAuthKey, proof, nonce, or SDP text

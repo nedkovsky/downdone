@@ -687,7 +687,8 @@ impl AppState {
                 locator.clone(),
                 user_paths.clone(),
             )
-            .with_components_dir(dir.join("Components")),
+            // The legacy Components directory contains downloads made before publisher verification.
+            .with_components_dir(dir.join("VerifiedComponents")),
         );
         let session = Arc::new(
             RcloneRuntimeSession::new(&dir)

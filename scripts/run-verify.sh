@@ -119,13 +119,7 @@ run_tool verify-browser \
 # 9. DependencyManager, каталог компонентов, Mach-O
 run_tool verify-components \
     Tools/VerifyComponents.swift \
-    DownDone/Utilities/Localization.swift \
-    DownDone/Services/DependencyCatalog.swift \
-    DownDone/Services/DependencyManager.swift \
-    DownDone/Services/MachOArchitecture.swift \
-    DownDone/Services/ProcessRunner.swift \
-    DownDone/Services/Platform/ProcessRunning.swift \
-    DownDone/Services/Platform/DependencyLocating.swift
+    "${ALL_CORE[@]}"
 
 # 10. Этап 7A: Google Drive, Dropbox, OneDrive
 run_tool verify-7a \

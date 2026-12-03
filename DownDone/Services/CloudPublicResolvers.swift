@@ -41,8 +41,8 @@ enum CloudPublicLinkError: LocalizedError, Equatable {
 
 /// Небольшая ограниченная загрузка HTML-страниц (страницы подтверждения,
 /// ошибки доступа, логина) для распознавания сценария без скачивания тела
-/// ресурса. Ограничение 256 КБ; только http/https с SSRF-проверкой перед
-/// запросом; без cookies; результат не логируется.
+/// ресурса. Размер ограничивается при чтении, каждый запрос использует
+/// проверенный адрес назначения, cookies отключены.
 struct CloudPublicHTMLProbe: Sendable {
     let allowLoopbackForTesting: Bool
     /// Google Drive возвращает страницу предпросмотра до ∼2 МБ
@@ -57,29 +57,25 @@ struct CloudPublicHTMLProbe: Sendable {
     }
 
     func fetch(_ url: URL) async throws -> String {
-        try await HTTPURLPolicy.validateForRequest(
-            url,
-            allowLoopbackForTesting: allowLoopbackForTesting
-        )
-
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 20
-        configuration.timeoutIntervalForResource = 30
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.urlCache = nil
-        let session = URLSession(configuration: configuration)
-        defer { session.finishTasksAndInvalidate() }
-
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse else {
-            throw CloudPublicLinkError.invalidLink
+        let client = HTTPProbeClient(allowLoopbackForTesting: allowLoopbackForTesting)
+        var current = url
+        for redirectCount in 0...5 {
+            do {
+                let (response, body) = try await client.fetch(current, maxBodyBytes: maxBytes)
+                if [301, 302, 303, 307, 308].contains(response.statusCode) {
+                    guard redirectCount < 5 else { break }
+                    guard let next = response.redirectURL else {
+                        throw CloudPublicLinkError.invalidLink
+                    }
+                    current = next
+                    continue
+                }
+                return String(decoding: body, as: UTF8.self)
+            } catch HTTPProbeError.bodyTooLarge {
+                throw CloudPublicLinkError.resolveFailed(L10n.t("service page is too large"))
+            }
         }
-        guard data.count <= maxBytes else {
-            throw CloudPublicLinkError.resolveFailed(L10n.t("service page is too large"))
-        }
-        _ = http
-        return String(decoding: data, as: UTF8.self)
+        throw CloudPublicLinkError.tooManyRedirects
     }
 }
 

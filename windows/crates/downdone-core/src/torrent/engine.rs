@@ -2,6 +2,8 @@
 //! plus magnet metadata resolution and metadata cache management.
 
 use super::{
+    bencode::MAX_BENCODE_BYTES,
+    network::{prepare_magnet_for_aria2, prepare_torrent_for_aria2},
     parser::{parse_magnet_uri, parse_torrent_bytes, TorrentMetadata},
     TorrentError,
 };
@@ -9,6 +11,7 @@ use crate::{
     downloads::engine::{
         DownloadEngine, DownloadEngineProgress, DownloadExecutionOutcome, JobControl, ProgressSink,
     },
+    http::SafeHttpProxy,
     models::download_job::{DownloadEngineKind, DownloadJob},
 };
 use async_trait::async_trait;
@@ -91,8 +94,13 @@ pub async fn resolve_magnet_metadata(
         }
     }
 
-    let sanitized_magnet = parsed.sanitized_uri();
+    let info_hash = parsed.info_hash.clone();
+    let sanitized_magnet = prepare_magnet_for_aria2(parsed).await;
+    let proxy = start_default_proxy(proxy_url).await?;
+    let fallback_proxy_url = proxy.as_ref().map(SafeHttpProxy::proxy_url);
+    let proxy_url = fallback_proxy_url.as_deref().or(configured_proxy_url(proxy_url));
     let mut args = vec![
+        "--no-conf=true".to_string(),
         "--bt-metadata-only=true".to_string(),
         "--bt-save-metadata=true".to_string(),
         "--bt-load-saved-metadata=false".to_string(),
@@ -100,7 +108,6 @@ pub async fn resolve_magnet_metadata(
         "--file-allocation=none".to_string(),
         "--seed-time=0".to_string(),
         format!("--dir={}", cache_dir.display()),
-        "--enable-upnp=false".to_string(),
         "--bt-enable-lpd=false".to_string(),
         "--console-log-level=warn".to_string(),
         "--summary-interval=0".to_string(),
@@ -108,8 +115,8 @@ pub async fn resolve_magnet_metadata(
         format!("--stop-with-process={}", std::process::id()),
     ];
 
-    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push(format!("--all-proxy={proxy}"));
+    if let Some(proxy) = proxy_url {
+        add_proxy_args(&mut args, proxy);
     }
     args.push(sanitized_magnet);
 
@@ -136,7 +143,7 @@ pub async fn resolve_magnet_metadata(
             if meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0 {
                 if let Ok(bytes) = tokio::fs::read(&cached_path).await {
                     if let Ok(parsed_meta) = parse_torrent_bytes(&bytes) {
-                        if parsed_meta.info_hash == parsed.info_hash {
+                        if parsed_meta.info_hash == info_hash {
                             let _ = child.kill().await;
                             let _ = child.wait().await;
                             return Ok((cached_path, parsed_meta));
@@ -153,7 +160,7 @@ pub async fn resolve_magnet_metadata(
             // Check one final time in case the file appeared right before exit.
             if let Ok(bytes) = tokio::fs::read(&cached_path).await {
                 let parsed_meta = parse_torrent_bytes(&bytes)?;
-                if parsed_meta.info_hash != parsed.info_hash {
+                if parsed_meta.info_hash != info_hash {
                     return Err(TorrentError::InvalidMetadata(
                         "resolved metadata info_hash does not match magnet".into(),
                     ));
@@ -228,12 +235,13 @@ pub fn build_aria2_args(
     let enable_dht6 = allow_discovery && config.enable_ipv6_dht;
 
     let mut args = vec![
+        "--no-conf=true".to_string(),
         "--enable-rpc=true".to_string(),
         "--rpc-listen-all=false".to_string(),
         format!("--rpc-listen-port={rpc_port}"),
         format!("--rpc-secret={rpc_secret}"),
         format!("--dir={}", dest_dir.display()),
-        "--enable-upnp=false".to_string(),
+        "--bt-load-saved-metadata=false".to_string(),
         "--bt-enable-lpd=false".to_string(),
         format!(
             "--bt-require-crypto={}",
@@ -305,16 +313,35 @@ pub fn build_aria2_args(
     if let Some(port) = config.dht_listen_port.filter(|&p| p >= 1024) {
         args.push(format!("--dht-listen-port={port}"));
     }
-    if let Some(proxy) = config
-        .proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        args.push(format!("--all-proxy={proxy}"));
+    if let Some(proxy) = configured_proxy_url(config.proxy_url.as_deref()) {
+        add_proxy_args(&mut args, proxy);
     }
 
     args
+}
+
+fn configured_proxy_url(proxy: Option<&str>) -> Option<&str> {
+    proxy.map(str::trim).filter(|s| !s.is_empty())
+}
+
+async fn start_default_proxy(proxy: Option<&str>) -> Result<Option<SafeHttpProxy>, TorrentError> {
+    if configured_proxy_url(proxy).is_some() {
+        return Ok(None);
+    }
+    SafeHttpProxy::start()
+        .await
+        .map(Some)
+        .map_err(|err| TorrentError::Engine(format!("failed to start torrent proxy: {err}")))
+}
+
+fn add_proxy_args(args: &mut Vec<String>, proxy: &str) {
+    // aria2 can follow an HTTP redirect to FTP or SFTP. Both use its FTP proxy setting.
+    args.extend([
+        format!("--http-proxy={proxy}"),
+        format!("--https-proxy={proxy}"),
+        format!("--ftp-proxy={proxy}"),
+        "--no-proxy=".into(),
+    ]);
 }
 
 pub struct TorrentDownloadEngine {
@@ -403,16 +430,14 @@ impl TorrentDownloadEngine {
         stop_seeding_rx: &mut watch::Receiver<bool>,
         on_progress: ProgressSink,
     ) -> DownloadExecutionOutcome {
-        if control.is_cancelled() {
-            return DownloadExecutionOutcome::Cancelled;
-        }
-        if control.is_paused() {
-            return DownloadExecutionOutcome::Paused;
-        }
-
-        let source = match resolve_job_source(job).await {
-            Ok(s) => s,
-            Err(e) => return DownloadExecutionOutcome::Failed(e.to_string()),
+        let source = tokio::select! {
+            biased;
+            _ = control.cancelled() => return DownloadExecutionOutcome::Cancelled,
+            _ = control.paused() => return DownloadExecutionOutcome::Paused,
+            resolved = resolve_job_source(job) => match resolved {
+                Ok(source) => source,
+                Err(err) => return DownloadExecutionOutcome::Failed(err.to_string()),
+            },
         };
 
         let dest_dir = match resolve_dest_dir(job).await {
@@ -434,7 +459,14 @@ impl TorrentDownloadEngine {
             Uuid::new_v4().simple()
         );
 
-        let config = self.current_config();
+        let mut config = self.current_config();
+        let proxy = match start_default_proxy(config.proxy_url.as_deref()).await {
+            Ok(proxy) => proxy,
+            Err(err) => return DownloadExecutionOutcome::Failed(err.to_string()),
+        };
+        if let Some(proxy) = &proxy {
+            config.proxy_url = Some(proxy.proxy_url());
+        }
         let is_private = match &source {
             ResolvedSource::TorrentBytes { is_private, .. } => *is_private,
             ResolvedSource::Magnet { .. } => false,
@@ -638,12 +670,19 @@ async fn resolve_job_source(job: &DownloadJob) -> Result<ResolvedSource, Torrent
         let path = Path::new(candidate_file);
         if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
             if meta.is_file() && !meta.file_type().is_symlink() {
+                if meta.len() > MAX_BENCODE_BYTES as u64 {
+                    return Err(TorrentError::TooLarge {
+                        limit_bytes: MAX_BENCODE_BYTES,
+                    });
+                }
                 let bytes = tokio::fs::read(path).await?;
-                let parsed = parse_torrent_bytes(&bytes)?;
-                return Ok(ResolvedSource::TorrentBytes {
-                    bytes,
-                    is_private: parsed.is_private,
-                });
+                let expected = job
+                    .persisted
+                    .torrent
+                    .as_ref()
+                    .map(|torrent| torrent.metadata.info_hash.as_str());
+                let (bytes, is_private) = prepare_torrent_for_aria2(&bytes, expected).await?;
+                return Ok(ResolvedSource::TorrentBytes { bytes, is_private });
             }
         }
     }
@@ -666,7 +705,7 @@ async fn resolve_job_source(job: &DownloadJob) -> Result<ResolvedSource, Torrent
     if let Some(raw_magnet) = magnet_candidate {
         let parsed = parse_magnet_uri(raw_magnet)?;
         return Ok(ResolvedSource::Magnet {
-            sanitized_uri: parsed.sanitized_uri(),
+            sanitized_uri: prepare_magnet_for_aria2(parsed).await,
         });
     }
 

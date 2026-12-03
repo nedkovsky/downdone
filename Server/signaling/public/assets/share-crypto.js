@@ -32,6 +32,7 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true });
 
 const TRANSCRIPT_DOMAIN = textEncoder.encode('DownDone-P2P-v1-Transcript');
 const SIGNAL_RESUME_DOMAIN = textEncoder.encode('downdone-p2p-v1-signal-resume');
+const SIGNAL_INITIAL_DOMAIN = textEncoder.encode('downdone-p2p-v1-signal-initial');
 const INFO_INITIAL_AUTH = textEncoder.encode('downdone-p2p-v1-auth');
 const INFO_INITIAL_PSK = textEncoder.encode('downdone-p2p-v1-psk');
 const INFO_RESUME_AUTH = textEncoder.encode('downdone-p2p-v1-resume-auth');
@@ -289,11 +290,15 @@ export function extractDtlsFingerprint(sdp) {
  * Derive signaling resumeAuthKey = SHA-256(UTF8("downdone-p2p-v1-signal-resume") || raw32(resumeToken)).
  */
 export async function deriveResumeAuthKey(resumeTokenBytes) {
-  if (!(resumeTokenBytes instanceof Uint8Array) || resumeTokenBytes.byteLength !== 32) {
-    throw new Error('resumeTokenBytes must be 32 bytes');
+  return deriveSignalingAuthKey(SIGNAL_RESUME_DOMAIN, resumeTokenBytes);
+}
+
+async function deriveSignalingAuthKey(domain, secretBytes) {
+  if (!(secretBytes instanceof Uint8Array) || secretBytes.byteLength !== 32) {
+    throw new Error('Signaling secret must be 32 bytes');
   }
   const subtle = getSubtle();
-  const input = concatBytes(SIGNAL_RESUME_DOMAIN, resumeTokenBytes);
+  const input = concatBytes(domain, secretBytes);
   try {
     const hash = await subtle.digest('SHA-256', input);
     return new Uint8Array(hash);
@@ -306,15 +311,23 @@ export async function deriveResumeAuthKey(resumeTokenBytes) {
  * Compute signaling resume proof = hex(HMAC-SHA256(raw32(resumeAuthKey), UTF8(nonce))).
  */
 export async function computeSignalingResumeProof(resumeTokenBytes, nonce) {
+  return computeSignalingProof(SIGNAL_RESUME_DOMAIN, resumeTokenBytes, nonce);
+}
+
+export async function computeSignalingInitialProof(secretBytes, nonce) {
+  return computeSignalingProof(SIGNAL_INITIAL_DOMAIN, secretBytes, nonce);
+}
+
+async function computeSignalingProof(domain, secretBytes, nonce) {
   if (typeof nonce !== 'string' || nonce.length === 0) {
     throw new Error('nonce must be a non-empty string');
   }
   const subtle = getSubtle();
-  const resumeAuthKey = await deriveResumeAuthKey(resumeTokenBytes);
+  const authKey = await deriveSignalingAuthKey(domain, secretBytes);
   try {
     const hmacKey = await subtle.importKey(
       'raw',
-      resumeAuthKey,
+      authKey,
       { name: 'HMAC', hash: 'SHA-256' },
       false,
       ['sign'],
@@ -322,7 +335,7 @@ export async function computeSignalingResumeProof(resumeTokenBytes, nonce) {
     const sig = await subtle.sign('HMAC', hmacKey, utf8Encode(nonce));
     return bytesToHex(new Uint8Array(sig));
   } finally {
-    zeroize(resumeAuthKey);
+    zeroize(authKey);
   }
 }
 

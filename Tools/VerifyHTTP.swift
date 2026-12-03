@@ -92,6 +92,31 @@ struct VerifyHTTP {
         // MARK: - HTTPResolver
 
         do {
+            let client = HTTPProbeClient(allowLoopbackForTesting: false)
+            _ = try await client.probe(URLRequest(url: base.appendingPathComponent("file")))
+            check(false, "Транспорт анализа блокирует loopback без тестового режима")
+        } catch is HTTPURLPolicyError {
+            check(true, "Транспорт анализа блокирует loopback без тестового режима")
+        } catch {
+            check(false, "Блокировка loopback дала неожиданную ошибку: \(error.localizedDescription)")
+        }
+
+        do {
+            let client = HTTPProbeClient(allowLoopbackForTesting: true)
+            let url = base.appendingPathComponent("no-range")
+            let metadata = try await client.probe(URLRequest(url: url))
+            check(metadata.statusCode == 200, "Ограниченный GET читает заголовки большого ответа")
+            do {
+                _ = try await client.fetch(url, maxBodyBytes: 1)
+                check(false, "Загрузка HTML прерывается на лимите тела")
+            } catch HTTPProbeError.bodyTooLarge {
+                check(true, "Загрузка HTML прерывается на лимите тела")
+            }
+        } catch {
+            check(false, "Проверка ограничения тела HTTP: \(error.localizedDescription)")
+        }
+
+        do {
             let info = try await resolver.analyze(base.appendingPathComponent("file"))
             check(info.kind == .file, "прямая ссылка определяется как файл")
             check(info.name == "file", "имя берётся из URL")

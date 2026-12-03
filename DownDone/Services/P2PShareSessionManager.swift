@@ -52,7 +52,8 @@ final class P2PShareSessionManager: ObservableObject {
         }.value
 
         let restClient = P2PSignalingClient(baseURL: baseURL, urlSession: urlSession)
-        let created = try await restClient.createSession()
+        let secretBytes = P2PCrypto.randomBytes(count: 32)
+        let created = try await restClient.createSession(secretBytes: secretBytes)
         let sessionIdBytes = try P2PCrypto.base64UrlDecode(created.sessionId)
         guard sessionIdBytes.count == 16 else {
             throw P2PShareError.signalingFailed(
@@ -61,7 +62,6 @@ final class P2PShareSessionManager: ObservableObject {
             )
         }
 
-        let secretBytes = P2PCrypto.randomBytes(count: 32)
         let resumeTokenBytes = P2PCrypto.randomBytes(count: 32)
         let secretString = P2PCrypto.base64UrlEncode(secretBytes)
         let link = P2PShareLink(

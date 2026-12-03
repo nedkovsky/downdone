@@ -408,6 +408,7 @@ export function createSignalingServer(options = {}) {
   const log = createStructuredLogger(options.logger);
   const trustProxy = Boolean(options.trustProxy ?? false);
   const authTimeoutMs = options.authTimeoutMs ?? 10_000;
+  const requireInitialReceiverAuth = options.requireInitialReceiverAuth === true;
   const sweepIntervalMs = options.sweepIntervalMs ?? 60_000;
   const nowFn = options.now ?? (() => Date.now());
   const sharePageCsp = buildShareCsp(options.cspConnectSrc ?? "'self'");
@@ -438,6 +439,9 @@ export function createSignalingServer(options = {}) {
     resumeWindowMs: options.resumeWindowMs,
     maxLifetimeMs: options.maxLifetimeMs,
     maxSessions: options.maxSessions,
+    maxSessionsPerIp: options.maxSessionsPerIp,
+    pendingTTLMs: options.pendingTTLMs,
+    receiverHandshakeTimeoutMs: options.receiverHandshakeTimeoutMs,
     maxTombstones: options.maxTombstones,
     maxFailedAttempts: options.maxFailedAttempts,
     terminalRetentionMs: options.terminalRetentionMs,
@@ -730,6 +734,7 @@ export function createSignalingServer(options = {}) {
         return;
       }
 
+      let initialReceiverKey;
       try {
         const rawBody = await readBoundedBody(req, MAX_HTTP_BODY_BYTES);
         if (rawBody.length > 0) {
@@ -743,6 +748,13 @@ export function createSignalingServer(options = {}) {
           if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
             sendJson(res, 400, { error: 'INVALID_PAYLOAD' });
             return;
+          }
+          if (Object.hasOwn(parsed, 'initialReceiverKey')) {
+            if (typeof parsed.initialReceiverKey !== 'string' || !/^[0-9a-f]{64}$/i.test(parsed.initialReceiverKey)) {
+              sendJson(res, 400, { error: 'INVALID_INITIAL_RECEIVER_KEY' });
+              return;
+            }
+            initialReceiverKey = Buffer.from(parsed.initialReceiverKey, 'hex');
           }
         }
       } catch (err) {
@@ -758,8 +770,17 @@ export function createSignalingServer(options = {}) {
         return;
       }
 
-      const created = sessionStore.createSession();
+      if (requireInitialReceiverAuth && !initialReceiverKey) {
+        sendJson(res, 400, { error: 'INITIAL_RECEIVER_AUTH_REQUIRED' });
+        return;
+      }
+      const created = sessionStore.createSession({ clientIp, initialReceiverKey });
       if (!created.ok) {
+        initialReceiverKey?.fill(0);
+        if (created.code === 'SESSION_QUOTA_EXCEEDED') {
+          sendJson(res, 429, { error: created.code });
+          return;
+        }
         log('warn', 'session_capacity_exceeded', {});
         sendJson(res, 503, { error: 'CAPACITY_EXCEEDED' });
         return;
@@ -946,7 +967,7 @@ export function createSignalingServer(options = {}) {
         if (msg.type === 'AUTH_RECEIVER') {
           let res;
           if (msg.mode === 'initial') {
-            res = sessionStore.authenticateReceiverInitial(msg.sessionId, ws);
+            res = sessionStore.authenticateReceiverInitial(msg.sessionId, wsState.nonce, msg.proof, ws);
           } else if (msg.mode === 'resume') {
             res = sessionStore.authenticateReceiverResume(msg.sessionId, wsState.nonce, msg.proof, ws);
           } else {

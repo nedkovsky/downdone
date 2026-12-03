@@ -1,9 +1,12 @@
 //! BitTorrent v1 `.torrent` metadata parser, `magnet:` URI parser (hex & RFC 4648 base32),
 //! and SSRF-safe tracker URL sanitization.
 
-use super::{bencode, path_policy, sha1, TorrentError};
+use super::{
+    bencode::{self, BencodeValue},
+    path_policy, sha1, TorrentError,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
@@ -63,12 +66,38 @@ impl ParsedMagnet {
 }
 
 pub fn parse_torrent_bytes(bytes: &[u8]) -> Result<TorrentMetadata, TorrentError> {
+    Ok(parse_torrent_document(bytes)?.metadata)
+}
+
+pub(crate) struct TorrentDocument<'a> {
+    pub root: BTreeMap<Vec<u8>, BencodeValue>,
+    pub info: &'a [u8],
+    pub metadata: TorrentMetadata,
+}
+
+pub(crate) fn parse_torrent_document(bytes: &[u8]) -> Result<TorrentDocument<'_>, TorrentError> {
     let (root, info_span) = bencode::decode_with_info_span(bytes)?;
 
-    let root_dict = root
-        .as_dict()
-        .ok_or_else(|| TorrentError::InvalidMetadata("root value is not a dictionary".into()))?;
+    let BencodeValue::Dict(root_dict) = root else {
+        return Err(TorrentError::InvalidMetadata(
+            "root value is not a dictionary".into(),
+        ));
+    };
 
+    let (info_start, info_end) = info_span.ok_or_else(|| TorrentError::MissingField("info".into()))?;
+    let info = &bytes[info_start..info_end];
+    let metadata = parse_torrent_metadata(&root_dict, info)?;
+    Ok(TorrentDocument {
+        root: root_dict,
+        info,
+        metadata,
+    })
+}
+
+fn parse_torrent_metadata(
+    root_dict: &BTreeMap<Vec<u8>, BencodeValue>,
+    info: &[u8],
+) -> Result<TorrentMetadata, TorrentError> {
     let info_val = root_dict
         .get(b"info".as_slice())
         .ok_or_else(|| TorrentError::MissingField("info".into()))?;
@@ -76,10 +105,7 @@ pub fn parse_torrent_bytes(bytes: &[u8]) -> Result<TorrentMetadata, TorrentError
         .as_dict()
         .ok_or_else(|| TorrentError::InvalidField("info".into()))?;
 
-    let (info_start, info_end) = info_span.ok_or_else(|| {
-        TorrentError::InvalidMetadata("failed to locate raw info dictionary slice".into())
-    })?;
-    let info_hash = sha1::hex(&sha1::sha1_digest(&bytes[info_start..info_end]));
+    let info_hash = sha1::hex(&sha1::sha1_digest(info));
 
     let name = decode_torrent_string(
         info_dict.get(b"name.utf-8".as_slice()),
@@ -277,7 +303,10 @@ pub fn parse_magnet_uri(uri: &str) -> Result<ParsedMagnet, TorrentError> {
             limit_bytes: MAX_MAGNET_LENGTH,
         });
     }
-    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("magnet:?") {
+    if !trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:?"))
+    {
         return Err(TorrentError::InvalidMagnet(
             "URI does not start with 'magnet:?'".into(),
         ));
@@ -295,7 +324,8 @@ pub fn parse_magnet_uri(uri: &str) -> Result<ParsedMagnet, TorrentError> {
     for (raw_key, raw_val) in parsed.query_pairs() {
         match raw_key.to_ascii_lowercase().as_str() {
             "xt" => {
-                if raw_val.len() >= 9 && raw_val[..9].eq_ignore_ascii_case("urn:btih:") {
+                let prefix = raw_val.get(..9).unwrap_or_default();
+                if prefix.eq_ignore_ascii_case("urn:btih:") {
                     let hash_part = &raw_val[9..];
                     let normalized = normalize_info_hash(hash_part).ok_or_else(|| {
                         TorrentError::InvalidMagnet(format!("invalid BTIH hash: {hash_part}"))
@@ -303,7 +333,7 @@ pub fn parse_magnet_uri(uri: &str) -> Result<ParsedMagnet, TorrentError> {
                     if info_hash.is_none() {
                         info_hash = Some(normalized);
                     }
-                } else if raw_val.len() >= 9 && raw_val[..9].eq_ignore_ascii_case("urn:btmh:") {
+                } else if prefix.eq_ignore_ascii_case("urn:btmh:") {
                     v2_only = true;
                 }
             }
@@ -418,7 +448,7 @@ pub fn is_safe_tracker_url(raw: &str) -> bool {
         return false;
     }
 
-    if scheme == "udp" && url.port().is_none() {
+    if url.port() == Some(0) || (scheme == "udp" && url.port().is_none()) {
         return false;
     }
 

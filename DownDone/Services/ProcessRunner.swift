@@ -65,6 +65,7 @@ final class ProcessRunner: @unchecked Sendable {
         arguments: [String],
         timeout: TimeInterval,
         environment: [String: String]? = nil,
+        standardInput: FileHandle? = nil,
         outputLimit: Int? = nil,
         terminateProcessTree: Bool = false,
         onProcessStarted: ProcessStartedHandler? = nil,
@@ -77,6 +78,7 @@ final class ProcessRunner: @unchecked Sendable {
             arguments: arguments,
             timeout: timeout,
             environment: environment,
+            standardInput: standardInput,
             outputLimit: outputLimit,
             terminateProcessTree: terminateProcessTree,
             onProcessStarted: onProcessStarted,
@@ -121,6 +123,7 @@ private final class ProcessExecution: @unchecked Sendable {
         arguments: [String],
         timeout: TimeInterval,
         environment: [String: String]?,
+        standardInput: FileHandle?,
         outputLimit: Int?,
         terminateProcessTree: Bool,
         onProcessStarted: ProcessStartedHandler?,
@@ -140,7 +143,7 @@ private final class ProcessExecution: @unchecked Sendable {
         }
         // rclone может запросить ввод (например, пароль конфигурации).
         // Пустой stdin гарантирует, что процесс завершится ошибкой, а не зависнет.
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = standardInput ?? FileHandle.nullDevice
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
     }

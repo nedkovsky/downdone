@@ -4,6 +4,7 @@
 pub mod bencode;
 pub mod creator;
 pub mod engine;
+mod network;
 pub mod parser;
 pub mod path_policy;
 pub mod sha1;

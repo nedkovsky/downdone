@@ -487,6 +487,18 @@ async fn send_raw_proxy_request(addr: std::net::SocketAddr, request: &str) -> St
 }
 
 #[tokio::test]
+async fn browser_proxy_keeps_public_address_policy_without_proxy_credentials() {
+    let proxy = SafeHttpProxy::start_for_browser().await.unwrap();
+    assert!(proxy.addr().ip().is_loopback());
+    let response = send_raw_proxy_request(
+        proxy.addr(),
+        "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"));
+}
+
+#[tokio::test]
 async fn safe_proxy_rejects_unauthenticated_with_407_and_blocks_ssrf_with_403() {
     let proxy = SafeHttpProxy::start().await.unwrap();
     let addr = proxy.addr();

@@ -2205,6 +2205,51 @@ fn unique_target_path(dir: &Path, safe_name: &str) -> PathBuf {
     dir.join(format!("{stem}-{}", Uuid::new_v4().simple()))
 }
 
+#[cfg(windows)]
+struct BrowserNetwork {
+    proxy: SafeHttpProxy,
+    profile: PathBuf,
+}
+
+#[cfg(windows)]
+impl BrowserNetwork {
+    async fn start(temp_dir: &Path, label: &str) -> Result<Self, CommandError> {
+        let proxy = SafeHttpProxy::start_for_browser()
+            .await
+            .map_err(|e| err("browser", e))?;
+        let profile = temp_dir.join(format!("DownDone-{label}"));
+        std::fs::create_dir(&profile).map_err(|e| err("browser", e))?;
+        Ok(Self { proxy, profile })
+    }
+
+    fn browser_arguments(&self) -> String {
+        // Chromium otherwise bypasses its proxy for loopback and link-local addresses.
+        // Disable alternate transports with direct UDP egress.
+        format!(
+            "--proxy-server=http://{} --proxy-bypass-list=\"<-loopback>\" \
+             --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            self.proxy.addr()
+        )
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BrowserNetwork {
+    fn drop(&mut self) {
+        let profile = std::mem::take(&mut self.profile);
+        // WebView2 can still be releasing profile files when the window closes.
+        tauri::async_runtime::spawn(async move {
+            for _ in 0..10 {
+                match tokio::fs::remove_dir_all(&profile).await {
+                    Ok(()) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+                }
+            }
+        });
+    }
+}
+
 #[tauri::command]
 pub async fn open_browser_download(
     app: AppHandle,
@@ -2223,22 +2268,34 @@ pub async fn open_browser_download(
     std::fs::create_dir_all(&target_dir).map_err(|e| err("path", e))?;
 
     let label = format!("browser-{}", Uuid::new_v4().simple());
+    #[cfg(windows)]
+    let browser_network = BrowserNetwork::start(&state.temp_dir, &label).await?;
     let in_flight: Arc<Mutex<HashMap<String, (Uuid, PathBuf)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let state_for_dl = state.inner().clone();
     let app_for_dl = app.clone();
 
-    tauri::webview::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed_url))
-        .title("DownDone Browser")
-        .inner_size(1040.0, 720.0)
-        .resizable(true)
-        .incognito(true)
-        .on_navigation(|nav_url| validate_public_url(nav_url.as_str()).is_ok())
+    let builder =
+        tauri::webview::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed_url))
+            .title("DownDone Browser")
+            .inner_size(1040.0, 720.0)
+            .resizable(true)
+            .incognito(true)
+            .on_navigation(|nav_url| validate_public_url(nav_url.as_str()).is_ok());
+    #[cfg(windows)]
+    let builder = builder
+        .data_directory(browser_network.profile.clone())
+        .additional_browser_args(&browser_network.browser_arguments())
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+    builder
         .on_download(move |webview, event| match event {
             tauri::webview::DownloadEvent::Requested {
                 url: dl_url,
                 destination,
             } => {
+                // The proxy stays alive for this WebView's entire callback lifetime.
+                #[cfg(windows)]
+                let _network = &browser_network;
                 if validate_public_url(dl_url.as_str()).is_err() {
                     return false;
                 }

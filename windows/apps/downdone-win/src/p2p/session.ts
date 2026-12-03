@@ -200,7 +200,7 @@ export class P2pSenderSession {
       this.resumeTokenBytes = randomBytes(32);
       const secretStr = base64UrlEncode(this.secretBytes);
 
-      const created = await createSignalingSession(this.origin);
+      const created = await createSignalingSession(this.secretBytes, this.origin);
       this.sessionId = created.sessionId;
       this.sessionIdBytes = base64UrlDecode(created.sessionId);
       this.senderToken = created.senderToken;
@@ -985,6 +985,7 @@ export class P2pReceiverSession {
           origin,
           sessionId: link.sessionId,
           mode: this.currentMode === MODE_RESUME ? 'resume' : 'initial',
+          secretBytes: this.secretBytes,
           resumeTokenBytes: this.currentMode === MODE_RESUME ? this.resumeTokenBytes : null,
         },
         {

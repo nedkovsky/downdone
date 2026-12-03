@@ -3,6 +3,9 @@ import {
   DEFAULT_IDLE_TTL_MS,
   DEFAULT_MAX_LIFETIME_MS,
   DEFAULT_MAX_SESSIONS,
+  DEFAULT_MAX_SESSIONS_PER_IP,
+  DEFAULT_PENDING_TTL_MS,
+  DEFAULT_RECEIVER_HANDSHAKE_TIMEOUT_MS,
   DEFAULT_RESUME_WINDOW_MS,
 } from './session-store.mjs';
 import { DEFAULT_MAX_MESSAGE_BYTES } from './ws-server.mjs';
@@ -22,6 +25,10 @@ const idleTTLMs = parsePositiveInt(process.env.IDLE_TTL_MS, DEFAULT_IDLE_TTL_MS)
 const resumeWindowMs = parsePositiveInt(process.env.RESUME_WINDOW_MS, DEFAULT_RESUME_WINDOW_MS);
 const maxLifetimeMs = parsePositiveInt(process.env.MAX_LIFETIME_MS, DEFAULT_MAX_LIFETIME_MS);
 const maxSessions = parsePositiveInt(process.env.MAX_SESSIONS, DEFAULT_MAX_SESSIONS);
+const maxSessionsPerIp = parsePositiveInt(process.env.MAX_SESSIONS_PER_IP, DEFAULT_MAX_SESSIONS_PER_IP);
+const pendingTTLMs = parsePositiveInt(process.env.PENDING_TTL_MS, DEFAULT_PENDING_TTL_MS);
+const receiverHandshakeTimeoutMs = parsePositiveInt(process.env.RECEIVER_HANDSHAKE_TIMEOUT_MS, DEFAULT_RECEIVER_HANDSHAKE_TIMEOUT_MS);
+const requireInitialReceiverAuth = process.env.REQUIRE_INITIAL_RECEIVER_AUTH === 'true' || process.env.REQUIRE_INITIAL_RECEIVER_AUTH === '1';
 const maxMessageBytes = parsePositiveInt(process.env.MAX_MESSAGE_BYTES, DEFAULT_MAX_MESSAGE_BYTES);
 const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1';
 const stunUrls = process.env.STUN_URLS || '';
@@ -33,6 +40,10 @@ const app = createSignalingServer({
   resumeWindowMs,
   maxLifetimeMs,
   maxSessions,
+  maxSessionsPerIp,
+  pendingTTLMs,
+  receiverHandshakeTimeoutMs,
+  requireInitialReceiverAuth,
   maxMessageBytes,
   trustProxy,
   iceServers: stunUrls,

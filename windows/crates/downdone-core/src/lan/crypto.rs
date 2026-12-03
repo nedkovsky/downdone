@@ -4,7 +4,10 @@ use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
 };
 use hkdf::Hkdf;
-use p256::{ecdh::diffie_hellman, elliptic_curve::sec1::ToEncodedPoint, PublicKey, SecretKey};
+use p256::{
+    elliptic_curve::{sec1::ToSec1Point, Generate},
+    PublicKey, SecretKey,
+};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::io::{self, ErrorKind};
@@ -25,14 +28,15 @@ pub struct Identity {
 }
 impl Identity {
     pub fn random() -> Self {
-        let secret = SecretKey::random(&mut OsRng);
+        let secret = SecretKey::generate();
         let mut nonce = [0; 32];
         OsRng.fill_bytes(&mut nonce);
         Self::new(secret, nonce)
     }
     pub fn new(secret: SecretKey, nonce: [u8; 32]) -> Self {
         let mut reveal = [0; 97];
-        reveal[..65].copy_from_slice(secret.public_key().to_encoded_point(false).as_bytes());
+        let public_key = secret.public_key().to_sec1_point(false);
+        reveal[..65].copy_from_slice(public_key.as_bytes());
         reveal[65..].copy_from_slice(&nonce);
         Self { secret, reveal }
     }
@@ -64,7 +68,7 @@ impl Channel {
             return Err(invalid());
         }
         let public = PublicKey::from_sec1_bytes(&peer[..65]).map_err(|_| invalid())?;
-        let shared = diffie_hellman(identity.secret.to_nonzero_scalar(), public.as_affine());
+        let shared = identity.secret.diffie_hellman(&public);
         let (s, r) = match role {
             Role::Sender => (identity.reveal.as_slice(), peer),
             Role::Receiver => (peer, identity.reveal.as_slice()),

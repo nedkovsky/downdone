@@ -25,6 +25,11 @@ Environment=IDLE_TTL_MS=86400000
 Environment=RESUME_WINDOW_MS=21600000
 Environment=MAX_LIFETIME_MS=172800000
 Environment=MAX_SESSIONS=1000
+Environment=MAX_SESSIONS_PER_IP=32
+Environment=PENDING_TTL_MS=60000
+Environment=RECEIVER_HANDSHAKE_TIMEOUT_MS=60000
+# Enable after updating the desktop senders. Older receivers can open the share in the browser.
+# Environment=REQUIRE_INITIAL_RECEIVER_AUTH=true
 Environment=MAX_MESSAGE_BYTES=16384
 # Optional STUN-only ICE servers passed in AUTH_OK (comma-separated, turn:/turns: strictly forbidden)
 # Environment=STUN_URLS=stun:dd.denbych.com:3478

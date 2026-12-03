@@ -98,6 +98,16 @@ pub fn encode(value: &BencodeValue) -> Vec<u8> {
     out
 }
 
+/// The SHA-1 info hash covers the original wire bytes, including dictionary ordering.
+pub(crate) fn encode_torrent_root(
+    map: &BTreeMap<Vec<u8>, BencodeValue>,
+    info: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_dict(map, &mut out, Some(info));
+    out
+}
+
 fn encode_into(value: &BencodeValue, out: &mut Vec<u8>) {
     match value {
         BencodeValue::Int(n) => {
@@ -117,18 +127,24 @@ fn encode_into(value: &BencodeValue, out: &mut Vec<u8>) {
             }
             out.push(b'e');
         }
-        BencodeValue::Dict(map) => {
-            out.push(b'd');
-            // BTreeMap<Vec<u8>, _> iterates in strict lexicographical raw byte order (BEP 3).
-            for (k, v) in map {
-                out.extend_from_slice(k.len().to_string().as_bytes());
-                out.push(b':');
-                out.extend_from_slice(k);
-                encode_into(v, out);
-            }
-            out.push(b'e');
+        BencodeValue::Dict(map) => encode_dict(map, out, None),
+    }
+}
+
+fn encode_dict(map: &BTreeMap<Vec<u8>, BencodeValue>, out: &mut Vec<u8>, info: Option<&[u8]>) {
+    out.push(b'd');
+    // BTreeMap iterates in strict lexicographical raw byte order (BEP 3).
+    for (key, value) in map {
+        out.extend_from_slice(key.len().to_string().as_bytes());
+        out.push(b':');
+        out.extend_from_slice(key);
+        if let Some(info) = info.filter(|_| key == b"info") {
+            out.extend_from_slice(info);
+        } else {
+            encode_into(value, out);
         }
     }
+    out.push(b'e');
 }
 
 struct Decoder<'a> {
@@ -294,7 +310,9 @@ impl<'a> Decoder<'a> {
             if depth == 0 && key.as_slice() == b"info" && self.info_span.is_none() {
                 self.info_span = Some((value_start, value_end));
             }
-            map.insert(key, value);
+            if map.insert(key, value).is_some() {
+                return Err(TorrentError::InvalidBencode("duplicate dictionary key".into()));
+            }
         }
     }
 }

@@ -56,16 +56,13 @@ enum HTTPResolverError: LocalizedError, Equatable {
 struct HTTPResolver: LinkResolver {
     let providerID: ProviderID = .http
 
-    private let probeClient: HTTPProbeClient
     private let maxRedirects: Int
     private let allowLoopbackForTesting: Bool
 
     init(
-        probeClient: HTTPProbeClient = HTTPProbeClient(),
         maxRedirects: Int = 5,
         allowLoopbackForTesting: Bool = HTTPURLPolicy.debugAllowsLoopbackForTesting
     ) {
-        self.probeClient = probeClient
         self.maxRedirects = max(0, maxRedirects)
         self.allowLoopbackForTesting = allowLoopbackForTesting
     }
@@ -123,102 +120,49 @@ struct HTTPResolver: LinkResolver {
             allowLoopbackForTesting: allowLoopbackForTesting
         )
 
+        let probeClient = HTTPProbeClient(allowLoopbackForTesting: allowLoopbackForTesting)
+
         var currentURL = startURL
         var redirectCount = 0
 
         while true {
             let head = try? await probeClient.probe(makeRequest(url: currentURL, method: "HEAD"))
+            let response: HTTPProbeResponse
+            let usedRange: Bool
             if let head {
-                if head.isRedirect || (300...399).contains(head.statusCode) {
-                    let next = try redirectTarget(from: head, currentURL: currentURL)
-                    try await HTTPURLPolicy.validateForRequest(
-                        next,
-                        allowLoopbackForTesting: allowLoopbackForTesting
-                    )
-                    currentURL = next
-                    redirectCount += 1
-                    guard redirectCount <= maxRedirects else {
-                        throw HTTPProbeError.tooManyRedirects
-                    }
-                    continue
-                }
-
-                if (200...299).contains(head.statusCode) {
-                    return try classify(head, finalURL: currentURL, usedRange: false)
-                }
-
                 if shouldFallbackToGET(head.statusCode) {
-                    if let result = try await getFallback(currentURL: currentURL) {
-                        currentURL = result.url
-                        return result.info
-                    }
-                    // GET вернул редирект: обрабатываем его в общем цикле.
-                    let get = try await probeClient.probe(
+                    response = try await probeClient.probe(
                         makeRequest(url: currentURL, method: "GET", range: "bytes=0-0")
                     )
-                    let next = try redirectTarget(from: get, currentURL: currentURL)
-                    try await HTTPURLPolicy.validateForRequest(
-                        next,
-                        allowLoopbackForTesting: allowLoopbackForTesting
-                    )
-                    currentURL = next
-                    redirectCount += 1
-                    guard redirectCount <= maxRedirects else {
-                        throw HTTPProbeError.tooManyRedirects
-                    }
-                    continue
+                    usedRange = true
+                } else {
+                    response = head
+                    usedRange = false
                 }
-
-                throw statusError(head.statusCode)
+            } else {
+                response = try await probeClient.probe(
+                    makeRequest(url: currentURL, method: "GET", range: "bytes=0-0")
+                )
+                usedRange = true
             }
 
-            if let result = try await getFallback(currentURL: currentURL) {
-                return result.info
+            if (200...299).contains(response.statusCode) {
+                return try classify(response, finalURL: currentURL, usedRange: usedRange)
             }
-            let get = try await probeClient.probe(
-                makeRequest(url: currentURL, method: "GET", range: "bytes=0-0")
-            )
-            let next = try redirectTarget(from: get, currentURL: currentURL)
-            try await HTTPURLPolicy.validateForRequest(
-                        next,
-                        allowLoopbackForTesting: allowLoopbackForTesting
-                    )
-            currentURL = next
-            redirectCount += 1
-            guard redirectCount <= maxRedirects else {
+            guard (300...399).contains(response.statusCode) else {
+                throw statusError(response.statusCode)
+            }
+            guard redirectCount < maxRedirects else {
                 throw HTTPProbeError.tooManyRedirects
             }
+            let next = try redirectTarget(from: response)
+            try await HTTPURLPolicy.validateForRequest(next, allowLoopbackForTesting: allowLoopbackForTesting)
+            currentURL = next
+            redirectCount += 1
         }
     }
 
     // MARK: - Requests
-
-    private struct GetFallbackResult {
-        let url: URL
-        let info: HTTPResourceInfo
-    }
-
-    private func getFallback(currentURL: URL) async throws -> GetFallbackResult? {
-        let get: HTTPProbeResponse
-        do {
-            get = try await probeClient.probe(
-                makeRequest(url: currentURL, method: "GET", range: "bytes=0-0")
-            )
-        } catch {
-            throw error
-        }
-
-        if get.isRedirect || (300...399).contains(get.statusCode) {
-            return nil
-        }
-        guard (200...299).contains(get.statusCode) else {
-            throw statusError(get.statusCode)
-        }
-        return GetFallbackResult(
-            url: currentURL,
-            info: try classify(get, finalURL: currentURL, usedRange: true)
-        )
-    }
 
     private func makeRequest(
         url: URL,
@@ -240,18 +184,11 @@ struct HTTPResolver: LinkResolver {
         return request
     }
 
-    private func redirectTarget(
-        from response: HTTPProbeResponse,
-        currentURL: URL
-    ) throws -> URL {
-        if let redirectURL = response.redirectURL {
-            return redirectURL
-        }
-        guard let location = response.header("location"),
-              let target = URL(string: location, relativeTo: response.url)?.absoluteURL else {
+    private func redirectTarget(from response: HTTPProbeResponse) throws -> URL {
+        guard let redirectURL = response.redirectURL else {
             throw HTTPProbeError.invalidResponse
         }
-        return target
+        return redirectURL
     }
 
     private func shouldFallbackToGET(_ status: Int) -> Bool {

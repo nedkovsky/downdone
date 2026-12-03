@@ -31,6 +31,7 @@ enum P2PWire {
 
     static let transcriptDomain = Data("DownDone-P2P-v1-Transcript".utf8)
     static let signalResumeDomain = Data("downdone-p2p-v1-signal-resume".utf8)
+    static let signalInitialDomain = Data("downdone-p2p-v1-signal-initial".utf8)
     static let infoInitialAuth = Data("downdone-p2p-v1-auth".utf8)
     static let infoInitialPSK = Data("downdone-p2p-v1-psk".utf8)
     static let infoResumeAuth = Data("downdone-p2p-v1-resume-auth".utf8)
@@ -337,10 +338,19 @@ enum P2PCrypto {
         guard resumeTokenBytes.count == 32 else {
             throw P2PShareError.protocolError(L10n.t("resumeToken must be 32 bytes long"))
         }
-        var input = Data()
-        input.reserveCapacity(P2PWire.signalResumeDomain.count + 32)
-        input.append(P2PWire.signalResumeDomain)
-        input.append(resumeTokenBytes)
+        return deriveSignalingKey(domain: P2PWire.signalResumeDomain, secret: resumeTokenBytes)
+    }
+
+    static func deriveInitialReceiverKey(secretBytes: Data) throws -> Data {
+        guard secretBytes.count == 32 else {
+            throw P2PShareError.protocolError(L10n.t("Invalid encryption key length in the link."))
+        }
+        return deriveSignalingKey(domain: P2PWire.signalInitialDomain, secret: secretBytes)
+    }
+
+    private static func deriveSignalingKey(domain: Data, secret: Data) -> Data {
+        var input = domain
+        input.append(secret)
         defer { zeroize(&input) }
         return Data(SHA256.hash(data: input))
     }
@@ -359,12 +369,22 @@ enum P2PCrypto {
 
     /// `proof = hex(HMAC-SHA256(key = raw32(resumeAuthKey), data = UTF8(nonce)))`
     static func computeSignalingResumeProof(resumeTokenBytes: Data, nonce: String) throws -> String {
+        var authKey = try deriveResumeAuthKey(resumeTokenBytes: resumeTokenBytes)
+        defer { zeroize(&authKey) }
+        return try computeSignalingReceiverProof(authKey: authKey, nonce: nonce)
+    }
+
+    static func computeSignalingInitialProof(secretBytes: Data, nonce: String) throws -> String {
+        var authKey = try deriveInitialReceiverKey(secretBytes: secretBytes)
+        defer { zeroize(&authKey) }
+        return try computeSignalingReceiverProof(authKey: authKey, nonce: nonce)
+    }
+
+    private static func computeSignalingReceiverProof(authKey: Data, nonce: String) throws -> String {
         guard !nonce.isEmpty else {
             throw P2PShareError.protocolError(L10n.t("Empty nonce"))
         }
-        var resumeAuthKey = try deriveResumeAuthKey(resumeTokenBytes: resumeTokenBytes)
-        defer { zeroize(&resumeAuthKey) }
-        let key = SymmetricKey(data: resumeAuthKey)
+        let key = SymmetricKey(data: authKey)
         let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8), using: key)
         return bytesToHex(Data(mac))
     }

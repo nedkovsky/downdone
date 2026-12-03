@@ -46,6 +46,14 @@ struct Verify11C {
                 P2PCrypto.base64UrlEncode(secretBytes) == "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 "base64url encode secret совпадает с share-crypto.js"
             )
+            let initialProof = try P2PCrypto.computeSignalingInitialProof(
+                secretBytes: secretBytes,
+                nonce: "deadbeef0123456789"
+            )
+            check(
+                initialProof == "4055ead45828e2972c45e44aeacb92ef6de49d1282bb2af7cf03bbdd43656cef",
+                "Доказательство первого подключения совпадает с браузерным вектором"
+            )
 
             let rak = try P2PCrypto.deriveResumeAuthKey(resumeTokenBytes: resumeTokenBytes)
             check(

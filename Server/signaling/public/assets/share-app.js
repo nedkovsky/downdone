@@ -21,6 +21,7 @@ import {
   MSG_HELLO_SENDER,
   SessionCipher,
   computeAuthMessage,
+  computeSignalingInitialProof,
   computeSignalingResumeProof,
   computeTranscriptHash,
   decodeChunkInner,
@@ -1514,26 +1515,19 @@ async function handleSignalingMessage(msg) {
         return;
       }
       signalState = 'WAIT_AUTH_OK';
-      if (currentMode === MODE_RESUME) {
-        const proof = await computeSignalingResumeProof(resumeTokenBytes, msg.nonce);
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
-        ws.send(
-          JSON.stringify({
-            type: 'AUTH_RECEIVER',
-            sessionId: linkCreds.sessionId,
-            mode: 'resume',
-            proof,
-          }),
-        );
-      } else {
-        ws.send(
-          JSON.stringify({
-            type: 'AUTH_RECEIVER',
-            sessionId: linkCreds.sessionId,
-            mode: 'initial',
-          }),
-        );
-      }
+      const socket = ws;
+      const sessionId = linkCreds.sessionId;
+      const resuming = currentMode === MODE_RESUME;
+      const proof = resuming
+        ? await computeSignalingResumeProof(resumeTokenBytes, msg.nonce)
+        : await computeSignalingInitialProof(linkCreds.secretBytes, msg.nonce);
+      if (ws !== socket || socket?.readyState !== WebSocket.OPEN) return;
+      socket.send(JSON.stringify({
+        type: 'AUTH_RECEIVER',
+        sessionId,
+        mode: resuming ? 'resume' : 'initial',
+        proof,
+      }));
       break;
     }
 
