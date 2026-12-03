@@ -1334,6 +1334,47 @@ try {
     store.shutdown();
   });
 
+  await runTest('Windows app can create and revoke sessions from its WebView2 origin', async () => {
+    const origin = 'http://tauri.localhost';
+    const createPath = '/api/v1/sessions';
+    const preflight = (path, method, header, requestOrigin = origin) =>
+      httpRequest(port, 'OPTIONS', path, {
+        headers: {
+          Origin: requestOrigin,
+          'Access-Control-Request-Method': method,
+          'Access-Control-Request-Headers': header,
+        },
+      });
+
+    const allowed = await preflight(createPath, 'POST', 'content-type');
+    assert.equal(allowed.status, 204);
+    assert.equal(allowed.headers['access-control-allow-origin'], origin);
+    assert.equal(allowed.headers['access-control-allow-methods'], 'POST');
+    assert.equal(allowed.headers['access-control-allow-headers'], 'Content-Type');
+    assert.equal(allowed.headers.vary, 'Origin');
+    const otherOrigin = await preflight(createPath, 'POST', 'content-type', 'https://example.org');
+    assert.equal(otherOrigin.status, 405);
+    assert.equal(otherOrigin.headers['access-control-allow-origin'], undefined);
+
+    const created = await httpRequest(port, 'POST', createPath, {
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.headers['access-control-allow-origin'], origin);
+    const { sessionId, senderToken } = JSON.parse(created.body);
+    const revokePath = createPath + '/' + sessionId;
+    const revokePreflight = await preflight(revokePath, 'DELETE', 'authorization');
+    assert.equal(revokePreflight.status, 204);
+    assert.equal(revokePreflight.headers['access-control-allow-methods'], 'DELETE');
+    assert.equal(revokePreflight.headers['access-control-allow-headers'], 'Authorization');
+    const revoked = await httpRequest(port, 'DELETE', revokePath, {
+      headers: { Origin: origin, Authorization: 'Bearer ' + senderToken },
+    });
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.headers['access-control-allow-origin'], origin);
+  });
+
   // 17. Captured server logs contain ZERO occurrences of senderToken, resumeAuthKey, proof, nonce, or SDP text
   await runTest('17. Captured server logs contain ZERO occurrences of secrets, proofs, or SDP text', async () => {
     assert.ok(capturedLogs.length > 0, 'Expected structured logs to be captured');

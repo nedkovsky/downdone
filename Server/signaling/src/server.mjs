@@ -261,6 +261,26 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
   res.end(payload);
 }
 
+function handleWindowsClientCors(req, res, method, header) {
+  // The packaged Windows interface runs at Tauri's local WebView2 origin.
+  // The receiver page uses these routes from the signaling origin itself.
+  const appOrigin = 'http://tauri.localhost';
+  res.setHeader('Vary', 'Origin');
+  if (req.headers.origin !== appOrigin) return false;
+  res.setHeader('Access-Control-Allow-Origin', appOrigin);
+  if (req.method !== 'OPTIONS' || req.headers['access-control-request-method'] !== method) {
+    return false;
+  }
+  res.writeHead(204, {
+    'Access-Control-Allow-Methods': method,
+    'Access-Control-Allow-Headers': header,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end();
+  return true;
+}
+
 function readBoundedBody(req, maxBytes) {
   // Reject oversized Content-Length upfront BEFORE reading the stream
   const clHeader = req.headers['content-length'];
@@ -712,6 +732,7 @@ export function createSignalingServer(options = {}) {
 
     // 4. POST /api/v1/sessions
     if (pathOnly === '/api/v1/sessions') {
+      if (handleWindowsClientCors(req, res, 'POST', 'Content-Type')) return;
       if (method !== 'POST') {
         sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: 'POST' });
         return;
@@ -793,6 +814,7 @@ export function createSignalingServer(options = {}) {
     // 5. DELETE /api/v1/sessions/:id
     const deleteMatch = /^\/api\/v1\/sessions\/([^/]+)$/.exec(pathOnly);
     if (deleteMatch) {
+      if (handleWindowsClientCors(req, res, 'DELETE', 'Authorization')) return;
       if (method !== 'DELETE') {
         sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: 'DELETE' });
         return;
