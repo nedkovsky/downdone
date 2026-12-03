@@ -39,7 +39,7 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
   <tr>
     <td width="50%" valign="top">
       <h3>💻 Send to nearby devices</h3>
-      <p>Send files and folders directly between Macs and Windows PCs on the same network, with encryption.</p>
+      <p>Send files and folders directly between Macs and Windows PCs with encryption, or scan a QR code to transfer files between your computer and phone over local Wi-Fi.</p>
       <sub>macOS · Windows</sub>
     </td>
     <td width="50%" valign="top">
@@ -59,10 +59,14 @@ Follow progress in one queue, retry failed downloads, and revisit completed down
 
 The macOS app includes its download engines; Homebrew and Python setup are not required. Open **Storages → Add Storage** to connect a cloud account, or **Share** to transfer files to nearby devices.
 
+### Transfer files with a phone
+
+In DownDone 1.0.14 or later, open **Share → Nearby Devices → Connect phone (QR)**. Connect both devices to the same trusted local network and scan the code with your phone’s camera. Choose **Send** beside the connected phone on your computer, or choose photos and files in your phone’s browser and accept the transfer on your computer. Folders and batches sent to your phone are downloaded as a ZIP.
+
 ## Security
 
 - Cloud credentials use system storage: **macOS Keychain** or **Windows Credential Manager**.
-- Direct file transfers are encrypted between devices. One-time internet sharing does not upload file contents to the signaling server.
+- Computer-to-computer transfers and one-time internet links use encryption. QR phone transfers use unencrypted HTTP on the local network. One-time internet sharing does not upload file contents to the signaling server.
 - Bundled macOS components are checked against pinned SHA-256 hashes, and app updates on macOS and Windows require verified digital signatures.
 
 Internet sharing requires a direct peer connection; restrictive networks can prevent it.

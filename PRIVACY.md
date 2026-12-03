@@ -1,6 +1,6 @@
 # DownDone Privacy Policy
 
-Last updated: 29 November 2026
+Last updated: 3 December 2026
 
 DownDone is an independent desktop application maintained by denbych. The developer is responsible for how DownDone accesses and handles user data. This policy covers the macOS and Windows apps, the DownDone website, and the optional internet sharing service. Features differ between platforms. Project contact: [GitHub Issues](https://github.com/nedkovsky/downdone/issues).
 
@@ -23,6 +23,8 @@ On macOS, you can optionally import cookies for supported media websites. The ap
 ## Direct transfers and the website
 
 Local network sharing advertises a device name and connection information to nearby devices while discovery or receiving is enabled. Selected peers exchange transfer information and encrypted file data directly.
+
+Pairing a phone by QR shares its browser label with the desktop app. The chosen file names and contents travel directly between the phone and computer over local HTTP. The phone's browser keeps a session identifier for reconnecting while the session is active.
 
 Optional internet sharing uses a DownDone signaling server to establish a direct encrypted connection. The server processes IP addresses, connection times, session identifiers, authentication proofs and connection negotiation messages, including network addresses. It keeps session state in memory with expiration and cleanup. File contents and the link's fragment secret are not uploaded to that server. Peers and STUN servers can learn network addresses; no TURN relay is used. Receiving browsers may retain partial transfers in site storage for resuming until that storage is cleared.
 

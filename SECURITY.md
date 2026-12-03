@@ -6,7 +6,9 @@ App-managed cloud credentials use macOS Keychain or Windows Credential Manager. 
 
 ## File sharing
 
-Direct file transfers are encrypted. Internet sharing uses signaling and STUN to establish a direct connection; the signaling server does not receive file contents. Peers can learn each other's network addresses, and restrictive networks can prevent a connection.
+Computer-to-computer LAN transfers and internet sharing use encryption. Internet sharing uses signaling and STUN to establish a direct connection. The signaling server does not receive file contents. Peers can learn each other's network addresses, and restrictive networks can prevent a connection.
+
+QR phone transfers use unencrypted HTTP on a local network. A one-time QR code pairs the phone with the desktop app, and the person at the computer approves incoming files. Use QR transfers on a trusted local network.
 
 ## Updates and components
 
