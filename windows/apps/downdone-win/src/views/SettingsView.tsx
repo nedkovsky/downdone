@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { ChevronRight, Cloud, Cookie, Download, Globe, Network, Package, Paintbrush, Shield } from 'lucide-react';
 import { AppUpdatesSection } from '../updates/AppUpdatesSection';
 import type { AppUpdater } from '../updates/useAppUpdater';
 import { AppFooter } from '../components/AppFooter';
 import { ProviderIcon } from '../components/ProviderIcon';
 import { PrivacyNotice } from '../components/PrivacyNotice';
+import { TorrentSettingsSection } from './TorrentSettingsSection';
 import { api } from '../api/tauri';
 import { SUPPORTED_LANGUAGES, createTranslator, resolveLanguage } from '../i18n/translations';
 import { formatBytes } from '../utils/format';
@@ -29,6 +31,20 @@ const MEDIA_COOKIE_FAMILIES: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'vimeo', label: 'Vimeo' },
   { id: 'vk', label: 'VK' },
 ];
+
+function SettingsField({ title, description, children }: {
+  title: string;
+  description?: string;
+  children: ReactNode;
+}) {
+  return <label className="settings-field">
+    <span className="settings-field-copy">
+      <span>{title}</span>
+      {description && <small className="muted">{description}</small>}
+    </span>
+    {children}
+  </label>;
+}
 
 export function SettingsView({
   updater,
@@ -118,9 +134,10 @@ export function SettingsView({
   };
 
   const handleSaveDeviceName = async () => {
+    const trimmed = deviceNameInput.trim();
+    if (savingDeviceName || !trimmed || trimmed === (settings.lanDeviceName ?? lan?.deviceName ?? '')) return;
     setSavingDeviceName(true);
     try {
-      const trimmed = deviceNameInput.trim();
       await api.lanSetDeviceName(trimmed);
       const refreshed = await api.getSettings();
       onSyncSettings(refreshed);
@@ -206,43 +223,12 @@ export function SettingsView({
     setYtdlpUpdateInfo(null);
   };
 
-  const ts = settings.torrentSettings;
+  const proposedDeviceName = deviceNameInput.trim();
 
   return (
-    <main className="page">
-      <section className="bento-card panel settings-panel">
-        <h2>{t('settings')}</h2>
-
-        <section>
-          <h3>{text('Appearance & Language', 'Внешний вид и язык')}</h3>
-          <label>
-            {text('Theme', 'Тема')}{' '}
-            <select
-              value={settings.themePreference}
-              onChange={(e) =>
-                patch({ themePreference: e.target.value as AppSettings['themePreference'] })
-              }
-            >
-              <option value="system">{text('System', 'Системная')}</option>
-              <option value="light">{text('Light', 'Светлая')}</option>
-              <option value="dark">{text('Dark', 'Тёмная')}</option>
-            </select>
-          </label>
-          <label>
-            {text('Language', 'Язык')}{' '}
-            <select
-              value={settings.language}
-              onChange={(e) => patch({ language: e.target.value as AppSettings['language'] })}
-            >
-              <option value="system">{t('systemLanguage')}</option>
-              {SUPPORTED_LANGUAGES.map((lang) => (
-                <option key={lang.code} value={lang.code}>
-                  {lang.nativeName}
-                </option>
-              ))}
-            </select>
-          </label>
-        </section>
+    <main className="page settings-page" aria-labelledby="settings-title">
+      <div className="settings-panel">
+        <h2 className="settings-title" id="settings-title">{t('settings')}</h2>
 
         <AppUpdatesSection
           updater={updater}
@@ -250,483 +236,223 @@ export function SettingsView({
           onAutomaticChange={(enabled) => patch({ automaticallyCheckForUpdates: enabled })}
         />
 
-        <section>
-          <h3>{text('Downloads', 'Загрузки')}</h3>
-          <label>
-            {text('Default download folder', 'Папка загрузок')}{' '}
-            <span className="path">{settings.defaultDownloadDir || text('Default', 'По умолчанию')}</span>{' '}
-            <button
-              onClick={() =>
-                run(async () => {
-                  const p = await api.pickFolder(settings.defaultDownloadDir);
-                  if (p) await update({ ...settings, defaultDownloadDir: p });
-                })
-              }
-            >
-              {text('Choose…', 'Выбрать…')}
-            </button>{' '}
-            <button onClick={() => patch({ defaultDownloadDir: null })}>
-              {text('Reset', 'Сбросить')}
-            </button>
-          </label>
-          <label>
-            {text('Max concurrent downloads', 'Одновременные загрузки')}{' '}
-            <input
-              type="number"
-              min="1"
-              max="8"
-              value={settings.maxConcurrentDownloads}
-              onChange={(e) =>
-                patch({
-                  maxConcurrentDownloads: Math.max(1, Math.min(8, Number(e.target.value) || 1)),
-                })
-              }
-            />
-          </label>
-          <label>
-            {text('Overwrite conflicts', 'При совпадении файлов')}{' '}
-            <select
-              value={settings.overwriteBehavior}
-              onChange={(e) =>
-                patch({ overwriteBehavior: e.target.value as AppSettings['overwriteBehavior'] })
-              }
-            >
-              <option value="ask">{text('Ask', 'Спрашивать')}</option>
-              <option value="skip">{t('skip')}</option>
-              <option value="replace">{t('replace')}</option>
-            </select>
-          </label>
-          <label>
-            {t('closeBehaviorLabel')}{' '}
-            <select
-              value={settings.closeBehavior}
-              onChange={(e) =>
-                patch({ closeBehavior: e.target.value as AppSettings['closeBehavior'] })
-              }
-            >
+        <section className="settings-card" aria-labelledby="appearance-heading">
+          <div className="settings-field">
+            <div className="settings-field-copy">
+              <h3 id="appearance-heading"><Paintbrush size={18} aria-hidden="true" />{text('Appearance', 'Внешний вид')}</h3>
+              <small className="muted">{text('System theme follows your Windows appearance.', 'Системная тема соответствует оформлению Windows.')}</small>
+            </div>
+            <div className="settings-theme" role="group" aria-label={text('Theme', 'Тема')}>
+              {(['system', 'light', 'dark'] as const).map((theme) => (
+                <button
+                  key={theme}
+                  className="seg-btn"
+                  aria-pressed={settings.themePreference === theme}
+                  onClick={() => patch({ themePreference: theme })}
+                >
+                  {theme === 'system' ? text('System', 'Системная') : theme === 'light' ? text('Light', 'Светлая') : text('Dark', 'Тёмная')}
+                </button>
+              ))}
+            </div>
+          </div>
+          <SettingsField title={t('closeBehaviorLabel')} description={text('Choose what happens when you close the main window.', 'Выберите действие при закрытии главного окна.')}>
+            <select value={settings.closeBehavior} onChange={(e) => patch({ closeBehavior: e.target.value as AppSettings['closeBehavior'] })}>
               <option value="ask">{t('closeBehaviorAsk')}</option>
               <option value="minimizeToTray">{t('closeBehaviorMinimize')}</option>
               <option value="quit">{t('closeBehaviorQuit')}</option>
             </select>
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={settings.preventSleep}
-              onChange={(e) => patch({ preventSleep: e.target.checked })}
-            />{' '}
-            {text('Prevent sleep during downloads', 'Не переходить в сон при загрузках')}
-          </label>
+          </SettingsField>
         </section>
 
-        {/* Local Network section (no redundant updateSettings on toggle; editable device name) */}
-        <section>
-          <h3>{text('Local Network', 'Локальная сеть')}</h3>
-          <label>
+        <section className="settings-card" aria-labelledby="language-heading">
+          <div className="settings-field">
+            <div className="settings-field-copy">
+              <h3 id="language-heading"><Globe size={18} aria-hidden="true" />{text('Language', 'Язык')}</h3>
+              <small className="muted" id="language-description">{text('Changes the interface language immediately without restarting.', 'Язык интерфейса меняется сразу, без перезапуска.')}</small>
+            </div>
+            <select aria-labelledby="language-heading" aria-describedby="language-description" value={settings.language} onChange={(e) => patch({ language: e.target.value as AppSettings['language'] })}>
+              <option value="system">{t('systemLanguage')}</option>
+              {SUPPORTED_LANGUAGES.map((lang) => <option key={lang.code} value={lang.code}>{lang.nativeName}</option>)}
+            </select>
+          </div>
+        </section>
+
+        <section className="settings-card" aria-labelledby="lan-heading">
+          <h3 id="lan-heading"><Network size={18} aria-hidden="true" />{t('nearbyDevices')}</h3>
+          <label className="settings-toggle">
             <input
-              type="checkbox"
-              checked={lan?.receivingEnabled ?? false}
+              type="checkbox" role="switch" className="settings-switch"
+              checked={lan?.receivingEnabled ?? settings.lanReceivingEnabled}
               onChange={(e) => {
-                const enabled = e.target.checked;
-                void api
-                  .lanSetReceiving(enabled)
+                void api.lanSetReceiving(e.target.checked)
                   .then(() => api.getSettings())
                   .then(onSyncSettings)
                   .catch(onLanError);
               }}
-            />{' '}
-            {text('Receive files on local network', 'Принимать файлы в локальной сети')}
-          </label>
-          <div className="settings-inline" style={{ marginTop: 10 }}>
-            <span>{t('deviceName')}:</span>
-            <input
-              type="text"
-              value={deviceNameInput}
-              placeholder={t('deviceNamePlaceholder')}
-              onChange={(e) => setDeviceNameInput(e.target.value)}
             />
-            <button
-              className="primary"
-              disabled={savingDeviceName}
-              onClick={() => void handleSaveDeviceName()}
-            >
-              {t('save')}
-            </button>
-          </div>
+            <span>{text('Receive files on the local network', 'Принимать файлы в локальной сети')}</span>
+          </label>
+          <form className="settings-device" onSubmit={(e) => { e.preventDefault(); void handleSaveDeviceName(); }}>
+            <label htmlFor="settings-device-name">{t('deviceName')}</label>
+            <div className="settings-actions">
+              <input id="settings-device-name" type="text" value={deviceNameInput} placeholder={t('deviceNamePlaceholder')} onChange={(e) => setDeviceNameInput(e.target.value)} />
+              <button type="submit" disabled={savingDeviceName || !proposedDeviceName || proposedDeviceName === (settings.lanDeviceName ?? lan?.deviceName ?? '')}>{t('save')}</button>
+            </div>
+          </form>
+          {lan?.discoveryError && <p className="warning-text" role="alert">{lan.discoveryError}</p>}
         </section>
 
-        {/* BitTorrent section */}
-        <section>
-          <div className="toolbar">
-            <h3>{t('bitTorrentSection')}</h3>
-            <button disabled={clearingCache} onClick={() => void handleClearTorrentCache()}>
-              {t('clearTorrentCache')}
-            </button>
-          </div>
-          <div className="settings-grid">
-            <label>
-              {t('maxConcurrentTorrents')}{' '}
-              <input
-                type="number"
-                min={1}
-                max={8}
-                value={ts.maxConcurrentTorrents}
-                onChange={(e) =>
-                  patchTorrent({
-                    maxConcurrentTorrents: Math.max(1, Math.min(8, Number(e.target.value) || 1)),
-                  })
-                }
-              />
-            </label>
-            <label>
-              {t('maxDownloadLimit')}{' '}
-              <input
-                type="number"
-                min={0}
-                value={ts.maxDownloadLimitKbps}
-                onChange={(e) =>
-                  patchTorrent({ maxDownloadLimitKbps: Math.max(0, Number(e.target.value) || 0) })
-                }
-              />
-            </label>
-            <label>
-              {t('maxUploadLimit')}{' '}
-              <input
-                type="number"
-                min={0}
-                value={ts.maxUploadLimitKbps}
-                onChange={(e) =>
-                  patchTorrent({ maxUploadLimitKbps: Math.max(0, Number(e.target.value) || 0) })
-                }
-              />
-            </label>
-            <label>
-              {t('listenPort')}{' '}
-              <input
-                type="number"
-                min={0}
-                max={65535}
-                value={ts.listenPort}
-                onChange={(e) =>
-                  patchTorrent({
-                    listenPort: Math.max(0, Math.min(65535, Number(e.target.value) || 0)),
-                  })
-                }
-              />
-            </label>
-            <label>
-              {t('dhtListenPort')}{' '}
-              <input
-                type="number"
-                min={0}
-                max={65535}
-                value={ts.dhtListenPort}
-                onChange={(e) =>
-                  patchTorrent({
-                    dhtListenPort: Math.max(0, Math.min(65535, Number(e.target.value) || 0)),
-                  })
-                }
-              />
-            </label>
-          </div>
+        <TorrentSettingsSection
+          settings={settings.torrentSettings}
+          language={settings.language}
+          onChange={patchTorrent}
+          clearingCache={clearingCache}
+          onClearCache={() => void handleClearTorrentCache()}
+          association={torrentAssoc}
+          registering={registeringAssoc}
+          onRegister={() => void handleRegisterTorrentAssoc()}
+        />
 
-          <label>
-            <input
-              type="checkbox"
-              checked={ts.seedAfterDownload}
-              onChange={(e) => patchTorrent({ seedAfterDownload: e.target.checked })}
-            />{' '}
-            {t('seedAfterDownload')}
-          </label>
-
-          {ts.seedAfterDownload && (
-            <div className="settings-grid">
-              <label>
-                {t('seedRatioLimit')}{' '}
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={0.1}
-                  value={ts.seedRatioLimit}
-                  onChange={(e) =>
-                    patchTorrent({
-                      seedRatioLimit: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
-                    })
-                  }
-                />
-              </label>
-              <label>
-                {t('seedTimeMinutes')}{' '}
-                <input
-                  type="number"
-                  min={0}
-                  value={ts.seedTimeMinutes}
-                  onChange={(e) =>
-                    patchTorrent({ seedTimeMinutes: Math.max(0, Number(e.target.value) || 0) })
-                  }
-                />
-              </label>
+        <section className="settings-card" aria-labelledby="downloads-heading">
+          <h3 id="downloads-heading"><Download size={18} aria-hidden="true" />{text('Downloads', 'Загрузки')}</h3>
+          <div className="settings-folder">
+            <span>{text('Default download folder', 'Папка загрузок')}</span>
+            <div className="settings-actions">
+              <span className="path selectable">{settings.defaultDownloadDir || text('Default', 'По умолчанию')}</span>
+              <button onClick={() => run(async () => {
+                const p = await api.pickFolder(settings.defaultDownloadDir);
+                if (p) await update({ ...settings, defaultDownloadDir: p });
+              })}>{text('Choose…', 'Выбрать…')}</button>
+              <button disabled={!settings.defaultDownloadDir} onClick={() => patch({ defaultDownloadDir: null })}>{text('Reset', 'Сбросить')}</button>
             </div>
-          )}
+          </div>
+          <SettingsField title={text('Max concurrent downloads', 'Одновременные загрузки')}>
+            <input type="number" min={1} max={8} value={settings.maxConcurrentDownloads} onChange={(e) => patch({ maxConcurrentDownloads: Math.max(1, Math.min(8, Number(e.target.value) || 1)) })} />
+          </SettingsField>
+          <SettingsField title={text('Overwrite conflicts', 'При совпадении файлов')}>
+            <select value={settings.overwriteBehavior} onChange={(e) => patch({ overwriteBehavior: e.target.value as AppSettings['overwriteBehavior'] })}>
+              <option value="ask">{text('Ask', 'Спрашивать')}</option>
+              <option value="skip">{t('skip')}</option>
+              <option value="replace">{t('replace')}</option>
+            </select>
+          </SettingsField>
+          <label className="settings-toggle">
+            <input type="checkbox" checked={settings.preventSleep} onChange={(e) => patch({ preventSleep: e.target.checked })} />
+            <span>{text('Prevent sleep during downloads', 'Не переходить в сон при загрузках')}</span>
+          </label>
+        </section>
 
-          <label>
-            <input
-              type="checkbox"
-              checked={ts.requireEncryption}
-              onChange={(e) => patchTorrent({ requireEncryption: e.target.checked })}
-            />{' '}
-            {t('requireEncryption')}
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={ts.trackersOnly}
-              onChange={(e) => patchTorrent({ trackersOnly: e.target.checked })}
-            />{' '}
-            {t('trackersOnly')}
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={ts.enableIpv6Dht}
-              onChange={(e) => patchTorrent({ enableIpv6Dht: e.target.checked })}
-            />{' '}
-            {t('enableIpv6Dht')}
-          </label>
-
-          {torrentAssoc?.supported && (
-            <div className="settings-row toolbar" style={{ marginTop: 12 }}>
-              <strong>{t('torrentAssocDefaultLabel')}</strong>
-              <span className={`badge ${torrentAssoc.isDefault ? 'green-badge' : ''}`}>
-                {torrentAssoc.isDefault ? t('torrentAssocIsDefault') : t('torrentAssocNotDefault')}
-              </span>
-              <div style={{ marginLeft: 'auto' }}>
-                <button
-                  className={torrentAssoc.isDefault ? '' : 'primary'}
-                  disabled={registeringAssoc}
-                  onClick={() => void handleRegisterTorrentAssoc()}
-                >
-                  {t('torrentAssocSetDefault')}
-                </button>
+        <section className="settings-card" aria-labelledby="components-heading">
+          <div className="settings-card-header">
+            <h3 id="components-heading"><Package size={18} aria-hidden="true" />{text('Components', 'Компоненты')}</h3>
+            <div className="settings-actions">
+              <button disabled={componentDownloading || components.length === 0 || components.every(isComponentUsable)} onClick={() => void downloadComponents(api.downloadMissingComponents)}>{text('Download missing', 'Скачать недостающие')}</button>
+              <button onClick={() => run(api.validateAllComponents)}>{text('Check all', 'Проверить все')}</button>
+            </div>
+          </div>
+          <p className="settings-help">{text('Components can be bundled, downloaded, or installed separately. A missing component does not disable other downloads.', 'Компоненты могут быть встроены, скачаны или установлены отдельно. Отсутствие компонента не мешает другим типам загрузок.')}</p>
+          {components.map((c) => (
+            <details className="settings-row settings-component" key={c.id}>
+              <summary>
+                <span className="settings-component-name"><strong>{c.displayName}</strong><span className="muted">{c.version || '—'}</span></span>
+                <span className="settings-actions">
+                  <span className="badge">{c.source}</span>
+                  <span className={`badge ${c.state === 'ready' ? 'success-text' : c.state === 'warning' ? 'warning-text' : 'error-text'}`}>{c.state}</span>
+                </span>
+              </summary>
+              <p className="path selectable">{c.path || '—'}</p>
+              <p>{text('Architecture', 'Архитектура')}: {c.architecture || '—'} · {text('Integrity', 'Целостность')}: {c.integrity}</p>
+              {c.message && <p>{c.message}</p>}
+              <div className="settings-actions">
+                {!isComponentUsable(c) && <button disabled={componentDownloading} onClick={() => void downloadComponents(() => api.downloadComponent(c.id))}>{text('Download', 'Скачать')}</button>}
+                {c.source === 'downloaded' && <button disabled={componentDownloading} onClick={() => run(() => api.removeDownloadedComponent(c.id))}>{text('Remove downloaded', 'Удалить скачанный')}</button>}
+                <button onClick={() => run(() => api.validateComponent(c.id))}>{text('Check again', 'Проверить снова')}</button>
+                <button onClick={() => run(async () => {
+                  const p = await api.pickExecutable(parentDir(c.path));
+                  if (p) await api.setCustomComponentPath(c.id, p);
+                })}>{text('Choose file…', 'Выбрать файл…')}</button>
+                {c.hasCustomPath && <button onClick={() => run(() => api.resetComponentPath(c.id))}>{text('Reset to bundled', 'Вернуть встроенный')}</button>}
+                {c.id === 'yt-dlp' && <button disabled={checkingYtdlp || componentDownloading} onClick={() => void handleCheckYtdlpUpdate()}>{checkingYtdlp ? t('checking') : t('checkYtdlpUpdate')}</button>}
               </div>
-            </div>
-          )}
+              {c.id === 'yt-dlp' && ytdlpUpdateInfo && <div className="settings-actions settings-update-result">
+                {ytdlpUpdateInfo.updateAvailable ? <>
+                  <span className="badge accent">{t('ytdlpUpdateAvailable', { version: ytdlpUpdateInfo.latestVersion })}</span>
+                  <button className="primary" disabled={componentDownloading} onClick={() => void handleInstallYtdlpUpdate()}>{t('installYtdlpUpdate')}</button>
+                </> : <span className="badge green-badge">{t('ytdlpUpToDate', { version: ytdlpUpdateInfo.installedVersion || ytdlpUpdateInfo.latestVersion })}</span>}
+              </div>}
+            </details>
+          ))}
+          {components.filter((c) => componentProgress[c.id] && componentProgress[c.id].stage !== 'done').map((c) => {
+            const progress = componentProgress[c.id];
+            return <div className="component-progress" key={c.id} role="status">
+              <strong>{c.displayName}</strong>
+              {progress.stage !== 'error' && <progress aria-label={`${c.displayName}: ${progress.stage}`} {...(progress.totalBytes ? { value: progress.downloadedBytes, max: progress.totalBytes } : {})} />}
+              <small>{progress.stage} · {formatBytes(progress.downloadedBytes)}{progress.totalBytes != null ? ` / ${formatBytes(progress.totalBytes)}` : ''}{progress.message ? ` · ${progress.message}` : ''}</small>
+            </div>;
+          })}
         </section>
 
-        {/* Media Cookies section */}
-        <section>
-          <h3>{t('mediaCookiesSection')}</h3>
-          <p className="muted" style={{ fontSize: 12.5, marginTop: 0 }}>
-            {t('mediaCookiesDesc')}
-          </p>
+        <section className="settings-card" aria-labelledby="accounts-heading">
+          <div className="settings-card-header">
+            <h3 id="accounts-heading"><Cloud size={18} aria-hidden="true" />{text('Cloud Storage Connections', 'Подключения облачных хранилищ')}</h3>
+            <div className="settings-actions">
+              <button onClick={() => run(api.refreshAccounts)}>{text('Refresh', 'Обновить')}</button>
+              <button onClick={onAdd}>{t('connectStorage')}</button>
+            </div>
+          </div>
+          {accounts.length === 0 && <p className="settings-help">{text('No cloud storage connections yet.', 'Облачные хранилища пока не подключены.')}</p>}
+          {accounts.map((a) => (
+            <div className="settings-row settings-account" key={a.id}>
+              <div className="settings-item">
+                <div className="settings-item-copy">
+                  <ProviderIcon provider={a.provider} size={20} />
+                  <strong>{a.displayName}</strong>
+                  <span className="badge">{a.status}{a.backoffRemainingSeconds ? ` · ${a.backoffRemainingSeconds}s` : ''}</span>
+                  {!a.isDeletable && <span className="badge">rclone</span>}
+                </div>
+                <div className="settings-actions">
+                  <button onClick={() => run(() => api.checkAccount(a.id))}>{text('Check', 'Проверить')}</button>
+                  {a.isDeletable && (['google-drive', 'dropbox', 'onedrive'] as string[]).includes(a.provider) && <button className={a.needsReconnect ? 'primary' : ''} onClick={() => onReconnect(a, a.provider as CloudProvider)}>{t('reconnect')}</button>}
+                  {a.isDeletable && <>
+                    <button onClick={() => onRename(a)}>{t('rename')}</button>
+                    <button onClick={() => onDelete(a)}>{text('Delete', 'Удалить')}</button>
+                  </>}
+                </div>
+              </div>
+              {a.errorMessage && <p className="error-text">{a.errorMessage}</p>}
+            </div>
+          ))}
+        </section>
+
+        <details className="settings-card settings-cookies">
+          <summary>
+            <h3><Cookie size={18} aria-hidden="true" />{t('mediaCookiesSection')}</h3>
+            <ChevronRight size={16} aria-hidden="true" />
+          </summary>
+          <p className="settings-help">{t('mediaCookiesDesc')}</p>
           {MEDIA_COOKIE_FAMILIES.map(({ id, label }) => {
             const imported = cookieFamilies.includes(id);
             return (
-              <div className="settings-row toolbar" key={id}>
-                <strong style={{ minWidth: 110 }}>{label}</strong>
-                <span className={`badge ${imported ? 'green-badge' : ''}`}>
-                  {imported ? t('cookiesImported') : t('cookiesNotSet')}
-                </span>
-                <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
-                  <button onClick={() => void handleImportCookies(id)}>
-                    {t('importCookies')}
-                  </button>
-                  {imported && (
-                    <button className="danger" onClick={() => void handleDeleteCookies(id)}>
-                      {t('deleteCookies')}
-                    </button>
-                  )}
+              <div className="settings-row settings-item" key={id}>
+                <div className="settings-item-copy">
+                  <strong>{label}</strong>
+                  <span className={`badge ${imported ? 'green-badge' : ''}`}>{imported ? t('cookiesImported') : t('cookiesNotSet')}</span>
+                </div>
+                <div className="settings-actions">
+                  <button aria-label={`${label}: ${t('importCookies')}`} onClick={() => void handleImportCookies(id)}>{t('importCookies')}</button>
+                  {imported && <button aria-label={`${label}: ${t('deleteCookies')}`} onClick={() => void handleDeleteCookies(id)}>{t('deleteCookies')}</button>}
                 </div>
               </div>
             );
           })}
-        </section>
+        </details>
 
-        {/* Accounts / Connections */}
-        <section>
-          <div className="toolbar">
-            <h3>{text('Accounts / Connections', 'Аккаунты / соединения')}</h3>
-            <button onClick={() => run(api.refreshAccounts)}>{text('Refresh', 'Обновить')}</button>
-            <button onClick={onAdd}>{t('connectStorage')}</button>
-          </div>
-          {accounts.map((a) => (
-            <div className="settings-row" key={a.id}>
-              <div className="toolbar">
-                <ProviderIcon provider={a.provider} size={20} />
-                <strong>{a.displayName}</strong>
-                <span className="badge">
-                  {a.status}
-                  {a.backoffRemainingSeconds ? ` · ${a.backoffRemainingSeconds}s` : ''}
-                </span>
-                {!a.isDeletable && <span className="badge">rclone</span>}
-              </div>
-              {a.errorMessage && <p className="error-text">{a.errorMessage}</p>}
-              <div className="toolbar">
-                <button onClick={() => run(() => api.checkAccount(a.id))}>
-                  {text('Check', 'Проверить')}
-                </button>
-                {a.isDeletable &&
-                  (['google-drive', 'dropbox', 'onedrive'] as string[]).includes(a.provider) && (
-                    <button
-                      className={a.needsReconnect ? 'primary' : ''}
-                      onClick={() => onReconnect(a, a.provider as CloudProvider)}
-                    >
-                      {t('reconnect')}
-                    </button>
-                  )}
-                {a.isDeletable && (
-                  <>
-                    <button onClick={() => onRename(a)}>{t('rename')}</button>
-                    <button onClick={() => onDelete(a)}>{text('Delete', 'Удалить')}</button>
-                  </>
-                )}
-              </div>
-            </div>
-          ))}
-        </section>
-
-        {/* Components (using isComponentUsable so warning counts as usable) */}
-        <section>
-          <div className="toolbar">
-            <h3>{text('Components', 'Компоненты')}</h3>
-            <button
-              disabled={
-                componentDownloading ||
-                components.length === 0 ||
-                components.every(isComponentUsable)
-              }
-              onClick={() => void downloadComponents(api.downloadMissingComponents)}
-            >
-              {text('Download missing', 'Скачать недостающие')}
-            </button>
-            <button onClick={() => run(api.validateAllComponents)}>
-              {text('Check all', 'Проверить все')}
-            </button>
-          </div>
-          {components.map((c) => (
-            <details className="settings-row" key={c.id}>
-              <summary>
-                <strong>{c.displayName}</strong> <span className="badge">{c.version || '—'}</span>{' '}
-                <span className="badge">{c.source}</span>{' '}
-                <span
-                  className={`badge ${
-                    c.state === 'ready'
-                      ? 'success-text'
-                      : c.state === 'warning'
-                        ? 'warning-text'
-                        : 'error-text'
-                  }`}
-                >
-                  {c.state}
-                </span>
-                {componentProgress[c.id] && componentProgress[c.id].stage !== 'done' && (
-                  <div className="component-progress">
-                    {componentProgress[c.id].stage !== 'error' && (
-                      <progress
-                        aria-label={`${c.displayName}: ${componentProgress[c.id].stage}`}
-                        {...(componentProgress[c.id].totalBytes
-                          ? {
-                              value: componentProgress[c.id].downloadedBytes,
-                              max: componentProgress[c.id].totalBytes ?? 1,
-                            }
-                          : {})}
-                      />
-                    )}
-                    <small>
-                      {componentProgress[c.id].stage} ·{' '}
-                      {formatBytes(componentProgress[c.id].downloadedBytes)}
-                      {componentProgress[c.id].totalBytes != null
-                        ? ` / ${formatBytes(componentProgress[c.id].totalBytes ?? 0)}`
-                        : ''}
-                      {componentProgress[c.id].message
-                        ? ` · ${componentProgress[c.id].message}`
-                        : ''}
-                    </small>
-                  </div>
-                )}
-              </summary>
-              <p className="path">{c.path || '—'}</p>
-              <p>
-                {text('Architecture', 'Архитектура')}: {c.architecture || '—'} ·{' '}
-                {text('Integrity', 'Целостность')}: {c.integrity}
-              </p>
-              {c.message && <p>{c.message}</p>}
-              <div className="toolbar">
-                {!isComponentUsable(c) && (
-                  <button
-                    disabled={componentDownloading}
-                    onClick={() => void downloadComponents(() => api.downloadComponent(c.id))}
-                  >
-                    {text('Download', 'Скачать')}
-                  </button>
-                )}
-                {c.source === 'downloaded' && (
-                  <button
-                    disabled={componentDownloading}
-                    onClick={() => run(() => api.removeDownloadedComponent(c.id))}
-                  >
-                    {text('Remove downloaded', 'Удалить скачанный')}
-                  </button>
-                )}
-                <button onClick={() => run(() => api.validateComponent(c.id))}>
-                  {text('Check again', 'Проверить снова')}
-                </button>
-                <button
-                  onClick={() =>
-                    run(async () => {
-                      const p = await api.pickExecutable(parentDir(c.path));
-                      if (p) await api.setCustomComponentPath(c.id, p);
-                    })
-                  }
-                >
-                  {text('Choose file…', 'Выбрать файл…')}
-                </button>
-                {c.hasCustomPath && (
-                  <button onClick={() => run(() => api.resetComponentPath(c.id))}>
-                    {text('Reset to bundled', 'Вернуть встроенный')}
-                  </button>
-                )}
-                {c.id === 'yt-dlp' && (
-                  <button
-                    disabled={checkingYtdlp || componentDownloading}
-                    onClick={() => void handleCheckYtdlpUpdate()}
-                  >
-                    {checkingYtdlp ? t('checking') : t('checkYtdlpUpdate')}
-                  </button>
-                )}
-              </div>
-              {c.id === 'yt-dlp' && ytdlpUpdateInfo && (
-                <div className="toolbar" style={{ marginTop: 8, marginBottom: 0 }}>
-                  {ytdlpUpdateInfo.updateAvailable ? (
-                    <>
-                      <span className="badge accent">
-                        {t('ytdlpUpdateAvailable', { version: ytdlpUpdateInfo.latestVersion })}
-                      </span>
-                      <button
-                        className="primary"
-                        disabled={componentDownloading}
-                        onClick={() => void handleInstallYtdlpUpdate()}
-                      >
-                        {t('installYtdlpUpdate')}
-                      </button>
-                    </>
-                  ) : (
-                    <span className="badge green-badge">
-                      {t('ytdlpUpToDate', {
-                        version: ytdlpUpdateInfo.installedVersion || ytdlpUpdateInfo.latestVersion,
-                      })}
-                    </span>
-                  )}
-                </div>
-              )}
-            </details>
-          ))}
-        </section>
-
-        <PrivacyNotice language={settings.language} />
+        <div className="settings-card settings-privacy">
+          <Shield size={18} aria-hidden="true" />
+          <PrivacyNotice language={settings.language} />
+        </div>
         <AppFooter language={settings.language} run={run} />
-      </section>
+      </div>
     </main>
   );
 }

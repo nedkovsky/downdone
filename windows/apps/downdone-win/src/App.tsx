@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useAppUpdater } from './updates/useAppUpdater';
+import { useWindowLayout } from './useWindowLayout';
 import { api } from './api/tauri';
 import { HeaderBar } from './components/HeaderBar';
 import { DownloadBottomBar } from './components/DownloadBottomBar';
@@ -86,8 +87,6 @@ export default function App() {
   const [componentDownloading, setComponentDownloading] = useState(false);
   const [noSleep, setNoSleep] = useState(false);
   const [history, setHistory] = useState<Route[]>([{ name: 'home' }]);
-  const [mini, setMini] = useState(false);
-  const [narrow, setNarrow] = useState(window.matchMedia('(max-width: 739px)').matches);
   const [toast, setToast] = useState('');
   const [modal, setModal] = useState<AppModal>(null);
   const [showTorrentAssocPrompt, setShowTorrentAssocPrompt] = useState(false);
@@ -134,6 +133,8 @@ export default function App() {
   const notify = useCallback((e: unknown) => {
     setToast(errorMessage(e));
   }, []);
+
+  const { mini, toggleMini } = useWindowLayout(notify);
 
   const refresh = useCallback(async () => {
     const results = await Promise.allSettled([
@@ -452,14 +453,6 @@ export default function App() {
     return () => mq.removeEventListener('change', apply);
   }, [settings.themePreference]);
 
-  // Narrow viewport
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 739px)');
-    const change = () => setNarrow(mq.matches);
-    mq.addEventListener('change', change);
-    return () => mq.removeEventListener('change', change);
-  }, []);
-
   // Toast auto-dismiss
   useEffect(() => {
     if (!toast) return;
@@ -565,20 +558,18 @@ export default function App() {
     }
   };
 
-  const effectiveMini = mini || narrow;
-
   return (
-    <div className={`app ${mini ? 'manual-mini' : ''}`}>
+    <div className="app">
       <HeaderBar
         updateAvailable={!!updater.state.availableVersion}
         title={title}
         canGoBack={history.length > 1}
         noSleep={noSleep}
-        mini={effectiveMini}
+        mini={mini}
         language={settings.language}
         onBack={back}
         onSettings={() => go({ name: 'settings' })}
-        onToggleMini={() => setMini(!mini)}
+        onToggleMini={() => void toggleMini()}
         onToggleNoSleep={() => void api.toggleNoSleep().then(setNoSleep).catch(notify)}
       />
 
@@ -590,7 +581,7 @@ export default function App() {
           accounts={accounts}
           jobs={jobs}
           language={settings.language}
-          mini={effectiveMini}
+          mini={mini}
           isDragOver={isDragOver}
           onNavigate={navigate}
           onOpenLink={() => setModal({ kind: 'link' })}
