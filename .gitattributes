@@ -1,0 +1,3 @@
+# OpenPGP signatures require the upstream files byte for byte.
+Tools/Fixtures/yt-dlp-*/SHA2-256SUMS -text
+Tools/Fixtures/yt-dlp-*/SHA2-256SUMS.sig -text
