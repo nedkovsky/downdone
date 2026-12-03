@@ -3,7 +3,7 @@
 .gate-wrap { width: min(380px, 100%); }
 .gate-box { padding: 36px 32px 26px; }
 .gate-header { text-align: center; margin-bottom: 28px; }
-.gate-logo { object-fit: contain; border-radius: 12px; }
+.gate-logo { object-fit: contain; }
 .gate-header h1 { margin: 14px 0 8px; font-size: 25px; letter-spacing: -.7px; font-weight: 650; }
 .gate-subtitle { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .gate-form { display: flex; flex-direction: column; }

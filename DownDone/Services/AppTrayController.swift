@@ -204,26 +204,26 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func makeStatusBarIcon() -> NSImage {
         let targetSize = NSSize(width: 18, height: 18)
-        let source = NSApp.applicationIconImage
-            ?? NSImage(named: NSImage.applicationIconName)
-            ?? NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: "DownDone")
-            ?? NSImage(size: targetSize)
 
-        let icon = NSImage(size: targetSize, flipped: false) { rect in
-            NSGraphicsContext.current?.imageInterpolation = .high
-            source.draw(
-                in: rect,
-                from: .zero,
-                operation: .sourceOver,
-                fraction: 1.0,
-                respectFlipped: true,
-                hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
-            )
-            return true
+        if let template = NSImage(named: "TrayIconTemplate") {
+            template.size = targetSize
+            template.isTemplate = true
+            return template
         }
-        icon.size = targetSize
-        icon.isTemplate = false
-        return icon
+
+        if let url = Bundle.main.url(forResource: "TrayIconTemplate@2x", withExtension: "png")
+            ?? Bundle.main.url(forResource: "TrayIconTemplate", withExtension: "png"),
+           let template = NSImage(contentsOf: url) {
+            template.size = targetSize
+            template.isTemplate = true
+            return template
+        }
+
+        let fallback = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: "DownDone")
+            ?? NSImage(size: targetSize)
+        fallback.size = targetSize
+        fallback.isTemplate = true
+        return fallback
     }
 
     private func resolvedMainWindow() -> NSWindow? {

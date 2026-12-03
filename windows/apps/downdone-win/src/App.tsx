@@ -563,6 +563,7 @@ export default function App() {
       <HeaderBar
         updateAvailable={!!updater.state.availableVersion}
         title={title}
+        showLogo={route.name === 'home'}
         canGoBack={history.length > 1}
         noSleep={noSleep}
         mini={mini}

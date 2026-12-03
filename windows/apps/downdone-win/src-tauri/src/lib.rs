@@ -32,6 +32,130 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+const TRAY_ICON_SIZE: u32 = 64;
+const TRAY_ICON_ALPHA: &[u8] = include_bytes!("../icons/tray-alpha-64.bin");
+
+fn tray_icon_for_taskbar_theme(light_taskbar: bool) -> tauri::image::Image<'static> {
+    let (r, g, b) = if light_taskbar {
+        (21u8, 21u8, 21u8)
+    } else {
+        (255u8, 255u8, 255u8)
+    };
+    let mut rgba = Vec::with_capacity(TRAY_ICON_ALPHA.len() * 4);
+    for &a in TRAY_ICON_ALPHA {
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    tauri::image::Image::new_owned(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE)
+}
+
+#[cfg(windows)]
+fn is_windows_taskbar_light() -> Option<bool> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "SystemUsesLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast::<c_void>(),
+            &mut size,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Some(data != 0)
+    } else {
+        None
+    }
+}
+
+fn is_taskbar_light(app: &tauri::AppHandle) -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(light) = is_windows_taskbar_light() {
+            return light;
+        }
+    }
+    app.get_webview_window("main")
+        .and_then(|w| w.theme().ok())
+        .map(|theme| matches!(theme, tauri::Theme::Light))
+        .unwrap_or(false)
+}
+
+fn refresh_tray_icon(app: &tauri::AppHandle) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let icon = tray_icon_for_taskbar_theme(is_taskbar_light(app));
+        let _ = tray.set_icon(Some(icon));
+    }
+}
+
+#[cfg(windows)]
+fn spawn_windows_taskbar_theme_watcher(app: tauri::AppHandle, initial_light: bool) {
+    std::thread::spawn(move || {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+            KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET,
+        };
+
+        let subkey: Vec<u16> =
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+                .encode_utf16()
+                .collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_READ | KEY_NOTIFY,
+                &mut hkey,
+            )
+        };
+        if open_status != ERROR_SUCCESS || hkey.is_null() {
+            return;
+        }
+
+        let mut last_light = initial_light;
+        loop {
+            let status = unsafe {
+                RegNotifyChangeKeyValue(
+                    hkey,
+                    0,
+                    REG_NOTIFY_CHANGE_LAST_SET,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                break;
+            }
+            let current_light = is_windows_taskbar_light().unwrap_or(last_light);
+            if current_light != last_light {
+                last_light = current_light;
+                if let Some(tray) = app.tray_by_id("main-tray") {
+                    let _ = tray.set_icon(Some(tray_icon_for_taskbar_theme(current_light)));
+                }
+            }
+        }
+        unsafe {
+            RegCloseKey(hkey);
+        }
+    });
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -75,10 +199,11 @@ pub fn run() {
                     }
                     _ => {}
                 });
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
-            }
+            let initial_light_taskbar = is_taskbar_light(app.handle());
+            tray_builder = tray_builder.icon(tray_icon_for_taskbar_theme(initial_light_taskbar));
             tray_builder.build(app)?;
+            #[cfg(windows)]
+            spawn_windows_taskbar_theme_watcher(app.handle().clone(), initial_light_taskbar);
 
             let lan = state.lan_manager.clone();
             let mut lan_events = lan.subscribe();
@@ -156,6 +281,9 @@ pub fn run() {
                             }
                         }
                     }
+                }
+                tauri::WindowEvent::ThemeChanged(_) => {
+                    refresh_tray_icon(window.app_handle());
                 }
                 tauri::WindowEvent::Destroyed => {
                     if let Some(state) = window.try_state::<Arc<state::AppState>>() {

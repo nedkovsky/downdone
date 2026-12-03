@@ -14,7 +14,8 @@ h1 { margin: 0; font-size: clamp(34px, 4.1vw, 50px); line-height: 1.12; letter-s
 .windows-note { margin: 16px 0 0; color: var(--muted); font-size: 12px; }
 .windows-note strong { color: var(--ink); font-weight: 500; }
 .app-preview { width: min(880px, calc(100% - 36px)); margin: 34px auto 0; padding: 4px; overflow: hidden; border: 1px solid var(--preview-border); border-radius: 16px; background: var(--canvas); box-shadow: 0 0 0 5px var(--preview-ring), 0 20px 50px var(--preview-shadow); }
-.preview-titlebar { position: relative; height: 36px; display: flex; align-items: center; justify-content: center; color: var(--header); font-size: 12px; }
+.preview-titlebar { position: relative; height: 36px; display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--header); font-size: 12px; }
+.preview-logo { width: 16px; height: 16px; object-fit: contain; flex-shrink: 0; }
 .window-dots { position: absolute; left: 14px; display: flex; gap: 7px; }
 .window-dots i { display: block; width: 10px; height: 10px; border-radius: 50%; background: #ff6058; }
 .window-dots i:nth-child(2) { background: #ffbe2f; }

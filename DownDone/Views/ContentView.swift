@@ -17,6 +17,12 @@ struct ContentView: View {
     private static let miniThresholdWidth: CGFloat = 740
     private static let miniTargetWidth: CGFloat = 380
     private static let miniTargetHeight: CGFloat = 410
+    private static let appLogoUIImage: NSImage? = {
+        if let url = Bundle.main.url(forResource: "AppLogoUI", withExtension: "png") {
+            return NSImage(contentsOf: url)
+        }
+        return NSImage(named: "AppLogoUI")
+    }()
 
     private var palette: BentoPalette {
         BentoPalette(colorScheme: colorScheme)
@@ -194,11 +200,7 @@ struct ContentView: View {
     private func headerBar(isMini: Bool) -> some View {
         ZStack {
             if !isMini {
-                Text(appModel.currentRouteTitle)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.headerText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                headerTitleView(isMini: false)
                     .frame(maxWidth: 360)
             }
 
@@ -227,11 +229,7 @@ struct ContentView: View {
                 }
 
                 if isMini {
-                    Text(appModel.currentRouteTitle)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.headerText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    headerTitleView(isMini: true)
                 }
 
                 Spacer(minLength: 4)
@@ -289,6 +287,26 @@ struct ContentView: View {
         .frame(height: 32)
         .padding(.bottom, 2)
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func headerTitleView(isMini: Bool) -> some View {
+        HStack(spacing: isMini ? 5 : 6) {
+            if appModel.activeRoute == .home, let logo = Self.appLogoUIImage {
+                Image(nsImage: logo)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: isMini ? 16 : 18, height: isMini ? 16 : 18)
+                    .accessibilityHidden(true)
+            }
+
+            Text(appModel.currentRouteTitle)
+                .font(.system(size: isMini ? 12 : 13, weight: .semibold))
+                .foregroundStyle(palette.headerText)
+                .lineLimit(1)
+                .truncationMode(isMini ? .tail : .middle)
+        }
     }
 
     private var sleepToggleHelpText: String {

@@ -69,7 +69,8 @@ button.danger { background: var(--red) !important; color: white; }
 }
 .header-side { display: flex; align-items: center; min-width: 0; }
 .header-right { justify-content: flex-end; }
-.header-title { font-weight: 600; color: var(--header-ink); }
+.header-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--header-ink); }
+.header-brand-logo { width: 17px; height: 17px; flex-shrink: 0; object-fit: contain; pointer-events: none; }
 .header-button {
   display: inline-flex;
   gap: 4px;

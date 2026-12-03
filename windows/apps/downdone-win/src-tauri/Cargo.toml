@@ -1,6 +1,6 @@
 [package]
 name = "downdone-win"
-version = "1.0.12"
+version = "1.0.13"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -34,7 +34,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 downdone-platform-win = { path = "../../../crates/downdone-platform-win" }
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
