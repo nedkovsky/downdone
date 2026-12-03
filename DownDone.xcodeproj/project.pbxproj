@@ -141,8 +141,12 @@
 		BC00000000000000000000BC /* OpenSSL.framework in Copy Frameworks */ = {isa = PBXBuildFile; fileRef = VB0000000000000000000010 /* OpenSSL.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		BC00000000000000000000BE /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BE /* AppIcon.icns */; };
 		BC00000000000000000000BF /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BF /* Localizable.xcstrings */; };
+		BC00000000000000000D1023 /* MobileTransfer in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1023 /* MobileTransfer */; };
 		BC00000000000000000D0001 /* LANWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0001 /* LANWire.swift */; };
 		BC00000000000000000D0002 /* LANStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0002 /* LANStaging.swift */; };
+		BC00000000000000000D1022 /* MobileTransferFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1022 /* MobileTransferFiles.swift */; };
+		BC00000000000000000D1021 /* MobileShareServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1021 /* MobileShareServer.swift */; };
+		BC00000000000000000D1020 /* MobileHTTP.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1020 /* MobileHTTP.swift */; };
 		BC00000000000000000D0003 /* LANTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0003 /* LANTransfer.swift */; };
 		BC00000000000000000D0004 /* LANShareManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0004 /* LANShareManager.swift */; };
 		BC00000000000000000E1001 /* ProviderIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E1001 /* ProviderIcon.swift */; };
@@ -294,9 +298,13 @@
 		FB00000000000000000000BD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		FB00000000000000000000BE /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		FB00000000000000000000BF /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		FB00000000000000000D1023 /* MobileTransfer */ = {isa = PBXFileReference; lastKnownFileType = folder; path = MobileTransfer; sourceTree = SOURCE_ROOT; };
 		VB0000000000000000000010 /* OpenSSL.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; path = OpenSSL.framework; sourceTree = "<group>"; };
 		FB00000000000000000D0001 /* LANWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANWire.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0002 /* LANStaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANStaging.swift; sourceTree = "<group>"; };
+		FB00000000000000000D1022 /* MobileTransferFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileTransferFiles.swift; sourceTree = "<group>"; };
+		FB00000000000000000D1021 /* MobileShareServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileShareServer.swift; sourceTree = "<group>"; };
+		FB00000000000000000D1020 /* MobileHTTP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileHTTP.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0003 /* LANTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANTransfer.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0004 /* LANShareManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANShareManager.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0005 /* Verify11LAN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tools/Verify11LAN.swift; sourceTree = SOURCE_ROOT; };
@@ -358,6 +366,7 @@
 			children = (
 				FB00000000000000000000BE /* AppIcon.icns */,
 				FB00000000000000000000BF /* Localizable.xcstrings */,
+				FB00000000000000000D1023 /* MobileTransfer */,
 				FB00000000000000000E1002 /* providers */,
 				FB00000000000000000E1003 /* TrayIconTemplate.png */,
 				FB00000000000000000E1004 /* TrayIconTemplate@2x.png */,
@@ -522,6 +531,9 @@
 				FB00000000000000000000B9 /* P2PDownloadEngine.swift */,
 				FB00000000000000000D0001 /* LANWire.swift */,
 				FB00000000000000000D0002 /* LANStaging.swift */,
+				FB00000000000000000D1022 /* MobileTransferFiles.swift */,
+				FB00000000000000000D1021 /* MobileShareServer.swift */,
+				FB00000000000000000D1020 /* MobileHTTP.swift */,
 				FB00000000000000000D0003 /* LANTransfer.swift */,
 				FB00000000000000000D0004 /* LANShareManager.swift */,
 				AA000000000000000000000C /* Platform */,
@@ -688,6 +700,7 @@
 			files = (
 				BC00000000000000000000BE /* AppIcon.icns in Resources */,
 				BC00000000000000000000BF /* Localizable.xcstrings in Resources */,
+				BC00000000000000000D1023 /* MobileTransfer in Resources */,
 				BC00000000000000000E1002 /* providers in Resources */,
 				BC00000000000000000E1003 /* TrayIconTemplate.png in Resources */,
 				BC00000000000000000E1004 /* TrayIconTemplate@2x.png in Resources */,
@@ -827,6 +840,9 @@
 				BC00000000000000000000B9 /* P2PDownloadEngine.swift in Sources */,
 				BC00000000000000000D0001 /* LANWire.swift in Sources */,
 				BC00000000000000000D0002 /* LANStaging.swift in Sources */,
+				BC00000000000000000D1022 /* MobileTransferFiles.swift in Sources */,
+				BC00000000000000000D1021 /* MobileShareServer.swift in Sources */,
+				BC00000000000000000D1020 /* MobileHTTP.swift in Sources */,
 				BC00000000000000000D0003 /* LANTransfer.swift in Sources */,
 				BC00000000000000000D0004 /* LANShareManager.swift in Sources */,
 				BC00000000000000000000BA /* ShareView.swift in Sources */,

@@ -19,7 +19,7 @@ use uuid::Uuid;
 const SERVICE: &str = "_downdone._tcp.local.";
 const WINDOW: Duration = Duration::from_secs(60);
 
-fn sanitize_device_name(hostname: &str) -> String {
+pub fn sanitize_device_name(hostname: &str) -> String {
     let mut name = String::new();
     for c in hostname.trim().chars().filter(|c| !network::forbidden(*c)) {
         if name.len() + c.len_utf8() > 120 {
@@ -662,6 +662,61 @@ impl LanShareManager {
             }
             Ok(())
         })
+    }
+    /// Feed an approved QR phone session into the same request and transfer UI as desktop LAN.
+    pub fn request_mobile_upload(
+        &self,
+        id: Uuid,
+        peer_name: String,
+        name: String,
+        size: u64,
+    ) -> Result<(oneshot::Receiver<Option<PathBuf>>, oneshot::Receiver<()>), String> {
+        let (approve, approval) = oneshot::channel();
+        let (cancel, cancellation) = oneshot::channel();
+        self.update(|state| {
+            if state.stopped || state.snapshot.incoming.len() >= 4 {
+                return Err("incoming transfer limit reached".into());
+            }
+            state.snapshot.incoming.push(LanIncomingRequestInfo {
+                id,
+                offer: Offer {
+                    sender_id: "mobile".into(),
+                    sender_name: peer_name,
+                    os: "mobile".into(),
+                    share_name: name.clone(),
+                    file_count: 1,
+                    total_bytes: size,
+                    preview: vec![name.clone()],
+                    is_multi_file: false,
+                    directory_count: 0,
+                },
+                sas: String::new(),
+            });
+            state.snapshot.transfers.push(LanTransferInfo {
+                id,
+                peer_id: "mobile".into(),
+                direction: "incoming".into(),
+                status: "awaitingApproval".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: size,
+                current_file: name,
+                error: None,
+            });
+            state.approvals.insert(id, approve);
+            state.cancels.insert(id, cancel);
+            Ok((approval, cancellation))
+        })
+    }
+    pub fn mobile_transfer_progress(&self, id: Uuid, bytes: u64, size: u64, name: &str) {
+        self.progress(id, transfer::Progress {
+            bytes_transferred: bytes,
+            total_bytes: size,
+            current_file: name.to_owned(),
+        });
+    }
+    pub fn finish_mobile_upload(&self, id: Uuid, result: std::io::Result<()>) {
+        self.finish(id, result);
     }
     pub fn decline_incoming(&self, id: Uuid) {
         self.update(|s| {

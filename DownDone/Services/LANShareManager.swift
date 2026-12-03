@@ -66,6 +66,7 @@ final class LANShareManager: ObservableObject {
     @Published private(set) var incoming: LANIncomingRequest?
     @Published private(set) var transfers: [LANTransferItem] = []
     @Published private(set) var discoveryError: String?
+    @Published private(set) var mobile = MobileShareState()
 
     var onAccepted: (@MainActor (UUID, LANOffer, URL) -> Void)?
     var onProgress: (@MainActor (UUID, DownloadEngineProgress) -> Void)?
@@ -100,10 +101,12 @@ final class LANShareManager: ObservableObject {
     private var operations: [UUID: Operation] = [:]
     private var addressAttempts = AttemptLimiter<Data>()
     private var deviceAttempts = AttemptLimiter<String>()
+    private lazy var mobileServer = MobileShareServer(owner: self)
 
     @MainActor private final class Operation {
         let isIncoming: Bool
         let address: Data?
+        let isMobile: Bool
         var peerID: String?
         var accepted = false
         var isTransferring = false
@@ -116,10 +119,11 @@ final class LANShareManager: ObservableObject {
         var interruption: Error?
         var progressSample: (instant: ContinuousClock.Instant, bytes: UInt64)?
 
-        init(isIncoming: Bool, address: Data? = nil, peerID: String? = nil) {
+        init(isIncoming: Bool, address: Data? = nil, peerID: String? = nil, isMobile: Bool = false) {
             self.isIncoming = isIncoming
             self.address = address
             self.peerID = peerID
+            self.isMobile = isMobile
         }
     }
 
@@ -159,7 +163,10 @@ final class LANShareManager: ObservableObject {
 
     func setSharingVisible(_ visible: Bool) {
         shareVisible = visible
-        if !visible { setActionError(nil) }
+        if !visible {
+            setActionError(nil)
+            mobileServer.stopPairing()
+        }
         refreshDiscovery()
     }
 
@@ -169,7 +176,7 @@ final class LANShareManager: ObservableObject {
         setActionError(nil)
         if !enabled {
             stopListener()
-            for (id, operation) in operations where operation.isIncoming {
+            for (id, operation) in operations where operation.isIncoming && !operation.isMobile {
                 interrupt(id, with: CancellationError())
             }
         }
@@ -191,6 +198,7 @@ final class LANShareManager: ObservableObject {
 
     func shutdown() {
         stopped = true
+        mobileServer.stop()
         stopBrowser()
         stopListener()
         for id in Array(operations.keys) {
@@ -273,7 +281,15 @@ final class LANShareManager: ObservableObject {
 
     func accept(_ id: UUID, destination: URL) {
         guard destination.isFileURL, let request = incoming, request.id == id,
-              let operation = operations[id], let approval = operation.approval else { return }
+              let operation = operations[id] else { return }
+        if operation.isMobile {
+            operation.accepted = true
+            incoming = nil
+            onAccepted?(id, request.offer, destination)
+            mobileServer.approve(id, at: destination)
+            return
+        }
+        guard let approval = operation.approval else { return }
         operation.approval = nil
         operation.accepted = true
         incoming = nil
@@ -283,6 +299,10 @@ final class LANShareManager: ObservableObject {
     }
 
     func decline(_ id: UUID) {
+        if operations[id]?.isMobile == true {
+            mobileServer.decline(id)
+            return
+        }
         guard incoming?.id == id, let operation = operations[id], let approval = operation.approval else { return }
         operation.approval = nil
         incoming = nil
@@ -291,6 +311,10 @@ final class LANShareManager: ObservableObject {
     }
 
     func cancel(_ id: UUID) {
+        if operations[id]?.isMobile == true {
+            mobileServer.cancel(id)
+            return
+        }
         interrupt(id, with: CancellationError())
     }
 
@@ -303,6 +327,43 @@ final class LANShareManager: ObservableObject {
     func remove(_ id: UUID) {
         guard operations[id] == nil else { return }
         transfers.removeAll { $0.id == id }
+    }
+
+    func startMobileSharing() {
+        if shareVisible && !stopped { mobileServer.start() }
+    }
+
+    func stopMobileSharing() { mobileServer.stop() }
+
+    func sendToMobile(_ urls: [URL]) { mobileServer.send(urls) }
+
+    func updateMobileState(_ state: MobileShareState) { mobile = state }
+
+    func beginMobileReceive(_ id: UUID, name: String, size: UInt64, peerName: String) -> Bool {
+        guard !stopped, incoming == nil else { return false }
+        let offer = LANOffer(senderID: id.uuidString, senderName: peerName, os: "mobile",
+                             shareName: name, fileCount: 1, totalBytes: size,
+                             preview: [name], isMultiFile: false)
+        operations[id] = Operation(isIncoming: true, isMobile: true)
+        incoming = LANIncomingRequest(id: id, offer: offer, code: "",
+                                      expiresAt: Date().addingTimeInterval(TimeInterval(LANTransfer.approvalSeconds)))
+        insertTransfer(LANTransferItem(id: id, name: name, peerName: peerName, isIncoming: true,
+                                       state: .waiting, totalBytes: size))
+        showIncomingRequest()
+        return true
+    }
+
+    func attachMobileUpload(_ id: UUID, task: Task<Void, Never>) { operations[id]?.task = task }
+
+    func progressMobileReceive(_ id: UUID, bytes: UInt64, total: UInt64) {
+        recordProgress(id, bytes: bytes, total: total)
+    }
+
+    func finishMobileReceive(_ id: UUID, result: Result<URL, Error>) {
+        switch result {
+        case .success(let url): finish(id, deliveredURL: url, error: nil)
+        case .failure(let error): finish(id, deliveredURL: nil, error: error)
+        }
     }
 
     private static func tcpParameters() -> NWParameters {
@@ -684,14 +745,18 @@ final class LANShareManager: ObservableObject {
                     id: id, name: offer.shareName, peerName: offer.senderName, isIncoming: true,
                     state: .waiting, code: code, totalBytes: offer.totalBytes
                 ))
-                if let app = NSApp, app.activationPolicy() != .prohibited {
-                    app.requestUserAttention(.criticalRequest)
-                    (app.keyWindow ?? app.windows.first(where: { $0.isVisible }))?.makeKeyAndOrderFront(nil)
-                }
+                showIncomingRequest()
                 armTimeout(id, after: .seconds(LANTransfer.approvalSeconds))
             }
         } onCancel: {
             Task { @MainActor [weak self] in self?.cancelPendingDecision(id) }
+        }
+    }
+
+    private func showIncomingRequest() {
+        if let app = NSApp, app.activationPolicy() != .prohibited {
+            app.requestUserAttention(.criticalRequest)
+            (app.keyWindow ?? app.windows.first(where: { $0.isVisible }))?.makeKeyAndOrderFront(nil)
         }
     }
 

@@ -839,11 +839,33 @@ pub async fn lan_set_receiving(state: Shared<'_>, enabled: bool) -> Result<(), C
 }
 #[tauri::command]
 pub async fn lan_set_browsing(state: Shared<'_>, enabled: bool) -> Result<(), CommandError> {
+    if !enabled {
+        state.mobile_transfer.stop_pairing();
+    }
     state
         .lan_manager
         .set_browsing_enabled(enabled)
         .await
         .map_err(|e| err("lan", e))
+}
+#[tauri::command]
+pub fn lan_mobile_get_state(state: Shared<'_>) -> crate::mobile_transfer::MobileSnapshot {
+    state.mobile_transfer.snapshot()
+}
+#[tauri::command]
+pub async fn lan_mobile_start(
+    state: Shared<'_>,
+) -> Result<crate::mobile_transfer::MobileSnapshot, CommandError> {
+    state.mobile_transfer.start().map_err(|e| err("lan", e))
+}
+#[tauri::command]
+pub fn lan_mobile_stop(state: Shared<'_>) {
+    state.mobile_transfer.stop();
+}
+#[tauri::command]
+pub async fn lan_mobile_send(state: Shared<'_>, paths: Vec<String>) -> Result<(), CommandError> {
+    state.mobile_transfer.send(paths.into_iter().map(Into::into).collect())
+        .await.map_err(|e| err("lan", e))
 }
 #[tauri::command]
 pub async fn lan_pick_files(app: AppHandle) -> Result<Vec<String>, CommandError> {
@@ -2512,9 +2534,10 @@ pub async fn check_ytdlp_update(state: Shared<'_>) -> Result<YtdlpUpdateInfoDto,
 }
 
 #[tauri::command]
-pub fn hide_to_tray(app: AppHandle) -> Result<(), CommandError> {
+pub fn hide_to_tray(app: AppHandle, state: Shared<'_>) -> Result<(), CommandError> {
     if let Some(window) = app.get_webview_window("main") {
         window.hide().map_err(|e| err("window", e))?;
+        state.mobile_transfer.stop_pairing();
     }
     Ok(())
 }

@@ -32,7 +32,8 @@
       "../../../../LICENSE-APACHE": "licenses/LICENSE-APACHE",
       "../../../../NOTICE": "licenses/NOTICE",
       "../../../../BRANDING.md": "licenses/BRANDING.md",
-      "../../../../TRADEMARKS.md": "licenses/TRADEMARKS.md"
+      "../../../../TRADEMARKS.md": "licenses/TRADEMARKS.md",
+      "../licenses/qrcode-generator-MIT.txt": "licenses/qrcode-generator-MIT.txt"
     },
     "icon": [
       "icons/32x32.png",

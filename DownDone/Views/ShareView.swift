@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -305,13 +306,13 @@ struct ShareView: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if lanShareManager.peers.isEmpty {
+            } else if lanShareManager.peers.isEmpty && lanShareManager.mobile.peerName == nil {
                 Text(L10n.t("No nearby devices found."))
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
 
-            if !lanShareManager.peers.isEmpty, selectedItems.isEmpty {
+            if (!lanShareManager.peers.isEmpty || lanShareManager.mobile.peerName != nil), selectedItems.isEmpty {
                 Text(L10n.t("Select files or folders to share"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -333,11 +334,72 @@ struct ShareView: View {
                     }
                 }
             }
+
+            mobileSharingControls
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .background(cardBackground)
         .overlay(cardBorder)
+    }
+
+    @ViewBuilder
+    private var mobileSharingControls: some View {
+        let mobile = lanShareManager.mobile
+        if let name = mobile.peerName {
+            HStack(spacing: 8) {
+                Label(name, systemImage: "iphone")
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if mobile.preparing { ProgressView().controlSize(.small) }
+                Button(L10n.t("Send")) { lanShareManager.sendToMobile(selectedItems.map(\.url)) }
+                    .disabled(selectedItems.isEmpty || mobile.preparing)
+                Button(L10n.t("Disconnect")) { lanShareManager.stopMobileSharing() }
+            }
+        } else if mobile.pairing {
+            VStack(alignment: .leading, spacing: 8) {
+                if let url = mobile.qrURL, let qr = Self.phoneQR(url) {
+                    Image(decorative: qr, scale: 1)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 152, height: 152)
+                        .padding(14)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 8))
+                        .accessibilityLabel(L10n.t("Phone connection QR code"))
+                    Text(L10n.t("Scan with your phone’s camera on the same local network."))
+                    Text(L10n.t("Phone transfers use unencrypted HTTP on this network."))
+                        .foregroundStyle(.secondary)
+                    Text(url.absoluteString)
+                        .textSelection(.enabled)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Button(L10n.t("Cancel")) { lanShareManager.stopMobileSharing() }
+            }
+            .font(.callout)
+        } else {
+            Button {
+                lanShareManager.startMobileSharing()
+            } label: {
+                Label(L10n.t("Connect phone (QR)"), systemImage: "qrcode")
+            }
+            .buttonStyle(.bordered)
+        }
+
+        if let error = mobile.error {
+            Label(error, systemImage: "exclamationmark.triangle")
+                .font(.callout)
+                .foregroundStyle(.orange)
+        }
+    }
+
+    private static func phoneQR(_ url: URL) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.absoluteString.utf8)
+        filter.correctionLevel = "M"
+        guard let image = filter.outputImage else { return nil }
+        return CIContext().createCGImage(image, from: image.extent)
     }
 
     // MARK: - Sessions list

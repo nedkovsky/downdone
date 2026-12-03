@@ -584,6 +584,7 @@ pub struct AppState {
     pub session: Arc<RcloneRuntimeSession>,
     pub download_manager: Arc<DownloadManager>,
     pub lan_manager: LanShareManager,
+    pub(crate) mobile_transfer: crate::mobile_transfer::MobileTransfer,
     pub settings_store: Arc<AppSettingsStore>,
     pub settings: Arc<RwLock<AppSettings>>,
     pub torrent_settings: Arc<RwLock<TorrentSettings>>,
@@ -812,6 +813,11 @@ impl AppState {
             tracing::warn!("Could not prune expired P2P resume checkpoints: {e}");
         }
         let pending_open_target = detect_open_target_from_args(std::env::args().skip(1));
+        let mobile_transfer = crate::mobile_transfer::MobileTransfer::new(
+            lan_manager.clone(),
+            download_manager.clone(),
+            temp_dir.join("mobile-transfer"),
+        );
         let state = Self {
             paths,
             app_support_dir: dir,
@@ -826,6 +832,7 @@ impl AppState {
             session,
             download_manager,
             lan_manager,
+            mobile_transfer,
             settings_store,
             settings,
             torrent_settings,
@@ -866,6 +873,7 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
+        self.mobile_transfer.stop();
         self.download_manager.shutdown();
         self.lan_manager.shutdown();
         self.p2p_receives

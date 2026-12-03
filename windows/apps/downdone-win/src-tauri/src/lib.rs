@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod dto;
 pub mod installer;
+mod mobile_transfer;
 #[cfg(not(windows))]
 pub mod platform_fallback;
 pub mod settings;
@@ -208,6 +209,8 @@ pub fn run() {
             let lan = state.lan_manager.clone();
             let mut lan_events = lan.subscribe();
             let lan_handle = app.handle().clone();
+            let mut mobile_events = state.mobile_transfer.subscribe();
+            let mobile_handle = app.handle().clone();
             let receiving = state
                 .settings
                 .read()
@@ -222,6 +225,12 @@ pub fn run() {
                 while lan_events.changed().await.is_ok() {
                     let snapshot = lan_events.borrow_and_update().clone();
                     let _ = lan_handle.emit("lan:event", snapshot);
+                }
+            });
+            tauri::async_runtime::spawn(async move {
+                while mobile_events.changed().await.is_ok() {
+                    let snapshot = mobile_events.borrow_and_update().clone();
+                    let _ = mobile_handle.emit("lan:mobile", snapshot);
                 }
             });
             tauri::async_runtime::spawn(async move {
@@ -269,6 +278,7 @@ pub fn run() {
                         match behavior {
                             settings::CloseBehavior::MinimizeToTray => {
                                 api.prevent_close();
+                                state.mobile_transfer.stop_pairing();
                                 let _ = window.hide();
                             }
                             settings::CloseBehavior::Quit => {
@@ -295,6 +305,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::lan_get_state,
+            commands::lan_mobile_get_state,
+            commands::lan_mobile_start,
+            commands::lan_mobile_stop,
+            commands::lan_mobile_send,
             commands::lan_set_receiving,
             commands::lan_set_browsing,
             commands::lan_set_device_name,

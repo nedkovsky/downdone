@@ -469,9 +469,14 @@ private struct LANIncomingBanner: View {
     @State private var showingFolderPicker = false
 
     var body: some View {
+        let icon = switch request.offer.os {
+        case "mobile": "iphone"
+        case "macos": "laptopcomputer"
+        default: "desktopcomputer"
+        }
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: request.offer.os == "macos" ? "laptopcomputer" : "desktopcomputer")
+                Image(systemName: icon)
                     .font(.title2)
                     .foregroundStyle(.green)
                     .accessibilityHidden(true)

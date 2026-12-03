@@ -232,6 +232,12 @@ export interface LanSnapshot {
   transfers: LanTransferInfo[];
 }
 
+export interface LanMobileSnapshot {
+  qrUrl: string | null;
+  peerName: string | null;
+  error: string | null;
+}
+
 export type MediaDownloadMode = 'video' | 'audio';
 export type MediaVideoContainer = 'auto' | 'mp4' | 'mkv' | 'webm';
 export type MediaAudioFormat = 'original' | 'mp3' | 'm4a' | 'flac' | 'wav';

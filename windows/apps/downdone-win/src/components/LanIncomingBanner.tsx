@@ -14,11 +14,12 @@ export function LanIncomingBanner({
 }) {
   const t = createTranslator(language);
   const o = request.offer;
+  const device = o.os === 'mobile' ? t('phone') : o.os === 'macos' ? 'macOS' : 'Windows';
   return (
     <div className="global-toast" role="dialog" aria-label={t('incomingShare')}>
       <div>
         <strong>{o.senderName}</strong>{' '}
-        <span className="badge">{o.os === 'macos' ? 'macOS' : 'Windows'}</span>
+        <span className="badge">{device}</span>
         <p style={{ margin: '6px 0 8px', fontSize: 12 }}>
           {o.shareName} · {o.fileCount} {o.fileCount === 1 ? t('file') : t('files')} ·{' '}
           {formatBytes(o.totalBytes)}

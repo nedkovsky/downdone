@@ -748,6 +748,31 @@ progress.paused::-moz-progress-bar { background: var(--muted); }
   font-size: 12.5px;
   user-select: all;
 }
+.nearby-devices-heading { margin-top: 16px; }
+.mobile-share-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mobile-share-pairing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+}
+.mobile-share-pairing img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  image-rendering: pixelated;
+}
+.mobile-share-pairing > div { flex: 1 1 180px; }
+.mobile-share-pairing p { margin-top: 0; }
 
 /* Shared pages & panels */
 .app { min-height: 100vh; display: flex; flex-direction: column; }

@@ -27,6 +27,12 @@ pub struct Manifest {
     sources: Vec<PathBuf>,
 }
 
+impl Manifest {
+    pub fn source_paths(&self) -> impl Iterator<Item = (&ManifestEntry, &Path)> {
+        self.files.iter().zip(self.sources.iter().map(PathBuf::as_path))
+    }
+}
+
 /// Construct a deterministic manifest. Multiple selected paths are wrapped in a directory.
 pub fn build_manifest(
     paths: &[PathBuf],

@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
-import { Check, Copy, FolderOpen, Globe, Magnet, Radio, Wifi } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, FolderOpen, Globe, Magnet, QrCode, Radio, Smartphone, Wifi } from 'lucide-react';
+import qrcode from 'qrcode-generator';
 import { api } from '../api/tauri';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatSpeed } from '../utils/format';
-import type { CreatedTorrentShareDto, LanSnapshot, Language } from '../types/ipc';
+import type { CreatedTorrentShareDto, LanMobileSnapshot, LanSnapshot, Language } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
 
 type ShareTab = 'lan' | 'p2p' | 'torrent';
@@ -36,6 +37,17 @@ export function ShareView({
   const t = createTranslator(language);
   const [tab, setTab] = useState<ShareTab>('lan');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [mobile, setMobile] = useState<LanMobileSnapshot | null>(null);
+  const [mobileAction, setMobileAction] = useState<'start' | 'send' | 'stop' | null>(null);
+  const mobileRevision = useRef(0);
+
+  const mobileQr = useMemo(() => {
+    if (!mobile?.qrUrl) return null;
+    const code = qrcode(0, 'M');
+    code.addData(mobile.qrUrl);
+    code.make();
+    return code.createDataURL(5);
+  }, [mobile?.qrUrl]);
 
   // Torrent share state
   const [torrentSource, setTorrentSource] = useState<string>('');
@@ -54,6 +66,31 @@ export function ShareView({
   }, [onError]);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      unlisten = await api.onLanMobileEvent((event) => {
+        if (disposed) return;
+        mobileRevision.current += 1;
+        setMobile(event);
+      });
+      if (disposed) {
+        unlisten();
+        return;
+      }
+      const revision = mobileRevision.current;
+      const snapshot = await api.lanMobileGetState();
+      if (!disposed && mobileRevision.current === revision) setMobile(snapshot);
+    })().catch((error) => {
+      if (!disposed) onError(error);
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [onError]);
+
+  useEffect(() => {
     if (stagedPaths.length === 1 && !torrentSource) {
       setTorrentSource(stagedPaths[0]);
     }
@@ -62,6 +99,35 @@ export function ShareView({
   const run = (action: () => Promise<unknown>) => {
     void action().catch(onError);
   };
+
+  const connectPhone = () => run(async () => {
+    setMobileAction('start');
+    const revision = mobileRevision.current;
+    try {
+      const snapshot = await api.lanMobileStart();
+      if (mobileRevision.current === revision) setMobile(snapshot);
+    } finally {
+      setMobileAction(null);
+    }
+  });
+
+  const stopPhone = () => run(async () => {
+    setMobileAction('stop');
+    try {
+      await api.lanMobileStop();
+    } finally {
+      setMobileAction(null);
+    }
+  });
+
+  const sendToPhone = () => run(async () => {
+    setMobileAction('send');
+    try {
+      await api.lanMobileSend(stagedPaths);
+    } finally {
+      setMobileAction(null);
+    }
+  });
 
   const copyText = async (key: string, value: string) => {
     try {
@@ -206,9 +272,36 @@ export function ShareView({
               </div>
             ))}
 
-            <h3>{t('nearbyDevices')}</h3>
+            <div className="toolbar nearby-devices-heading">
+              <h3>{t('nearbyDevices')}</h3>
+              {!mobile?.qrUrl && !mobile?.peerName && (
+                <button
+                  type="button"
+                  className="mobile-share-action"
+                  disabled={mobileAction !== null}
+                  onClick={connectPhone}
+                >
+                  <QrCode size={15} aria-hidden="true" />
+                  {t('connectPhoneQr')}
+                </button>
+              )}
+            </div>
             {lan?.discoveryError && <p className="error-text">{lan.discoveryError}</p>}
-            {!lan?.peers.length && <p className="muted">{t('noNearbyDevices')}</p>}
+            {mobile?.error && <p className="error-text" role="status">{mobile.error}</p>}
+            {mobileQr && (
+              <div className="mobile-share-pairing">
+                <img src={mobileQr} alt={t('connectPhoneQr')} />
+                <div>
+                  <p className="muted" role="status">{t('scanPhoneQr')}</p>
+                  <button type="button" disabled={mobileAction !== null} onClick={stopPhone}>
+                    {t('cancel')}
+                  </button>
+                </div>
+              </div>
+            )}
+            {!lan?.peers.length && !mobile?.peerName && !mobileQr && (
+              <p className="muted">{t('noNearbyDevices')}</p>
+            )}
             {lan?.peers.map((peer) => (
               <div className="settings-row toolbar" key={peer.id}>
                 <strong>{peer.name}</strong>
@@ -222,6 +315,26 @@ export function ShareView({
                 </button>
               </div>
             ))}
+            {mobile?.peerName && (
+              <div className="settings-row toolbar">
+                <strong className="mobile-share-action">
+                  <Smartphone size={16} aria-hidden="true" />
+                  {mobile.peerName}
+                </strong>
+                <span className="badge" role="status">{t('phoneConnected')}</span>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!stagedPaths.length || mobileAction !== null}
+                  onClick={sendToPhone}
+                >
+                  {mobileAction === 'send' ? t('p2pStatusPreparing') : t('send')}
+                </button>
+                <button type="button" disabled={mobileAction !== null} onClick={stopPhone}>
+                  {t('disconnectPhone')}
+                </button>
+              </div>
+            )}
 
             <h3>{t('transfers')}</h3>
             {!lan?.transfers.length && <p className="muted">{t('empty')}</p>}
@@ -233,7 +346,9 @@ export function ShareView({
                   <div className="toolbar">
                     <strong>
                       {tr.direction === 'outgoing' ? t('toDevice') : t('fromDevice')}{' '}
-                      {lan.peers.find((p) => p.id === tr.peerId)?.name ?? tr.peerId}
+                      {tr.peerId === 'mobile'
+                        ? mobile?.peerName ?? t('phone')
+                        : lan.peers.find((p) => p.id === tr.peerId)?.name ?? tr.peerId}
                     </strong>
                     <span className="badge">{tr.status}</span>
                     {!['completed', 'failed', 'cancelled'].includes(tr.status) && (

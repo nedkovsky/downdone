@@ -99,6 +99,9 @@ SERVICES_CORE=(
     DownDone/Services/LANStaging.swift
     DownDone/Services/LANTransfer.swift
     DownDone/Services/LANShareManager.swift
+    DownDone/Services/MobileHTTP.swift
+    DownDone/Services/MobileShareServer.swift
+    DownDone/Services/MobileTransferFiles.swift
     DownDone/Utilities/SecureFiles.swift
     DownDone/Utilities/Formatters.swift
     DownDone/Utilities/Localization.swift

@@ -16,6 +16,7 @@ import type {
   EnqueueMediaRequest,
   EnqueueRcloneRequest,
   EnqueueTorrentRequest,
+  LanMobileSnapshot,
   LanSnapshot,
   OAuthPendingResultDto,
   P2pManifest,
@@ -44,6 +45,12 @@ export const api = {
   lanDeclineIncoming: (requestId: string) => invoke<void>('lan_decline_incoming', { requestId }),
   onLanEvent: (callback: (event: LanSnapshot) => void) =>
     listen<LanSnapshot>('lan:event', (event) => callback(event.payload)),
+  lanMobileGetState: () => invoke<LanMobileSnapshot>('lan_mobile_get_state'),
+  lanMobileStart: () => invoke<LanMobileSnapshot>('lan_mobile_start'),
+  lanMobileStop: () => invoke<void>('lan_mobile_stop'),
+  lanMobileSend: (paths: string[]) => invoke<void>('lan_mobile_send', { paths }),
+  onLanMobileEvent: (callback: (event: LanMobileSnapshot) => void) =>
+    listen<LanMobileSnapshot>('lan:mobile', (event) => callback(event.payload)),
 
   getSettings: () => invoke<AppSettings>('get_settings'),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
