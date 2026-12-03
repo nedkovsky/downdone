@@ -1,18 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, FolderOpen, Globe, Magnet, QrCode, Radio, Smartphone, Wifi } from 'lucide-react';
+import { Check, Copy, File, FileDown, Folder, Link, Monitor, QrCode, Shield, Smartphone, Upload, X } from 'lucide-react';
 import qrcode from 'qrcode-generator';
 import { api } from '../api/tauri';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatSpeed } from '../utils/format';
-import type { CreatedTorrentShareDto, LanMobileSnapshot, LanSnapshot, Language } from '../types/ipc';
+import type { CreatedTorrentShareDto, LanMobileSnapshot, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
 
-type ShareTab = 'lan' | 'p2p' | 'torrent';
+function pathParts(path: string) {
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const boundary = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
+  return { name: trimmed.slice(boundary + 1) || path, parent: trimmed.slice(0, Math.max(0, boundary)) };
+}
 
 export interface ShareViewProps {
   lan: LanSnapshot | null;
   language: Language;
   stagedPaths: string[];
+  isDragOver: boolean;
+  phoneRequestPending: boolean;
   onChangeStagedPaths: (next: string[] | ((prev: string[]) => string[])) => void;
   p2pSender: P2pSessionSnapshot | null;
   p2pReceiver: P2pSessionSnapshot | null;
@@ -26,6 +32,8 @@ export function ShareView({
   lan,
   language,
   stagedPaths,
+  isDragOver,
+  phoneRequestPending,
   onChangeStagedPaths,
   p2pSender,
   p2pReceiver,
@@ -35,7 +43,6 @@ export function ShareView({
   onError,
 }: ShareViewProps) {
   const t = createTranslator(language);
-  const [tab, setTab] = useState<ShareTab>('lan');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mobile, setMobile] = useState<LanMobileSnapshot | null>(null);
   const [mobileAction, setMobileAction] = useState<'start' | 'send' | 'stop' | null>(null);
@@ -50,6 +57,7 @@ export function ShareView({
   }, [mobile?.qrUrl]);
 
   // Torrent share state
+  const [choosingTorrent, setChoosingTorrent] = useState(false);
   const [torrentSource, setTorrentSource] = useState<string>('');
   const [creatingTorrent, setCreatingTorrent] = useState(false);
   const [createdTorrent, setCreatedTorrent] = useState<CreatedTorrentShareDto | null>(null);
@@ -90,11 +98,18 @@ export function ShareView({
     };
   }, [onError]);
 
+  const [inspected, setInspected] = useState<{ paths: string[]; details: (ShareFileDetails | null)[] }>();
+  const fileDetails = inspected?.paths === stagedPaths ? inspected.details : [];
+  const selectedBytes = fileDetails.reduce((sum, file) => sum + (file?.sizeBytes ?? 0), 0);
+
   useEffect(() => {
-    if (stagedPaths.length === 1 && !torrentSource) {
-      setTorrentSource(stagedPaths[0]);
-    }
-  }, [stagedPaths, torrentSource]);
+    if (!stagedPaths.length) return;
+    let canceled = false;
+    void api.shareFileDetails(stagedPaths).then((details) => {
+      if (!canceled) setInspected({ paths: stagedPaths, details });
+    }).catch(() => {});
+    return () => { canceled = true; };
+  }, [stagedPaths]);
 
   const run = (action: () => Promise<unknown>) => {
     void action().catch(onError);
@@ -166,6 +181,19 @@ export function ShareView({
     }
   };
 
+  const lanStatusLabel = (status: string) => {
+    switch (status) {
+      case 'awaitingApproval': return t('p2pStatusWaiting');
+      case 'preparing': return t('p2pStatusPreparing');
+      case 'transferring': return t('p2pStatusTransferring');
+      case 'completed': return t('p2pStatusCompleted');
+      case 'failed': return t('p2pStatusFailed');
+      case 'cancelled': return t('p2pStatusCancelled');
+      case 'declined': return t('decline');
+      default: return status;
+    }
+  };
+
   const senderActive =
     p2pSender != null &&
     ['preparing', 'waiting', 'connecting', 'handshaking', 'transferring', 'verifying'].includes(
@@ -192,13 +220,14 @@ export function ShareView({
       }
     });
 
-  const handleCreateTorrent = async () => {
-    if (!torrentSource) return;
+  const handleCreateTorrent = async (source: string) => {
+    if (!source || creatingTorrent) return;
     setCreatingTorrent(true);
     setCreatedTorrent(null);
     try {
-      const dto = await api.createTorrentShare(torrentSource);
+      const dto = await api.createTorrentShare(source);
       setCreatedTorrent(dto);
+      setChoosingTorrent(false);
     } catch (e) {
       onError(e);
     } finally {
@@ -206,379 +235,194 @@ export function ShareView({
     }
   };
 
+  const transfers = lan?.transfers ?? [];
+  const hasTransfers = transfers.length > 0 || createdTorrent ||
+    (p2pSender && p2pSender.status !== 'idle') || (p2pReceiver && p2pReceiver.status !== 'idle');
+
   return (
-    <main className="page">
-      <section className="bento-card panel">
-        <h2>{t('share')}</h2>
+    <main className={phoneRequestPending ? 'page share-page share-request-pending' : 'page share-page'}>
+      <section className={isDragOver ? 'share-drop-zone is-targeted' : 'share-drop-zone'} aria-label={t('shareSelectedFiles')}>
+        {stagedPaths.length ? (
+          <>
+            <div className="share-section-heading">
+              <div className="share-selection-heading">
+                <h2>{t('shareSelectedFiles')}</h2>
+                <span className="badge">{stagedPaths.length}{selectedBytes > 0 && ` · ${formatBytes(selectedBytes)}`}</span>
+              </div>
+              <div className="share-row-actions">
+                <button type="button" onClick={addFiles}>{t('addFiles')}</button>
+                <button type="button" onClick={addFolder}>{t('addFolder')}</button>
+                <button type="button" onClick={() => onChangeStagedPaths([])}>{t('clearSelection')}</button>
+              </div>
+            </div>
+            <ul className="share-rows">
+              {stagedPaths.map((filePath, index) => {
+                const { name, parent } = pathParts(filePath);
+                const detail = fileDetails[index];
+                const Icon = detail?.isDirectory ? Folder : File;
+                return (
+                  <li className="share-row" key={filePath}>
+                    <Icon size={18} className="muted" aria-hidden="true" />
+                    <div className="share-row-copy">
+                      <strong title={filePath}>{name}</strong>
+                      <small className="muted" title={parent}>{parent}</small>
+                    </div>
+                    {detail?.sizeBytes != null && <small className="muted">{formatBytes(detail.sizeBytes)}</small>}
+                    <button type="button" aria-label={`${t('remove')} ${name}`}
+                      onClick={() => onChangeStagedPaths((previous) => previous.filter((item) => item !== filePath))}>
+                      <X size={15} aria-hidden="true" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+            <p className="share-drop-hint">{t('dropMoreFiles')}</p>
+          </>
+        ) : (
+          <div className="share-empty-selection">
+            <Upload size={26} aria-hidden="true" />
+            <h2>{t('dropFilesHere')}</h2>
+            <div className="share-row-actions">
+              <button type="button" onClick={addFiles}>{t('addFiles')}</button>
+              <button type="button" onClick={addFolder}>{t('addFolder')}</button>
+            </div>
+          </div>
+        )}
+      </section>
 
-        <div className="share-tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'lan'}
-            className={`seg-btn ${tab === 'lan' ? 'active' : ''}`}
-            onClick={() => setTab('lan')}
-          >
-            <Wifi size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            {t('shareNearbyTab')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'p2p'}
-            className={`seg-btn ${tab === 'p2p' ? 'active' : ''}`}
-            onClick={() => setTab('p2p')}
-          >
-            <Globe size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            {t('shareInternetTab')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'torrent'}
-            className={`seg-btn ${tab === 'torrent' ? 'active' : ''}`}
-            onClick={() => setTab('torrent')}
-          >
-            <Magnet size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            {t('shareTorrentTab')}
-          </button>
+      <section className="bento-card share-panel" aria-label={t('share')}>
+        <div className="share-section-heading">
+          <h2>{t('nearbyDevices')}</h2>
+          {!mobile?.qrUrl && !mobile?.peerName && (
+            <button type="button" className="mobile-share-action" disabled={mobileAction !== null} onClick={connectPhone}>
+              <QrCode size={15} aria-hidden="true" /> {t('connectPhoneQr')}
+            </button>
+          )}
         </div>
-
-        {/* Tab 1: Nearby (LAN) */}
-        {tab === 'lan' && (
-          <div>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginBottom: 14 }}>
-              <input
-                type="checkbox"
-                checked={lan?.receivingEnabled ?? false}
-                onChange={(e) => run(() => api.lanSetReceiving(e.target.checked))}
-              />
-              <span>{t('visibleOnLan')}</span>
-            </label>
-
-            <div className="toolbar">
-              <button onClick={addFiles}>{t('addFiles')}</button>
-              <button onClick={addFolder}>{t('addFolder')}</button>
+        {lan?.discoveryError && <p className="error-text">{lan.discoveryError}</p>}
+        {mobile?.error && <p className="error-text" role="status">{mobile.error}</p>}
+        {mobileQr && (
+          <div className="mobile-share-pairing">
+            <img src={mobileQr} alt={t('connectPhoneQr')} />
+            <div>
+              <p className="muted" role="status">{t('scanPhoneQr')}</p>
+              <button type="button" disabled={mobileAction !== null} onClick={stopPhone}>{t('cancel')}</button>
             </div>
-
-            {stagedPaths.map((path) => (
-              <div className="settings-row toolbar" key={path}>
-                <span className="path" style={{ flex: 1 }}>
-                  {path}
-                </span>
-                <button onClick={() => onChangeStagedPaths((p) => p.filter((x) => x !== path))}>
-                  {t('remove')}
-                </button>
+          </div>
+        )}
+        {!lan?.peers.length && !mobile?.peerName && !mobileQr && <p className="muted">{t('noNearbyDevices')}</p>}
+        <ul className="share-rows">
+          {lan?.peers.map((peer) => (
+            <li className="share-row" key={peer.id}>
+              <span className="share-device-icon"><Monitor size={17} aria-hidden="true" /></span>
+              <div className="share-row-copy">
+                <strong title={peer.name}>{peer.name}</strong>
+                <small className="share-device-status">{peer.os === 'macos' ? 'macOS' : 'Windows'} · LAN</small>
               </div>
-            ))}
+              <button type="button" className="primary" disabled={!stagedPaths.length}
+                onClick={() => run(() => api.lanSendPaths(peer.id, stagedPaths))}>
+                {t('send')}
+              </button>
+            </li>
+          ))}
+          {mobile?.peerName && (
+            <li className="share-row">
+              <span className="share-device-icon"><Smartphone size={17} aria-hidden="true" /></span>
+              <div className="share-row-copy">
+                <strong title={mobile.peerName}>{mobile.peerName}</strong>
+                <small className="share-device-status">{t('phoneConnected')} · LAN</small>
+              </div>
+              <div className="share-row-actions">
+                <button type="button" className="primary" disabled={!stagedPaths.length || mobileAction !== null}
+                  onClick={sendToPhone}>{mobileAction === 'send' ? t('p2pStatusPreparing') : t('send')}</button>
+                <button type="button" disabled={mobileAction !== null} onClick={stopPhone}>{t('disconnectPhone')}</button>
+              </div>
+            </li>
+          )}
+        </ul>
+        <label className="share-local-visibility">
+          <input type="checkbox" checked={lan?.receivingEnabled ?? false}
+            onChange={(event) => run(() => api.lanSetReceiving(event.target.checked))} />
+          {t('visibleOnLan')}
+        </label>
 
-            <div className="toolbar nearby-devices-heading">
-              <h3>{t('nearbyDevices')}</h3>
-              {!mobile?.qrUrl && !mobile?.peerName && (
-                <button
-                  type="button"
-                  className="mobile-share-action"
-                  disabled={mobileAction !== null}
-                  onClick={connectPhone}
-                >
-                  <QrCode size={15} aria-hidden="true" />
-                  {t('connectPhoneQr')}
-                </button>
-              )}
+        <div className="share-internet-group">
+          <div className="share-section-heading">
+            <h2>{t('shareViaInternet')}</h2>
+            <small className="muted">P2P</small>
+          </div>
+          <div className="share-internet-actions">
+            <button type="button" className="primary" disabled={!stagedPaths.length || senderActive}
+              onClick={() => run(() => onStartP2pSend(stagedPaths))}>
+              <Link size={16} aria-hidden="true" /> {t('startSharing')}
+            </button>
+            <button type="button" disabled={!stagedPaths.length || creatingTorrent}
+              onClick={() => stagedPaths.length === 1 ? void handleCreateTorrent(stagedPaths[0]) : setChoosingTorrent((open) => !open)}>
+              <FileDown size={16} aria-hidden="true" /> {creatingTorrent ? t('creatingTorrent') : t('saveTorrent')}
+            </button>
+          </div>
+          {choosingTorrent && stagedPaths.length > 1 && (
+            <div className="share-torrent-picker">
+              <label htmlFor="share-torrent-source">{t('torrentShareHint')}</label>
+              <select id="share-torrent-source" value={stagedPaths.includes(torrentSource) ? torrentSource : stagedPaths[0]}
+                onChange={(event) => setTorrentSource(event.target.value)}>
+                {stagedPaths.map((filePath) => <option value={filePath} key={filePath}>{filePath}</option>)}
+              </select>
+              <button type="button" disabled={creatingTorrent}
+                onClick={() => void handleCreateTorrent(stagedPaths.includes(torrentSource) ? torrentSource : stagedPaths[0])}>
+                {t('createAndSeed')}
+              </button>
             </div>
-            {lan?.discoveryError && <p className="error-text">{lan.discoveryError}</p>}
-            {mobile?.error && <p className="error-text" role="status">{mobile.error}</p>}
-            {mobileQr && (
-              <div className="mobile-share-pairing">
-                <img src={mobileQr} alt={t('connectPhoneQr')} />
-                <div>
-                  <p className="muted" role="status">{t('scanPhoneQr')}</p>
-                  <button type="button" disabled={mobileAction !== null} onClick={stopPhone}>
-                    {t('cancel')}
-                  </button>
-                </div>
-              </div>
-            )}
-            {!lan?.peers.length && !mobile?.peerName && !mobileQr && (
-              <p className="muted">{t('noNearbyDevices')}</p>
-            )}
-            {lan?.peers.map((peer) => (
-              <div className="settings-row toolbar" key={peer.id}>
-                <strong>{peer.name}</strong>
-                <span className="badge">{peer.os === 'macos' ? 'macOS' : 'Windows'}</span>
-                <button
-                  className="primary"
-                  disabled={!stagedPaths.length}
-                  onClick={() => run(() => api.lanSendPaths(peer.id, stagedPaths))}
-                >
-                  {t('send')}
-                </button>
-              </div>
-            ))}
-            {mobile?.peerName && (
-              <div className="settings-row toolbar">
-                <strong className="mobile-share-action">
-                  <Smartphone size={16} aria-hidden="true" />
-                  {mobile.peerName}
-                </strong>
-                <span className="badge" role="status">{t('phoneConnected')}</span>
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={!stagedPaths.length || mobileAction !== null}
-                  onClick={sendToPhone}
-                >
-                  {mobileAction === 'send' ? t('p2pStatusPreparing') : t('send')}
-                </button>
-                <button type="button" disabled={mobileAction !== null} onClick={stopPhone}>
-                  {t('disconnectPhone')}
-                </button>
-              </div>
-            )}
+          )}
+        </div>
+      </section>
 
-            <h3>{t('transfers')}</h3>
-            {!lan?.transfers.length && <p className="muted">{t('empty')}</p>}
-            {lan?.transfers
-              .slice()
-              .reverse()
-              .map((tr) => (
-                <div className="settings-row" key={tr.id}>
-                  <div className="toolbar">
-                    <strong>
-                      {tr.direction === 'outgoing' ? t('toDevice') : t('fromDevice')}{' '}
-                      {tr.peerId === 'mobile'
-                        ? mobile?.peerName ?? t('phone')
-                        : lan.peers.find((p) => p.id === tr.peerId)?.name ?? tr.peerId}
-                    </strong>
-                    <span className="badge">{tr.status}</span>
-                    {!['completed', 'failed', 'cancelled'].includes(tr.status) && (
-                      <button onClick={() => run(() => api.lanCancelTransfer(tr.id))}>
-                        {t('cancel')}
-                      </button>
-                    )}
-                  </div>
-                  <progress max={tr.totalBytes || 1} value={tr.bytesTransferred} />
+      {hasTransfers && (
+        <section className="bento-card share-panel" aria-label={t('transfers')}>
+          <div className="share-section-heading"><h2>{t('transfers')}</h2></div>
+          {transfers.slice().reverse().map((tr) => (
+            <div className="share-transfer-row" key={tr.id}>
+              <div className="share-section-heading">
+                <div className="share-row-copy">
+                  <strong>{tr.currentFile || (tr.direction === 'outgoing' ? t('toDevice') : t('fromDevice'))}</strong>
                   <small className="muted">
-                    {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)}
-                    {tr.error && ` · ${tr.error}`}
+                    {tr.peerId === 'mobile' ? mobile?.peerName ?? t('phone') : lan?.peers.find((peer) => peer.id === tr.peerId)?.name ?? tr.peerId}
+                    {' · '}{lanStatusLabel(tr.status)}
                   </small>
                 </div>
-              ))}
-          </div>
-        )}
-
-        {/* Tab 2: Internet Link (P2P) */}
-        {tab === 'p2p' && (
-          <div>
-            <p className="muted" style={{ marginTop: 0 }}>
-              {t('p2pShareHint')}
-            </p>
-
-            {!senderActive && (
-              <>
-                <div className="toolbar">
-                  <button onClick={addFiles}>{t('addFiles')}</button>
-                  <button onClick={addFolder}>{t('addFolder')}</button>
-                  <button
-                    className="primary"
-                    disabled={stagedPaths.length === 0}
-                    onClick={() => run(() => onStartP2pSend(stagedPaths))}
-                  >
-                    <Radio size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                    {t('startSharing')}
-                  </button>
-                </div>
-
-                {stagedPaths.map((path) => (
-                  <div className="settings-row toolbar" key={path}>
-                    <span className="path" style={{ flex: 1 }}>
-                      {path}
-                    </span>
-                    <button onClick={() => onChangeStagedPaths((p) => p.filter((x) => x !== path))}>
-                      {t('remove')}
-                    </button>
-                  </div>
-                ))}
-              </>
-            )}
-
-            {p2pSender && p2pSender.status !== 'idle' && (
-              <div className="preview-card" style={{ marginTop: 12 }}>
-                <div className="toolbar" style={{ marginBottom: 0 }}>
-                  <strong>{p2pSender.shareName || t('shareInternetTab')}</strong>
-                  <span className={`badge ${p2pSender.status === 'completed' ? 'green-badge' : 'accent'}`}>
-                    {statusLabel(p2pSender.status)}
-                  </span>
-                  {p2pSender.fileCount > 0 && (
-                    <span className="badge">
-                      {p2pSender.fileCount} {p2pSender.fileCount === 1 ? t('file') : t('files')} ·{' '}
-                      {formatBytes(p2pSender.totalBytes)}
-                    </span>
-                  )}
-                </div>
-
-                {p2pSender.shareUrl && senderActive && (
-                  <div className="share-link-box">
-                    <code>{p2pSender.shareUrl}</code>
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => void copyText('p2p-link', p2pSender.shareUrl!)}
-                    >
-                      {copiedKey === 'p2p-link' ? (
-                        <>
-                          <Check size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                          {t('copied')}
-                        </>
-                      ) : (
-                        <>
-                          <Copy size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                          {t('copyLink')}
-                        </>
-                      )}
-                    </button>
-                  </div>
-                )}
-
-                {p2pSender.totalBytes > 0 &&
-                  ['transferring', 'verifying', 'completed'].includes(p2pSender.status) && (
-                    <>
-                      <progress max={p2pSender.totalBytes} value={p2pSender.bytesTransferred} />
-                      <div className="toolbar metrics" style={{ marginBottom: 0 }}>
-                        <span>
-                          {formatBytes(p2pSender.bytesTransferred)} /{' '}
-                          {formatBytes(p2pSender.totalBytes)}
-                        </span>
-                        {p2pSender.speedBytesPerSec != null && (
-                          <span>{formatSpeed(p2pSender.speedBytesPerSec)}</span>
-                        )}
-                        {p2pSender.currentFile && <span>{p2pSender.currentFile}</span>}
-                      </div>
-                    </>
-                  )}
-
-                {senderActive && <div className="banner-info">{t('keepOpenNotice')}</div>}
-
-                {p2pSender.error && <p className="error-text selectable">{p2pSender.error}</p>}
-
-                {senderActive && (
-                  <div className="toolbar" style={{ marginBottom: 0 }}>
-                    <button className="danger" onClick={() => void onCancelP2pSend()}>
-                      {t('stopSharing')}
-                    </button>
-                  </div>
+                <span className="badge green-badge">LAN</span>
+                {!['completed', 'failed', 'cancelled', 'declined'].includes(tr.status) && (
+                  <button type="button" onClick={() => run(() => api.lanCancelTransfer(tr.id))}>{t('cancel')}</button>
                 )}
               </div>
-            )}
-
-            {/* Active P2P Receive Card (if user started receiving via LinkDownloadModal) */}
-            {p2pReceiver && p2pReceiver.status !== 'idle' && (
-              <div className="preview-card" style={{ marginTop: 14 }}>
-                <div className="toolbar" style={{ marginBottom: 0 }}>
-                  <strong>{p2pReceiver.shareName || t('p2pShareDetected')}</strong>
-                  <span className={`badge ${p2pReceiver.status === 'completed' ? 'green-badge' : 'accent'}`}>
-                    {statusLabel(p2pReceiver.status)}
-                  </span>
-                </div>
-                {p2pReceiver.totalBytes > 0 && (
-                  <>
-                    <progress max={p2pReceiver.totalBytes} value={p2pReceiver.bytesTransferred} />
-                    <div className="toolbar metrics" style={{ marginBottom: 0 }}>
-                      <span>
-                        {formatBytes(p2pReceiver.bytesTransferred)} /{' '}
-                        {formatBytes(p2pReceiver.totalBytes)}
-                      </span>
-                      {p2pReceiver.speedBytesPerSec != null && (
-                        <span>{formatSpeed(p2pReceiver.speedBytesPerSec)}</span>
-                      )}
-                    </div>
-                  </>
-                )}
-                {p2pReceiver.error && <p className="error-text selectable">{p2pReceiver.error}</p>}
-                <div className="toolbar" style={{ marginBottom: 0 }}>
-                  {receiverActive && (
-                    <button className="danger" onClick={() => void onCancelP2pReceive()}>
-                      {t('cancel')}
-                    </button>
-                  )}
-                  {p2pReceiver.publishedPath && (
-                    <button onClick={() => run(() => api.revealInExplorer(p2pReceiver.publishedPath!))}>
-                      {t('revealInExplorer')}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Tab 3: Torrent Share */}
-        {tab === 'torrent' && (
-          <div>
-            <p className="muted" style={{ marginTop: 0 }}>
-              {t('torrentShareHint')}
-            </p>
-
-            <div className="toolbar">
-              <button
-                onClick={() =>
-                  run(async () => {
-                    const files = await api.lanPickFiles();
-                    if (files[0]) setTorrentSource(files[0]);
-                  })
-                }
-              >
-                {t('selectSource')}
-              </button>
-              <button
-                onClick={() =>
-                  run(async () => {
-                    const dir = await api.lanPickFolder();
-                    if (dir) setTorrentSource(dir);
-                  })
-                }
-              >
-                {t('selectFolderSource')}
-              </button>
-              <button
-                className="primary"
-                disabled={!torrentSource || creatingTorrent}
-                onClick={() => void handleCreateTorrent()}
-              >
-                {creatingTorrent ? t('creatingTorrent') : t('createAndSeed')}
-              </button>
+              {tr.status === 'transferring' && <progress max={tr.totalBytes || 1} value={tr.bytesTransferred} />}
+              {tr.error && <small className="error-text">{tr.error}</small>}
             </div>
-
-            {torrentSource && (
-              <div className="dest-row" style={{ marginBottom: 12 }}>
-                <FolderOpen size={15} className="muted" />
-                <span className="path" title={torrentSource}>
-                  {torrentSource}
+          ))}
+          {p2pSender && p2pSender.status !== 'idle' && (
+            <div className="share-transfer-row">
+              <div className="toolbar" style={{ marginBottom: 0 }}>
+                <strong>{p2pSender.shareName || t('shareInternetTab')}</strong>
+                <span className={`badge ${p2pSender.status === 'completed' ? 'green-badge' : 'accent'}`}>
+                  {statusLabel(p2pSender.status)}
                 </span>
-              </div>
-            )}
-
-            {creatingTorrent && <progress aria-label={t('creatingTorrent')} />}
-
-            {createdTorrent && (
-              <div className="preview-card">
-                <div className="toolbar" style={{ marginBottom: 0 }}>
-                  <strong>{createdTorrent.name}</strong>
-                  <span className="badge green-badge">{t('seeding')}</span>
+                {p2pSender.fileCount > 0 && (
                   <span className="badge">
-                    {formatBytes(createdTorrent.totalSizeBytes)} · {createdTorrent.fileCount}{' '}
-                    {createdTorrent.fileCount === 1 ? t('file') : t('files')}
+                    {p2pSender.fileCount} {p2pSender.fileCount === 1 ? t('file') : t('files')} ·{' '}
+                    {formatBytes(p2pSender.totalBytes)}
                   </span>
-                </div>
+                )}
+              </div>
 
+              {p2pSender.shareUrl && senderActive && (
                 <div className="share-link-box">
-                  <code>{createdTorrent.magnetUri}</code>
+                  <code>{p2pSender.shareUrl}</code>
                   <button
                     type="button"
                     className="primary"
-                    onClick={() => void copyText('magnet', createdTorrent.magnetUri)}
+                    onClick={() => void copyText('p2p-link', p2pSender.shareUrl!)}
                   >
-                    {copiedKey === 'magnet' ? (
+                    {copiedKey === 'p2p-link' ? (
                       <>
                         <Check size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
                         {t('copied')}
@@ -586,25 +430,131 @@ export function ShareView({
                     ) : (
                       <>
                         <Copy size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                        {t('copyMagnet')}
+                        {t('copyLink')}
                       </>
                     )}
                   </button>
                 </div>
+              )}
 
+              {p2pSender.totalBytes > 0 &&
+                ['transferring', 'verifying', 'completed'].includes(p2pSender.status) && (
+                  <>
+                    <progress max={p2pSender.totalBytes} value={p2pSender.bytesTransferred} />
+                    <div className="toolbar metrics" style={{ marginBottom: 0 }}>
+                      <span>
+                        {formatBytes(p2pSender.bytesTransferred)} /{' '}
+                        {formatBytes(p2pSender.totalBytes)}
+                      </span>
+                      {p2pSender.speedBytesPerSec != null && (
+                        <span>{formatSpeed(p2pSender.speedBytesPerSec)}</span>
+                      )}
+                      {p2pSender.currentFile && <span>{p2pSender.currentFile}</span>}
+                    </div>
+                  </>
+                )}
+
+              {senderActive && <div className="banner-info">{t('keepOpenNotice')}</div>}
+
+              {p2pSender.error && <p className="error-text selectable">{p2pSender.error}</p>}
+
+              {senderActive && (
                 <div className="toolbar" style={{ marginBottom: 0 }}>
-                  <span className="badge">
-                    {t('infoHash')}: {createdTorrent.infoHash}
-                  </span>
-                  <button onClick={() => run(() => api.revealInExplorer(createdTorrent.torrentPath))}>
-                    {t('revealTorrentFile')}
+                  <button className="danger" onClick={() => void onCancelP2pSend()}>
+                    {t('stopSharing')}
                   </button>
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* Active P2P Receive Card (if user started receiving via LinkDownloadModal) */}
+          {p2pReceiver && p2pReceiver.status !== 'idle' && (
+            <div className="share-transfer-row">
+              <div className="toolbar" style={{ marginBottom: 0 }}>
+                <strong>{p2pReceiver.shareName || t('p2pShareDetected')}</strong>
+                <span className={`badge ${p2pReceiver.status === 'completed' ? 'green-badge' : 'accent'}`}>
+                  {statusLabel(p2pReceiver.status)}
+                </span>
               </div>
-            )}
-          </div>
-        )}
-      </section>
+              {p2pReceiver.totalBytes > 0 && (
+                <>
+                  <progress max={p2pReceiver.totalBytes} value={p2pReceiver.bytesTransferred} />
+                  <div className="toolbar metrics" style={{ marginBottom: 0 }}>
+                    <span>
+                      {formatBytes(p2pReceiver.bytesTransferred)} /{' '}
+                      {formatBytes(p2pReceiver.totalBytes)}
+                    </span>
+                    {p2pReceiver.speedBytesPerSec != null && (
+                      <span>{formatSpeed(p2pReceiver.speedBytesPerSec)}</span>
+                    )}
+                  </div>
+                </>
+              )}
+              {p2pReceiver.error && <p className="error-text selectable">{p2pReceiver.error}</p>}
+              <div className="toolbar" style={{ marginBottom: 0 }}>
+                {receiverActive && (
+                  <button className="danger" onClick={() => void onCancelP2pReceive()}>
+                    {t('cancel')}
+                  </button>
+                )}
+                {p2pReceiver.publishedPath && (
+                  <button onClick={() => run(() => api.revealInExplorer(p2pReceiver.publishedPath!))}>
+                    {t('revealInExplorer')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {createdTorrent && (
+            <div className="share-transfer-row">
+              <div className="toolbar" style={{ marginBottom: 0 }}>
+                <strong>{createdTorrent.name}</strong>
+                <span className="badge green-badge">{t('seeding')}</span>
+                <span className="badge">
+                  {formatBytes(createdTorrent.totalSizeBytes)} · {createdTorrent.fileCount}{' '}
+                  {createdTorrent.fileCount === 1 ? t('file') : t('files')}
+                </span>
+              </div>
+
+              <div className="share-link-box">
+                <code>{createdTorrent.magnetUri}</code>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => void copyText('magnet', createdTorrent.magnetUri)}
+                >
+                  {copiedKey === 'magnet' ? (
+                    <>
+                      <Check size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                      {t('copied')}
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                      {t('copyMagnet')}
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <div className="toolbar" style={{ marginBottom: 0 }}>
+                <span className="badge">
+                  {t('infoHash')}: {createdTorrent.infoHash}
+                </span>
+                <button onClick={() => run(() => api.revealInExplorer(createdTorrent.torrentPath))}>
+                  {t('revealTorrentFile')}
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      <details className="share-info">
+        <summary><Shield size={15} aria-hidden="true" /> P2P · {t('shareTrust')}</summary>
+        <p>{t('keepOpenNotice')}</p>
+      </details>
     </main>
   );
 }

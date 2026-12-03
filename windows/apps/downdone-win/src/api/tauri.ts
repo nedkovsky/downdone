@@ -18,6 +18,7 @@ import type {
   EnqueueTorrentRequest,
   LanMobileSnapshot,
   LanSnapshot,
+  ShareFileDetails,
   OAuthPendingResultDto,
   P2pManifest,
   P2pPauseReceiveForResumeParams,
@@ -38,6 +39,7 @@ export const api = {
   lanSetDeviceName: (name: string) => invoke<LanSnapshot>('lan_set_device_name', { name }),
   lanPickFiles: () => invoke<string[]>('lan_pick_files'),
   lanPickFolder: () => invoke<string | null>('lan_pick_folder'),
+  shareFileDetails: (paths: string[]) => invoke<(ShareFileDetails | null)[]>('share_file_details', { paths }),
   lanSendPaths: (peerId: string, paths: string[]) => invoke<string>('lan_send_paths', { peerId, paths }),
   lanCancelTransfer: (transferId: string) => invoke<void>('lan_cancel_transfer', { transferId }),
   lanAcceptIncoming: (requestId: string, destinationDir: string | null = null) =>

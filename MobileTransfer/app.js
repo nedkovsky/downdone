@@ -227,7 +227,7 @@
     if (key === lastDownloadList) return;
     lastDownloadList = key;
     const list = document.createDocumentFragment();
-    for (const download of downloads) {
+    for (const download of [...downloads].reverse()) {
       if (!download || typeof download.id !== 'string' || !pathIdentifier.test(download.id) ||
           typeof download.name !== 'string' || !Number.isSafeInteger(download.size) || download.size < 0) continue;
       const item = document.createElement('li');
@@ -242,7 +242,7 @@
       details.append(name, size);
 
       const link = document.createElement('a');
-      link.className = 'download';
+      link.className = 'button';
       link.href = sessionPath(`download/${download.id}`);
       link.download = download.name;
       link.textContent = t.download;

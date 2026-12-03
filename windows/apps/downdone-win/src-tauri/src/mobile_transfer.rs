@@ -43,9 +43,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const PAGE: &str = include_str!("../../../../../MobileTransfer/index.html");
-const SCRIPT: &str = include_str!("../../../../../MobileTransfer/app.js");
-const STYLE: &str = include_str!("../../../../../MobileTransfer/style.css");
+const PAGE: &[u8] = include_bytes!("../../../../../MobileTransfer/index.html");
+const SCRIPT: &[u8] = include_bytes!("../../../../../MobileTransfer/app.js");
+const STYLE: &[u8] = include_bytes!("../../../../../MobileTransfer/style.css");
+const LOGO: &[u8] = include_bytes!("../../../../../DownDone/Resources/AppLogoUI.png");
 const PAIR_WINDOW: Duration = Duration::from_secs(120);
 const RECONNECT_WINDOW: Duration = Duration::from_secs(90);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -498,8 +499,9 @@ impl Bridge {
             .get(header::ORIGIN)
             .is_some_and(|origin| origin.as_bytes() == self.origin.as_bytes());
         match (&method, parts.as_slice()) {
-            (&Method::GET, ["mobile", "app.js"]) => text(SCRIPT, "text/javascript; charset=utf-8"),
-            (&Method::GET, ["mobile", "style.css"]) => text(STYLE, "text/css; charset=utf-8"),
+            (&Method::GET, ["mobile", "app.js"]) => asset(SCRIPT, "text/javascript; charset=utf-8"),
+            (&Method::GET, ["mobile", "style.css"]) => asset(STYLE, "text/css; charset=utf-8"),
+            (&Method::GET, ["mobile", "logo.png"]) => asset(LOGO, "image/png"),
             (&Method::GET, ["phone"]) => self.page(),
             (&Method::GET, ["m", key]) => {
                 let state = self.state.lock().unwrap();
@@ -539,7 +541,7 @@ impl Bridge {
     }
 
     fn page(&self) -> Response {
-        let mut response = text(PAGE, "text/html; charset=utf-8");
+        let mut response = asset(PAGE, "text/html; charset=utf-8");
         let csp = format!("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' ws://{}; base-uri 'none'; frame-ancestors 'none'; form-action 'none'", self.host);
         response
             .headers_mut()
@@ -637,11 +639,8 @@ fn full(bytes: Bytes) -> Body {
 fn empty(status: StatusCode) -> Response {
     response(status, full(Bytes::new()))
 }
-fn text(contents: &'static str, mime: &'static str) -> Response {
-    let mut response = response(
-        StatusCode::OK,
-        full(Bytes::from_static(contents.as_bytes())),
-    );
+fn asset(contents: &'static [u8], mime: &'static str) -> Response {
+    let mut response = response(StatusCode::OK, full(Bytes::from_static(contents)));
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, mime.parse().unwrap());

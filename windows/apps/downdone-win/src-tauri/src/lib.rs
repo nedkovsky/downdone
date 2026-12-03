@@ -313,6 +313,7 @@ pub fn run() {
             commands::lan_set_browsing,
             commands::lan_set_device_name,
             commands::lan_pick_files,
+            commands::share_file_details,
             commands::lan_pick_folder,
             commands::lan_send_paths,
             commands::lan_cancel_transfer,

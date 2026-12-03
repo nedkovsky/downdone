@@ -369,16 +369,18 @@ export default function App() {
             setIsDragOver(false);
             const dropped = payload.paths ?? [];
             if (dropped.length === 0) return;
+            if (routeNameRef.current === 'share') {
+              setStagedSharePaths((prev) => [...new Set([...prev, ...dropped])]);
+              return;
+            }
             const torrentFile = dropped.find((p) => p.toLowerCase().endsWith('.torrent'));
             if (torrentFile) {
               setModal({ kind: 'torrent', torrentPath: torrentFile });
               return;
             }
-            if (routeNameRef.current === 'home' || routeNameRef.current === 'share') {
+            if (routeNameRef.current === 'home') {
               setStagedSharePaths((prev) => [...new Set([...prev, ...dropped])]);
-              if (routeNameRef.current !== 'share') {
-                setHistory((h) => [...h, { name: 'share' }]);
-              }
+              setHistory((h) => [...h, { name: 'share' }]);
             }
           }
         })
@@ -558,6 +560,8 @@ export default function App() {
     }
   };
 
+  const incoming = lan?.incoming.find((request) => request.offer.os === 'mobile') ?? lan?.incoming[0];
+
   return (
     <div className="app">
       <HeaderBar
@@ -573,6 +577,11 @@ export default function App() {
         onToggleMini={() => void toggleMini()}
         onToggleNoSleep={() => void api.toggleNoSleep().then(setNoSleep).catch(notify)}
       />
+
+      {route.name === 'share' && incoming && (
+        <LanIncomingBanner key={incoming.id} request={incoming} language={settings.language}
+          inline defaultDirectory={settings.defaultDownloadDir} onError={notify} />
+      )}
 
       {route.name === 'home' && (
         <BentoHomeView
@@ -645,6 +654,8 @@ export default function App() {
           lan={lan}
           language={settings.language}
           stagedPaths={stagedSharePaths}
+          isDragOver={isDragOver}
+          phoneRequestPending={incoming?.offer.os === 'mobile'}
           onChangeStagedPaths={setStagedSharePaths}
           p2pSender={p2pSenderSnap}
           p2pReceiver={p2pReceiverSnap}
@@ -685,9 +696,10 @@ export default function App() {
         />
       )}
 
-      {lan?.incoming[0] && (
+      {route.name !== 'share' && incoming && (
         <LanIncomingBanner
-          request={lan.incoming[0]}
+          key={incoming.id}
+          request={incoming}
           language={settings.language}
           onError={notify}
         />

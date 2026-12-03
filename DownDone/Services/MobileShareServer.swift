@@ -317,11 +317,12 @@ final class MobileShareServer {
         let parts = request.path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         if request.method == "GET" {
             let asset: (String, String)? = switch request.path {
-            case "/phone": client?.address == address ? ("index.html", "text/html; charset=utf-8") : nil
-            case "/mobile/app.js": ("app.js", "text/javascript; charset=utf-8")
-            case "/mobile/style.css": ("style.css", "text/css; charset=utf-8")
+            case "/phone": client?.address == address ? ("MobileTransfer/index.html", "text/html; charset=utf-8") : nil
+            case "/mobile/app.js": ("MobileTransfer/app.js", "text/javascript; charset=utf-8")
+            case "/mobile/style.css": ("MobileTransfer/style.css", "text/css; charset=utf-8")
+            case "/mobile/logo.png": ("AppLogoUI.png", "image/png")
             default: parts.count == 2 && parts[0] == "m" && String(parts[1]) == pairingToken
-                ? ("index.html", "text/html; charset=utf-8") : nil
+                ? ("MobileTransfer/index.html", "text/html; charset=utf-8") : nil
             }
             if let asset {
                 try await serveAsset(asset, host: host, on: socket)
@@ -432,7 +433,7 @@ final class MobileShareServer {
     }
 
     private func serveAsset(_ asset: (String, String), host: String, on socket: MobileHTTPSocket) async throws {
-        guard let directory = Bundle.main.resourceURL?.appendingPathComponent("MobileTransfer", isDirectory: true),
+        guard let directory = Bundle.main.resourceURL,
               let data = try? Data(contentsOf: directory.appendingPathComponent(asset.0)) else {
             throw MobileHTTPError(500)
         }

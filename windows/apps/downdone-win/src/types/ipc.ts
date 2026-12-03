@@ -232,6 +232,11 @@ export interface LanSnapshot {
   transfers: LanTransferInfo[];
 }
 
+export interface ShareFileDetails {
+  isDirectory: boolean;
+  sizeBytes: number | null;
+}
+
 export interface LanMobileSnapshot {
   qrUrl: string | null;
   peerName: string | null;

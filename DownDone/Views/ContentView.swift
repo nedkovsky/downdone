@@ -6,6 +6,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var lanShareManager: LANShareManager
     @EnvironmentObject private var updater: AppUpdater
     @EnvironmentObject private var localization: LocalizationManager
 
@@ -28,9 +29,14 @@ struct ContentView: View {
         BentoPalette(colorScheme: colorScheme)
     }
 
+    private var hasPhoneRequest: Bool {
+        lanShareManager.incoming?.offer.os == "mobile"
+    }
+
     var body: some View {
         GeometryReader { geo in
             let isMini = geo.size.width < Self.miniThresholdWidth
+            let dimWorkspace = hasPhoneRequest && !appModel.showingLinkSheet
 
             VStack(spacing: 0) {
                 headerBar(isMini: isMini)
@@ -38,6 +44,7 @@ struct ContentView: View {
 
                 if !appModel.showingLinkSheet {
                     LANIncomingBannerHost()
+                        .zIndex(2)
                 }
 
                 Group {
@@ -48,6 +55,7 @@ struct ContentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(dimWorkspace ? (appModel.activeRoute == .share ? 0.82 : 0.45) : 1)
             }
             .id(localization.effectiveLanguageCode)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -181,6 +189,7 @@ struct ContentView: View {
         .sheet(isPresented: $appModel.showingLinkSheet) {
             VStack(spacing: 0) {
                 LANIncomingBannerHost()
+                    .zIndex(1)
                 LinkDownloadSheet(
                     registry: appModel.registry,
                     initialURLString: appModel.linkSheetSeedText,
@@ -191,6 +200,7 @@ struct ContentView: View {
                 .environmentObject(downloads)
                 .environmentObject(localization)
                 .environment(\.locale, localization.locale)
+                .opacity(hasPhoneRequest ? 0.45 : 1)
             }
         }
     }
@@ -418,10 +428,11 @@ private struct LANIncomingBannerHost: View {
 
                 if !waiting.isEmpty {
                     waitingStrip(waiting)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .opacity(lanShareManager.incoming?.offer.os == "mobile" ? 0.45 : 1)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
         }
     }
 
@@ -468,90 +479,94 @@ private struct LANIncomingBanner: View {
     @State private var destination = LinkDownloadViewModel.defaultDestination
     @State private var showingFolderPicker = false
 
+    private var isPhone: Bool { request.offer.os == "mobile" }
+
     var body: some View {
-        let icon = switch request.offer.os {
-        case "mobile": "iphone"
-        case "macos": "laptopcomputer"
-        default: "desktopcomputer"
-        }
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: icon)
-                    .font(.title2)
-                    .foregroundStyle(.green)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(L10n.f("Accept files from %@?", request.offer.senderName))
-                        .font(.headline)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(request.offer.shareName)
-                        .font(.callout)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    HStack(spacing: 5) {
-                        Text(L10n.plural("%lld files", count: request.offer.fileCount, defaultOne: "%lld file", defaultOther: "%lld files"))
-                        Text("·")
-                        Text(FileSizeFormatter.string(for: Int64(clamping: request.offer.totalBytes)))
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 0)
-                P2PRouteBadge(route: .lan)
-            }
-
-            if !request.offer.preview.isEmpty {
-                ScrollView {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let seconds = max(0, Int(ceil(request.expiresAt.timeIntervalSince(context.date))))
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: isPhone ? "iphone" : "desktopcomputer")
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(request.offer.preview.enumerated()), id: \.offset) { _, path in
-                            Text(path)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                        Text(L10n.f("Accept files from %@?", request.offer.senderName))
+                            .font(.callout.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        HStack(spacing: 5) {
+                            Text(L10n.plural("%lld files", count: request.offer.fileCount, defaultOne: "%lld file", defaultOther: "%lld files"))
+                            Text("·")
+                            Text(FileSizeFormatter.string(for: Int64(clamping: request.offer.totalBytes)))
                         }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                .frame(height: min(3, CGFloat(request.offer.preview.count)) * 15)
-            }
-
-            HStack(spacing: 8) {
-                Label(destination.path, systemImage: "folder")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(destination.path)
-                Spacer(minLength: 0)
-                Button(L10n.t("Choose Download Folder")) { showingFolderPicker = true }
-            }
-
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let seconds = max(0, Int(ceil(request.expiresAt.timeIntervalSince(context.date))))
-                HStack(spacing: 8) {
+                    P2PRouteBadge(route: .lan)
+                    Spacer(minLength: 4)
                     Text(L10n.f("Request expires in %lld s", seconds))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
-                    Spacer(minLength: 0)
-                    Button(L10n.t("Decline"), action: onDecline)
-                    Button(L10n.t("Accept")) { onAccept(destination) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(seconds == 0)
+                        .multilineTextAlignment(.trailing)
+                }
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        fileDestination
+                        Spacer(minLength: 6)
+                        decisionButtons(seconds: seconds)
+                    }
+                    VStack(alignment: .trailing, spacing: 8) {
+                        fileDestination
+                        decisionButtons(seconds: seconds)
+                    }
                 }
             }
-        }
-        .controlSize(.small)
-        .cardStyle()
-        .fileImporter(isPresented: $showingFolderPicker, allowedContentTypes: [.folder]) { result in
-            if case let .success(folder) = result {
-                destination = folder
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.green.opacity(0.08))
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(.green.opacity(0.45)).frame(height: 1).allowsHitTesting(false)
             }
         }
+        .fileImporter(isPresented: $showingFolderPicker, allowedContentTypes: [.folder]) { result in
+            if case let .success(folder) = result { destination = folder }
+        }
+    }
+
+    private var fileDestination: some View {
+        HStack(spacing: 6) {
+            Text(request.offer.shareName)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(request.offer.shareName)
+                .layoutPriority(1)
+            Image(systemName: "arrow.right").accessibilityHidden(true)
+            Label(destination.path, systemImage: "folder")
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(destination.path)
+            Button {
+                showingFolderPicker = true
+            } label: {
+                Image(systemName: "folder.badge.gearshape")
+            }
+            .buttonStyle(.borderless)
+            .help(L10n.t("Choose Download Folder"))
+            .accessibilityLabel(L10n.t("Choose Download Folder"))
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    private func decisionButtons(seconds: Int) -> some View {
+        HStack(spacing: 7) {
+            Button(L10n.t("Decline"), action: onDecline).buttonStyle(.bordered)
+            Button(L10n.t("Accept")) { onAccept(destination) }
+                .buttonStyle(.borderedProminent)
+                .disabled(seconds == 0)
+        }
+        .fixedSize()
     }
 }
 

@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// единый поток прямой передачи — одноразовая E2E-ссылка (P2P) и/или сохранение `.torrent`-файла
 /// с локальной раздачей через `aria2c` (работает без сайта и с любым торрент-клиентом).
 struct ShareView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var shareManager: P2PShareSessionManager
     @EnvironmentObject private var torrentShareManager: TorrentShareSessionManager
@@ -19,6 +20,9 @@ struct ShareView: View {
     @State private var localError: String?
     @State private var copiedSessionID: UUID?
     @State private var copiedMagnetSessionID: UUID?
+    @State private var showShareInfo = false
+
+    private var palette: BentoPalette { BentoPalette(colorScheme: colorScheme) }
 
     private struct SelectedShareEntry: Identifiable, Equatable {
         let id = UUID()
@@ -33,6 +37,7 @@ struct ShareView: View {
             ScrollView {
                 shareContent
             }
+            .background(colorScheme == .dark ? Color(white: 0.105) : palette.canvas)
             .onChange(of: lanOutgoing.map(\.id)) { previous, current in
                 guard let firstNewTransfer = current.first(where: { !previous.contains($0) }) else { return }
                 scroll.scrollTo(firstNewTransfer, anchor: .top)
@@ -47,12 +52,8 @@ struct ShareView: View {
     }
 
     private var shareContent: some View {
-        VStack(alignment: .leading, spacing: isCompact ? 16 : 22) {
+        VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
             dropZoneCard
-
-            if !selectedItems.isEmpty {
-                selectedItemsCard
-            }
 
             nearbyDevicesCard
 
@@ -84,7 +85,7 @@ struct ShareView: View {
                 sessionsSection
             }
 
-            headerBanner
+            shareFooter
         }
         .frame(maxWidth: 900, alignment: .leading)
         .padding(isCompact ? 16 : 24)
@@ -95,266 +96,267 @@ struct ShareView: View {
         localError ?? shareManager.lastError ?? torrentShareManager.lastError
     }
 
-    // MARK: - Header notice
-
-    private var headerBanner: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 24))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 30)
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(L10n.t("Secure Direct P2P Transfer"))
-                        .font(.headline)
-                    Text(L10n.t("Files are transferred directly between two computers via P2P — without uploading to a server or intermediaries. The link is only used to connect the two computers: once connected, data flows directly with end-to-end encryption and full anonymity."))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-
-            BentoFlowLayout(spacing: 6) {
-                shareTrustBadge(L10n.t("Direct PC ↔ PC"), systemImage: "arrow.left.arrow.right")
-                shareTrustBadge(L10n.t("No server uploads"), systemImage: "icloud.slash")
-                shareTrustBadge(L10n.t("Anonymous · E2E"), systemImage: "lock.fill")
-            }
-            .padding(.leading, 42)
-
-            Text(L10n.t("Keep DownDone open while the recipient downloads. You can also save a .torrent file — it works without a website and is compatible with any torrent client."))
+    private var shareFooter: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "lock.shield").foregroundStyle(Color.accentColor)
+            Text(L10n.t("Direct P2P") + " · " + L10n.t("No server uploads"))
                 .font(.caption)
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 42)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                showShareInfo.toggle()
+            } label: {
+                Image(systemName: "info.circle")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(L10n.t("Secure Direct P2P Transfer"))
+            .popover(isPresented: $showShareInfo) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L10n.t("Secure Direct P2P Transfer")).font(.headline)
+                    Text(L10n.t("Keep DownDone open while the recipient downloads. You can also save a .torrent file — it works without a website and is compatible with any torrent client."))
+                    Text(L10n.t("Phone transfers use unencrypted HTTP on this network."))
+                }
+                .font(.callout)
+                .frame(width: 280, alignment: .leading)
+                .padding()
+            }
         }
+        .padding(.horizontal, 4)
+    }
+
+    private var dropZoneCard: some View {
+        Group {
+            if selectedItems.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "square.and.arrow.up.on.square")
+                        .font(.system(size: 27))
+                        .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
+                    Text(L10n.t("Drag files or folders here"))
+                        .font(.headline)
+                    Button {
+                        chooseFilesOrFolders()
+                    } label: {
+                        Label(L10n.t("Choose Files or Folders…"), systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+            } else {
+                selectedFiles
+            }
+        }
+        .padding(16)
+        .background(isDropTargeted ? Color.accentColor.opacity(0.10) : palette.card.opacity(0.56),
+                    in: RoundedRectangle(cornerRadius: BentoPalette.cardRadius))
+        .overlay {
+            RoundedRectangle(cornerRadius: BentoPalette.cardRadius)
+                .strokeBorder(isDropTargeted ? Color.accentColor : palette.line,
+                              style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1.5, dash: [5, 4]))
+                .allowsHitTesting(false)
+        }
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
+    }
+
+    private var selectedFiles: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    selectionHeading
+                    Spacer(minLength: 10)
+                    selectionActions
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    selectionHeading
+                    selectionActions
+                }
+            }
+            ForEach(selectedItems) { entry in
+                HStack(spacing: 10) {
+                    Image(systemName: entry.isDirectory ? "folder" : "doc")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.name).font(.callout.weight(.medium))
+                        Text(entry.url.deletingLastPathComponent().path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    Spacer(minLength: 6)
+                    if let size = entry.sizeBytes {
+                        Text(FileSizeFormatter.string(for: size))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Button {
+                        selectedItems.removeAll { $0.id == entry.id }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("Remove from list"))
+                    .accessibilityLabel(L10n.t("Remove from list"))
+                }
+                .padding(12)
+                .background(palette.soft.opacity(0.65), in: RoundedRectangle(cornerRadius: 9))
+            }
+            Text(L10n.t("Drop more files here"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var selectionHeading: some View {
+        HStack(spacing: 8) {
+            Text(L10n.t("Selected to Share")).font(.headline)
+            Text(selectedSummaryText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(palette.soft, in: Capsule())
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var selectionActions: some View {
+        HStack(spacing: 8) {
+            Button {
+                chooseFilesOrFolders()
+            } label: {
+                Label(L10n.t("Add"), systemImage: "plus")
+            }
+            .buttonStyle(.bordered)
+            Button(L10n.t("Clear")) { selectedItems.removeAll() }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+        }
+        .fixedSize()
+    }
+
+    private var nearbyDevicesCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(L10n.t("Nearby Devices")).font(.headline)
+                Spacer()
+                if lanShareManager.mobile.peerName == nil && !lanShareManager.mobile.pairing {
+                    Button {
+                        lanShareManager.startMobileSharing()
+                    } label: {
+                        Label(L10n.t("Connect phone (QR)"), systemImage: "qrcode")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            if let error = lanShareManager.discoveryError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            } else if lanShareManager.peers.isEmpty && lanShareManager.mobile.peerName == nil && !lanShareManager.mobile.pairing {
+                Text(L10n.t("No nearby devices found."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(lanShareManager.peers) { peer in
+                deviceRow(peer.name, detail: peer.os == "macos" ? "macOS · LAN" : "Windows · LAN",
+                          icon: "desktopcomputer") {
+                    Button(L10n.t("Send")) { lanShareManager.send(selectedItems.map(\.url), to: peer) }
+                        .buttonStyle(.borderedProminent)
+                        .help(L10n.f("Send to %@", peer.name))
+                        .disabled(selectedItems.isEmpty)
+                }
+            }
+            mobileSharingControls
+            Divider()
+            internetActions
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background(cardBackground)
         .overlay(cardBorder)
     }
 
-    private func shareTrustBadge(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.primary.opacity(0.85))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(Color.primary.opacity(0.06))
-            )
-    }
-
-    // MARK: - Drop zone
-
-    private var dropZoneCard: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "square.and.arrow.up.on.square")
-                .font(.system(size: 32))
-                .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
-
-            Text(L10n.t("Drag files or folders here"))
-                .font(.body.weight(.medium))
-
-            Text(L10n.t("Any files and nested folders are supported with no size limit"))
-                .font(.caption)
+    private func deviceRow<Actions: View>(
+        _ name: String, detail: String, icon: String, @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
                 .foregroundStyle(.secondary)
-
-            Button {
-                chooseFilesOrFolders()
-            } label: {
-                Label(L10n.t("Choose Files or Folders…"), systemImage: "folder.badge.plus")
+                .frame(width: 32, height: 32)
+                .background(palette.soft, in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.callout.weight(.medium)).lineLimit(1).help(name)
+                HStack(spacing: 5) {
+                    Circle().fill(palette.green).frame(width: 5, height: 5).accessibilityHidden(true)
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
+            Spacer(minLength: 4)
+            HStack(spacing: 6, content: actions)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 26)
-        .padding(.horizontal, 20)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(isDropTargeted ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(
-                    isDropTargeted ? Color.accentColor : Color.primary.opacity(0.14),
-                    style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: [6, 4])
-                )
-        )
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handleDrop(providers)
-        }
+        .padding(10)
+        .background(palette.soft.opacity(0.65), in: RoundedRectangle(cornerRadius: 9))
     }
 
-    // MARK: - Selected items & Create action
-
-    private var selectedItemsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(L10n.t("Selected to Share"))
-                    .font(.headline)
-                Spacer()
-                Text(selectedSummaryText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Button(L10n.t("Clear")) {
-                    selectedItems.removeAll()
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                .foregroundStyle(.secondary)
-            }
-
-            VStack(spacing: 0) {
-                ForEach(Array(selectedItems.enumerated()), id: \.element.id) { index, entry in
-                    if index > 0 {
-                        Divider().padding(.leading, 36)
-                    }
-                    HStack(spacing: 10) {
-                        Image(nsImage: FileIconProvider.icon(forName: entry.name, isDirectory: entry.isDirectory))
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 22, height: 22)
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(entry.name)
-                                .font(.callout)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text(entry.url.deletingLastPathComponent().path)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        if let size = entry.sizeBytes {
-                            Text(FileSizeFormatter.string(for: size))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        } else if entry.isDirectory {
-                            Text(L10n.t("Folder"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Button {
-                            selectedItems.removeAll { $0.id == entry.id }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.t("Remove from list"))
-                    }
-                    .padding(.vertical, 6)
-                }
-            }
-
-            HStack(spacing: 10) {
-                Spacer()
-                Button {
-                    createTorrentShare(from: selectedItems.map(\.url), suggestedName: suggestedTorrentDisplayName, clearSelection: true)
-                } label: {
-                    if torrentShareManager.isCreating {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(L10n.t("Creating .torrent…"))
-                        }
-                    } else {
-                        Label(L10n.t("Save .torrent…"), systemImage: "arrow.up.doc")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(selectedItems.isEmpty || torrentShareManager.isCreating)
-
-                Button {
-                    createShareLink()
-                } label: {
-                    if shareManager.isCreating {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(L10n.t("Creating link…"))
-                        }
-                    } else {
-                        Label(L10n.t("Create Link"), systemImage: "link.badge.plus")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedItems.isEmpty || shareManager.isCreating)
-            }
-        }
-        .padding(14)
-        .background(cardBackground)
-        .overlay(cardBorder)
-    }
-
-    private var nearbyDevicesCard: some View {
+    private var internetActions: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(L10n.t("Nearby Devices"), systemImage: "network")
-                .font(.headline)
-
-            if let error = lanShareManager.discoveryError {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if lanShareManager.peers.isEmpty && lanShareManager.mobile.peerName == nil {
-                Text(L10n.t("No nearby devices found."))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            HStack {
+                Text(L10n.t("Share via Internet")).font(.headline)
+                Spacer()
+                Text(L10n.t("Direct P2P")).font(.caption).foregroundStyle(.secondary)
             }
-
-            if (!lanShareManager.peers.isEmpty || lanShareManager.mobile.peerName != nil), selectedItems.isEmpty {
-                Text(L10n.t("Select files or folders to share"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { createLinkButton; saveTorrentButton }
+                VStack(spacing: 8) { createLinkButton; saveTorrentButton }
             }
-
-            if !lanShareManager.peers.isEmpty {
-                BentoFlowLayout(spacing: 8) {
-                    ForEach(lanShareManager.peers) { peer in
-                        Button {
-                            lanShareManager.send(selectedItems.map(\.url), to: peer)
-                        } label: {
-                            Label(peer.name, systemImage: peer.os == "macos" ? "laptopcomputer" : "desktopcomputer")
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.bordered)
-                        .help(L10n.f("Send to %@", peer.name))
-                        .accessibilityLabel(L10n.f("Send to %@", peer.name))
-                        .disabled(selectedItems.isEmpty)
-                    }
-                }
-            }
-
-            mobileSharingControls
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(cardBackground)
-        .overlay(cardBorder)
+    }
+
+    private var createLinkButton: some View {
+        Button(action: createShareLink) {
+            Label(shareManager.isCreating ? L10n.t("Creating link…") : L10n.t("Create Link"),
+                  systemImage: "link")
+                .fixedSize()
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .disabled(selectedItems.isEmpty || shareManager.isCreating)
+    }
+
+    private var saveTorrentButton: some View {
+        Button {
+            createTorrentShare(from: selectedItems.map(\.url), suggestedName: suggestedTorrentDisplayName, clearSelection: true)
+        } label: {
+            Label(torrentShareManager.isCreating ? L10n.t("Creating .torrent…") : L10n.t("Save .torrent…"),
+                  systemImage: "arrow.down.doc")
+                .fixedSize()
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+        .disabled(selectedItems.isEmpty || torrentShareManager.isCreating)
     }
 
     @ViewBuilder
     private var mobileSharingControls: some View {
         let mobile = lanShareManager.mobile
         if let name = mobile.peerName {
-            HStack(spacing: 8) {
-                Label(name, systemImage: "iphone")
-                    .lineLimit(1)
-                Spacer(minLength: 4)
+            deviceRow(name, detail: "LAN", icon: "iphone") {
                 if mobile.preparing { ProgressView().controlSize(.small) }
                 Button(L10n.t("Send")) { lanShareManager.sendToMobile(selectedItems.map(\.url)) }
+                    .buttonStyle(.borderedProminent)
                     .disabled(selectedItems.isEmpty || mobile.preparing)
                 Button(L10n.t("Disconnect")) { lanShareManager.stopMobileSharing() }
+                    .buttonStyle(.bordered)
             }
         } else if mobile.pairing {
             VStack(alignment: .leading, spacing: 8) {
@@ -378,13 +380,6 @@ struct ShareView: View {
                 Button(L10n.t("Cancel")) { lanShareManager.stopMobileSharing() }
             }
             .font(.callout)
-        } else {
-            Button {
-                lanShareManager.startMobileSharing()
-            } label: {
-                Label(L10n.t("Connect phone (QR)"), systemImage: "qrcode")
-            }
-            .buttonStyle(.bordered)
         }
 
         if let error = mobile.error {
@@ -413,7 +408,7 @@ struct ShareView: View {
             + lanOutgoing.filter(\.isActiveLANShare).count
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Label(L10n.t("Shares"), systemImage: "arrow.up.circle")
+                Text(L10n.t("Transfers"))
                     .font(.headline)
                 Spacer()
                 if totalActive > 0 {
@@ -479,6 +474,9 @@ struct ShareView: View {
                 }
             }
         }
+        .padding(16)
+        .background(cardBackground)
+        .overlay(cardBorder)
     }
 
     // MARK: - Helpers
@@ -492,12 +490,12 @@ struct ShareView: View {
 
     private var cardBackground: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor))
+            .fill(colorScheme == .dark ? Color(white: 0.135) : palette.card)
     }
 
     private var cardBorder: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.08))
+            .strokeBorder(palette.line)
     }
 
     private var selectedSummaryText: String {
@@ -565,13 +563,15 @@ struct ShareView: View {
     }
 
     private func createShareLink() {
-        let urls = selectedItems.map(\.url)
+        let submitted = selectedItems
+        let urls = submitted.map(\.url)
         guard !urls.isEmpty else { return }
         localError = nil
         Task {
             do {
                 let item = try await shareManager.createShare(from: urls)
-                selectedItems.removeAll()
+                let submittedIDs = Set(submitted.map(\.id))
+                selectedItems.removeAll { submittedIDs.contains($0.id) }
                 copyLink(for: item)
             } catch {
                 localError = error.localizedDescription
@@ -601,6 +601,7 @@ struct ShareView: View {
 
     private func createTorrentShare(from urls: [URL], suggestedName: String, clearSelection: Bool) {
         guard !urls.isEmpty else { return }
+        let submittedIDs = Set(clearSelection ? selectedItems.map(\.id) : [])
         localError = nil
         // Сначала спрашиваем пользователя, куда сохранить .torrent.
         // Если нажата «Отмена», файл не создаётся и раздача не запускается.
@@ -614,9 +615,7 @@ struct ShareView: View {
                     autoStopAfterOneCopy: true,
                     saveTorrentTo: destinationURL
                 )
-                if clearSelection {
-                    selectedItems.removeAll()
-                }
+                selectedItems.removeAll { submittedIDs.contains($0.id) }
             } catch {
                 localError = error.localizedDescription
             }

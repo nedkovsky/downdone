@@ -61,6 +61,14 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
         .to_str()
         .unwrap()
         .contains("base-uri 'none'"));
+    let logo = client
+        .get(format!("{origin}/mobile/logo.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logo.status(), 200);
+    assert_eq!(logo.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(logo.bytes().await.unwrap().as_ref(), LOGO);
 
     let phone = serde_json::json!({ "name": "iPhone · Safari" });
     assert_eq!(

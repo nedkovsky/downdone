@@ -868,6 +868,26 @@ pub async fn lan_mobile_send(state: Shared<'_>, paths: Vec<String>) -> Result<()
         .await.map_err(|e| err("lan", e))
 }
 #[tauri::command]
+pub async fn share_file_details(paths: Vec<String>) -> Result<Vec<Option<ShareFileDetails>>, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        paths.iter().map(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            Some(ShareFileDetails {
+                is_directory: metadata.is_dir(),
+                size_bytes: metadata.is_file().then(|| metadata.len()),
+            })
+        }).collect()
+    }).await.map_err(|error| err("lan", error))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareFileDetails {
+    is_directory: bool,
+    size_bytes: Option<u64>,
+}
+
+#[tauri::command]
 pub async fn lan_pick_files(app: AppHandle) -> Result<Vec<String>, CommandError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_files(move |paths| {

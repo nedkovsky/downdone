@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <meta name="referrer" content="strict-origin">
   <title>DownDone · Local transfer</title>
@@ -12,19 +12,25 @@
 </head>
 <body>
   <main class="page">
-    <header class="page-header">
-      <p class="brand">DownDone</p>
-      <h1 data-text="title">Local transfer</h1>
-      <div class="connection">
-        <p id="connection-status" class="connection-status" role="status" data-state="connecting">Connecting to your computer…</p>
-        <button id="disconnect" class="quiet" type="button" hidden data-text="disconnect">Disconnect</button>
-      </div>
+    <header class="site-header">
+      <span class="brand"><img src="/mobile/logo.png" width="30" height="30" alt="">DownDone</span>
+      <button id="disconnect" class="quiet" type="button" hidden data-text="disconnect">Disconnect</button>
     </header>
+    <section class="card intro" aria-labelledby="transfer-title">
+      <h1 id="transfer-title" data-text="title">Local transfer</h1>
+      <p id="connection-status" class="connection-status" role="status" data-state="connecting">Connecting to your computer…</p>
+    </section>
+
+    <section class="card" aria-labelledby="receive-heading">
+      <h2 id="receive-heading" data-text="receiveHeading">From your computer</h2>
+      <p id="empty-downloads" role="status" data-text="noDownloads">Files sent from DownDone will appear here.</p>
+      <ul id="downloads" class="downloads" aria-labelledby="receive-heading"></ul>
+    </section>
 
     <section class="card" aria-labelledby="send-heading">
       <h2 id="send-heading" data-text="sendHeading">Send to computer</h2>
       <p data-text="sendHint">Choose photos or files, then accept them in DownDone on your computer.</p>
-      <label class="file-picker">
+      <label class="button file-picker">
         <input id="files" type="file" multiple disabled>
         <span data-text="chooseFiles">Choose files</span>
       </label>
@@ -35,12 +41,6 @@
         <button id="cancel" class="quiet" type="button" data-text="cancel">Cancel sending</button>
       </div>
       <p id="upload-result" class="upload-result" role="status"></p>
-    </section>
-
-    <section class="card" aria-labelledby="receive-heading">
-      <h2 id="receive-heading" data-text="receiveHeading">From your computer</h2>
-      <p id="empty-downloads" role="status" data-text="noDownloads">Files sent from DownDone will appear here.</p>
-      <ul id="downloads" class="downloads" aria-labelledby="receive-heading"></ul>
     </section>
 
     <noscript>

@@ -2,6 +2,324 @@
   "sourceLanguage": "en",
   "version": "1.0",
   "strings": {
+    "Drop more files here": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drop more files here"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перетащите сюда ещё файлы"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将更多文件拖到这里"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將更多檔案拖到這裡"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arrastra más archivos aquí"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weitere Dateien hierher ziehen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Déposez d’autres fichiers ici"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "さらにファイルをここにドラッグ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "여기에 파일 더 끌어놓기"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arraste mais arquivos para cá"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trascina altri file qui"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buraya daha fazla dosya sürükleyin"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Przeciągnij tutaj więcej plików"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перетягніть сюди ще файли"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sleep meer bestanden hierheen"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seret lebih banyak berkas ke sini"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kéo thêm tệp vào đây"
+          }
+        }
+      }
+    },
+    "Share via Internet": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share via Internet"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Поделиться через интернет"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过互联网分享"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "透過網際網路分享"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compartir por Internet"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Über das Internet teilen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partager via Internet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インターネットで共有"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "인터넷으로 공유"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compartilhar pela internet"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Condividi via Internet"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "İnternet üzerinden paylaş"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Udostępnij przez internet"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Поділитися через інтернет"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delen via internet"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bagikan lewat internet"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chia sẻ qua Internet"
+          }
+        }
+      }
+    },
+    "Transfers": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfers"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Передачи"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "传输"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "傳輸"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transferencias"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Übertragungen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transferts"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "転送"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전송"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transferências"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trasferimenti"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aktarımlar"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfery"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Передачі"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overdrachten"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfer"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Truyền tệp"
+          }
+        }
+      }
+    },
     "Connect phone (QR)": {
       "localizations": {
         "en": {
@@ -8140,112 +8458,6 @@
         }
       }
     },
-    "Anonymous · E2E": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anonymous · E2E"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Анонимно · E2E"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "匿名 · 端到端加密"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "匿名 · E2E 端對端加密"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anónimo · E2E"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anonym · E2E"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anonyme · E2E"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "匿名 · E2E"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "익명 · E2E"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anônimo · E2E"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anonimo · E2E"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anonim · Uçtan Uca (E2E)"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anonimowo · E2E"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Анонімно · E2E"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anoniem · E2E"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anonim · E2E"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ẩn danh · E2E"
-          }
-        }
-      }
-    },
     "Another receiver is already connected to this link.": {
       "localizations": {
         "en": {
@@ -8348,112 +8560,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Một người nhận khác đã kết nối với liên kết này."
-          }
-        }
-      }
-    },
-    "Any files and nested folders are supported with no size limit": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Any files and nested folders are supported with no size limit"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Поддерживаются любые файлы и вложенные папки без ограничения размера"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "支持任何文件和嵌套文件夹，无大小限制"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "支援任意檔案與巢狀資料夾，無大小限制"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Se admiten archivos y carpetas anidadas sin límite de tamaño"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Alle Dateien und untergeordneten Ordner werden ohne Größenbeschränkung unterstützt"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tous les fichiers et dossiers imbriqués sont pris en charge sans limite de taille"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "サイズ制限なしであらゆるファイルやネストされたフォルダに対応しています"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "크기 제한 없이 모든 파일 및 하위 폴더 지원"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Quaisquer arquivos e pastas aninhadas são suportados sem limite de tamanho"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sono supportati file e cartelle annidate di qualsiasi dimensione senza limiti"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Boyut sınırı olmaksızın tüm dosyalar ve iç içe klasörler desteklenir"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Obsługiwane są wszelkie pliki i zagnieżdżone foldery bez limitu rozmiaru"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Підтримуються будь-які файли та вкладені папки без обмеження розміру"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Alle bestanden en geneste mappen worden ondersteund zonder groottebeperking"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Semua file dan folder bersarang didukung tanpa batas ukuran"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hỗ trợ mọi tệp và thư mục lồng nhau không giới hạn kích thước"
           }
         }
       }
@@ -30400,112 +30506,6 @@
         }
       }
     },
-    "Direct PC ↔ PC": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Direct PC ↔ PC"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Напрямую ПК ↔ ПК"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "直接 PC ↔ PC"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "電腦 ↔ 電腦直接傳輸"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Directo PC ↔ PC"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Direkt PC ↔ PC"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "PC ↔ PC direct"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ダイレクト PC ↔ PC"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "직접 PC ↔ PC"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "PC ↔ PC Direto"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Diretto PC ↔ PC"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Doğrudan PC ↔ PC"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bezpośrednio PC ↔ PC"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Напряму ПК ↔ ПК"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Directe PC ↔ PC"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Langsung PC ↔ PC"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Trực tiếp PC ↔ PC"
-          }
-        }
-      }
-    },
     "Direct transfer (%@)": {
       "localizations": {
         "en": {
@@ -48734,112 +48734,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Xung đột tên tệp: %@"
-          }
-        }
-      }
-    },
-    "Files are transferred directly between two computers via P2P — without uploading to a server or intermediaries. The link is only used to connect the two computers: once connected, data flows directly with end-to-end encryption and full anonymity.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Files are transferred directly between two computers via P2P — without uploading to a server or intermediaries. The link is only used to connect the two computers: once connected, data flows directly with end-to-end encryption and full anonymity."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Файлы передаются напрямую между двумя ПК по технологии P2P — без загрузки на сервер и без посредников. Ссылка нужна только чтобы связать два компьютера: после подключения данные идут напрямую со сквозным шифрованием и полностью анонимно."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "文件通过 P2P 在两台计算机之间直接传输——无需上传至服务器或中间人。该链接仅用于连接两台计算机：连接后，数据通过端到端加密和完全匿名直接传输。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "透過 P2P 在兩台電腦之間直接傳輸檔案 — 無需上傳至伺服器或中介。連結僅用於連接兩台電腦：連線建立後，資料即透過端對端加密與完全匿名直接流動。"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Los archivos se transfieren directamente entre dos ordenadores mediante P2P, sin subir a un servidor ni intermediarios. El enlace solo se usa para conectar ambos equipos: una vez conectados, los datos fluyen directamente con cifrado de extremo a extremo y total anonimato."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Dateien werden direkt per P2P zwischen zwei Computern übertragen — ohne Upload zu einem Server oder Vermittlern. Der Link dient nur dazu, die beiden Computer zu verbinden: Nach dem Verbindungsaufbau fließen die Daten direkt mit End-to-End-Verschlüsselung und voller Anonymität."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les fichiers sont transférés directement entre deux ordinateurs via P2P — sans téléchargement sur un serveur ou des intermédiaires. Le lien sert uniquement à connecter les deux ordinateurs : une fois connectés, les données circulent directement avec un chiffrement de bout en bout et un anonymat complet."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ファイルはサーバーや仲介者を介さず、P2P により 2 台のコンピュータ間で直接転送されます。リンクは 2 台のコンピュータを接続するためだけに使用されます。接続後は、エンドツーエンドの暗号化と完全な匿名性により、データが直接流れます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "파일은 서버나 중개자 업로드 없이 P2P를 통해 두 컴퓨터 간에 직접 전송됩니다. 링크는 두 컴퓨터를 연결하는 데만 사용되며, 연결되면 종단간 암호화와 완전한 익명성으로 데이터가 직접 흐릅니다."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Os arquivos são transferidos diretamente entre dois computadores via P2P — sem upload para um servidor ou intermediários. O link é usado apenas para conectar os dois computadores: uma vez conectados, os dados fluem diretamente com criptografia de ponta a ponta e total anonimato."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "I file vengono trasferiti direttamente tra due computer tramite P2P, senza caricamento su server o intermediari. Il link viene utilizzato solo per connettere i due computer: una volta connessi, i dati fluiscono direttamente con crittografia end-to-end e totale anonimato."
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Dosyalar bir sunucuya veya aracıya yüklenmeden, P2P yoluyla iki bilgisayar arasında doğrudan aktarılır. Bağlantı yalnızca iki bilgisayarı birbirine bağlamak için kullanılır: bağlandıktan sonra veriler uçtan uca şifreleme ve tam anonimlikle doğrudan akar."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pliki są przesyłane bezpośrednio między dwoma komputerami przez P2P — bez przesyłania na serwer czy pośredników. Link służy wyłącznie do połączenia dwóch komputerów: po połączeniu dane płyną bezpośrednio z szyfrowaniem end-to-end i pełną anonimowością."
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Файли передаються безпосередньо між двома комп'ютерами через P2P — без завантаження на сервер чи посередників. Посилання використовується лише для з'єднання двох комп'ютерів: після підключення дані йдуть напряму зі сквозним шифруванням та повною анонімністю."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bestanden worden rechtstreeks tussen twee computers overgedragen via P2P — zonder te uploaden naar een server of tussenpersonen. De link wordt alleen gebruikt om de twee computers te verbinden: eenmaal verbonden stroomt de data direct met end-to-end-versleuteling en volledige anonimiteit."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "File ditransfer secara langsung antara dua komputer melalui P2P — tanpa mengunggah ke server atau perantara. Tautan hanya digunakan untuk menghubungkan kedua komputer: setelah terhubung, data mengalir secara langsung dengan enkripsi ujung-ke-ujung dan anonimitas penuh."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Các tệp được truyền trực tiếp giữa hai máy tính qua P2P — không cần tải lên máy chủ hay trung gian. Liên kết chỉ được dùng để kết nối hai máy tính: khi đã kết nối, dữ liệu chảy trực tiếp bằng mã hóa đầu cuối và hoàn toàn ẩn danh."
           }
         }
       }
@@ -90704,112 +90598,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Bagikan"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Chia Sẻ"
-          }
-        }
-      }
-    },
-    "Shares": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Shares"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Раздачи"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "分享"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "分享"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Comparticiones"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Freigaben"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Partages"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "共有"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "공유"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Compartilhamentos"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Condivisioni"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Paylaşımlar"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Udostępnienia"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Роздачі"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Delings"
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Berbagi"
           }
         },
         "vi": {
