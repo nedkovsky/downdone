@@ -19,6 +19,7 @@ export interface ShareViewProps {
   stagedPaths: string[];
   isDragOver: boolean;
   phoneRequestPending: boolean;
+  onStartPhonePairing: () => Promise<LanMobileSnapshot | null>;
   onChangeStagedPaths: (next: string[] | ((prev: string[]) => string[])) => void;
   p2pSender: P2pSessionSnapshot | null;
   p2pReceiver: P2pSessionSnapshot | null;
@@ -34,6 +35,7 @@ export function ShareView({
   stagedPaths,
   isDragOver,
   phoneRequestPending,
+  onStartPhonePairing,
   onChangeStagedPaths,
   p2pSender,
   p2pReceiver,
@@ -47,6 +49,7 @@ export function ShareView({
   const [mobile, setMobile] = useState<LanMobileSnapshot | null>(null);
   const [mobileAction, setMobileAction] = useState<'start' | 'send' | 'stop' | null>(null);
   const mobileRevision = useRef(0);
+  const pairingPanel = useRef<HTMLDivElement>(null);
 
   const mobileQr = useMemo(() => {
     if (!mobile?.qrUrl) return null;
@@ -63,15 +66,8 @@ export function ShareView({
   const [createdTorrent, setCreatedTorrent] = useState<CreatedTorrentShareDto | null>(null);
 
   useEffect(() => {
-    let disposed = false;
-    void api.lanSetBrowsing(true).catch((e) => {
-      if (!disposed) onError(e);
-    });
-    return () => {
-      disposed = true;
-      void api.lanSetBrowsing(false).catch(() => {});
-    };
-  }, [onError]);
+    if (mobileQr) pairingPanel.current?.scrollIntoView({ block: 'nearest' });
+  }, [mobileQr]);
 
   useEffect(() => {
     let disposed = false;
@@ -119,8 +115,8 @@ export function ShareView({
     setMobileAction('start');
     const revision = mobileRevision.current;
     try {
-      const snapshot = await api.lanMobileStart();
-      if (mobileRevision.current === revision) setMobile(snapshot);
+      const snapshot = await onStartPhonePairing();
+      if (snapshot && mobileRevision.current === revision) setMobile(snapshot);
     } finally {
       setMobileAction(null);
     }
@@ -302,7 +298,7 @@ export function ShareView({
         {lan?.discoveryError && <p className="error-text">{lan.discoveryError}</p>}
         {mobile?.error && <p className="error-text" role="status">{mobile.error}</p>}
         {mobileQr && (
-          <div className="mobile-share-pairing">
+          <div className="mobile-share-pairing" ref={pairingPanel}>
             <img src={mobileQr} alt={t('connectPhoneQr')} />
             <div>
               <p className="muted" role="status">{t('scanPhoneQr')}</p>

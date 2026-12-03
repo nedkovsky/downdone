@@ -180,6 +180,7 @@ export const tr: TranslationDict = {
   shareChangeFolder: "İndirme Klasörünü Seç",
   nearbyDevices: 'Yakındaki cihazlar',
   noNearbyDevices: 'Yakında cihaz bulunamadı',
+  connectQr: "Bağlan (QR)",
   connectPhoneQr: 'Telefonu bağla (QR)',
   scanPhoneQr: 'İki cihazı aynı güvenilir Wi-Fi ağına bağlayın, ardından telefonun kamerasıyla kodu tarayın.',
   phoneConnected: 'Bağlı',

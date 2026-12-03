@@ -47,5 +47,14 @@
       <p>Enable JavaScript to connect to your computer.</p>
     </noscript>
   </main>
+  <dialog id="photo-viewer" class="photo-viewer" aria-labelledby="photo-title" aria-describedby="photo-hint">
+    <div class="photo-heading">
+      <h2 id="photo-title" data-text="saveToPhotos">Save to Photos</h2>
+      <button class="quiet" type="button" id="photo-close" data-text="closePhoto" autofocus>Close</button>
+    </div>
+    <p id="photo-hint" data-text="photoHint">Touch and hold the image, then choose Save to Photos.</p>
+    <p id="photo-error" role="status" data-text="photoError" hidden>Could not open this image. Choose Files to download it.</p>
+    <img id="photo-image" alt="" hidden>
+  </dialog>
 </body>
 </html>

@@ -10,7 +10,7 @@ use http_body_util::BodyExt;
 use hyper::{body::Incoming, header, Request, StatusCode};
 use std::{
     io::{self, ErrorKind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -214,17 +214,25 @@ impl Bridge {
             let result = self
                 .receive_file(request.into_body(), info.clone(), destination, cancellation)
                 .await;
-            let (result, status) = match result {
+            match result {
                 Ok(path) => {
-                    self.record_completed(&info, path);
-                    (Ok(()), "completed")
+                    self.record_completed(&info, &path);
+                    self.finish_upload(id, Ok(()), "completed");
+                    if let Some(controller) = self.controller.upgrade() {
+                        (controller.on_file_received)(path);
+                    }
+                    true
                 }
-                Err(error) if error.kind() == ErrorKind::Interrupted => (Err(error), "declined"),
-                Err(error) => (Err(error), "failed"),
-            };
-            let success = result.is_ok();
-            self.finish_upload(id, result, status);
-            success
+                Err(error) => {
+                    let status = if error.kind() == ErrorKind::Interrupted {
+                        "declined"
+                    } else {
+                        "failed"
+                    };
+                    self.finish_upload(id, Err(error), status);
+                    false
+                }
+            }
         });
         if matches!(worker.await, Ok(true)) {
             empty(StatusCode::NO_CONTENT)
@@ -317,7 +325,7 @@ impl Bridge {
         self.publish(session);
     }
 
-    fn record_completed(&self, info: &UploadInfo, path: PathBuf) {
+    fn record_completed(&self, info: &UploadInfo, path: &Path) {
         if let Some(controller) = self.controller.upgrade() {
             controller.downloads.update_external_job(info.id, |job| {
                 let bytes = info.size as i64;

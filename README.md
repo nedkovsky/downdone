@@ -39,12 +39,12 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
   <tr>
     <td width="50%" valign="top">
       <h3>💻 Send to nearby devices</h3>
-      <p>Send files and folders directly between Macs and Windows PCs with encryption, or scan a QR code to transfer files between your computer and phone over local Wi-Fi.</p>
+      <p>Send files and folders directly between Macs and Windows PCs with encryption. Scan a QR code to exchange files with an iPhone, iPad, or Android device on the same Wi-Fi using its browser.</p>
       <sub>macOS · Windows</sub>
     </td>
     <td width="50%" valign="top">
-      <h3>🔗 Share with a browser</h3>
-      <p>Create a one-time link. The recipient downloads in their browser without installing DownDone; keep the sending app open during the transfer.</p>
+      <h3>🔗 Share with any device that has a compatible browser</h3>
+      <p>Create a one-time link. Recipients on computers, phones, and tablets can download in their browser without installing DownDone. Keep the sending app open during the transfer.</p>
       <sub>macOS · Windows</sub>
     </td>
   </tr>
@@ -59,9 +59,37 @@ Follow progress in one queue, retry failed downloads, and revisit completed down
 
 The macOS app includes its download engines; Homebrew and Python setup are not required. Open **Storages → Add Storage** to connect a cloud account, or **Share** to transfer files to nearby devices.
 
+### Install from Terminal or PowerShell
+
+**macOS (Apple Silicon)** · Download and open the DMG in Terminal, then drag DownDone to Applications.
+
+```sh
+work_dir="$(mktemp -d)" &&
+curl --fail --location --output "$work_dir/DownDone-macOS-arm64.dmg" \
+  "https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-arm64.dmg" &&
+  open "$work_dir/DownDone-macOS-arm64.dmg"
+```
+
+**Windows (x64)** · Download and start the setup wizard in PowerShell, then follow the prompts.
+
+```powershell
+& {
+    $installer = Join-Path $env:TEMP ("DownDone-" + [Guid]::NewGuid().ToString("N") + ".exe")
+    $url = "https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-Windows-x64-setup.exe"
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $installer -ErrorAction Stop
+    Start-Process -FilePath $installer -Wait
+}
+```
+
 ### Transfer files with a phone
 
-In DownDone 1.0.14 or later, open **Share → Nearby Devices → Connect phone (QR)**. Connect both devices to the same trusted local network and scan the code with your phone’s camera. Choose **Send** beside the connected phone on your computer, or choose photos and files in your phone’s browser and accept the transfer on your computer. Folders and batches sent to your phone are downloaded as a ZIP.
+Install DownDone on your Mac or Windows PC and use Safari on iPhone or a modern browser such as Chrome on Android. The phone needs no DownDone app.
+
+1. On the same trusted Wi-Fi network, click **Connect (QR)** in the home screen’s **Share** card and scan the code with your phone. You can also start from **Share → Nearby Devices**.
+2. To send to the phone, select files or folders in DownDone and click **Send** beside the phone. Folders and batches download as a ZIP.
+3. To send to the computer, select photos or files in the phone’s browser and accept the transfer in DownDone.
+
+To send a file over the internet, use **Create Link** in Share. The recipient can open the link in a compatible browser on a computer, phone, or tablet.
 
 ## Security
 

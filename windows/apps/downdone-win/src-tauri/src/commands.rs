@@ -838,8 +838,12 @@ pub async fn lan_set_receiving(state: Shared<'_>, enabled: bool) -> Result<(), C
     Ok(())
 }
 #[tauri::command]
-pub async fn lan_set_browsing(state: Shared<'_>, enabled: bool) -> Result<(), CommandError> {
-    if !enabled {
+pub async fn lan_set_browsing(
+    state: Shared<'_>,
+    enabled: bool,
+    sharing: Option<bool>,
+) -> Result<(), CommandError> {
+    if !sharing.unwrap_or(enabled) {
         state.mobile_transfer.stop_pairing();
     }
     state

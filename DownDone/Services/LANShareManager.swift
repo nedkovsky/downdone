@@ -71,6 +71,7 @@ final class LANShareManager: ObservableObject {
     var onAccepted: (@MainActor (UUID, LANOffer, URL) -> Void)?
     var onProgress: (@MainActor (UUID, DownloadEngineProgress) -> Void)?
     var onFinished: (@MainActor (UUID, Result<URL, Error>) -> Void)?
+    var onMobileFileReceived: (@MainActor (URL) -> Void)?
 
     var activeTransfersCount: Int {
         transfers.filter {
@@ -90,6 +91,7 @@ final class LANShareManager: ObservableObject {
     private let clock = ContinuousClock()
     private let sleepPreventer = SleepPreventer()
     private var shareVisible = false
+    private var browsingFromHome = false
     private var stopped = false
     private var browser: NWBrowser?
     private var browserID: UUID?
@@ -161,8 +163,9 @@ final class LANShareManager: ObservableObject {
         refreshDiscovery()
     }
 
-    func setSharingVisible(_ visible: Bool) {
+    func setSharingVisible(_ visible: Bool, browsingFromHome: Bool = false) {
         shareVisible = visible
+        self.browsingFromHome = browsingFromHome
         if !visible {
             setActionError(nil)
             mobileServer.stopPairing()
@@ -516,7 +519,7 @@ final class LANShareManager: ObservableObject {
 
     private func refreshDiscovery() {
         guard !stopped else { return }
-        if shareVisible || receivingEnabled {
+        if shareVisible || browsingFromHome || receivingEnabled {
             if browser == nil { startBrowser() }
         } else {
             stopBrowser()
@@ -857,6 +860,9 @@ final class LANShareManager: ObservableObject {
         if operation.accepted {
             if let deliveredURL {
                 onFinished?(id, .success(deliveredURL))
+                if operation.isMobile && !stopped {
+                    onMobileFileReceived?(deliveredURL)
+                }
             } else {
                 onFinished?(id, .failure(failure ?? LANError.disconnected))
             }

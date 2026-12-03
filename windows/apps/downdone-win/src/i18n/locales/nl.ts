@@ -180,6 +180,7 @@ export const nl: TranslationDict = {
   shareChangeFolder: "Downloadmap kiezen",
   nearbyDevices: 'Apparaten in de buurt',
   noNearbyDevices: 'Geen apparaten in de buurt gevonden',
+  connectQr: "Verbinden (QR)",
   connectPhoneQr: 'Telefoon verbinden (QR)',
   scanPhoneQr: 'Verbind beide apparaten met hetzelfde vertrouwde wifi-netwerk en scan de code met de camera van je telefoon.',
   phoneConnected: 'Verbonden',

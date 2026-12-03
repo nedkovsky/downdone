@@ -180,6 +180,7 @@ export const uk: TranslationDict = {
   shareChangeFolder: "Вибрати папку завантаження",
   nearbyDevices: 'Пристрої поруч',
   noNearbyDevices: 'Пристроїв поблизу не знайдено',
+  connectQr: "Підключити (QR)",
   connectPhoneQr: 'Під’єднати телефон (QR)',
   scanPhoneQr: 'Під’єднайте обидва пристрої до однієї довіреної мережі Wi-Fi та відскануйте код камерою телефону.',
   phoneConnected: 'Під’єднано',

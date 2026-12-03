@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
-const MAX_PREVIEW_BYTES: u64 = 24 * 1024 * 1024;
+pub(super) const MAX_PREVIEW_BYTES: u64 = 24 * 1024 * 1024;
 
 pub(super) struct SharedFile {
     pub path: PathBuf,
@@ -41,13 +41,16 @@ pub(super) fn prepare(
             }
             Some(ext) if ext.eq_ignore_ascii_case("gif") => Some("image/gif"),
             Some(ext) if ext.eq_ignore_ascii_case("webp") => Some("image/webp"),
+            Some(ext) if ext.eq_ignore_ascii_case("heic") => Some("image/heic"),
+            Some(ext) if ext.eq_ignore_ascii_case("heif") => Some("image/heif"),
+            Some(ext) if ext.eq_ignore_ascii_case("avif") => Some("image/avif"),
             _ => None,
         };
         return Ok(SharedFile {
             path,
             name: manifest.offer.share_name,
             size: manifest.offer.total_bytes,
-            image_type: image_type.filter(|_| manifest.offer.total_bytes <= MAX_PREVIEW_BYTES),
+            image_type,
             archive: None,
         });
     }

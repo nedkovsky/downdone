@@ -180,6 +180,7 @@ export const vi: TranslationDict = {
   shareChangeFolder: "Chọn Thư Mục Tải Xuống",
   nearbyDevices: 'Thiết bị lân cận',
   noNearbyDevices: 'Không tìm thấy thiết bị lân cận nào',
+  connectQr: "Kết Nối (QR)",
   connectPhoneQr: 'Kết nối điện thoại (QR)',
   scanPhoneQr: 'Kết nối cả hai thiết bị vào cùng một mạng Wi-Fi tin cậy rồi dùng camera điện thoại để quét mã.',
   phoneConnected: 'Đã kết nối',

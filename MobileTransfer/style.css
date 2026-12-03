@@ -202,6 +202,12 @@ progress { width: 100%; accent-color: var(--accent); }
 
 .download-details { min-width: 0; }
 .file-size { margin-top: 2px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.download-destinations {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 
 .download-preview {
   grid-column: 1 / -1;
@@ -209,6 +215,27 @@ progress { width: 100%; accent-color: var(--accent); }
   max-width: 100%;
   max-height: 15rem;
   margin: 0 auto;
+  border-radius: 8px;
+}
+
+.photo-viewer {
+  width: min(calc(100% - 24px), 36rem);
+  max-height: 90dvh;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  background: var(--card);
+}
+.photo-viewer::backdrop { background: rgb(0 0 0 / 62%); }
+.photo-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.photo-heading h2 { margin-bottom: 0; }
+.photo-viewer p { margin-top: 8px; }
+.photo-viewer img {
+  display: block;
+  max-width: 100%;
+  max-height: 65dvh;
+  margin: 12px auto 0;
   border-radius: 8px;
 }
 

@@ -20,6 +20,11 @@
       noDownloads: 'Files sent from DownDone will appear here.',
       download: 'Download',
       downloadFile: (name) => `Download ${name}`,
+      saveToPhotos: 'Save to Photos',
+      saveToFiles: 'Save to Files',
+      closePhoto: 'Close',
+      photoHint: 'Touch and hold the image, then choose Save to Photos.',
+      photoError: 'Could not open this image. Close the preview and choose Save to Files.',
       waiting: 'Waiting for your computer to accept…',
       sending: 'Sending…',
       canceling: 'Canceling…',
@@ -49,6 +54,11 @@
       noDownloads: 'Здесь появятся файлы, отправленные из DownDone.',
       download: 'Скачать',
       downloadFile: (name) => `Скачать ${name}`,
+      saveToPhotos: 'В «Фото»',
+      saveToFiles: 'В «Файлы»',
+      closePhoto: 'Закрыть',
+      photoHint: 'Нажмите и удерживайте изображение, затем выберите «Сохранить в Фото».',
+      photoError: 'Не удалось открыть изображение. Закройте просмотр и выберите «В Файлы».',
       waiting: 'Ожидаем подтверждения на компьютере…',
       sending: 'Отправка…',
       canceling: 'Отмена…',
@@ -82,6 +92,12 @@
   const uploadResult = byId('upload-result');
   const downloadsList = byId('downloads');
   const emptyDownloads = byId('empty-downloads');
+  const photoViewer = byId('photo-viewer');
+  const photoImage = byId('photo-image');
+  const photoError = byId('photo-error');
+  const photoHint = byId('photo-hint');
+  const appleMobile = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const numberFormat = new Intl.NumberFormat(language, { maximumFractionDigits: 1 });
   const storageKey = 'downdone.mobile.session';
   const pathIdentifier = /^[A-Za-z0-9_-]{1,128}$/;
@@ -245,9 +261,30 @@
       link.className = 'button';
       link.href = sessionPath(`download/${download.id}`);
       link.download = download.name;
-      link.textContent = t.download;
-      link.setAttribute('aria-label', t.downloadFile(download.name));
-      item.append(details, link);
+      if (appleMobile && download.image === true && typeof photoViewer.showModal === 'function') {
+        const actions = document.createElement('div');
+        actions.className = 'download-destinations';
+        const photos = document.createElement('button');
+        photos.type = 'button';
+        photos.className = 'button';
+        photos.textContent = t.saveToPhotos;
+        photos.addEventListener('click', () => {
+          photoError.hidden = true;
+          photoHint.hidden = false;
+          photoImage.hidden = false;
+          photoImage.alt = download.name;
+          photoImage.src = sessionPath(`preview/${download.id}`);
+          photoViewer.showModal();
+        });
+        link.className = 'quiet';
+        link.textContent = t.saveToFiles;
+        actions.append(photos, link);
+        item.append(details, actions);
+      } else {
+        link.textContent = t.download;
+        link.setAttribute('aria-label', t.downloadFile(download.name));
+        item.append(details, link);
+      }
       if (download.preview === true) {
         const image = document.createElement('img');
         image.className = 'download-preview';
@@ -387,6 +424,7 @@
     queuedFiles = [];
     remoteUpload = null;
     uploadResult.textContent = '';
+    if (photoViewer.open) photoViewer.close();
     renderDownloads([]);
     renderUpload();
     setConnection(state, message);
@@ -397,6 +435,16 @@
     filesInput.value = '';
     renderUpload();
     sendNextFile();
+  });
+  byId('photo-close').addEventListener('click', () => photoViewer.close());
+  photoViewer.addEventListener('close', () => {
+    if (!photoViewer.open) photoImage.removeAttribute('src');
+  });
+  photoImage.addEventListener('error', () => {
+    if (!photoViewer.open) return;
+    photoImage.hidden = true;
+    photoHint.hidden = true;
+    photoError.hidden = false;
   });
   cancelButton.addEventListener('click', () => {
     if (!activeUpload || activeUpload.canceling) return;

@@ -180,6 +180,7 @@ export const ko: TranslationDict = {
   shareChangeFolder: "다운로드 폴더 선택",
   nearbyDevices: '주변 기기',
   noNearbyDevices: '주변 기기를 찾을 수 없습니다',
+  connectQr: "연결 (QR)",
   connectPhoneQr: '휴대전화 연결(QR)',
   scanPhoneQr: '두 기기를 동일한 신뢰할 수 있는 Wi-Fi에 연결한 뒤 휴대전화 카메라로 코드를 스캔하세요.',
   phoneConnected: '연결됨',

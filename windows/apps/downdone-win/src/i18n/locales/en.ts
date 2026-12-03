@@ -178,6 +178,7 @@ export const en = {
   shareChangeFolder: "Change…",
   nearbyDevices: 'Nearby devices',
   noNearbyDevices: 'No nearby devices found',
+  connectQr: "Connect (QR)",
   connectPhoneQr: 'Connect phone (QR)',
   scanPhoneQr: 'Connect both devices to the same trusted Wi-Fi network, then scan this code with your phone’s camera.',
   phoneConnected: 'Connected',

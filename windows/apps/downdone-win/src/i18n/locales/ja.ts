@@ -180,6 +180,7 @@ export const ja: TranslationDict = {
   shareChangeFolder: "ダウンロードフォルダを選択",
   nearbyDevices: '近くのデバイス',
   noNearbyDevices: '近くにデバイスが見つかりません',
+  connectQr: "接続 (QR)",
   connectPhoneQr: 'スマートフォンを接続（QR）',
   scanPhoneQr: '両方の端末を同じ信頼できる Wi-Fi に接続し、スマートフォンのカメラでコードを読み取ってください。',
   phoneConnected: '接続済み',

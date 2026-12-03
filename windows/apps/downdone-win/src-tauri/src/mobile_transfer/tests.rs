@@ -28,10 +28,12 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
         )
         .unwrap(),
     );
+    let (received, mut received_paths) = tokio::sync::mpsc::unbounded_channel();
     let controller = MobileTransfer::new(
         lan.clone(),
         downloads.clone(),
         workspace.path().join("scratch"),
+        move |path| { let _ = received.send(path); },
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -143,14 +145,33 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
     assert_eq!(ranged.status(), 206);
     assert_eq!(ranged.bytes().await.unwrap().as_ref(), b"desktop");
 
+    let large_photo = workspace.path().join("photo.HEIC");
+    std::fs::File::create(&large_photo)
+        .unwrap()
+        .set_len(archive::MAX_PREVIEW_BYTES + 1)
+        .unwrap();
+    controller.send(vec![large_photo]).await.unwrap();
+    let snapshot = browser_update(&mut socket).await;
+    let photo = &snapshot["downloads"][1];
+    assert_eq!(photo["image"], true);
+    assert_eq!(photo["preview"], false);
+    let photo_id = photo["id"].as_str().unwrap();
+    let inline = client
+        .head(format!("{endpoint}/preview/{photo_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inline.status(), 200);
+    assert_eq!(inline.headers()[header::CONTENT_TYPE], "image/heic");
+
     let folder = workspace.path().join("folder");
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("one.txt"), b"first").unwrap();
     std::fs::write(folder.join("two.txt"), b"second").unwrap();
     controller.send(vec![folder]).await.unwrap();
     let snapshot = browser_update(&mut socket).await;
-    assert_eq!(snapshot["downloads"][1]["name"], "folder.zip");
-    let archive_id = snapshot["downloads"][1]["id"].as_str().unwrap();
+    assert_eq!(snapshot["downloads"][2]["name"], "folder.zip");
+    let archive_id = snapshot["downloads"][2]["id"].as_str().unwrap();
     let archive = client
         .get(format!("{endpoint}/download/{archive_id}"))
         .send()
@@ -212,6 +233,7 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
     );
     let output = destination.join("received (1).txt");
     assert_eq!(std::fs::read(&output).unwrap(), b"phone to laptop");
+    assert_eq!(received_paths.try_recv().unwrap(), output);
     let jobs = downloads.jobs();
     assert_eq!(jobs[0].persisted.local_path, output.to_string_lossy());
     assert_eq!(jobs[0].persisted.status, DownloadStatus::Completed);
@@ -244,6 +266,7 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
     .await
     .unwrap();
     assert!(lan.snapshot().incoming.is_empty());
+    assert!(received_paths.try_recv().is_err());
 
     controller.stop();
     assert!(controller.snapshot().peer_name.is_none());

@@ -149,7 +149,7 @@ struct ContentView: View {
             updater.start()
         }
         .onChange(of: appModel.activeRoute, initial: true) { _, route in
-            appModel.lanShareManager.setSharingVisible(route == .share)
+            appModel.lanShareManager.setSharingVisible(route == .share, browsingFromHome: route == .home)
         }
         .onDisappear {
             appModel.lanShareManager.setSharingVisible(false)

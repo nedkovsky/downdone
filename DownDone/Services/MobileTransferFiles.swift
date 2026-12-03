@@ -6,6 +6,7 @@ struct MobileDownload: Sendable {
         let id: UUID
         let name: String
         let size: UInt64
+        let image: Bool
         let preview: Bool
     }
 
@@ -19,9 +20,9 @@ struct MobileDownload: Sendable {
         if !prepared.manifest.isMultiFile, let single = prepared.orderedSnapshots.first {
             source = single
             archiveDirectory = nil
+            let image = Self.previewType(prepared.manifest.shareName) != nil
             listing = Listing(id: id, name: prepared.manifest.shareName, size: single.size,
-                              preview: single.size <= 24 * 1024 * 1024 &&
-                                Self.previewType(prepared.manifest.shareName) != nil)
+                              image: image, preview: image && single.size <= 24 * 1024 * 1024)
             return
         }
 
@@ -50,7 +51,8 @@ struct MobileDownload: Sendable {
             }
             source = verified
             archiveDirectory = root
-            listing = Listing(id: id, name: prepared.manifest.shareName + ".zip", size: verified.size, preview: false)
+            listing = Listing(id: id, name: prepared.manifest.shareName + ".zip", size: verified.size,
+                              image: false, preview: false)
         } catch {
             try? fm.removeItem(at: root)
             throw error
@@ -67,6 +69,9 @@ struct MobileDownload: Sendable {
         case "jpg", "jpeg": "image/jpeg"
         case "gif": "image/gif"
         case "webp": "image/webp"
+        case "heic": "image/heic"
+        case "heif": "image/heif"
+        case "avif": "image/avif"
         default: nil
         }
     }

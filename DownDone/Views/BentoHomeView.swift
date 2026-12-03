@@ -11,6 +11,7 @@ struct BentoHomeView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var shareManager: P2PShareSessionManager
     @EnvironmentObject private var torrentShareManager: TorrentShareSessionManager
+    @EnvironmentObject private var lanShareManager: LANShareManager
 
     let isMini: Bool
 
@@ -444,21 +445,23 @@ struct BentoHomeView: View {
 
     private func shareCard(mini: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            BentoCardHeaderLink(
-                title: L10n.t("Share"),
-                help: L10n.t("All Shares"),
-                palette: palette
-            ) {
-                appModel.navigate(to: .share)
+            HStack(spacing: 8) {
+                BentoCardHeaderLink(
+                    title: L10n.t("Share"),
+                    help: L10n.t("All Shares"),
+                    palette: palette
+                ) {
+                    appModel.navigate(to: .share)
+                }
+                connectPhoneButton
             }
 
             Button {
                 appModel.chooseFilesToShare()
             } label: {
-                Text("Drop zone")
-                    .font(.system(size: 26, weight: .semibold))
-                    .tracking(-0.6)
-                    .foregroundStyle(palette.ink.opacity(isShareDropTargeted ? 0.5 : 0.14))
+                Text(L10n.t("Drag files or folders here"))
+                    .font(.callout)
+                    .foregroundStyle(isShareDropTargeted ? palette.ink : palette.muted)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -468,16 +471,18 @@ struct BentoHomeView: View {
             }
             .buttonStyle(.plain)
 
-            HStack(spacing: 6) {
-                BentoStatusDot(color: activeSharedFilesCount > 0 ? palette.red : palette.muted.opacity(0.45))
-                Text(L10n.plural("%lld files", count: activeSharedFilesCount, defaultOne: "%lld file", defaultOther: "%lld files"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.muted)
-                    .monospacedDigit()
-                    .lineLimit(1)
+            nearbyShareDevices(limit: 2)
+            if activeSharedFilesCount > 0 {
+                HStack(spacing: 6) {
+                    BentoStatusDot(color: palette.red)
+                    Text(L10n.plural("%lld files", count: activeSharedFilesCount, defaultOne: "%lld file", defaultOther: "%lld files"))
+                        .font(.caption)
+                        .foregroundStyle(palette.muted)
+                        .monospacedDigit()
+                }
             }
         }
-        .padding(18)
+        .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: BentoPalette.cardRadius, style: .continuous)
@@ -496,20 +501,59 @@ struct BentoHomeView: View {
     }
 
     private var miniShareBar: some View {
-        BentoMiniLinkTile(
-            title: L10n.t("Share"),
-            badgeText: activeSharedFilesCount > 0
-                ? L10n.plural("%lld files", count: activeSharedFilesCount, defaultOne: "%lld file", defaultOther: "%lld files")
-                : nil,
-            badgeDotColor: activeSharedFilesCount > 0 ? palette.red : nil,
-            isDropTargeted: isShareDropTargeted,
-            palette: palette
-        ) {
-            appModel.navigate(to: .share)
+        HStack(spacing: 8) {
+            Button {
+                appModel.navigate(to: .share)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(L10n.t("Share")).font(.callout.weight(.semibold))
+                        if activeSharedFilesCount > 0 { BentoStatusDot(color: palette.red) }
+                    }
+                    nearbyShareDevices(limit: 1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            connectPhoneButton
         }
+        .padding(.horizontal, 12)
+        .frame(maxHeight: .infinity)
+        .background(isShareDropTargeted ? palette.soft : palette.card,
+                    in: RoundedRectangle(cornerRadius: BentoPalette.miniCardRadius))
         .onDrop(of: [.fileURL], isTargeted: $isShareDropTargeted) { providers in
             handleShareDrop(providers)
         }
+    }
+
+    private var connectPhoneButton: some View {
+        Button {
+            appModel.openPhoneSharing()
+        } label: {
+            Label(L10n.t("Connect") + " (QR)", systemImage: "qrcode")
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize()
+        .help(L10n.t("Connect phone (QR)"))
+        .accessibilityLabel(L10n.t("Connect phone (QR)"))
+    }
+
+    private func nearbyShareDevices(limit: Int) -> some View {
+        let peers = lanShareManager.peers
+        let names = peers.prefix(limit).map(\.name).joined(separator: " · ")
+        let remaining = peers.count - min(limit, peers.count)
+        let summary = peers.isEmpty ? lanShareManager.discoveryError ?? L10n.t("No nearby devices found.") : names
+        return HStack(spacing: 5) {
+            Image(systemName: "network").accessibilityHidden(true)
+            Text(summary).lineLimit(1)
+            if remaining > 0 { Text("+\(remaining)").fixedSize() }
+        }
+        .font(.caption)
+        .foregroundStyle(palette.muted)
+        .help(peers.isEmpty ? summary : peers.map(\.name).joined(separator: "\n"))
     }
 
     // MARK: - Card 6: Завершённые

@@ -16,6 +16,7 @@ import {
   Play,
   PlaySquare,
   Plus,
+  QrCode,
   Square,
   X,
 } from 'lucide-react';
@@ -35,6 +36,7 @@ export interface BentoHomeViewProps {
   mini?: boolean;
   isDragOver?: boolean;
   onNavigate: (route: string) => void;
+  onConnectPhone: () => void;
   onOpenLink: () => void;
   onOpenTorrent: () => void;
   onRevealFile: (path: string) => void;
@@ -177,6 +179,7 @@ export function BentoHomeView({
   mini = false,
   isDragOver = false,
   onNavigate,
+  onConnectPhone,
   onOpenLink,
   onOpenTorrent,
   onRevealFile,
@@ -230,6 +233,29 @@ export function BentoHomeView({
     p2pReceiver != null &&
     ['connecting', 'handshaking', 'transferring', 'verifying'].includes(p2pReceiver.status);
   const hasActiveShare = lanActiveTransfers > 0 || p2pSenderActive || p2pReceiverActive;
+  const nearbyPeers = lan?.peers ?? [];
+
+  const nearbyDevices = (limit: number) => {
+    const names = nearbyPeers.slice(0, limit).map((peer) => peer.name);
+    const more = nearbyPeers.length - names.length;
+    const description = nearbyPeers.map((peer) => peer.name).join(' · ');
+    const empty = lan?.discoveryError ?? t('noNearbyDevices');
+    return (
+      <span className="home-share-peers" title={description || empty}>
+        {names.length > 0 && <span className="status-dot green" aria-hidden="true" />}
+        <span className="home-share-peer-names">{names.join(' · ') || empty}</span>
+        {more > 0 && <span className="home-share-peer-extra">+{more}</span>}
+      </span>
+    );
+  };
+
+  const connectPhone = (
+    <button type="button" className="home-share-qr mobile-share-action"
+      aria-label={t('connectPhoneQr')} title={t('connectPhoneQr')} onClick={onConnectPhone}>
+      <QrCode size={15} aria-hidden="true" />
+      {t('connectQr')}
+    </button>
+  );
 
   const shareStatusText = () => {
     if (p2pSenderActive) {
@@ -482,15 +508,16 @@ export function BentoHomeView({
           </button>
         </div>
 
-        {/* Collapsed 44px Share bar */}
-        <button className="mini-link-tile" onClick={() => onNavigate('/share')}>
-          <strong>{t('share')}</strong>
-          {hasActiveShare && <span className="status-dot red" />}
-          <span className="mini-badge">
-            {hasActiveShare ? t('transferActive') : lan?.receivingEnabled ? t('visibleOnLan') : ''}
-          </span>
-          <ChevronRight size={14} className="mini-chevron" />
-        </button>
+        <div className="mini-bar home-share-mini">
+          <button type="button" className="heading-link home-share-mini-link" onClick={() => onNavigate('/share')}>
+            <span className="home-share-mini-title">
+              <strong>{t('share')}</strong>
+              {hasActiveShare && <span className="status-dot red" aria-hidden="true" />}
+            </span>
+            {nearbyDevices(1)}
+          </button>
+          {connectPhone}
+        </div>
       </main>
     );
   }
@@ -561,25 +588,31 @@ export function BentoHomeView({
 
         {/* Share Card: interactive drop zone + localized status dot */}
         <section className={`bento-card share-card ${isDragOver ? 'drop-target' : ''}`}>
-          <button
-            className="card-heading heading-link"
-            onClick={() => onNavigate('/share')}
-            title={t('allShares')}
-          >
-            <span>{t('share')}</span>
-            <span className="drill-icon">
-              <ChevronRight size={13} />
-            </span>
-          </button>
+          <div className="home-share-heading">
+            <button
+              className="card-heading heading-link"
+              onClick={() => onNavigate('/share')}
+              title={t('allShares')}
+            >
+              <span>{t('share')}</span>
+              <span className="drill-icon">
+                <ChevronRight size={13} />
+              </span>
+            </button>
+            {connectPhone}
+          </div>
 
           <button className="share-drop-btn" onClick={() => onNavigate('/share')}>
             {t('dropToShare')}
           </button>
 
-          <div className="share-status-row">
-            <span className={`status-dot ${hasActiveShare ? 'red' : lan?.receivingEnabled ? 'green' : ''}`} />
-            <span>{shareStatusText()}</span>
-          </div>
+          {nearbyDevices(2)}
+          {hasActiveShare && (
+            <div className="share-status-row">
+              <span className="status-dot red" aria-hidden="true" />
+              <span>{shareStatusText()}</span>
+            </div>
+          )}
         </section>
 
         {/* Completed Card: count badge, empty state, click-to-reveal */}

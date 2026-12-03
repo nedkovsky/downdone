@@ -180,6 +180,7 @@ export const ru: TranslationDict = {
   shareChangeFolder: "Изменить…",
   nearbyDevices: 'Устройства рядом',
   noNearbyDevices: 'Устройства поблизости не найдены',
+  connectQr: "Подключить (QR)",
   connectPhoneQr: 'Подключить телефон (QR)',
   scanPhoneQr: 'Подключите оба устройства к одной доверенной сети Wi-Fi и отсканируйте код камерой телефона.',
   phoneConnected: 'Подключён',

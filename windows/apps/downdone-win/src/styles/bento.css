@@ -1220,3 +1220,34 @@ svg.provider-icon { color: var(--muted); }
   .share-incoming-bottom > .share-row-actions { margin-left: auto; }
   .share-row:has(.share-device-icon) { flex-wrap: wrap; }
 }
+
+.home-share-heading, .home-share-mini, .home-share-mini-title, .home-share-peers {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.home-share-heading > .heading-link, .home-share-mini-link {
+  flex: 1;
+  min-width: 0;
+}
+.home-share-mini-link {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+}
+.home-share-mini-title { font-size: 13px; }
+.home-share-peers {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.2;
+  max-width: 100%;
+}
+.home-share-peers .status-dot, .home-share-peer-extra { flex-shrink: 0; }
+.home-share-peer-names { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.home-share-qr {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 12px;
+  padding: 6px 8px !important;
+}

@@ -351,7 +351,7 @@ final class MobileShareServer {
            let fileID = UUID(uuidString: String(parts[3])),
            let file = downloads.first(where: { $0.listing.id == fileID }) {
             let inline = parts[2] == "preview"
-            guard !inline || file.listing.preview else { throw MobileHTTPError(404) }
+            guard !inline || file.listing.image else { throw MobileHTTPError(404) }
             guard fileStreams.count < 6 else { throw MobileHTTPError(503) }
             fileStreams.insert(id)
             self.client?.contact = clock.now

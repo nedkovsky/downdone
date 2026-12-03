@@ -42,6 +42,9 @@ struct ShareView: View {
                 guard let firstNewTransfer = current.first(where: { !previous.contains($0) }) else { return }
                 scroll.scrollTo(firstNewTransfer, anchor: .top)
             }
+            .onChange(of: lanShareManager.mobile.qrURL, initial: true) { _, url in
+                if url != nil { scroll.scrollTo("phone-pairing", anchor: .top) }
+            }
         }
         .navigationTitle(L10n.t("Share"))
         .onAppear(perform: addPendingShareURLs)
@@ -380,6 +383,7 @@ struct ShareView: View {
                 Button(L10n.t("Cancel")) { lanShareManager.stopMobileSharing() }
             }
             .font(.callout)
+            .id("phone-pairing")
         }
 
         if let error = mobile.error {

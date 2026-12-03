@@ -180,6 +180,7 @@ export const zhHans: TranslationDict = {
   shareChangeFolder: "选择下载文件夹",
   nearbyDevices: '附近的设备',
   noNearbyDevices: '未找到附近设备',
+  connectQr: "连接 (QR)",
   connectPhoneQr: '连接手机（QR）',
   scanPhoneQr: '将两台设备连接到同一个可信的 Wi-Fi 网络，再用手机相机扫描二维码。',
   phoneConnected: '已连接',

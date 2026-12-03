@@ -75,6 +75,7 @@ struct Controller {
     lan: LanShareManager,
     downloads: Arc<DownloadManager>,
     temporary: PathBuf,
+    on_file_received: Box<dyn Fn(PathBuf) + Send + Sync>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -88,6 +89,7 @@ struct DownloadInfo {
     id: Uuid,
     name: String,
     size: u64,
+    image: bool,
     preview: bool,
 }
 
@@ -206,7 +208,12 @@ fn token() -> io::Result<String> {
 }
 
 impl MobileTransfer {
-    pub fn new(lan: LanShareManager, downloads: Arc<DownloadManager>, temporary: PathBuf) -> Self {
+    pub fn new(
+        lan: LanShareManager,
+        downloads: Arc<DownloadManager>,
+        temporary: PathBuf,
+        on_file_received: impl Fn(PathBuf) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             inner: Arc::new(Controller {
                 bridge: Mutex::new(None),
@@ -214,6 +221,7 @@ impl MobileTransfer {
                 lan,
                 downloads,
                 temporary,
+                on_file_received: Box::new(on_file_received),
             }),
         }
     }
@@ -461,7 +469,8 @@ impl Bridge {
                     id: *id,
                     name: file.name.clone(),
                     size: file.size,
-                    preview: file.image_type.is_some(),
+                    image: file.image_type.is_some(),
+                    preview: file.image_type.is_some() && file.size <= archive::MAX_PREVIEW_BYTES,
                 })
                 .collect(),
             upload: session.upload.as_ref().map(|upload| upload.info.clone()),

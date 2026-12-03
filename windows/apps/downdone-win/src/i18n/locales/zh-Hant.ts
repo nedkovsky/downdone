@@ -180,6 +180,7 @@ export const zhHant: TranslationDict = {
   shareChangeFolder: "選擇下載資料夾",
   nearbyDevices: '附近的裝置',
   noNearbyDevices: '找不到附近裝置',
+  connectQr: "連線 (QR)",
   connectPhoneQr: '連接手機（QR）',
   scanPhoneQr: '將兩部裝置連到同一個可信任的 Wi-Fi 網路，再用手機相機掃描二維碼。',
   phoneConnected: '已連接',

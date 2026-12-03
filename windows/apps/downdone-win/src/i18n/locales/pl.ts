@@ -180,6 +180,7 @@ export const pl: TranslationDict = {
   shareChangeFolder: "Wybierz folder pobierania",
   nearbyDevices: 'Urządzenia w pobliżu',
   noNearbyDevices: 'Nie znaleziono urządzeń w pobliżu',
+  connectQr: "Połącz (QR)",
   connectPhoneQr: 'Połącz telefon (QR)',
   scanPhoneQr: 'Połącz oba urządzenia z tą samą zaufaną siecią Wi-Fi, a następnie zeskanuj kod aparatem telefonu.',
   phoneConnected: 'Połączono',

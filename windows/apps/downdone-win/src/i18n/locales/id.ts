@@ -180,6 +180,7 @@ export const id: TranslationDict = {
   shareChangeFolder: "Pilih Folder Unduhan",
   nearbyDevices: 'Perangkat di sekitar',
   noNearbyDevices: 'Tidak ada perangkat di sekitar',
+  connectQr: "Sambungkan (QR)",
   connectPhoneQr: 'Sambungkan ponsel (QR)',
   scanPhoneQr: 'Sambungkan kedua perangkat ke jaringan Wi-Fi tepercaya yang sama, lalu pindai kode dengan kamera ponsel.',
   phoneConnected: 'Tersambung',

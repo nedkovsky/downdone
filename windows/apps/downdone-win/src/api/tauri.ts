@@ -35,7 +35,7 @@ import type {
 export const api = {
   lanGetState: () => invoke<LanSnapshot>('lan_get_state'),
   lanSetReceiving: (enabled: boolean) => invoke<void>('lan_set_receiving', { enabled }),
-  lanSetBrowsing: (enabled: boolean) => invoke<void>('lan_set_browsing', { enabled }),
+  lanSetBrowsing: (enabled: boolean, sharing: boolean) => invoke<void>('lan_set_browsing', { enabled, sharing }),
   lanSetDeviceName: (name: string) => invoke<LanSnapshot>('lan_set_device_name', { name }),
   lanPickFiles: () => invoke<string[]>('lan_pick_files'),
   lanPickFolder: () => invoke<string | null>('lan_pick_folder'),

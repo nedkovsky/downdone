@@ -104,6 +104,8 @@ export default function App() {
   // Drag & drop + staged share paths + persistent P2P sessions
   const [isDragOver, setIsDragOver] = useState(false);
   const [stagedSharePaths, setStagedSharePaths] = useState<string[]>([]);
+  const connectPhoneOnShare = useRef(false);
+  const lanWorkspaceUpdate = useRef(Promise.resolve());
   const [p2pSenderSnap, setP2pSenderSnap] = useState<P2pSessionSnapshot | null>(null);
   const [p2pReceiverSnap, setP2pReceiverSnap] = useState<P2pSessionSnapshot | null>(null);
   const p2pSenderRef = useRef<P2pSenderSession | null>(null);
@@ -133,6 +135,27 @@ export default function App() {
   const notify = useCallback((e: unknown) => {
     setToast(errorMessage(e));
   }, []);
+
+  useEffect(() => {
+    const sharing = route.name === 'share';
+    const browsing = sharing || route.name === 'home';
+    if (!sharing) connectPhoneOnShare.current = false;
+    let disposed = false;
+    // Apply the route changes in order, so leaving Share also cancels a pairing
+    // that was still starting when the user navigated away.
+    lanWorkspaceUpdate.current = lanWorkspaceUpdate.current.then(async () => {
+      if (disposed) return;
+      await api.lanSetBrowsing(browsing, sharing).catch((error) => {
+        if (!disposed) notify(error);
+      });
+      if (disposed || !sharing || !connectPhoneOnShare.current) return;
+      connectPhoneOnShare.current = false;
+      await api.lanMobileStart().catch((error) => {
+        if (!disposed) notify(error);
+      });
+    });
+    return () => { disposed = true; };
+  }, [route.name, notify]);
 
   const { mini, toggleMini } = useWindowLayout(notify);
 
@@ -560,6 +583,14 @@ export default function App() {
     }
   };
 
+  const startSharePhonePairing = () => {
+    const pairing = lanWorkspaceUpdate.current.then(() =>
+      routeNameRef.current === 'share' ? api.lanMobileStart() : null,
+    );
+    lanWorkspaceUpdate.current = pairing.then(() => {}, () => {});
+    return pairing;
+  };
+
   const incoming = lan?.incoming.find((request) => request.offer.os === 'mobile') ?? lan?.incoming[0];
 
   return (
@@ -594,6 +625,10 @@ export default function App() {
           mini={mini}
           isDragOver={isDragOver}
           onNavigate={navigate}
+          onConnectPhone={() => {
+            connectPhoneOnShare.current = true;
+            go({ name: 'share' });
+          }}
           onOpenLink={() => setModal({ kind: 'link' })}
           onOpenTorrent={() => setModal({ kind: 'torrent' })}
           onRevealFile={(path) => run(() => api.revealInExplorer(path))}
@@ -656,6 +691,7 @@ export default function App() {
           stagedPaths={stagedSharePaths}
           isDragOver={isDragOver}
           phoneRequestPending={incoming?.offer.os === 'mobile'}
+          onStartPhonePairing={startSharePhonePairing}
           onChangeStagedPaths={setStagedSharePaths}
           p2pSender={p2pSenderSnap}
           p2pReceiver={p2pReceiverSnap}

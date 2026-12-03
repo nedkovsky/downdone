@@ -817,6 +817,15 @@ impl AppState {
             lan_manager.clone(),
             download_manager.clone(),
             temp_dir.join("mobile-transfer"),
+            |path| {
+                if cfg!(windows) {
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(error) = crate::commands::reveal_in_explorer(path.to_string_lossy().into_owned()) {
+                            tracing::warn!("Could not show received file in Explorer: {}", error.message);
+                        }
+                    });
+                }
+            },
         );
         let state = Self {
             paths,
