@@ -285,6 +285,10 @@ private struct ActiveDownloadCard: View {
                     P2PRouteBadge(route: route)
                 }
 
+                if let privacy = job.torrentPrivacy {
+                    TorrentPrivacyIcons(privacy: privacy)
+                }
+
                 StatusBadge(
                     color: isSeeding
                         ? .green
@@ -451,6 +455,36 @@ private struct PausedDownloadCard: View {
                 .lineLimit(1)
         }
         .cardStyle()
+    }
+}
+
+struct TorrentPrivacyIcons: View {
+    let privacy: TorrentPrivacyModes
+
+    var body: some View {
+        HStack(spacing: 5) {
+            icon(
+                privacy.requireEncryption ? "lock.fill" : "lock.open",
+                title: L10n.t("Require encrypted peer connections"),
+                enabled: privacy.requireEncryption
+            )
+            icon(
+                privacy.anonymousMode ? "eye.slash.fill" : "eye",
+                title: L10n.t("Anonymous mode (hide client identity)"),
+                enabled: privacy.anonymousMode
+            )
+        }
+        .font(.caption)
+        .fixedSize()
+    }
+
+    private func icon(_ systemName: String, title: String, enabled: Bool) -> some View {
+        let status = enabled ? L10n.t("On") : L10n.t("Off")
+        return Image(systemName: systemName)
+            .foregroundStyle(enabled ? .primary : .tertiary)
+            .help("\(title) · \(status)")
+            .accessibilityLabel(Text(title))
+            .accessibilityValue(Text(status))
     }
 }
 

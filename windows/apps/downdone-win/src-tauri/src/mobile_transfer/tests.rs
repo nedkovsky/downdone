@@ -41,6 +41,10 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
     };
     let (bridge, pending) = Bridge::new(&controller.inner, local, address).unwrap();
     *controller.inner.bridge.lock().unwrap() = Some(bridge.clone());
+    controller.inner.events.send_replace(pending.clone());
+    assert_eq!(controller.start_from_tray().qr_url, pending.qr_url);
+    controller.stop_pairing();
+    assert_eq!(controller.snapshot().qr_url, pending.qr_url);
     let server = tokio::spawn(async move {
         // Loopback harness substitutes the validated address at the listener boundary.
         let remote: SocketAddr = "192.168.1.70:43210".parse().unwrap();

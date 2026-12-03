@@ -16,6 +16,7 @@ struct DownloadEngineProgress: Sendable, Equatable {
     let seederCount: Int?
     let uploadedBytes: Int64?
     let seedRatio: Double?
+    let torrentPrivacy: TorrentPrivacyModes?
     /// P2P-доставка: фактическое имя, итоговый путь и признак папки,
     /// ставшие известными после расшифровки MANIFEST / финализации.
     let deliveredName: String?
@@ -36,6 +37,7 @@ struct DownloadEngineProgress: Sendable, Equatable {
         seederCount: Int? = nil,
         uploadedBytes: Int64? = nil,
         seedRatio: Double? = nil,
+        torrentPrivacy: TorrentPrivacyModes? = nil,
         deliveredName: String? = nil,
         deliveredDestinationURL: URL? = nil,
         deliveredIsDirectory: Bool? = nil,
@@ -52,6 +54,7 @@ struct DownloadEngineProgress: Sendable, Equatable {
         self.seederCount = seederCount
         self.uploadedBytes = uploadedBytes
         self.seedRatio = seedRatio
+        self.torrentPrivacy = torrentPrivacy
         self.deliveredName = deliveredName
         self.deliveredDestinationURL = deliveredDestinationURL
         self.deliveredIsDirectory = deliveredIsDirectory

@@ -41,6 +41,7 @@ struct LANTransferItem: Identifiable, Sendable {
     var name: String
     let peerName: String
     let isIncoming: Bool
+    var isMobile = false
     var state: State
     var code: String?
     var requiresCodeConfirmation = false
@@ -96,6 +97,7 @@ final class LANShareManager: ObservableObject {
     private let clock = ContinuousClock()
     private let sleepPreventer = SleepPreventer()
     private var shareVisible = false
+    private var trayPhoneSharing = false
     private var browsingFromHome = false
     private var stopped = false
     private var browser: NWBrowser?
@@ -182,7 +184,7 @@ final class LANShareManager: ObservableObject {
         self.browsingFromHome = browsingFromHome
         if !visible {
             setActionError(nil)
-            mobileServer.stopPairing()
+            if !trayPhoneSharing { mobileServer.stopPairing() }
         }
         refreshDiscovery()
     }
@@ -359,8 +361,15 @@ final class LANShareManager: ObservableObject {
         transfers.removeAll { $0.id == id }
     }
 
-    func startMobileSharing() {
-        if shareVisible && !stopped { mobileServer.start() }
+    func startMobileSharing(fromTray: Bool = false) {
+        guard !stopped, shareVisible || fromTray else { return }
+        if fromTray { trayPhoneSharing = true }
+        mobileServer.start()
+    }
+
+    func closeTrayPhoneSharing() {
+        trayPhoneSharing = false
+        mobileServer.stop()
     }
 
     func stopMobileSharing() { mobileServer.stop() }
@@ -377,14 +386,14 @@ final class LANShareManager: ObservableObject {
         let operation = Operation(isIncoming: true, isMobile: true)
         operations[id] = operation
         insertTransfer(LANTransferItem(id: id, name: name, peerName: peerName, isIncoming: true,
-                                       state: .waiting, totalBytes: size))
+                                       isMobile: true, state: .waiting, totalBytes: size))
         if let autoDestination {
             operation.accepted = true
             onAccepted?(id, offer, autoDestination)
         } else {
             incoming = LANIncomingRequest(id: id, offer: offer, code: "",
                                           expiresAt: Date().addingTimeInterval(TimeInterval(LANTransfer.approvalSeconds)))
-            showIncomingRequest()
+            if !trayPhoneSharing { showIncomingRequest() }
         }
         return true
     }

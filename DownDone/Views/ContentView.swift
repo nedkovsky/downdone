@@ -97,6 +97,7 @@ struct ContentView: View {
                 if let tray = AppTrayController.shared {
                     let model = appModel
                     tray.attachWindow(window)
+                    tray.lanShareManager = lanShareManager
                     tray.onClosePromptRequested = { [weak model] in
                         model?.showingClosePrompt = true
                     }
@@ -164,6 +165,15 @@ struct ContentView: View {
             }
             if P2PShareLink.isShareURL(url) {
                 appModel.openP2PShareLink(url)
+            } else if url.scheme == "downdone", url.host == "share-files",
+                      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                      (1...100).contains(items.count) {
+                let urls = items.compactMap { item -> URL? in
+                    guard item.name == "file", let path = item.value, path.hasPrefix("/"),
+                          !path.utf8.contains(0) else { return nil }
+                    return URL(fileURLWithPath: path)
+                }
+                if urls.count == items.count { appModel.openShare(with: urls) }
             } else if url.isFileURL, url.pathExtension.lowercased() == "torrent" {
                 appModel.openTorrentFile(url)
             }
@@ -410,14 +420,21 @@ struct ContentView: View {
     }
 }
 
-private struct LANIncomingBannerHost: View {
+struct LANIncomingBannerHost: View {
     @EnvironmentObject private var lanShareManager: LANShareManager
+    var mobileOnly = false
 
     var body: some View {
-        let waiting = lanShareManager.acceptedWaitingTransfers
-        if lanShareManager.incoming != nil || lanShareManager.completedIncoming != nil || !waiting.isEmpty {
+        let waiting = lanShareManager.acceptedWaitingTransfers.filter { !mobileOnly || $0.isMobile }
+        let incoming = lanShareManager.incoming.flatMap { request in
+            !mobileOnly || request.offer.os == "mobile" ? request : nil
+        }
+        let recent = lanShareManager.completedIncoming.flatMap { transfer in
+            !mobileOnly || transfer.isMobile ? transfer : nil
+        }
+        if incoming != nil || recent != nil || !waiting.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                if let request = lanShareManager.incoming {
+                if let request = incoming {
                     LANIncomingBanner(
                         request: request,
                         onAccept: { destination, remember in
@@ -426,7 +443,7 @@ private struct LANIncomingBannerHost: View {
                         onDecline: { lanShareManager.decline(request.id) }
                     )
                     .id(request.id)
-                } else if let received = lanShareManager.completedIncoming, let url = received.deliveredURL {
+                } else if let received = recent, let url = received.deliveredURL {
                     receivedStrip(received, url: url)
                 }
 

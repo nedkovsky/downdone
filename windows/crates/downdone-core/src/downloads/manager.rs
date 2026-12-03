@@ -91,6 +91,7 @@ fn clear_live(j: &mut DownloadJob) {
     j.upload_speed = None;
     j.uploaded_bytes = None;
     j.seed_ratio = None;
+    j.torrent_privacy = None;
     j.p2p_route = None;
 }
 fn resume_job(j: &mut DownloadJob) {
@@ -562,6 +563,9 @@ impl DownloadManager {
         j.seeder_count = p.seeder_count.map(i64::from);
         j.uploaded_bytes = p.uploaded_bytes;
         j.seed_ratio = p.seed_ratio;
+        if let Some(privacy) = p.torrent_privacy {
+            j.torrent_privacy = Some(privacy);
+        }
         j.p2p_route = p.p2p_route;
         if let Some(v) = p.delivered_name {
             j.persisted.name = v;

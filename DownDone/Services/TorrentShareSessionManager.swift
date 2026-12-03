@@ -66,6 +66,7 @@ struct TorrentShareSessionItem: Identifiable, Equatable, Sendable {
     let fileCount: Int
     let autoStopAfterOneCopy: Bool
     let listenPort: UInt16
+    let privacy: TorrentPrivacyModes
     var state: TorrentShareState
     var uploadedBytes: Int64
     var uploadSpeedBytesPerSec: Double?
@@ -170,11 +171,13 @@ final class TorrentShareSessionManager: ObservableObject {
         lastError = nil
         defer { isCreating = false }
 
+        let privacy = TorrentSettings.load().privacyModes
         let created = try await TorrentCreator.create(
             from: urls,
             name: name,
             trackers: trackers ?? defaultTrackers,
-            pieceLength: pieceLength
+            pieceLength: pieceLength,
+            includeCreator: !privacy.anonymousMode
         )
 
         let sessionID = UUID()
@@ -238,7 +241,8 @@ final class TorrentShareSessionManager: ObservableObject {
             listenPort: listenPort,
             dhtPort: dhtPort,
             dhtFilePath: sessionDHTURL.path,
-            autoStopAfterOneCopy: autoStopAfterOneCopy
+            autoStopAfterOneCopy: autoStopAfterOneCopy,
+            privacy: privacy
         )
         do {
             try SecureFiles.createPrivateFile(
@@ -295,6 +299,7 @@ final class TorrentShareSessionManager: ObservableObject {
             fileCount: created.fileCount,
             autoStopAfterOneCopy: autoStopAfterOneCopy,
             listenPort: listenPort,
+            privacy: privacy,
             state: .seeding,
             uploadedBytes: 0,
             uploadSpeedBytesPerSec: nil,
@@ -611,7 +616,8 @@ final class TorrentShareSessionManager: ObservableObject {
         listenPort: UInt16,
         dhtPort: UInt16,
         dhtFilePath: String?,
-        autoStopAfterOneCopy: Bool
+        autoStopAfterOneCopy: Bool,
+        privacy: TorrentPrivacyModes
     ) -> [String] {
         var lines: [String] = [
             "enable-rpc=true",
@@ -637,6 +643,7 @@ final class TorrentShareSessionManager: ObservableObject {
             "show-console-readout=false",
             "summary-interval=0"
         ]
+        lines.append(contentsOf: privacy.aria2Options)
         if let dhtFilePath, !dhtFilePath.isEmpty {
             lines.append("dht-file-path=\(dhtFilePath)")
         }

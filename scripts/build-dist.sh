@@ -381,6 +381,10 @@ codesign --verify "$APP/Contents/Frameworks/OpenSSL.framework" >/dev/null 2>&1 \
 # Ни Gatekeeper, ни Hardened Runtime не отключаются; quarantine-атрибуты
 # пользовательских файлов не затрагиваются.
 
+SHARE_EXTENSION="$APP/Contents/PlugIns/DownDoneShare.appex"
+SHARE_ENTITLEMENTS="$REPO_ROOT/ShareExtension/ShareExtension.entitlements"
+[[ -d "$SHARE_EXTENSION" ]] || die "Не найдено расширение DownDoneShare.appex"
+
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
     echo "  Подпись Developer ID: $CODESIGN_IDENTITY"
 if [[ "$BUNDLE_COMPONENTS" == full ]]; then
@@ -399,6 +403,8 @@ fi
         codesign --force --deep --options runtime --timestamp \
             --sign "$CODESIGN_IDENTITY" "$APP/Contents/Frameworks/Sparkle.framework"
     fi
+    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" \
+        --entitlements "$SHARE_ENTITLEMENTS" "$SHARE_EXTENSION"
     codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP"
     echo "  ВНИМАНИЕ: после подписи Developer ID обновите SHA-256 в bundled-components.json"
     echo "  и DependencyCatalog.swift (см. SIGNING в этом скрипте)."
@@ -406,6 +412,7 @@ elif [[ "${RELEASE_SIGN:-}" == "adhoc" ]]; then
     if [[ -d "$APP/Contents/Frameworks/Sparkle.framework" ]]; then
         codesign --force --deep --sign - "$APP/Contents/Frameworks/Sparkle.framework"
     fi
+    codesign --force --sign - --entitlements "$SHARE_ENTITLEMENTS" "$SHARE_EXTENSION"
     codesign --force --sign - "$APP"
     echo "  Ad-hoc подпись (для публичных open-source релизов GitHub)"
 else
@@ -421,9 +428,11 @@ else
         | grep -Eo '"(Apple Development|Developer ID Application)[^"]*"' \
         | head -1 | tr -d '"')"
     if [[ -n "$LOCAL_IDENTITY" ]]; then
+        codesign --force --sign "$LOCAL_IDENTITY" --entitlements "$SHARE_ENTITLEMENTS" "$SHARE_EXTENSION"
         codesign --force --sign "$LOCAL_IDENTITY" "$APP"
         echo "  Подпись локальным сертификатом: $LOCAL_IDENTITY (стабильный Keychain ACL)"
     else
+        codesign --force --sign - --entitlements "$SHARE_ENTITLEMENTS" "$SHARE_EXTENSION"
         codesign --force --sign - "$APP" 2>/dev/null || true
         echo "  Ad-hoc подпись (сертификат не найден; Keychain может переспрашивать после пересборок)"
     fi

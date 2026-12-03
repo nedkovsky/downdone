@@ -185,6 +185,7 @@ pub(crate) fn job_dto_with_accounts(
         provider_label: p.provider_label.clone(),
         torrent_peers: j.peer_count.and_then(|v| u32::try_from(v).ok()),
         torrent_seeders: j.seeder_count.and_then(|v| u32::try_from(v).ok()),
+        torrent_privacy: j.torrent_privacy,
         upload_speed_bytes_per_sec: j.upload_speed,
         share_ratio: j.seed_ratio,
         is_seeding,
@@ -859,7 +860,11 @@ pub fn lan_mobile_get_state(state: Shared<'_>) -> crate::mobile_transfer::Mobile
 #[tauri::command]
 pub async fn lan_mobile_start(
     state: Shared<'_>,
+    window: tauri::WebviewWindow,
 ) -> Result<crate::mobile_transfer::MobileSnapshot, CommandError> {
+    if window.label() == "phone-qr" {
+        return Ok(state.mobile_transfer.start_from_tray());
+    }
     state.mobile_transfer.start().map_err(|e| err("lan", e))
 }
 #[tauri::command]
@@ -1376,11 +1381,17 @@ pub async fn resolve_magnet_metadata(
         .await
         .map_err(|e| err("proxy", e))?;
     let cache_dir = state.app_support_dir.join("TorrentCache");
+    let privacy = state
+        .torrent_settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .privacy_modes();
     let (cached_path, metadata) = core_resolve_magnet_metadata(
         &aria2_path,
         &magnet_uri,
         &cache_dir,
         Some(&proxy.proxy_url()),
+        privacy,
         Duration::from_secs(45),
     )
     .await
@@ -1519,8 +1530,13 @@ pub async fn create_torrent_share(
     let short_id = &Uuid::new_v4().simple().to_string()[..8];
     let output_torrent_path = shares_dir.join(format!("{stem}-{short_id}.torrent"));
 
+    let include_creator = !state
+        .torrent_settings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .anonymous_mode;
     let created = tokio::task::spawn_blocking(move || {
-        create_torrent_from_path(&source, &output_torrent_path, &trackers)
+        create_torrent_from_path(&source, &output_torrent_path, &trackers, include_creator)
     })
     .await
     .map_err(|e| err("torrent", e))?
@@ -2591,12 +2607,16 @@ pub fn quit_app(app: AppHandle, state: Shared<'_>) -> Result<(), CommandError> {
 pub fn update_tray_labels(
     app: AppHandle,
     open_label: String,
+    phone_label: String,
     quit_label: String,
 ) -> Result<(), CommandError> {
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let menu = crate::build_tray_menu(&app, &open_label, &quit_label)
+        let menu = crate::build_tray_menu(&app, &open_label, &phone_label, &quit_label)
             .map_err(|e| err("tray", e))?;
         tray.set_menu(Some(menu)).map_err(|e| err("tray", e))?;
+    }
+    if let Some(window) = app.get_webview_window("phone-qr") {
+        window.set_title(&phone_label).map_err(|e| err("window", e))?;
     }
     Ok(())
 }

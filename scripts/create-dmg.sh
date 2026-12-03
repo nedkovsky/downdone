@@ -6,7 +6,9 @@
 #   - символическая ссылка на /Applications
 #
 # Установщик .pkg не используется: пользователь копирует приложение перетаскиванием.
-# Требуется подготовленный dist/DownDone.app (scripts/build-dist.sh).
+# Для локальной сборки нужны dist/DownDone.app (scripts/build-dist.sh) и dmgbuild:
+#   python3 -m venv build/dmg-tools
+#   build/dmg-tools/bin/python -m pip install --only-binary=:all: --require-hashes -r scripts/dmg/requirements.txt
 
 set -euo pipefail
 
@@ -18,6 +20,7 @@ APP="$DIST_DIR/DownDone.app"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo 1.0)"
 VOLNAME="DownDone"
 DMG="$DIST_DIR/DownDone-$VERSION-arm64.dmg"
+DMGBUILD="$REPO_ROOT/build/dmg-tools/bin/dmgbuild"
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
@@ -35,24 +38,20 @@ fi
 
 codesign --verify --strict "$APP" || die "Подпись .app не прошла проверку"
 
-say "Подготовка содержимого DMG (v$VERSION)"
-STAGING="$(mktemp -d)/DownDone"
-mkdir -p "$STAGING"
-cp -R "$APP" "$STAGING/DownDone.app"
-ln -s /Applications "$STAGING/Applications"
-ls -la "$STAGING"
+[[ -x "$DMGBUILD" ]] || die "Установите dmgbuild:
+  python3 -m venv build/dmg-tools
+  build/dmg-tools/bin/python -m pip install --only-binary=:all: --require-hashes -r scripts/dmg/requirements.txt"
 
-say "Создание DMG"
-rm -f "$DMG"
-hdiutil create \
-    -volname "$VOLNAME" \
-    -srcfolder "$STAGING" \
-    -format UDZO \
-    -ov \
-    "$DMG" | tail -2
+STAGING="$(mktemp -d "$DIST_DIR/.dmg.XXXXXXXX")"
+trap 'rm -rf "$STAGING"' EXIT
+STAGED_DMG="$STAGING/${DMG##*/}"
+
+say "Создание DMG с оформлением Finder (v$VERSION)"
+"$DMGBUILD" -s scripts/dmg/settings.json "$VOLNAME" "$STAGED_DMG"
 
 say "Проверка DMG"
-hdiutil verify "$DMG" | tail -1
+hdiutil verify "$STAGED_DMG" | tail -1
+mv -f "$STAGED_DMG" "$DMG"
 echo "----------------------------------------------------------------"
 echo "Готово: $DMG"
 hdiutil imageinfo "$DMG" | grep -E "Format:|Size Information" || true

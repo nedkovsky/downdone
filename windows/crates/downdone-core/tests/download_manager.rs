@@ -889,14 +889,20 @@ fn persisted_job_backwards_compat_new_fields_and_torrent_settings() {
     assert_eq!(defaults.seed_ratio_limit, 1.0);
     assert_eq!(defaults.seed_time_minutes, 60);
     assert!(defaults.require_encryption);
+    assert!(defaults.anonymous_mode);
     assert!(!defaults.trackers_only);
     assert!(defaults.enable_ipv6_dht);
     assert_eq!(defaults.listen_port, 0);
     assert_eq!(defaults.dht_listen_port, 0);
 
     let partial: TorrentSettings =
-        serde_json::from_str(r#"{"maxConcurrentTorrents":4,"seedAfterDownload":false}"#).unwrap();
+        serde_json::from_str(
+            r#"{"maxConcurrentTorrents":4,"seedAfterDownload":false,"requireEncryption":false}"#,
+        )
+        .unwrap();
     assert_eq!(partial.max_concurrent_torrents, 4);
     assert!(!partial.seed_after_download);
     assert_eq!(partial.seed_time_minutes, 60);
+    assert!(!partial.require_encryption);
+    assert!(partial.anonymous_mode);
 }

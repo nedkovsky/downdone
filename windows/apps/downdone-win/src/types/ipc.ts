@@ -55,6 +55,11 @@ export interface DirectoryListingDto {
   items: StorageItemDto[];
 }
 
+export interface TorrentPrivacyModes {
+  requireEncryption: boolean;
+  anonymousMode: boolean;
+}
+
 export interface DownloadJobDto {
   id: string;
   name: string;
@@ -81,6 +86,7 @@ export interface DownloadJobDto {
   providerLabel: string | null;
   torrentPeers: number | null;
   torrentSeeders: number | null;
+  torrentPrivacy: TorrentPrivacyModes | null;
   uploadSpeedBytesPerSec: number | null;
   shareRatio: number | null;
   isSeeding: boolean;
@@ -106,14 +112,13 @@ export type Language = LanguageSetting;
 export type OverwriteBehavior = 'ask' | 'skip' | 'replace';
 export type CloseBehavior = 'ask' | 'minimizeToTray' | 'quit';
 
-export interface TorrentSettings {
+export interface TorrentSettings extends TorrentPrivacyModes {
   maxConcurrentTorrents: number;
   maxDownloadLimitKbps: number;
   maxUploadLimitKbps: number;
   seedAfterDownload: boolean;
   seedRatioLimit: number;
   seedTimeMinutes: number;
-  requireEncryption: boolean;
   trackersOnly: boolean;
   enableIpv6Dht: boolean;
   listenPort: number;
@@ -128,6 +133,7 @@ export const DEFAULT_TORRENT_SETTINGS: TorrentSettings = {
   seedRatioLimit: 1.0,
   seedTimeMinutes: 60,
   requireEncryption: true,
+  anonymousMode: true,
   trackersOnly: false,
   enableIpv6Dht: true,
   listenPort: 0,

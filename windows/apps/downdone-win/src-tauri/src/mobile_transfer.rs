@@ -30,7 +30,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
@@ -141,6 +141,7 @@ struct Bridge {
     state: Mutex<Pairing>,
     events: watch::Sender<BrowserState>,
     shutdown: CancellationToken,
+    tray_pairing: AtomicBool,
     active: AtomicUsize,
     sockets: Arc<Semaphore>,
     archive_slot: Semaphore,
@@ -249,8 +250,31 @@ impl MobileTransfer {
     }
 
     pub fn start(&self) -> io::Result<MobileSnapshot> {
+        self.start_pairing(false)
+    }
+
+    pub fn start_from_tray(&self) -> MobileSnapshot {
+        match self.start_pairing(true) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let snapshot = MobileSnapshot {
+                    error: Some(error.to_string()),
+                    ..MobileSnapshot::default()
+                };
+                if self.inner.bridge.lock().unwrap().is_none() {
+                    self.inner.events.send_replace(snapshot.clone());
+                }
+                snapshot
+            }
+        }
+    }
+
+    fn start_pairing(&self, from_tray: bool) -> io::Result<MobileSnapshot> {
         let mut current = self.inner.bridge.lock().unwrap();
-        if current.is_some() {
+        if let Some(bridge) = current.as_ref() {
+            if from_tray {
+                bridge.tray_pairing.store(true, Ordering::Relaxed);
+            }
             return Ok(self.snapshot());
         }
         let local = local_subnet()?;
@@ -258,6 +282,7 @@ impl MobileTransfer {
         listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(listener)?;
         let (bridge, snapshot) = Bridge::new(&self.inner, local, listener.local_addr()?)?;
+        bridge.tray_pairing.store(from_tray, Ordering::Relaxed);
         *current = Some(bridge.clone());
         self.inner.events.send_replace(snapshot.clone());
         tokio::spawn(bridge.run(listener));
@@ -277,6 +302,9 @@ impl MobileTransfer {
         let Some(bridge) = current.as_ref() else {
             return;
         };
+        if bridge.tray_pairing.load(Ordering::Relaxed) {
+            return;
+        }
         {
             let state = bridge.state.lock().unwrap();
             if matches!(*state, Pairing::Connected(_)) {
@@ -371,6 +399,7 @@ impl Bridge {
             }),
             events: watch::channel(BrowserState::default()).0,
             shutdown: CancellationToken::new(),
+            tray_pairing: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             sockets: Arc::new(Semaphore::new(2)),
             archive_slot: Semaphore::new(1),

@@ -120,6 +120,10 @@ export function TorrentSettingsSection({
           <span>{t('requireEncryption')}</span>
         </label>
         <label className="settings-toggle">
+          <input type="checkbox" checked={settings.anonymousMode} onChange={(e) => onChange({ anonymousMode: e.target.checked })} />
+          <span>{t('anonymousMode')}</span>
+        </label>
+        <label className="settings-toggle">
           <input type="checkbox" checked={settings.trackersOnly} onChange={(e) => onChange({ trackersOnly: e.target.checked })} />
           <span>{t('trackersOnly')}</span>
         </label>
@@ -140,6 +144,7 @@ export function TorrentSettingsSection({
           </label>
           <button type="submit" disabled={!portsChanged}>{shortLabels ? text('Apply', 'Применить') : t('save')}</button>
         </form>
+        <small>{t('torrentPrivacyHint')}</small>
       </div>
 
       <div className="settings-group settings-item">

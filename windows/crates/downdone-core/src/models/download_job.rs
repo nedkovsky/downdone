@@ -99,6 +99,7 @@ pub struct TorrentSettings {
     pub seed_ratio_limit: f64,
     pub seed_time_minutes: u32,
     pub require_encryption: bool,
+    pub anonymous_mode: bool,
     pub trackers_only: bool,
     pub enable_ipv6_dht: bool,
     pub listen_port: u16,
@@ -114,10 +115,27 @@ impl Default for TorrentSettings {
             seed_ratio_limit: 1.0,
             seed_time_minutes: 60,
             require_encryption: true,
+            anonymous_mode: true,
             trackers_only: false,
             enable_ipv6_dht: true,
             listen_port: 0,
             dht_listen_port: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentPrivacyModes {
+    pub require_encryption: bool,
+    pub anonymous_mode: bool,
+}
+
+impl TorrentSettings {
+    pub fn privacy_modes(&self) -> TorrentPrivacyModes {
+        TorrentPrivacyModes {
+            require_encryption: self.require_encryption,
+            anonymous_mode: self.anonymous_mode,
         }
     }
 }
@@ -296,6 +314,7 @@ pub struct DownloadJob {
     pub upload_speed: Option<f64>,
     pub uploaded_bytes: Option<i64>,
     pub seed_ratio: Option<f64>,
+    pub torrent_privacy: Option<TorrentPrivacyModes>,
     pub p2p_route: Option<String>,
 }
 impl From<PersistedDownloadJob> for DownloadJob {
@@ -311,6 +330,7 @@ impl From<PersistedDownloadJob> for DownloadJob {
             upload_speed: None,
             uploaded_bytes: None,
             seed_ratio: None,
+            torrent_privacy: None,
             p2p_route: None,
         }
     }

@@ -17,12 +17,14 @@ use tauri::{
 pub(crate) fn build_tray_menu(
     app: &tauri::AppHandle,
     open_label: &str,
+    phone_label: &str,
     quit_label: &str,
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let open_item = MenuItem::with_id(app, "tray-open", open_label, true, None::<&str>)?;
+    let phone_item = MenuItem::with_id(app, "tray-phone-qr", phone_label, true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "tray-quit", quit_label, true, None::<&str>)?;
-    Menu::with_items(app, &[&open_item, &separator, &quit_item])
+    Menu::with_items(app, &[&open_item, &phone_item, &separator, &quit_item])
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -168,7 +170,8 @@ pub fn run() {
             let handle = app.handle().clone();
             app.manage(state.clone());
 
-            let tray_menu = build_tray_menu(app.handle(), "Open DownDone", "Quit DownDone")?;
+            let tray_menu =
+                build_tray_menu(app.handle(), "Open DownDone", "Connect phone (QR)", "Quit DownDone")?;
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
                 .tooltip("DownDone")
@@ -176,6 +179,17 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "tray-open" => {
                         show_main_window(app);
+                    }
+                    "tray-phone-qr" => {
+                        if let Some(window) = app.get_webview_window("phone-qr") {
+                            let state = app.state::<Arc<state::AppState>>().inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                state.mobile_transfer.start_from_tray();
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                                let _ = window.emit("phone-qr:shown", ());
+                            });
+                        }
                     }
                     "tray-quit" => {
                         if let Some(state) = app.try_state::<Arc<state::AppState>>() {
@@ -261,6 +275,18 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "phone-qr" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if let Some(state) = window.try_state::<Arc<state::AppState>>() {
+                        if !state.force_quit.load(Ordering::SeqCst) {
+                            api.prevent_close();
+                            state.mobile_transfer.stop();
+                            let _ = window.hide();
+                        }
+                    }
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
@@ -284,6 +310,7 @@ pub fn run() {
                             settings::CloseBehavior::Quit => {
                                 state.force_quit.store(true, Ordering::SeqCst);
                                 state.shutdown();
+                                window.app_handle().exit(0);
                             }
                             settings::CloseBehavior::Ask => {
                                 api.prevent_close();
@@ -431,6 +458,7 @@ mod tests {
         P2pReceiveStartedDto, PendingOpenTargetDto, ResolvedAnyLinkDto,
         TorrentAssociationStatusDto, YtdlpUpdateInfoDto,
     };
+    use downdone_core::models::download_job::TorrentPrivacyModes;
 
     #[test]
     fn frontend_dtos_use_camel_case_and_exclude_credentials() {
@@ -472,6 +500,10 @@ mod tests {
             provider_label: Some("BitTorrent".into()),
             torrent_peers: Some(5),
             torrent_seeders: Some(2),
+            torrent_privacy: Some(TorrentPrivacyModes {
+                require_encryption: true,
+                anonymous_mode: false,
+            }),
             upload_speed_bytes_per_sec: Some(128.0),
             share_ratio: Some(0.5),
             is_seeding: false,
@@ -519,6 +551,8 @@ mod tests {
         assert_eq!(job["downloadedBytes"], 0);
         assert_eq!(job["providerLabel"], "BitTorrent");
         assert_eq!(job["torrentPeers"], 5);
+        assert_eq!(job["torrentPrivacy"]["requireEncryption"], true);
+        assert_eq!(job["torrentPrivacy"]["anonymousMode"], false);
         assert_eq!(job["canStopSeeding"], false);
         assert_eq!(pending["sessionId"], "session");
         assert_eq!(resolved["kind"], "directHttp");

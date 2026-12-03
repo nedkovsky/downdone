@@ -124,7 +124,8 @@ enum TorrentCreator {
         from urls: [URL],
         name: String? = nil,
         trackers: [String] = defaultTrackers,
-        pieceLength: Int? = nil
+        pieceLength: Int? = nil,
+        includeCreator: Bool = true
     ) async throws -> CreatedTorrent {
         guard !urls.isEmpty else {
             throw TorrentCreatorError.emptySelection
@@ -134,7 +135,8 @@ enum TorrentCreator {
                 from: urls,
                 name: name,
                 trackers: trackers,
-                pieceLength: pieceLength
+                pieceLength: pieceLength,
+                includeCreator: includeCreator
             )
         }.value
     }
@@ -151,7 +153,8 @@ enum TorrentCreator {
         from rawURLs: [URL],
         name: String?,
         trackers: [String],
-        pieceLength: Int?
+        pieceLength: Int?,
+        includeCreator: Bool
     ) throws -> CreatedTorrent {
         let urls = rawURLs.map(\.standardizedFileURL)
         guard !urls.isEmpty else {
@@ -354,10 +357,12 @@ enum TorrentCreator {
             .filter { !$0.isEmpty }
 
         var rootDict: [String: BencodeValue] = [
-            "created by": TorrentBencode.string("DownDone"),
             "creation date": .integer(Int64(Date().timeIntervalSince1970)),
             "info": .dictionary(infoDict)
         ]
+        if includeCreator {
+            rootDict["created by"] = TorrentBencode.string("DownDone")
+        }
         if let firstTracker = cleanedTrackers.first {
             rootDict["announce"] = TorrentBencode.string(firstTracker)
             rootDict["announce-list"] = .list(

@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, File, FileDown, Folder, Link, Monitor, QrCode, Shield, Smartphone, Upload, X } from 'lucide-react';
-import qrcode from 'qrcode-generator';
 import { api } from '../api/tauri';
+import { usePhonePairingCode } from '../components/PhonePairingCode';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatSpeed } from '../utils/format';
-import type { CreatedTorrentShareDto, LanMobileSnapshot, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
+import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
+import type { CreatedTorrentShareDto, DownloadJobDto, LanMobileSnapshot, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
 
 function pathParts(path: string) {
@@ -15,6 +16,7 @@ function pathParts(path: string) {
 
 export interface ShareViewProps {
   lan: LanSnapshot | null;
+  jobs: DownloadJobDto[];
   language: Language;
   stagedPaths: string[];
   isDragOver: boolean;
@@ -31,6 +33,7 @@ export interface ShareViewProps {
 
 export function ShareView({
   lan,
+  jobs,
   language,
   stagedPaths,
   isDragOver,
@@ -51,19 +54,14 @@ export function ShareView({
   const mobileRevision = useRef(0);
   const pairingPanel = useRef<HTMLDivElement>(null);
 
-  const mobileQr = useMemo(() => {
-    if (!mobile?.qrUrl) return null;
-    const code = qrcode(0, 'M');
-    code.addData(mobile.qrUrl);
-    code.make();
-    return code.createDataURL(5);
-  }, [mobile?.qrUrl]);
+  const mobileQr = usePhonePairingCode(mobile?.qrUrl);
 
   // Torrent share state
   const [choosingTorrent, setChoosingTorrent] = useState(false);
   const [torrentSource, setTorrentSource] = useState<string>('');
   const [creatingTorrent, setCreatingTorrent] = useState(false);
   const [createdTorrent, setCreatedTorrent] = useState<CreatedTorrentShareDto | null>(null);
+  const torrentPrivacy = jobs.find((job) => job.id === createdTorrent?.jobId)?.torrentPrivacy;
 
   useEffect(() => {
     if (mobileQr) pairingPanel.current?.scrollIntoView({ block: 'nearest' });
@@ -506,6 +504,7 @@ export function ShareView({
             <div className="share-transfer-row">
               <div className="toolbar" style={{ marginBottom: 0 }}>
                 <strong>{createdTorrent.name}</strong>
+                {torrentPrivacy && <TorrentPrivacyIcons privacy={torrentPrivacy} language={language} />}
                 <span className="badge green-badge">{t('seeding')}</span>
                 <span className="badge">
                   {formatBytes(createdTorrent.totalSizeBytes)} · {createdTorrent.fileCount}{' '}

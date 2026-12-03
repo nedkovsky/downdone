@@ -336,7 +336,8 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                                 peerCount: status.connections,
                                 seederCount: status.seeders,
                                 uploadedBytes: status.uploadLength,
-                                seedRatio: ratio
+                                seedRatio: ratio,
+                                torrentPrivacy: settings.privacyModes
                             ))
                             if stopSeedingRequested.contains(job.id) {
                                 await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
@@ -347,6 +348,7 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                                 status,
                                 info: torrentInfo,
                                 transferStarted: transferStarted,
+                                privacy: settings.privacyModes,
                                 progress: progress
                             )
                         }
@@ -582,6 +584,7 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
         _ status: Aria2TorrentStatus,
         info: TorrentJobInfo,
         transferStarted: Bool,
+        privacy: TorrentPrivacyModes,
         progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
     ) {
         let selected = Set(info.selectedIndices)
@@ -617,7 +620,8 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             stage: stage,
             uploadSpeed: status.uploadSpeed,
             peerCount: status.connections,
-            seederCount: status.seeders
+            seederCount: status.seeders,
+            torrentPrivacy: privacy
         ))
     }
 
@@ -1033,10 +1037,7 @@ struct TorrentRuntimeConfiguration {
                 }
             }
         }
-        if settings.requirePeerEncryption {
-            lines.append("bt-require-crypto=true")
-            lines.append("bt-min-crypto-level=arc4")
-        }
+        lines.append(contentsOf: settings.privacyModes.aria2Options)
         if let proxyURL, !proxyURL.isEmpty {
             lines.append("http-proxy=\(proxyURL)")
             lines.append("https-proxy=\(proxyURL)")

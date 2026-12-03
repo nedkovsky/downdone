@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/tauri';
+import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatEta, formatSpeed } from '../utils/format';
 import type { DownloadJobDto, Language } from '../types/ipc';
@@ -103,6 +104,7 @@ export function DownloadsView({
                 <strong>{j.name}</strong>
                 {providerText && <span className="badge">{providerText}</span>}
                 <span className="badge">{j.engineKind}</span>
+                {j.torrentPrivacy && <TorrentPrivacyIcons privacy={j.torrentPrivacy} language={language} />}
                 <span className={`badge ${j.isSeeding ? 'green-badge' : ''}`}>
                   {statusLabel(j)}
                 </span>

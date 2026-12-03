@@ -718,8 +718,11 @@ struct Verify10C {
         )
         check(
             lines.contains("bt-require-crypto=true")
-                && lines.contains("bt-min-crypto-level=arc4"),
-            "B-10-2.14: requirePeerEncryption=true emits bt-require-crypto=true and bt-min-crypto-level=arc4"
+                && lines.contains("bt-min-crypto-level=arc4")
+                && lines.contains("peer-id-prefix=")
+                && lines.contains("peer-agent=BitTorrent")
+                && lines.contains("user-agent=BitTorrent"),
+            "B-10-2.14: torrent configuration requires ARC4 and masks the client fingerprint"
         )
         check(
             lines.contains("enable-dht=false")
@@ -743,7 +746,7 @@ struct Verify10C {
             enableDHT: false,
             enableDHT6: false,
             enablePEX: false,
-            requireCrypto: true
+            privacy: isolatedSettings.privacyModes
         )
         let joinedMetaArgs = metaArgs.joined(separator: " ")
         check(
@@ -757,8 +760,30 @@ struct Verify10C {
                 && !joinedMetaArgs.contains("all-proxy")
                 && !joinedMetaArgs.contains("yd-proxypass")
                 && metaArgs.contains("--bt-require-crypto=true")
-                && metaArgs.contains("--bt-min-crypto-level=arc4"),
-            "B-10-2.17: TorrentMetadataService.arguments has zero proxy credentials in CLI args and passes crypto flags"
+                && metaArgs.contains("--bt-min-crypto-level=arc4")
+                && metaArgs.contains("--peer-id-prefix=")
+                && metaArgs.contains("--peer-agent=BitTorrent")
+                && metaArgs.contains("--user-agent=BitTorrent"),
+            "B-10-2.17: magnet lookup uses both privacy modes and keeps proxy credentials off the CLI"
+        )
+        let shareLines = TorrentShareSessionManager.configurationLines(
+            endpoint: endpoint,
+            listenPort: 51413,
+            dhtPort: 51414,
+            dhtFilePath: nil,
+            autoStopAfterOneCopy: true,
+            privacy: isolatedSettings.privacyModes
+        )
+        check(
+            isolatedSettings.privacyModes.aria2Options.allSatisfy(shareLines.contains),
+            "B-10-2.18: shared torrents apply the same privacy flags"
+        )
+        check(
+            TorrentSettings(requirePeerEncryption: false).privacyModes.aria2Options
+                == ["peer-id-prefix=", "peer-agent=BitTorrent", "user-agent=BitTorrent"]
+                && TorrentSettings(anonymousMode: false).privacyModes.aria2Options
+                    == ["bt-require-crypto=true", "bt-min-crypto-level=arc4"],
+            "B-10-2.19: both privacy modes can be disabled independently"
         )
     }
 

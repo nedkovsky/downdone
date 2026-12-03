@@ -1,5 +1,6 @@
 use downdone_core::{
     media::{MediaExportOptions, MediaMetadata},
+    models::download_job::TorrentPrivacyModes,
     p2p::P2pManifest,
     torrent::TorrentMetadata,
 };
@@ -102,6 +103,7 @@ pub struct DownloadJobDto {
     pub provider_label: Option<String>,
     pub torrent_peers: Option<u32>,
     pub torrent_seeders: Option<u32>,
+    pub torrent_privacy: Option<TorrentPrivacyModes>,
     pub upload_speed_bytes_per_sec: Option<f64>,
     pub share_ratio: Option<f64>,
     pub is_seeding: bool,

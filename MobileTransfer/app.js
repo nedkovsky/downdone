@@ -13,8 +13,9 @@
       pairFailed: 'Could not connect. Open the Share tab in DownDone and scan a new QR code.',
       disconnected: 'Disconnected. You can close this page.',
       sendHeading: 'Send to computer',
-      sendHint: 'Choose photos or files, then accept them in DownDone on your computer.',
-      chooseFiles: 'Choose files',
+      sendHint: 'Choose photos, videos, or files, then accept them in DownDone on your computer.',
+      chooseMedia: 'From gallery',
+      chooseFiles: 'From files',
       cancel: 'Cancel sending',
       receiveHeading: 'From your computer',
       noDownloads: 'Files sent from DownDone will appear here.',
@@ -47,8 +48,9 @@
       pairFailed: 'Не удалось подключиться. Откройте раздел «Поделиться» в DownDone и отсканируйте новый QR-код.',
       disconnected: 'Соединение закрыто. Можно закрыть страницу.',
       sendHeading: 'Отправить на компьютер',
-      sendHint: 'Выберите фото или файлы, затем подтвердите приём в DownDone на компьютере.',
-      chooseFiles: 'Выбрать файлы',
+      sendHint: 'Выберите фото, видео или файлы, затем подтвердите приём в DownDone на компьютере.',
+      chooseMedia: 'Из галереи',
+      chooseFiles: 'Из файлов',
       cancel: 'Отменить отправку',
       receiveHeading: 'С компьютера',
       noDownloads: 'Здесь появятся файлы, отправленные из DownDone.',
@@ -83,7 +85,7 @@
   const byId = (id) => document.getElementById(id);
   const connectionStatus = byId('connection-status');
   const disconnectButton = byId('disconnect');
-  const filesInput = byId('files');
+  const fileInputs = [byId('media'), byId('files')];
   const cancelButton = byId('cancel');
   const uploadPanel = byId('upload');
   const uploadName = byId('upload-name');
@@ -116,7 +118,7 @@
   function setConnection(state, message) {
     connectionStatus.dataset.state = state;
     if (connectionStatus.textContent !== message) connectionStatus.textContent = message;
-    filesInput.disabled = !connected || disconnecting;
+    for (const input of fileInputs) input.disabled = !connected || disconnecting;
     disconnectButton.hidden = !session;
     disconnectButton.disabled = disconnecting;
   }
@@ -430,12 +432,16 @@
     setConnection(state, message);
   }
 
-  filesInput.addEventListener('change', () => {
-    queuedFiles.push(...filesInput.files);
-    filesInput.value = '';
-    renderUpload();
-    sendNextFile();
-  });
+  for (const input of fileInputs) {
+    input.addEventListener('change', () => {
+      if (session && !disconnecting) {
+        for (const file of input.files) queuedFiles.push(file);
+      }
+      input.value = '';
+      if (activeUpload) renderUpload();
+      else void sendNextFile();
+    });
+  }
   byId('photo-close').addEventListener('click', () => photoViewer.close());
   photoViewer.addEventListener('close', () => {
     if (!photoViewer.open) photoImage.removeAttribute('src');

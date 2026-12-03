@@ -185,11 +185,20 @@ jobs:
         run: python3 scripts/fetch-macos-components.py
       - name: Check localization
         run: python3 scripts/check-l10n.py
+      - name: Fetch previous macOS archives for delta updates
+        if: ${{ !inputs.build_only }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/fetch-macos-delta-bases.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RUNNER_TEMP/downdone-delta-bases"
       - name: Build macOS arm64 application with bundled components
         env:
           RELEASE_SIGN: adhoc
           BUNDLE_COMPONENTS: full
         run: bash scripts/build-dist.sh
+      - name: Install macOS disk image packaging tools
+        run: |
+          python3 -m venv build/dmg-tools
+          build/dmg-tools/bin/python -m pip install --only-binary=:all: --require-hashes -r scripts/dmg/requirements.txt
       - name: Package and sign Sparkle update
         if: ${{ !inputs.build_only }}
         env:

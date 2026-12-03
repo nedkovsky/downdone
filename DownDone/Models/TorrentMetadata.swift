@@ -1,5 +1,10 @@
 import Foundation
 
+struct TorrentPrivacyModes: Equatable, Sendable {
+    let requireEncryption: Bool
+    let anonymousMode: Bool
+}
+
 /// Откуда получены метаданные торрента: magnet-ссылка или локальный .torrent.
 enum TorrentSourceKind: String, Codable, Hashable, Sendable {
     case magnet

@@ -47,6 +47,7 @@ final class AppUpdater: NSObject, ObservableObject {
     private var downloadedBytes: UInt64 = 0
     private var userInitiatedCheck = false
     private var isInstallingRequested = false
+    private var recheckAfterDismissal = false
 
     override init() {
         super.init()
@@ -116,10 +117,18 @@ final class AppUpdater: NSObject, ObservableObject {
             phase = .error(L10n.t("Updates are not configured in this build."))
             return
         }
-        if case .available = phase, pendingInstallReply != nil {
+        guard !isBusy else { return }
+        if case .available = phase, let reply = pendingInstallReply {
+            pendingInstallReply = nil
+            recheckAfterDismissal = true
+            phase = .checking
+            reply(.dismiss)
             return
         }
-        guard !isBusy else { return }
+        startManualCheck()
+    }
+
+    private func startManualCheck() {
         userInitiatedCheck = true
         phase = .checking
         updater.checkForUpdates()
@@ -145,6 +154,7 @@ final class AppUpdater: NSObject, ObservableObject {
     }
 
     func cancelOngoingOperation() {
+        recheckAfterDismissal = false
         activeCancellation?()
         activeCancellation = nil
         userInitiatedCheck = false
@@ -159,6 +169,10 @@ extension AppUpdater: SPUUpdaterDelegate {
     nonisolated func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
         Task { @MainActor in
             self.lastCheckedAt = updater.lastUpdateCheckDate ?? Date()
+            if self.recheckAfterDismissal {
+                self.recheckAfterDismissal = false
+                self.startManualCheck()
+            }
         }
     }
 }
@@ -292,6 +306,7 @@ extension AppUpdater: SPUUserDriver {
         pendingInstallReply = nil
         userInitiatedCheck = false
         isInstallingRequested = false
+        guard !recheckAfterDismissal else { return }
         switch phase {
         case .upToDate, .error:
             break

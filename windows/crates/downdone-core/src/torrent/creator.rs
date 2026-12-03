@@ -59,6 +59,7 @@ pub fn create_torrent_from_path(
     source_path: &Path,
     output_torrent_path: &Path,
     trackers: &[String],
+    include_creator: bool,
 ) -> Result<CreatedTorrent, TorrentError> {
     let root_meta = fs::symlink_metadata(source_path)?;
     if root_meta.file_type().is_symlink() {
@@ -162,7 +163,9 @@ pub fn create_torrent_from_path(
         .unwrap_or(0);
 
     let mut root_dict = BTreeMap::new();
-    root_dict.insert(b"created by".to_vec(), BencodeValue::from_str("DownDone"));
+    if include_creator {
+        root_dict.insert(b"created by".to_vec(), BencodeValue::from_str("DownDone"));
+    }
     root_dict.insert(b"creation date".to_vec(), BencodeValue::Int(now_secs));
     root_dict.insert(b"info".to_vec(), info_val);
 

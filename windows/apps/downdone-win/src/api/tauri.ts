@@ -195,8 +195,8 @@ export const api = {
 
   hideToTray: () => invoke<void>('hide_to_tray'),
   quitApp: () => invoke<void>('quit_app'),
-  updateTrayLabels: (openLabel: string, quitLabel: string) =>
-    invoke<void>('update_tray_labels', { openLabel, quitLabel }),
+  updateTrayLabels: (openLabel: string, phoneLabel: string, quitLabel: string) =>
+    invoke<void>('update_tray_labels', { openLabel, phoneLabel, quitLabel }),
   onCloseRequested: (callback: () => void) =>
     listen<void>('app:close-requested', () => callback()),
 

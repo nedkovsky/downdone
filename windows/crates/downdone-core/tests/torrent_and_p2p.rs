@@ -1,6 +1,6 @@
 use downdone_core::{
     downloads::engine::DownloadEngine,
-    models::download_job::DownloadEngineKind,
+    models::download_job::{DownloadEngineKind, TorrentSettings},
     p2p::{
         compute_file_sha256, compute_tail_hash, parse_p2p_share_link, prepare_send_manifest,
         read_verified_chunk, validate_ice_servers, verify_sender_tail_hash, P2pError, P2pManifest,
@@ -242,7 +242,7 @@ fn torrent_create_and_parse_single_file_roundtrip() {
         "http://127.0.0.1:8080/announce".to_string(), // must be stripped
     ];
 
-    let created = create_torrent_from_path(&src_file, &out_torrent, &trackers).unwrap();
+    let created = create_torrent_from_path(&src_file, &out_torrent, &trackers, false).unwrap();
     assert_eq!(created.name, "archive.bin");
     assert_eq!(created.total_size_bytes, payload.len() as u64);
     assert_eq!(created.file_count, 1);
@@ -250,6 +250,7 @@ fn torrent_create_and_parse_single_file_roundtrip() {
     assert!(out_torrent.is_file());
 
     let bytes = fs::read(&out_torrent).unwrap();
+    assert!(!bytes.windows(b"created by".len()).any(|key| key == b"created by"));
     let parsed = parse_torrent_bytes(&bytes).unwrap();
     assert_eq!(parsed.info_hash, created.info_hash);
     assert_eq!(parsed.name, "archive.bin");
@@ -298,6 +299,7 @@ fn torrent_create_and_parse_multi_file_directory_skips_symlinks() {
         &folder,
         &out_torrent,
         &["https://tracker.example.com/announce".to_string()],
+        true,
     )
     .unwrap();
 
@@ -387,7 +389,7 @@ async fn torrent_engine_config_and_metadata_cache_work() {
 
     // Create a torrent and seed it into cache_dir/<info_hash>.torrent
     let temp_torrent = tmp.path().join("temp.torrent");
-    let created = create_torrent_from_path(&src_file, &temp_torrent, &[]).unwrap();
+    let created = create_torrent_from_path(&src_file, &temp_torrent, &[], false).unwrap();
     let cached_file = cache_dir.join(format!("{}.torrent", created.info_hash));
     fs::copy(&temp_torrent, &cached_file).unwrap();
 
@@ -397,6 +399,7 @@ async fn torrent_engine_config_and_metadata_cache_work() {
         &created.magnet_uri,
         &cache_dir,
         None,
+        TorrentSettings::default().privacy_modes(),
         Duration::from_secs(2),
     )
     .await
@@ -418,6 +421,7 @@ async fn torrent_engine_config_and_metadata_cache_work() {
         seed_ratio_limit: 1.5,
         seed_time_minutes: 60,
         require_encryption: true,
+        anonymous_mode: true,
         trackers_only: true,
         enable_ipv6_dht: true,
         listen_port: Some(51413),
@@ -431,6 +435,10 @@ async fn torrent_engine_config_and_metadata_cache_work() {
     assert!(args.contains(&"--no-conf=true".to_string()));
     assert!(args.contains(&"--bt-enable-lpd=false".to_string()));
     assert!(args.contains(&"--bt-require-crypto=true".to_string()));
+    assert!(args.contains(&"--bt-min-crypto-level=arc4".to_string()));
+    assert!(args.contains(&"--peer-id-prefix=".to_string()));
+    assert!(args.contains(&"--peer-agent=BitTorrent".to_string()));
+    assert!(args.contains(&"--user-agent=BitTorrent".to_string()));
     assert!(args.contains(&"--enable-dht=false".to_string())); // trackers_only disables DHT
     assert!(args.contains(&"--enable-dht6=false".to_string()));
     assert!(args.contains(&"--enable-peer-exchange=false".to_string()));
@@ -444,6 +452,20 @@ async fn torrent_engine_config_and_metadata_cache_work() {
     assert!(args.contains(&"--https-proxy=http://127.0.0.1:8118".to_string()));
     assert!(args.contains(&"--ftp-proxy=http://127.0.0.1:8118".to_string()));
     assert!(args.contains(&"--no-proxy=".to_string()));
+
+    let anonymous_only = TorrentRuntimeConfig {
+        require_encryption: false,
+        ..cfg.clone()
+    };
+    let args = build_aria2_args(&anonymous_only, 6800, "secret123", tmp.path(), false);
+    assert!(args.contains(&"--bt-require-crypto=false".to_string()));
+    assert!(!args.iter().any(|arg| arg.starts_with("--bt-min-crypto-level=")));
+    assert!(args.contains(&"--peer-id-prefix=".to_string()));
+
+    let encryption_only = TorrentRuntimeConfig { anonymous_mode: false, ..cfg };
+    let args = build_aria2_args(&encryption_only, 6800, "secret123", tmp.path(), false);
+    assert!(args.contains(&"--bt-min-crypto-level=arc4".to_string()));
+    assert!(!args.iter().any(|arg| arg.starts_with("--peer-agent=")));
 }
 
 // ============================================================================

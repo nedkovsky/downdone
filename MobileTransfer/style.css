@@ -144,7 +144,14 @@ p { color: var(--muted); font-size: 14px; }
 .quiet { padding: 6px 10px; background: var(--soft); color: var(--ink); }
 .quiet:hover { background: var(--hover); }
 
-.file-picker { position: relative; margin-top: 12px; }
+.file-picker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.file-picker { position: relative; }
 
 .file-picker input {
   position: absolute;

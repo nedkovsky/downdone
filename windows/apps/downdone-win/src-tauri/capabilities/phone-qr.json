@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "phone-qr",
+  "description": "Subscribe to transfer updates in the phone pairing window",
+  "windows": ["phone-qr"],
+  "permissions": ["core:event:default"]
+}

@@ -29,11 +29,17 @@
 
     <section class="card" aria-labelledby="send-heading">
       <h2 id="send-heading" data-text="sendHeading">Send to computer</h2>
-      <p data-text="sendHint">Choose photos or files, then accept them in DownDone on your computer.</p>
-      <label class="button file-picker">
-        <input id="files" type="file" multiple disabled>
-        <span data-text="chooseFiles">Choose files</span>
-      </label>
+      <p data-text="sendHint">Choose photos, videos, or files, then accept them in DownDone on your computer.</p>
+      <div class="file-picker-actions">
+        <label class="button file-picker">
+          <input id="media" type="file" accept="image/*,video/*" multiple disabled>
+          <span data-text="chooseMedia">From gallery</span>
+        </label>
+        <label class="quiet file-picker">
+          <input id="files" type="file" multiple disabled>
+          <span data-text="chooseFiles">From files</span>
+        </label>
+      </div>
       <div id="upload" class="upload" hidden>
         <p id="upload-name" class="file-name"></p>
         <p id="upload-status" role="status"></p>

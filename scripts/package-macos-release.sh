@@ -32,12 +32,21 @@ ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
 
 if [[ "$BUILD_ONLY" == false ]]; then
     [[ -n "${SPARKLE_EDDSA_PRIVATE_KEY:-}" ]] || { echo 'SPARKLE_EDDSA_PRIVATE_KEY is missing' >&2; exit 1; }
+    if [[ -n "${RUNNER_TEMP:-}" ]]; then
+        for base in "$RUNNER_TEMP"/downdone-delta-bases/DownDone-*-arm64.zip; do
+            [[ -f "$base" ]] || continue
+            cp -n "$base" release-assets/
+        done
+    fi
     # No shell tracing; pipe the masked environment secret directly into Sparkle.
     printf '%s\n' "$SPARKLE_EDDSA_PRIVATE_KEY" | \
         build/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast \
-        --ed-key-file - --maximum-deltas 0 \
+        --ed-key-file - --versions "$BUILD" --maximum-deltas 3 \
         --download-url-prefix "https://github.com/${GITHUB_REPOSITORY:-nedkovsky/downdone}/releases/download/$TAG/" \
         release-assets
+    for archive in release-assets/DownDone-*-arm64.zip; do
+        if [[ "$archive" != "$ZIP" ]]; then rm -- "$archive"; fi
+    done
     python3 scripts/verify-macos-appcast.py "$TAG" release-assets
 fi
 # generate_appcast scans DMGs too; add the installer only after it has scanned the ZIP.

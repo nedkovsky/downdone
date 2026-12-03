@@ -438,6 +438,7 @@ pub fn torrent_runtime_config(
             u64::from(settings.seed_time_minutes)
         },
         require_encryption: settings.require_encryption,
+        anonymous_mode: settings.anonymous_mode,
         trackers_only: settings.trackers_only,
         enable_ipv6_dht: settings.enable_ipv6_dht,
         listen_port: (settings.listen_port >= 1024).then_some(settings.listen_port),

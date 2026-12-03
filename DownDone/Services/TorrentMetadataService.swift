@@ -146,7 +146,7 @@ struct TorrentMetadataService: TorrentMetadataFetching {
             enableDHT: allowDiscovery,
             enableDHT6: allowDiscovery && settings.enableDHT6,
             enablePEX: allowDiscovery,
-            requireCrypto: settings.requirePeerEncryption
+            privacy: settings.privacyModes
         )
 
         let processTask = Task {
@@ -265,7 +265,7 @@ struct TorrentMetadataService: TorrentMetadataFetching {
         enableDHT: Bool = true,
         enableDHT6: Bool = false,
         enablePEX: Bool = true,
-        requireCrypto: Bool = false
+        privacy: TorrentPrivacyModes = TorrentSettings().privacyModes
     ) -> [String] {
         var args: [String] = []
         if let confPath, !confPath.isEmpty {
@@ -293,10 +293,7 @@ struct TorrentMetadataService: TorrentMetadataFetching {
             "--auto-save-interval=1",
             "--stop-with-process=\(getpid())"
         ])
-        if requireCrypto {
-            args.append("--bt-require-crypto=true")
-            args.append("--bt-min-crypto-level=arc4")
-        }
+        args.append(contentsOf: privacy.aria2Options.map { "--\($0)" })
         args.append(magnet)
         return args
     }

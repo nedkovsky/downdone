@@ -920,6 +920,7 @@ final class DownloadManager: ObservableObject {
             job.seedRatio = nil
             job.errorMessage = nil
             job.stage = job.engineID == .ytdlp ? .preparing : nil
+            job.torrentPrivacy = nil
             if !job.isDirectory {
                 job.totalBytes = job.totalBytes ?? job.expectedSize
             }
@@ -1014,6 +1015,9 @@ final class DownloadManager: ObservableObject {
             job.seederCount = snapshot.seederCount
             job.uploadedBytes = snapshot.uploadedBytes
             job.seedRatio = snapshot.seedRatio
+            if let privacy = snapshot.torrentPrivacy {
+                job.torrentPrivacy = privacy
+            }
         }
         if job.engineID == .p2pShare, let route = snapshot.p2pRoute {
             job.p2pRoute = route
@@ -1086,6 +1090,7 @@ final class DownloadManager: ObservableObject {
             job.seederCount = nil
             job.uploadedBytes = nil
             job.seedRatio = nil
+            job.torrentPrivacy = nil
             job.p2pRoute = nil
             job.stage = nil
 

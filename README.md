@@ -32,7 +32,7 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
     </td>
     <td width="50%" valign="top">
       <h3>🧲 Choose your torrent files</h3>
-      <p>Open a magnet link or a .torrent file and select the files you want, without a separate torrent client.</p>
+      <p>Open a magnet link or a .torrent file and select the files you want. Peer encryption and anonymous mode are enabled by default.</p>
       <sub>macOS · Windows</sub>
     </td>
   </tr>
@@ -85,7 +85,7 @@ curl --fail --location --output "$work_dir/DownDone-macOS-arm64.dmg" \
 
 Install DownDone on your Mac or Windows PC and use Safari on iPhone or a modern browser such as Chrome on Android. The phone needs no DownDone app.
 
-1. On the same trusted Wi-Fi network, click **Connect (QR)** in the home screen’s **Share** card and scan the code with your phone. You can also start from **Share → Nearby Devices**.
+1. On the same trusted Wi-Fi network, choose **Connect phone (QR)** from the macOS menu bar or Windows system tray and scan the code with your phone. You can also use **Connect (QR)** in the home screen’s **Share** card or open **Share → Nearby Devices**.
 2. To send to the phone, select files or folders in DownDone and click **Send** beside the phone. Folders and batches download as a ZIP.
 3. To send to the computer, select photos or files in the phone’s browser and accept the transfer in DownDone.
 
@@ -95,6 +95,7 @@ To send a file over the internet, use **Create Link** in Share. The recipient ca
 
 - Cloud credentials use system storage: **macOS Keychain** or **Windows Credential Manager**.
 - Computer-to-computer transfers and one-time internet links use encryption. QR phone transfers use unencrypted HTTP on the local network. One-time internet sharing does not upload file contents to the signaling server.
+- BitTorrent requires encrypted peer connections and masks client details by default. Peers can still see your IP address. Both settings are available under **BitTorrent → Network & Privacy**.
 - Bundled macOS components are checked against pinned SHA-256 hashes, and app updates on macOS and Windows require verified digital signatures.
 
 Internet sharing requires a direct peer connection; restrictive networks can prevent it.

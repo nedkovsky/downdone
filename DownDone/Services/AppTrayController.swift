@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import SwiftUI
 
 enum CloseBehavior: String, CaseIterable, Identifiable, Sendable {
     case ask = "ask"
@@ -35,9 +36,12 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     var closeBehavior: CloseBehavior = CloseBehavior.load()
     var onClosePromptRequested: (() -> Void)?
+    weak var lanShareManager: LANShareManager?
 
     private var statusItem: NSStatusItem?
     private var openMenuItem: NSMenuItem?
+    private var phoneMenuItem: NSMenuItem?
+    private var phonePanel: NSPanel?
     private var quitMenuItem: NSMenuItem?
     private weak var mainWindow: NSWindow?
     nonisolated(unsafe) private weak var forwardedWindowDelegate: NSWindowDelegate?
@@ -108,12 +112,14 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func refreshMenuTitles() {
         openMenuItem?.title = L10n.t("Open DownDone")
+        phoneMenuItem?.title = L10n.t("Connect phone (QR)")
         quitMenuItem?.title = L10n.t("Quit DownDone")
     }
 
     // MARK: - NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === phonePanel { return true }
         if isForceQuitting {
             return true
         }
@@ -135,6 +141,15 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
             sender.orderOut(nil)
             return false
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === phonePanel {
+            phonePanel = nil
+            lanShareManager?.closeTrayPhoneSharing()
+        } else {
+            forwardedWindowDelegate?.windowWillClose?(notification)
         }
     }
 
@@ -178,6 +193,14 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
         openItem.target = self
         menu.addItem(openItem)
 
+        let phoneItem = NSMenuItem(
+            title: L10n.t("Connect phone (QR)"),
+            action: #selector(handleConnectPhone),
+            keyEquivalent: ""
+        )
+        phoneItem.target = self
+        menu.addItem(phoneItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
@@ -191,6 +214,7 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
         item.menu = menu
         statusItem = item
         openMenuItem = openItem
+        phoneMenuItem = phoneItem
         quitMenuItem = quitItem
     }
 
@@ -237,6 +261,32 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func handleOpenDownDone() {
         showMainWindow()
+    }
+
+    @objc private func handleConnectPhone() {
+        guard let lanShareManager else { return }
+        if phonePanel == nil {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 410, height: 360),
+                styleMask: [.titled, .closable, .utilityWindow],
+                backing: .buffered,
+                defer: false
+            )
+            panel.title = L10n.t("Connect phone (QR)")
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.delegate = self
+            panel.contentViewController = NSHostingController(
+                rootView: TrayPhoneShareView()
+                    .environmentObject(lanShareManager)
+                    .environmentObject(LocalizationManager.shared)
+            )
+            panel.center()
+            phonePanel = panel
+        }
+        lanShareManager.startMobileSharing(fromTray: true)
+        NSApp.activate(ignoringOtherApps: true)
+        phonePanel?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func handleQuitDownDone() {

@@ -1,5 +1,5 @@
 use crate::models::download_job::{
-    DownloadEngineKind, DownloadJob, LinkResourceType, TorrentJobInfo,
+    DownloadEngineKind, DownloadJob, LinkResourceType, TorrentJobInfo, TorrentPrivacyModes,
 };
 use async_trait::async_trait;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -20,6 +20,7 @@ pub struct DownloadEngineProgress {
     pub seeder_count: Option<u32>,
     pub uploaded_bytes: Option<i64>,
     pub seed_ratio: Option<f64>,
+    pub torrent_privacy: Option<TorrentPrivacyModes>,
     pub delivered_name: Option<String>,
     pub delivered_destination: Option<PathBuf>,
     pub delivered_is_directory: Option<bool>,

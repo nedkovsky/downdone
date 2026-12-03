@@ -840,6 +840,13 @@ struct Verify10 {
               "57. 0 КБ/с означает «без ограничения», а не запрет отдачи")
         check(loaded.maxConcurrentDownloads == TorrentSettings.maximumConcurrentDownloads,
               "58. Параллельность ограничена сверху")
+        check(loaded.requirePeerEncryption && loaded.anonymousMode,
+              "Оба режима приватности включены по умолчанию")
+        settings.requirePeerEncryption = false
+        settings.anonymousMode = false
+        settings.save(defaults: defaults)
+        check(TorrentSettings.load(defaults: defaults).privacyModes == settings.privacyModes,
+              "Явное отключение обоих режимов сохраняется")
 
         check(!TorrentSettings.privacyNoticeAcknowledged(defaults: defaults),
               "59. Уведомление о приватности не подтверждено по умолчанию")

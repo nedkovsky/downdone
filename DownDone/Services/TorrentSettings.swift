@@ -14,8 +14,8 @@ struct TorrentSettings: Equatable, Sendable {
     static let seedRatioLimitKey = "torrentSeedRatioLimit"
     static let seedTimeMinutesKey = "torrentSeedTimeMinutes"
 
-    // B-10-2: P2P Network Isolation (opt-in)
     static let requirePeerEncryptionKey = "torrentRequirePeerEncryption"
+    static let anonymousModeKey = "torrentAnonymousMode"
     static let disablePeerDiscoveryKey = "torrentDisablePeerDiscovery"
 
     // B-10-4: DHT over IPv6 & Manual Ports (default OFF / auto)
@@ -40,6 +40,7 @@ struct TorrentSettings: Equatable, Sendable {
     var seedRatioLimit: Double
     var seedTimeMinutes: Int
     var requirePeerEncryption: Bool
+    var anonymousMode: Bool
     var disablePeerDiscovery: Bool
     var enableDHT6: Bool
     var manualListenPort: UInt16?
@@ -53,7 +54,8 @@ struct TorrentSettings: Equatable, Sendable {
         seedAfterDownload: Bool = false,
         seedRatioLimit: Double = TorrentSettings.defaultSeedRatioLimit,
         seedTimeMinutes: Int = 0,
-        requirePeerEncryption: Bool = false,
+        requirePeerEncryption: Bool = true,
+        anonymousMode: Bool = true,
         disablePeerDiscovery: Bool = false,
         enableDHT6: Bool = false,
         manualListenPort: UInt16? = nil,
@@ -67,6 +69,7 @@ struct TorrentSettings: Equatable, Sendable {
         self.seedRatioLimit = Self.clampSeedRatio(seedRatioLimit)
         self.seedTimeMinutes = Self.clampSeedTimeMinutes(seedTimeMinutes)
         self.requirePeerEncryption = requirePeerEncryption
+        self.anonymousMode = anonymousMode
         self.disablePeerDiscovery = disablePeerDiscovery
         self.enableDHT6 = enableDHT6
         self.manualListenPort = manualListenPort.flatMap { Self.sanitizeManualPort(Int($0)) }
@@ -86,7 +89,10 @@ struct TorrentSettings: Equatable, Sendable {
                 ? defaultSeedRatioLimit
                 : defaults.double(forKey: seedRatioLimitKey),
             seedTimeMinutes: defaults.integer(forKey: seedTimeMinutesKey),
-            requirePeerEncryption: defaults.bool(forKey: requirePeerEncryptionKey),
+            requirePeerEncryption: defaults.object(forKey: requirePeerEncryptionKey) == nil
+                || defaults.bool(forKey: requirePeerEncryptionKey),
+            anonymousMode: defaults.object(forKey: anonymousModeKey) == nil
+                || defaults.bool(forKey: anonymousModeKey),
             disablePeerDiscovery: defaults.bool(forKey: disablePeerDiscoveryKey),
             enableDHT6: defaults.bool(forKey: enableDHT6Key),
             manualListenPort: sanitizeManualPort(defaults.integer(forKey: manualListenPortKey)),
@@ -103,6 +109,7 @@ struct TorrentSettings: Equatable, Sendable {
         defaults.set(Self.clampSeedRatio(seedRatioLimit), forKey: Self.seedRatioLimitKey)
         defaults.set(Self.clampSeedTimeMinutes(seedTimeMinutes), forKey: Self.seedTimeMinutesKey)
         defaults.set(requirePeerEncryption, forKey: Self.requirePeerEncryptionKey)
+        defaults.set(anonymousMode, forKey: Self.anonymousModeKey)
         defaults.set(disablePeerDiscovery, forKey: Self.disablePeerDiscoveryKey)
         defaults.set(enableDHT6, forKey: Self.enableDHT6Key)
         if let port = manualListenPort.flatMap({ Self.sanitizeManualPort(Int($0)) }) {
@@ -116,6 +123,10 @@ struct TorrentSettings: Equatable, Sendable {
             defaults.removeObject(forKey: Self.manualDHTPortKey)
         }
         defaults.set(Self.clampCacheRetentionDays(cacheRetentionDays), forKey: Self.cacheRetentionDaysKey)
+    }
+
+    var privacyModes: TorrentPrivacyModes {
+        TorrentPrivacyModes(requireEncryption: requirePeerEncryption, anonymousMode: anonymousMode)
     }
 
     var downloadLimitBytesPerSecond: Int64? {
@@ -165,4 +176,17 @@ struct TorrentSettings: Equatable, Sendable {
     участникам сети. Во время скачивания возможна отдача данных другим \
     участникам. DownDone не обеспечивает анонимность.
     """
+}
+
+extension TorrentPrivacyModes {
+    var aria2Options: [String] {
+        var options: [String] = []
+        if requireEncryption {
+            options += ["bt-require-crypto=true", "bt-min-crypto-level=arc4"]
+        }
+        if anonymousMode {
+            options += ["peer-id-prefix=", "peer-agent=BitTorrent", "user-agent=BitTorrent"]
+        }
+        return options
+    }
 }

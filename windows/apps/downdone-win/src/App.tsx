@@ -335,7 +335,7 @@ export default function App() {
   useEffect(() => {
     if (!settingsLoaded) return;
     const translate = createTranslator(settings.language);
-    void api.updateTrayLabels(translate('trayOpen'), translate('trayQuit')).catch(() => {});
+    void api.updateTrayLabels(translate('trayOpen'), translate('connectPhoneQr'), translate('trayQuit')).catch(() => {});
   }, [settingsLoaded, settings.language]);
 
   // CLI startup open-target routing (.torrent file or downdone:// P2P link)
@@ -690,6 +690,7 @@ export default function App() {
       {route.name === 'share' && (
         <ShareView
           lan={lan}
+          jobs={jobs}
           language={settings.language}
           stagedPaths={stagedSharePaths}
           isDragOver={isDragOver}

@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { ProviderIcon } from '../components/ProviderIcon';
+import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatEta, formatRelativeDate, formatSpeed } from '../utils/format';
 import type { AccountDto, DownloadJobDto, Language, LanSnapshot } from '../types/ipc';
@@ -344,8 +345,11 @@ export function BentoHomeView({
                   )}
 
                   <div className="job-main">
-                    <div className="job-name" title={job.name}>
-                      {job.name}
+                    <div className="job-title">
+                      <div className="job-name" title={job.name}>
+                        {job.name}
+                      </div>
+                      {job.torrentPrivacy && <TorrentPrivacyIcons privacy={job.torrentPrivacy} language={language} />}
                     </div>
                     <div className="job-sub">
                       <span className={job.isSeeding ? 'seeding-text' : ''}>
@@ -588,31 +592,31 @@ export function BentoHomeView({
 
         {/* Share Card: interactive drop zone + localized status dot */}
         <section className={`bento-card share-card ${isDragOver ? 'drop-target' : ''}`}>
-          <div className="home-share-heading">
-            <button
-              className="card-heading heading-link"
-              onClick={() => onNavigate('/share')}
-              title={t('allShares')}
-            >
-              <span>{t('share')}</span>
-              <span className="drill-icon">
-                <ChevronRight size={13} />
-              </span>
-            </button>
-            {connectPhone}
-          </div>
+          <button
+            className="card-heading heading-link"
+            onClick={() => onNavigate('/share')}
+            title={t('allShares')}
+          >
+            <span>{t('share')}</span>
+            <span className="drill-icon">
+              <ChevronRight size={13} />
+            </span>
+          </button>
 
           <button className="share-drop-btn" onClick={() => onNavigate('/share')}>
             {t('dropToShare')}
           </button>
 
           {nearbyDevices(2)}
-          {hasActiveShare && (
-            <div className="share-status-row">
-              <span className="status-dot red" aria-hidden="true" />
-              <span>{shareStatusText()}</span>
-            </div>
-          )}
+          <div className="home-share-footer">
+            {hasActiveShare && (
+              <div className="share-status-row">
+                <span className="status-dot red" aria-hidden="true" />
+                <span>{shareStatusText()}</span>
+              </div>
+            )}
+            {connectPhone}
+          </div>
         </section>
 
         {/* Completed Card: count badge, empty state, click-to-reveal */}

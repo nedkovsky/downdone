@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "downdone-win"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

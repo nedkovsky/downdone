@@ -12,7 +12,7 @@ use crate::{
         DownloadEngine, DownloadEngineProgress, DownloadExecutionOutcome, JobControl, ProgressSink,
     },
     http::SafeHttpProxy,
-    models::download_job::{DownloadEngineKind, DownloadJob},
+    models::download_job::{DownloadEngineKind, DownloadJob, TorrentPrivacyModes},
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -44,6 +44,7 @@ pub struct TorrentRuntimeConfig {
     pub seed_ratio_limit: f64,
     pub seed_time_minutes: u64,
     pub require_encryption: bool,
+    pub anonymous_mode: bool,
     pub trackers_only: bool,
     pub enable_ipv6_dht: bool,
     pub listen_port: Option<u16>,
@@ -59,12 +60,22 @@ impl Default for TorrentRuntimeConfig {
             seed_after_download: false,
             seed_ratio_limit: 1.0,
             seed_time_minutes: 0,
-            require_encryption: false,
+            require_encryption: true,
+            anonymous_mode: true,
             trackers_only: false,
             enable_ipv6_dht: false,
             listen_port: None,
             dht_listen_port: None,
             proxy_url: None,
+        }
+    }
+}
+
+impl TorrentRuntimeConfig {
+    fn privacy_modes(&self) -> TorrentPrivacyModes {
+        TorrentPrivacyModes {
+            require_encryption: self.require_encryption,
+            anonymous_mode: self.anonymous_mode,
         }
     }
 }
@@ -76,6 +87,7 @@ pub async fn resolve_magnet_metadata(
     magnet_uri: &str,
     cache_dir: &Path,
     proxy_url: Option<&str>,
+    privacy: TorrentPrivacyModes,
     timeout: Duration,
 ) -> Result<(PathBuf, TorrentMetadata), TorrentError> {
     let parsed = parse_magnet_uri(magnet_uri)?;
@@ -115,6 +127,7 @@ pub async fn resolve_magnet_metadata(
         format!("--stop-with-process={}", std::process::id()),
     ];
 
+    add_privacy_args(&mut args, privacy);
     if let Some(proxy) = proxy_url {
         add_proxy_args(&mut args, proxy);
     }
@@ -244,14 +257,6 @@ pub fn build_aria2_args(
         "--bt-load-saved-metadata=false".to_string(),
         "--bt-enable-lpd=false".to_string(),
         format!(
-            "--bt-require-crypto={}",
-            if config.require_encryption {
-                "true"
-            } else {
-                "false"
-            }
-        ),
-        format!(
             "--enable-dht={}",
             if allow_discovery { "true" } else { "false" }
         ),
@@ -270,9 +275,7 @@ pub fn build_aria2_args(
         format!("--stop-with-process={}", std::process::id()),
     ];
 
-    if config.require_encryption {
-        args.push("--bt-min-crypto-level=arc4".to_string());
-    }
+    add_privacy_args(&mut args, config.privacy_modes());
 
     if config.seed_after_download {
         let ratio = if config.seed_ratio_limit.is_finite() && config.seed_ratio_limit > 0.0 {
@@ -322,6 +325,20 @@ pub fn build_aria2_args(
 
 fn configured_proxy_url(proxy: Option<&str>) -> Option<&str> {
     proxy.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn add_privacy_args(args: &mut Vec<String>, privacy: TorrentPrivacyModes) {
+    args.push(format!("--bt-require-crypto={}", privacy.require_encryption));
+    if privacy.require_encryption {
+        args.push("--bt-min-crypto-level=arc4".into());
+    }
+    if privacy.anonymous_mode {
+        args.extend([
+            "--peer-id-prefix=".into(),
+            "--peer-agent=BitTorrent".into(),
+            "--user-agent=BitTorrent".into(),
+        ]);
+    }
 }
 
 async fn start_default_proxy(proxy: Option<&str>) -> Result<Option<SafeHttpProxy>, TorrentError> {
@@ -579,7 +596,8 @@ impl TorrentDownloadEngine {
                     }
 
                     let is_seeding = status.is_seeding();
-                    let progress = status.to_engine_progress(is_seeding);
+                    let mut progress = status.to_engine_progress(is_seeding);
+                    progress.torrent_privacy = Some(config.privacy_modes());
                     on_progress(progress);
 
                     if status.is_error() {

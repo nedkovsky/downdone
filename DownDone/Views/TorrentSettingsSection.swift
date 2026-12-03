@@ -286,6 +286,18 @@ struct TorrentSettingsSection: View {
                 .toggleStyle(.checkbox)
 
                 Toggle(
+                    L10n.t("Anonymous mode (hide client identity)"),
+                    isOn: Binding(
+                        get: { settings.anonymousMode },
+                        set: { value in
+                            settings.anonymousMode = value
+                            settings.save()
+                        }
+                    )
+                )
+                .toggleStyle(.checkbox)
+
+                Toggle(
                     L10n.t("Disable DHT and peer exchange (tracker-only)"),
                     isOn: Binding(
                         get: { settings.disablePeerDiscovery },
@@ -334,6 +346,11 @@ struct TorrentSettingsSection: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Text(L10n.t("Privacy settings apply when a torrent starts or resumes. Peers can still see your IP address."))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Text(L10n.t("HTTP/HTTPS trackers and web seeds are routed through a local filtering proxy. UPnP, NAT-PMP, and Local Peer Discovery remain disabled."))
                 .font(.caption2)

@@ -445,15 +445,12 @@ struct BentoHomeView: View {
 
     private func shareCard(mini: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                BentoCardHeaderLink(
-                    title: L10n.t("Share"),
-                    help: L10n.t("All Shares"),
-                    palette: palette
-                ) {
-                    appModel.navigate(to: .share)
-                }
-                connectPhoneButton
+            BentoCardHeaderLink(
+                title: L10n.t("Share"),
+                help: L10n.t("All Shares"),
+                palette: palette
+            ) {
+                appModel.navigate(to: .share)
             }
 
             Button {
@@ -472,14 +469,18 @@ struct BentoHomeView: View {
             .buttonStyle(.plain)
 
             nearbyShareDevices(limit: 2)
-            if activeSharedFilesCount > 0 {
-                HStack(spacing: 6) {
-                    BentoStatusDot(color: palette.red)
-                    Text(L10n.plural("%lld files", count: activeSharedFilesCount, defaultOne: "%lld file", defaultOther: "%lld files"))
-                        .font(.caption)
-                        .foregroundStyle(palette.muted)
-                        .monospacedDigit()
+            HStack(spacing: 8) {
+                if activeSharedFilesCount > 0 {
+                    HStack(spacing: 6) {
+                        BentoStatusDot(color: palette.red)
+                        Text(L10n.plural("%lld files", count: activeSharedFilesCount, defaultOne: "%lld file", defaultOther: "%lld files"))
+                            .font(.caption)
+                            .foregroundStyle(palette.muted)
+                            .monospacedDigit()
+                    }
                 }
+                Spacer(minLength: 0)
+                connectPhoneButton
             }
         }
         .padding(14)
@@ -501,7 +502,7 @@ struct BentoHomeView: View {
     }
 
     private var miniShareBar: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .bottom, spacing: 8) {
             Button {
                 appModel.navigate(to: .share)
             } label: {
@@ -833,12 +834,17 @@ private struct BentoActiveDownloadRow: View {
                 }
 
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(job.name)
-                        .font(.system(size: mini ? 12 : 13, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(job.name)
+                    HStack(spacing: 6) {
+                        Text(job.name)
+                            .font(.system(size: mini ? 12 : 13, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(job.name)
+                        if let privacy = job.torrentPrivacy {
+                            TorrentPrivacyIcons(privacy: privacy)
+                        }
+                    }
 
                     HStack(spacing: 8) {
                         Text(sizeText)

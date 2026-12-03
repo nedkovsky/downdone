@@ -364,13 +364,7 @@ struct ShareView: View {
         } else if mobile.pairing {
             VStack(alignment: .leading, spacing: 8) {
                 if let url = mobile.qrURL, let qr = Self.phoneQR(url) {
-                    Image(decorative: qr, scale: 1)
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: 152, height: 152)
-                        .padding(14)
-                        .background(.white, in: RoundedRectangle(cornerRadius: 8))
-                        .accessibilityLabel(L10n.t("Phone connection QR code"))
+                    PhonePairingImage(image: qr)
                     Text(L10n.t("Scan with your phone’s camera on the same local network."))
                     Text(L10n.t("Phone transfers use unencrypted HTTP on this network."))
                         .foregroundStyle(.secondary)
@@ -393,7 +387,7 @@ struct ShareView: View {
         }
     }
 
-    private static func phoneQR(_ url: URL) -> CGImage? {
+    static func phoneQR(_ url: URL) -> CGImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(url.absoluteString.utf8)
         filter.correctionLevel = "M"
@@ -791,6 +785,9 @@ private struct TorrentShareSessionCard: View {
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color.accentColor.opacity(0.14)))
                             .foregroundStyle(Color.accentColor)
+                        if session.state.isActive {
+                            TorrentPrivacyIcons(privacy: session.privacy)
+                        }
                     }
 
                     HStack(spacing: 6) {
@@ -1123,5 +1120,64 @@ private struct ShareActionIconButton: View {
         if disabled { return .secondary.opacity(0.45) }
         if let tint { return tint }
         return .primary
+    }
+}
+
+private struct PhonePairingImage: View {
+    let image: CGImage
+
+    var body: some View {
+        Image(decorative: image, scale: 1)
+            .interpolation(.none)
+            .resizable()
+            .frame(width: 152, height: 152)
+            .padding(14)
+            .background(.white, in: RoundedRectangle(cornerRadius: 8))
+            .accessibilityLabel(L10n.t("Phone connection QR code"))
+    }
+}
+
+struct TrayPhoneShareView: View {
+    @EnvironmentObject private var lanShareManager: LANShareManager
+    @EnvironmentObject private var localization: LocalizationManager
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                pairingContent
+                    .padding(16)
+                    .frame(maxWidth: .infinity)
+                LANIncomingBannerHost(mobileOnly: true)
+            }
+        }
+        .id(localization.effectiveLanguageCode)
+        .environment(\.locale, localization.locale)
+        .frame(width: 410, height: 360)
+    }
+
+    @ViewBuilder
+    private var pairingContent: some View {
+        let mobile = lanShareManager.mobile
+        if let peer = mobile.peerName {
+            Label(peer, systemImage: "iphone")
+                .font(.headline)
+            Button(L10n.t("Disconnect")) { lanShareManager.stopMobileSharing() }
+        } else if let url = mobile.qrURL, let image = ShareView.phoneQR(url) {
+            PhonePairingImage(image: image)
+            Text(L10n.t("Scan with your phone’s camera on the same local network."))
+                .multilineTextAlignment(.center)
+            Text(L10n.t("Phone transfers use unencrypted HTTP on this network."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if mobile.pairing {
+            ProgressView()
+        } else {
+            if let error = mobile.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
+            Button(L10n.t("Connect phone (QR)")) { lanShareManager.startMobileSharing(fromTray: true) }
+                .buttonStyle(.borderedProminent)
+        }
     }
 }
