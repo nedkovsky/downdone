@@ -102,6 +102,14 @@ final class LANStaging {
         )
     }
 
+    static func availableDestination(_ url: URL) -> URL? {
+        let files = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard files.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue, files.isWritableFile(atPath: url.path) else { return nil }
+        return url
+    }
+
     static func write(_ data: Data, to fd: Int32) throws {
         try data.withUnsafeBytes { buffer in
             guard let address = buffer.baseAddress else { return }

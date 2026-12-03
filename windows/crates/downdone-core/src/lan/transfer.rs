@@ -29,7 +29,9 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn source_paths(&self) -> impl Iterator<Item = (&ManifestEntry, &Path)> {
-        self.files.iter().zip(self.sources.iter().map(PathBuf::as_path))
+        self.files
+            .iter()
+            .zip(self.sources.iter().map(PathBuf::as_path))
     }
 }
 
@@ -69,6 +71,8 @@ pub fn build_manifest(
             preview: vec![],
             is_multi_file: multi,
             directory_count: 0,
+            device_key: None,
+            device_proof: None,
         },
         directories: vec![],
         files: vec![],
@@ -168,10 +172,30 @@ async fn recv<S: AsyncRead + Unpin>(s: &mut S, c: &mut Channel) -> io::Result<Me
     Message::decode(&c.decrypt(&wire::read_frame(s).await?)?)
 }
 
+fn sender_proof_message(channel: &Channel) -> Vec<u8> {
+    [
+        b"DownDone-LAN-v1/sender-proof/".as_slice(),
+        &channel.transcript,
+    ]
+    .concat()
+}
+
+fn verified_sender_key(offer: &Offer, channel: &Channel) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::signature::{UnparsedPublicKey, ED25519};
+    let key = STANDARD.decode(offer.device_key.as_ref()?).ok()?;
+    let signature = STANDARD.decode(offer.device_proof.as_ref()?).ok()?;
+    UnparsedPublicKey::new(&ED25519, &key)
+        .verify(&sender_proof_message(channel), &signature)
+        .ok()?;
+    Some(STANDARD.encode(key))
+}
+
 /// Confirm receives the locally derived SAS and returns whether the user confirmed it.
 pub async fn send_transfer<S, C, CF, P>(
     mut stream: S,
-    manifest: Manifest,
+    mut manifest: Manifest,
+    signing_key: Option<&ring::signature::Ed25519KeyPair>,
     confirm: C,
     progress: P,
 ) -> io::Result<()>
@@ -182,6 +206,12 @@ where
     P: FnMut(Progress),
 {
     let mut c = handshake(&mut stream, Role::Sender).await?;
+    if let Some(key) = signing_key {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ring::signature::KeyPair;
+        manifest.offer.device_key = Some(STANDARD.encode(key.public_key()));
+        manifest.offer.device_proof = Some(STANDARD.encode(key.sign(&sender_proof_message(&c))));
+    }
     send(&mut stream, &mut c, Message::Offer(manifest.offer.clone())).await?;
     let decision = tokio::time::timeout(Duration::from_secs(65), confirm(c.sas.clone()));
     tokio::pin!(decision);
@@ -283,11 +313,14 @@ where
     P: FnMut(Progress),
 {
     let mut c = handshake(&mut stream, Role::Receiver).await?;
-    let offer = match recv(&mut stream, &mut c).await? {
+    let mut offer = match recv(&mut stream, &mut c).await? {
         Message::Offer(o) => o,
         _ => return Err(invalid()),
     };
     offer.validate()?;
+    // The approval callback only sees the sender key after proof of possession.
+    offer.device_key = verified_sender_key(&offer, &c);
+    offer.device_proof = None;
     validate_component(&offer.share_name)?;
     let approval = tokio::time::timeout(
         Duration::from_secs(60),

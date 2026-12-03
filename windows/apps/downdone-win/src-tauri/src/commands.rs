@@ -933,15 +933,28 @@ pub fn lan_accept_incoming(
     state: Shared<'_>,
     request_id: Uuid,
     destination_dir: Option<String>,
+    remember: Option<bool>,
 ) -> Result<(), CommandError> {
     let dest = destination_dir
         .map(Into::into)
         .unwrap_or_else(|| get_settings(state.clone()).effective_download_dir());
-    state
-        .lan_manager
-        .accept_incoming(request_id, dest)
-        .map_err(|e| err("lan", e))
+    let remember = remember.unwrap_or_default();
+    if remember && state.mobile_transfer.remember_upload(request_id, dest.clone())
+        .map_err(|e| err("lan", e))? {
+        return Ok(());
+    }
+    state.lan_manager.accept_incoming(request_id, dest, remember).map_err(|e| err("lan", e))
 }
+#[tauri::command]
+pub fn lan_dismiss_last_received(state: Shared<'_>, transfer_id: Uuid) {
+    state.lan_manager.dismiss_last_received(transfer_id);
+}
+
+#[tauri::command]
+pub fn lan_forget_trusted_senders(state: Shared<'_>) -> Result<(), CommandError> {
+    state.lan_manager.forget_trusted_senders().map_err(|e| err("lan", e))
+}
+
 #[tauri::command]
 pub fn lan_decline_incoming(state: Shared<'_>, request_id: Uuid) {
     state.lan_manager.decline_incoming(request_id);

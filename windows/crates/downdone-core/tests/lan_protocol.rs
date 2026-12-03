@@ -63,6 +63,7 @@ async fn duplex_single_and_nested_conflict() {
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
     std::fs::write(src.path().join("one.txt"), b"hello").unwrap();
+    let signing_key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x21; 32]).unwrap();
     for path in [src.path().join("one.txt"), src.path().join("folder")] {
         if path.ends_with("folder") {
             std::fs::create_dir_all(path.join("nested/empty")).unwrap();
@@ -73,8 +74,16 @@ async fn duplex_single_and_nested_conflict() {
         let (a, b) = tokio::io::duplex(1024 * 1024);
         let target = dst.path().to_owned();
         let (sent, received) = tokio::join!(
-            send_transfer(a, manifest, |_| async { true }, |_| {}),
-            receive_transfer(b, |_, _| async { Some(target) }, |_| {})
+            send_transfer(a, manifest, Some(&signing_key), |_| async { true }, |_| {}),
+            receive_transfer(
+                b,
+                |offer, _| async move {
+                    assert!(offer.device_key.is_some());
+                    assert!(offer.device_proof.is_none());
+                    Some(target)
+                },
+                |_| {}
+            )
         );
         sent.unwrap();
         let received = received.unwrap();
@@ -108,7 +117,7 @@ async fn duplex_decline_and_wrong_sas() {
         let (a, b) = tokio::io::duplex(65536);
         let target = dst.path().to_owned();
         let (sent, received) = tokio::join!(
-            send_transfer(a, manifest, move |_| async move { !approve }, |_| {}),
+            send_transfer(a, manifest, None, move |_| async move { !approve }, |_| {}),
             receive_transfer(
                 b,
                 move |_, _| async move {
@@ -134,4 +143,40 @@ fn manifest_rejects_symlinks() {
     std::fs::write(dir.path().join("file"), b"x").unwrap();
     std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
     assert!(build_manifest(&[dir.path().join("link")], "id".into(), "name".into()).is_err());
+}
+
+#[tokio::test]
+async fn proof_from_another_session_does_not_identify_the_sender() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use downdone_core::lan::transfer::{build_manifest, receive_transfer, send_transfer};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("one.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    let mut manifest = build_manifest(&[file], "sender".into(), "Sender".into()).unwrap();
+    let key = Ed25519KeyPair::from_seed_unchecked(&[0x21; 32]).unwrap();
+    let (sender, receiver) = identities();
+    let other = Channel::derive(Role::Sender, &sender, &receiver.reveal).unwrap();
+    let message = [
+        b"DownDone-LAN-v1/sender-proof/".as_slice(),
+        &other.transcript,
+    ]
+    .concat();
+    manifest.offer.device_key = Some(STANDARD.encode(key.public_key()));
+    manifest.offer.device_proof = Some(STANDARD.encode(key.sign(&message)));
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (sent, received) = tokio::join!(
+        send_transfer(a, manifest, None, |_| async { true }, |_| {}),
+        receive_transfer(
+            b,
+            |offer, _| async move {
+                assert!(offer.device_key.is_none());
+                None
+            },
+            |_| {}
+        )
+    );
+    assert!(sent.is_err());
+    assert!(received.is_err());
 }

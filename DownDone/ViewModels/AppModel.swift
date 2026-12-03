@@ -245,9 +245,6 @@ final class AppModel: ObservableObject {
         lanShareManager.onFinished = { [weak downloads] id, result in
             downloads?.finishLANReceive(id: id, result: result)
         }
-        lanShareManager.onMobileFileReceived = { url in
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
     }
 
     var service: RcloneService? {

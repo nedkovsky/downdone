@@ -292,6 +292,13 @@ export function SettingsView({
             />
             <span>{text('Receive files on the local network', 'Принимать файлы в локальной сети')}</span>
           </label>
+          {lan?.hasTrustedSenders && (
+            <div className="settings-actions">
+              <button type="button" onClick={() => void api.lanForgetTrustedSenders().catch(onLanError)}>
+                {t('forgetTrustedDevices')}
+              </button>
+            </div>
+          )}
           <form className="settings-device" onSubmit={(e) => { e.preventDefault(); void handleSaveDeviceName(); }}>
             <label htmlFor="settings-device-name">{t('deviceName')}</label>
             <div className="settings-actions">

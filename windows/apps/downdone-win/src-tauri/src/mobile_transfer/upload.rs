@@ -54,6 +54,11 @@ impl Bridge {
                 session.peer_name.clone(),
                 info.name.clone(),
                 info.size,
+                session
+                    .trusted_destination
+                    .as_ref()
+                    .filter(|dir| dir.is_dir())
+                    .cloned(),
             ) else {
                 return empty(StatusCode::SERVICE_UNAVAILABLE);
             };
@@ -217,10 +222,7 @@ impl Bridge {
             match result {
                 Ok(path) => {
                     self.record_completed(&info, &path);
-                    self.finish_upload(id, Ok(()), "completed");
-                    if let Some(controller) = self.controller.upgrade() {
-                        (controller.on_file_received)(path);
-                    }
+                    self.finish_upload(id, Ok(path), "completed");
                     true
                 }
                 Err(error) => {
@@ -302,7 +304,7 @@ impl Bridge {
             .map_err(io::Error::other)?
     }
 
-    fn finish_upload(&self, id: Uuid, result: io::Result<()>, status: &'static str) {
+    fn finish_upload(&self, id: Uuid, result: io::Result<PathBuf>, status: &'static str) {
         let mut state = self.state.lock().unwrap();
         let Pairing::Connected(session) = &mut *state else {
             return;

@@ -28,12 +28,10 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
         )
         .unwrap(),
     );
-    let (received, mut received_paths) = tokio::sync::mpsc::unbounded_channel();
     let controller = MobileTransfer::new(
         lan.clone(),
         downloads.clone(),
         workspace.path().join("scratch"),
-        move |path| { let _ = received.send(path); },
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -213,7 +211,7 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
     let destination = workspace.path().join("phone-uploads");
     std::fs::create_dir(&destination).unwrap();
     std::fs::write(destination.join("received.txt"), b"existing").unwrap();
-    lan.accept_incoming(id, destination.clone()).unwrap();
+    assert!(controller.remember_upload(id, destination.clone()).unwrap());
     assert_eq!(
         browser_update(&mut socket).await["upload"]["state"],
         "accepted"
@@ -233,10 +231,43 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
     );
     let output = destination.join("received (1).txt");
     assert_eq!(std::fs::read(&output).unwrap(), b"phone to laptop");
-    assert_eq!(received_paths.try_recv().unwrap(), output);
+    let received = lan.snapshot().last_received.unwrap();
+    assert_eq!(received.id, id);
+    assert_eq!(received.path, output);
+    lan.dismiss_last_received(id);
+    assert!(lan.snapshot().last_received.is_none());
     let jobs = downloads.jobs();
     assert_eq!(jobs[0].persisted.local_path, output.to_string_lossy());
     assert_eq!(jobs[0].persisted.status, DownloadStatus::Completed);
+    let auto_offer = client
+        .post(format!("{endpoint}/offer"))
+        .header(header::ORIGIN, &origin)
+        .json(&file)
+        .send()
+        .await
+        .unwrap();
+    let payload: serde_json::Value = auto_offer.json().await.unwrap();
+    let auto_id = payload["id"].as_str().unwrap();
+    loop {
+        let snapshot = browser_update(&mut socket).await;
+        if snapshot["upload"]["id"] == auto_id && snapshot["upload"]["state"] == "accepted" {
+            break;
+        }
+    }
+    assert!(lan.snapshot().incoming.is_empty());
+    let upload = client
+        .put(format!("{endpoint}/upload/{auto_id}"))
+        .header(header::ORIGIN, &origin)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body("phone to laptop")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), 204);
+    let auto_received = lan.snapshot().last_received.unwrap();
+    assert_eq!(auto_received.id.to_string(), auto_id);
+    assert_eq!(auto_received.path, destination.join("received (2).txt"));
+    lan.dismiss_last_received(auto_received.id);
     let cancellation_offer = client
         .post(format!("{endpoint}/offer"))
         .header(header::ORIGIN, &origin)
@@ -266,7 +297,7 @@ async fn browser_protocol_pairs_once_and_streams_in_both_directions() {
     .await
     .unwrap();
     assert!(lan.snapshot().incoming.is_empty());
-    assert!(received_paths.try_recv().is_err());
+    assert!(lan.snapshot().last_received.is_none());
 
     controller.stop();
     assert!(controller.snapshot().peer_name.is_none());

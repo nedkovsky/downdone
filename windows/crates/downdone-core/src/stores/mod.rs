@@ -44,7 +44,7 @@ fn load_array<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, StoreError> {
         }
     }
 }
-fn save_array<T: Serialize>(path: &Path, items: &[T]) -> Result<(), StoreError> {
+pub(crate) fn save_json<T: Serialize + ?Sized>(path: &Path, data: &T) -> Result<(), StoreError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -58,7 +58,7 @@ fn save_array<T: Serialize>(path: &Path, items: &[T]) -> Result<(), StoreError> 
     #[cfg(not(unix))]
     fs::create_dir_all(parent)?;
     // Serialize through Value so object keys are sorted recursively.
-    let value = serde_json::to_value(items)?;
+    let value = serde_json::to_value(data)?;
     let bytes = serde_json::to_vec_pretty(&value)?;
     let temp = parent.join(format!(".downdone-{}.tmp", Uuid::new_v4()));
     let result = (|| -> Result<(), StoreError> {
@@ -133,7 +133,7 @@ impl AccountStore {
                 a
             })
             .collect();
-        save_array(&self.path, &records)
+        save_json(&self.path, &records)
     }
 }
 #[derive(Debug, Clone)]
@@ -167,6 +167,6 @@ impl DownloadHistoryStore {
                 record
             })
             .collect();
-        save_array(&self.path, &records)
+        save_json(&self.path, &records)
     }
 }

@@ -42,8 +42,10 @@ export const api = {
   shareFileDetails: (paths: string[]) => invoke<(ShareFileDetails | null)[]>('share_file_details', { paths }),
   lanSendPaths: (peerId: string, paths: string[]) => invoke<string>('lan_send_paths', { peerId, paths }),
   lanCancelTransfer: (transferId: string) => invoke<void>('lan_cancel_transfer', { transferId }),
-  lanAcceptIncoming: (requestId: string, destinationDir: string | null = null) =>
-    invoke<void>('lan_accept_incoming', { requestId, destinationDir }),
+  lanAcceptIncoming: (requestId: string, destinationDir: string | null = null, remember = false) =>
+    invoke<void>('lan_accept_incoming', { requestId, destinationDir, remember }),
+  lanDismissLastReceived: (transferId: string) => invoke<void>('lan_dismiss_last_received', { transferId }),
+  lanForgetTrustedSenders: () => invoke<void>('lan_forget_trusted_senders'),
   lanDeclineIncoming: (requestId: string) => invoke<void>('lan_decline_incoming', { requestId }),
   onLanEvent: (callback: (event: LanSnapshot) => void) =>
     listen<LanSnapshot>('lan:event', (event) => callback(event.payload)),

@@ -1,11 +1,16 @@
 //! Discovery, admission control and lifecycle management for LAN transfers.
 use super::{network, transfer, wire::Offer};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use serde::Serialize;
+use ring::{
+    rand::{SecureRandom, SystemRandom},
+    signature::Ed25519KeyPair,
+};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
+    io,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -66,6 +71,7 @@ pub struct LanIncomingRequestInfo {
     pub id: Uuid,
     pub offer: Offer,
     pub sas: String,
+    pub can_remember: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +88,14 @@ pub struct LanTransferInfo {
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LanReceivedInfo {
+    pub id: Uuid,
+    pub peer_name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LanSnapshot {
     pub device_id: String,
     pub device_name: String,
@@ -91,6 +105,8 @@ pub struct LanSnapshot {
     pub peers: Vec<LanPeerInfo>,
     pub incoming: Vec<LanIncomingRequestInfo>,
     pub transfers: Vec<LanTransferInfo>,
+    pub last_received: Option<LanReceivedInfo>,
+    pub has_trusted_senders: bool,
 }
 
 fn identity_key(id: &str) -> String {
@@ -133,6 +149,8 @@ fn attempt<K: std::hash::Hash + Eq>(
 struct State {
     snapshot: LanSnapshot,
     rates: RateLimits,
+    trusted_senders: HashMap<String, PathBuf>,
+    incoming_names: HashMap<Uuid, String>,
     incoming_ips: HashMap<Uuid, IpAddr>,
     outgoing: HashMap<Uuid, String>,
     approvals: HashMap<Uuid, oneshot::Sender<Option<PathBuf>>>,
@@ -155,10 +173,45 @@ fn initial_snapshot(identity: &LanIdentity) -> LanSnapshot {
         peers: vec![],
         incoming: vec![],
         transfers: vec![],
+        last_received: None,
+        has_trusted_senders: false,
     }
 }
+#[derive(Serialize, Deserialize)]
+struct TrustStore {
+    key_seed: [u8; 32],
+    senders: HashMap<String, PathBuf>,
+}
+
+impl TrustStore {
+    fn load(path: Option<&Path>) -> io::Result<Self> {
+        if let Some(path) = path {
+            match std::fs::read(path) {
+                Ok(data) => return Ok(serde_json::from_slice(&data)?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut key_seed = [0; 32];
+        SystemRandom::new()
+            .fill(&mut key_seed)
+            .map_err(|_| io::Error::other("Random generator unavailable"))?;
+        let store = Self {
+            key_seed,
+            senders: HashMap::new(),
+        };
+        if let Some(path) = path {
+            crate::stores::save_json(path, &store).map_err(io::Error::other)?;
+        }
+        Ok(store)
+    }
+}
+
 struct Inner {
     identity: LanIdentity,
+    key_seed: [u8; 32],
+    signing_key: Ed25519KeyPair,
+    trust_path: Option<PathBuf>,
     daemon: Option<ServiceDaemon>,
     state: Mutex<State>,
     events: watch::Sender<LanSnapshot>,
@@ -170,6 +223,16 @@ pub struct LanShareManager {
 }
 impl LanShareManager {
     pub fn new(identity: LanIdentity) -> Result<Self, String> {
+        Self::with_storage(identity, None)
+    }
+
+    pub fn with_storage(
+        identity: LanIdentity,
+        trust_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let trust = TrustStore::load(trust_path.as_deref()).map_err(|e| e.to_string())?;
+        let signing_key =
+            Ed25519KeyPair::from_seed_unchecked(&trust.key_seed).map_err(|e| e.to_string())?;
         let uuid = Uuid::parse_str(&identity.id).map_err(|e| e.to_string())?;
         let identity = LanIdentity::new(uuid, &identity.name);
         let (daemon, discovery_error) = match ServiceDaemon::new() {
@@ -178,16 +241,22 @@ impl LanShareManager {
         };
         let mut snapshot = initial_snapshot(&identity);
         snapshot.discovery_error = discovery_error;
+        snapshot.has_trusted_senders = !trust.senders.is_empty();
         let (events, _) = watch::channel(snapshot.clone());
         Ok(Self {
             inner: Arc::new(Inner {
                 identity,
+                key_seed: trust.key_seed,
+                signing_key,
+                trust_path,
                 daemon,
                 events,
                 control: tokio::sync::Mutex::new(()),
                 state: Mutex::new(State {
                     snapshot,
                     rates: RateLimits::default(),
+                    trusted_senders: trust.senders,
+                    incoming_names: HashMap::new(),
                     incoming_ips: HashMap::new(),
                     outgoing: HashMap::new(),
                     approvals: HashMap::new(),
@@ -459,30 +528,52 @@ impl LanShareManager {
                 move |offer, sas| async move {
                     let (tx, rx) = oneshot::channel();
                     let allowed = approval_manager.update(|s| {
-                        if !attempt(
-                            &mut s.rates.senders,
-                            identity_key(&offer.sender_id),
-                            Instant::now(),
-                        ) {
+                        if !s.snapshot.receiving_enabled
+                            || !attempt(
+                                &mut s.rates.senders,
+                                identity_key(&offer.sender_id),
+                                Instant::now(),
+                            )
+                        {
                             return false;
                         }
-                        s.snapshot.incoming.push(LanIncomingRequestInfo {
-                            id,
-                            offer: offer.clone(),
-                            sas,
-                        });
+                        let auto_destination = offer
+                            .device_key
+                            .as_ref()
+                            .and_then(|key| s.trusted_senders.get(key))
+                            .filter(|dir| dir.is_dir())
+                            .cloned();
+                        let automatic = auto_destination.is_some();
+                        s.incoming_names
+                            .insert(id, sanitize_device_name(&offer.sender_name));
+                        if automatic {
+                            let _ = tx.send(auto_destination);
+                        } else {
+                            s.snapshot.incoming.push(LanIncomingRequestInfo {
+                                id,
+                                can_remember: offer.device_key.is_some()
+                                    && approval_manager.inner.trust_path.is_some(),
+                                offer: offer.clone(),
+                                sas,
+                            });
+                            s.approvals.insert(id, tx);
+                        }
                         s.snapshot.transfers.push(LanTransferInfo {
                             id,
                             peer_id: offer.sender_id,
                             direction: "incoming".into(),
-                            status: "awaitingApproval".into(),
+                            status: if automatic {
+                                "waitingForSender"
+                            } else {
+                                "awaitingApproval"
+                            }
+                            .into(),
                             sas: None,
                             bytes_transferred: 0,
                             total_bytes: offer.total_bytes,
                             current_file: String::new(),
                             error: None,
                         });
-                        s.approvals.insert(id, tx);
                         true
                     });
                     if !allowed {
@@ -496,7 +587,7 @@ impl LanShareManager {
                 },
                 move |p| progress_manager.progress(id, p),
             );
-            let result = tokio::select! { r = transfer => r.map(|_| ()), _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
+            let result = tokio::select! { r = transfer => r.map(Some), _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
             manager.finish(id, result);
         });
     }
@@ -570,6 +661,11 @@ impl LanShareManager {
                 transfer::send_transfer(
                     stream,
                     manifest,
+                    manager
+                        .inner
+                        .trust_path
+                        .as_ref()
+                        .map(|_| &manager.inner.signing_key),
                     move |_sas| async move {
                         confirm_manager.update(|s| {
                             if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
@@ -582,7 +678,7 @@ impl LanShareManager {
                 )
                 .await
             };
-            let result = tokio::select! { r = work => r, _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
+            let result = tokio::select! { r = work => r.map(|()| None), _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
             manager.finish(id, result);
         });
         Ok(id)
@@ -597,8 +693,16 @@ impl LanShareManager {
             }
         });
     }
-    fn finish(&self, id: Uuid, result: std::io::Result<()>) {
+    fn finish(&self, id: Uuid, result: io::Result<Option<PathBuf>>) {
         self.update(|s| {
+            let peer_name = s.incoming_names.remove(&id);
+            if let (Ok(Some(path)), Some(peer_name)) = (&result, peer_name) {
+                s.snapshot.last_received = Some(LanReceivedInfo {
+                    id,
+                    peer_name,
+                    path: path.clone(),
+                });
+            }
             s.incoming_ips.remove(&id);
             s.outgoing.remove(&id);
             s.cancels.remove(&id);
@@ -608,7 +712,7 @@ impl LanShareManager {
             if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
                 t.sas = None;
                 match result {
-                    Ok(()) => t.status = "completed".into(),
+                    Ok(_) => t.status = "completed".into(),
                     Err(e) => {
                         t.status = if e.kind() == std::io::ErrorKind::Interrupted {
                             "cancelled"
@@ -648,8 +752,67 @@ impl LanShareManager {
             }
         });
     }
-    pub fn accept_incoming(&self, id: Uuid, dest_dir: PathBuf) -> Result<(), String> {
+    pub fn dismiss_last_received(&self, id: Uuid) {
         self.update(|s| {
+            if s.snapshot
+                .last_received
+                .as_ref()
+                .is_some_and(|entry| entry.id == id)
+            {
+                s.snapshot.last_received = None;
+            }
+        });
+    }
+
+    pub fn forget_trusted_senders(&self) -> Result<(), String> {
+        self.update(|s| {
+            self.save_trust(&HashMap::new())?;
+            s.trusted_senders.clear();
+            s.snapshot.has_trusted_senders = false;
+            Ok(())
+        })
+    }
+
+    fn save_trust(&self, senders: &HashMap<String, PathBuf>) -> Result<(), String> {
+        let path = self
+            .inner
+            .trust_path
+            .as_ref()
+            .ok_or_else(|| "trusted device storage unavailable".to_owned())?;
+        crate::stores::save_json(
+            path,
+            &TrustStore {
+                key_seed: self.inner.key_seed,
+                senders: senders.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn accept_incoming(
+        &self,
+        id: Uuid,
+        dest_dir: PathBuf,
+        remember: bool,
+    ) -> Result<(), String> {
+        self.update(|s| {
+            if remember {
+                let key = s
+                    .snapshot
+                    .incoming
+                    .iter()
+                    .find(|request| request.id == id)
+                    .and_then(|request| request.offer.device_key.as_ref())
+                    .ok_or_else(|| "sender cannot be remembered".to_owned())?;
+                if s.approvals.get(&id).is_none_or(oneshot::Sender::is_closed) {
+                    return Err("request expired".into());
+                }
+                let mut senders = s.trusted_senders.clone();
+                senders.insert(key.clone(), dest_dir.clone());
+                self.save_trust(&senders)?;
+                s.trusted_senders = senders;
+                s.snapshot.has_trusted_senders = true;
+            }
             let tx = s
                 .approvals
                 .remove(&id)
@@ -670,6 +833,7 @@ impl LanShareManager {
         peer_name: String,
         name: String,
         size: u64,
+        auto_destination: Option<PathBuf>,
     ) -> Result<(oneshot::Receiver<Option<PathBuf>>, oneshot::Receiver<()>), String> {
         let (approve, approval) = oneshot::channel();
         let (cancel, cancellation) = oneshot::channel();
@@ -677,46 +841,63 @@ impl LanShareManager {
             if state.stopped || state.snapshot.incoming.len() >= 4 {
                 return Err("incoming transfer limit reached".into());
             }
-            state.snapshot.incoming.push(LanIncomingRequestInfo {
-                id,
-                offer: Offer {
-                    sender_id: "mobile".into(),
-                    sender_name: peer_name,
-                    os: "mobile".into(),
-                    share_name: name.clone(),
-                    file_count: 1,
-                    total_bytes: size,
-                    preview: vec![name.clone()],
-                    is_multi_file: false,
-                    directory_count: 0,
-                },
-                sas: String::new(),
-            });
+            state.incoming_names.insert(id, peer_name.clone());
+            let automatic = auto_destination.is_some();
+            if automatic {
+                let _ = approve.send(auto_destination);
+            } else {
+                state.snapshot.incoming.push(LanIncomingRequestInfo {
+                    id,
+                    offer: Offer {
+                        sender_id: "mobile".into(),
+                        sender_name: peer_name,
+                        os: "mobile".into(),
+                        share_name: name.clone(),
+                        file_count: 1,
+                        total_bytes: size,
+                        preview: vec![name.clone()],
+                        is_multi_file: false,
+                        directory_count: 0,
+                        device_key: None,
+                        device_proof: None,
+                    },
+                    sas: String::new(),
+                    can_remember: true,
+                });
+                state.approvals.insert(id, approve);
+            }
             state.snapshot.transfers.push(LanTransferInfo {
                 id,
                 peer_id: "mobile".into(),
                 direction: "incoming".into(),
-                status: "awaitingApproval".into(),
+                status: if automatic {
+                    "waitingForSender"
+                } else {
+                    "awaitingApproval"
+                }
+                .into(),
                 sas: None,
                 bytes_transferred: 0,
                 total_bytes: size,
                 current_file: name,
                 error: None,
             });
-            state.approvals.insert(id, approve);
             state.cancels.insert(id, cancel);
             Ok((approval, cancellation))
         })
     }
     pub fn mobile_transfer_progress(&self, id: Uuid, bytes: u64, size: u64, name: &str) {
-        self.progress(id, transfer::Progress {
-            bytes_transferred: bytes,
-            total_bytes: size,
-            current_file: name.to_owned(),
-        });
+        self.progress(
+            id,
+            transfer::Progress {
+                bytes_transferred: bytes,
+                total_bytes: size,
+                current_file: name.to_owned(),
+            },
+        );
     }
-    pub fn finish_mobile_upload(&self, id: Uuid, result: std::io::Result<()>) {
-        self.finish(id, result);
+    pub fn finish_mobile_upload(&self, id: Uuid, result: io::Result<PathBuf>) {
+        self.finish(id, result.map(Some));
     }
     pub fn decline_incoming(&self, id: Uuid) {
         self.update(|s| {

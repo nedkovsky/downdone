@@ -6,6 +6,7 @@ struct LANIdentity: Sendable {
     let id: String
     let name: String
     let os: String
+    var signingKey: Curve25519.Signing.PrivateKey? = nil
 
     static func normalizedID(_ value: String) -> String? {
         if let id = UUID(uuidString: value) { return id.uuidString.lowercased() }
@@ -39,6 +40,8 @@ struct LANOffer: Codable, Sendable {
     let preview: [String]
     let isMultiFile: Bool
     let directoryCount: Int
+    var deviceKey: Data?
+    var deviceProof: Data?
 
     init(senderID: String, senderName: String, os: String, shareName: String,
          fileCount: Int, totalBytes: UInt64, preview: [String], isMultiFile: Bool,
@@ -71,6 +74,9 @@ struct LANChannel: Sendable {
     private let connection: LANConnection
     private let keys: LANKeys
     var code: String { keys.code }
+    var senderProofMessage: Data {
+        Data("DownDone-LAN-v1/sender-proof/".utf8) + keys.transcript
+    }
 
     static func open(_ connection: LANConnection, role: P2PRole) async throws -> LANChannel {
         let handshake = LANHandshake(role: role)
@@ -138,7 +144,7 @@ enum LANTransfer {
         defer { connection.close() }
         let manifest = prepared.manifest
         try validateManifest(manifest, directories: prepared.directories)
-        let offer = LANOffer(
+        var offer = LANOffer(
             senderID: identity.id, senderName: identity.name, os: identity.os,
             shareName: manifest.shareName, fileCount: manifest.files.count, totalBytes: manifest.totalSize,
             preview: Array(manifest.files.prefix(previewSize).map(\.relPath)), isMultiFile: manifest.isMultiFile,
@@ -146,6 +152,10 @@ enum LANTransfer {
         )
         try validateOffer(offer)
         let channel = try await LANChannel.open(connection, role: .sender)
+        if let key = identity.signingKey {
+            offer.deviceKey = key.publicKey.rawRepresentation
+            offer.deviceProof = try key.signature(for: channel.senderProofMessage)
+        }
         try await channel.send(P2PCrypto.encodeJsonInner(LANMessage.offer, payload: offer))
         try await confirmSending(channel, confirmation: confirmation)
 
@@ -175,8 +185,17 @@ enum LANTransfer {
     ) async throws -> URL {
         defer { connection.close() }
         let channel = try await LANChannel.open(connection, role: .receiver)
-        let offer = try await P2PCrypto.decodeJsonInner(channel.receive(), expectedType: LANMessage.offer, as: LANOffer.self)
+        var offer = try await P2PCrypto.decodeJsonInner(channel.receive(), expectedType: LANMessage.offer, as: LANOffer.self)
         try validateOffer(offer)
+        // Only a key verified against this connection can reach the approval callback.
+        let verifiedKey = offer.deviceKey.flatMap { rawKey -> Data? in
+            guard let proof = offer.deviceProof,
+                  let key = try? Curve25519.Signing.PublicKey(rawRepresentation: rawKey),
+                  key.isValidSignature(proof, for: channel.senderProofMessage) else { return nil }
+            return rawKey
+        }
+        offer.deviceKey = verifiedKey
+        offer.deviceProof = nil
         let destination = try await approveReceiving(channel, offer: offer, approval: approval)
         try Task.checkCancellation()
         let staging = try LANStaging(destination: destination, totalBytes: offer.totalBytes)

@@ -99,18 +99,21 @@ struct LANHandshake: Sendable {
             code: String(repeating: "0", count: 6 - digits.count) + digits,
             sendKey: role == .sender ? senderKey : receiverKey,
             receiveKey: role == .sender ? receiverKey : senderKey,
-            sessionID: Data(hash.prefix(16)), role: role
+            transcript: hash, role: role
         )
     }
 }
 
 struct LANKeys: Sendable {
     let code: String
+    let transcript: Data
     private let sendCipher: P2PSessionCipher
     private let receiveCipher: P2PSessionCipher
 
-    init(code: String, sendKey: SymmetricKey, receiveKey: SymmetricKey, sessionID: Data, role: P2PRole) throws {
+    init(code: String, sendKey: SymmetricKey, receiveKey: SymmetricKey, transcript: Data, role: P2PRole) throws {
         self.code = code
+        self.transcript = transcript
+        let sessionID = Data(transcript.prefix(16))
         sendCipher = try P2PSessionCipher(sessionKey: sendKey, sessionIdBytes: sessionID, localRole: role)
         receiveCipher = try P2PSessionCipher(sessionKey: receiveKey, sessionIdBytes: sessionID, localRole: role)
     }

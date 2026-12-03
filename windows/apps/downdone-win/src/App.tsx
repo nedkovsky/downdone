@@ -12,7 +12,7 @@ import { ConfirmModal } from './components/ConfirmModal';
 import { ConflictModal } from './components/ConflictModal';
 import { LinkDownloadModal } from './components/LinkDownloadModal';
 import { TorrentModal } from './components/TorrentModal';
-import { LanIncomingBanner } from './components/LanIncomingBanner';
+import { LanIncomingBanner, LanReceivedBanner } from './components/LanIncomingBanner';
 import { BentoHomeView } from './views/BentoHomeView';
 import { StoragesView } from './views/StoragesView';
 import { AddStorageView } from './views/AddStorageView';
@@ -612,6 +612,9 @@ export default function App() {
       {route.name === 'share' && incoming && (
         <LanIncomingBanner key={incoming.id} request={incoming} language={settings.language}
           inline defaultDirectory={settings.defaultDownloadDir} onError={notify} />
+      )}
+      {!incoming && lan?.lastReceived && (
+        <LanReceivedBanner received={lan.lastReceived} language={settings.language} onError={notify} />
       )}
 
       {route.name === 'home' && (

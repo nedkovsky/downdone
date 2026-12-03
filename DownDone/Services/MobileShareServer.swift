@@ -65,6 +65,7 @@ final class MobileShareServer {
         let address: Data
         var contact: ContinuousClock.Instant
         var events: UUID?
+        var trustedDestination: URL?
     }
 
     private struct Request {
@@ -232,8 +233,9 @@ final class MobileShareServer {
         }
     }
 
-    func approve(_ id: UUID, at directory: URL) {
+    func approve(_ id: UUID, at directory: URL, remember: Bool = false) {
         guard upload?.id == id, upload?.state == .waiting else { return }
+        if remember { client?.trustedDestination = directory }
         destination = directory
         upload?.state = .accepted
         armUploadTimeout(id)
@@ -379,11 +381,11 @@ final class MobileShareServer {
             guard upload?.state != .waiting, upload?.state != .accepted, upload?.state != .receiving,
                   let name = state.peerName, let owner else { throw MobileHTTPError(409) }
             let uploadID = UUID()
-            guard owner.beginMobileReceive(uploadID, name: body.name, size: body.size, peerName: name) else {
-                throw MobileHTTPError(409)
-            }
+            let automatic = self.client?.trustedDestination.flatMap(LANStaging.availableDestination)
+            guard owner.beginMobileReceive(uploadID, name: body.name, size: body.size, peerName: name,
+                                           autoDestination: automatic) else { throw MobileHTTPError(409) }
             upload = Upload(id: uploadID, name: body.name, size: body.size, state: .waiting)
-            armUploadTimeout(uploadID)
+            if let automatic { approve(uploadID, at: automatic) } else { armUploadTimeout(uploadID) }
             try await respondJSON(["id": uploadID], status: 201, on: socket)
         case ("PUT", "upload", 4):
             guard let upload, upload.state == .accepted,

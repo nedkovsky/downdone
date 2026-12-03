@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import Darwin
 import Foundation
 import Network
@@ -57,6 +58,8 @@ final class LANShareManager: ObservableObject {
     private static let idKey = "DownDone.lan.deviceID"
     private static let nameKey = "DownDone.lan.deviceName"
     private static let receivingKey = "DownDone.lan.receivingEnabled"
+    private static let signingKey = "DownDone.lan.signingKey"
+    private static let trustedSendersKey = "DownDone.lan.trustedSenders"
     private static let connectionTimeout: Duration = .seconds(20)
     private static let peerDecisionTimeout: Duration = .seconds(75)
 
@@ -64,6 +67,8 @@ final class LANShareManager: ObservableObject {
     @Published private(set) var deviceName: String
     @Published private(set) var peers: [LANPeer] = []
     @Published private(set) var incoming: LANIncomingRequest?
+    @Published private(set) var completedIncoming: LANTransferItem?
+    @Published private(set) var trustedSenders: [String: URL]
     @Published private(set) var transfers: [LANTransferItem] = []
     @Published private(set) var discoveryError: String?
     @Published private(set) var mobile = MobileShareState()
@@ -71,7 +76,6 @@ final class LANShareManager: ObservableObject {
     var onAccepted: (@MainActor (UUID, LANOffer, URL) -> Void)?
     var onProgress: (@MainActor (UUID, DownloadEngineProgress) -> Void)?
     var onFinished: (@MainActor (UUID, Result<URL, Error>) -> Void)?
-    var onMobileFileReceived: (@MainActor (URL) -> Void)?
 
     var activeTransfersCount: Int {
         transfers.filter {
@@ -88,6 +92,7 @@ final class LANShareManager: ObservableObject {
 
     private let defaults: UserDefaults
     private let deviceID: String
+    private let signingKey: Curve25519.Signing.PrivateKey
     private let clock = ContinuousClock()
     private let sleepPreventer = SleepPreventer()
     private var shareVisible = false
@@ -147,6 +152,15 @@ final class LANShareManager: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        trustedSenders = (defaults.dictionary(forKey: Self.trustedSendersKey) as? [String: String] ?? [:])
+            .mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let stored = defaults.data(forKey: Self.signingKey),
+           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: stored) {
+            signingKey = key
+        } else {
+            signingKey = Curve25519.Signing.PrivateKey()
+            defaults.set(signingKey.rawRepresentation, forKey: Self.signingKey)
+        }
         if let value = defaults.string(forKey: Self.idKey), let id = UUID(uuidString: value) {
             deviceID = id.uuidString.lowercased()
         } else {
@@ -226,7 +240,7 @@ final class LANShareManager: ObservableObject {
         insertTransfer(LANTransferItem(
             id: id, name: initialName, peerName: currentPeer.name, isIncoming: false, state: .preparing
         ))
-        let identity = LANIdentity(id: deviceID, name: deviceName, os: "macos")
+        let identity = LANIdentity(id: deviceID, name: deviceName, os: "macos", signingKey: signingKey)
         let progressThrottle = LANProgressThrottle()
 
         operation.task = Task { [weak self] in
@@ -282,17 +296,30 @@ final class LANShareManager: ObservableObject {
         return matches
     }
 
-    func accept(_ id: UUID, destination: URL) {
+    func dismissCompletedIncoming(_ id: UUID) {
+        if completedIncoming?.id == id { completedIncoming = nil }
+    }
+
+    func forgetTrustedSenders() {
+        trustedSenders.removeAll()
+        defaults.removeObject(forKey: Self.trustedSendersKey)
+    }
+
+    func accept(_ id: UUID, destination: URL, remember: Bool = false) {
         guard destination.isFileURL, let request = incoming, request.id == id,
               let operation = operations[id] else { return }
         if operation.isMobile {
             operation.accepted = true
             incoming = nil
             onAccepted?(id, request.offer, destination)
-            mobileServer.approve(id, at: destination)
+            mobileServer.approve(id, at: destination, remember: remember)
             return
         }
         guard let approval = operation.approval else { return }
+        if remember, let key = request.offer.deviceKey {
+            trustedSenders[key.base64EncodedString()] = destination
+            defaults.set(trustedSenders.mapValues(\.path), forKey: Self.trustedSendersKey)
+        }
         operation.approval = nil
         operation.accepted = true
         incoming = nil
@@ -342,17 +369,23 @@ final class LANShareManager: ObservableObject {
 
     func updateMobileState(_ state: MobileShareState) { mobile = state }
 
-    func beginMobileReceive(_ id: UUID, name: String, size: UInt64, peerName: String) -> Bool {
-        guard !stopped, incoming == nil else { return false }
+    func beginMobileReceive(_ id: UUID, name: String, size: UInt64, peerName: String, autoDestination: URL?) -> Bool {
+        guard !stopped, autoDestination != nil || incoming == nil else { return false }
         let offer = LANOffer(senderID: id.uuidString, senderName: peerName, os: "mobile",
                              shareName: name, fileCount: 1, totalBytes: size,
                              preview: [name], isMultiFile: false)
-        operations[id] = Operation(isIncoming: true, isMobile: true)
-        incoming = LANIncomingRequest(id: id, offer: offer, code: "",
-                                      expiresAt: Date().addingTimeInterval(TimeInterval(LANTransfer.approvalSeconds)))
+        let operation = Operation(isIncoming: true, isMobile: true)
+        operations[id] = operation
         insertTransfer(LANTransferItem(id: id, name: name, peerName: peerName, isIncoming: true,
                                        state: .waiting, totalBytes: size))
-        showIncomingRequest()
+        if let autoDestination {
+            operation.accepted = true
+            onAccepted?(id, offer, autoDestination)
+        } else {
+            incoming = LANIncomingRequest(id: id, offer: offer, code: "",
+                                          expiresAt: Date().addingTimeInterval(TimeInterval(LANTransfer.approvalSeconds)))
+            showIncomingRequest()
+        }
         return true
     }
 
@@ -731,8 +764,21 @@ final class LANShareManager: ObservableObject {
         guard receivingEnabled, let operation = operations[id], operation.interruption == nil,
               let senderID = LANIdentity.normalizedID(offer.senderID), senderID != deviceID,
               !operations.values.contains(where: { $0.isIncoming && $0.peerID == senderID }),
-              deviceAttempts.admit(senderID, now: clock.now), incoming == nil else { return nil }
+              deviceAttempts.admit(senderID, now: clock.now) else { return nil }
+        let savedDirectory = offer.deviceKey.flatMap { trustedSenders[$0.base64EncodedString()] }
+        let destination = savedDirectory.flatMap(LANStaging.availableDestination)
+        guard destination != nil || incoming == nil else { return nil }
         operation.peerID = senderID
+        insertTransfer(LANTransferItem(
+            id: id, name: offer.shareName, peerName: offer.senderName, isIncoming: true,
+            state: .waiting, code: code, totalBytes: offer.totalBytes
+        ))
+        if let destination {
+            operation.accepted = true
+            armTimeout(id, after: Self.peerDecisionTimeout)
+            onAccepted?(id, offer, destination)
+            return destination
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !Task.isCancelled, operation.interruption == nil else {
@@ -744,10 +790,6 @@ final class LANShareManager: ObservableObject {
                     id: id, offer: offer, code: code,
                     expiresAt: Date().addingTimeInterval(TimeInterval(LANTransfer.approvalSeconds))
                 )
-                insertTransfer(LANTransferItem(
-                    id: id, name: offer.shareName, peerName: offer.senderName, isIncoming: true,
-                    state: .waiting, code: code, totalBytes: offer.totalBytes
-                ))
                 showIncomingRequest()
                 armTimeout(id, after: .seconds(LANTransfer.approvalSeconds))
             }
@@ -860,8 +902,8 @@ final class LANShareManager: ObservableObject {
         if operation.accepted {
             if let deliveredURL {
                 onFinished?(id, .success(deliveredURL))
-                if operation.isMobile && !stopped {
-                    onMobileFileReceived?(deliveredURL)
+                if !stopped {
+                    completedIncoming = transfers.first { $0.id == id }
                 }
             } else {
                 onFinished?(id, .failure(failure ?? LANError.disconnected))

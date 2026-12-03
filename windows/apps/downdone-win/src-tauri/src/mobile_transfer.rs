@@ -75,7 +75,6 @@ struct Controller {
     lan: LanShareManager,
     downloads: Arc<DownloadManager>,
     temporary: PathBuf,
-    on_file_received: Box<dyn Fn(PathBuf) + Send + Sync>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -118,6 +117,7 @@ struct Session {
     peer_name: String,
     downloads: Vec<(Uuid, Arc<archive::SharedFile>)>,
     upload: Option<Upload>,
+    trusted_destination: Option<PathBuf>,
     last_activity: Instant,
 }
 
@@ -212,7 +212,6 @@ impl MobileTransfer {
         lan: LanShareManager,
         downloads: Arc<DownloadManager>,
         temporary: PathBuf,
-        on_file_received: impl Fn(PathBuf) + Send + Sync + 'static,
     ) -> Self {
         Self {
             inner: Arc::new(Controller {
@@ -221,9 +220,24 @@ impl MobileTransfer {
                 lan,
                 downloads,
                 temporary,
-                on_file_received: Box::new(on_file_received),
             }),
         }
+    }
+
+    pub fn remember_upload(&self, id: Uuid, destination: PathBuf) -> Result<bool, String> {
+        let bridge = self.inner.bridge.lock().unwrap();
+        let Some(bridge) = bridge.as_ref() else { return Ok(false) };
+        let mut state = bridge.state.lock().unwrap();
+        let Pairing::Connected(session) = &mut *state else { return Ok(false) };
+        let Some(upload) = session.upload.as_ref().filter(|upload| upload.info.id == id) else {
+            return Ok(false);
+        };
+        if upload.info.state != "waiting" || upload.cancellation.is_cancelled() {
+            return Err("request expired".into());
+        }
+        self.inner.lan.accept_incoming(id, destination.clone(), false)?;
+        session.trusted_destination = Some(destination);
+        Ok(true)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<MobileSnapshot> {
@@ -590,6 +604,7 @@ impl Bridge {
                 peer_name: peer_name.clone(),
                 downloads: Vec::new(),
                 upload: None,
+                trusted_destination: None,
                 last_activity: Instant::now(),
             });
             controller.events.send_replace(MobileSnapshot {

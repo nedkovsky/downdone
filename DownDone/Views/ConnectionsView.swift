@@ -144,6 +144,12 @@ struct ConnectionsView: View {
             ))
             .toggleStyle(.switch)
 
+            if !lanShareManager.trustedSenders.isEmpty {
+                Button(L10n.t("Forget trusted devices")) {
+                    lanShareManager.forgetTrustedSenders()
+                }
+            }
+
             VStack(alignment: .leading, spacing: 5) {
                 Text(L10n.t("Name of this device"))
                     .font(.callout)

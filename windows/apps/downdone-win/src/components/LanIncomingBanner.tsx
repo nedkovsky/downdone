@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { Folder, Monitor, Smartphone } from 'lucide-react';
+import { CircleCheck, Folder, Monitor, Smartphone, X } from 'lucide-react';
 import { api } from '../api/tauri';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes } from '../utils/format';
-import type { LanIncomingRequestInfo, Language } from '../types/ipc';
+import type { LanIncomingRequestInfo, LanReceivedInfo, Language } from '../types/ipc';
 
 export function LanIncomingBanner({
   request,
@@ -24,7 +24,12 @@ export function LanIncomingBanner({
   const device = o.os === 'macos' ? 'macOS' : 'Windows';
   const [directory, setDirectory] = useState<string | null>(null);
   const Icon = isPhone ? Smartphone : Monitor;
-  const accept = () => void api.lanAcceptIncoming(request.id, directory).catch(onError);
+  const accept = (remember = false) => void api.lanAcceptIncoming(request.id, directory, remember).catch(onError);
+  const rememberButton = request.canRemember && (
+    <button type="button" onClick={() => accept(true)}>
+      {t(isPhone ? 'acceptUntilDisconnected' : 'alwaysAccept')}
+    </button>
+  );
   const decline = () => void api.lanDeclineIncoming(request.id).catch(onError);
   if (inline) {
     const destination = directory ?? defaultDirectory ?? t('downloads');
@@ -51,7 +56,8 @@ export function LanIncomingBanner({
           </div>
           <div className="share-row-actions">
             <button type="button" onClick={decline}>{t('decline')}</button>
-            <button type="button" className="primary" onClick={accept}>{t('accept')}</button>
+            {rememberButton}
+            <button type="button" className="primary" onClick={() => accept()}>{t('accept')}</button>
           </div>
         </div>
       </section>
@@ -77,16 +83,50 @@ export function LanIncomingBanner({
           <div className="toolbar lan-incoming-actions">
             <button
               className="primary"
-              onClick={accept}
+              onClick={() => accept()}
             >
               {t('accept')}
             </button>
             <button onClick={decline}>
               {t('decline')}
             </button>
+            {rememberButton}
           </div>
         </div>
       </div>
     </>
+  );
+}
+
+export function LanReceivedBanner({
+  received, language, onError,
+}: {
+  received: LanReceivedInfo;
+  language: Language;
+  onError: (e: unknown) => void;
+}) {
+  const t = createTranslator(language);
+  const name = received.path.split(/[\\/]/).at(-1) || received.path;
+
+  return (
+    <section className="share-incoming-strip" aria-label={t('receivedFrom', { device: received.peerName })}>
+      <div className="share-incoming-bottom">
+        <div className="share-received-file">
+          <CircleCheck size={18} aria-hidden="true" />
+          <div role="status">
+            <strong>{t('receivedFrom', { device: received.peerName })}</strong>
+            <small title={received.path}>{name}</small>
+          </div>
+        </div>
+        <div className="share-row-actions">
+          <button type="button" className="primary" onClick={() => void api.revealInExplorer(received.path).catch(onError)}>
+            {t('openReceivedFolder')}
+          </button>
+          <button type="button" aria-label={t('close')} onClick={() => void api.lanDismissLastReceived(received.id).catch(onError)}>
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </section>
   );
 }

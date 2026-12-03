@@ -58,6 +58,10 @@ pub struct Offer {
     pub preview: Vec<String>,
     pub is_multi_file: bool,
     pub directory_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_proof: Option<String>,
 }
 impl Offer {
     pub fn validate(&self) -> io::Result<()> {

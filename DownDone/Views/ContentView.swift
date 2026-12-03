@@ -415,15 +415,19 @@ private struct LANIncomingBannerHost: View {
 
     var body: some View {
         let waiting = lanShareManager.acceptedWaitingTransfers
-        if lanShareManager.incoming != nil || !waiting.isEmpty {
+        if lanShareManager.incoming != nil || lanShareManager.completedIncoming != nil || !waiting.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 if let request = lanShareManager.incoming {
                     LANIncomingBanner(
                         request: request,
-                        onAccept: { destination in lanShareManager.accept(request.id, destination: destination) },
+                        onAccept: { destination, remember in
+                            lanShareManager.accept(request.id, destination: destination, remember: remember)
+                        },
                         onDecline: { lanShareManager.decline(request.id) }
                     )
                     .id(request.id)
+                } else if let received = lanShareManager.completedIncoming, let url = received.deliveredURL {
+                    receivedStrip(received, url: url)
                 }
 
                 if !waiting.isEmpty {
@@ -433,6 +437,42 @@ private struct LANIncomingBannerHost: View {
                         .opacity(lanShareManager.incoming?.offer.os == "mobile" ? 0.45 : 1)
                 }
             }
+        }
+    }
+
+    private func receivedStrip(_ transfer: LANTransferItem, url: URL) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.f("Received from %@", transfer.peerName))
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                Text(url.lastPathComponent)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(url.path)
+            }
+            Spacer(minLength: 0)
+            Button(L10n.t("Open Folder")) {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+            .buttonStyle(.borderedProminent)
+            Button {
+                lanShareManager.dismissCompletedIncoming(transfer.id)
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(L10n.t("Close"))
+        }
+        .padding(12)
+        .background(.green.opacity(0.08))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(.green.opacity(0.45)).frame(height: 1).allowsHitTesting(false)
         }
     }
 
@@ -473,7 +513,7 @@ private struct LANIncomingBannerHost: View {
 
 private struct LANIncomingBanner: View {
     let request: LANIncomingRequest
-    let onAccept: (URL) -> Void
+    let onAccept: (URL, Bool) -> Void
     let onDecline: () -> Void
 
     @State private var destination = LinkDownloadViewModel.defaultDestination
@@ -560,9 +600,34 @@ private struct LANIncomingBanner: View {
     }
 
     private func decisionButtons(seconds: Int) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 7) {
+                rememberButton(seconds: seconds)
+                primaryDecisionButtons(seconds: seconds)
+            }
+            .fixedSize()
+            VStack(alignment: .trailing, spacing: 7) {
+                rememberButton(seconds: seconds)
+                primaryDecisionButtons(seconds: seconds)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rememberButton(seconds: Int) -> some View {
+        if isPhone || request.offer.deviceKey != nil {
+            Button(isPhone ? L10n.t("Auto-accept until disconnected") : L10n.t("Always Accept")) {
+                onAccept(destination, true)
+            }
+            .buttonStyle(.bordered)
+            .disabled(seconds == 0)
+        }
+    }
+
+    private func primaryDecisionButtons(seconds: Int) -> some View {
         HStack(spacing: 7) {
             Button(L10n.t("Decline"), action: onDecline).buttonStyle(.bordered)
-            Button(L10n.t("Accept")) { onAccept(destination) }
+            Button(L10n.t("Accept")) { onAccept(destination, false) }
                 .buttonStyle(.borderedProminent)
                 .disabled(seconds == 0)
         }

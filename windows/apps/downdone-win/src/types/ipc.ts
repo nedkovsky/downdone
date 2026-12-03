@@ -207,6 +207,7 @@ export interface LanIncomingRequestInfo {
     directoryCount: number;
   };
   sas: string;
+  canRemember: boolean;
 }
 
 export interface LanTransferInfo {
@@ -221,6 +222,12 @@ export interface LanTransferInfo {
   error: string | null;
 }
 
+export interface LanReceivedInfo {
+  id: string;
+  peerName: string;
+  path: string;
+}
+
 export interface LanSnapshot {
   deviceId: string;
   deviceName: string;
@@ -230,6 +237,8 @@ export interface LanSnapshot {
   peers: LanPeerInfo[];
   incoming: LanIncomingRequestInfo[];
   transfers: LanTransferInfo[];
+  lastReceived: LanReceivedInfo | null;
+  hasTrustedSenders: boolean;
 }
 
 export interface ShareFileDetails {

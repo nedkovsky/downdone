@@ -1214,6 +1214,20 @@ svg.provider-icon { color: var(--muted); }
 .share-incoming-destination { flex: 1 1 260px; font-size: 12px; color: var(--muted); }
 .share-incoming-destination > :is(strong, span[title]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .share-incoming-destination strong { color: var(--ink); }
+
+.share-received-file {
+  flex: 1 1 200px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.share-received-file svg { color: var(--green); flex-shrink: 0; }
+.share-received-file > div { min-width: 0; }
+.share-received-file :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-received-file small { color: var(--muted); }
 .share-incoming-destination button { flex-shrink: 0; color: var(--accent); }
 @media (max-width: 480px) {
   .page.share-page { padding: 10px; gap: 9px; }

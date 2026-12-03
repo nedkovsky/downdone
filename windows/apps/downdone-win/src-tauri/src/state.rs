@@ -668,7 +668,12 @@ impl AppState {
             .clone()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(default_hostname);
-        let lan_manager = LanShareManager::new(LanIdentity::new(device_id, &lan_device_name))
+        let lan_identity = LanIdentity::new(device_id, &lan_device_name);
+        let lan_manager = LanShareManager::with_storage(lan_identity.clone(), Some(dir.join("lan-trust.json")))
+            .or_else(|error| {
+                tracing::warn!("Trusted LAN device storage unavailable: {error}");
+                LanShareManager::new(lan_identity)
+            })
             .map_err(|e| CommandError::new("lan", e))?;
         let torrent_settings = Arc::new(RwLock::new(initial_settings.torrent_settings.clone()));
         let settings = Arc::new(RwLock::new(initial_settings));
@@ -817,15 +822,6 @@ impl AppState {
             lan_manager.clone(),
             download_manager.clone(),
             temp_dir.join("mobile-transfer"),
-            |path| {
-                if cfg!(windows) {
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(error) = crate::commands::reveal_in_explorer(path.to_string_lossy().into_owned()) {
-                            tracing::warn!("Could not show received file in Explorer: {}", error.message);
-                        }
-                    });
-                }
-            },
         );
         let state = Self {
             paths,
