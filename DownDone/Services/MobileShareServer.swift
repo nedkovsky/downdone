@@ -11,39 +11,39 @@ struct MobileShareState: Equatable {
     var error: String?
 }
 
+struct LANIPv4Interface {
+    let address: IPv4Address
+    let mask: Data
+
+    static func preferred() -> LANIPv4Interface? {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let interfaces else { return nil }
+        defer { freeifaddrs(interfaces) }
+        var candidates: [(name: String, interface: LANIPv4Interface)] = []
+        for entry in sequence(first: interfaces, next: { $0.pointee.ifa_next }) {
+            let info = entry.pointee
+            guard info.ifa_flags & UInt32(IFF_UP | IFF_RUNNING) == UInt32(IFF_UP | IFF_RUNNING),
+                  info.ifa_flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
+                  let name = info.ifa_name.map({ String(cString: $0) }), name.hasPrefix("en"),
+                  let raw = info.ifa_addr, raw.pointee.sa_family == sa_family_t(AF_INET),
+                  let rawMask = info.ifa_netmask else { continue }
+            let address = LANShareManager.ipBytes(raw, family: AF_INET)
+            let mask = LANShareManager.ipBytes(rawMask, family: AF_INET)
+            guard LANShareManager.sameLANSubnet(local: address, remote: address, mask: mask),
+                  let ipv4 = IPv4Address(address) else { continue }
+            candidates.append((name, LANIPv4Interface(address: ipv4, mask: mask)))
+        }
+        return candidates.min { left, right in
+            let leftLinkLocal = left.interface.address.rawValue.starts(with: [169, 254])
+            let rightLinkLocal = right.interface.address.rawValue.starts(with: [169, 254])
+            if leftLinkLocal != rightLinkLocal { return !leftLinkLocal }
+            return left.name.localizedStandardCompare(right.name) == .orderedAscending
+        }?.interface
+    }
+}
+
 @MainActor
 final class MobileShareServer {
-    private struct Interface {
-        let address: IPv4Address
-        let mask: Data
-
-        static func preferred() -> Interface? {
-            var interfaces: UnsafeMutablePointer<ifaddrs>?
-            guard getifaddrs(&interfaces) == 0, let interfaces else { return nil }
-            defer { freeifaddrs(interfaces) }
-            var candidates: [(name: String, interface: Interface)] = []
-            for entry in sequence(first: interfaces, next: { $0.pointee.ifa_next }) {
-                let info = entry.pointee
-                guard info.ifa_flags & UInt32(IFF_UP | IFF_RUNNING) == UInt32(IFF_UP | IFF_RUNNING),
-                      info.ifa_flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
-                      let name = info.ifa_name.map({ String(cString: $0) }), name.hasPrefix("en"),
-                      let raw = info.ifa_addr, raw.pointee.sa_family == sa_family_t(AF_INET),
-                      let rawMask = info.ifa_netmask else { continue }
-                let address = LANShareManager.ipBytes(raw, family: AF_INET)
-                let mask = LANShareManager.ipBytes(rawMask, family: AF_INET)
-                guard LANShareManager.sameLANSubnet(local: address, remote: address, mask: mask),
-                      let ipv4 = IPv4Address(address) else { continue }
-                candidates.append((name, Interface(address: ipv4, mask: mask)))
-            }
-            return candidates.min { left, right in
-                let leftLinkLocal = left.interface.address.rawValue.starts(with: [169, 254])
-                let rightLinkLocal = right.interface.address.rawValue.starts(with: [169, 254])
-                if leftLinkLocal != rightLinkLocal { return !leftLinkLocal }
-                return left.name.localizedStandardCompare(right.name) == .orderedAscending
-            }?.interface
-        }
-    }
-
     private struct Upload: Codable, Equatable, Sendable {
         enum State: String, Codable { case waiting, accepted, receiving, completed, declined, failed }
         let id: UUID
@@ -100,7 +100,7 @@ final class MobileShareServer {
         guard listener == nil else { return }
         state = MobileShareState(pairing: true)
         do {
-            guard let network = Interface.preferred() else {
+            guard let network = LANIPv4Interface.preferred() else {
                 stop(error: L10n.t("Connect to a local network to pair your phone."))
                 return
             }
@@ -245,7 +245,7 @@ final class MobileShareServer {
         guard upload?.id == id, upload?.state == .waiting else { return }
         upload?.state = .declined
         uploadTimer?.cancel()
-        owner?.finishMobileReceive(id, result: .failure(LANError.declined))
+        owner?.finishIncomingReceive(id, result: .failure(LANError.declined))
     }
 
     func cancel(_ id: UUID) {
@@ -260,7 +260,7 @@ final class MobileShareServer {
             }
         case .waiting, .accepted:
             upload?.state = .failed
-            owner?.finishMobileReceive(id, result: .failure(CancellationError()))
+            owner?.finishIncomingReceive(id, result: .failure(CancellationError()))
         default:
             break
         }
@@ -274,7 +274,7 @@ final class MobileShareServer {
                   self.upload?.state == .waiting || self.upload?.state == .accepted else { return }
             self.destination = nil
             self.upload?.state = .failed
-            self.owner?.finishMobileReceive(id, result: .failure(LANError.timedOut))
+            self.owner?.finishIncomingReceive(id, result: .failure(LANError.timedOut))
         }
     }
 
@@ -375,7 +375,7 @@ final class MobileShareServer {
             let body: OfferBody = try await readJSON(request, on: socket)
             guard self.client?.token == client.token else { throw MobileHTTPError(403) }
             guard body.size <= UInt64(Int64.max),
-                  (try? MobileUploadFile.manifest(name: body.name, size: body.size)) != nil else {
+                  (try? LANTransfer.singleFileManifest(name: body.name, size: body.size)) != nil else {
                 throw MobileHTTPError(400)
             }
             guard upload?.state != .waiting, upload?.state != .accepted, upload?.state != .receiving,
@@ -400,9 +400,9 @@ final class MobileShareServer {
             owner?.attachMobileUpload(upload.id, task: task)
             do {
                 try await socket.acceptBody(for: request)
-                let manifest = try MobileUploadFile.manifest(name: upload.name, size: upload.size)
+                let manifest = try LANTransfer.singleFileManifest(name: upload.name, size: upload.size)
                 let delivered = try await MobileUploadFile.receive(manifest, at: destination, from: socket) { [weak self] bytes in
-                    await self?.owner?.progressMobileReceive(upload.id, bytes: bytes, total: upload.size)
+                    await self?.owner?.progressIncomingReceive(upload.id, bytes: bytes, total: upload.size)
                 }
                 finishUpload(upload.id, result: .success(delivered))
             } catch {
@@ -431,7 +431,7 @@ final class MobileShareServer {
             case .failure: upload?.state = .failed
             }
         }
-        owner?.finishMobileReceive(id, result: result)
+        owner?.finishIncomingReceive(id, result: result)
     }
 
     private func serveAsset(_ asset: (String, String), host: String, on socket: MobileHTTPSocket) async throws {

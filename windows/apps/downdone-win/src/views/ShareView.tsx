@@ -5,7 +5,7 @@ import { usePhonePairingCode } from '../components/PhonePairingCode';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatSpeed } from '../utils/format';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
-import type { CreatedTorrentShareDto, DownloadJobDto, LanMobileSnapshot, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
+import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpSettings, LanMobileSnapshot, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
 
 function pathParts(path: string) {
@@ -340,6 +340,8 @@ export function ShareView({
           {t('visibleOnLan')}
         </label>
 
+        <FtpReceiveControls language={language} onError={onError} />
+
         <div className="share-internet-group">
           <div className="share-section-heading">
             <h2>{t('shareViaInternet')}</h2>
@@ -380,7 +382,9 @@ export function ShareView({
                 <div className="share-row-copy">
                   <strong>{tr.currentFile || (tr.direction === 'outgoing' ? t('toDevice') : t('fromDevice'))}</strong>
                   <small className="muted">
-                    {tr.peerId === 'mobile' ? mobile?.peerName ?? t('phone') : lan?.peers.find((peer) => peer.id === tr.peerId)?.name ?? tr.peerId}
+                    {tr.peerId === 'ftp' ? 'FTP' : tr.peerId === 'mobile'
+                      ? mobile?.peerName ?? t('phone')
+                      : lan?.peers.find((peer) => peer.id === tr.peerId)?.name ?? tr.peerId}
                     {' · '}{lanStatusLabel(tr.status)}
                   </small>
                 </div>
@@ -389,7 +393,11 @@ export function ShareView({
                   <button type="button" onClick={() => run(() => api.lanCancelTransfer(tr.id))}>{t('cancel')}</button>
                 )}
               </div>
-              {tr.status === 'transferring' && <progress max={tr.totalBytes || 1} value={tr.bytesTransferred} />}
+              {tr.status === 'transferring' && (
+                tr.peerId === 'ftp' && !tr.totalBytes
+                  ? <><progress /><small className="muted">{formatBytes(tr.bytesTransferred)}</small></>
+                  : <progress max={tr.totalBytes || 1} value={tr.bytesTransferred} />
+              )}
               {tr.error && <small className="error-text">{tr.error}</small>}
             </div>
           ))}
@@ -551,5 +559,64 @@ export function ShareView({
         <p>{t('keepOpenNotice')}</p>
       </details>
     </main>
+  );
+}
+
+function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'language' | 'onError'>) {
+  const t = createTranslator(language);
+  const [settings, setSettings] = useState<LanFtpSettings | null>(null);
+  const [busy, setBusy] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    void api.lanFtpGetState().then((snapshot) => {
+      if (active) setSettings(snapshot);
+    }).catch((error) => {
+      if (active) onError(error);
+    }).finally(() => {
+      if (active) setBusy(false);
+    });
+    return () => { active = false; };
+  }, [onError]);
+
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      if (settings) {
+        await api.lanFtpStop();
+        setSettings(null);
+      } else {
+        const destination = await api.pickFolder();
+        if (destination) setSettings(await api.lanFtpStart(destination));
+      }
+    } catch (error) {
+      onError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="share-internet-group">
+      <div className="share-section-heading">
+        <h2>FTP</h2>
+        <button type="button" disabled={busy} onClick={() => void toggle()}>
+          {settings ? t('stopFtp') : t('startFtp')}
+        </button>
+      </div>
+      {settings && (
+        <>
+          <dl className="share-ftp-settings">
+            <dt>{t('ftpServerAddress')}</dt><dd>{settings.host}</dd>
+            <dt>{t('ftpPort')}</dt><dd>{settings.port}</dd>
+            <dt>{t('ftpUsername')}</dt><dd>{settings.username}</dd>
+            <dt>{t('ftpPassword')}</dt><dd>{settings.password}</dd>
+            <dt>{t('ftpRemoteFolder')}</dt><dd>/</dd>
+            <dt>{t('ftpSaveTo')}</dt><dd>{settings.destination}</dd>
+          </dl>
+          <small className="muted">{t('ftpPlaintext')}</small>
+        </>
+      )}
+    </div>
   );
 }

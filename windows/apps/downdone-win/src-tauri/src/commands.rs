@@ -877,6 +877,25 @@ pub async fn lan_mobile_send(state: Shared<'_>, paths: Vec<String>) -> Result<()
         .await.map_err(|e| err("lan", e))
 }
 #[tauri::command]
+pub fn lan_ftp_get_state(state: Shared<'_>) -> Option<downdone_core::lan::ftp::FtpSettings> {
+    state.ftp_receiver.snapshot()
+}
+#[tauri::command]
+pub async fn lan_ftp_start(
+    state: Shared<'_>,
+    destination: PathBuf,
+) -> Result<downdone_core::lan::ftp::FtpSettings, CommandError> {
+    state.ftp_receiver.start(&destination, state.lan_manager.clone(), state.download_manager.clone())
+        .map_err(|error| err("lan", error))
+}
+#[tauri::command]
+pub async fn lan_ftp_stop(state: Shared<'_>) -> Result<(), CommandError> {
+    if let Some(task) = state.ftp_receiver.stop() {
+        task.await.map_err(|error| err("lan", error))?;
+    }
+    Ok(())
+}
+#[tauri::command]
 pub async fn share_file_details(paths: Vec<String>) -> Result<Vec<Option<ShareFileDetails>>, CommandError> {
     tokio::task::spawn_blocking(move || {
         paths.iter().map(|path| {

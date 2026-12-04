@@ -17,6 +17,7 @@ import type {
   EnqueueRcloneRequest,
   EnqueueTorrentRequest,
   LanMobileSnapshot,
+  LanFtpSettings,
   LanSnapshot,
   ShareFileDetails,
   OAuthPendingResultDto,
@@ -53,6 +54,9 @@ export const api = {
   lanMobileStart: () => invoke<LanMobileSnapshot>('lan_mobile_start'),
   lanMobileStop: () => invoke<void>('lan_mobile_stop'),
   lanMobileSend: (paths: string[]) => invoke<void>('lan_mobile_send', { paths }),
+  lanFtpGetState: () => invoke<LanFtpSettings | null>('lan_ftp_get_state'),
+  lanFtpStart: (destination: string) => invoke<LanFtpSettings>('lan_ftp_start', { destination }),
+  lanFtpStop: () => invoke<void>('lan_ftp_stop'),
   onLanMobileEvent: (callback: (event: LanMobileSnapshot) => void) =>
     listen<LanMobileSnapshot>('lan:mobile', (event) => callback(event.payload)),
 

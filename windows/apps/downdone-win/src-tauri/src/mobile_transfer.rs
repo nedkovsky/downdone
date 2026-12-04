@@ -21,13 +21,12 @@ use hyper::{
     Method, Request, StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use if_addrs::IfAddr;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
     io::{self, ErrorKind},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -135,7 +134,7 @@ enum Pairing {
 
 struct Bridge {
     controller: Weak<Controller>,
-    local: Subnet,
+    local: network::Subnet,
     host: String,
     origin: String,
     state: Mutex<Pairing>,
@@ -145,59 +144,6 @@ struct Bridge {
     active: AtomicUsize,
     sockets: Arc<Semaphore>,
     archive_slot: Semaphore,
-}
-
-#[derive(Clone, Copy)]
-struct Subnet {
-    address: Ipv4Addr,
-    mask: Ipv4Addr,
-}
-
-impl Subnet {
-    fn contains(self, peer: IpAddr) -> bool {
-        let IpAddr::V4(peer) = peer else {
-            return false;
-        };
-        (peer.is_private() || peer.is_link_local())
-            && peer != self.address
-            && peer != Ipv4Addr::from(u32::from(self.address) | !u32::from(self.mask))
-            && u32::from(peer) & u32::from(self.mask)
-                == u32::from(self.address) & u32::from(self.mask)
-    }
-}
-
-fn local_subnet() -> io::Result<Subnet> {
-    if_addrs::get_if_addrs()?
-        .into_iter()
-        .filter_map(|interface| {
-            let IfAddr::V4(address) = interface.addr else {
-                return None;
-            };
-            let priority = network::interface_priority(&interface.name);
-            if priority == 0
-                || address.netmask.is_unspecified()
-                || !(address.ip.is_private() || address.ip.is_link_local())
-            {
-                return None;
-            }
-            // Prefer Wi-Fi and the iPhone hotspot over Ethernet or an unidentified adapter.
-            let wifi = priority == 2;
-            Some((
-                (address.ip.is_private(), wifi, priority),
-                Subnet {
-                    address: address.ip,
-                    mask: address.netmask,
-                },
-            ))
-        })
-        .max_by_key(|(priority, _)| *priority)
-        .map(|(_, subnet)| subnet)
-        .ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::AddrNotAvailable,
-                "No local Wi-Fi or Ethernet address found",
-            )
-        })
 }
 
 fn token() -> io::Result<String> {
@@ -277,7 +223,7 @@ impl MobileTransfer {
             }
             return Ok(self.snapshot());
         }
-        let local = local_subnet()?;
+        let local = network::local_subnet()?;
         let listener = std::net::TcpListener::bind(SocketAddrV4::new(local.address, 0))?;
         listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(listener)?;
@@ -377,7 +323,7 @@ impl Drop for Activity {
 impl Bridge {
     fn new(
         controller: &Arc<Controller>,
-        local: Subnet,
+        local: network::Subnet,
         address: SocketAddr,
     ) -> io::Result<(Arc<Self>, MobileSnapshot)> {
         let host = address.to_string();

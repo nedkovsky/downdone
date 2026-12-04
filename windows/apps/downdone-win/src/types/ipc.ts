@@ -258,6 +258,14 @@ export interface LanMobileSnapshot {
   error: string | null;
 }
 
+export interface LanFtpSettings {
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  destination: string;
+}
+
 export type MediaDownloadMode = 'video' | 'audio';
 export type MediaVideoContainer = 'auto' | 'mp4' | 'mkv' | 'webm';
 export type MediaAudioFormat = 'original' | 'mp3' | 'm4a' | 'flac' | 'wav';

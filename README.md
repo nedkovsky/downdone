@@ -91,10 +91,17 @@ Install DownDone on your Mac or Windows PC and use Safari on iPhone or a modern 
 
 To send a file over the internet, use **Create Link** in Share. The recipient can open the link in a compatible browser on a computer, phone, or tablet.
 
+### Receive files over FTP
+
+1. In **Share → FTP** on macOS or Windows, choose **Start FTP** and select where to save incoming files.
+2. On a camera or FTP client on the same trusted local network, enter the address, port **2121**, username, and password shown in Share. Use **/** as the remote folder. Active and passive modes are supported.
+3. Upload files to the FTP server to see them in DownDone. **Stop FTP** closes the server. The password changes each time you start it.
+
 ## Security
 
 - Cloud credentials use system storage: **macOS Keychain** or **Windows Credential Manager**.
 - Computer-to-computer transfers and one-time internet links use encryption. QR phone transfers use unencrypted HTTP on the local network. One-time internet sharing does not upload file contents to the signaling server.
+- FTP sends files and credentials without encryption. Enable it on a trusted local network.
 - BitTorrent requires encrypted peer connections and masks client details by default. Peers can still see your IP address. Both settings are available under **BitTorrent → Network & Privacy**.
 - Bundled macOS components are checked against pinned SHA-256 hashes, and app updates on macOS and Windows require verified digital signatures.
 

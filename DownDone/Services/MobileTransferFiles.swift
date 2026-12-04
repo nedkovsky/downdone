@@ -183,13 +183,6 @@ struct MobileDownload: Sendable {
 }
 
 enum MobileUploadFile {
-    static func manifest(name: String, size: UInt64) throws -> P2PManifest {
-        let manifest = P2PManifest(shareName: name, totalSize: size, isMultiFile: false,
-                                   files: [P2PFileEntry(id: 0, relPath: name, size: size)])
-        try LANTransfer.validateManifest(manifest)
-        return manifest
-    }
-
     static func receive(_ manifest: P2PManifest, at destination: URL, from socket: MobileHTTPSocket,
                         progress: @Sendable (UInt64) async -> Void) async throws -> URL {
         let total = manifest.totalSize

@@ -42,6 +42,7 @@ struct LANTransferItem: Identifiable, Sendable {
     let peerName: String
     let isIncoming: Bool
     var isMobile = false
+    var isFTP = false
     var state: State
     var code: String?
     var requiresCodeConfirmation = false
@@ -73,6 +74,7 @@ final class LANShareManager: ObservableObject {
     @Published private(set) var transfers: [LANTransferItem] = []
     @Published private(set) var discoveryError: String?
     @Published private(set) var mobile = MobileShareState()
+    @Published private(set) var ftp = FTPShareState()
 
     var onAccepted: (@MainActor (UUID, LANOffer, URL) -> Void)?
     var onProgress: (@MainActor (UUID, DownloadEngineProgress) -> Void)?
@@ -111,6 +113,7 @@ final class LANShareManager: ObservableObject {
     private var addressAttempts = AttemptLimiter<Data>()
     private var deviceAttempts = AttemptLimiter<String>()
     private lazy var mobileServer = MobileShareServer(owner: self)
+    private lazy var ftpServer = FTPShareServer(owner: self)
 
     @MainActor private final class Operation {
         let isIncoming: Bool
@@ -195,7 +198,7 @@ final class LANShareManager: ObservableObject {
         setActionError(nil)
         if !enabled {
             stopListener()
-            for (id, operation) in operations where operation.isIncoming && !operation.isMobile {
+            for (id, operation) in operations where operation.isIncoming && operation.address != nil {
                 interrupt(id, with: CancellationError())
             }
         }
@@ -218,6 +221,7 @@ final class LANShareManager: ObservableObject {
     func shutdown() {
         stopped = true
         mobileServer.stop()
+        ftpServer.stop()
         stopBrowser()
         stopListener()
         for id in Array(operations.keys) {
@@ -378,6 +382,31 @@ final class LANShareManager: ObservableObject {
 
     func updateMobileState(_ state: MobileShareState) { mobile = state }
 
+    func startFTPSharing(at destination: URL) {
+        guard !stopped, shareVisible else { return }
+        ftpServer.start(destination: destination)
+    }
+
+    func stopFTPSharing() { ftpServer.stop() }
+
+    func updateFTPState(_ state: FTPShareState) { ftp = state }
+
+    func beginFTPReceive(_ id: UUID, name: String, at destination: URL, task: Task<Void, Never>) -> Bool {
+        guard !stopped, !Task.isCancelled else { return false }
+        let peerName = "FTP"
+        let offer = LANOffer(senderID: id.uuidString, senderName: peerName, os: "ftp",
+                             shareName: name, fileCount: 1, totalBytes: 0,
+                             preview: [name], isMultiFile: false)
+        let operation = Operation(isIncoming: true)
+        operation.accepted = true
+        operation.task = task
+        operations[id] = operation
+        insertTransfer(LANTransferItem(id: id, name: name, peerName: peerName, isIncoming: true,
+                                       isFTP: true, state: .preparing))
+        onAccepted?(id, offer, destination)
+        return true
+    }
+
     func beginMobileReceive(_ id: UUID, name: String, size: UInt64, peerName: String, autoDestination: URL?) -> Bool {
         guard !stopped, autoDestination != nil || incoming == nil else { return false }
         let offer = LANOffer(senderID: id.uuidString, senderName: peerName, os: "mobile",
@@ -400,11 +429,11 @@ final class LANShareManager: ObservableObject {
 
     func attachMobileUpload(_ id: UUID, task: Task<Void, Never>) { operations[id]?.task = task }
 
-    func progressMobileReceive(_ id: UUID, bytes: UInt64, total: UInt64) {
+    func progressIncomingReceive(_ id: UUID, bytes: UInt64, total: UInt64) {
         recordProgress(id, bytes: bytes, total: total)
     }
 
-    func finishMobileReceive(_ id: UUID, result: Result<URL, Error>) {
+    func finishIncomingReceive(_ id: UUID, result: Result<URL, Error>) {
         switch result {
         case .success(let url): finish(id, deliveredURL: url, error: nil)
         case .failure(let error): finish(id, deliveredURL: nil, error: error)

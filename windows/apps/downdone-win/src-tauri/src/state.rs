@@ -586,6 +586,7 @@ pub struct AppState {
     pub download_manager: Arc<DownloadManager>,
     pub lan_manager: LanShareManager,
     pub(crate) mobile_transfer: crate::mobile_transfer::MobileTransfer,
+    pub(crate) ftp_receiver: downdone_core::lan::ftp::FtpReceiver,
     pub settings_store: Arc<AppSettingsStore>,
     pub settings: Arc<RwLock<AppSettings>>,
     pub torrent_settings: Arc<RwLock<TorrentSettings>>,
@@ -839,6 +840,7 @@ impl AppState {
             download_manager,
             lan_manager,
             mobile_transfer,
+            ftp_receiver: Default::default(),
             settings_store,
             settings,
             torrent_settings,
@@ -880,6 +882,7 @@ impl AppState {
 
     pub fn shutdown(&self) {
         self.mobile_transfer.stop();
+        self.ftp_receiver.stop();
         self.download_manager.shutdown();
         self.lan_manager.shutdown();
         self.p2p_receives

@@ -302,6 +302,13 @@ enum LANTransfer {
         guard offer.isMultiFile || offer.preview == [offer.shareName] else { throw LANError.protocolViolation }
     }
 
+    static func singleFileManifest(name: String, size: UInt64) throws -> P2PManifest {
+        let manifest = P2PManifest(shareName: name, totalSize: size, isMultiFile: false,
+                                   files: [P2PFileEntry(id: 0, relPath: name, size: size)])
+        try validateManifest(manifest)
+        return manifest
+    }
+
     static func validateManifest(_ manifest: P2PManifest, directories: [String] = []) throws {
         if manifest.files.isEmpty {
             guard manifest.version == 1, manifest.isMultiFile, manifest.totalSize == 0, manifest.resumeToken == nil else {

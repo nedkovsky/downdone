@@ -1195,6 +1195,9 @@ svg.provider-icon { color: var(--muted); }
 }
 .share-local-visibility { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
 .share-internet-group { display: grid; gap: 9px; padding-top: 11px; border-top: 1px solid var(--line); }
+.share-ftp-settings { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; }
+.share-ftp-settings dt { color: var(--muted); }
+.share-ftp-settings dd { margin: 0; font-family: monospace; overflow-wrap: anywhere; user-select: text; }
 .share-internet-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .share-internet-actions > button { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 39px; }
 .share-internet-actions > button > svg { flex-shrink: 0; }

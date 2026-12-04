@@ -824,7 +824,7 @@ final class DownloadManager: ObservableObject {
             id: id, accountID: "", remoteName: "", providerID: .p2pShare, engineID: .lanShare,
             sourcePath: "", name: offer.shareName, isDirectory: offer.isMultiFile,
             destinationURL: directory.appendingPathComponent(offer.shareName, isDirectory: offer.isMultiFile),
-            expectedSize: Int64(offer.totalBytes), allowOverwrite: false
+            expectedSize: offer.os == "ftp" ? nil : Int64(offer.totalBytes), allowOverwrite: false
         )
         job.status = .preparing
         job.startedAt = Date()

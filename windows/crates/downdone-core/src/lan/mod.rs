@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod ftp;
 pub mod manager;
 
 pub mod network;

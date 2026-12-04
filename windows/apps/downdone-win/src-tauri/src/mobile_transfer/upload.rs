@@ -284,7 +284,7 @@ impl Bridge {
             if last_update.elapsed() >= Duration::from_millis(150) || bytes == info.size {
                 controller
                     .lan
-                    .mobile_transfer_progress(info.id, bytes, info.size, &info.name);
+                    .received_file_progress(info.id, bytes, info.size, &info.name);
                 last_update = Instant::now();
             }
         }
@@ -322,7 +322,7 @@ impl Bridge {
         upload.info.state = status;
         upload.cancellation.cancel();
         if let Some(controller) = self.controller.upgrade() {
-            controller.lan.finish_mobile_upload(id, result);
+            controller.lan.finish_received_file(id, result);
         }
         self.publish(session);
     }

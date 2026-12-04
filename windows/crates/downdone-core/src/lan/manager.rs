@@ -886,7 +886,7 @@ impl LanShareManager {
             Ok((approval, cancellation))
         })
     }
-    pub fn mobile_transfer_progress(&self, id: Uuid, bytes: u64, size: u64, name: &str) {
+    pub fn received_file_progress(&self, id: Uuid, bytes: u64, size: u64, name: &str) {
         self.progress(
             id,
             transfer::Progress {
@@ -896,8 +896,40 @@ impl LanShareManager {
             },
         );
     }
-    pub fn finish_mobile_upload(&self, id: Uuid, result: io::Result<PathBuf>) {
+    pub fn finish_received_file(&self, id: Uuid, result: io::Result<PathBuf>) {
         self.finish(id, result.map(Some));
+    }
+    pub(super) fn begin_ftp_upload(&self, id: Uuid, name: &str) -> io::Result<oneshot::Receiver<()>> {
+        let (cancel, cancellation) = oneshot::channel();
+        self.update(|state| {
+            if state.stopped {
+                return Err(io::Error::new(std::io::ErrorKind::Interrupted, "DownDone closed"));
+            }
+            let transfers = &mut state.snapshot.transfers;
+            let terminal_ftp = |transfer: &LanTransferInfo| {
+                transfer.peer_id == "ftp"
+                    && matches!(transfer.status.as_str(), "completed" | "cancelled" | "failed")
+            };
+            if transfers.iter().filter(|transfer| terminal_ftp(transfer)).count() >= 48 {
+                if let Some(oldest) = transfers.iter().position(terminal_ftp) {
+                    transfers.remove(oldest);
+                }
+            }
+            state.incoming_names.insert(id, "FTP".into());
+            state.snapshot.transfers.push(LanTransferInfo {
+                id,
+                peer_id: "ftp".into(),
+                direction: "incoming".into(),
+                status: "transferring".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                current_file: name.into(),
+                error: None,
+            });
+            state.cancels.insert(id, cancel);
+            Ok(cancellation)
+        })
     }
     pub fn decline_incoming(&self, id: Uuid) {
         self.update(|s| {

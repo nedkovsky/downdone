@@ -1,4 +1,6 @@
 use super::{download::byte_range, *};
+use network::Subnet;
+use std::net::Ipv4Addr;
 use downdone_core::{
     cloud::coordinator::SystemClock, lan::manager::LanIdentity,
     models::download_job::DownloadStatus, platform::SleepProtecting, stores::DownloadHistoryStore,

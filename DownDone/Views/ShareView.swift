@@ -38,7 +38,7 @@ struct ShareView: View {
                 shareContent
             }
             .background(colorScheme == .dark ? Color(white: 0.105) : palette.canvas)
-            .onChange(of: lanOutgoing.map(\.id)) { previous, current in
+            .onChange(of: lanShareTransfers.map(\.id)) { previous, current in
                 guard let firstNewTransfer = current.first(where: { !previous.contains($0) }) else { return }
                 scroll.scrollTo(firstNewTransfer, anchor: .top)
             }
@@ -84,7 +84,7 @@ struct ShareView: View {
                 .background(cardBackground)
             }
 
-            if !shareManager.sessions.isEmpty || !torrentShareManager.sessions.isEmpty || !lanOutgoing.isEmpty {
+            if !shareManager.sessions.isEmpty || !torrentShareManager.sessions.isEmpty || !lanShareTransfers.isEmpty {
                 sessionsSection
             }
 
@@ -278,6 +278,8 @@ struct ShareView: View {
             }
             mobileSharingControls
             Divider()
+            ftpControls
+            Divider()
             internetActions
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -395,15 +397,71 @@ struct ShareView: View {
         return CIContext().createCGImage(image, from: image.extent)
     }
 
+    private var ftpControls: some View {
+        let ftp = lanShareManager.ftp
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("FTP").font(.headline)
+                Spacer()
+                if ftp.settings != nil || ftp.starting {
+                    if ftp.starting { ProgressView().controlSize(.small) }
+                    Button(L10n.t("Stop FTP")) { lanShareManager.stopFTPSharing() }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button(L10n.t("Start FTP")) { chooseFTPFolder() }
+                        .buttonStyle(.bordered)
+                }
+            }
+            if let settings = ftp.settings {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+                    ftpField(L10n.t("Server address"), settings.host)
+                    ftpField(L10n.t("Port"), String(settings.port))
+                    ftpField(L10n.t("Username"), settings.username)
+                    ftpField(L10n.t("Password"), settings.password)
+                    ftpField(L10n.t("Remote folder"), "/")
+                    ftpField(L10n.t("Save to"), settings.destination.path)
+                }
+                .font(.callout)
+                Text(L10n.t("FTP uses no encryption. Use it on a trusted local network."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let error = ftp.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func ftpField(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(value).monospaced().textSelection(.enabled)
+        }
+    }
+
+    private func chooseFTPFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = L10n.t("Start FTP")
+        panel.message = L10n.t("Choose a folder for incoming FTP files.")
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        lanShareManager.startFTPSharing(at: destination)
+    }
+
     // MARK: - Sessions list
 
-    private var lanOutgoing: [LANTransferItem] {
-        lanShareManager.transfers.filter { !$0.isIncoming }
+    private var lanShareTransfers: [LANTransferItem] {
+        lanShareManager.transfers.filter { !$0.isIncoming || $0.isFTP }
     }
 
     private var sessionsSection: some View {
         let totalActive = shareManager.activeSessionsCount + torrentShareManager.activeSessionsCount
-            + lanOutgoing.filter(\.isActiveLANShare).count
+            + lanShareTransfers.filter(\.isActiveLANShare).count
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text(L10n.t("Transfers"))
@@ -418,8 +476,8 @@ struct ShareView: View {
             }
 
             VStack(spacing: 12) {
-                ForEach(lanOutgoing) { transfer in
-                    LANOutgoingShareCard(
+                ForEach(lanShareTransfers) { transfer in
+                    LANShareTransferCard(
                         transfer: transfer,
                         onCancel: { lanShareManager.cancel(transfer.id) },
                         onRemove: { lanShareManager.remove(transfer.id) }
@@ -661,7 +719,7 @@ private extension LANTransferItem {
         switch state {
         case .preparing: L10n.t("Preparing…")
         case .waiting: L10n.t("Waiting for recipient to accept…")
-        case .transferring: L10n.t("Sending…")
+        case .transferring: isIncoming ? L10n.t("Receiving…") : L10n.t("Sending…")
         case .completed: L10n.t("Completed")
         case .declined: L10n.t("Declined")
         case .cancelled: L10n.t("Cancelled")
@@ -670,7 +728,7 @@ private extension LANTransferItem {
     }
 }
 
-private struct LANOutgoingShareCard: View {
+private struct LANShareTransferCard: View {
     let transfer: LANTransferItem
     let onCancel: () -> Void
     let onRemove: () -> Void
@@ -678,7 +736,7 @@ private struct LANOutgoingShareCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "arrow.up.circle")
+                Image(systemName: transfer.isIncoming ? "arrow.down.circle" : "arrow.up.circle")
                     .font(.title2)
                     .foregroundStyle(.green)
 
@@ -736,16 +794,19 @@ private struct LANOutgoingShareCard: View {
         let total = Double(max(transfer.totalBytes, 1))
         let value = transfer.state == .completed ? total : Double(min(transfer.bytes, transfer.totalBytes))
         return VStack(alignment: .leading, spacing: 4) {
-            ProgressView(value: value, total: total)
-                .progressViewStyle(.linear)
+            if transfer.isFTP && transfer.state == .transferring && transfer.totalBytes == 0 {
+                ProgressView().progressViewStyle(.linear)
+            } else {
+                ProgressView(value: value, total: total).progressViewStyle(.linear)
+            }
 
             HStack {
                 let sent = DownloadFormatter.bytes(Int64(clamping: transfer.bytes)) ?? "0 B"
                 let total = DownloadFormatter.bytes(Int64(clamping: transfer.totalBytes)) ?? "0 B"
-                Text(L10n.f("Uploaded %@ / %@", sent, total))
+                Text(transfer.isFTP ? L10n.f("Received %@", sent) : L10n.f("Uploaded %@ / %@", sent, total))
                 Spacer()
                 if transfer.state == .transferring, let speed = DownloadFormatter.speed(transfer.bytesPerSecond) {
-                    Text("↑ \(speed)")
+                    Text(transfer.isIncoming ? "↓ \(speed)" : "↑ \(speed)")
                 }
             }
             .font(.caption)

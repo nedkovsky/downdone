@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use uuid::Uuid;
 
 pub fn forbidden(c: char) -> bool {
@@ -107,4 +107,57 @@ pub fn same_subnet(peer: IpAddr) -> std::io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[derive(Clone, Copy)]
+pub struct Subnet {
+    pub address: Ipv4Addr,
+    pub mask: Ipv4Addr,
+}
+
+impl Subnet {
+    pub fn contains(self, peer: IpAddr) -> bool {
+        let IpAddr::V4(peer) = peer else {
+            return false;
+        };
+        (peer.is_private() || peer.is_link_local())
+            && peer != self.address
+            && peer != Ipv4Addr::from(u32::from(self.address) | !u32::from(self.mask))
+            && u32::from(peer) & u32::from(self.mask)
+                == u32::from(self.address) & u32::from(self.mask)
+    }
+}
+
+pub fn local_subnet() -> std::io::Result<Subnet> {
+    if_addrs::get_if_addrs()?
+        .into_iter()
+        .filter_map(|interface| {
+            let if_addrs::IfAddr::V4(address) = interface.addr else {
+                return None;
+            };
+            let priority = interface_priority(&interface.name);
+            if priority == 0
+                || address.netmask.is_unspecified()
+                || !(address.ip.is_private() || address.ip.is_link_local())
+            {
+                return None;
+            }
+            // Prefer Wi-Fi and the iPhone hotspot over Ethernet or an unidentified adapter.
+            let wifi = priority == 2;
+            Some((
+                (address.ip.is_private(), wifi, priority),
+                Subnet {
+                    address: address.ip,
+                    mask: address.netmask,
+                },
+            ))
+        })
+        .max_by_key(|(priority, _)| *priority)
+        .map(|(_, subnet)| subnet)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "No local Wi-Fi or Ethernet address found",
+            )
+        })
 }
