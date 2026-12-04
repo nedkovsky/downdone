@@ -14,8 +14,8 @@ def main():
     parser.add_argument('tag')
     parser.add_argument('--output', type=Path, default=Path('release-assets'))
     args = parser.parse_args()
-    if not re.fullmatch(r'v\d+\.\d+\.\d+', args.tag):
-        raise SystemExit('Expected a release tag such as v1.0.3')
+    if not re.fullmatch(r'v\d+\.\d+(?:\.\d+)?', args.tag):
+        raise SystemExit('Expected a release tag such as v1.1 or v1.1.2')
     manifest = json.loads(Path(f'.github/releases/{args.tag}.json').read_text())
     if manifest['tag'] != args.tag:
         raise SystemExit('Manifest tag mismatch')

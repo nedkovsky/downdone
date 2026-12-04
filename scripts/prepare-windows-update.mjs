@@ -27,10 +27,11 @@ function mustReject(action, label) {
   throw new Error(`Verification incorrectly accepted ${label}`);
 }
 function prepare(tag, bundleDirectory, outputDirectory) {
-  if (!/^v\d+\.\d+\.\d+$/.test(tag ?? '')) throw new Error('Expected release tag vX.Y.Z');
   const config = JSON.parse(readFileSync('windows/apps/downdone-win/src-tauri/tauri.conf.json', 'utf8'));
-  const version = tag.slice(1);
-  if (config.version !== version) throw new Error('Installer and release version differ');
+  const version = config.version;
+  if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('Expected an installer version X.Y.Z');
+  const publicVersion = version.replace(/^(\d+\.\d+)\.0$/, '$1');
+  if (tag !== `v${publicVersion}`) throw new Error('Installer and release version differ');
   const names = readdirSync(bundleDirectory).filter(name => name.endsWith('.exe'));
   if (names.length !== 1) throw new Error('Expected exactly one NSIS installer');
   const installer = resolve(bundleDirectory, names[0]);
@@ -49,7 +50,7 @@ function prepare(tag, bundleDirectory, outputDirectory) {
   copyFileSync(installer, resolve(outputDirectory, filename));
   writeFileSync(resolve(outputDirectory, `${filename}.sig`), `${signature}\n`);
   const notesPath = `.github/releases/${tag}.md`;
-  const notes = existsSync(notesPath) ? readFileSync(notesPath, 'utf8') : `DownDone ${version}`;
+  const notes = existsSync(notesPath) ? readFileSync(notesPath, 'utf8') : `DownDone ${publicVersion}`;
   const platform = { signature, url: `https://github.com/nedkovsky/downdone/releases/download/${tag}/${filename}` };
   writeFileSync(resolve(outputDirectory, 'latest.json'), `${JSON.stringify({ version, notes, pub_date: new Date().toISOString(), platforms: { 'windows-x86_64': platform, 'windows-x86_64-nsis': platform } }, null, 2)}\n`);
   console.log(`Verified ${basename(installer)}: signature, signed version and tamper rejection; prepared Windows update feed.`);

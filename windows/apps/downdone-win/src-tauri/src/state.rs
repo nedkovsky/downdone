@@ -6,11 +6,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use downdone_core::{
     cloud::{
-        account_manager::{classify_preflight_failure, Account, AccountManager, RemoteConnection},
+        account_manager::{account_from_record, classify_preflight_failure, Account, AccountManager, RemoteConnection},
         coordinator::{
             Clock, CloudCredentialCoordinator, CoordinatorConfig, PreflightFailure,
             PreflightRefreshResult, SystemClock, TokenRefreshProvider,
         },
+        icloud::{self, ICloudDownloadEngine},
         providers::{CloudAccountCredentials, CloudProviderKind},
         rclone_config::{extract_token_json_from_config, RcloneRemoteConfig},
         runtime_session::{DefaultLivenessChecker, RcloneRuntimeSession},
@@ -757,7 +758,7 @@ impl AppState {
 
         let rclone_engine = DynamicRcloneDownloadEngine {
             dependencies: dependencies.clone(),
-            accounts,
+            accounts: accounts.clone(),
             remotes: system_remotes.clone(),
             secrets: secrets.clone(),
             runner: runner.clone(),
@@ -787,6 +788,10 @@ impl AppState {
 
         let mut engines: HashMap<DownloadEngineKind, Arc<dyn DownloadEngine>> = HashMap::new();
         engines.insert(DownloadEngineKind::Rclone, Arc::new(rclone_engine));
+        engines.insert(
+            DownloadEngineKind::IcloudDrive,
+            Arc::new(ICloudDownloadEngine(accounts)),
+        );
         engines.insert(DownloadEngineKind::Aria2, Arc::new(aria2_engine));
         engines.insert(DownloadEngineKind::PublicHttp, Arc::new(public_http_engine));
         engines.insert(
@@ -1080,16 +1085,8 @@ impl AppState {
             .store
             .load()
             .map_err(|e| CommandError::new("accounts", e.to_string()))?
-            .into_iter()
-            .map(|r| Account {
-                id: r.id.to_string(),
-                display_name: r.display_name,
-                remote_name: r.remote_name,
-                provider_id: r.provider_id,
-                source: AccountSource::OAuthToken,
-                app_account_id: Some(r.id),
-                is_deletable: true,
-            })
+            .iter()
+            .map(account_from_record)
             .collect();
         accounts.extend(
             self.system_remotes
@@ -1104,6 +1101,7 @@ impl AppState {
                     source: AccountSource::RcloneConfig,
                     app_account_id: None,
                     is_deletable: false,
+                    folder_path: None,
                 }),
         );
         let mut cache = self
@@ -1144,6 +1142,18 @@ impl AppState {
             .into_iter()
             .find(|a| a.id == id)
             .ok_or_else(|| CommandError::new("account", "Account not found"))?;
+        if account.source == AccountSource::LocalFolder {
+            let folder = account.folder_path.ok_or_else(|| {
+                CommandError::new("account", "The iCloud Drive folder is unavailable")
+            })?;
+            let path = path.to_owned();
+            let listing = tokio::task::spawn_blocking(move || {
+                icloud::list_directory(&folder, &path, &account.id)
+            })
+            .await
+            .map_err(|e| CommandError::new("browse", e.to_string()))?;
+            return listing.map_err(|e| CommandError::new("browse", e.to_string()));
+        }
         let mode = mode_for_account(
             id,
             &self.account_manager.store,

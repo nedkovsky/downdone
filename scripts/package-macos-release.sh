@@ -4,18 +4,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-TAG="${1:?Usage: package-macos-release.sh vX.Y.Z [--build-only]}"
+TAG="${1:?Usage: package-macos-release.sh RELEASE_TAG [--build-only]}"
 BUILD_ONLY=false
 if [[ "${2:-}" == --build-only && $# == 2 ]]; then
     BUILD_ONLY=true
 elif [[ $# != 1 ]]; then
-    echo 'Usage: package-macos-release.sh vX.Y.Z [--build-only]' >&2
+    echo 'Usage: package-macos-release.sh RELEASE_TAG [--build-only]' >&2
     exit 1
 fi
 VERSION_INFO="$(python3 scripts/release_version.py --check-tag "$TAG")"
-read -r VERSION BUILD <<< "$VERSION_INFO"
+read -r BUNDLE_VERSION BUILD <<< "$VERSION_INFO"
+VERSION="${TAG#v}"
 APP=dist/DownDone.app
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" == "$VERSION" ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" == "$BUNDLE_VERSION" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")" == "$BUILD" ]]
 codesign --verify --deep --strict "$APP"
 [[ "$(lipo -archs "$APP/Contents/MacOS/DownDone")" == arm64 ]]
@@ -47,7 +48,7 @@ if [[ "$BUILD_ONLY" == false ]]; then
     for archive in release-assets/DownDone-*-arm64.zip; do
         if [[ "$archive" != "$ZIP" ]]; then rm -- "$archive"; fi
     done
-    python3 scripts/verify-macos-appcast.py "$TAG" release-assets
+    python3 scripts/verify-macos-appcast.py "$TAG" release-assets --set-display-version
 fi
 # generate_appcast scans DMGs too; add the installer only after it has scanned the ZIP.
 bash scripts/create-dmg.sh

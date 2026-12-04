@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve X.Y.Z and its Sparkle build number; check all release versions in CI."""
+"""Resolve public and package versions and check release metadata in CI."""
 import argparse
 import json
 from pathlib import Path
@@ -8,16 +8,32 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_number(version):
-    if not re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version):
-        raise ValueError('Expected version X.Y.Z without leading zeroes')
-    major, minor, patch = map(int, version.split('.'))
+def version_parts(version):
+    number = r'(0|[1-9][0-9]*)'
+    match = re.fullmatch(rf'{number}\.{number}(?:\.{number})?', version)
+    if not match:
+        raise ValueError('Expected version X.Y or X.Y.Z without leading zeroes')
+    major, minor, patch = (int(part or '0') for part in match.groups())
     if minor > 99 or patch > 99:
         raise ValueError('Minor and patch must be 0..99 to keep build numbers increasing')
-    result = major * 10000 + minor * 100 + patch
-    if result < 1:
+    if not any((major, minor, patch)):
         raise ValueError('Build number must be positive')
-    return result
+    return major, minor, patch
+
+
+def package_version(version):
+    major, minor, patch = version_parts(version)
+    return f'{major}.{minor}.{patch}'
+
+
+def public_version(version):
+    major, minor, patch = version_parts(version)
+    return f'{major}.{minor}.{patch}' if patch else f'{major}.{minor}'
+
+
+def build_number(version):
+    major, minor, patch = version_parts(version)
+    return major * 10000 + minor * 100 + patch
 
 
 def project_setting(key):
@@ -30,8 +46,10 @@ def project_setting(key):
 
 def check_versions(tag):
     version = project_setting('MARKETING_VERSION')
-    if tag != f'v{version}':
-        raise ValueError('Tag and macOS version differ')
+    if version != package_version(version):
+        raise ValueError('macOS bundle version must use X.Y.Z')
+    if tag != f'v{public_version(version)}':
+        raise ValueError('Tag must match the public version, omitting a zero patch')
     if project_setting('CURRENT_PROJECT_VERSION') != str(build_number(version)):
         raise ValueError('CURRENT_PROJECT_VERSION must equal major*10000 + minor*100 + patch')
     app = ROOT / 'windows/apps/downdone-win'
@@ -54,9 +72,10 @@ def main():
     parser.add_argument('--version')
     parser.add_argument('--build', type=int)
     parser.add_argument('--check-tag')
+    parser.add_argument('--public', action='store_true', help='Print the public version only')
     args = parser.parse_args()
     try:
-        version = args.version or project_setting('MARKETING_VERSION')
+        version = package_version(args.version or project_setting('MARKETING_VERSION'))
         computed = build_number(version)
         build = args.build if args.build is not None else computed
         if build < 1:
@@ -65,7 +84,10 @@ def main():
             check_versions(args.check_tag)
     except ValueError as error:
         parser.error(str(error))
-    print(version, build)
+    if args.public:
+        print(public_version(version))
+    else:
+        print(version, build)
 
 
 if __name__ == '__main__':

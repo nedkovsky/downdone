@@ -9,7 +9,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 
-from release_version import build_number
+from release_version import build_number, package_version, public_version
 
 SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
 
@@ -18,24 +18,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tag')
     parser.add_argument('assets', type=Path)
+    parser.add_argument('--set-display-version', action='store_true')
     args = parser.parse_args()
     version = args.tag.removeprefix('v')
-    if args.tag != f'v{version}':
-        parser.error('Expected vX.Y.Z')
-    build = str(build_number(version))
+    try:
+        bundle_version = package_version(version)
+        build = str(build_number(version))
+        if args.tag != f'v{public_version(version)}':
+            raise ValueError('Expected a public tag such as v1.1 or v1.1.2')
+    except ValueError as error:
+        parser.error(str(error))
     archive = args.assets / f'DownDone-{version}-arm64.zip'
     with zipfile.ZipFile(archive) as source:
         info = plistlib.loads(source.read('DownDone.app/Contents/Info.plist'))
-    if info['CFBundleShortVersionString'] != version or info['CFBundleVersion'] != build:
+    if info['CFBundleShortVersionString'] != bundle_version or info['CFBundleVersion'] != build:
         raise SystemExit('Archive version differs from release')
     if info['SUAllowsAutomaticUpdates'] is not False:
         raise SystemExit('Updates must require user confirmation')
-    items = ET.parse(args.assets / 'appcast.xml').findall('./channel/item')
+    appcast = args.assets / 'appcast.xml'
+    tree = ET.parse(appcast)
+    items = tree.findall('./channel/item')
     if len(items) != 1:
         raise SystemExit('Expected exactly one update item')
     item = items[0]
     enclosure = item.find('enclosure')
-    if item.findtext(SPARKLE + 'version') != build or item.findtext(SPARKLE + 'shortVersionString') != version:
+    expected_display = bundle_version if args.set_display_version else version
+    display = item.find(SPARKLE + 'shortVersionString')
+    if item.findtext(SPARKLE + 'version') != build or display is None or display.text != expected_display:
         raise SystemExit('Appcast version differs from release')
     url_prefix = info['SUFeedURL'].split('/releases/')[0] + f'/releases/download/{args.tag}/'
     verify_enclosure(enclosure, archive, url_prefix, info['SUPublicEDKey'])
@@ -52,6 +61,13 @@ def main():
         delta_paths.add(path)
     if delta_paths != set(args.assets.glob('*.delta')):
         raise SystemExit('Release delta files differ from the appcast')
+    if args.set_display_version and version != bundle_version:
+        display.text = version
+        title = item.find('title')
+        if title is not None and title.text == bundle_version:
+            title.text = version
+        ET.register_namespace('sparkle', SPARKLE[1:-1])
+        tree.write(appcast, encoding='utf-8', xml_declaration=True)
     print(f'Sparkle appcast: {version} / {build}, full archive and {len(delta_paths)} deltas verified')
 
 

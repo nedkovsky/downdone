@@ -28,7 +28,7 @@ struct ProviderIcon: View {
                     .scaledToFit()
                     .scaleEffect(providerID == .dropbox ? 1.45 : providerID == .googleDrive ? 1.1 : 1)
             } else {
-                Image(systemName: providerID == .oneDrive ? "cloud" : fallbackSystemImage)
+                Image(systemName: providerID == .iCloudDrive ? "icloud" : providerID == .oneDrive ? "cloud" : fallbackSystemImage)
                     .font(.system(size: size * 0.85))
                     .foregroundStyle(.secondary)
             }

@@ -42,7 +42,6 @@ while [[ $# -gt 0 ]]; do
         *) die "Неизвестный аргумент: $1" ;;
     esac
 done
-[[ -z "$VERSION_OVERRIDE" || "$VERSION_OVERRIDE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--version должен иметь формат X.Y.Z"
 [[ -z "$BUILD_OVERRIDE" || "$BUILD_OVERRIDE" =~ ^[0-9]+$ ]] || die "--build должен быть целым числом"
 
 BUILD_ARGS=()
@@ -79,7 +78,8 @@ fi
 APP="$REPO_ROOT/dist/DownDone.app"
 [[ -d "$APP" ]] || die "$APP не найден"
 
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+VERSION="$(python3 scripts/release_version.py --version "$BUNDLE_VERSION" --public)"
 BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")"
 TAG="v${VERSION}"
 ZIP_NAME="DownDone-${VERSION}-arm64.zip"
@@ -144,10 +144,10 @@ fi
 
 [[ -f "$RELEASE_DIR/appcast.xml" ]] || die "appcast.xml не создан"
 # Publish only the current release; older archives remain available locally for deltas.
-python3 - "$RELEASE_DIR/appcast.xml" "$BUILD_NUM" <<'PYCODE'
+python3 - "$RELEASE_DIR/appcast.xml" "$BUILD_NUM" "$VERSION" <<'PYCODE'
 import sys
 import xml.etree.ElementTree as ET
-path, build = sys.argv[1:]
+path, build, version = sys.argv[1:]
 namespace = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 ET.register_namespace('sparkle', namespace)
 tree = ET.parse(path)
@@ -155,8 +155,17 @@ channel = tree.getroot().find('channel')
 for item in list(channel.findall('item')):
     if item.findtext(f'{{{namespace}}}version') != build:
         channel.remove(item)
-if len(channel.findall('item')) != 1:
+items = channel.findall('item')
+if len(items) != 1:
     raise SystemExit('Expected exactly one current update in appcast.xml')
+item = items[0]
+display = item.find(f'{{{namespace}}}shortVersionString')
+if display is None:
+    raise SystemExit('Expected display version in appcast.xml')
+title = item.find('title')
+if title is not None and title.text == display.text:
+    title.text = version
+display.text = version
 ET.indent(tree, space='    ')
 tree.write(path, encoding='utf-8', xml_declaration=True)
 PYCODE

@@ -2,6 +2,7 @@ import Foundation
 
 enum DownloadEngineKind: String, Codable, Hashable, Sendable, CaseIterable {
     case rclone
+    case iCloudDrive = "icloudDrive"
     case publicHTTP
     case aria2
     case webkit
@@ -14,6 +15,7 @@ enum DownloadEngineKind: String, Codable, Hashable, Sendable, CaseIterable {
     var title: String {
         switch self {
         case .rclone: "rclone"
+        case .iCloudDrive: "iCloud Drive"
         case .publicHTTP: "HTTP/URLSession"
         case .aria2: "aria2"
         case .webkit: "WebKit"

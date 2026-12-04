@@ -1,5 +1,6 @@
 pub mod account_manager;
 pub mod coordinator;
+pub mod icloud;
 pub mod oauth;
 pub mod providers;
 pub mod rclone_config;

@@ -1,9 +1,11 @@
+import AppKit
 import SwiftUI
 
 struct AddStorageView: View {
     @EnvironmentObject private var appModel: AppModel
     @State private var showingYandexForm = false
     @State private var cloudProfileToConnect: CloudProviderProfile?
+    @State private var folderError: String?
 
     var body: some View {
         ScrollView {
@@ -20,6 +22,11 @@ struct AddStorageView: View {
 
                 cloudProviderCards
 
+                if let folderError {
+                    Label(folderError, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+
                 if !appModel.isRcloneAvailable {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -27,10 +34,6 @@ struct AddStorageView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(L10n.t("rclone not found"))
                                 .font(.callout.weight(.medium))
-                            Text(L10n.t("Bundled rclone is required to connect storages. Check Components in Settings and try again."))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer()
                         Button(L10n.t("Open Settings")) {
@@ -88,6 +91,12 @@ struct AddStorageView: View {
                 .font(.headline)
 
             VStack(spacing: 10) {
+                providerRow(
+                    providerID: .iCloudDrive, title: "iCloud Drive", requirementBadge: nil,
+                    summary: L10n.t("Choose the iCloud Drive folder synced by your system."),
+                    buttonHelp: L10n.t("Select folder"), requiresRclone: false, action: connectICloudDrive
+                )
+
                 ForEach(CloudProviderProfile.all) { profile in
                     cloudCard(profile)
                 }
@@ -139,6 +148,7 @@ struct AddStorageView: View {
         requirementBadge: String?,
         summary: String,
         buttonHelp: String,
+        requiresRclone: Bool = true,
         action: @escaping () -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -180,7 +190,7 @@ struct AddStorageView: View {
                         .padding(.horizontal, 14)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!appModel.isRcloneAvailable)
+                .disabled(requiresRclone && !appModel.isRcloneAvailable)
                 .help(buttonHelp)
             }
         }
@@ -192,6 +202,28 @@ struct AddStorageView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.f("Connect %@", title))
+    }
+
+    private func connectICloudDrive() {
+        let panel = NSOpenPanel()
+        panel.title = "iCloud Drive"
+        panel.message = L10n.t("Choose the iCloud Drive folder synced by your system.")
+        panel.prompt = L10n.t("Connect")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let defaultFolder = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+        if FileManager.default.fileExists(atPath: defaultFolder.path) {
+            panel.directoryURL = defaultFolder
+        }
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        do {
+            folderError = nil
+            let account = try appModel.accountManager.addICloudFolder(folder)
+            Task { await appModel.handleAccountAdded(account) }
+        } catch {
+            folderError = error.localizedDescription
+        }
     }
 
 }

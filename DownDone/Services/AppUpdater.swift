@@ -60,7 +60,7 @@ final class AppUpdater: NSObject, ObservableObject {
     }
 
     var currentVersionString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        Self.publicVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0")
     }
 
     /// Показываем ли ненавязчивую синюю точку возле кнопки «Настройки».
@@ -200,7 +200,7 @@ extension AppUpdater: SPUUserDriver {
 
         let notes = Self.plainTextNotes(from: appcastItem.itemDescription)
         let update = AvailableUpdate(
-            displayVersion: appcastItem.displayVersionString,
+            displayVersion: Self.publicVersion(appcastItem.displayVersionString),
             buildVersion: appcastItem.versionString,
             contentLength: appcastItem.contentLength,
             releaseNotes: notes,
@@ -316,6 +316,10 @@ extension AppUpdater: SPUUserDriver {
     }
 
     // MARK: - Helpers
+
+    private static func publicVersion(_ version: String) -> String {
+        version.replacingOccurrences(of: #"^([0-9]+\.[0-9]+)\.0$"#, with: "$1", options: .regularExpression)
+    }
 
     private static func plainTextNotes(from htmlOrText: String?) -> String? {
         guard let htmlOrText, !htmlOrText.isEmpty else { return nil }

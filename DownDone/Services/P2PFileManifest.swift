@@ -501,11 +501,10 @@ enum P2PFileManifestBuilder {
     }
 
     static func realPathString(_ path: String) throws -> String {
-        guard let cResolved = Darwin.realpath(path, nil) else {
+        guard let resolved = try? SecureFiles.canonicalPath(path) else {
             throw P2PShareError.symlinkEscape(path)
         }
-        defer { free(cResolved) }
-        return String(cString: cResolved)
+        return resolved
     }
 
     /// Открывает файл с `O_RDONLY | O_NOFOLLOW` и проверяет `fstat` на совпадение

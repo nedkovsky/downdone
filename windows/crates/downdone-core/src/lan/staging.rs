@@ -195,7 +195,7 @@ fn suffix(name: &str, directory: bool, attempt: usize) -> String {
     format!("{}{}{}", &stem[..end], addition, ext)
 }
 #[cfg(windows)]
-fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
     let a: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -207,7 +207,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let a = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
     let b = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
@@ -238,7 +238,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
+pub(crate) fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
         "exclusive rename unavailable",

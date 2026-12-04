@@ -18,6 +18,10 @@ export interface UpdateState {
 }
 export const initialUpdateState: UpdateState = { phase: 'idle', currentVersion: '', downloaded: 0 };
 
+function publicVersion(version: string): string {
+  return version.replace(/^(\d+\.\d+)\.0$/, '$1');
+}
+
 // Installs are always explicit. A completed HTTP download is not trusted until the
 // native updater has resolved download(), including signature/version verification.
 export class UpdateController {
@@ -35,7 +39,7 @@ export class UpdateController {
     this.hasActiveWork = hasActiveWork;
     this.changed = changed;
   }
-  setCurrentVersion(version: string) { this.patch({ currentVersion: version }); }
+  setCurrentVersion(version: string) { this.patch({ currentVersion: publicVersion(version) }); }
   private patch(patch: Partial<UpdateState>) {
     if (this.disposed) return;
     this.state = { ...this.state, ...patch };
@@ -53,7 +57,7 @@ export class UpdateController {
       await this.close(this.handle);
       this.handle = next;
       this.verified = false;
-      this.patch({ phase: next ? 'available' : 'current', availableVersion: next?.version, notes: next?.body, downloaded: 0, total: undefined });
+      this.patch({ phase: next ? 'available' : 'current', availableVersion: next ? publicVersion(next.version) : undefined, notes: next?.body, downloaded: 0, total: undefined });
     } catch {
       this.patch({ phase: this.handle ? (this.verified ? 'ready' : 'available') : 'error', error: 'check' });
     } finally {

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (for example v1.0.8)
+        description: Release tag (for example v1.1 or v1.1.2)
         required: true
         type: string
       build_only:
@@ -134,8 +134,10 @@ jobs:
           : "${TAURI_SIGNING_PRIVATE_KEY:?Windows updater signing secret is missing}"
           installers=(windows-installer/*.exe)
           [[ ${#installers[@]} == 1 && -f "${installers[0]}" ]] || { echo 'Expected exactly one NSIS installer'; exit 1; }
+          version_info="$(python3 scripts/release_version.py --check-tag "$RELEASE_TAG")"
+          read -r package_version _ <<< "$version_info"
           node windows/apps/downdone-win/node_modules/@tauri-apps/cli/tauri.js \
-            signer sign --app-version "${RELEASE_TAG#v}" "${installers[0]}"
+            signer sign --app-version "$package_version" "${installers[0]}"
       - name: Verify signed installer and prepare update feed
         run: node scripts/prepare-windows-update.mjs "$RELEASE_TAG" windows-installer release-assets
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

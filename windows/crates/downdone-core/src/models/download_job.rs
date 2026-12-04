@@ -23,6 +23,7 @@ pub enum DownloadStatus {
 #[serde(rename_all = "camelCase")]
 pub enum DownloadEngineKind {
     Rclone,
+    IcloudDrive,
     #[serde(rename = "publicHTTP")]
     PublicHttp,
     Aria2,

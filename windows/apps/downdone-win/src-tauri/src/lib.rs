@@ -373,6 +373,7 @@ pub fn run() {
             commands::reset_component_path,
             commands::list_accounts,
             commands::refresh_accounts,
+            commands::connect_icloud_drive,
             commands::check_account,
             commands::verify_yandex_token,
             commands::add_yandex_account,

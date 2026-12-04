@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum SecureFilesError: LocalizedError {
@@ -25,6 +26,14 @@ enum SecureFiles {
     static let appSupportDirectoryName = "DownDone"
     // Compatibility identifier for existing installations; keep this value unchanged.
     static let legacyAppSupportDirectoryName = "YandexDownloader"
+
+    static func canonicalPath(_ path: String) throws -> String {
+        guard let resolved = realpath(path, nil) else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
 
     static func applicationSupportDirectory() throws -> URL {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {

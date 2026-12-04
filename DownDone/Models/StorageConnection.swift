@@ -4,11 +4,13 @@ import Foundation
 enum StorageConnectionType: String, Codable, Sendable {
     case rclone
     case appAccount
+    case localFolder
 
     var title: String {
         switch self {
         case .rclone: "rclone"
         case .appAccount: L10n.t("OAuth token")
+        case .localFolder: L10n.t("Folder")
         }
     }
 }
@@ -60,12 +62,17 @@ struct StorageConnection: Identifiable, Hashable, Sendable {
             connectionID = Self.deterministicUUID(from: account.id)
         }
 
+        let type: StorageConnectionType = switch account.source {
+        case .rcloneConfig: .rclone
+        case .oauthToken: .appAccount
+        case .localFolder: .localFolder
+        }
         self.init(
             id: connectionID,
             providerID: providerID ?? account.providerID,
             displayName: account.displayName,
-            remoteName: account.remoteName,
-            type: account.isExistingRclone ? .rclone : .appAccount,
+            remoteName: account.source == .localFolder ? nil : account.remoteName,
+            type: type,
             configurationIdentifier: account.id,
             createdAt: account.createdAt ?? .distantPast
         )

@@ -330,6 +330,8 @@ final class AccountManager: ObservableObject {
         }
 
         switch account.source {
+        case .localFolder:
+            throw AccountError.accountNotFound
         case .rcloneConfig:
             return (RcloneService(executableURL: executableURL), nil)
 
@@ -464,6 +466,11 @@ final class AccountManager: ObservableObject {
     }
 
     func check(_ account: Account) async throws {
+        if account.source == .localFolder {
+            guard let folder = account.folderURL else { throw AccountError.accountNotFound }
+            try await Task.detached { _ = try ICloudFolder.entries(in: ICloudFolder.root(folder)) }.value
+            return
+        }
         let backendType = CloudProviderProfile.all
             .first(where: { $0.providerID == account.providerID })?.backendType ?? "yandex"
         let remote = RemoteConnection(name: account.remoteName, type: backendType)
@@ -501,6 +508,28 @@ final class AccountManager: ObservableObject {
     @discardableResult
     func addAccount(displayName: String, token: String) throws -> Account {
         try addYandexAccount(displayName: displayName, token: token)
+    }
+
+    func addICloudFolder(_ folder: URL) throws -> Account {
+        let root = try ICloudFolder.root(folder, resolveSymlinks: true)
+        let connected = appAccounts.filter { $0.providerID == .iCloudDrive }
+        if let existing = connected.first(where: { $0.folderPath == root.path }) {
+            return Account(record: existing)
+        }
+        let title = ProviderRegistry.iCloudDriveProvider.displayName
+        let record = AppAccountRecord(
+            id: UUID(),
+            displayName: connected.isEmpty ? title : "\(title) · \(root.lastPathComponent)",
+            remoteName: "",
+            createdAt: Date(),
+            providerID: .iCloudDrive,
+            folderPath: root.path
+        )
+        let updated = appAccounts + [record]
+        try metadataStore.save(updated)
+        appAccounts = updated
+        rebuildAccounts()
+        return Account(record: record)
     }
 
     // MARK: - Облачные провайдеры (этап 7A)
@@ -634,12 +663,14 @@ final class AccountManager: ObservableObject {
             throw AccountError.invalidName
         }
 
-        appAccounts[index].displayName = name
+        var updated = appAccounts
+        updated[index].displayName = name
         do {
-            try metadataStore.save(appAccounts)
+            try metadataStore.save(updated)
         } catch {
             throw AccountError.metadataStore(error.localizedDescription)
         }
+        appAccounts = updated
         rebuildAccounts()
     }
 
@@ -654,6 +685,8 @@ final class AccountManager: ObservableObject {
             return ProviderRegistry.dropboxProvider.displayName
         case .oneDrive:
             return ProviderRegistry.oneDriveProvider.displayName
+        case .iCloudDrive:
+            return ProviderRegistry.iCloudDriveProvider.displayName
         default:
             return providerID.rawValue
         }
@@ -730,12 +763,14 @@ final class AccountManager: ObservableObject {
         // Через координатор: окружение удаляется из состояния, секреты
         // стираются из Keychain, а отложенные commit'ы этого подключения
         // больше не могут восстановить секреты удалённого аккаунта.
-        do {
-            try await cloudCredentials.delete(appAccountID: appID)
-        } catch {
-            throw AccountError.credentialStore(error.localizedDescription)
+        if account.source == .oauthToken {
+            do {
+                try await cloudCredentials.delete(appAccountID: appID)
+            } catch {
+                throw AccountError.credentialStore(error.localizedDescription)
+            }
+            yandexTokenCache.removeValue(forKey: appID)
         }
-        yandexTokenCache.removeValue(forKey: appID)
 
         var updated = appAccounts
         updated.removeAll { $0.id == appID }

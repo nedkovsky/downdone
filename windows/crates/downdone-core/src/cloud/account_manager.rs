@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     models::account::{
-        AccountSource, AppAccountRecord, DROPBOX, GOOGLE_DRIVE, ONEDRIVE, YANDEX_DISK,
+        AccountSource, AppAccountRecord, DROPBOX, GOOGLE_DRIVE, ICLOUD_DRIVE, ONEDRIVE, YANDEX_DISK,
     },
     platform::{PlatformError, ProcessResult, ProcessRunning, SecretStore},
     stores::{AccountStore, StoreError},
@@ -21,8 +21,8 @@ use crate::{
 use chrono::Utc;
 use std::{
     collections::{BTreeMap, HashSet},
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use uuid::Uuid;
@@ -46,6 +46,7 @@ pub struct Account {
     pub source: AccountSource,
     pub app_account_id: Option<Uuid>,
     pub is_deletable: bool,
+    pub folder_path: Option<PathBuf>,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
@@ -76,6 +77,7 @@ pub struct AccountManager {
     pub runner: Arc<dyn ProcessRunning>,
     pub session: RcloneRuntimeSession,
     pub coordinator: CloudCredentialCoordinator,
+    writes: Mutex<()>,
 }
 impl AccountManager {
     pub fn new(
@@ -91,6 +93,7 @@ impl AccountManager {
             runner,
             session,
             coordinator,
+            writes: Mutex::new(()),
         }
     }
     pub async fn list_system_remotes(
@@ -151,6 +154,7 @@ impl AccountManager {
             return Err(AccountError::Invalid("empty display name".into()));
         }
         validate_cloud_credentials(provider_id, &credentials)?;
+        let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         let mut records = self.store.load()?;
         let mut names = existing.clone();
         names.extend(records.iter().map(|r| r.remote_name.clone()));
@@ -161,6 +165,7 @@ impl AccountManager {
             created_at: Utc::now(),
             provider_id: provider_id.into(),
             schema_version: 2,
+            folder_path: None,
         };
         self.secrets
             .save_token(&serde_json::to_string(&credentials)?, record.id)?;
@@ -171,11 +176,45 @@ impl AccountManager {
         }
         Ok(account_from_record(&record))
     }
+
+    pub fn add_icloud_folder(&self, folder: &Path) -> Result<Account, AccountError> {
+        let folder = dunce::canonicalize(folder)
+            .and_then(|path| super::icloud::checked_root(&path))
+            .map_err(|error| AccountError::Invalid(error.to_string()))?;
+        let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut records = self.store.load()?;
+        let mut connected = records.iter().filter(|record| record.provider_id == ICLOUD_DRIVE).peekable();
+        let first = connected.peek().is_none();
+        if let Some(existing) = connected.find(|record| record.folder_path.as_ref() == Some(&folder)) {
+            return Ok(account_from_record(existing));
+        }
+        let display_name = if first {
+            "iCloud Drive".into()
+        } else {
+            let name = folder.file_name().unwrap_or(folder.as_os_str());
+            format!("iCloud Drive · {}", name.to_string_lossy())
+        };
+        let record = AppAccountRecord {
+            id: Uuid::new_v4(),
+            display_name,
+            remote_name: String::new(),
+            created_at: Utc::now(),
+            provider_id: ICLOUD_DRIVE.into(),
+            schema_version: 2,
+            folder_path: Some(folder),
+        };
+        let account = account_from_record(&record);
+        records.push(record);
+        self.store.save(&records)?;
+        Ok(account)
+    }
+
     pub fn rename_account(&self, id: &str, name: &str) -> Result<Account, AccountError> {
         if name.trim().is_empty() {
             return Err(AccountError::Invalid("empty display name".into()));
         }
         let uuid = Uuid::parse_str(id).map_err(|_| AccountError::NotDeletable)?;
+        let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         let mut records = self.store.load()?;
         let record = records
             .iter_mut()
@@ -203,11 +242,12 @@ impl AccountManager {
     }
     pub fn delete_account(&self, id: &str) -> Result<(), AccountError> {
         let uuid = Uuid::parse_str(id).map_err(|_| AccountError::NotDeletable)?;
+        let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         let mut records = self.store.load()?;
-        if !records.iter().any(|r| r.id == uuid) {
-            return Err(AccountError::NotFound);
+        let record = records.iter().find(|r| r.id == uuid).ok_or(AccountError::NotFound)?;
+        if record.provider_id != ICLOUD_DRIVE {
+            self.coordinator.delete(uuid)?;
         }
-        self.coordinator.delete(uuid)?;
         records.retain(|r| r.id != uuid);
         self.store.save(&records)?;
         Ok(())
@@ -293,15 +333,20 @@ impl AccountManager {
         Err(AccountError::Process("account verification failed".into()))
     }
 }
-fn account_from_record(r: &AppAccountRecord) -> Account {
+pub fn account_from_record(r: &AppAccountRecord) -> Account {
     Account {
         id: r.id.to_string(),
         display_name: r.display_name.clone(),
         remote_name: r.remote_name.clone(),
         provider_id: r.provider_id.clone(),
-        source: AccountSource::OAuthToken,
+        source: if r.provider_id == ICLOUD_DRIVE {
+            AccountSource::LocalFolder
+        } else {
+            AccountSource::OAuthToken
+        },
         app_account_id: Some(r.id),
         is_deletable: true,
+        folder_path: r.folder_path.clone(),
     }
 }
 fn ensure_success(result: &ProcessResult) -> Result<(), AccountError> {

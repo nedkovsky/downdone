@@ -173,8 +173,8 @@ small, .card-footer, .live-status { color: var(--muted); }
   min-height: 0;
 }
 .active-card, .completed-card { flex: 1; }
-.storages-card { height: 164px; flex: none; padding: 18px; gap: 10px; }
-.share-card { height: 158px; flex: none; }
+.storages-card { flex: none; padding: 18px; gap: 10px; }
+.share-card { min-height: 128px; flex: none; }
 .active-card { padding: 18px; }
 .completed-card { padding: 18px; gap: 8px; }
 
@@ -357,8 +357,6 @@ progress.paused::-moz-progress-bar { background: var(--muted); }
   align-content: flex-start;
   gap: 6px;
   overflow: hidden;
-  flex: 1;
-  min-height: 0;
 }
 .pill {
   display: inline-flex;
@@ -1215,13 +1213,13 @@ svg.provider-icon { color: var(--muted); }
   .share-row:has(.share-device-icon) { flex-wrap: wrap; }
 }
 
-.home-share-action { position: relative; }
+.home-share-action { position: relative; justify-content: flex-start; gap: 16px; }
 .home-share-action .action-tile-copy { max-width: 100%; }
 .home-share-action small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .home-share-activity { position: absolute; top: 18px; right: 18px; }
 .home-share-peers {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   min-width: 0;
   gap: 6px;
   color: var(--muted);
@@ -1229,7 +1227,9 @@ svg.provider-icon { color: var(--muted); }
   line-height: 1.2;
   max-width: 100%;
 }
-.bento-mini .share-card { height: 46px; }
+.bento-mini .share-card { min-height: 46px; }
 .bento-mini .home-share-activity { position: static; margin-left: auto; flex-shrink: 0; }
 .home-share-peers .status-dot, .home-share-peer-extra { flex-shrink: 0; }
-.home-share-peer-names { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-share-peers .status-dot { margin-top: 3px; }
+.home-share-peer-names { display: grid; gap: 2px; min-width: 0; }
+.home-share-peer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

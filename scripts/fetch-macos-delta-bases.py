@@ -16,9 +16,12 @@ def main():
     parser.add_argument('tag')
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
-    if not args.tag.startswith('v'):
-        parser.error('Expected vX.Y.Z')
-    target_build = build_number(args.tag[1:])
+    try:
+        if not args.tag.startswith('v'):
+            raise ValueError('Expected a release tag such as v1.1 or v1.1.2')
+        target_build = build_number(args.tag[1:])
+    except ValueError as error:
+        parser.error(str(error))
     args.destination.mkdir(parents=True, exist_ok=False)
     try:
         releases = json.loads(subprocess.check_output(

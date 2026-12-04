@@ -175,6 +175,9 @@ final class AppModel: ObservableObject {
         registry.registerBrowserAdapter(for: .yandexDisk) {
             YandexRcloneStorageAdapter(accountManager: accountManager)
         }
+        registry.registerBrowserAdapter(for: .iCloudDrive) {
+            ICloudStorageAdapter(accountManager: accountManager)
+        }
         for providerID: ProviderID in [.googleDrive, .dropbox, .oneDrive] {
             registry.registerBrowserAdapter(for: providerID) {
                 ProviderRcloneStorageAdapter(
@@ -208,6 +211,7 @@ final class AppModel: ObservableObject {
         self.lanShareManager = lanShareManager
         self.torrentShareManager = TorrentShareSessionManager()
         self.downloads = DownloadManager(
+            iCloudEngine: ICloudDownloadEngine(accountManager: accountManager),
             cloudPublicEngine: cloudPublicEngine,
             webKitEngine: WebKitDownloadEngine(coordinator: browserManager),
             ytdlpEngine: YTDLPDownloadEngine(),

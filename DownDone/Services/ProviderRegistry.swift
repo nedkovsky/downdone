@@ -26,6 +26,7 @@ final class ProviderRegistry {
             register(provider: Self.googleDriveProvider, resolver: GoogleDrivePublicResolver())
             register(provider: Self.dropboxProvider, resolver: DropboxPublicResolver())
             register(provider: Self.oneDriveProvider, resolver: OneDrivePublicResolver())
+            register(provider: Self.iCloudDriveProvider, resolver: nil)
             // Этап 9A: медиаплатформы распознаются до универсального HTTP,
             // чтобы видеоссылка не скачивалась как HTML-страница.
             register(provider: Self.mediaProvider, resolver: MediaLinkResolver())
@@ -50,6 +51,16 @@ final class ProviderRegistry {
             systemImage: "cloud.fill",
             kind: .cloudStorage,
             capabilities: .yandexDisk
+        )
+    }
+
+    static var iCloudDriveProvider: StorageProvider {
+        StorageProvider(
+            id: .iCloudDrive,
+            displayName: "iCloud Drive",
+            systemImage: "icloud",
+            kind: .cloudStorage,
+            capabilities: [.accountConnection, .browseFiles, .singleFileDownload, .folderDownload, .metadata]
         )
     }
 

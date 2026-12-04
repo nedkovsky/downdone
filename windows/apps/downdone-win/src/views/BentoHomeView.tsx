@@ -58,6 +58,7 @@ function JobEngineIcon({ job, size = 15 }: { job: DownloadJobDto; size?: number 
     case 'lanShare':
       return <ArrowLeftRight size={size} />;
     case 'rclone':
+    case 'icloudDrive':
     case 'cloudPublic':
       return job.isDirectory ? <Folder size={size} /> : <Cloud size={size} />;
     default:
@@ -234,14 +235,22 @@ export function BentoHomeView({
   const nearbyPeers = lan?.peers ?? [];
 
   const nearbyDevices = (limit: number) => {
-    const names = nearbyPeers.slice(0, limit).map((peer) => peer.name);
-    const more = nearbyPeers.length - names.length;
+    const visiblePeers = nearbyPeers.slice(0, limit);
+    const more = nearbyPeers.length - visiblePeers.length;
     const description = nearbyPeers.map((peer) => peer.name).join(' · ');
     const empty = lan?.discoveryError ?? t('noNearbyDevices');
     return (
       <span className="home-share-peers" title={description || empty}>
-        {names.length > 0 && <span className="status-dot green" aria-hidden="true" />}
-        <span className="home-share-peer-names">{names.join(' · ') || empty}</span>
+        {visiblePeers.length > 0 && <span className="status-dot green" aria-hidden="true" />}
+        <span className="home-share-peer-names">
+          {visiblePeers.length === 0 ? (
+            <span className="home-share-peer-name">{empty}</span>
+          ) : (
+            visiblePeers.map((peer) => (
+              <span className="home-share-peer-name" key={peer.id}>{peer.name}</span>
+            ))
+          )}
+        </span>
         {more > 0 && <span className="home-share-peer-extra">+{more}</span>}
       </span>
     );
@@ -554,7 +563,6 @@ export function BentoHomeView({
       </div>
 
       <div className="home-right">
-        {/* Storages Card: 164px height, 2-row pill layout + overflow More pill */}
         <section className="bento-card storages-card">
           <button
             className="card-heading heading-link"
@@ -569,7 +577,7 @@ export function BentoHomeView({
           </button>
 
           {accounts.length === 0 ? (
-            <div style={{ marginTop: 'auto' }}>
+            <div>
               <button className="pill" onClick={() => onNavigate('/add-storage')}>
                 <Plus size={14} />
                 <span>{t('connectStorage')}</span>

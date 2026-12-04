@@ -61,13 +61,11 @@ struct ConnectionsView: View {
             Text(L10n.t("There are active downloads or shares. Restarting the app will stop them."))
         }
         .task {
-            guard appModel.isRcloneAvailable else { return }
-            await viewModel.checkAll(accounts: accountManager.accounts, using: accountManager)
+            await viewModel.checkAll(accounts: checkableAccounts(accountManager.accounts), using: accountManager)
         }
         .onChange(of: accountManager.accounts) { _, accounts in
-            guard appModel.isRcloneAvailable else { return }
             Task {
-                await viewModel.checkAll(accounts: accounts, using: accountManager)
+                await viewModel.checkAll(accounts: checkableAccounts(accounts), using: accountManager)
             }
         }
     }
@@ -735,6 +733,10 @@ struct ConnectionsView: View {
 
     private func isCloudProvider(_ providerID: ProviderID) -> Bool {
         CloudProviderProfile.all.contains { $0.providerID == providerID }
+    }
+
+    private func checkableAccounts(_ accounts: [Account]) -> [Account] {
+        appModel.isRcloneAvailable ? accounts : accounts.filter { $0.source == .localFolder }
     }
 
     private func cloudProfile(for providerID: ProviderID) -> CloudProviderProfile? {

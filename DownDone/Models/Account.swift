@@ -3,11 +3,13 @@ import Foundation
 enum AccountSource: String, Codable, Sendable {
     case rcloneConfig
     case oauthToken
+    case localFolder
 
     var title: String {
         switch self {
         case .rcloneConfig: "rclone"
         case .oauthToken: L10n.t("OAuth token")
+        case .localFolder: "iCloud Drive"
         }
     }
 
@@ -15,6 +17,7 @@ enum AccountSource: String, Codable, Sendable {
         switch self {
         case .rcloneConfig: L10n.t("Existing rclone connection")
         case .oauthToken: L10n.t("Created in app")
+        case .localFolder: L10n.t("Folder")
         }
     }
 }
@@ -28,11 +31,12 @@ struct Account: Identifiable, Hashable, Sendable {
     let appAccountID: UUID?
     let createdAt: Date?
     let providerID: ProviderID
+    let folderURL: URL?
 
     var rcloneName: String { "\(remoteName):" }
 
     var isDeletable: Bool {
-        source == .oauthToken
+        source != .rcloneConfig
     }
 
     var isExistingRclone: Bool {
@@ -47,16 +51,18 @@ struct Account: Identifiable, Hashable, Sendable {
         self.appAccountID = nil
         self.createdAt = nil
         self.providerID = .yandexDisk
+        self.folderURL = nil
     }
 
     init(record: AppAccountRecord) {
         self.id = "app:\(record.id.uuidString)"
         self.displayName = record.displayName
         self.remoteName = record.remoteName
-        self.source = .oauthToken
+        self.source = record.providerID == .iCloudDrive ? .localFolder : .oauthToken
         self.appAccountID = record.id
         self.createdAt = record.createdAt
         self.providerID = record.providerID
+        self.folderURL = record.folderPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 }
 
@@ -68,11 +74,12 @@ struct AppAccountRecord: Codable, Identifiable, Hashable, Sendable {
     let createdAt: Date
     let providerID: ProviderID
     let schemaVersion: Int
+    var folderPath: String?
 
     static let currentSchemaVersion = 2
 
     private enum CodingKeys: String, CodingKey {
-        case id, displayName, remoteName, createdAt, providerID, schemaVersion
+        case id, displayName, remoteName, createdAt, providerID, schemaVersion, folderPath
     }
 
     init(
@@ -81,7 +88,8 @@ struct AppAccountRecord: Codable, Identifiable, Hashable, Sendable {
         remoteName: String,
         createdAt: Date,
         providerID: ProviderID = .yandexDisk,
-        schemaVersion: Int = AppAccountRecord.currentSchemaVersion
+        schemaVersion: Int = AppAccountRecord.currentSchemaVersion,
+        folderPath: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -89,6 +97,7 @@ struct AppAccountRecord: Codable, Identifiable, Hashable, Sendable {
         self.createdAt = createdAt
         self.providerID = providerID
         self.schemaVersion = schemaVersion
+        self.folderPath = folderPath
     }
 
     init(from decoder: Decoder) throws {
@@ -99,6 +108,7 @@ struct AppAccountRecord: Codable, Identifiable, Hashable, Sendable {
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         providerID = try container.decodeIfPresent(ProviderID.self, forKey: .providerID) ?? .yandexDisk
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        folderPath = try container.decodeIfPresent(String.self, forKey: .folderPath)
     }
 }
 

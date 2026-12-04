@@ -20,6 +20,7 @@ struct BentoHomeView: View {
     @State private var isPausingAll = false
 
     private static let initialActiveLimit = 10
+    private static let actionTileHeight: CGFloat = 128
 
     private var palette: BentoPalette {
         BentoPalette(colorScheme: colorScheme)
@@ -55,8 +56,6 @@ struct BentoHomeView: View {
             let totalWidth = max(0, geo.size.width - gap)
             let rightColWidth = min(max(totalWidth * 0.345, 250), 360)
             let leftAreaWidth = max(0, totalWidth - rightColWidth)
-            let topRowHeight: CGFloat = 128
-            let storagesHeight: CGFloat = 164
 
             HStack(alignment: .top, spacing: gap) {
                 // Левые две колонки: [Скачать | Torrent] сверху, [Активные] снизу на всю оставшуюся высоту.
@@ -65,7 +64,7 @@ struct BentoHomeView: View {
                         downloadActionCard(mini: false)
                         torrentActionCard(mini: false)
                     }
-                    .frame(height: topRowHeight)
+                    .frame(height: Self.actionTileHeight)
 
                     activeDownloadsCard(mini: false)
                         .frame(maxHeight: .infinity)
@@ -74,8 +73,7 @@ struct BentoHomeView: View {
 
                 // Правая колонка: [Хранилища], [Поделиться], [Завершённые] (растягивается вниз).
                 VStack(spacing: gap) {
-                    storagesCard(mini: false)
-                        .frame(height: storagesHeight)
+                    cloudsCard
 
                     shareCard(mini: false)
 
@@ -149,7 +147,7 @@ struct BentoHomeView: View {
 
     // MARK: - Card 3: Хранилища (последние посещённые + кнопка полного списка)
 
-    private func storagesCard(mini: Bool) -> some View {
+    private var cloudsCard: some View {
         let recent = appModel.recentStorages(limit: appModel.storageConnections.count)
         let totalCount = appModel.storageConnections.count
 
@@ -164,16 +162,12 @@ struct BentoHomeView: View {
             }
 
             if recent.isEmpty {
-                Spacer(minLength: 0)
-                HStack(spacing: 8) {
-                    BentoPillButton(
-                        title: L10n.t("Connect Storage"),
-                        systemImage: "plus",
-                        palette: palette
-                    ) {
-                        appModel.navigate(to: .addStorage)
-                    }
-                    Spacer(minLength: 0)
+                BentoPillButton(
+                    title: L10n.t("Connect Storage"),
+                    systemImage: "plus",
+                    palette: palette
+                ) {
+                    appModel.navigate(to: .addStorage)
                 }
             } else {
                 BentoTwoRowStorageLayout(spacing: 6) {
@@ -192,11 +186,10 @@ struct BentoHomeView: View {
                     }
                 }
                 .clipped()
-                Spacer(minLength: 0)
             }
         }
         .padding(18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: BentoPalette.cardRadius, style: .continuous)
                 .fill(palette.card)
@@ -437,6 +430,10 @@ struct BentoHomeView: View {
 
     private func shareCard(mini: Bool) -> some View {
         let activeFileCount = activeSharedFilesCount
+        let peerLimit = mini ? 1 : 2
+        let additionalRows = max(0, min(peerLimit, lanShareManager.peers.count) - 1)
+            + (activeFileCount > 0 ? 1 : 0)
+        let height = mini ? 46 : Self.actionTileHeight + 16 * CGFloat(additionalRows)
 
         return BentoActionTile(
             title: L10n.t("Share"),
@@ -449,12 +446,12 @@ struct BentoHomeView: View {
                     Text(L10n.plural("%lld files", count: activeFileCount,
                                      defaultOne: "%lld file", defaultOther: "%lld files"))
                 }
-                nearbyShareDevices(limit: mini ? 1 : 2)
+                nearbyShareDevices(limit: peerLimit)
             }
         ) {
             appModel.navigate(to: .share)
         }
-        .frame(height: mini ? 46 : 158)
+        .frame(height: height)
         .overlay(alignment: .topTrailing) {
             if activeFileCount > 0 {
                 BentoStatusDot(color: palette.red)
@@ -468,17 +465,25 @@ struct BentoHomeView: View {
 
     private func nearbyShareDevices(limit: Int) -> some View {
         let peers = lanShareManager.peers
-        let names = peers.prefix(limit).map(\.name).joined(separator: " · ")
+        let visiblePeers = peers.prefix(limit)
         let remaining = peers.count - min(limit, peers.count)
-        let summary = peers.isEmpty ? lanShareManager.discoveryError ?? L10n.t("No nearby devices found.") : names
-        return HStack(spacing: 5) {
+        let empty = lanShareManager.discoveryError ?? L10n.t("No nearby devices found.")
+        return HStack(alignment: .firstTextBaseline, spacing: 5) {
             Image(systemName: "network").accessibilityHidden(true)
-            Text(summary).lineLimit(1)
+            if visiblePeers.isEmpty {
+                Text(empty).lineLimit(1)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(visiblePeers) { peer in
+                        Text(peer.name).lineLimit(1)
+                    }
+                }
+            }
             if remaining > 0 { Text("+\(remaining)").fixedSize() }
         }
         .font(.caption)
         .foregroundStyle(palette.muted)
-        .help(peers.isEmpty ? summary : peers.map(\.name).joined(separator: "\n"))
+        .help(peers.isEmpty ? empty : peers.map(\.name).joined(separator: "\n"))
     }
 
     // MARK: - Card 6: Завершённые
@@ -854,7 +859,7 @@ private struct BentoActiveDownloadRow: View {
         case .torrent: "arrow.down.doc"
         case .ytdlp: "play.rectangle"
         case .p2pShare, .lanShare: "arrow.left.arrow.right"
-        case .rclone, .cloudPublic: job.isDirectory ? "folder" : "cloud"
+        case .rclone, .iCloudDrive, .cloudPublic: job.isDirectory ? "folder" : "cloud"
         default: "arrow.down"
         }
     }

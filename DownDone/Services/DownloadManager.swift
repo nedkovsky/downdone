@@ -170,6 +170,7 @@ final class DownloadManager: ObservableObject {
         maxConcurrentDownloads: Int = 1,
         historyStore: DownloadHistoryStore = DownloadHistoryStore(),
         rcloneEngine: (any DownloadEngine)? = nil,
+        iCloudEngine: (any DownloadEngine)? = nil,
         publicEngine: PublicDownloadEngine = PublicDownloadEngine(),
         aria2Engine: (any DownloadEngine)? = nil,
         cloudPublicEngine: (any DownloadEngine)? = nil,
@@ -203,6 +204,9 @@ final class DownloadManager: ObservableObject {
             .torrent: torrentEngine ?? TorrentDownloadEngine(store: torrentStore),
             .p2pShare: p2pEngine ?? P2PDownloadEngine()
         ]
+        if let iCloudEngine {
+            engines[.iCloudDrive] = iCloudEngine
+        }
         if let cloudPublicEngine {
             engines[.cloudPublic] = cloudPublicEngine
         }

@@ -74,6 +74,7 @@ fn account_dto(state: &AppState, a: Account) -> AccountDto {
         source: match a.source {
             AccountSource::OAuthToken => "oauthToken",
             AccountSource::RcloneConfig => "rcloneConfig",
+            AccountSource::LocalFolder => "localFolder",
         }
         .into(),
         is_deletable: a.is_deletable,
@@ -430,6 +431,25 @@ pub async fn refresh_accounts(state: Shared<'_>) -> Result<Vec<AccountDto>, Comm
         .collect())
 }
 #[tauri::command]
+pub async fn connect_icloud_drive(
+    app: AppHandle,
+    state: Shared<'_>,
+) -> Result<Option<AccountDto>, CommandError> {
+    let initial_dir = std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join("iCloud Drive"))
+        .filter(|path| path.is_dir())
+        .map(|path| path.to_string_lossy().into_owned());
+    let Some(folder) = pick(app, initial_dir, true).await? else {
+        return Ok(None);
+    };
+    let a = state
+        .account_manager
+        .add_icloud_folder(Path::new(&folder))
+        .map_err(|e| err("account", e))?;
+    state.refresh_account_name_cache();
+    Ok(Some(account_dto(&state, a)))
+}
+#[tauri::command]
 pub async fn check_account(
     state: Shared<'_>,
     account_id: String,
@@ -450,13 +470,25 @@ pub async fn check_account(
                 ..Default::default()
             },
         );
-    let result = match state.rclone_path() {
-        Ok(path) => state
-            .account_manager
-            .check_account(&path, &a)
+    let result = if a.source == AccountSource::LocalFolder {
+        match a.folder_path.clone() {
+            Some(folder) => tokio::task::spawn_blocking(move || {
+                downdone_core::cloud::icloud::list_directory(&folder, "", "").map(|_| ())
+            })
             .await
-            .map_err(|e| err("account", e)),
-        Err(e) => Err(e),
+            .map_err(|e| err("account", e))
+            .and_then(|result| result.map_err(|e| err("account", e))),
+            None => Err(CommandError::new("account", "The iCloud Drive folder is unavailable")),
+        }
+    } else {
+        match state.rclone_path() {
+            Ok(path) => state
+                .account_manager
+                .check_account(&path, &a)
+                .await
+                .map_err(|e| err("account", e)),
+            Err(e) => Err(e),
+        }
     };
     let status = match &result {
         Ok(()) => AccountUiStatus {
@@ -728,12 +760,20 @@ pub fn enqueue_rclone_downloads(
         {
             return Err(CommandError::new("path", "Invalid item name"));
         }
+        let engine_id = if a.source == AccountSource::LocalFolder {
+            if item.remote_path.rsplit('/').next() != Some(item.name.as_str()) {
+                return Err(CommandError::new("path", "Invalid iCloud Drive item name"));
+            }
+            DownloadEngineKind::IcloudDrive
+        } else {
+            DownloadEngineKind::Rclone
+        };
         requests.push(DownloadRequest {
             account_id: a.id.clone(),
             remote_name: a.remote_name.clone(),
             public_key: None,
             provider_id: a.provider_id.clone(),
-            engine_id: DownloadEngineKind::Rclone,
+            engine_id,
             is_directory: item.is_directory,
             resource_type: if item.is_directory {
                 LinkResourceType::Folder

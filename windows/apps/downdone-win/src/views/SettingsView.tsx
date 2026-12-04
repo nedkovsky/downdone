@@ -422,7 +422,7 @@ export function SettingsView({
                   {a.isDeletable && (['google-drive', 'dropbox', 'onedrive'] as string[]).includes(a.provider) && <button className={a.needsReconnect ? 'primary' : ''} onClick={() => onReconnect(a, a.provider as CloudProvider)}>{t('reconnect')}</button>}
                   {a.isDeletable && <>
                     <button onClick={() => onRename(a)}>{t('rename')}</button>
-                    <button onClick={() => onDelete(a)}>{text('Delete', 'Удалить')}</button>
+                    <button onClick={() => onDelete(a)}>{a.source === 'localFolder' ? t('disconnectPhone') : text('Delete', 'Удалить')}</button>
                   </>}
                 </div>
               </div>

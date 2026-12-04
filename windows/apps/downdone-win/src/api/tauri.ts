@@ -88,6 +88,7 @@ export const api = {
 
   listAccounts: () => invoke<AccountDto[]>('list_accounts'),
   refreshAccounts: () => invoke<AccountDto[]>('refresh_accounts'),
+  connectICloudDrive: () => invoke<AccountDto | null>('connect_icloud_drive'),
   checkAccount: (accountId: string) => invoke<AccountDto>('check_account', { accountId }),
   verifyYandexToken: (token: string) => invoke<void>('verify_yandex_token', { token }),
   addYandexAccount: (displayName: string, token: string) =>

@@ -79,6 +79,7 @@ export default function App() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [lan, setLan] = useState<LanSnapshot | null>(null);
   const [accounts, setAccounts] = useState<AccountDto[]>([]);
+  const [connectingICloud, setConnectingICloud] = useState(false);
   const [components, setComponents] = useState<ComponentStatusDto[]>([]);
   const [jobs, setJobs] = useState<DownloadJobDto[]>([]);
   const [componentProgress, setComponentProgress] = useState<
@@ -543,6 +544,21 @@ export default function App() {
     void api.listAccounts().then(setAccounts).catch(notify);
   };
 
+  const connectICloud = async () => {
+    setConnectingICloud(true);
+    try {
+      const account = await api.connectICloudDrive();
+      if (account) {
+        saved(account);
+        go({ name: 'storage', accountId: account.id });
+      }
+    } catch (error) {
+      notify(error);
+    } finally {
+      setConnectingICloud(false);
+    }
+  };
+
   const title =
     route.name === 'home'
       ? 'DownDone'
@@ -641,6 +657,8 @@ export default function App() {
         <AddStorageView
           components={components}
           language={settings.language}
+          connectingICloud={connectingICloud}
+          onConnectICloud={() => void connectICloud()}
           onConnect={(p) =>
             setModal(p === 'yandex' ? { kind: 'yandex' } : { kind: 'cloud', provider: p })
           }
@@ -797,8 +815,8 @@ export default function App() {
 
       {modal?.kind === 'delete' && (
         <ConfirmModal
-          title={`${ru ? 'Удалить' : 'Delete'} ${modal.account.displayName}?`}
-          confirmLabel={ru ? 'Удалить' : 'Delete'}
+          title={`${modal.account.source === 'localFolder' ? t('disconnectPhone') : ru ? 'Удалить' : 'Delete'} ${modal.account.displayName}?`}
+          confirmLabel={modal.account.source === 'localFolder' ? t('disconnectPhone') : ru ? 'Удалить' : 'Delete'}
           destructive
           language={settings.language}
           onCancel={() => setModal(null)}

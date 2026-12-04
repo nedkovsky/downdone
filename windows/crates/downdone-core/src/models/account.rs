@@ -6,6 +6,7 @@ pub const YANDEX_DISK: &str = "yandex-disk";
 pub const GOOGLE_DRIVE: &str = "google-drive";
 pub const DROPBOX: &str = "dropbox";
 pub const ONEDRIVE: &str = "onedrive";
+pub const ICLOUD_DRIVE: &str = "icloud-drive";
 pub const HTTP: &str = "http";
 pub const MEDIA: &str = "media";
 pub const BROWSER: &str = "browser";
@@ -16,6 +17,7 @@ pub type ProviderId = String;
 pub enum AccountSource {
     RcloneConfig,
     OAuthToken,
+    LocalFolder,
 }
 pub(crate) fn default_provider() -> String {
     YANDEX_DISK.to_owned()
@@ -62,4 +64,6 @@ pub struct AppAccountRecord {
     pub provider_id: ProviderId,
     #[serde(default = "version_one", serialize_with = "serialize_version_two")]
     pub schema_version: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<std::path::PathBuf>,
 }

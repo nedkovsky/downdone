@@ -23,6 +23,16 @@ test('checking announces an update without downloading or installing it', async 
   assert.equal(h.state.phase, 'available'); assert.equal(h.state.availableVersion, '1.0.6'); assert.equal(h.state.currentVersion, '1.0.5');
   assert.deepEqual(h.counts, { checks: 1, downloads: 0, installs: 0, closes: 0 }); h.controller.dispose();
 });
+test('update labels omit a zero patch without changing the native update version', async () => {
+  const h = harness();
+  h.handle.version = '1.2.0';
+  h.controller.setCurrentVersion('1.1.0');
+  await h.controller.check();
+  assert.equal(h.state.currentVersion, '1.1');
+  assert.equal(h.state.availableVersion, '1.2');
+  assert.equal(h.handle.version, '1.2.0');
+  h.controller.dispose();
+});
 test('only a verified download can lead to installation', async () => {
   const h = harness(); const verified = deferred<void>();
   h.handle.download = async event => { event?.({ event: 'Started', data: { contentLength: 100 } }); event?.({ event: 'Progress', data: { chunkLength: 100 } }); event?.({ event: 'Finished' }); await verified.promise; };

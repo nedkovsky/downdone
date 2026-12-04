@@ -15,6 +15,6 @@ export function ProviderIcon({ provider, size = 20 }: { provider?: string; size?
   // Compensate for the original assets' transparent padding without changing the marks.
   const scale = provider === 'dropbox' ? 1.45 : provider === 'google-drive' ? 1.1 : 1;
   if (src) return <img className="provider-icon" src={src} alt="" aria-hidden="true" width={size} height={size} style={{ transform: `scale(${scale})` }}/>;
-  const Icon = provider === 'onedrive' ? Cloud : HardDrive;
+  const Icon = provider === 'onedrive' || provider === 'icloud-drive' ? Cloud : HardDrive;
   return <Icon className="provider-icon" size={size} aria-hidden="true"/>;
 }

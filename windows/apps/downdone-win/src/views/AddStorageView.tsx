@@ -7,10 +7,14 @@ export function AddStorageView({
   components,
   language,
   onConnect,
+  onConnectICloud,
+  connectingICloud,
 }: {
   components: ComponentStatusDto[];
   language: Language;
   onConnect: (provider: CloudProvider | 'yandex') => void;
+  onConnectICloud: () => void;
+  connectingICloud: boolean;
 }) {
   const t = createTranslator(language);
   const ru = resolveLanguage(language) === 'ru';
@@ -34,6 +38,14 @@ export function AddStorageView({
           </p>
         )}
         <div className="provider-grid">
+          <div className="provider-card">
+            <ProviderIcon provider="icloud-drive" size={26} />
+            <h3>iCloud Drive</h3>
+            <small className="badge">{t('folder')}</small>
+            <button className="primary" disabled={connectingICloud} onClick={onConnectICloud}>
+              {t('selectFolderSource')}
+            </button>
+          </div>
           {providers.map(([id, name, badge]) => (
             <div className="provider-card" key={id}>
               <ProviderIcon provider={id} size={26} />

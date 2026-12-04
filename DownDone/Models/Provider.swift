@@ -27,6 +27,7 @@ struct ProviderID: RawRepresentable, Hashable, Codable, Sendable, CustomStringCo
     static let googleDrive = ProviderID("google-drive")
     static let dropbox = ProviderID("dropbox")
     static let oneDrive = ProviderID("onedrive")
+    static let iCloudDrive = ProviderID("icloud-drive")
     static let http = ProviderID("http")
     static let media = ProviderID("media")
     static let browser = ProviderID("browser")

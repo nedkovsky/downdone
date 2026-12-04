@@ -15,7 +15,8 @@ cd "$REPO_ROOT"
 APP="dist/DownDone.app"
 [[ -d "$APP" ]] || { echo "dist/DownDone.app не найден. Сначала: scripts/build-dist.sh"; exit 1; }
 
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo 1.0)"
+BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo 1.0)"
+VERSION="$(python3 scripts/release_version.py --version "$BUNDLE_VERSION" --public)"
 ZIP="dist/DownDone-$VERSION-arm64.zip"
 
 codesign --verify --strict "$APP" || { echo "Подпись .app не прошла проверку"; exit 1; }
