@@ -52,6 +52,24 @@
         <p class="windows-note">Lightweight installers — download engines install on demand in <strong>Settings → Components</strong>.</p>
       </section>
     </div>
+    <section class="faq" aria-label="Installation">
+      <details class="card" id="install">
+        <summary>Install on macOS or Windows</summary>
+        <div class="answer">
+          <h3>macOS</h3>
+          <ol>
+            <li>Open the downloaded DMG, drag <strong>DownDone</strong> into <strong>Applications</strong>, then open it from there.</li>
+            <li>If macOS says it can’t verify DownDone, dismiss the alert. Go to <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> and confirm in the macOS dialog. This approves just this copy of DownDone. <a href="https://support.apple.com/en-us/102445">See Apple’s screenshot</a>.</li>
+            <li>If the system asks for access to the <strong>login</strong> keychain, enter the password you use to sign in to your Mac in that macOS dialog and select <strong>Allow</strong>. This gives DownDone access to its saved connection credentials.</li>
+          </ol>
+          <h3>Windows</h3>
+          <ol>
+            <li>Open the downloaded DownDone setup EXE.</li>
+            <li>If Microsoft Defender SmartScreen shows <strong>Windows protected your PC</strong>, select <strong>More info → Run anyway</strong> to allow the installer from this page to run. Then follow the setup wizard.</li>
+          </ol>
+        </div>
+      </details>
+    </section>
     <aside class="card support-note" aria-label="Support DownDone">
       <p>Enjoying DownDone? <span>A small thank-you is always appreciated.</span></p>
       <a class="support-button kofi-button" href="https://ko-fi.com/R5K62BI0VN" target="_blank" rel="noopener noreferrer"><img src="/assets/kofi-cup.png" width="22" height="15" alt="">Say thanks on Ko-fi</a>
@@ -82,8 +100,7 @@
 </div></section>
     <section class="card clouds" aria-labelledby="clouds-title"><h2 id="clouds-title">Your cloud storage. One window.</h2><div class="provider-list"><span><img src="/assets/provider-google-drive.png" width="24" height="24" alt="">Google Drive™</span><span><img src="/assets/provider-dropbox.png" width="24" height="24" alt="">Dropbox</span><span><img src="/assets/provider-cloud.svg" width="24" height="24" alt="">OneDrive</span><span><img src="/assets/provider-yandex-disk.png" width="24" height="24" alt="">Yandex Disk</span></div><p>Google Drive requires your own OAuth client. Connect Dropbox and OneDrive through your browser, and Yandex Disk with an OAuth token. The Yandex Disk integration uses Yandex technology.</p></section>
 
-    <section class="faq" aria-label="Installation, file sharing and security">
-      <details class="card"><summary>How do I install DownDone?</summary><div class="answer"><ol><li>Download the installer for macOS (DMG) or Windows (EXE).</li><li>On macOS, drag DownDone into Applications (confirm the first launch in Privacy &amp; Security if prompted). On Windows, run the setup wizard.</li><li>Launch DownDone and install the download tools you need from <strong>Settings → Components</strong>.</li></ol><p>No Homebrew or Python installation is needed.</p></div></details>
+    <section class="faq" aria-label="File sharing and security">
       <details class="card" id="phone-transfer"><summary>How do I exchange files with an iPhone or Android phone?</summary><div class="answer"><p>Open DownDone on your Mac or Windows PC and join the same trusted Wi-Fi network on both devices. Click <strong>Connect (QR)</strong> in the home screen’s <strong>Share</strong> card and scan the code with your phone. The page opens in Safari on iPhone or a modern browser such as Chrome on Android. Your phone needs no DownDone app.</p><p>To send files to your phone, select them in DownDone and click <strong>Send</strong> beside the phone. Folders and batches download as a ZIP. To send files to your computer, select them in your phone’s browser and accept the transfer in DownDone.</p><p>For a device on another network, use <strong>Create Link</strong> to send a one-time download link that opens in a compatible browser.</p></div></details>
       <details class="card"><summary>What about security and privacy?</summary><div class="answer"><ul><li>Credentials use macOS Keychain or Windows Credential Manager. Download engines may access them through private temporary configuration files while running.</li><li>Computer-to-computer transfers and one-time internet links use encryption. QR phone transfers use unencrypted HTTP on the local network. The signaling server helps devices connect and does not receive file contents.</li><li>Downloaded components are checked with SHA-256 checksums, and app updates require a verified digital signature.</li></ul><p>Internet transfers require a direct connection between devices, which some networks may block. Read more in the <a href="/privacy">Privacy Policy</a>.</p></div></details>
       <details class="card"><summary>How do updates and languages work?</summary><div class="answer"><p>DownDone checks for signed updates automatically and lets you install them from <strong>Settings → Updates</strong> without losing settings or download history.</p><p>The interface is available in 17 languages and follows your system theme or your chosen light/dark mode.</p></div></details>
