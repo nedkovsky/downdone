@@ -56,6 +56,8 @@ export const api = {
   lanMobileSend: (paths: string[]) => invoke<void>('lan_mobile_send', { paths }),
   lanFtpGetState: () => invoke<LanFtpSettings | null>('lan_ftp_get_state'),
   lanFtpStart: (destination: string) => invoke<LanFtpSettings>('lan_ftp_start', { destination }),
+  lanFtpSetPassword: (password: string) => invoke<LanFtpSettings | null>('lan_ftp_set_password', { password }),
+  lanFtpSetDestination: (destination: string) => invoke<LanFtpSettings>('lan_ftp_set_destination', { destination }),
   lanFtpStop: () => invoke<void>('lan_ftp_stop'),
   onLanMobileEvent: (callback: (event: LanMobileSnapshot) => void) =>
     listen<LanMobileSnapshot>('lan:mobile', (event) => callback(event.payload)),

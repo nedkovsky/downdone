@@ -663,6 +663,7 @@ private struct BentoSleepToggleButton: View {
     @State private var isHovering = false
 
     var body: some View {
+        let label = L10n.t("Keep Mac awake")
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: isEnabled ? "cup.and.heat.waves.fill" : "cup.and.saucer")
@@ -670,7 +671,7 @@ private struct BentoSleepToggleButton: View {
                     .foregroundStyle(isEnabled ? palette.orange : palette.headerText.opacity(isHovering ? 0.85 : 0.55))
 
                 if !isMini {
-                    Text(L10n.t("No sleep mode"))
+                    Text(label)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(isEnabled ? palette.orange : palette.headerText.opacity(isHovering ? 0.85 : 0.55))
                 }
@@ -690,7 +691,8 @@ private struct BentoSleepToggleButton: View {
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .help(help)
-        .accessibilityLabel(isEnabled ? L10n.t("No sleep mode: enabled") : L10n.t("No sleep mode: disabled"))
+        .accessibilityLabel(Text(label))
+        .accessibilityValue(Text(isEnabled ? L10n.t("On") : L10n.t("Off")))
     }
 
     private var backgroundColor: Color {

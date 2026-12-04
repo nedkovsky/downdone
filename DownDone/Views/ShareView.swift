@@ -21,6 +21,9 @@ struct ShareView: View {
     @State private var copiedSessionID: UUID?
     @State private var copiedMagnetSessionID: UUID?
     @State private var showShareInfo = false
+    @State private var editingFTPPassword = false
+    @State private var ftpPasswordDraft = ""
+    @State private var ftpSettingsError: String?
 
     private var palette: BentoPalette { BentoPalette(colorScheme: colorScheme) }
 
@@ -59,6 +62,8 @@ struct ShareView: View {
             dropZoneCard
 
             nearbyDevicesCard
+            ftpCard
+            internetCard
 
             if let err = activeError {
                 HStack(alignment: .top, spacing: 8) {
@@ -277,10 +282,6 @@ struct ShareView: View {
                 }
             }
             mobileSharingControls
-            Divider()
-            ftpControls
-            Divider()
-            internetActions
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -311,7 +312,7 @@ struct ShareView: View {
         .background(palette.soft.opacity(0.65), in: RoundedRectangle(cornerRadius: 9))
     }
 
-    private var internetActions: some View {
+    private var internetCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(L10n.t("Share via Internet")).font(.headline)
@@ -323,6 +324,10 @@ struct ShareView: View {
                 VStack(spacing: 8) { createLinkButton; saveTorrentButton }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(cardBackground)
+        .overlay(cardBorder)
     }
 
     private var createLinkButton: some View {
@@ -397,22 +402,26 @@ struct ShareView: View {
         return CIContext().createCGImage(image, from: image.extent)
     }
 
-    private var ftpControls: some View {
+    private var ftpCard: some View {
         let ftp = lanShareManager.ftp
+        let running = !ftp.starting && ftp.settings != nil
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("FTP").font(.headline)
                 Spacer()
                 if ftp.settings != nil || ftp.starting {
                     if ftp.starting { ProgressView().controlSize(.small) }
-                    Button(L10n.t("Stop FTP")) { lanShareManager.stopFTPSharing() }
-                        .buttonStyle(.bordered)
+                    Button(L10n.t("Stop FTP")) {
+                        ftpSettingsError = nil
+                        lanShareManager.stopFTPSharing()
+                    }
+                    .buttonStyle(.bordered)
                 } else {
-                    Button(L10n.t("Start FTP")) { chooseFTPFolder() }
+                    Button(L10n.t("Start FTP")) { chooseFTPFolder(starting: true) }
                         .buttonStyle(.bordered)
                 }
             }
-            if let settings = ftp.settings {
+            if running, let settings = ftp.settings {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
                     ftpField(L10n.t("Server address"), settings.host)
                     ftpField(L10n.t("Port"), String(settings.port))
@@ -426,11 +435,74 @@ struct ShareView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if let error = ftp.error {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { ftpSettingsButtons }.fixedSize()
+                VStack(alignment: .leading, spacing: 8) { ftpSettingsButtons }
+            }
+            if editingFTPPassword { ftpPasswordEditor(running: running) }
+            if let error = ftpSettingsError ?? ftp.error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(cardBackground)
+        .overlay(cardBorder)
+    }
+
+    @ViewBuilder
+    private var ftpSettingsButtons: some View {
+        Button(L10n.t("Change Password")) {
+            ftpSettingsError = nil
+            ftpPasswordDraft = ""
+            editingFTPPassword = true
+        }
+        .buttonStyle(.bordered)
+        .disabled(lanShareManager.ftp.starting || editingFTPPassword)
+        if !lanShareManager.ftp.starting, lanShareManager.ftp.settings != nil {
+            Button(L10n.t("Change Folder…")) { chooseFTPFolder(starting: false) }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private func ftpPasswordEditor(running: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SecureField(L10n.t("Password"), text: $ftpPasswordDraft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(saveFTPPassword)
+            Text(L10n.t("Use 6–64 ASCII characters without spaces."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if running {
+                Text(L10n.t("Clients reconnect with the new password after current uploads finish."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(L10n.t("Cancel")) {
+                    editingFTPPassword = false
+                    ftpPasswordDraft = ""
+                    ftpSettingsError = nil
+                }
+                .buttonStyle(.bordered)
+                Button(L10n.t("Save"), action: saveFTPPassword)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!FTPShareServer.isValidPassword(ftpPasswordDraft) || lanShareManager.ftp.starting)
+            }
+        }
+    }
+
+    private func saveFTPPassword() {
+        guard FTPShareServer.isValidPassword(ftpPasswordDraft), !lanShareManager.ftp.starting else { return }
+        do {
+            try lanShareManager.changeFTPPassword(ftpPasswordDraft)
+            ftpPasswordDraft = ""
+            editingFTPPassword = false
+            ftpSettingsError = nil
+        } catch {
+            ftpSettingsError = error.localizedDescription
         }
     }
 
@@ -441,16 +513,23 @@ struct ShareView: View {
         }
     }
 
-    private func chooseFTPFolder() {
+    private func chooseFTPFolder(starting: Bool) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
-        panel.prompt = L10n.t("Start FTP")
+        panel.prompt = starting ? L10n.t("Start FTP") : L10n.t("Select")
         panel.message = L10n.t("Choose a folder for incoming FTP files.")
-        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.directoryURL = lanShareManager.ftp.settings?.destination
+            ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         guard panel.runModal() == .OK, let destination = panel.url else { return }
-        lanShareManager.startFTPSharing(at: destination)
+        ftpSettingsError = nil
+        if starting {
+            lanShareManager.startFTPSharing(at: destination)
+        } else {
+            do { try lanShareManager.changeFTPDestination(destination) }
+            catch { ftpSettingsError = error.localizedDescription }
+        }
     }
 
     // MARK: - Sessions list

@@ -889,6 +889,20 @@ pub async fn lan_ftp_start(
         .map_err(|error| err("lan", error))
 }
 #[tauri::command]
+pub async fn lan_ftp_set_password(
+    state: Shared<'_>,
+    password: String,
+) -> Result<Option<downdone_core::lan::ftp::FtpSettings>, CommandError> {
+    state.ftp_receiver.set_password(password).map_err(|error| err("lan", error))
+}
+#[tauri::command]
+pub async fn lan_ftp_set_destination(
+    state: Shared<'_>,
+    destination: PathBuf,
+) -> Result<downdone_core::lan::ftp::FtpSettings, CommandError> {
+    state.ftp_receiver.set_destination(&destination).map_err(|error| err("lan", error))
+}
+#[tauri::command]
 pub async fn lan_ftp_stop(state: Shared<'_>) -> Result<(), CommandError> {
     if let Some(task) = state.ftp_receiver.stop() {
         task.await.map_err(|error| err("lan", error))?;

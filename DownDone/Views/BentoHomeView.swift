@@ -17,7 +17,6 @@ struct BentoHomeView: View {
 
     @State private var showAllActive = false
     @State private var isTorrentDropTargeted = false
-    @State private var isShareDropTargeted = false
     @State private var isPausingAll = false
 
     private static let initialActiveLimit = 10
@@ -28,10 +27,6 @@ struct BentoHomeView: View {
 
     private var ongoingJobs: [DownloadJob] {
         downloads.ongoingJobs
-    }
-
-    private var activeShareCount: Int {
-        shareManager.activeSessionsCount + torrentShareManager.activeSessionsCount
     }
 
     private var activeSharedFilesCount: Int {
@@ -61,7 +56,6 @@ struct BentoHomeView: View {
             let rightColWidth = min(max(totalWidth * 0.345, 250), 360)
             let leftAreaWidth = max(0, totalWidth - rightColWidth)
             let topRowHeight: CGFloat = 128
-            let shareHeight: CGFloat = 158
             let storagesHeight: CGFloat = 164
 
             HStack(alignment: .top, spacing: gap) {
@@ -84,7 +78,6 @@ struct BentoHomeView: View {
                         .frame(height: storagesHeight)
 
                     shareCard(mini: false)
-                        .frame(height: shareHeight)
 
                     completedCard(mini: false)
                         .frame(maxHeight: .infinity)
@@ -115,8 +108,7 @@ struct BentoHomeView: View {
             miniStoragesBar
                 .frame(height: 44)
 
-            miniShareBar
-                .frame(height: 44)
+            shareCard(mini: true)
         }
         .padding(.horizontal, BentoPalette.gridGap)
         .padding(.bottom, BentoPalette.gridGap)
@@ -127,11 +119,11 @@ struct BentoHomeView: View {
     private func downloadActionCard(mini: Bool) -> some View {
         BentoActionTile(
             title: L10n.t("Download"),
-            subtitle: mini ? nil : L10n.t("Any links"),
             systemImage: "link",
             palette: palette,
             mini: mini,
-            isDropTargeted: false
+            isDropTargeted: false,
+            detail: { if !mini { Text(L10n.t("Any links")) } }
         ) {
             appModel.openLinkSheet()
         }
@@ -142,11 +134,11 @@ struct BentoHomeView: View {
     private func torrentActionCard(mini: Bool) -> some View {
         BentoActionTile(
             title: "P2P",
-            subtitle: mini ? nil : ".torrent",
             systemImage: "arrow.down.doc",
             palette: palette,
             mini: mini,
-            isDropTargeted: isTorrentDropTargeted
+            isDropTargeted: isTorrentDropTargeted,
+            detail: { if !mini { Text(".torrent") } }
         ) {
             appModel.chooseTorrentFile()
         }
@@ -163,9 +155,9 @@ struct BentoHomeView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             BentoCardHeaderLink(
-                title: L10n.t("Storages"),
+                title: L10n.t("Clouds"),
                 count: totalCount,
-                help: L10n.t("All Storages"),
+                help: L10n.t("Clouds"),
                 palette: palette
             ) {
                 appModel.navigate(to: .storages)
@@ -243,7 +235,7 @@ struct BentoHomeView: View {
             }
 
             BentoDrillDownButton(
-                help: L10n.t("All Storages"),
+                help: L10n.t("Clouds"),
                 palette: palette,
                 size: 24,
                 iconSize: 11
@@ -441,105 +433,37 @@ struct BentoHomeView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Card 5: Поделиться (вся карточка — drop-зона)
+    // MARK: - Share
 
     private func shareCard(mini: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            BentoCardHeaderLink(
-                title: L10n.t("Share"),
-                help: L10n.t("All Shares"),
-                palette: palette
-            ) {
-                appModel.navigate(to: .share)
-            }
+        let activeFileCount = activeSharedFilesCount
 
-            Button {
-                appModel.chooseFilesToShare()
-            } label: {
-                Text(L10n.t("Drag files or folders here"))
-                    .font(.callout)
-                    .foregroundStyle(isShareDropTargeted ? palette.ink : palette.muted)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(isShareDropTargeted ? palette.softHover : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            nearbyShareDevices(limit: 2)
-            HStack(spacing: 8) {
-                if activeSharedFilesCount > 0 {
-                    HStack(spacing: 6) {
-                        BentoStatusDot(color: palette.red)
-                        Text(L10n.plural("%lld files", count: activeSharedFilesCount, defaultOne: "%lld file", defaultOther: "%lld files"))
-                            .font(.caption)
-                            .foregroundStyle(palette.muted)
-                            .monospacedDigit()
-                    }
+        return BentoActionTile(
+            title: L10n.t("Share"),
+            systemImage: "arrow.left.arrow.right",
+            palette: palette,
+            mini: mini,
+            isDropTargeted: false,
+            detail: {
+                if !mini && activeFileCount > 0 {
+                    Text(L10n.plural("%lld files", count: activeFileCount,
+                                     defaultOne: "%lld file", defaultOther: "%lld files"))
                 }
-                Spacer(minLength: 0)
-                connectPhoneButton
+                nearbyShareDevices(limit: mini ? 1 : 2)
+            }
+        ) {
+            appModel.navigate(to: .share)
+        }
+        .frame(height: mini ? 46 : 158)
+        .overlay(alignment: .topTrailing) {
+            if activeFileCount > 0 {
+                BentoStatusDot(color: palette.red)
+                    .padding(mini ? 12 : 18)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: BentoPalette.cardRadius, style: .continuous)
-                .fill(isShareDropTargeted ? palette.soft : palette.card)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: BentoPalette.cardRadius, style: .continuous)
-                .strokeBorder(
-                    isShareDropTargeted ? palette.muted : Color.clear,
-                    style: StrokeStyle(lineWidth: 2, dash: [6, 4])
-                )
-        )
-        .onDrop(of: [.fileURL], isTargeted: $isShareDropTargeted) { providers in
-            handleShareDrop(providers)
-        }
-    }
-
-    private var miniShareBar: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            Button {
-                appModel.navigate(to: .share)
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(L10n.t("Share")).font(.callout.weight(.semibold))
-                        if activeSharedFilesCount > 0 { BentoStatusDot(color: palette.red) }
-                    }
-                    nearbyShareDevices(limit: 1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            connectPhoneButton
-        }
-        .padding(.horizontal, 12)
-        .frame(maxHeight: .infinity)
-        .background(isShareDropTargeted ? palette.soft : palette.card,
-                    in: RoundedRectangle(cornerRadius: BentoPalette.miniCardRadius))
-        .onDrop(of: [.fileURL], isTargeted: $isShareDropTargeted) { providers in
-            handleShareDrop(providers)
-        }
-    }
-
-    private var connectPhoneButton: some View {
-        Button {
-            appModel.openPhoneSharing()
-        } label: {
-            Label(L10n.t("Connect") + " (QR)", systemImage: "qrcode")
-                .lineLimit(1)
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .fixedSize()
-        .help(L10n.t("Connect phone (QR)"))
-        .accessibilityLabel(L10n.t("Connect phone (QR)"))
+        .help(L10n.t("All Shares"))
     }
 
     private func nearbyShareDevices(limit: Int) -> some View {
@@ -628,44 +552,17 @@ struct BentoHomeView: View {
         }
         return accepted
     }
-
-    private func handleShareDrop(_ providers: [NSItemProvider]) -> Bool {
-        let validProviders = providers.filter { $0.canLoadObject(ofClass: URL.self) }
-        guard !validProviders.isEmpty else { return false }
-
-        let group = DispatchGroup()
-        let collector = DroppedURLCollector()
-
-        for provider in validProviders {
-            group.enter()
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                if let url, url.isFileURL {
-                    collector.append(url)
-                }
-                group.leave()
-            }
-        }
-
-        group.notify(queue: .main) {
-            let urls = collector.urls
-            guard !urls.isEmpty else { return }
-            Task { @MainActor in
-                appModel.openShare(with: urls)
-            }
-        }
-        return true
-    }
 }
 
 // MARK: - Bento Action Tile (Скачать / Torrent)
 
-private struct BentoActionTile: View {
+private struct BentoActionTile<Detail: View>: View {
     let title: String
-    let subtitle: String?
     let systemImage: String
     let palette: BentoPalette
     let mini: Bool
     let isDropTargeted: Bool
+    @ViewBuilder let detail: () -> Detail
     let action: () -> Void
 
     @State private var isHovering = false
@@ -681,10 +578,13 @@ private struct BentoActionTile: View {
                             size: 24,
                             iconSize: 12
                         )
-                        Text(title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                            detail()
+                        }
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 12)
@@ -703,13 +603,11 @@ private struct BentoActionTile: View {
                             .tracking(-0.4)
                             .foregroundStyle(palette.ink)
                             .lineLimit(1)
-                        if let subtitle {
-                            Text(subtitle)
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.muted)
-                                .lineLimit(1)
-                                .padding(.top, 2)
-                        }
+                        detail()
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.muted)
+                            .lineLimit(1)
+                            .padding(.top, 2)
                     }
                     .padding(18)
                 }
@@ -1141,24 +1039,5 @@ private struct BentoRecentRow: View {
             return L10n.t("Yesterday")
         }
         return date.formatted(date: .abbreviated, time: .omitted)
-    }
-}
-
-// MARK: - Thread-safe URL collector for drop
-
-private final class DroppedURLCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: [URL] = []
-
-    func append(_ url: URL) {
-        lock.lock()
-        storage.append(url)
-        lock.unlock()
-    }
-
-    var urls: [URL] {
-        lock.lock()
-        defer { lock.unlock() }
-        return storage
     }
 }

@@ -85,7 +85,7 @@ curl --fail --location --output "$work_dir/DownDone-macOS-arm64.dmg" \
 
 Install DownDone on your Mac or Windows PC and use Safari on iPhone or a modern browser such as Chrome on Android. The phone needs no DownDone app.
 
-1. On the same trusted Wi-Fi network, choose **Connect phone (QR)** from the macOS menu bar or Windows system tray and scan the code with your phone. You can also use **Connect (QR)** in the home screen’s **Share** card or open **Share → Nearby Devices**.
+1. On the same trusted Wi-Fi network, choose **Connect phone (QR)** from **Share → Nearby Devices**, the macOS menu bar, or the Windows system tray, then scan the code with your phone.
 2. To send to the phone, select files or folders in DownDone and click **Send** beside the phone. Folders and batches download as a ZIP.
 3. To send to the computer, select photos or files in the phone’s browser and accept the transfer in DownDone.
 
@@ -95,7 +95,9 @@ To send a file over the internet, use **Create Link** in Share. The recipient ca
 
 1. In **Share → FTP** on macOS or Windows, choose **Start FTP** and select where to save incoming files.
 2. On a camera or FTP client on the same trusted local network, enter the address, port **2121**, username, and password shown in Share. Use **/** as the remote folder. Active and passive modes are supported.
-3. Upload files to the FTP server to see them in DownDone. **Stop FTP** closes the server. The password changes each time you start it.
+3. Upload files to the FTP server to see them in DownDone. **Change Folder** sets the destination for the next upload while FTP is running.
+
+On first start, DownDone generates a six-digit PIN and saves it in macOS Keychain or Windows Credential Manager. Use **Change Password** to set your own. Connected clients need to sign in again after their current uploads finish.
 
 ## Security
 

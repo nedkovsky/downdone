@@ -825,6 +825,7 @@ impl AppState {
             download_manager.clone(),
             temp_dir.join("mobile-transfer"),
         );
+        let ftp_receiver = downdone_core::lan::ftp::FtpReceiver::new(secrets.clone());
         let state = Self {
             paths,
             app_support_dir: dir,
@@ -840,7 +841,7 @@ impl AppState {
             download_manager,
             lan_manager,
             mobile_transfer,
-            ftp_receiver: Default::default(),
+            ftp_receiver,
             settings_store,
             settings,
             torrent_settings,

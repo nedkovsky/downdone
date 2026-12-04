@@ -284,7 +284,7 @@ export function ShareView({
         )}
       </section>
 
-      <section className="bento-card share-panel" aria-label={t('share')}>
+      <section className="bento-card share-panel" aria-label={t('nearbyDevices')}>
         <div className="share-section-heading">
           <h2>{t('nearbyDevices')}</h2>
           {!mobile?.qrUrl && !mobile?.peerName && (
@@ -339,38 +339,38 @@ export function ShareView({
             onChange={(event) => run(() => api.lanSetReceiving(event.target.checked))} />
           {t('visibleOnLan')}
         </label>
+      </section>
 
-        <FtpReceiveControls language={language} onError={onError} />
+      <FtpReceiveControls language={language} onError={onError} />
 
-        <div className="share-internet-group">
-          <div className="share-section-heading">
-            <h2>{t('shareViaInternet')}</h2>
-            <small className="muted">P2P</small>
-          </div>
-          <div className="share-internet-actions">
-            <button type="button" className="primary" disabled={!stagedPaths.length || senderActive}
-              onClick={() => run(() => onStartP2pSend(stagedPaths))}>
-              <Link size={16} aria-hidden="true" /> {t('startSharing')}
-            </button>
-            <button type="button" disabled={!stagedPaths.length || creatingTorrent}
-              onClick={() => stagedPaths.length === 1 ? void handleCreateTorrent(stagedPaths[0]) : setChoosingTorrent((open) => !open)}>
-              <FileDown size={16} aria-hidden="true" /> {creatingTorrent ? t('creatingTorrent') : t('saveTorrent')}
-            </button>
-          </div>
-          {choosingTorrent && stagedPaths.length > 1 && (
-            <div className="share-torrent-picker">
-              <label htmlFor="share-torrent-source">{t('torrentShareHint')}</label>
-              <select id="share-torrent-source" value={stagedPaths.includes(torrentSource) ? torrentSource : stagedPaths[0]}
-                onChange={(event) => setTorrentSource(event.target.value)}>
-                {stagedPaths.map((filePath) => <option value={filePath} key={filePath}>{filePath}</option>)}
-              </select>
-              <button type="button" disabled={creatingTorrent}
-                onClick={() => void handleCreateTorrent(stagedPaths.includes(torrentSource) ? torrentSource : stagedPaths[0])}>
-                {t('createAndSeed')}
-              </button>
-            </div>
-          )}
+      <section className="bento-card share-panel" aria-label={t('shareViaInternet')}>
+        <div className="share-section-heading">
+          <h2>{t('shareViaInternet')}</h2>
+          <small className="muted">P2P</small>
         </div>
+        <div className="share-internet-actions">
+          <button type="button" className="primary" disabled={!stagedPaths.length || senderActive}
+            onClick={() => run(() => onStartP2pSend(stagedPaths))}>
+            <Link size={16} aria-hidden="true" /> {t('startSharing')}
+          </button>
+          <button type="button" disabled={!stagedPaths.length || creatingTorrent}
+            onClick={() => stagedPaths.length === 1 ? void handleCreateTorrent(stagedPaths[0]) : setChoosingTorrent((open) => !open)}>
+            <FileDown size={16} aria-hidden="true" /> {creatingTorrent ? t('creatingTorrent') : t('saveTorrent')}
+          </button>
+        </div>
+        {choosingTorrent && stagedPaths.length > 1 && (
+          <div className="share-torrent-picker">
+            <label htmlFor="share-torrent-source">{t('torrentShareHint')}</label>
+            <select id="share-torrent-source" value={stagedPaths.includes(torrentSource) ? torrentSource : stagedPaths[0]}
+              onChange={(event) => setTorrentSource(event.target.value)}>
+              {stagedPaths.map((filePath) => <option value={filePath} key={filePath}>{filePath}</option>)}
+            </select>
+            <button type="button" disabled={creatingTorrent}
+              onClick={() => void handleCreateTorrent(stagedPaths.includes(torrentSource) ? torrentSource : stagedPaths[0])}>
+              {t('createAndSeed')}
+            </button>
+          </div>
+        )}
       </section>
 
       {hasTransfers && (
@@ -566,6 +566,8 @@ function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'languag
   const t = createTranslator(language);
   const [settings, setSettings] = useState<LanFtpSettings | null>(null);
   const [busy, setBusy] = useState(true);
+  const [passwordDraft, setPasswordDraft] = useState<string | null>(null);
+  const validPassword = passwordDraft !== null && /^[!-~]{6,64}$/.test(passwordDraft);
 
   useEffect(() => {
     let active = true;
@@ -579,16 +581,10 @@ function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'languag
     return () => { active = false; };
   }, [onError]);
 
-  const toggle = async () => {
+  const run = async (action: () => Promise<void>) => {
     setBusy(true);
     try {
-      if (settings) {
-        await api.lanFtpStop();
-        setSettings(null);
-      } else {
-        const destination = await api.pickFolder();
-        if (destination) setSettings(await api.lanFtpStart(destination));
-      }
+      await action();
     } catch (error) {
       onError(error);
     } finally {
@@ -596,8 +592,29 @@ function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'languag
     }
   };
 
+  const toggle = () => run(async () => {
+    if (settings) {
+      await api.lanFtpStop();
+      setSettings(null);
+    } else {
+      const destination = await api.pickFolder();
+      if (destination) setSettings(await api.lanFtpStart(destination));
+    }
+  });
+
+  const changeFolder = () => run(async () => {
+    const destination = await api.pickFolder(settings?.destination);
+    if (destination) setSettings(await api.lanFtpSetDestination(destination));
+  });
+
+  const savePassword = () => run(async () => {
+    if (!validPassword || passwordDraft === null) return;
+    setSettings(await api.lanFtpSetPassword(passwordDraft));
+    setPasswordDraft(null);
+  });
+
   return (
-    <div className="share-internet-group">
+    <section className="bento-card share-panel" aria-label="FTP">
       <div className="share-section-heading">
         <h2>FTP</h2>
         <button type="button" disabled={busy} onClick={() => void toggle()}>
@@ -617,6 +634,31 @@ function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'languag
           <small className="muted">{t('ftpPlaintext')}</small>
         </>
       )}
-    </div>
+      <div className="share-ftp-actions">
+        <button type="button" disabled={busy || passwordDraft !== null}
+          onClick={() => setPasswordDraft('')}>{t('ftpChangePassword')}</button>
+        {settings && <button type="button" disabled={busy}
+          onClick={() => void changeFolder()}>{t('ftpChangeFolder')}</button>}
+      </div>
+      {passwordDraft !== null && (
+        <form className="share-ftp-password" onSubmit={(event) => {
+          event.preventDefault();
+          if (validPassword && !busy) void savePassword();
+        }}>
+          <label>
+            {t('ftpPassword')}
+            <input type="password" value={passwordDraft} autoComplete="new-password"
+              autoFocus maxLength={64} disabled={busy}
+              onChange={(event) => setPasswordDraft(event.target.value)} />
+          </label>
+          <small className="muted">{t('ftpPasswordRules')}</small>
+          {settings && <small className="muted">{t('ftpReconnectAfterPasswordChange')}</small>}
+          <div className="share-ftp-actions">
+            <button type="button" disabled={busy} onClick={() => setPasswordDraft(null)}>{t('cancel')}</button>
+            <button type="submit" className="primary" disabled={!validPassword || busy}>{t('save')}</button>
+          </div>
+        </form>
+      )}
+    </section>
   );
 }

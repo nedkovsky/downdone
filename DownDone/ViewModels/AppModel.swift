@@ -394,24 +394,6 @@ final class AppModel: ObservableObject {
         return urls
     }
 
-    func openPhoneSharing() {
-        navigate(to: .share)
-        lanShareManager.setSharingVisible(true)
-        lanShareManager.startMobileSharing()
-    }
-
-    func chooseFilesToShare() {
-        let panel = NSOpenPanel()
-        panel.title = L10n.t("Select files or folders to share")
-        panel.prompt = L10n.t("Select")
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.treatsFilePackagesAsDirectories = false
-        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        openShare(with: panel.urls)
-    }
-
     private func syncSelection(for route: AppRoute) {
         switch route {
         case .home, .storages:

@@ -1,14 +1,17 @@
 use super::{
-    manager::LanShareManager,
+    manager::{attempt, LanShareManager},
     network::{local_subnet, Subnet},
     staging::{validate_component, Staging},
 };
 use crate::{
     downloads::DownloadManager,
     models::download_job::{DownloadEngineKind, DownloadStatus, LinkResourceType},
+    platform::SecretStore,
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use std::{
+    collections::{HashMap, VecDeque},
     io::{self, ErrorKind},
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
@@ -33,6 +36,7 @@ const USERNAME: &str = "downdone";
 const CONTROL_IDLE: Duration = Duration::from_secs(180);
 const DATA_IDLE: Duration = Duration::from_secs(60);
 const DATA_CONNECT: Duration = Duration::from_secs(20);
+const PASSWORD_ID: Uuid = Uuid::from_u128(0x3cb02668_a215_48b3_a5c1_945ed86c1ef3);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,32 +48,100 @@ pub struct FtpSettings {
     destination: PathBuf,
 }
 
-#[derive(Default)]
 pub struct FtpReceiver {
+    secrets: Arc<dyn SecretStore>,
     running: Mutex<Option<Running>>,
 }
 
 struct Running {
-    settings: FtpSettings,
-    stop: CancellationToken,
+    server: Arc<Server>,
     task: JoinHandle<()>,
 }
 
 struct Server {
-    settings: FtpSettings,
+    configuration: Mutex<Configuration>,
     stop: CancellationToken,
     lan: LanShareManager,
     downloads: Arc<DownloadManager>,
 }
 
+struct Configuration {
+    settings: FtpSettings,
+    clients: CancellationToken,
+    login_attempts: HashMap<Ipv4Addr, VecDeque<Instant>>,
+}
+
+impl Configuration {
+    fn new(settings: FtpSettings, stop: &CancellationToken) -> Self {
+        Self {
+            settings,
+            clients: stop.child_token(),
+            login_attempts: HashMap::new(),
+        }
+    }
+}
+
 impl FtpReceiver {
+    pub fn new(secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            secrets,
+            running: Mutex::new(None),
+        }
+    }
+
     pub fn snapshot(&self) -> Option<FtpSettings> {
         self.running
             .lock()
             .unwrap()
             .as_ref()
             .filter(|running| !running.task.is_finished())
-            .map(|running| running.settings.clone())
+            .map(|running| running.server.snapshot())
+    }
+
+    pub fn set_password(&self, password: String) -> io::Result<Option<FtpSettings>> {
+        if !(6..=64).contains(&password.len())
+            || !password.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Use 6–64 ASCII characters without spaces.",
+            ));
+        }
+        let running = self.running.lock().unwrap();
+        self.secrets
+            .save_token(&password, PASSWORD_ID)
+            .map_err(io::Error::other)?;
+        Ok(running
+            .as_ref()
+            .filter(|entry| !entry.task.is_finished())
+            .map(|entry| entry.server.set_password(password)))
+    }
+
+    pub fn set_destination(&self, destination: &Path) -> io::Result<FtpSettings> {
+        let running = self.running.lock().unwrap();
+        let entry = running
+            .as_ref()
+            .filter(|entry| !entry.task.is_finished())
+            .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "FTP is not running"))?;
+        let destination = validated_destination(destination)?;
+        let mut configuration = entry.server.configuration.lock().unwrap();
+        configuration.settings.destination = destination;
+        Ok(configuration.settings.clone())
+    }
+
+    fn saved_password(&self) -> io::Result<String> {
+        if let Some(password) = self
+            .secrets
+            .read_token(PASSWORD_ID)
+            .map_err(io::Error::other)?
+        {
+            return Ok(password);
+        }
+        let password = generate_pin()?;
+        self.secrets
+            .save_token(&password, PASSWORD_ID)
+            .map_err(io::Error::other)?;
+        Ok(password)
     }
 
     pub fn start(
@@ -80,11 +152,10 @@ impl FtpReceiver {
     ) -> io::Result<FtpSettings> {
         let mut running = self.running.lock().unwrap();
         if let Some(current) = running.as_ref().filter(|entry| !entry.task.is_finished()) {
-            return Ok(current.settings.clone());
+            return Ok(current.server.snapshot());
         }
         let subnet = local_subnet()?;
-        let destination = dunce::canonicalize(destination)?;
-        drop(Staging::new(&destination)?);
+        let destination = validated_destination(destination)?;
         let listener = std::net::TcpListener::bind(SocketAddrV4::new(subnet.address, PORT))?;
         listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(listener)?;
@@ -92,28 +163,24 @@ impl FtpReceiver {
             host: subnet.address,
             port: PORT,
             username: USERNAME,
-            password: Uuid::new_v4().simple().to_string()[16..].to_owned(),
+            password: self.saved_password()?,
             destination,
         };
         let stop = CancellationToken::new();
         let server = Arc::new(Server {
-            settings: settings.clone(),
+            configuration: Mutex::new(Configuration::new(settings.clone(), &stop)),
             stop: stop.clone(),
             lan,
             downloads,
         });
-        let task = tokio::spawn(server.run(listener, subnet));
-        *running = Some(Running {
-            settings: settings.clone(),
-            stop,
-            task,
-        });
+        let task = tokio::spawn(server.clone().run(listener, subnet));
+        *running = Some(Running { server, task });
         Ok(settings)
     }
 
     pub fn stop(&self) -> Option<JoinHandle<()>> {
         let running = self.running.lock().unwrap().take()?;
-        running.stop.cancel();
+        running.server.stop.cancel();
         Some(running.task)
     }
 }
@@ -125,6 +192,41 @@ impl Drop for FtpReceiver {
 }
 
 impl Server {
+    fn snapshot(&self) -> FtpSettings {
+        self.configuration.lock().unwrap().settings.clone()
+    }
+
+    fn set_password(&self, password: String) -> FtpSettings {
+        let mut configuration = self.configuration.lock().unwrap();
+        if configuration.settings.password != password {
+            configuration.settings.password = password;
+            configuration.clients.cancel();
+            configuration.clients = self.stop.child_token();
+            configuration.login_attempts.clear();
+        }
+        configuration.settings.clone()
+    }
+
+    fn authenticate(
+        &self,
+        user: bool,
+        password: &str,
+        peer: Ipv4Addr,
+        session: &CancellationToken,
+    ) -> Option<bool> {
+        let mut configuration = self.configuration.lock().unwrap();
+        if session.is_cancelled()
+            || !attempt(&mut configuration.login_attempts, peer, Instant::now())
+        {
+            return None;
+        }
+        let matches = user && password_matches(password, &configuration.settings.password);
+        if matches {
+            configuration.login_attempts.remove(&peer);
+        }
+        Some(matches)
+    }
+
     async fn run(self: Arc<Self>, listener: TcpListener, subnet: Subnet) {
         let mut sessions = JoinSet::new();
         loop {
@@ -149,6 +251,10 @@ impl Server {
     }
 
     async fn session(&self, stream: TcpStream, peer: Ipv4Addr) -> io::Result<()> {
+        let (host, session) = {
+            let configuration = self.configuration.lock().unwrap();
+            (configuration.settings.host, configuration.clients.clone())
+        };
         let mut control = BufReader::new(stream);
         reply(&mut control, "220 DownDone FTP ready").await?;
         let mut user = false;
@@ -157,7 +263,8 @@ impl Server {
         let mut data = None;
         loop {
             let line = tokio::select! {
-                _ = self.stop.cancelled() => return Ok(()),
+                biased;
+                _ = session.cancelled() => return Ok(()),
                 line = timeout(CONTROL_IDLE, command(&mut control)) => line??,
             };
             let (verb, argument) = line.split_once(' ').unwrap_or((&line, ""));
@@ -171,14 +278,21 @@ impl Server {
                     "331 Password required"
                 }
                 "PASS" => {
-                    authenticated = user && password_matches(argument, &self.settings.password);
+                    let Some(matches) = self.authenticate(user, argument, peer, &session) else {
+                        return reply(
+                            &mut control,
+                            "421 Too many login attempts. Try again later.",
+                        )
+                        .await;
+                    };
+                    authenticated = matches;
                     if authenticated {
                         "230 Logged in"
                     } else {
                         data = None;
                         failures += 1;
                         tokio::select! {
-                            _ = self.stop.cancelled() => return Ok(()),
+                            _ = session.cancelled() => return Ok(()),
                             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                         }
                         if failures == 3 {
@@ -208,9 +322,7 @@ impl Server {
                         reply(&mut control, "522 Use IPv4 (1)").await?;
                         continue;
                     }
-                    let Ok(listener) =
-                        TcpListener::bind(SocketAddrV4::new(self.settings.host, 0)).await
-                    else {
+                    let Ok(listener) = TcpListener::bind(SocketAddrV4::new(host, 0)).await else {
                         reply(&mut control, "425 Could not listen for data").await?;
                         continue;
                     };
@@ -218,7 +330,7 @@ impl Server {
                     let message = if verb == "EPSV" {
                         format!("229 Entering Extended Passive Mode (|||{port}|)")
                     } else {
-                        let [a, b, c, d] = self.settings.host.octets();
+                        let [a, b, c, d] = host.octets();
                         format!(
                             "227 Entering Passive Mode ({a},{b},{c},{d},{},{})",
                             port / 256,
@@ -258,15 +370,16 @@ impl Server {
                     };
                     reply(&mut control, "150 Opening data connection").await?;
                     let opened = tokio::select! {
-                        _ = self.stop.cancelled() => return Ok(()),
-                        opened = timeout(DATA_CONNECT, endpoint.open(self.settings.host, peer)) => opened,
+                        biased;
+                        _ = session.cancelled() => return Ok(()),
+                        opened = timeout(DATA_CONNECT, endpoint.open(host, peer)) => opened,
                     };
                     let Ok(Ok(socket)) = opened else {
                         reply(&mut control, "425 Could not open data connection").await?;
                         continue;
                     };
                     if let Some(name) = name {
-                        self.store(name, socket).await
+                        self.store(name, socket, &session).await
                     } else {
                         drop(socket);
                         "226 Transfer complete"
@@ -278,12 +391,24 @@ impl Server {
         }
     }
 
-    async fn store(&self, name: &str, socket: TcpStream) -> &'static str {
+    async fn store(
+        &self,
+        name: &str,
+        socket: TcpStream,
+        session: &CancellationToken,
+    ) -> &'static str {
+        let destination = {
+            let configuration = self.configuration.lock().unwrap();
+            if session.is_cancelled() {
+                return "530 Reconnect to log in";
+            }
+            configuration.settings.destination.clone()
+        };
         let id = Uuid::new_v4();
         let Ok(cancel) = self.lan.begin_ftp_upload(id, name) else {
             return "451 Receiver unavailable";
         };
-        let result = self.receive(id, name, socket, cancel).await;
+        let result = self.receive(id, name, destination, socket, cancel).await;
         let reply = match &result {
             Ok((path, bytes)) => {
                 self.downloads.update_external_job(id, |job| {
@@ -325,10 +450,10 @@ impl Server {
         &self,
         id: Uuid,
         name: &str,
+        destination: PathBuf,
         mut socket: TcpStream,
         mut cancel: oneshot::Receiver<()>,
     ) -> io::Result<(PathBuf, u64)> {
-        let destination = self.settings.destination.clone();
         let filename = name.to_owned();
         let (staging, file) = tokio::task::spawn_blocking(move || {
             let staging = Staging::new(&destination)?;
@@ -437,6 +562,27 @@ fn password_matches(argument: &str, password: &str) -> bool {
             .zip(password.bytes())
             .fold(0, |difference, (left, right)| difference | (left ^ right))
             == 0
+}
+
+fn validated_destination(destination: &Path) -> io::Result<PathBuf> {
+    let destination = dunce::canonicalize(destination)?;
+    drop(Staging::new(&destination)?);
+    Ok(destination)
+}
+
+fn generate_pin() -> io::Result<String> {
+    const COUNT: u32 = 900_000;
+    let random = SystemRandom::new();
+    loop {
+        let mut bytes = [0; 4];
+        random
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("Random generator unavailable"))?;
+        let value = u32::from_ne_bytes(bytes);
+        if value < u32::MAX - u32::MAX % COUNT {
+            return Ok((100_000 + value % COUNT).to_string());
+        }
+    }
 }
 
 async fn command(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<String> {

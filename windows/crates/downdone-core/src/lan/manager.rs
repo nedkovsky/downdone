@@ -122,7 +122,7 @@ struct RateLimits {
     ips: HashMap<IpAddr, VecDeque<Instant>>,
     senders: HashMap<String, VecDeque<Instant>>,
 }
-fn attempt<K: std::hash::Hash + Eq>(
+pub(super) fn attempt<K: std::hash::Hash + Eq>(
     map: &mut HashMap<K, VecDeque<Instant>>,
     key: K,
     now: Instant,

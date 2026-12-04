@@ -104,7 +104,6 @@ export default function App() {
   // Drag & drop + staged share paths + persistent P2P sessions
   const [isDragOver, setIsDragOver] = useState(false);
   const [stagedSharePaths, setStagedSharePaths] = useState<string[]>([]);
-  const connectPhoneOnShare = useRef(false);
   const lanWorkspaceUpdate = useRef(Promise.resolve());
   const [p2pSenderSnap, setP2pSenderSnap] = useState<P2pSessionSnapshot | null>(null);
   const [p2pReceiverSnap, setP2pReceiverSnap] = useState<P2pSessionSnapshot | null>(null);
@@ -139,18 +138,11 @@ export default function App() {
   useEffect(() => {
     const sharing = route.name === 'share';
     const browsing = sharing || route.name === 'home';
-    if (!sharing) connectPhoneOnShare.current = false;
     let disposed = false;
-    // Apply the route changes in order, so leaving Share also cancels a pairing
-    // that was still starting when the user navigated away.
+    // Apply the route changes in order so leaving Share stops any pending phone pairing.
     lanWorkspaceUpdate.current = lanWorkspaceUpdate.current.then(async () => {
       if (disposed) return;
       await api.lanSetBrowsing(browsing, sharing).catch((error) => {
-        if (!disposed) notify(error);
-      });
-      if (disposed || !sharing || !connectPhoneOnShare.current) return;
-      connectPhoneOnShare.current = false;
-      await api.lanMobileStart().catch((error) => {
         if (!disposed) notify(error);
       });
     });
@@ -380,12 +372,13 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    const isTorrentFile = (path: string) => path.toLowerCase().endsWith('.torrent');
     try {
       void getCurrentWebview()
         .onDragDropEvent((event) => {
           const payload = event.payload;
-          if (payload.type === 'enter' || payload.type === 'over') {
-            setIsDragOver(true);
+          if (payload.type === 'enter') {
+            setIsDragOver(routeNameRef.current === 'share' || payload.paths.some(isTorrentFile));
           } else if (payload.type === 'leave') {
             setIsDragOver(false);
           } else if (payload.type === 'drop') {
@@ -396,14 +389,9 @@ export default function App() {
               setStagedSharePaths((prev) => [...new Set([...prev, ...dropped])]);
               return;
             }
-            const torrentFile = dropped.find((p) => p.toLowerCase().endsWith('.torrent'));
+            const torrentFile = dropped.find(isTorrentFile);
             if (torrentFile) {
               setModal({ kind: 'torrent', torrentPath: torrentFile });
-              return;
-            }
-            if (routeNameRef.current === 'home') {
-              setStagedSharePaths((prev) => [...new Set([...prev, ...dropped])]);
-              setHistory((h) => [...h, { name: 'share' }]);
             }
           }
         })
@@ -628,10 +616,6 @@ export default function App() {
           mini={mini}
           isDragOver={isDragOver}
           onNavigate={navigate}
-          onConnectPhone={() => {
-            connectPhoneOnShare.current = true;
-            go({ name: 'share' });
-          }}
           onOpenLink={() => setModal({ kind: 'link' })}
           onOpenTorrent={() => setModal({ kind: 'torrent' })}
           onRevealFile={(path) => run(() => api.revealInExplorer(path))}

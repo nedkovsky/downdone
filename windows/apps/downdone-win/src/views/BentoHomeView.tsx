@@ -16,7 +16,6 @@ import {
   Play,
   PlaySquare,
   Plus,
-  QrCode,
   Square,
   X,
 } from 'lucide-react';
@@ -37,7 +36,6 @@ export interface BentoHomeViewProps {
   mini?: boolean;
   isDragOver?: boolean;
   onNavigate: (route: string) => void;
-  onConnectPhone: () => void;
   onOpenLink: () => void;
   onOpenTorrent: () => void;
   onRevealFile: (path: string) => void;
@@ -161,7 +159,7 @@ function TwoRowStoragePills({
         </button>
       ))}
       {hasOverflow && (
-        <button className="pill" onClick={onOpenAll} title={t('allStorages')}>
+        <button className="pill" onClick={onOpenAll} title={t('clouds')}>
           <Ellipsis size={14} />
           <span>{t('more')}</span>
         </button>
@@ -180,7 +178,6 @@ export function BentoHomeView({
   mini = false,
   isDragOver = false,
   onNavigate,
-  onConnectPhone,
   onOpenLink,
   onOpenTorrent,
   onRevealFile,
@@ -250,14 +247,6 @@ export function BentoHomeView({
     );
   };
 
-  const connectPhone = (
-    <button type="button" className="home-share-qr mobile-share-action"
-      aria-label={t('connectPhoneQr')} title={t('connectPhoneQr')} onClick={onConnectPhone}>
-      <QrCode size={15} aria-hidden="true" />
-      {t('connectQr')}
-    </button>
-  );
-
   const shareStatusText = () => {
     if (p2pSenderActive) {
       return `${t('shareInternetTab')} · ${p2pSender.fileCount} ${p2pSender.fileCount === 1 ? t('file') : t('files')}`;
@@ -270,6 +259,21 @@ export function BentoHomeView({
     }
     return lan?.receivingEnabled ? t('visibleOnLan') : t('notVisibleOnLan');
   };
+
+  const shareCard = (
+    <button type="button" className="bento-card action-tile share-card home-share-action"
+      title={t('allShares')} onClick={() => onNavigate('/share')}>
+      <span className={mini ? 'icon-chip sm' : 'icon-chip'}>
+        <ArrowLeftRight size={mini ? 13 : 16} aria-hidden="true" />
+      </span>
+      <span className="action-tile-copy">
+        <strong>{t('share')}</strong>
+        {!mini && hasActiveShare && <small>{shareStatusText()}</small>}
+        {nearbyDevices(mini ? 1 : 2)}
+      </span>
+      {hasActiveShare && <span className="status-dot red home-share-activity" aria-hidden="true" />}
+    </button>
+  );
 
   const formatJobSizeText = (j: DownloadJobDto): string => {
     if (j.isSeeding) {
@@ -504,24 +508,15 @@ export function BentoHomeView({
           </div>
           <button
             className="round-button sm"
-            aria-label={t('allStorages')}
-            title={t('allStorages')}
+            aria-label={t('clouds')}
+            title={t('clouds')}
             onClick={() => onNavigate('/storages')}
           >
             <ChevronRight size={13} />
           </button>
         </div>
 
-        <div className="mini-bar home-share-mini">
-          <button type="button" className="heading-link home-share-mini-link" onClick={() => onNavigate('/share')}>
-            <span className="home-share-mini-title">
-              <strong>{t('share')}</strong>
-              {hasActiveShare && <span className="status-dot red" aria-hidden="true" />}
-            </span>
-            {nearbyDevices(1)}
-          </button>
-          {connectPhone}
-        </div>
+        {shareCard}
       </main>
     );
   }
@@ -564,9 +559,9 @@ export function BentoHomeView({
           <button
             className="card-heading heading-link"
             onClick={() => onNavigate('/storages')}
-            title={t('allStorages')}
+            title={t('clouds')}
           >
-            <span>{t('storages')}</span>
+            <span>{t('clouds')}</span>
             {accounts.length > 0 && <span className="count">{accounts.length}</span>}
             <span className="drill-icon">
               <ChevronRight size={13} />
@@ -590,34 +585,7 @@ export function BentoHomeView({
           )}
         </section>
 
-        {/* Share Card: interactive drop zone + localized status dot */}
-        <section className={`bento-card share-card ${isDragOver ? 'drop-target' : ''}`}>
-          <button
-            className="card-heading heading-link"
-            onClick={() => onNavigate('/share')}
-            title={t('allShares')}
-          >
-            <span>{t('share')}</span>
-            <span className="drill-icon">
-              <ChevronRight size={13} />
-            </span>
-          </button>
-
-          <button className="share-drop-btn" onClick={() => onNavigate('/share')}>
-            {t('dropToShare')}
-          </button>
-
-          {nearbyDevices(2)}
-          <div className="home-share-footer">
-            {hasActiveShare && (
-              <div className="share-status-row">
-                <span className="status-dot red" aria-hidden="true" />
-                <span>{shareStatusText()}</span>
-              </div>
-            )}
-            {connectPhone}
-          </div>
-        </section>
+        {shareCard}
 
         {/* Completed Card: count badge, empty state, click-to-reveal */}
         <section className="bento-card completed-card">

@@ -338,6 +338,8 @@ pub fn run() {
             commands::lan_mobile_send,
             commands::lan_ftp_get_state,
             commands::lan_ftp_start,
+            commands::lan_ftp_set_password,
+            commands::lan_ftp_set_destination,
             commands::lan_ftp_stop,
             commands::lan_set_receiving,
             commands::lan_set_browsing,

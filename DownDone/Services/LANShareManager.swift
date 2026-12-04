@@ -139,7 +139,7 @@ final class LANShareManager: ObservableObject {
         }
     }
 
-    private struct AttemptLimiter<Key: Hashable> {
+    struct AttemptLimiter<Key: Hashable> {
         private var recent: [Key: [ContinuousClock.Instant]] = [:]
 
         mutating func admit(_ key: Key, now: ContinuousClock.Instant) -> Bool {
@@ -153,6 +153,8 @@ final class LANShareManager: ObservableObject {
             recent[key] = attempts + [now]
             return true
         }
+
+        mutating func reset(_ key: Key) { recent.removeValue(forKey: key) }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -388,6 +390,10 @@ final class LANShareManager: ObservableObject {
     }
 
     func stopFTPSharing() { ftpServer.stop() }
+
+    func changeFTPPassword(_ password: String) throws { try ftpServer.setPassword(password) }
+
+    func changeFTPDestination(_ destination: URL) throws { try ftpServer.setDestination(destination) }
 
     func updateFTPState(_ state: FTPShareState) { ftp = state }
 

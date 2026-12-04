@@ -11,48 +11,106 @@ struct FTPShareState: Equatable {
         let host: String
         let port: UInt16
         let username: String
-        let password: String
-        let destination: URL
+        var password: String
+        var destination: URL
     }
+}
+
+@MainActor
+private final class FTPClientSession {
+    var task: Task<Void, Never>?
+    var uploading = false
+    var retired = false
 }
 
 @MainActor
 final class FTPShareServer {
     fileprivate nonisolated static let queue = DispatchQueue(label: "DownDone.FTP")
     private static let port: UInt16 = 2121
+    private static let passwordID = UUID(uuidString: "3CB02668-A215-48B3-A5C1-945ED86C1EF3")!
+    private let secrets: any SecretStore
     private weak var owner: LANShareManager?
     private var listener: NWListener?
     private var generation: UUID?
-    private var sessions: [UUID: Task<Void, Never>] = [:]
+    private var sessions: [UUID: FTPClientSession] = [:]
+    private var attempts = LANShareManager.AttemptLimiter<Data>()
+    private let clock = ContinuousClock()
+    private var state = FTPShareState() {
+        didSet { owner?.updateFTPState(state) }
+    }
 
-    init(owner: LANShareManager) { self.owner = owner }
+    init(owner: LANShareManager, secrets: any SecretStore = KeychainStore(service: "com.denbych.DownDone.ftp")) {
+        self.owner = owner
+        self.secrets = secrets
+    }
+
+    nonisolated static func isValidPassword(_ password: String) -> Bool {
+        (6...64).contains(password.utf8.count) && password.utf8.allSatisfy { (33...126).contains($0) }
+    }
+
+    private func savedPassword() throws -> String {
+        if let password = try secrets.readToken(for: Self.passwordID) { return password }
+        let password = String(Int.random(in: 100_000...999_999))
+        try secrets.saveToken(password, for: Self.passwordID)
+        return password
+    }
+
+    func setPassword(_ password: String) throws {
+        guard Self.isValidPassword(password) else { throw SettingsError.invalidPassword }
+        try secrets.saveToken(password, for: Self.passwordID)
+        guard let settings = state.settings, settings.password != password else { return }
+        state.settings?.password = password
+        attempts = LANShareManager.AttemptLimiter<Data>()
+        for session in sessions.values {
+            session.retired = true
+            if !session.uploading { session.task?.cancel() }
+        }
+    }
+
+    func setDestination(_ destination: URL) throws {
+        guard state.settings != nil, !state.starting else { throw LANError.disconnected }
+        guard LANStaging.availableDestination(destination) != nil else { throw SettingsError.unwritableFolder }
+        state.settings?.destination = destination.resolvingSymlinksInPath()
+    }
+
+    private enum SettingsError: LocalizedError {
+        case invalidPassword, unwritableFolder
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidPassword: L10n.t("Use 6–64 ASCII characters without spaces.")
+            case .unwritableFolder: L10n.t("Choose a writable folder for FTP uploads.")
+            }
+        }
+    }
 
     func start(destination: URL) {
         guard listener == nil else { return }
         guard let network = LANIPv4Interface.preferred() else {
-            owner?.updateFTPState(.init(error: L10n.t("Connect to a local network to start FTP.")))
+            state = .init(error: L10n.t("Connect to a local network to start FTP."))
             return
         }
         guard LANStaging.availableDestination(destination) != nil else {
-            owner?.updateFTPState(.init(error: L10n.t("Choose a writable folder for FTP uploads.")))
+            state = .init(error: SettingsError.unwritableFolder.localizedDescription)
             return
         }
         do {
+            let password = try savedPassword()
             let port = NWEndpoint.Port(rawValue: Self.port)!
             let listener = try NWListener(using: FTPSession.parameters(host: network.address, port: port))
             let id = UUID()
             let settings = FTPShareState.Settings(
                 host: "\(network.address)", port: Self.port, username: "downdone",
-                password: String(UUID().uuidString.suffix(12)).lowercased()
-                    + String(UUID().uuidString.suffix(4)).lowercased(),
+                password: password,
                 destination: destination.resolvingSymlinksInPath()
             )
             generation = id
             self.listener = listener
-            owner?.updateFTPState(.init(starting: true))
+            state = .init(starting: true, settings: settings)
             listener.newConnectionHandler = { [weak self] connection in
                 Task { @MainActor in
                     guard let self, self.generation == id, self.sessions.count < 4,
+                          let settings = self.state.settings,
                           let peer = LANShareManager.sourceAddress(connection.endpoint),
                           LANShareManager.sameLANSubnet(
                             local: network.address.rawValue, remote: peer, mask: network.mask
@@ -67,7 +125,7 @@ final class FTPShareServer {
                 Task { @MainActor in
                     guard let self, self.generation == id else { return }
                     switch state {
-                    case .ready: self.owner?.updateFTPState(.init(settings: settings))
+                    case .ready: self.state.starting = false
                     case .waiting, .failed:
                         self.stop(error: L10n.t("Could not start FTP. Check Local Network access and that port 2121 is free."))
                     default: break
@@ -84,20 +142,33 @@ final class FTPShareServer {
         generation = nil
         listener?.cancel()
         listener = nil
-        for session in sessions.values { session.cancel() }
-        owner?.updateFTPState(.init(error: error))
+        for session in sessions.values { session.task?.cancel() }
+        state = .init(error: error)
     }
 
     private func accept(_ connection: NWConnection, from peer: Data, local: IPv4Address,
                         settings: FTPShareState.Settings, generation: UUID) {
         let id = UUID()
-        let session = FTPSession(control: FTPSocket(connection), local: local, peer: peer, settings: settings)
-        sessions[id] = Task { [weak self] in
+        let client = FTPClientSession()
+        sessions[id] = client
+        let session = FTPSession(control: FTPSocket(connection), local: local, peer: peer,
+                                 username: settings.username, password: settings.password, client: client)
+        client.task = Task { [weak self] in
             await session.run(
+                login: { [weak self] matches in
+                    guard let self, self.generation == generation, !client.retired,
+                          self.attempts.admit(peer, now: self.clock.now) else { return false }
+                    if matches { self.attempts.reset(peer) }
+                    return true
+                },
                 begin: { [weak self] transferID, name in
-                    guard let self, self.generation == generation, let task = self.sessions[id], let owner = self.owner
-                    else { return false }
-                    return owner.beginFTPReceive(transferID, name: name, at: settings.destination, task: task)
+                    guard let self, self.generation == generation, !client.retired,
+                          let task = client.task, let owner = self.owner,
+                          let destination = self.state.settings?.destination,
+                          owner.beginFTPReceive(transferID, name: name, at: destination, task: task)
+                    else { return nil }
+                    client.uploading = true
+                    return destination
                 },
                 progress: { [weak self] transferID, bytes, total in
                     self?.owner?.progressIncomingReceive(transferID, bytes: bytes, total: total)
@@ -106,20 +177,24 @@ final class FTPShareServer {
                     self?.owner?.finishIncomingReceive(transferID, result: result)
                 }
             )
+            client.task = nil
             self?.sessions.removeValue(forKey: id)
         }
     }
 }
 
 private struct FTPSession: Sendable {
-    typealias Begin = @MainActor @Sendable (UUID, String) -> Bool
+    typealias Login = @MainActor @Sendable (Bool) -> Bool
+    typealias Begin = @MainActor @Sendable (UUID, String) -> URL?
     typealias Progress = @MainActor @Sendable (UUID, UInt64, UInt64) -> Void
     typealias Finish = @MainActor @Sendable (UUID, Result<URL, Error>) -> Void
 
     let control: FTPSocket
     let local: IPv4Address
     let peer: Data
-    let settings: FTPShareState.Settings
+    let username: String
+    let password: String
+    let client: FTPClientSession
 
     static func parameters(host: IPv4Address, port: NWEndpoint.Port) -> NWParameters {
         let tcp = NWProtocolTCP.Options()
@@ -131,15 +206,15 @@ private struct FTPSession: Sendable {
         return params
     }
 
-    func run(begin: Begin, progress: Progress, finish: Finish) async {
+    func run(login: Login, begin: Begin, progress: Progress, finish: Finish) async {
         control.start()
         defer { control.close() }
         do {
-            try await serve(begin: begin, progress: progress, finish: finish)
+            try await serve(login: login, begin: begin, progress: progress, finish: finish)
         } catch { /* The control socket is closed when the session ends. */ }
     }
 
-    private func serve(begin: Begin, progress: Progress, finish: Finish) async throws {
+    private func serve(login: Login, begin: Begin, progress: Progress, finish: Finish) async throws {
         var buffer = Data()
         var validUser = false
         var authenticated = false
@@ -148,7 +223,7 @@ private struct FTPSession: Sendable {
         defer { data?.close() }
 
         try await control.reply("220 DownDone FTP ready")
-        while !Task.isCancelled {
+        while !Task.isCancelled, await !client.retired {
             let line = try await readCommand(buffer: &buffer)
             let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
             let verb = parts.first?.uppercased() ?? ""
@@ -162,10 +237,15 @@ private struct FTPSession: Sendable {
                 data?.close()
                 data = nil
                 authenticated = false
-                validUser = argument.lowercased() == settings.username
+                validUser = argument.lowercased() == username
                 reply = "331 Password required"
             case "PASS":
-                authenticated = validUser && passwordMatches(argument)
+                let matches = validUser && passwordMatches(argument)
+                guard await login(matches) else {
+                    try await control.reply("421 Too many login attempts. Try again later.", final: true)
+                    return
+                }
+                authenticated = matches
                 if authenticated {
                     reply = "230 Logged in"
                 } else {
@@ -236,8 +316,12 @@ private struct FTPSession: Sendable {
             default: reply = "502 Command not supported"
             }
             try await control.reply(reply)
+            await finishCommand()
         }
     }
+
+    @MainActor
+    private func finishCommand() { client.uploading = false }
 
     private func readCommand(buffer: inout Data) async throws -> String {
         let clock = ContinuousClock()
@@ -261,8 +345,8 @@ private struct FTPSession: Sendable {
     }
 
     private func passwordMatches(_ argument: String) -> Bool {
-        argument.utf8.count == settings.password.utf8.count &&
-            zip(argument.utf8, settings.password.utf8).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+        argument.utf8.count == password.utf8.count &&
+            zip(argument.utf8, password.utf8).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 
     private func activePort(verb: String, argument: String) -> NWEndpoint.Port? {
@@ -303,9 +387,9 @@ private struct FTPSession: Sendable {
         }
         let id = UUID()
         try Task.checkCancellation()
-        guard await begin(id, manifest.shareName) else { return "451 Receiver unavailable" }
+        guard let destination = await begin(id, manifest.shareName) else { return "451 Receiver unavailable" }
         do {
-            let path = try await receive(manifest, from: socket, id: id, progress: progress)
+            let path = try await receive(manifest, at: destination, from: socket, id: id, progress: progress)
             await finish(id, .success(path))
             return "226 Transfer complete"
         } catch {
@@ -317,9 +401,9 @@ private struct FTPSession: Sendable {
         }
     }
 
-    private func receive(_ placeholder: P2PManifest, from socket: FTPSocket, id: UUID,
+    private func receive(_ placeholder: P2PManifest, at destination: URL, from socket: FTPSocket, id: UUID,
                          progress: Progress) async throws -> URL {
-        let staging = try LANStaging(destination: settings.destination, totalBytes: 0)
+        let staging = try LANStaging(destination: destination, totalBytes: 0)
         let fd = try staging.createFile(placeholder.files[0])
         defer { close(fd) }
         var bytes: UInt64 = 0
