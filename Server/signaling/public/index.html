@@ -6,23 +6,23 @@
   <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <meta name="referrer" content="no-referrer">
-  <meta name="description" content="DownDone: download from links and cloud storage, save videos and torrents, and share files with iPhone or Android in the browser. For macOS and Windows.">
+  <meta name="description" data-l10n-content="description" content="DownDone: download from links and cloud storage, save videos and torrents, and share files with iPhone or Android in the browser. For macOS and Windows.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="DownDone">
   <meta property="og:url" content="https://dd.denbych.com/">
-  <meta property="og:title" content="DownDone — Downloads and direct file transfers">
-  <meta property="og:description" content="Downloads and direct file sharing for macOS and Windows. Exchange files with iPhone or Android in the browser using a QR code.">
+  <meta property="og:title" data-l10n-content="pageTitle" content="DownDone — Downloads and direct file transfers">
+  <meta property="og:description" data-l10n-content="socialDescription" content="Downloads and direct file sharing for macOS and Windows. Exchange files with iPhone or Android in the browser using a QR code.">
   <meta property="og:image" content="https://dd.denbych.com/assets/og-card.png">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="DownDone desktop app for macOS and Windows — downloads, cloud storage, torrents, and encrypted direct transfers">
+  <meta property="og:image:alt" data-l10n-content="previewLabel" content="DownDone desktop app for macOS and Windows — downloads, cloud storage, torrents, and encrypted direct transfers">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="DownDone — Downloads and direct file transfers">
-  <meta name="twitter:description" content="Downloads and direct file sharing for macOS and Windows. Exchange files with iPhone or Android in the browser using a QR code.">
+  <meta name="twitter:title" data-l10n-content="pageTitle" content="DownDone — Downloads and direct file transfers">
+  <meta name="twitter:description" data-l10n-content="socialDescription" content="Downloads and direct file sharing for macOS and Windows. Exchange files with iPhone or Android in the browser using a QR code.">
   <meta name="twitter:image" content="https://dd.denbych.com/assets/og-card.png">
-  <meta name="twitter:image:alt" content="DownDone desktop app for macOS and Windows">
-  <title>DownDone — Downloads and direct file transfers</title>
+  <meta name="twitter:image:alt" data-l10n-content="previewLabel" content="DownDone desktop app for macOS and Windows">
+  <title data-l10n="pageTitle">DownDone — Downloads and direct file transfers</title>
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
@@ -33,105 +33,135 @@
 <body>
   <main class="page">
     <header class="site-header">
-      <a class="brand" href="/" aria-label="DownDone — Home"><img src="/assets/logo.png" width="30" height="30" alt=""><span>DownDone</span></a>
-      <div class="header-actions"><a class="header-link" href="https://github.com/nedkovsky/downdone">GitHub ↗</a><div class="theme-control" role="group" aria-label="Appearance"><button type="button" data-set-theme="system" aria-pressed="true" aria-label="System theme" title="System theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#auto"></use></svg></button><button type="button" data-set-theme="light" aria-pressed="false" aria-label="Light theme" title="Light theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#sun"></use></svg></button><button type="button" data-set-theme="dark" aria-pressed="false" aria-label="Dark theme" title="Dark theme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#moon"></use></svg></button></div></div>
+      <a class="brand" href="/" aria-label="DownDone — Home" data-l10n-aria-label="brandHome"><img src="/assets/logo.png" width="30" height="30" alt=""><span>DownDone</span></a>
+      <div class="header-actions"><a class="header-link" href="https://github.com/nedkovsky/downdone">GitHub ↗</a><div class="theme-control" role="group" aria-label="Appearance" data-l10n-aria-label="appearance"><button type="button" data-set-theme="system" aria-pressed="true" aria-label="System theme" title="System theme" data-l10n-aria-label="systemTheme" data-l10n-title="systemTheme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#auto"></use></svg></button><button type="button" data-set-theme="light" aria-pressed="false" aria-label="Light theme" title="Light theme" data-l10n-aria-label="lightTheme" data-l10n-title="lightTheme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#sun"></use></svg></button><button type="button" data-set-theme="dark" aria-pressed="false" aria-label="Dark theme" title="Dark theme" data-l10n-aria-label="darkTheme" data-l10n-title="darkTheme"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#moon"></use></svg></button></div></div>
     </header>
 
     <div class="hero-grid">
       <section class="card intro" aria-labelledby="intro-title">
-        <p class="eyebrow"><a class="source-badge" href="https://github.com/nedkovsky/downdone"><span class="status-dot"></span>Free &amp; open source</a><span>macOS · Windows</span></p>
-        <h1 id="intro-title">Download files.<br>Send them directly.</h1>
-        <p class="intro-copy">Links, cloud storage, videos and torrents in one app. Share files with computers, iPhones and Android devices. Recipients can use their browser.</p>
+        <p class="eyebrow"><a class="source-badge" href="https://github.com/nedkovsky/downdone"><span class="status-dot"></span><span data-l10n="freeOpen">Free &amp; open source</span></a><span>macOS · Windows</span></p>
+        <h1 id="intro-title"><span data-l10n="heroDownload">Download files.</span><br><span data-l10n="heroSend">Send them directly.</span></h1>
+        <p class="intro-copy" data-l10n="heroText">Links, cloud storage, videos and torrents in one app. Share files with computers, iPhones and Android devices. Recipients can use their browser.</p>
       </section>
       <section class="card download-card" aria-labelledby="download-title">
-        <h2 id="download-title">Get DownDone</h2>
-        <a class="button button-primary" href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-arm64.dmg"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg>Download for macOS</a>
+        <h2 id="download-title" data-l10n="getApp">Get DownDone</h2>
+        <a class="button button-primary" href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-arm64.dmg"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg><span data-l10n="downloadMac">Download for macOS</span></a>
         <p class="download-note">macOS 15+ · Apple Silicon · DMG</p>
-        <a class="button button-secondary" href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-Windows-x64-setup.exe"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg>Download for Windows</a>
+        <a class="button button-secondary" href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-Windows-x64-setup.exe"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg><span data-l10n="downloadWindows">Download for Windows</span></a>
         <p class="download-note">Windows 10+ · x64 · EXE</p>
-        <p class="windows-note">Lightweight installers — download engines install on demand in <strong>Settings → Components</strong>.</p>
+        <p class="windows-note" data-l10n="componentsNote">Lightweight installers — download engines install on demand in <strong>Settings → Components</strong>.</p>
       </section>
     </div>
-    <section class="faq" aria-label="Installation">
+    <section class="faq" aria-label="Installation" data-l10n-aria-label="installationAria">
       <details class="card" id="install">
-        <summary>Install on macOS or Windows</summary>
+        <summary data-l10n="installation">Install on macOS or Windows</summary>
         <div class="answer">
           <h3>macOS</h3>
           <ol>
-            <li>Open the downloaded DMG, drag <strong>DownDone</strong> into <strong>Applications</strong>, then open it from there.</li>
-            <li>If macOS says it can’t verify DownDone, dismiss the alert. Go to <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> and confirm in the macOS dialog. This approves just this copy of DownDone. <a href="https://support.apple.com/en-us/102445">See Apple’s screenshot</a>.</li>
-            <li>If the system asks for access to the <strong>login</strong> keychain, enter the password you use to sign in to your Mac in that macOS dialog and select <strong>Allow</strong>. This gives DownDone access to its saved connection credentials.</li>
+            <li data-l10n="installMac1">Open the downloaded DMG, drag <strong>DownDone</strong> into <strong>Applications</strong>, then open it from there.</li>
+            <li data-l10n="installMac2">If macOS says it can’t verify DownDone, dismiss the alert. Go to <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> and confirm in the macOS dialog. This approves just this copy of DownDone. <a href="https://support.apple.com/en-us/102445">See Apple’s screenshot</a>.</li>
+            <li data-l10n="installMac3">If the system asks for access to the <strong>login</strong> keychain, enter the password you use to sign in to your Mac in that macOS dialog and select <strong>Allow</strong>. This gives DownDone access to its saved connection credentials.</li>
           </ol>
           <h3>Windows</h3>
           <ol>
-            <li>Open the downloaded DownDone setup EXE.</li>
-            <li>If Microsoft Defender SmartScreen shows <strong>Windows protected your PC</strong>, select <strong>More info → Run anyway</strong> to allow the installer from this page to run. Then follow the setup wizard.</li>
+            <li data-l10n="installWindows1">Open the downloaded DownDone setup EXE.</li>
+            <li data-l10n="installWindows2">If Microsoft Defender SmartScreen shows <strong>Windows protected your PC</strong>, select <strong>More info → Run anyway</strong> to allow the installer from this page to run. Then follow the setup wizard.</li>
           </ol>
         </div>
       </details>
     </section>
-    <aside class="card support-note" aria-label="Support DownDone">
-      <p>Enjoying DownDone? <span>A small thank-you is always appreciated.</span></p>
-      <a class="support-button kofi-button" href="https://ko-fi.com/R5K62BI0VN" target="_blank" rel="noopener noreferrer"><img src="/assets/kofi-cup.png" width="22" height="15" alt="">Say thanks on Ko-fi</a>
+    <aside class="card support-note" aria-label="Support DownDone" data-l10n-aria-label="supportAria">
+      <p data-l10n="supportText">Enjoying DownDone? <span>A small thank-you is always appreciated.</span></p>
+      <a class="support-button kofi-button" href="https://ko-fi.com/R5K62BI0VN" target="_blank" rel="noopener noreferrer"><img src="/assets/kofi-cup.png" width="22" height="15" alt=""><span data-l10n="supportLink">Say thanks on Ko-fi</span></a>
     </aside>
 
-    <figure class="app-preview" role="img" aria-label="DownDone interface preview with three active downloads, connected cloud storage and completed downloads">
+    <figure class="app-preview" role="img" aria-label="DownDone interface preview with three active downloads, connected cloud storage and completed downloads" data-l10n-aria-label="previewLabel">
       <div class="preview-titlebar"><span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span><img class="preview-logo" src="/assets/logo.png" width="16" height="16" alt="">DownDone</div>
       <div class="preview-workspace" aria-hidden="true">
         <div class="preview-left">
-          <div class="preview-actions"><div class="card preview-tile"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#link"></use></svg><div><strong>Download</strong><small>From a link</small></div></div><div class="card preview-tile"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#torrent"></use></svg><div><strong>P2P</strong><small>.torrent</small></div></div></div>
-          <div class="card preview-downloads"><h2 class="preview-heading">Active <span>3 downloads</span></h2><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Nature footage.mp4</strong><span>62%</span></div><progress value="62" max="100"></progress><small>310 MB of 500 MB · 8.4 MB/s</small></div></div><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Design assets.zip</strong><span>38%</span></div><progress value="38" max="100"></progress><small>91 MB of 240 MB · 5.2 MB/s</small></div></div><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Project notes.pdf</strong><span>12%</span></div><progress value="12" max="100"></progress><small>2.4 MB of 20 MB · 1.1 MB/s</small></div></div></div>
+          <div class="preview-actions"><div class="card preview-tile"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#link"></use></svg><div><strong data-l10n="download">Download</strong><small data-l10n="fromLink">From a link</small></div></div><div class="card preview-tile"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#torrent"></use></svg><div><strong>P2P</strong><small>.torrent</small></div></div></div>
+          <div class="card preview-downloads"><h2 class="preview-heading" data-l10n="activePreview">Active <span>3 downloads</span></h2><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Nature footage.mp4</strong><span>62%</span></div><progress value="62" max="100"></progress><small data-l10n="sampleProgress1">310 MB of 500 MB · 8.4 MB/s</small></div></div><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Design assets.zip</strong><span>38%</span></div><progress value="38" max="100"></progress><small data-l10n="sampleProgress2">91 MB of 240 MB · 5.2 MB/s</small></div></div><div class="preview-file"><div class="file-icon"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#file"></use></svg></div><div class="file-content"><div class="file-heading"><strong>Project notes.pdf</strong><span>12%</span></div><progress value="12" max="100"></progress><small data-l10n="sampleProgress3">2.4 MB of 20 MB · 1.1 MB/s</small></div></div></div>
         </div>
         <div class="preview-right">
-          <div class="card preview-storages"><h2 class="preview-heading">Cloud storage <span>2</span></h2><div class="storage-pills"><span><i class="status-dot"></i>Dropbox</span><span><i class="status-dot"></i>OneDrive</span></div></div>
-          <div class="card preview-share"><h2 class="preview-heading">Send files</h2><div class="drop-area"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#share"></use></svg>Directly to another device</div></div>
-          <div class="card preview-completed"><h2 class="preview-heading">Completed <span>History</span></h2><div class="completed-file"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#check"></use></svg><div><strong>Spring photos.zip</strong><small>128 MB · Today</small></div></div><div class="completed-file"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#check"></use></svg><div><strong>Product guide.pdf</strong><small>6.4 MB · Today</small></div></div></div>
+          <div class="card preview-storages"><h2 class="preview-heading" data-l10n="cloudsPreview">Cloud storage <span>2</span></h2><div class="storage-pills"><span><i class="status-dot"></i>Dropbox</span><span><i class="status-dot"></i>OneDrive</span></div></div>
+          <div class="card preview-share"><h2 class="preview-heading" data-l10n="previewSend">Send files</h2><div class="drop-area"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#share"></use></svg><span data-l10n="previewDirect">Directly to another device</span></div></div>
+          <div class="card preview-completed"><h2 class="preview-heading" data-l10n="completedPreview">Completed <span>History</span></h2><div class="completed-file"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#check"></use></svg><div><strong>Spring photos.zip</strong><small data-l10n="sampleCompleted1">128 MB · Today</small></div></div><div class="completed-file"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#check"></use></svg><div><strong>Product guide.pdf</strong><small data-l10n="sampleCompleted2">6.4 MB · Today</small></div></div></div>
         </div>
       </div>
     </figure>
-    <p class="preview-caption">Illustrative interface and sample downloads.</p>
+    <p class="preview-caption" data-l10n="previewCaption">Illustrative interface and sample downloads.</p>
 
-    <section aria-labelledby="features-title"><h2 class="section-title" id="features-title">Everything for downloads and transfers</h2><div class="feature-grid"><article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#link"></use></svg><h3>Download from a link</h3><p>Paste a direct or supported public link, open pages in an isolated built-in browser, and save files straight to your queue.</p></article>
-<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#cloud"></use></svg><h3>Browse your cloud storage</h3><p>Connect your accounts, browse folders and download individual files or entire directories.</p></article>
-<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#video"></use></svg><h3>Save video and audio</h3><p>Choose the quality and format, extract an audio track, save photo posts or download a supported playlist.</p></article>
-<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#torrent"></use></svg><h3>Download torrents</h3><p>Open magnet links and .torrent files. Select just the files you need, all within DownDone.</p></article>
-<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#devices"></use></svg><h3>Exchange files on your local network</h3><p>Transfer files between Macs and Windows PCs with encryption, share with a phone over Wi-Fi using a QR code, or <a href="#ftp">receive uploads over FTP</a> from cameras and other devices.</p></article>
-<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#share"></use></svg><h3>Share with any device that has a compatible browser</h3><p>Send a one-time link so the recipient can download on a computer, phone, or tablet without installing DownDone. Keep the sending app open during the transfer.</p></article>
+    <section aria-labelledby="features-title"><h2 class="section-title" id="features-title" data-l10n="featuresHeading">Everything for downloads and transfers</h2><div class="feature-grid"><article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#link"></use></svg><h3 data-l10n="featureLinkTitle">Download from a link</h3><p data-l10n="featureLinkText">Paste a direct or supported public link, open pages in an isolated built-in browser, and save files straight to your queue.</p></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#cloud"></use></svg><h3 data-l10n="featureCloudTitle">Browse your cloud storage</h3><p data-l10n="featureCloudText">Connect your accounts, browse folders and download individual files or entire directories.</p></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#video"></use></svg><h3 data-l10n="featureMediaTitle">Save video and audio</h3><p data-l10n="featureMediaText">Choose the quality and format, extract an audio track, save photo posts or download a supported playlist.</p></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#torrent"></use></svg><h3 data-l10n="featureTorrentTitle">Download torrents</h3><p data-l10n="featureTorrentText">Open magnet links and .torrent files and select just the files you need. Peer encryption and client masking are enabled by default.</p></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#devices"></use></svg><h3 data-l10n="featureLocalTitle">Exchange files on your local network</h3><p data-l10n="featureLocalText">Transfer files between Macs and Windows PCs with encryption, share with a phone over Wi-Fi using a QR code, or <a href="#ftp">receive uploads over FTP</a> from cameras and other devices.</p></article>
+<article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#share"></use></svg><h3 data-l10n="featureInternetTitle">Share with any device that has a compatible browser</h3><p data-l10n="featureInternetText">Send a one-time link so the recipient can download on a computer, phone, or tablet without installing DownDone. Keep the sending app open during the transfer.</p></article>
 </div></section>
-    <section class="card clouds" aria-labelledby="clouds-title"><h2 id="clouds-title">Your cloud storage. One window.</h2><div class="provider-list"><span><img src="/assets/provider-google-drive.png" width="24" height="24" alt="">Google Drive™</span><span><img src="/assets/provider-dropbox.png" width="24" height="24" alt="">Dropbox</span><span><img src="/assets/provider-cloud.svg" width="24" height="24" alt="">OneDrive</span><span><img src="/assets/provider-yandex-disk.png" width="24" height="24" alt="">Yandex Disk</span></div><p>Google Drive requires your own OAuth client. Connect Dropbox and OneDrive through your browser, and Yandex Disk with an OAuth token. The Yandex Disk integration uses Yandex technology.</p></section>
+    <section class="card clouds" aria-labelledby="clouds-title"><h2 id="clouds-title" data-l10n="cloudsHeading">Your cloud storage. One window.</h2><div class="provider-list"><span><img src="/assets/provider-google-drive.png" width="24" height="24" alt="">Google Drive™</span><span><img src="/assets/provider-dropbox.png" width="24" height="24" alt="">Dropbox</span><span><img src="/assets/provider-cloud.svg" width="24" height="24" alt="">OneDrive</span><span><img src="/assets/provider-yandex-disk.png" width="24" height="24" alt="">Yandex Disk</span></div><p data-l10n="cloudsNote">Google Drive requires your own OAuth client. Connect Dropbox and OneDrive through your browser, and Yandex Disk with an OAuth token. The Yandex Disk integration uses Yandex technology.</p></section>
 
-    <section class="faq" aria-label="File sharing and security">
+    <section class="faq" aria-label="File sharing and security" data-l10n-aria-label="faqAria">
       <details class="card" id="ftp">
-        <summary>How do I receive files over FTP?</summary>
+        <summary data-l10n="ftpHeading">How do I receive files over FTP?</summary>
         <div class="answer">
           <ol>
-            <li>In DownDone on your Mac or Windows PC, open <strong>Share → FTP → Start FTP</strong> and choose a folder for incoming files.</li>
-            <li>On a camera or other client on the same local network, choose <strong>FTP</strong> and enter the server address, port <strong>2121</strong>, username, and password shown in DownDone. Use <strong>/</strong> as the remote folder.</li>
-            <li>Start the upload on your device. DownDone saves the files to the folder shown under <strong>Save to</strong>.</li>
+            <li data-l10n="ftp1">In DownDone on your Mac or Windows PC, open <strong>Share → FTP → Start FTP</strong> and choose a folder for incoming files.</li>
+            <li data-l10n="ftp2">On a camera or other client on the same local network, choose <strong>FTP</strong> and enter the server address, port <strong>2121</strong>, username, and password shown in DownDone. Use <strong>/</strong> as the remote folder.</li>
+            <li data-l10n="ftp3">Start the upload on your device. DownDone saves the files to the folder shown under <strong>Save to</strong>.</li>
           </ol>
-          <p>DownDone generates a six-digit PIN and saves it between launches. Use <strong>Change Password</strong> or <strong>Change Folder</strong> while FTP is running.</p>
-          <p>Some cameras can upload each new photo as you shoot. On the Sony A7C R, use <strong>Auto FTP Transfer</strong>. <a href="https://helpguide.sony.net/di/ftp_2370/v1/en/contents/auto_transfer.html">Sony’s setup guide</a>.</p>
-          <p>FTP sends files and credentials without encryption. Use it on a trusted local network.</p>
+          <p data-l10n="ftp4">DownDone generates a six-digit PIN and saves it between launches. Use <strong>Change Password</strong> or <strong>Change Folder</strong> while FTP is running.</p>
+          <p data-l10n="ftp5">Some cameras can upload each new photo as you shoot. On the Sony A7C R, use <strong>Auto FTP Transfer</strong>. <a href="https://helpguide.sony.net/di/ftp_2370/v1/en/contents/auto_transfer.html">Sony’s setup guide</a>.</p>
+          <p data-l10n="ftp6">FTP sends files and credentials without encryption. Use it on a trusted local network.</p>
         </div>
       </details>
-      <details class="card" id="phone-transfer"><summary>How do I exchange files with an iPhone or Android phone?</summary><div class="answer"><p>Open DownDone on your Mac or Windows PC and join the same trusted Wi-Fi network on both devices. Click <strong>Connect (QR)</strong> in the home screen’s <strong>Share</strong> card and scan the code with your phone. The page opens in Safari on iPhone or a modern browser such as Chrome on Android. Your phone needs no DownDone app.</p><p>To send files to your phone, select them in DownDone and click <strong>Send</strong> beside the phone. Folders and batches download as a ZIP. To send files to your computer, select them in your phone’s browser and accept the transfer in DownDone.</p><p>For a device on another network, use <strong>Create Link</strong> to send a one-time download link that opens in a compatible browser.</p></div></details>
-      <details class="card"><summary>What about security and privacy?</summary><div class="answer"><ul><li>Credentials use macOS Keychain or Windows Credential Manager. Download engines may access them through private temporary configuration files while running.</li><li>Computer-to-computer transfers and one-time internet links use encryption. QR phone transfers use unencrypted HTTP on the local network. The signaling server helps devices connect and does not receive file contents.</li><li>Downloaded components are checked with SHA-256 checksums, and app updates require a verified digital signature.</li></ul><p>Internet transfers require a direct connection between devices, which some networks may block. Read more in the <a href="/privacy">Privacy Policy</a>.</p></div></details>
-      <details class="card"><summary>How do updates and languages work?</summary><div class="answer"><p>DownDone checks for signed updates automatically and lets you install them from <strong>Settings → Updates</strong> without losing settings or download history.</p><p>The interface is available in 17 languages and follows your system theme or your chosen light/dark mode.</p></div></details>
+      <details class="card" id="phone-transfer"><summary data-l10n="phoneHeading">How do I exchange files with an iPhone or Android phone?</summary><div class="answer"><p data-l10n="phone1">Connect both devices to the same trusted Wi-Fi network. In DownDone, choose <strong>Share → Nearby Devices → Connect phone (QR)</strong>, or choose <strong>Connect phone (QR)</strong> from the macOS menu bar or Windows system tray. Scan the code with your phone to open the transfer page in its browser.</p><p data-l10n="phone2">To send files to your phone, select them in DownDone and click <strong>Send</strong> beside the phone. Folders and batches download as a ZIP. To send files to your computer, select them in your phone’s browser and accept the transfer in DownDone.</p><p data-l10n="phone3">For a device on another network, use <strong>Create Link</strong> to send a one-time download link that opens in a compatible browser.</p></div></details>
+      <details class="card"><summary data-l10n="securityHeading">What about security and privacy?</summary><div class="answer"><ul><li data-l10n="security1">Credentials use macOS Keychain or Windows Credential Manager. Download engines may access them through private temporary configuration files while running.</li><li data-l10n="security2">Computer-to-computer transfers and one-time internet links use encryption. QR phone transfers use unencrypted HTTP on the local network. The signaling server helps devices connect and does not receive file contents.</li><li data-l10n="security3">BitTorrent peers can still see your IP address. Manage peer encryption and anonymous mode in the BitTorrent settings.</li><li data-l10n="security4">Downloaded components are checked with SHA-256 checksums, and app updates require a verified digital signature.</li></ul><p data-l10n="security5">Internet transfers require a direct connection between devices, which some networks may block. Read more in the <a href="/privacy">Privacy Policy</a>.</p></div></details>
+      <details class="card"><summary data-l10n="updatesHeading">How do updates and languages work?</summary><div class="answer"><p data-l10n="updates1">DownDone checks for signed updates automatically and lets you install them from <strong>Settings → Updates</strong> without losing settings or download history.</p><p data-l10n="updates2">The interface is available in 17 languages and follows your system theme or your chosen light/dark mode.</p></div></details>
     </section>
-    <section class="site-share" aria-label="Share DownDone">
+    <section class="site-share" aria-label="Share DownDone" data-l10n-aria-label="socialAria">
       <div class="share-bar">
-        <span class="share-label">Share</span>
-        <button type="button" id="copy-site-link"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#copy"></use></svg><span>Copy link</span></button>
-        <a href="https://x.com/intent/tweet?url=https%3A%2F%2Fdd.denbych.com%2F&amp;text=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on X">X</a>
-        <a href="https://www.reddit.com/submit?url=https%3A%2F%2Fdd.denbych.com%2F&amp;title=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on Reddit">Reddit</a>
-        <a href="https://bsky.app/intent/compose?text=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers%20https%3A%2F%2Fdd.denbych.com%2F" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on Bluesky">Bluesky</a>
-        <a href="https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fdd.denbych.com%2F" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on LinkedIn">LinkedIn</a>
+        <span class="share-label" data-l10n="share">Share</span>
+        <button type="button" id="copy-site-link" data-l10n-data-copy-label="copyLink"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#copy"></use></svg><span data-l10n="copyLink">Copy link</span></button>
+        <a href="https://x.com/intent/tweet?url=https%3A%2F%2Fdd.denbych.com%2F&amp;text=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on X" data-l10n-aria-label="socialX">X</a>
+        <a href="https://www.reddit.com/submit?url=https%3A%2F%2Fdd.denbych.com%2F&amp;title=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on Reddit" data-l10n-aria-label="socialReddit">Reddit</a>
+        <a href="https://bsky.app/intent/compose?text=DownDone%20%E2%80%94%20Downloads%20and%20direct%20file%20transfers%20https%3A%2F%2Fdd.denbych.com%2F" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on Bluesky" data-l10n-aria-label="socialBluesky">Bluesky</a>
+        <a href="https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fdd.denbych.com%2F" target="_blank" rel="noopener noreferrer" aria-label="Share DownDone on LinkedIn" data-l10n-aria-label="socialLinkedIn">LinkedIn</a>
       </div>
-      <p id="site-share-status" class="sr-only" role="status"></p>
-      <div id="site-share-fallback" class="share-fallback" hidden><label for="site-share-url">Copy this link:</label><input id="site-share-url" type="url" value="https://dd.denbych.com/" readonly></div>
+      <p id="site-share-status" data-l10n-data-copy-success-label="copySuccessLabel" data-l10n-data-copy-success="copySuccess" data-l10n-data-copy-failure="copyFailure" class="sr-only" role="status"></p>
+      <div id="site-share-fallback" class="share-fallback" hidden><label for="site-share-url" data-l10n="copyFallback">Copy this link:</label><input id="site-share-url" type="url" value="https://dd.denbych.com/" readonly></div>
     </section>
-    <footer class="site-footer"><a href="https://denbych.com" target="_blank" rel="noopener noreferrer">Made by denbych ↗</a><nav aria-label="Project information"><a href="https://github.com/nedkovsky/downdone">GitHub</a><a href="/privacy">Privacy</a><a href="/trademarks">Third-party notices</a></nav></footer>
+    <footer class="site-footer">
+      <a href="https://denbych.com" target="_blank" rel="noopener noreferrer" data-l10n="madeBy">Made by denbych ↗</a>
+      <nav aria-label="Project information" data-l10n-aria-label="projectInfo">
+        <a href="https://github.com/nedkovsky/downdone">GitHub</a>
+        <a href="/privacy" data-l10n="privacy">Privacy</a>
+        <a href="/trademarks" data-l10n="thirdParty">Third-party notices</a>
+      </nav>
+      <label class="site-language" hidden>
+        <span data-l10n="language">Language</span>
+        <select id="site-language" name="language">
+          <option value="en" lang="en">English</option>
+          <option value="ru" lang="ru">Русский</option>
+          <option value="zh-Hans" lang="zh-Hans">简体中文</option>
+          <option value="zh-Hant" lang="zh-Hant">繁體中文</option>
+          <option value="es" lang="es">Español</option>
+          <option value="de" lang="de">Deutsch</option>
+          <option value="fr" lang="fr">Français</option>
+          <option value="ja" lang="ja">日本語</option>
+          <option value="ko" lang="ko">한국어</option>
+          <option value="pt-BR" lang="pt-BR">Português (Brasil)</option>
+          <option value="it" lang="it">Italiano</option>
+          <option value="tr" lang="tr">Türkçe</option>
+          <option value="pl" lang="pl">Polski</option>
+          <option value="uk" lang="uk">Українська</option>
+          <option value="nl" lang="nl">Nederlands</option>
+          <option value="id" lang="id">Bahasa Indonesia</option>
+          <option value="vi" lang="vi">Tiếng Việt</option>
+        </select>
+      </label>
+    </footer>
   </main>
+  <script src="/assets/site-language.js" defer></script>
   <script src="/assets/site-share.js" defer></script>
 </body>
 </html>

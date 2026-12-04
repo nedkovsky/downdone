@@ -5,6 +5,7 @@
   const input = document.getElementById('site-share-url');
   if (!button || !status || !fallback || !input) return;
   const label = button.querySelector('span');
+  const copyLabel = () => button.dataset.copyLabel ?? 'Copy link';
   let reset;
   button.addEventListener('click', async () => {
     clearTimeout(reset);
@@ -13,13 +14,13 @@
     try {
       await navigator.clipboard.writeText(input.value);
       fallback.hidden = true;
-      label.textContent = 'Copied!';
-      status.textContent = 'Link copied to clipboard.';
-      reset = setTimeout(() => { label.textContent = 'Copy link'; }, 2500);
+      label.textContent = status.dataset.copySuccessLabel ?? 'Copied!';
+      status.textContent = status.dataset.copySuccess ?? 'Link copied to clipboard.';
+      reset = setTimeout(() => { label.textContent = copyLabel(); }, 2500);
     } catch {
-      label.textContent = 'Copy link';
+      label.textContent = copyLabel();
       fallback.hidden = false;
-      status.textContent = 'Select and copy the link below.';
+      status.textContent = status.dataset.copyFailure ?? 'Select and copy the link below.';
       input.focus();
       input.select();
     } finally {

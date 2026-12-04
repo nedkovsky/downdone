@@ -18,6 +18,8 @@ const ALLOWED_ASSETS = new Map([
   ['site-theme.css', 'text/css; charset=utf-8'],
   ['site-theme.js', 'application/javascript; charset=utf-8'],
   ['site-share.js', 'application/javascript; charset=utf-8'],
+  ['site-language.js', 'application/javascript; charset=utf-8'],
+  ['site-locales.json', 'application/json; charset=utf-8'],
   ['site-icons.svg', 'image/svg+xml'],
   ['kofi-cup.png', 'image/png'],
   ['legal.css', 'text/css; charset=utf-8'],
