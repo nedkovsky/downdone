@@ -38,8 +38,8 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>💻 Send to nearby devices</h3>
-      <p>Send files and folders directly between Macs and Windows PCs with encryption. Scan a QR code to exchange files with an iPhone, iPad, or Android device on the same Wi-Fi using its browser.</p>
+      <h3>💻 Exchange files on your local network</h3>
+      <p>Transfer files between Macs and Windows PCs with encryption, share with a phone over Wi-Fi using a QR code, or <a href="#receive-files-over-ftp">receive uploads over FTP</a> from cameras and other devices.</p>
       <sub>macOS · Windows</sub>
     </td>
     <td width="50%" valign="top">
@@ -93,11 +93,15 @@ To send a file over the internet, use **Create Link** in Share. The recipient ca
 
 ### Receive files over FTP
 
-1. In **Share → FTP** on macOS or Windows, choose **Start FTP** and select where to save incoming files.
-2. On a camera or FTP client on the same trusted local network, enter the address, port **2121**, username, and password shown in Share. Use **/** as the remote folder. Active and passive modes are supported.
-3. Upload files to the FTP server to see them in DownDone. **Change Folder** sets the destination for the next upload while FTP is running.
+DownDone receives FTP uploads from cameras, computers, and other devices on your local network.
 
-On first start, DownDone generates a six-digit PIN and saves it in macOS Keychain or Windows Credential Manager. Use **Change Password** to set your own. Connected clients need to sign in again after their current uploads finish.
+1. In **Share → FTP** on macOS or Windows, choose **Start FTP** and select where to save incoming files.
+2. Choose **FTP** on your device and enter the server address, port **2121**, username, and password shown in DownDone. Use **/** as the remote folder. Active and passive modes are supported.
+3. Start the upload on your device. DownDone saves the files to the folder shown under **Save to**. **Change Folder** sets the destination for new uploads while FTP is running.
+
+When you first start FTP, DownDone generates a six-digit PIN and saves it in macOS Keychain or Windows Credential Manager. Use **Change Password** to set your own. Connected clients need to sign in again after their current uploads finish.
+
+Some cameras can upload each new photo as you shoot. On the Sony A7C R, enable **Auto FTP Transfer** after connecting it to DownDone. [Sony’s setup guide](https://helpguide.sony.net/di/ftp_2370/v1/en/contents/auto_transfer.html).
 
 ## Security
 
