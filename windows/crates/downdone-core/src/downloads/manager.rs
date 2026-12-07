@@ -849,11 +849,8 @@ impl DownloadManager {
         for r in s.running.values() {
             r.control.cancel();
         }
-        let running_ids: HashSet<Uuid> = s.running.keys().copied().collect();
         for job in &mut s.jobs {
-            if job.persisted.status == Status::Queued
-                || (active(job.persisted.status) && !running_ids.contains(&job.persisted.id))
-            {
+            if job.persisted.status == Status::Queued || active(job.persisted.status) {
                 job.persisted.status = Status::Cancelled;
                 job.persisted.completed_at = Some(now);
                 clear_live(job);
