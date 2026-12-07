@@ -302,4 +302,10 @@ export const ptBR: TranslationDict = {
   justNow: 'Agora mesmo',
   showMore: 'Mostrar mais',
   showLess: 'Mostrar menos',
+  // Component manifest updates
+  checkComponentUpdates: 'Verificar atualizações',
+  componentUpdatesAvailable: 'Atualizações de componentes disponíveis: {count}',
+  updateAllComponents: 'Atualizar tudo',
+  updateComponent: 'Atualizar',
+  allComponentsUpToDate: 'Todos os componentes estão atualizados.',
 };

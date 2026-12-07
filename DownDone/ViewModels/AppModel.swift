@@ -56,6 +56,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var ytdlpUpdateStatus: String?
     @Published private(set) var availableYTDLPVersion: String?
     @Published private(set) var isCheckingYTDLPUpdate = false
+    @Published private(set) var availableComponentUpdates: [DependencyComponentID: ComponentUpdateOffer] = [:]
+    @Published private(set) var isCheckingComponentUpdates = false
+    @Published private(set) var isUpdatingComponents = false
+    @Published private(set) var componentUpdatesMessage: String?
+
+    private static let lastComponentUpdateCheckKey = "DownDone.components.lastUpdateCheck"
+    private static let lastManifestRevisionKey = "DownDone.components.lastManifestRevision"
+    private static let componentUpdateCheckInterval: TimeInterval = 24 * 60 * 60
 
     @Published var showingComponentSetupPrompt = false
     @Published var showingTorrentAssociationPrompt = false
@@ -448,6 +456,10 @@ final class AppModel: ObservableObject {
         finishInitialSelection()
         await loadSelectedBrowserIfNeeded()
         evaluateStartupPrompts()
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            await self?.checkComponentUpdatesIfDue()
+        }
     }
 
     // MARK: - Startup Prompts
@@ -566,6 +578,122 @@ final class AppModel: ObservableObject {
         case .aria2: isDiscoveringAria2
         default: false
         }
+    }
+
+    func checkComponentUpdatesIfDue() async {
+        let lastCheck = UserDefaults.standard.double(forKey: Self.lastComponentUpdateCheckKey)
+        if lastCheck > 0, Date().timeIntervalSince1970 - lastCheck < Self.componentUpdateCheckInterval {
+            return
+        }
+        await checkAllComponentUpdates(manual: false)
+    }
+
+    func checkAllComponentUpdates(manual: Bool = true) async {
+        guard !isCheckingComponentUpdates, !isUpdatingComponents else { return }
+        isCheckingComponentUpdates = true
+        if manual { componentUpdatesMessage = nil }
+        defer { isCheckingComponentUpdates = false }
+
+        let minRevision = max(1, UserDefaults.standard.integer(forKey: Self.lastManifestRevisionKey))
+        async let manifestResult: Result<ComponentsManifest, Error> = {
+            do {
+                return .success(try await ComponentsManifestUpdater().fetchVerifiedManifest(minimumRevision: minRevision))
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let ytdlpResult: Result<String, Error> = {
+            do {
+                return .success(try await MediaComponentUpdater().latestVersion())
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        let (mRes, yRes) = await (manifestResult, ytdlpResult)
+        let manifest = try? mRes.get()
+        let officialYTDLP = try? yRes.get()
+
+        if let manifest {
+            UserDefaults.standard.set(manifest.revision, forKey: Self.lastManifestRevisionKey)
+        }
+        if manifest != nil || officialYTDLP != nil {
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastComponentUpdateCheckKey)
+        }
+
+        let descriptors = Dictionary(uniqueKeysWithValues: dependencyManager.componentIDs().compactMap { id in
+            dependencyManager.descriptor(for: id).map { (id, $0) }
+        })
+        let userOverridden = Set(dependencyManager.componentIDs().filter { hasUserPath(for: $0) })
+        let offers = ComponentsManifestUpdater.availableUpdates(
+            manifest: manifest,
+            officialYTDLPVersion: officialYTDLP,
+            statuses: components,
+            descriptors: descriptors,
+            userOverriddenIDs: userOverridden
+        )
+        availableComponentUpdates = offers
+        if let ytdlpOffer = offers[.ytDlp] {
+            availableYTDLPVersion = ytdlpOffer.availableVersion
+        } else if officialYTDLP != nil {
+            availableYTDLPVersion = nil
+        }
+
+        if manual {
+            if manifest == nil && officialYTDLP == nil {
+                componentUpdatesMessage = L10n.t("Could not check for component updates.")
+            } else if offers.isEmpty {
+                componentUpdatesMessage = L10n.t("All components are up to date.")
+            } else {
+                componentUpdatesMessage = nil
+            }
+        }
+    }
+
+    func installComponentUpdate(_ id: DependencyComponentID) async {
+        guard !isUpdatingComponents, let offer = availableComponentUpdates[id] else { return }
+        isUpdatingComponents = true
+        componentUpdatesMessage = nil
+        defer { isUpdatingComponents = false }
+        await applyComponentUpdate(offer)
+    }
+
+    func installAllComponentUpdates() async {
+        guard !isUpdatingComponents, !availableComponentUpdates.isEmpty else { return }
+        isUpdatingComponents = true
+        componentUpdatesMessage = nil
+        defer { isUpdatingComponents = false }
+        for id in ComponentInstaller.downloadableIDs {
+            guard let offer = availableComponentUpdates[id] else { continue }
+            await applyComponentUpdate(offer)
+        }
+    }
+
+    private func applyComponentUpdate(_ offer: ComponentUpdateOffer) async {
+        switch offer.source {
+        case .ytdlpOfficial:
+            do {
+                try await dependencyManager.installYTDLPUpdate(version: offer.availableVersion)
+                availableComponentUpdates.removeValue(forKey: offer.id)
+                availableYTDLPVersion = nil
+                ytdlpUpdateStatus = L10n.f("yt-dlp is up to date (%@).", offer.availableVersion)
+            } catch {
+                componentUpdatesMessage = error.localizedDescription
+            }
+        case .signedManifest(let entry):
+            let ok = await componentInstaller.installManifestUpdate(offer.id, entry: entry)
+            await dependencyManager.validate(offer.id, waitForCurrent: true)
+            if ok {
+                availableComponentUpdates.removeValue(forKey: offer.id)
+                if [.ytDlp, .ffmpeg, .ffprobe, .quickJS].contains(offer.id) {
+                    MediaMetadataCache.shared.invalidateAll()
+                }
+                if offer.id == .rclone && isRcloneAvailable {
+                    await refreshRemotes()
+                }
+            }
+        }
+        syncPublishersFromDependencies()
     }
 
     func checkYTDLPUpdate() async {

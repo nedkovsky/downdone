@@ -269,7 +269,7 @@ struct ContentView: View {
 
                     BentoHeaderButton(
                         palette: palette,
-                        help: updater.hasAvailableUpdate
+                        help: (updater.hasAvailableUpdate || !appModel.availableComponentUpdates.isEmpty)
                             ? L10n.t("Settings · Update Available")
                             : L10n.t("Settings"),
                         isActive: appModel.activeRoute == .settings
@@ -283,7 +283,7 @@ struct ContentView: View {
                         Image(systemName: "gearshape")
                             .font(.system(size: isMini ? 13 : 14, weight: .medium))
                             .overlay(alignment: .topTrailing) {
-                                if updater.hasAvailableUpdate {
+                                if updater.hasAvailableUpdate || !appModel.availableComponentUpdates.isEmpty {
                                     Circle()
                                         .fill(Color(red: 0x0A / 255, green: 0x84 / 255, blue: 0xFF / 255))
                                         .frame(width: 6, height: 6)

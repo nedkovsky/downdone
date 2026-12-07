@@ -302,4 +302,10 @@ export const de: TranslationDict = {
   justNow: 'Gerade eben',
   showMore: 'Mehr anzeigen',
   showLess: 'Weniger anzeigen',
+  // Component manifest updates
+  checkComponentUpdates: 'Nach Updates suchen',
+  componentUpdatesAvailable: 'Verfügbare Komponenten-Updates: {count}',
+  updateAllComponents: 'Alle aktualisieren',
+  updateComponent: 'Aktualisieren',
+  allComponentsUpToDate: 'Alle Komponenten sind auf dem neuesten Stand.',
 };

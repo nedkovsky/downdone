@@ -34,6 +34,19 @@ private struct ComponentsSectionContent: View {
                 .disabled(installer.isBusy || appModel.missingDownloadableComponents.isEmpty)
 
                 Button {
+                    Task { await appModel.checkAllComponentUpdates(manual: true) }
+                } label: {
+                    if appModel.isCheckingComponentUpdates {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Label(L10n.t("Check for updates"), systemImage: "arrow.down.circle")
+                    }
+                }
+                .controlSize(.small)
+                .disabled(appModel.isCheckingComponentUpdates || appModel.isUpdatingComponents || installer.isBusy)
+
+                Button {
                     Task { await appModel.revalidateComponents() }
                 } label: {
                     Label(L10n.t("Check all"), systemImage: "arrow.clockwise")
@@ -46,6 +59,29 @@ private struct ComponentsSectionContent: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if !appModel.availableComponentUpdates.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(L10n.f("Component updates available: %lld", appModel.availableComponentUpdates.count))
+                        .font(.callout.weight(.medium))
+                    Spacer(minLength: 6)
+                    Button(L10n.t("Update all")) {
+                        Task { await appModel.installAllComponentUpdates() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(appModel.isUpdatingComponents || installer.isBusy)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if let message = appModel.componentUpdatesMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             headerRow
 
@@ -130,6 +166,21 @@ private struct ComponentsSectionContent: View {
                     ProgressView(value: progress.fraction)
                 }
                 Text(progress.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            if let offer = appModel.availableComponentUpdates[status.id] {
+                HStack(spacing: 8) {
+                    Text(L10n.f("Update available: %@", offer.availableVersion))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                    Spacer(minLength: 4)
+                    Button(L10n.t("Update")) {
+                        Task { await appModel.installComponentUpdate(status.id) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(appModel.isUpdatingComponents || installer.isBusy)
+                }
+                .padding(.leading, 20)
             }
             if !status.isAvailable && status.id == .aria2 {
                 HStack(spacing: 8) {

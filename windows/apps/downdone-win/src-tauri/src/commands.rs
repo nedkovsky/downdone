@@ -2764,6 +2764,58 @@ pub async fn check_ytdlp_update(state: Shared<'_>) -> Result<YtdlpUpdateInfoDto,
 }
 
 #[tauri::command]
+pub async fn check_component_updates(
+    state: Shared<'_>,
+    force: Option<bool>,
+) -> Result<crate::installer::manifest::ComponentUpdatesCheckDto, CommandError> {
+    crate::installer::check_component_updates(&state, force.unwrap_or(false))
+        .await
+        .map_err(|e| err("component_update", e))
+}
+
+#[tauri::command]
+pub async fn update_component(
+    app: AppHandle,
+    state: Shared<'_>,
+    id: String,
+) -> Result<ComponentStatusDto, CommandError> {
+    crate::installer::update_component(&app, &state, &id)
+        .await
+        .map_err(|e| err("component_update", e))?;
+    Ok(component_dto(
+        &state,
+        state.dependencies.validate(&id).await,
+    ))
+}
+
+#[tauri::command]
+pub async fn update_all_components(
+    app: AppHandle,
+    state: Shared<'_>,
+) -> Result<Vec<ComponentStatusDto>, CommandError> {
+    let check = crate::installer::check_component_updates(&state, true)
+        .await
+        .map_err(|e| err("component_update", e))?;
+    let mut updated_ffmpeg = false;
+    for offer in check.offers {
+        if (offer.id == "ffmpeg" || offer.id == "ffprobe") && updated_ffmpeg {
+            continue;
+        }
+        crate::installer::update_component(&app, &state, &offer.id)
+            .await
+            .map_err(|e| err("component_update", e))?;
+        if offer.id == "ffmpeg" || offer.id == "ffprobe" {
+            updated_ffmpeg = true;
+        }
+    }
+    let statuses = state.dependencies.validate_all().await;
+    Ok(statuses
+        .into_iter()
+        .map(|s| component_dto(&state, s))
+        .collect())
+}
+
+#[tauri::command]
 pub fn hide_to_tray(app: AppHandle, state: Shared<'_>) -> Result<(), CommandError> {
     if let Some(window) = app.get_webview_window("main") {
         window.hide().map_err(|e| err("window", e))?;

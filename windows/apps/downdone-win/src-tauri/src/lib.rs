@@ -485,6 +485,9 @@ pub fn run() {
             commands::get_torrent_association_status,
             commands::register_torrent_association,
             commands::check_ytdlp_update,
+            commands::check_component_updates,
+            commands::update_component,
+            commands::update_all_components,
             commands::hide_to_tray,
             commands::quit_app,
             commands::update_tray_labels

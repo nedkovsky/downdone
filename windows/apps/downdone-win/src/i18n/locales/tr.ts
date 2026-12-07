@@ -302,4 +302,10 @@ export const tr: TranslationDict = {
   justNow: 'Az önce',
   showMore: 'Daha fazla göster',
   showLess: 'Daha az göster',
+  // Component manifest updates
+  checkComponentUpdates: 'Güncellemeleri kontrol et',
+  componentUpdatesAvailable: 'Kullanılabilir bileşen güncellemeleri: {count}',
+  updateAllComponents: 'Tümünü güncelle',
+  updateComponent: 'Güncelle',
+  allComponentsUpToDate: 'Tüm bileşenler güncel.',
 };

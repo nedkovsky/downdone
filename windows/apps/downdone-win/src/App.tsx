@@ -30,6 +30,7 @@ import type {
   CloudProvider,
   ComponentDownloadProgressDto,
   ComponentStatusDto,
+  ComponentUpdateOfferDto,
   DownloadJobDto,
   LanSnapshot,
 } from './types/ipc';
@@ -86,6 +87,9 @@ export default function App() {
     Record<string, ComponentDownloadProgressDto>
   >({});
   const [componentDownloading, setComponentDownloading] = useState(false);
+  const [componentUpdates, setComponentUpdates] = useState<ComponentUpdateOfferDto[]>([]);
+  const [checkingComponentUpdates, setCheckingComponentUpdates] = useState(false);
+  const [componentUpdatesStatus, setComponentUpdatesStatus] = useState<string | null>(null);
   const [noSleep, setNoSleep] = useState(false);
   const [history, setHistory] = useState<Route[]>([{ name: 'home' }]);
   const [toast, setToast] = useState('');
@@ -116,6 +120,57 @@ export default function App() {
     settingsLoaded,
     componentDownloading,
   );
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    const timer = window.setTimeout(() => {
+      void api
+        .checkComponentUpdates(false)
+        .then((res) => {
+          if (res.checked) {
+            setComponentUpdates(res.offers);
+          }
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [settingsLoaded]);
+
+  const checkComponentUpdates = async () => {
+    if (checkingComponentUpdates || componentDownloading) return;
+    setCheckingComponentUpdates(true);
+    setComponentUpdatesStatus(null);
+    try {
+      const res = await api.checkComponentUpdates(true);
+      setComponentUpdates(res.offers);
+      if (res.error) {
+        setComponentUpdatesStatus(res.error);
+      } else if (res.offers.length === 0) {
+        setComponentUpdatesStatus(t('allComponentsUpToDate'));
+      }
+    } catch (e) {
+      notify(e);
+    } finally {
+      setCheckingComponentUpdates(false);
+    }
+  };
+
+  const updateSingleComponent = async (id: string) => {
+    await downloadComponents(async () => {
+      await api.updateComponent(id);
+      setComponentUpdates((prev) =>
+        prev.filter((o) => o.id !== id && !((id === 'ffmpeg' || id === 'ffprobe') && (o.id === 'ffmpeg' || o.id === 'ffprobe'))),
+      );
+    });
+  };
+
+  const updateAllComponents = async () => {
+    await downloadComponents(async () => {
+      await api.updateAllComponents();
+      setComponentUpdates([]);
+      setComponentUpdatesStatus(t('allComponentsUpToDate'));
+    });
+  };
 
   const route = history[history.length - 1];
   const routeNameRef = useRef(route.name);
@@ -600,7 +655,7 @@ export default function App() {
   return (
     <div className="app">
       <HeaderBar
-        updateAvailable={!!updater.state.availableVersion}
+        updateAvailable={!!updater.state.availableVersion || componentUpdates.length > 0}
         title={title}
         showLogo={route.name === 'home'}
         canGoBack={history.length > 1}
@@ -718,6 +773,12 @@ export default function App() {
           components={components}
           componentProgress={componentProgress}
           componentDownloading={componentDownloading}
+          componentUpdates={componentUpdates}
+          checkingComponentUpdates={checkingComponentUpdates}
+          componentUpdatesStatus={componentUpdatesStatus}
+          onCheckComponentUpdates={checkComponentUpdates}
+          onUpdateComponent={updateSingleComponent}
+          onUpdateAllComponents={updateAllComponents}
           downloadComponents={downloadComponents}
           update={update}
           onSyncSettings={(s) => setSettings(normalizeSettings(s))}

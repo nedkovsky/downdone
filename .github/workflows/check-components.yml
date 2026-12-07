@@ -1,0 +1,59 @@
+name: Check Upstream Components
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: check-upstream-components
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check upstream releases and update manifest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/check-upstream-components.py --write --summary-file /tmp/components-summary.md
+          node scripts/sign-components-manifest.mjs validate Vendor/components-manifest.json
+      - name: Open or update pull request if manifest changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet Vendor/components-manifest.json; then
+            echo "No component updates found."
+            exit 0
+          fi
+          BRANCH="chore/update-components-manifest"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add Vendor/components-manifest.json
+          git commit -m "Update bundled components manifest"
+          git push -f origin "$BRANCH"
+          BODY="$(cat /tmp/components-summary.md)"
+          if gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
+            PR_NUM="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')"
+            gh pr edit "$PR_NUM" --body "$BODY"
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "Update components manifest" \
+              --body "$BODY"
+          fi

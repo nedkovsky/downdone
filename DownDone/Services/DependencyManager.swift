@@ -224,11 +224,18 @@ final class DependencyManager: @unchecked Sendable {
            DownloadedComponentStore.validFile(candidate.url, digest: candidate.digest) {
             result.append((candidate.url, .verifiedUpdate))
         }
-        if let downloaded = DownloadedComponentStore.shared.candidate(for: descriptor) {
+        let downloadedEntry = DownloadedComponentStore.shared.selection(for: descriptor)
+        let downloadedIsNewerThanBundled = downloadedEntry.map {
+            ComponentsManifestUpdater.compareVersions($0.selection.version, descriptor.pinnedVersion) == .orderedDescending
+        } ?? false
+        if downloadedIsNewerThanBundled, let downloaded = downloadedEntry?.url {
             result.append((downloaded, .downloaded))
         }
         if let bundled = bundledURL(for: id) {
             result.append((bundled, .bundled))
+        }
+        if !downloadedIsNewerThanBundled, let downloaded = downloadedEntry?.url {
+            result.append((downloaded, .downloaded))
         }
         for path in locator.systemCandidatePaths(executableName: descriptor.executableName) {
             result.append((URL(fileURLWithPath: path), .system))
@@ -350,9 +357,14 @@ final class DependencyManager: @unchecked Sendable {
             }
         }
 
-        if let downloaded = DownloadedComponentStore.shared.candidate(for: descriptor) {
-            switch await validateExecutable(downloaded, descriptor: descriptor, source: .downloaded, integrityVerified: true, additionalWarning: nil) {
-            case .success(let status): return ValidationOutcome(status: status, url: downloaded)
+        let downloadedEntry = DownloadedComponentStore.shared.selection(for: descriptor)
+        let downloadedIsNewerThanBundled = downloadedEntry.map {
+            ComponentsManifestUpdater.compareVersions($0.selection.version, descriptor.pinnedVersion) == .orderedDescending
+        } ?? false
+
+        if downloadedIsNewerThanBundled, let downloaded = downloadedEntry {
+            switch await validateExecutable(downloaded.url, descriptor: descriptor, source: .downloaded, integrityVerified: true, additionalWarning: nil) {
+            case .success(let status): return ValidationOutcome(status: status, url: downloaded.url)
             case .failure(let message): notes.append(message)
             }
         }
@@ -365,6 +377,13 @@ final class DependencyManager: @unchecked Sendable {
             case .failure(let message):
                 lastFailure = message
                 notes.append(L10n.f("Bundled: %@", message))
+            }
+        }
+
+        if !downloadedIsNewerThanBundled, let downloaded = downloadedEntry {
+            switch await validateExecutable(downloaded.url, descriptor: descriptor, source: .downloaded, integrityVerified: true, additionalWarning: nil) {
+            case .success(let status): return ValidationOutcome(status: status, url: downloaded.url)
+            case .failure(let message): notes.append(message)
             }
         }
 

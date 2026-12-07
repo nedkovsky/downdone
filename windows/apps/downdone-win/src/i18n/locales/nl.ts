@@ -302,4 +302,10 @@ export const nl: TranslationDict = {
   justNow: 'Zojuist',
   showMore: 'Meer weergeven',
   showLess: 'Minder weergeven',
+  // Component manifest updates
+  checkComponentUpdates: 'Controleren op updates',
+  componentUpdatesAvailable: 'Beschikbare componentupdates: {count}',
+  updateAllComponents: 'Alles bijwerken',
+  updateComponent: 'Bijwerken',
+  allComponentsUpToDate: 'Alle componenten zijn up-to-date.',
 };

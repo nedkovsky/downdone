@@ -1,7 +1,7 @@
 use crate::state::AppState;
 use downdone_core::dependencies::{
     first_semantic_version, inspect_pe_file, DownloadedComponentRecord, DownloadedComponentStore,
-    PeArch,
+    PeArch, UserPathStore,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+pub mod manifest;
 mod ytdlp_signature;
 
 const YTDLP_LATEST_RELEASE: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
@@ -26,6 +27,7 @@ struct ReleaseAsset {
     archive_components: &'static [&'static str],
     size_limit: u64,
     ytdlp_version: Option<String>,
+    expected_binary_sha256: Option<String>,
 }
 
 fn pinned_release(id: &str) -> Option<ReleaseAsset> {
@@ -64,6 +66,7 @@ fn pinned_release(id: &str) -> Option<ReleaseAsset> {
         archive_components,
         size_limit,
         ytdlp_version: None,
+        expected_binary_sha256: None,
     })
 }
 
@@ -245,11 +248,28 @@ async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(
             archive_components: &[],
             size_limit: COMPONENT_SIZE_LIMIT,
             ytdlp_version: Some(version),
+            expected_binary_sha256: None,
         }
     } else {
         pinned_release(id).ok_or("Unknown component")?
     };
-    let data = fetch(&client, &release.url, release.size_limit, Some((app, id))).await?;
+    install_asset(app, state, &client, id, release).await
+}
+
+async fn install_asset(
+    app: &AppHandle,
+    state: &AppState,
+    client: &reqwest::Client,
+    id: &str,
+    release: ReleaseAsset,
+) -> Result<(), String> {
+    let root = state
+        .dependencies
+        .components_dir
+        .as_ref()
+        .ok_or("Component directory unavailable")?;
+    let component_store = DownloadedComponentStore::new(root.clone());
+    let data = fetch(client, &release.url, release.size_limit, Some((app, id))).await?;
     progress(
         app,
         id,
@@ -344,6 +364,11 @@ async fn download_inner(app: &AppHandle, state: &AppState, id: &str) -> Result<(
             first_semantic_version(&text).unwrap_or_else(|| "unknown".into())
         };
         let hash = format!("{:x}", Sha256::digest(&bytes));
+        if let Some(expected_bin_sha) = release.expected_binary_sha256.as_deref() {
+            if desc.id == id && hash != expected_bin_sha {
+                return Err("Extracted component binary SHA-256 mismatch".into());
+            }
+        }
         installs.push((
             desc,
             path,
@@ -411,6 +436,187 @@ pub async fn check_ytdlp_latest_version() -> Result<String, String> {
     let client = client()?;
     let (version, _, _) = latest_ytdlp_release(&client).await?;
     Ok(version)
+}
+
+async fn fetch_verified_manifest(
+    client: &reqwest::Client,
+    minimum_revision: u64,
+) -> Result<manifest::ComponentsManifest, String> {
+    let (manifest_bytes, sig_bytes) = tokio::try_join!(
+        fetch(client, manifest::MANIFEST_URL, manifest::MAX_MANIFEST_BYTES, None),
+        fetch(client, manifest::SIGNATURE_URL, manifest::MAX_SIGNATURE_BYTES, None),
+    )?;
+    let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| "Invalid signature encoding")?;
+    manifest::verify_and_decode(
+        &manifest_bytes,
+        sig_text,
+        manifest::PUBLIC_KEY_B64,
+        minimum_revision,
+    )
+}
+
+fn manifest_archive_components(id: &str, has_member: bool) -> &'static [&'static str] {
+    if !has_member {
+        return &[];
+    }
+    match id {
+        "rclone" => &["rclone"],
+        "aria2" => &["aria2"],
+        "ffmpeg" | "ffprobe" => &["ffmpeg", "ffprobe"],
+        _ => &[],
+    }
+}
+
+pub async fn check_component_updates(
+    state: &AppState,
+    force: bool,
+) -> Result<manifest::ComponentUpdatesCheckDto, String> {
+    let mut check_state = manifest::ManifestCheckState::load(&state.app_support_dir);
+    let now = manifest::now_ms();
+    if !force && !check_state.is_due(now) {
+        return Ok(manifest::ComponentUpdatesCheckDto {
+            checked: false,
+            offers: Vec::new(),
+            error: None,
+        });
+    }
+
+    let client = client()?;
+    let min_rev = check_state.last_revision.max(1);
+    let (manifest_res, ytdlp_res) = tokio::join!(
+        fetch_verified_manifest(&client, min_rev),
+        latest_ytdlp_release(&client),
+    );
+
+    let verified_manifest = manifest_res.ok();
+    let official_ytdlp = ytdlp_res.ok().map(|(v, _, _)| v);
+
+    if let Some(m) = verified_manifest.as_ref() {
+        check_state.last_revision = check_state.last_revision.max(m.revision);
+    }
+    if verified_manifest.is_some() || official_ytdlp.is_some() {
+        check_state.last_checked_at_ms = now;
+        check_state.save(&state.app_support_dir);
+    } else {
+        return Ok(manifest::ComponentUpdatesCheckDto {
+            checked: true,
+            offers: Vec::new(),
+            error: Some("Could not check for component updates.".into()),
+        });
+    }
+
+    let statuses = state.dependencies.validate_all().await;
+    let mut offers: Vec<manifest::ComponentUpdateOfferDto> = Vec::new();
+
+    if let Some(platform) = verified_manifest
+        .as_ref()
+        .and_then(|m| m.platforms.get(manifest::PLATFORM_KEY))
+    {
+        for status in &statuses {
+            if state.user_paths.get(&status.id).is_some() {
+                continue;
+            }
+            let Some(entry) = platform.get(&status.id) else {
+                continue;
+            };
+            let current = status.version.as_deref().unwrap_or("");
+            if !current.is_empty() && manifest::is_newer_version(current, &entry.version) {
+                offers.push(manifest::ComponentUpdateOfferDto {
+                    id: status.id.clone(),
+                    current_version: status.version.clone(),
+                    available_version: entry.version.clone(),
+                    source: "manifest".into(),
+                });
+            }
+        }
+    }
+
+    if let Some(latest_ytdlp) = official_ytdlp {
+        if state.user_paths.get("yt-dlp").is_none() {
+            if let Some(status) = statuses.iter().find(|s| s.id == "yt-dlp") {
+                let installed = status.version.as_deref().unwrap_or("");
+                let existing_pos = offers.iter().position(|o| o.id == "yt-dlp");
+                let baseline = existing_pos
+                    .map(|idx| offers[idx].available_version.as_str())
+                    .unwrap_or(installed);
+                if !installed.is_empty() && manifest::is_newer_version(baseline, &latest_ytdlp) {
+                    let offer = manifest::ComponentUpdateOfferDto {
+                        id: "yt-dlp".into(),
+                        current_version: status.version.clone(),
+                        available_version: latest_ytdlp,
+                        source: "ytdlp_official".into(),
+                    };
+                    if let Some(idx) = existing_pos {
+                        offers[idx] = offer;
+                    } else {
+                        offers.push(offer);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(manifest::ComponentUpdatesCheckDto {
+        checked: true,
+        offers,
+        error: None,
+    })
+}
+
+pub async fn update_component(
+    app: &AppHandle,
+    state: &AppState,
+    id: &str,
+) -> Result<(), String> {
+    if !state.dependencies.component_ids().iter().any(|c| c == id) {
+        return Err("Unknown component".into());
+    }
+    if id == "yt-dlp" {
+        return download(app, state, "yt-dlp").await;
+    }
+
+    static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = UPDATE_LOCK.lock().await;
+
+    let result = async {
+        let client = client()?;
+        let mut check_state = manifest::ManifestCheckState::load(&state.app_support_dir);
+        let verified = fetch_verified_manifest(&client, check_state.last_revision.max(1)).await?;
+        check_state.last_revision = check_state.last_revision.max(verified.revision);
+        check_state.last_checked_at_ms = manifest::now_ms();
+        check_state.save(&state.app_support_dir);
+
+        let entry = verified
+            .platforms
+            .get(manifest::PLATFORM_KEY)
+            .and_then(|p| p.get(id))
+            .ok_or("Component not found in signed manifest")?;
+        manifest::validate_entry(entry)?;
+
+        let status = state.dependencies.validate(id).await;
+        if let Some(installed) = status.version.as_deref() {
+            if !installed.is_empty() && !manifest::is_newer_version(installed, &entry.version) {
+                return Ok(());
+            }
+        }
+
+        let archive_components = manifest_archive_components(id, entry.archive_member.is_some());
+        let release = ReleaseAsset {
+            url: Cow::Owned(entry.url.clone()),
+            sha256: Cow::Owned(entry.archive_sha256.clone()),
+            archive_components,
+            size_limit: entry.size_limit,
+            ytdlp_version: None,
+            expected_binary_sha256: entry.binary_sha256.clone(),
+        };
+        install_asset(app, state, &client, id, release).await
+    }
+    .await;
+
+    if let Err(e) = &result {
+        progress(app, id, "error", 0, None, Some(e.clone()));
+    }
+    result
 }
 
 fn is_ytdlp_release_tag(tag: &str) -> bool {

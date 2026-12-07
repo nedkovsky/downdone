@@ -23,6 +23,10 @@ final class DownloadedComponentStore: @unchecked Sendable {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == digest
     }
     func candidate(for descriptor: DependencyDescriptor) -> URL? {
+        selection(for: descriptor)?.url
+    }
+
+    func selection(for descriptor: DependencyDescriptor) -> (url: URL, selection: Selection)? {
         guard let dir = try? directory(for: descriptor.id) else { return nil }
         let active = dir.appendingPathComponent("active.json")
         guard let values = try? active.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
@@ -33,7 +37,7 @@ final class DownloadedComponentStore: @unchecked Sendable {
               selection.executableName == descriptor.executableName,
               selection.sha256.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil else { return nil }
         let file = dir.appendingPathComponent(selection.sha256, isDirectory: true).appendingPathComponent(selection.executableName)
-        return Self.validFile(file, digest: selection.sha256) ? file : nil
+        return Self.validFile(file, digest: selection.sha256) ? (file, selection) : nil
     }
 }
 
@@ -51,8 +55,8 @@ enum InstallError: LocalizedError {
 }
 
 @MainActor final class ComponentInstaller: ObservableObject {
-    static let downloadableIDs: [DependencyComponentID] = [.rclone, .ytDlp, .ffmpeg, .ffprobe, .quickJS]
-    static func isDownloadable(_ id: DependencyComponentID) -> Bool {
+    nonisolated static let downloadableIDs: [DependencyComponentID] = [.rclone, .ytDlp, .ffmpeg, .ffprobe, .quickJS]
+    nonisolated static func isDownloadable(_ id: DependencyComponentID) -> Bool {
         downloadableIDs.contains(id)
     }
 
@@ -94,11 +98,32 @@ enum InstallError: LocalizedError {
     }
 
     func install(_ id: DependencyComponentID) async {
-        guard progress[id]?.running != true else { return }
+        guard let descriptor = DependencyManager.shared.descriptor(for: id),
+              let release = release(id) else {
+            progress[id] = Progress(fraction: nil, message: InstallError.invalid.localizedDescription, running: false)
+            return
+        }
+        let limit = (id == .ffmpeg || id == .ffprobe ? 250 : 96) * 1_024 * 1_024
+        let entry = ComponentManifestEntry(
+            version: descriptor.pinnedVersion,
+            url: release.url,
+            archiveSha256: release.archiveHash,
+            binarySha256: descriptor.bundledSHA256,
+            archiveMember: release.member,
+            sizeLimit: limit
+        )
+        _ = await installManifestUpdate(id, entry: entry)
+    }
+
+    @discardableResult
+    func installManifestUpdate(_ id: DependencyComponentID, entry: ComponentManifestEntry) async -> Bool {
+        guard progress[id]?.running != true else { return false }
         progress[id] = Progress(fraction: nil, message: L10n.t("Downloading…"), running: true)
         do {
             guard id != .aria2 else { throw InstallError.aria2 }
-            guard let descriptor = DependencyManager.shared.descriptor(for: id), let release = release(id), let url = URL(string: release.url) else { throw InstallError.invalid }
+            try ComponentsManifestUpdater.validateEntry(entry)
+            guard let descriptor = DependencyManager.shared.descriptor(for: id),
+                  let url = URL(string: entry.url) else { throw InstallError.invalid }
             let directory = try DownloadedComponentStore.shared.directory(for: id)
             try SecureFiles.ensurePrivateDirectory(directory)
             let stage = directory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
@@ -111,8 +136,10 @@ enum InstallError: LocalizedError {
             let session = URLSession(configuration: .ephemeral, delegate: ComponentRedirectDelegate(), delegateQueue: nil)
             defer { session.invalidateAndCancel() }
             let (bytes, response) = try await session.bytes(from: url)
-            let limit = (id == .ffmpeg || id == .ffprobe ? 250 : 96) * 1_024 * 1_024
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200, let final = http.url, ComponentRedirectDelegate.allowed(final), response.expectedContentLength <= Int64(limit) else { throw InstallError.invalid }
+            let limit = min(entry.sizeLimit, ComponentsManifestUpdater.maxComponentSizeLimit)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let final = http.url, ComponentRedirectDelegate.allowed(final),
+                  response.expectedContentLength <= Int64(limit) else { throw InstallError.invalid }
             var buffer = Data(); var count = 0
             for try await byte in bytes {
                 count += 1
@@ -124,10 +151,10 @@ enum InstallError: LocalizedError {
                 }
             }
             try output.write(contentsOf: buffer); try output.close()
-            guard count > 0, DownloadedComponentStore.validFile(archive, digest: release.archiveHash) else { throw InstallError.integrity }
+            guard count > 0, DownloadedComponentStore.validFile(archive, digest: entry.archiveSha256) else { throw InstallError.integrity }
             progress[id] = Progress(fraction: nil, message: L10n.t("Verifying…"), running: true)
             let binary = stage.appendingPathComponent(descriptor.executableName)
-            if let member = release.member {
+            if let member = entry.archiveMember {
                 let listing = try await ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/zipinfo"), arguments: ["-1", archive.path], timeout: 15, environment: nil, onOutput: nil)
                 let entries = listing.stdoutText.split(whereSeparator: \.isNewline).map(String.init)
                 guard listing.exitCode == 0, entries.filter({ $0 == member }).count == 1,
@@ -138,19 +165,32 @@ enum InstallError: LocalizedError {
                 let extracted = try await ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/unzip"), arguments: ["-p", archive.path, member], timeout: 60, environment: nil, outputLimit: 250 * 1_024 * 1_024, onOutput: nil)
                 guard extracted.exitCode == 0, !extracted.timedOut else { throw InstallError.archive }
                 try extracted.stdout.write(to: binary)
-            } else { try FileManager.default.moveItem(at: archive, to: binary) }
-            guard DownloadedComponentStore.validFile(binary, digest: descriptor.bundledSHA256) else { throw InstallError.integrity }
+            } else {
+                try FileManager.default.moveItem(at: archive, to: binary)
+            }
+            let binaryHash: String
+            if let expectedBinaryHash = entry.binarySha256 {
+                guard DownloadedComponentStore.validFile(binary, digest: expectedBinaryHash) else { throw InstallError.integrity }
+                binaryHash = expectedBinaryHash
+            } else {
+                guard let computed = await DependencyManager.sha256Hex(ofFileAt: binary) else { throw InstallError.integrity }
+                binaryHash = computed
+            }
             guard MachOArchitecture.isCompatible(withHost: MachOArchitecture.architectures(ofFileAt: binary)) else { throw InstallError.executable }
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
             let probe = try await ProcessRunner.shared.run(executableURL: binary, arguments: descriptor.versionArguments, timeout: 15, environment: ["PATH": "/usr/bin:/bin", "HOME": stage.path], onOutput: nil)
-            guard probe.exitCode == 0, !probe.timedOut, probe.stdoutText.lowercased().contains(descriptor.versionOutputNeedle.lowercased()) else { throw InstallError.executable }
-            let destination = directory.appendingPathComponent(descriptor.bundledSHA256, isDirectory: true)
+            let probeText = probe.stdoutText + "\n" + probe.stderrText
+            guard probe.exitCode == 0, !probe.timedOut,
+                  descriptor.versionOutputNeedle.isEmpty || probeText.lowercased().contains(descriptor.versionOutputNeedle.lowercased()) else {
+                throw InstallError.executable
+            }
+            let destination = directory.appendingPathComponent(binaryHash, isDirectory: true)
             let existing = destination.appendingPathComponent(descriptor.executableName)
             let prepared = stage.appendingPathComponent("prepared", isDirectory: true)
             try FileManager.default.createDirectory(at: prepared, withIntermediateDirectories: false)
             try FileManager.default.moveItem(at: binary, to: prepared.appendingPathComponent(descriptor.executableName))
             if FileManager.default.fileExists(atPath: destination.path) {
-                guard DownloadedComponentStore.validFile(existing, digest: descriptor.bundledSHA256) else { throw InstallError.integrity }
+                guard DownloadedComponentStore.validFile(existing, digest: binaryHash) else { throw InstallError.integrity }
             } else {
                 try FileManager.default.moveItem(at: prepared, to: destination)
             }
@@ -162,10 +202,14 @@ enum InstallError: LocalizedError {
                     try SecureFiles.writePrivateAtomic(data, to: separate)
                 }
             }
-            let selection = DownloadedComponentStore.Selection(version: descriptor.pinnedVersion, sha256: descriptor.bundledSHA256, executableName: descriptor.executableName, installedAt: Date())
+            let selection = DownloadedComponentStore.Selection(version: entry.version, sha256: binaryHash, executableName: descriptor.executableName, installedAt: Date())
             try SecureFiles.writePrivateAtomic(try JSONEncoder().encode(selection), to: directory.appendingPathComponent("active.json"))
-            progress[id] = Progress(fraction: 1, message: L10n.t("Downloaded"), running: false)
-        } catch { progress[id] = Progress(fraction: nil, message: error.localizedDescription, running: false) }
+            progress[id] = Progress(fraction: 1, message: L10n.t("Updated"), running: false)
+            return true
+        } catch {
+            progress[id] = Progress(fraction: nil, message: error.localizedDescription, running: false)
+            return false
+        }
     }
     func removeDownloaded(_ id: DependencyComponentID) throws {
         guard let descriptor = DependencyManager.shared.descriptor(for: id), let candidate = DownloadedComponentStore.shared.candidate(for: descriptor) else { throw InstallError.invalid }

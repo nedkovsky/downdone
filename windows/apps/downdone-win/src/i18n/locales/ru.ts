@@ -302,4 +302,10 @@ export const ru: TranslationDict = {
   justNow: 'Только что',
   showMore: 'Показать полностью',
   showLess: 'Свернуть',
+  // Component manifest updates
+  checkComponentUpdates: 'Проверить обновления',
+  componentUpdatesAvailable: 'Доступно обновлений компонентов: {count}',
+  updateAllComponents: 'Обновить все',
+  updateComponent: 'Обновить',
+  allComponentsUpToDate: 'Все компоненты актуальны.',
 };

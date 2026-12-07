@@ -8,6 +8,7 @@ import type {
   CloudProvider,
   ComponentDownloadProgressDto,
   ComponentStatusDto,
+  ComponentUpdatesCheckDto,
   CreatedTorrentShareDto,
   DirectoryListingDto,
   DownloadEventDto,
@@ -202,6 +203,10 @@ export const api = {
   takePendingOpenTarget: () => invoke<PendingOpenTargetDto | null>('take_pending_open_target'),
 
   checkYtdlpUpdate: () => invoke<YtdlpUpdateInfoDto>('check_ytdlp_update'),
+  checkComponentUpdates: (force = false) =>
+    invoke<ComponentUpdatesCheckDto>('check_component_updates', { force }),
+  updateComponent: (id: string) => invoke<ComponentStatusDto>('update_component', { id }),
+  updateAllComponents: () => invoke<ComponentStatusDto[]>('update_all_components'),
 
   hideToTray: () => invoke<void>('hide_to_tray'),
   quitApp: () => invoke<void>('quit_app'),

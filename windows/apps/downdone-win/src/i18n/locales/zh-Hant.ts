@@ -302,4 +302,10 @@ export const zhHant: TranslationDict = {
   justNow: '剛剛',
   showMore: '展開',
   showLess: '收起',
+  // Component manifest updates
+  checkComponentUpdates: '檢查更新',
+  componentUpdatesAvailable: '可用元件更新：{count}',
+  updateAllComponents: '全部更新',
+  updateComponent: '更新',
+  allComponentsUpToDate: '所有元件均為最新版本。',
 };

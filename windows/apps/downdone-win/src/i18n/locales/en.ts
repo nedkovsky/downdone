@@ -300,6 +300,12 @@ export const en = {
   justNow: 'Just now',
   showMore: 'Show more',
   showLess: 'Show less',
+  // Component manifest updates
+  checkComponentUpdates: 'Check for updates',
+  componentUpdatesAvailable: 'Component updates available: {count}',
+  updateAllComponents: 'Update all',
+  updateComponent: 'Update',
+  allComponentsUpToDate: 'All components are up to date.',
 } as const;
 
 export type TranslationKey = keyof typeof en;

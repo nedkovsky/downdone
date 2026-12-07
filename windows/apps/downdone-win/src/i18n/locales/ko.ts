@@ -302,4 +302,10 @@ export const ko: TranslationDict = {
   justNow: '방금 전',
   showMore: '더 보기',
   showLess: '접기',
+  // Component manifest updates
+  checkComponentUpdates: '업데이트 확인',
+  componentUpdatesAvailable: '사용 가능한 구성 요소 업데이트: {count}',
+  updateAllComponents: '모두 업데이트',
+  updateComponent: '업데이트',
+  allComponentsUpToDate: '모든 구성 요소가 최신 상태입니다.',
 };

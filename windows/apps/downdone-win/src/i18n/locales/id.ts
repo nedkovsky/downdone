@@ -302,4 +302,10 @@ export const id: TranslationDict = {
   justNow: 'Baru saja',
   showMore: 'Tampilkan lebih banyak',
   showLess: 'Tampilkan lebih sedikit',
+  // Component manifest updates
+  checkComponentUpdates: 'Periksa pembaruan',
+  componentUpdatesAvailable: 'Pembaruan komponen tersedia: {count}',
+  updateAllComponents: 'Perbarui semua',
+  updateComponent: 'Perbarui',
+  allComponentsUpToDate: 'Semua komponen sudah terbaru.',
 };

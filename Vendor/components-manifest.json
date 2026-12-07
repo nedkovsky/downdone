@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "publishedAt": "2026-12-07T00:00:00Z",
+  "platforms": {
+    "macos-arm64": {
+      "rclone": {
+        "version": "1.76.0",
+        "url": "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-osx-arm64.zip",
+        "archiveSha256": "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7",
+        "binarySha256": "da7c43d491e41966f4af7f5f4ac34f7dac2c8866e3675393ef0316ebc57ccd42",
+        "archiveMember": "rclone-v1.76.0-osx-arm64/rclone",
+        "sizeLimit": 100663296
+      },
+      "yt-dlp": {
+        "version": "2026.11.23",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos",
+        "archiveSha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+        "binarySha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+        "archiveMember": null,
+        "sizeLimit": 100663296
+      },
+      "ffmpeg": {
+        "version": "8.0",
+        "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795261780_N-129157-g9ced9e345c/ffmpeg.zip",
+        "archiveSha256": "db5027ab3575f9bf74440033c3ba7b773caa49c4283c09fd724ef3842c74fc75",
+        "binarySha256": "ad34337a09dd6b7ab32b30251512795e7229bf1f32c8b0a96fef658d5531e6bf",
+        "archiveMember": "ffmpeg",
+        "sizeLimit": 262144000
+      },
+      "ffprobe": {
+        "version": "8.0",
+        "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795261780_N-129157-g9ced9e345c/ffprobe.zip",
+        "archiveSha256": "0369790df0499904599c52801cb19934c6c99119b6d8fdc6d2c55990e3ef1d21",
+        "binarySha256": "d79357b1aa188918b5466fcb5a08376d7343be09163d13987d712300f978027e",
+        "archiveMember": "ffprobe",
+        "sizeLimit": 262144000
+      },
+      "quickjs": {
+        "version": "0.18.0",
+        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-darwin-arm64",
+        "archiveSha256": "91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
+        "binarySha256": "91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
+        "archiveMember": null,
+        "sizeLimit": 100663296
+      }
+    },
+    "windows-x64": {
+      "rclone": {
+        "version": "1.76.0",
+        "url": "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-windows-amd64.zip",
+        "archiveSha256": "8b4fd2737ade4e70c057ef4a49deb7cffe94b0fb9d7587c189d149823f21a1dc",
+        "binarySha256": null,
+        "archiveMember": "rclone.exe",
+        "sizeLimit": 100663296
+      },
+      "aria2": {
+        "version": "1.37.0",
+        "url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
+        "archiveSha256": "67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288",
+        "binarySha256": null,
+        "archiveMember": "aria2c.exe",
+        "sizeLimit": 100663296
+      },
+      "yt-dlp": {
+        "version": "2026.11.23",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe",
+        "archiveSha256": "4bb558732a15f0bc79e54b180e74a5d5b6611dc33c4b39d36593488a67a29268",
+        "binarySha256": "4bb558732a15f0bc79e54b180e74a5d5b6611dc33c4b39d36593488a67a29268",
+        "archiveMember": null,
+        "sizeLimit": 100663296
+      },
+      "ffmpeg": {
+        "version": "9.1",
+        "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.zip",
+        "archiveSha256": "f9a83be8f97b8989a223a15e4af234accd0842bacf7c126af5a3aae759785e48",
+        "binarySha256": null,
+        "archiveMember": "ffmpeg.exe",
+        "sizeLimit": 283115520
+      },
+      "ffprobe": {
+        "version": "9.1",
+        "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.zip",
+        "archiveSha256": "f9a83be8f97b8989a223a15e4af234accd0842bacf7c126af5a3aae759785e48",
+        "binarySha256": null,
+        "archiveMember": "ffprobe.exe",
+        "sizeLimit": 283115520
+      },
+      "quickjs": {
+        "version": "0.18.0",
+        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe",
+        "archiveSha256": "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7",
+        "binarySha256": "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7",
+        "archiveMember": null,
+        "sizeLimit": 100663296
+      }
+    }
+  }
+}

@@ -302,4 +302,10 @@ export const ja: TranslationDict = {
   justNow: 'たった今',
   showMore: 'もっと見る',
   showLess: '折りたたむ',
+  // Component manifest updates
+  checkComponentUpdates: 'アップデートを確認',
+  componentUpdatesAvailable: '利用可能なコンポーネント更新: {count}',
+  updateAllComponents: 'すべて更新',
+  updateComponent: '更新',
+  allComponentsUpToDate: 'すべてのコンポーネントは最新です。',
 };

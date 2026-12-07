@@ -511,6 +511,19 @@ export interface YtdlpUpdateInfoDto {
   updateAvailable: boolean;
 }
 
+export interface ComponentUpdateOfferDto {
+  id: string;
+  currentVersion: string | null;
+  availableVersion: string;
+  source: string;
+}
+
+export interface ComponentUpdatesCheckDto {
+  checked: boolean;
+  offers: ComponentUpdateOfferDto[];
+  error: string | null;
+}
+
 export interface P2pResumeCheckpoint {
   sessionId: string;
   resumeTokenHex: string;

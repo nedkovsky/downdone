@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Автономная проверка DependencyManager, каталога компонентов и
@@ -268,6 +269,102 @@ struct VerifyComponents {
         } else {
             print("— dist/DownDone.app не найден: проверка переноса пропущена (соберите через scripts/build-dist.sh)")
         }
+
+        // 12. Подписанный манифест компонентов: Ed25519, защита от подмены и отката, выбор обновлений.
+        print("— Подписанный манифест компонентов (ComponentsManifestUpdater)")
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubB64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+        let manifestJSON = Data("""
+        {
+          "schemaVersion": 1,
+          "revision": 4,
+          "publishedAt": "2026-12-07T00:00:00Z",
+          "platforms": {
+            "macos-arm64": {
+              "rclone": {
+                "version": "1.77.0",
+                "url": "https://downloads.rclone.org/v1.77.0/rclone-v1.77.0-osx-arm64.zip",
+                "archiveSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "binarySha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "archiveMember": "rclone-v1.77.0-osx-arm64/rclone",
+                "sizeLimit": 100663296
+              },
+              "yt-dlp": {
+                "version": "2026.12.01",
+                "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.01/yt-dlp_macos",
+                "archiveSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "binarySha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "archiveMember": null,
+                "sizeLimit": 100663296
+              }
+            }
+          }
+        }
+        """.utf8)
+        var signedPayload = ComponentsManifestUpdater.domainPrefix
+        signedPayload.append(manifestJSON)
+        let signature = try! signingKey.signature(for: signedPayload)
+        let sigB64 = signature.base64EncodedString()
+
+        let verified = try? ComponentsManifestUpdater.verifyAndDecode(
+            manifestData: manifestJSON,
+            signatureBase64: sigB64,
+            publicKeyBase64: pubB64,
+            minimumRevision: 1
+        )
+        check(verified?.revision == 4, "подписанный манифест прошёл проверку Ed25519")
+
+        var tampered = manifestJSON
+        tampered[10] ^= 0x01
+        let tamperedRes = try? ComponentsManifestUpdater.verifyAndDecode(
+            manifestData: tampered,
+            signatureBase64: sigB64,
+            publicKeyBase64: pubB64,
+            minimumRevision: 1
+        )
+        check(tamperedRes == nil, "изменённый манифест отклонён по Ed25519")
+
+        let rollbackRes = try? ComponentsManifestUpdater.verifyAndDecode(
+            manifestData: manifestJSON,
+            signatureBase64: sigB64,
+            publicKeyBase64: pubB64,
+            minimumRevision: 5
+        )
+        check(rollbackRes == nil, "откат на более старую ревизию манифеста отклонён")
+
+        let descriptors = Dictionary(uniqueKeysWithValues: DependencyCatalog.bundled.map { ($0.id, $0) })
+        let mockStatuses = DependencyCatalog.bundled.map { desc in
+            ComponentStatus(
+                id: desc.id,
+                displayName: desc.displayName,
+                version: desc.pinnedVersion,
+                path: "/tmp/\(desc.executableName)",
+                architecture: "arm64",
+                source: .bundled,
+                isAvailable: true,
+                state: .ready,
+                integrityVerified: true,
+                message: nil
+            )
+        }
+        let offers = ComponentsManifestUpdater.availableUpdates(
+            manifest: verified,
+            officialYTDLPVersion: "2026.12.05",
+            statuses: mockStatuses,
+            descriptors: descriptors,
+            userOverriddenIDs: []
+        )
+        check(offers[.rclone]?.availableVersion == "1.77.0", "для rclone найдено обновление из подписанного манифеста")
+        check(offers[.ytDlp]?.availableVersion == "2026.12.05" && offers[.ytDlp]?.source == .ytdlpOfficial,
+              "для yt-dlp выбран более свежий официальный релиз поверх манифеста")
+        let skippedOffers = ComponentsManifestUpdater.availableUpdates(
+            manifest: verified,
+            officialYTDLPVersion: "2026.12.05",
+            statuses: mockStatuses,
+            descriptors: descriptors,
+            userOverriddenIDs: [.rclone, .ytDlp]
+        )
+        check(skippedOffers.isEmpty, "пользовательские пути не перезаписываются автообновлениями")
 
         print("----------------------------------------------------------------")
         if failures == 0 {

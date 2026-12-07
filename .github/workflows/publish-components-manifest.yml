@@ -1,0 +1,61 @@
+name: Publish Signed Components Manifest
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Vendor/components-manifest.json'
+      - 'scripts/sign-components-manifest.mjs'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-components-manifest
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Sign and verify components manifest
+        env:
+          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${SPARKLE_EDDSA_PRIVATE_KEY:?SPARKLE_EDDSA_PRIVATE_KEY secret is missing}"
+          mkdir -p dist-manifest
+          cp Vendor/components-manifest.json dist-manifest/components-manifest.json
+          printf '%s\n' "$SPARKLE_EDDSA_PRIVATE_KEY" | node scripts/sign-components-manifest.mjs sign \
+            dist-manifest/components-manifest.json \
+            dist-manifest/components-manifest.json.sig
+          node scripts/sign-components-manifest.mjs verify \
+            dist-manifest/components-manifest.json \
+            dist-manifest/components-manifest.json.sig
+      - name: Publish to rolling components-manifest release tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="components-manifest"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Signed Components Manifest" \
+              --notes "Automated signed manifest for independent DownDone component updates." \
+              --latest=false \
+              dist-manifest/components-manifest.json \
+              dist-manifest/components-manifest.json.sig
+          else
+            gh release upload "$TAG" --clobber \
+              dist-manifest/components-manifest.json \
+              dist-manifest/components-manifest.json.sig
+          fi

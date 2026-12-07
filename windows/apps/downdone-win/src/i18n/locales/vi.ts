@@ -302,4 +302,10 @@ export const vi: TranslationDict = {
   justNow: 'Vừa xong',
   showMore: 'Xem thêm',
   showLess: 'Thu gọn',
+  // Component manifest updates
+  checkComponentUpdates: 'Kiểm tra cập nhật',
+  componentUpdatesAvailable: 'Bản cập nhật thành phần khả dụng: {count}',
+  updateAllComponents: 'Cập nhật tất cả',
+  updateComponent: 'Cập nhật',
+  allComponentsUpToDate: 'Tất cả thành phần đều đã mới nhất.',
 };

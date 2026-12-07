@@ -302,4 +302,10 @@ export const uk: TranslationDict = {
   justNow: 'Щойно',
   showMore: 'Показати більше',
   showLess: 'Згорнути',
+  // Component manifest updates
+  checkComponentUpdates: 'Перевірити оновлення',
+  componentUpdatesAvailable: 'Доступно оновлень компонентів: {count}',
+  updateAllComponents: 'Оновити все',
+  updateComponent: 'Оновити',
+  allComponentsUpToDate: 'Усі компоненти актуальні.',
 };

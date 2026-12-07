@@ -16,6 +16,7 @@ import type {
   CloudProvider,
   ComponentDownloadProgressDto,
   ComponentStatusDto,
+  ComponentUpdateOfferDto,
   LanSnapshot,
   TorrentAssociationStatusDto,
   TorrentSettings,
@@ -55,6 +56,12 @@ export function SettingsView({
   components,
   componentProgress,
   componentDownloading,
+  componentUpdates,
+  checkingComponentUpdates,
+  componentUpdatesStatus,
+  onCheckComponentUpdates,
+  onUpdateComponent,
+  onUpdateAllComponents,
   downloadComponents,
   update,
   onSyncSettings,
@@ -73,6 +80,12 @@ export function SettingsView({
   components: ComponentStatusDto[];
   componentProgress: Record<string, ComponentDownloadProgressDto>;
   componentDownloading: boolean;
+  componentUpdates: ComponentUpdateOfferDto[];
+  checkingComponentUpdates: boolean;
+  componentUpdatesStatus: string | null;
+  onCheckComponentUpdates: () => Promise<void>;
+  onUpdateComponent: (id: string) => Promise<void>;
+  onUpdateAllComponents: () => Promise<void>;
   downloadComponents: (action: () => Promise<unknown>) => Promise<void>;
   update: (s: AppSettings) => Promise<void>;
   onSyncSettings: (s: AppSettings) => void;
@@ -353,15 +366,35 @@ export function SettingsView({
           <div className="settings-card-header">
             <h3 id="components-heading"><Package size={18} aria-hidden="true" />{text('Components', 'Компоненты')}</h3>
             <div className="settings-actions">
+              <button disabled={checkingComponentUpdates || componentDownloading} onClick={() => void onCheckComponentUpdates()}>
+                {checkingComponentUpdates ? t('checking') : t('checkComponentUpdates')}
+              </button>
               <button disabled={componentDownloading || components.length === 0 || components.every(isComponentUsable)} onClick={() => void downloadComponents(api.downloadMissingComponents)}>{text('Download missing', 'Скачать недостающие')}</button>
               <button onClick={() => run(api.validateAllComponents)}>{text('Check all', 'Проверить все')}</button>
             </div>
           </div>
           <p className="settings-help">{text('Components can be bundled, downloaded, or installed separately. A missing component does not disable other downloads.', 'Компоненты могут быть встроены, скачаны или установлены отдельно. Отсутствие компонента не мешает другим типам загрузок.')}</p>
-          {components.map((c) => (
+          {componentUpdates.length > 0 && (
+            <div className="settings-row settings-update-result" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <span className="badge accent">{t('componentUpdatesAvailable', { count: String(componentUpdates.length) })}</span>
+              <button type="button" className="primary" disabled={componentDownloading} onClick={() => void onUpdateAllComponents()}>
+                {t('updateAllComponents')}
+              </button>
+            </div>
+          )}
+          {componentUpdates.length === 0 && componentUpdatesStatus && (
+            <p className="settings-help">{componentUpdatesStatus}</p>
+          )}
+          {components.map((c) => {
+            const updateOffer = componentUpdates.find((o) => o.id === c.id);
+            return (
             <details className="settings-row settings-component" key={c.id}>
               <summary>
-                <span className="settings-component-name"><strong>{c.displayName}</strong><span className="muted">{c.version || '—'}</span></span>
+                <span className="settings-component-name">
+                  <strong>{c.displayName}</strong>
+                  <span className="muted">{c.version || '—'}</span>
+                  {updateOffer && <span className="badge accent">→ {updateOffer.availableVersion}</span>}
+                </span>
                 <span className="settings-actions">
                   <span className="badge">{c.source}</span>
                   <span className={`badge ${c.state === 'ready' ? 'success-text' : c.state === 'warning' ? 'warning-text' : 'error-text'}`}>{c.state}</span>
@@ -371,9 +404,14 @@ export function SettingsView({
               <p>{text('Architecture', 'Архитектура')}: {c.architecture || '—'} · {text('Integrity', 'Целостность')}: {c.integrity}</p>
               {c.message && <p>{c.message}</p>}
               <div className="settings-actions">
+                {updateOffer && (
+                  <button type="button" className="primary" disabled={componentDownloading} onClick={() => void onUpdateComponent(c.id)}>
+                    {t('updateComponent')} ({updateOffer.availableVersion})
+                  </button>
+                )}
                 {!isComponentUsable(c) && <button disabled={componentDownloading} onClick={() => void downloadComponents(() => api.downloadComponent(c.id))}>{text('Download', 'Скачать')}</button>}
                 {c.source === 'downloaded' && <button disabled={componentDownloading} onClick={() => run(() => api.removeDownloadedComponent(c.id))}>{text('Remove downloaded', 'Удалить скачанный')}</button>}
-                <button onClick={() => run(() => api.validateComponent(c.id))}>{text('Check again', 'Проверить снова')}</button>
+                <button onClick={() => run(api.validateComponent.bind(null, c.id))}>{text('Check again', 'Проверить снова')}</button>
                 <button onClick={() => run(async () => {
                   const p = await api.pickExecutable(parentDir(c.path));
                   if (p) await api.setCustomComponentPath(c.id, p);
@@ -388,7 +426,8 @@ export function SettingsView({
                 </> : <span className="badge green-badge">{t('ytdlpUpToDate', { version: ytdlpUpdateInfo.installedVersion || ytdlpUpdateInfo.latestVersion })}</span>}
               </div>}
             </details>
-          ))}
+            );
+          })}
           {components.filter((c) => componentProgress[c.id] && componentProgress[c.id].stage !== 'done').map((c) => {
             const progress = componentProgress[c.id];
             return <div className="component-progress" key={c.id} role="status">
