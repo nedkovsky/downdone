@@ -442,7 +442,7 @@ export default function App() {
             const dropped = payload.paths ?? [];
             if (dropped.length === 0) return;
             if (routeNameRef.current === 'share') {
-              setStagedSharePaths((prev) => [...new Set([...prev, ...dropped])]);
+              // ShareView routes the drop itself: onto a device tile sends, elsewhere stages.
               return;
             }
             const torrentFile = dropped.find(isTorrentFile);

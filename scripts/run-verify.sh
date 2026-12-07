@@ -226,6 +226,11 @@ run_tool verify-11lan \
     Tools/Verify11LAN.swift \
     "${ALL_CORE[@]}"
 
+# Слоты получателей в дроп-зоне «Поделиться»
+run_tool verify-dropslots \
+    Tools/VerifyDropSlots.swift \
+    DownDone/Models/DropRecipientSlots.swift
+
 # 24. Этап 11G:Torrent-файл (без сайта) — bencode encoder, TorrentCreator,
 #     round-trip метаданных, защита симлинков и локальная раздача через aria2c
 run_tool verify-11g \

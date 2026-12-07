@@ -17,6 +17,9 @@ struct ShareView: View {
 
     @State private var selectedItems: [SelectedShareEntry] = []
     @State private var isDropTargeted = false
+    @State private var recipientSlots = DropRecipientSlots()
+    @State private var hoveredRecipientID: String?
+    @State private var recipientFrames: [String: CGRect] = [:]
     @State private var localError: String?
     @State private var copiedSessionID: UUID?
     @State private var copiedMagnetSessionID: UUID?
@@ -157,13 +160,24 @@ struct ShareView: View {
         .padding(.horizontal, 4)
     }
 
+    private static let dropZoneSpace = "share-drop-zone"
+    private static let mobileRecipientID = "mobile"
+
+    /// Highlight the zone itself only while the pointer is over free space.
+    private var isZoneHighlighted: Bool { isDropTargeted && hoveredRecipientID == nil }
+
     private var dropZoneCard: some View {
-        Group {
+        VStack(spacing: 12) {
+            if !recipientSlots.isEmpty {
+                dropRecipientsRow
+            }
             if selectedItems.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "square.and.arrow.up.on.square")
-                        .font(.system(size: 27))
-                        .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
+                    if recipientSlots.isEmpty {
+                        Image(systemName: "square.and.arrow.up.on.square")
+                            .font(.system(size: 27))
+                            .foregroundStyle(isZoneHighlighted ? Color.accentColor : .secondary)
+                    }
                     Text(L10n.t("Drag files or folders here"))
                         .font(.headline)
                     Button {
@@ -174,22 +188,111 @@ struct ShareView: View {
                     .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
+                .padding(.vertical, recipientSlots.isEmpty ? 14 : 4)
             } else {
                 selectedFiles
             }
         }
         .padding(16)
-        .background(isDropTargeted ? Color.accentColor.opacity(0.10) : palette.card.opacity(0.56),
+        .background(isZoneHighlighted ? Color.accentColor.opacity(0.10) : palette.card.opacity(0.56),
                     in: RoundedRectangle(cornerRadius: BentoPalette.cardRadius))
         .overlay {
             RoundedRectangle(cornerRadius: BentoPalette.cardRadius)
-                .strokeBorder(isDropTargeted ? Color.accentColor : palette.line,
-                              style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1.5, dash: [5, 4]))
+                .strokeBorder(isZoneHighlighted ? Color.accentColor : palette.line,
+                              style: StrokeStyle(lineWidth: isZoneHighlighted ? 2 : 1.5, dash: [5, 4]))
                 .allowsHitTesting(false)
         }
         .contentShape(Rectangle())
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
+        .coordinateSpace(.named(Self.dropZoneSpace))
+        .onPreferenceChange(DropRecipientFramesKey.self) { recipientFrames = $0 }
+        .onDrop(of: [.fileURL], delegate: ShareDropZoneDelegate(
+            isTargeted: $isDropTargeted,
+            hoveredID: $hoveredRecipientID,
+            hitTest: dropRecipientID(at:),
+            onDrop: handleDrop(recipientID:providers:)
+        ))
+        .onChange(of: connectedRecipients, initial: true) { _, present in
+            withAnimation(.spring(duration: 0.35, bounce: 0.15)) {
+                recipientSlots.update(present: present, freezeDepartures: isDropTargeted)
+            }
+        }
+        .onChange(of: isDropTargeted) { _, targeted in
+            guard !targeted else { return }
+            hoveredRecipientID = nil
+            withAnimation(.spring(duration: 0.35, bounce: 0.15)) {
+                recipientSlots.update(present: connectedRecipients, freezeDepartures: false)
+            }
+        }
+    }
+
+    private var dropRecipientsRow: some View {
+        VStack(spacing: 8) {
+            CenteredWrapLayout(spacing: 10, rowSpacing: 10) {
+                ForEach(recipientSlots.slots) { slot in
+                    let canSend = !selectedItems.isEmpty && !slot.isGhost && !isRecipientBusy(slot.id)
+                    DropRecipientTile(
+                        info: slot.info,
+                        isHovered: isDropTargeted && hoveredRecipientID == slot.id && !slot.isGhost,
+                        isGhost: slot.isGhost,
+                        isBusy: isRecipientBusy(slot.id),
+                        palette: palette,
+                        onSend: canSend ? { _ = send(selectedItems.map(\.url), toRecipient: slot.id) } : nil
+                    )
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: DropRecipientFramesKey.self,
+                                value: [slot.id: geo.frame(in: .named(Self.dropZoneSpace))]
+                            )
+                        }
+                    }
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            Text(L10n.t("Drop on a device to send, or anywhere else to add to the list"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var connectedRecipients: [DropRecipientInfo] {
+        var recipients = lanShareManager.peers.map {
+            DropRecipientInfo(id: Self.recipientID(for: $0), name: $0.name, kind: .computer)
+        }
+        if let name = lanShareManager.mobile.peerName {
+            recipients.append(DropRecipientInfo(id: Self.mobileRecipientID, name: name, kind: .phone))
+        }
+        return recipients
+    }
+
+    private static func recipientID(for peer: LANPeer) -> String { "lan:" + peer.id }
+
+    private func isRecipientBusy(_ id: String) -> Bool {
+        id == Self.mobileRecipientID && lanShareManager.mobile.preparing
+    }
+
+    /// Live, idle recipient under the pointer; ghosts and busy devices fall through to the zone.
+    private func dropRecipientID(at point: CGPoint) -> String? {
+        guard let id = recipientFrames.first(where: { $0.value.contains(point) })?.key,
+              let slot = recipientSlots.slot(withID: id), !slot.isGhost, !isRecipientBusy(id)
+        else { return nil }
+        return id
+    }
+
+    @discardableResult
+    private func send(_ urls: [URL], toRecipient id: String) -> Bool {
+        guard !urls.isEmpty else { return false }
+        if id == Self.mobileRecipientID {
+            guard lanShareManager.mobile.peerName != nil, !lanShareManager.mobile.preparing else { return false }
+            lanShareManager.sendToMobile(urls)
+            return true
+        }
+        guard let peer = lanShareManager.peers.first(where: { Self.recipientID(for: $0) == id }) else { return false }
+        lanShareManager.send(urls, to: peer)
+        return true
     }
 
     private var selectedFiles: some View {
@@ -679,20 +782,19 @@ struct ShareView: View {
         addURLs(panel.urls)
     }
 
-    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        let fileProviders = providers.filter {
-            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+    /// Drop on a live recipient sends the dropped items to it; anywhere else adds them to the list.
+    private func handleDrop(recipientID: String?, providers: [NSItemProvider]) {
+        let collector = DroppedFileURLCollector(expected: providers.count) { urls in
+            guard !urls.isEmpty else { return }
+            if let recipientID, send(urls, toRecipient: recipientID) { return }
+            addURLs(urls)
         }
-        guard !fileProviders.isEmpty else { return false }
-        for provider in fileProviders {
+        for (index, provider) in providers.enumerated() {
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url, url.isFileURL else { return }
-                Task { @MainActor in
-                    addURLs([url])
-                }
+                let fileURL = url?.isFileURL == true ? url : nil
+                Task { @MainActor in collector.add(fileURL, at: index) }
             }
         }
-        return true
     }
 
     private func addURLs(_ urls: [URL]) {
@@ -808,6 +910,191 @@ struct ShareView: View {
                 copiedMagnetSessionID = nil
             }
         }
+    }
+}
+
+// MARK: - Drop zone recipients
+
+private struct DropRecipientFramesKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// Tracks the pointer over the whole drop zone and resolves the single recipient under it.
+private struct ShareDropZoneDelegate: DropDelegate {
+    @Binding var isTargeted: Bool
+    @Binding var hoveredID: String?
+    let hitTest: (CGPoint) -> String?
+    let onDrop: (_ recipientID: String?, _ providers: [NSItemProvider]) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.fileURL])
+    }
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = true
+        updateHover(info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        updateHover(info)
+        return DropProposal(operation: .copy)
+    }
+
+    func dropExited(info: DropInfo) {
+        hoveredID = nil
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let target = hitTest(info.location)
+        // Send only to the recipient the user saw highlighted; a tile that slid under a
+        // motionless pointer at the last moment falls back to adding to the list.
+        let recipient = target != nil && target == hoveredID ? target : nil
+        let providers = info.itemProviders(for: [.fileURL])
+        hoveredID = nil
+        isTargeted = false
+        guard !providers.isEmpty else { return false }
+        onDrop(recipient, providers)
+        return true
+    }
+
+    private func updateHover(_ info: DropInfo) {
+        let id = hitTest(info.location)
+        if hoveredID != id { hoveredID = id }
+    }
+}
+
+/// Collects asynchronously loaded file URLs and delivers them once, in drop order.
+@MainActor
+private final class DroppedFileURLCollector {
+    private var urls: [URL?]
+    private var remaining: Int
+    private let completion: @MainActor ([URL]) -> Void
+
+    init(expected: Int, completion: @escaping @MainActor ([URL]) -> Void) {
+        urls = Array(repeating: nil, count: expected)
+        remaining = expected
+        self.completion = completion
+        if expected == 0 { completion([]) }
+    }
+
+    func add(_ url: URL?, at index: Int) {
+        guard remaining > 0, urls.indices.contains(index) else { return }
+        urls[index] = url
+        remaining -= 1
+        if remaining == 0 { completion(urls.compactMap { $0 }) }
+    }
+}
+
+/// Lays out fixed-size tiles in centered rows, wrapping when the width runs out.
+private struct CenteredWrapLayout: Layout {
+    var spacing: CGFloat
+    var rowSpacing: CGFloat
+
+    private func rows(for subviews: Subviews, maxWidth: CGFloat) -> [[(index: Int, size: CGSize)]] {
+        var rows: [[(index: Int, size: CGSize)]] = [[]]
+        var rowWidth: CGFloat = 0
+        for (index, subview) in subviews.enumerated() {
+            let size = subview.sizeThatFits(.unspecified)
+            let needed = rows[rows.count - 1].isEmpty ? size.width : rowWidth + spacing + size.width
+            if needed > maxWidth, !rows[rows.count - 1].isEmpty {
+                rows.append([(index, size)])
+                rowWidth = size.width
+            } else {
+                rows[rows.count - 1].append((index, size))
+                rowWidth = needed
+            }
+        }
+        return rows
+    }
+
+    private func width(of row: [(index: Int, size: CGSize)]) -> CGFloat {
+        row.reduce(0) { $0 + $1.size.width } + spacing * CGFloat(max(0, row.count - 1))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = rows(for: subviews, maxWidth: proposal.width ?? .infinity)
+        let height = rows.reduce(0) { $0 + ($1.map(\.size.height).max() ?? 0) }
+            + rowSpacing * CGFloat(max(0, rows.count - 1))
+        let widest = rows.map(width(of:)).max() ?? 0
+        return CGSize(width: proposal.width ?? widest, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in rows(for: subviews, maxWidth: bounds.width) {
+            var x = bounds.minX + max(0, (bounds.width - width(of: row)) / 2)
+            let rowHeight = row.map(\.size.height).max() ?? 0
+            for item in row {
+                subviews[item.index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(item.size))
+                x += item.size.width + spacing
+            }
+            y += rowHeight + rowSpacing
+        }
+    }
+}
+
+/// AirDrop-style recipient: a round device icon with its name.
+private struct DropRecipientTile: View {
+    let info: DropRecipientInfo
+    let isHovered: Bool
+    let isGhost: Bool
+    let isBusy: Bool
+    let palette: BentoPalette
+    /// Present when clicking sends the current list to this recipient.
+    let onSend: (() -> Void)?
+
+    var body: some View {
+        Group {
+            if let onSend {
+                Button(action: onSend) { content }
+                    .buttonStyle(.plain)
+                    .help(L10n.f("Send to %@", info.name))
+            } else {
+                content
+                    .help(isGhost ? L10n.t("Unavailable") : info.name)
+            }
+        }
+        .opacity(isGhost ? 0.35 : 1)
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(info.name)
+        .accessibilityValue(isGhost ? L10n.t("Unavailable") : "")
+        .accessibilityAddTraits(onSend != nil ? .isButton : [])
+    }
+
+    private var content: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                Circle()
+                    .fill(isHovered ? Color.accentColor : palette.soft)
+                Image(systemName: info.kind == .phone ? "iphone" : "desktopcomputer")
+                    .font(.system(size: 22))
+                    .foregroundStyle(isHovered ? Color.white : Color.secondary)
+                    .opacity(isBusy ? 0.3 : 1)
+                if isBusy {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(width: 52, height: 52)
+            .overlay {
+                Circle()
+                    .strokeBorder(Color.accentColor.opacity(isHovered ? 0.35 : 0), lineWidth: 4)
+                    .padding(-5)
+            }
+            .scaleEffect(isHovered ? 1.08 : 1)
+            Text(info.name)
+                .font(.caption.weight(isHovered ? .semibold : .regular))
+                .foregroundStyle(isHovered ? Color.accentColor : Color.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .frame(width: 84)
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
     }
 }
 

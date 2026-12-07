@@ -146207,6 +146207,112 @@
           }
         }
       }
+    },
+    "Drop on a device to send, or anywhere else to add to the list": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drop on a device to send, or anywhere else to add to the list"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перетащите на устройство, чтобы отправить, или на свободное место, чтобы добавить в список"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖到设备上即可发送，或拖到空白处添加到列表"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖到裝置上即可傳送，或拖到空白處加入清單"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suelta sobre un dispositivo para enviar, o en cualquier otro lugar para añadir a la lista"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auf ein Gerät ziehen zum Senden oder daneben, um zur Liste hinzuzufügen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Déposez sur un appareil pour envoyer, ou ailleurs pour ajouter à la liste"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デバイスにドロップして送信、または他の場所にドロップしてリストに追加"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기기에 놓아 바로 보내거나 빈 공간에 놓아 목록에 추가"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Solte em um dispositivo para enviar ou em qualquer outro lugar para adicionar à lista"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rilascia su un dispositivo per inviare, o altrove per aggiungere all’elenco"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Göndermek için bir aygıtın üzerine, listeye eklemek için başka bir yere bırakın"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upuść na urządzenie, aby wysłać, lub w inne miejsce, aby dodać do listy"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перетягніть на пристрій, щоб надіслати, або на вільне місце, щоб додати до списку"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sleep naar een apparaat om te versturen, of ergens anders om aan de lijst toe te voegen"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lepaskan pada perangkat untuk mengirim, atau di tempat lain untuk menambahkan ke daftar"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thả vào thiết bị để gửi, hoặc thả vào chỗ trống để thêm vào danh sách"
+          }
+        }
+      }
     }
   }
 }

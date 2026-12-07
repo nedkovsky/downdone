@@ -1,12 +1,54 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { Check, Copy, File, FileDown, Folder, Link, Monitor, QrCode, Shield, Smartphone, StickyNote, Upload, Wifi, X } from 'lucide-react';
 import { api } from '../api/tauri';
 import { usePhonePairingCode } from '../components/PhonePairingCode';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatSpeed } from '../utils/format';
+import { updateDropRecipientSlots } from '../utils/dropRecipientSlots';
+import type { DropRecipientInfo, DropRecipientSlot } from '../utils/dropRecipientSlots';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
 import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpSettings, LanMobileSnapshot, LanNote, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
+
+const MOBILE_RECIPIENT_ID = 'mobile';
+const lanRecipientId = (peerId: string) => `lan:${peerId}`;
+
+/** Recipient id of the live, idle device tile under a native drag position (physical px). */
+function dropRecipientAt(position: { x: number; y: number }): string | null {
+  const scale = window.devicePixelRatio || 1;
+  const element = document.elementFromPoint(position.x / scale, position.y / scale);
+  return element?.closest<HTMLElement>('[data-drop-recipient]')?.dataset.dropRecipient ?? null;
+}
+
+/** Slides tiles to their new places when neighbours appear or disappear (FLIP). */
+function useSmoothReflow(container: React.RefObject<HTMLElement | null>, layoutKey: string) {
+  const previous = useRef(new Map<string, DOMRect>());
+  useLayoutEffect(() => {
+    const root = container.current;
+    const next = new Map<string, DOMRect>();
+    if (!root) {
+      previous.current = next;
+      return;
+    }
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    root.querySelectorAll<HTMLElement>('[data-recipient-slot]').forEach((element) => {
+      const key = element.dataset.recipientSlot!;
+      const rect = element.getBoundingClientRect();
+      next.set(key, rect);
+      const before = previous.current.get(key);
+      if (!before || reduceMotion || typeof element.animate !== 'function') return;
+      const dx = before.left - rect.left;
+      const dy = before.top - rect.top;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+      element.animate(
+        [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }],
+        { duration: 320, easing: 'cubic-bezier(.2, .8, .2, 1)' },
+      );
+    });
+    previous.current = next;
+  }, [container, layoutKey]);
+}
 
 function pathParts(path: string) {
   const trimmed = path.replace(/[\\/]+$/, '');
@@ -129,14 +171,110 @@ export function ShareView({
     }
   });
 
-  const sendToPhone = () => run(async () => {
+  const sendToPhonePaths = (paths: string[]) => run(async () => {
     setMobileAction('send');
     try {
-      await api.lanMobileSend(stagedPaths);
+      await api.lanMobileSend(paths);
     } finally {
       setMobileAction(null);
     }
   });
+
+  const sendToPhone = () => sendToPhonePaths(stagedPaths);
+
+  const connectedRecipients = useMemo<DropRecipientInfo[]>(() => {
+    const items: DropRecipientInfo[] = (lan?.peers ?? []).map((peer) => ({
+      id: lanRecipientId(peer.id),
+      name: peer.name,
+      kind: 'computer',
+    }));
+    if (mobile?.peerName) {
+      items.push({ id: MOBILE_RECIPIENT_ID, name: mobile.peerName, kind: 'phone' });
+    }
+    return items;
+  }, [lan?.peers, mobile?.peerName]);
+
+  const [recipientSlots, setRecipientSlots] = useState<DropRecipientSlot[]>([]);
+  const [hoveredRecipientId, setHoveredRecipientId] = useState<string | null>(null);
+  const hoveredRecipientRef = useRef<string | null>(null);
+  const recipientsListRef = useRef<HTMLUListElement>(null);
+
+  useEffect(() => {
+    setRecipientSlots((prev) => updateDropRecipientSlots(prev, connectedRecipients, isDragOver));
+  }, [connectedRecipients, isDragOver]);
+
+  useEffect(() => {
+    if (!isDragOver) {
+      hoveredRecipientRef.current = null;
+      setHoveredRecipientId(null);
+    }
+  }, [isDragOver]);
+
+  const layoutKey = recipientSlots.map((slot) => `${slot.isGhost ? '~' : ''}${slot.info.id}`).join('|');
+  useSmoothReflow(recipientsListRef, layoutKey);
+
+  const isRecipientBusy = (id: string) => id === MOBILE_RECIPIENT_ID && mobileAction !== null;
+
+  const sendPathsToRecipient = (id: string, paths: string[]): boolean => {
+    if (!paths.length) return false;
+    if (id === MOBILE_RECIPIENT_ID) {
+      if (!mobile?.peerName || mobileAction !== null) return false;
+      sendToPhonePaths(paths);
+      return true;
+    }
+    const peer = lan?.peers.find((item) => lanRecipientId(item.id) === id);
+    if (!peer) return false;
+    run(() => api.lanSendPaths(peer.id, paths));
+    return true;
+  };
+
+  const sendPathsRef = useRef(sendPathsToRecipient);
+  sendPathsRef.current = sendPathsToRecipient;
+  const onChangeStagedRef = useRef(onChangeStagedPaths);
+  onChangeStagedRef.current = onChangeStagedPaths;
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const setHovered = (next: string | null) => {
+      if (hoveredRecipientRef.current !== next) {
+        hoveredRecipientRef.current = next;
+        setHoveredRecipientId(next);
+      }
+    };
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const payload = event.payload;
+          if (payload.type === 'enter' || payload.type === 'over') {
+            setHovered(dropRecipientAt(payload.position));
+          } else if (payload.type === 'leave') {
+            setHovered(null);
+          } else if (payload.type === 'drop') {
+            const target = dropRecipientAt(payload.position);
+            const highlighted = hoveredRecipientRef.current;
+            setHovered(null);
+            const dropped = payload.paths ?? [];
+            if (!dropped.length) return;
+            if (target && target === highlighted && sendPathsRef.current(target, dropped)) {
+              return;
+            }
+            onChangeStagedRef.current((prev) => [...new Set([...prev, ...dropped])]);
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // ignore outside Tauri webview (e.g. vite dev in browser)
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const copyText = async (key: string, value: string) => {
     try {
@@ -234,10 +372,71 @@ export function ShareView({
     (p2pSender && p2pSender.status !== 'idle') || (p2pReceiver && p2pReceiver.status !== 'idle');
   const hasConnectedLanDevices = (lan?.peers.some((peer) => peer.supportsNotes) ?? false) || Boolean(mobile?.peerName);
 
+  const isZoneHighlighted = isDragOver && hoveredRecipientId === null;
+
   return (
     <main className={phoneRequestPending ? 'page share-page share-request-pending' : 'page share-page'}>
       <div className="share-main-column">
-      <section className={isDragOver ? 'share-drop-zone is-targeted' : 'share-drop-zone'} aria-label={t('shareSelectedFiles')}>
+      <section className={isZoneHighlighted ? 'share-drop-zone is-targeted' : 'share-drop-zone'} aria-label={t('shareSelectedFiles')}>
+        {recipientSlots.length > 0 && (
+          <div className="share-drop-recipients-block">
+            <ul className="share-drop-recipients" ref={recipientsListRef} aria-label={t('nearbyDevices')}>
+              {recipientSlots.map((slot) => {
+                const busy = isRecipientBusy(slot.info.id);
+                const live = !slot.isGhost && !busy;
+                const hovered = isDragOver && hoveredRecipientId === slot.info.id && live;
+                const canClickSend = stagedPaths.length > 0 && live;
+                const Icon = slot.info.kind === 'phone' ? Smartphone : Monitor;
+                const tileClasses = [
+                  'share-drop-recipient',
+                  hovered ? 'is-hovered' : '',
+                  slot.isGhost ? 'is-ghost' : '',
+                  busy ? 'is-busy' : '',
+                ].filter(Boolean).join(' ');
+                const title = slot.isGhost
+                  ? t('unavailable')
+                  : canClickSend
+                    ? t('sendToDevice', { name: slot.info.name })
+                    : slot.info.name;
+                const avatar = (
+                  <>
+                    <span className="share-drop-recipient-avatar">
+                      <Icon size={22} aria-hidden="true" />
+                      {busy && <span className="share-drop-recipient-spinner" aria-hidden="true" />}
+                    </span>
+                    <span className="share-drop-recipient-name">{slot.info.name}</span>
+                  </>
+                );
+                return (
+                  <li key={slot.info.id} data-recipient-slot={slot.info.id}>
+                    {canClickSend ? (
+                      <button
+                        type="button"
+                        className={tileClasses}
+                        title={title}
+                        aria-label={title}
+                        data-drop-recipient={live ? slot.info.id : undefined}
+                        onClick={() => void sendPathsToRecipient(slot.info.id, stagedPaths)}
+                      >
+                        {avatar}
+                      </button>
+                    ) : (
+                      <div
+                        className={tileClasses}
+                        title={title}
+                        aria-label={slot.isGhost ? `${slot.info.name} — ${t('unavailable')}` : slot.info.name}
+                        data-drop-recipient={live ? slot.info.id : undefined}
+                      >
+                        {avatar}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+            <p className="share-drop-hint">{t('dropOnDeviceOrStageHint')}</p>
+          </div>
+        )}
         {stagedPaths.length ? (
           <>
             <div className="share-section-heading">
@@ -276,7 +475,7 @@ export function ShareView({
           </>
         ) : (
           <div className="share-empty-selection">
-            <Upload size={26} aria-hidden="true" />
+            {recipientSlots.length === 0 && <Upload size={26} aria-hidden="true" />}
             <h2>{t('dropFilesHere')}</h2>
             <div className="share-row-actions">
               <button type="button" onClick={addFiles}>{t('addFiles')}</button>
