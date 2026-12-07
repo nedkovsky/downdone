@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Network
 
 struct RcloneProgressSnapshot: Sendable, Equatable {
     let bytes: Int64
@@ -122,6 +123,123 @@ final class LatestSnapshotBox: @unchecked Sendable {
     }
 }
 
+final class NetworkConnectivityMonitor: @unchecked Sendable {
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "com.denbych.DownDone.networkMonitor")
+    private let lock = NSLock()
+    private var isStarted = false
+    private var isStopped = false
+    private var hasReceivedInitialPath = false
+    private var currentSatisfied = true
+    private var sawUnsatisfied = false
+    private var lastRestoredAt: Date?
+    private var onRestored: (@MainActor @Sendable () -> Void)?
+    private var onLost: (@MainActor @Sendable () -> Void)?
+
+    var isSatisfied: Bool {
+        lock.withLock { currentSatisfied }
+    }
+
+    func wasRestored(since date: Date?) -> Bool {
+        guard let date else { return false }
+        return lock.withLock {
+            guard let lastRestoredAt else { return false }
+            return lastRestoredAt >= date
+        }
+    }
+
+    func start(
+        onRestored: @escaping @MainActor @Sendable () -> Void,
+        onLost: @escaping @MainActor @Sendable () -> Void
+    ) {
+        lock.lock()
+        guard !isStarted, !isStopped else {
+            lock.unlock()
+            return
+        }
+        isStarted = true
+        self.onRestored = onRestored
+        self.onLost = onLost
+        lock.unlock()
+
+        monitor.pathUpdateHandler = { [weak self] path in
+            self?.handlePathUpdate(status: path.status)
+        }
+        monitor.start(queue: queue)
+    }
+
+    func stop() {
+        lock.lock()
+        guard !isStopped else {
+            lock.unlock()
+            return
+        }
+        isStopped = true
+        onRestored = nil
+        onLost = nil
+        lock.unlock()
+        monitor.pathUpdateHandler = nil
+        monitor.cancel()
+    }
+
+    private func handlePathUpdate(status: NWPath.Status) {
+        let satisfiedNow = (status == .satisfied)
+        enum Event {
+            case restored(@MainActor @Sendable () -> Void)
+            case lost(@MainActor @Sendable () -> Void)
+            case none
+        }
+
+        let event: Event = lock.withLock {
+            guard !isStopped else { return .none }
+            if !hasReceivedInitialPath {
+                hasReceivedInitialPath = true
+                currentSatisfied = satisfiedNow
+                if !satisfiedNow {
+                    sawUnsatisfied = true
+                }
+                return .none
+            }
+
+            let wasSatisfied = currentSatisfied
+            currentSatisfied = satisfiedNow
+            if !satisfiedNow {
+                sawUnsatisfied = true
+                if wasSatisfied, let onLost {
+                    return .lost(onLost)
+                }
+                return .none
+            }
+
+            if sawUnsatisfied || !wasSatisfied {
+                sawUnsatisfied = false
+                lastRestoredAt = Date()
+                if let onRestored {
+                    return .restored(onRestored)
+                }
+            }
+            return .none
+        }
+
+        switch event {
+        case .restored(let handler):
+            Task { @MainActor in
+                handler()
+            }
+        case .lost(let handler):
+            Task { @MainActor in
+                handler()
+            }
+        case .none:
+            break
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 /// Результат поиска существующей торрент-сессии в выбранной папке назначения.
 enum TorrentExistingSessionMatch: Equatable, Sendable {
     case matchingJob(DownloadJob)
@@ -144,6 +262,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private static let preventSleepDefaultsKey = "DownDone.preventSleepDuringDownloads"
+    static let maxNetworkAutoRetries = 3
 
     let maxConcurrentDownloads: Int
     @Published private(set) var maxConcurrentTorrentDownloads: Int
@@ -151,12 +270,18 @@ final class DownloadManager: ObservableObject {
     private let torrentStore: TorrentSessionStore
     private let engines: [DownloadEngineKind: any DownloadEngine]
     private let sleepPreventer = SleepPreventer()
+    private let networkMonitor = NetworkConnectivityMonitor()
+    private let networkRetryDebounceSeconds: TimeInterval
     private var runningTasks: [UUID: Task<Void, Never>] = [:]
     private var lanCancellations: [UUID: @MainActor () async -> Void] = [:]
     private var cancellationRequested: Set<UUID> = []
     private var resumedFromPauseJobIDs: Set<UUID> = []
+    private(set) var pendingNetworkRetryJobIDs: Set<UUID> = []
+    private(set) var networkAutoRetryCounts: [UUID: Int] = [:]
+    private var networkRetryDebounceTask: Task<Void, Never>?
     private var lastHistorySave: Date = .distantPast
     private var speedSamples: [UUID: SpeedSample] = [:]
+    private var isShuttingDown = false
 
     private struct SpeedSample {
         let date: Date
@@ -181,11 +306,13 @@ final class DownloadManager: ObservableObject {
         torrentStore: TorrentSessionStore = TorrentSessionStore(),
         maxConcurrentTorrentDownloads: Int? = nil,
         leaseAwareServiceProvider: LeaseAwareServiceProvider? = nil,
+        networkRetryDebounceSeconds: TimeInterval = 2.0,
         serviceProvider: @escaping ServiceProvider
     ) {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.historyStore = historyStore
         self.torrentStore = torrentStore
+        self.networkRetryDebounceSeconds = max(0, networkRetryDebounceSeconds)
         self.preventSleepDuringDownloads = (UserDefaults.standard.object(forKey: Self.preventSleepDefaultsKey) as? Bool) ?? true
         self.maxConcurrentTorrentDownloads = TorrentSettings.clampConcurrency(
             maxConcurrentTorrentDownloads ?? TorrentSettings.load().maxConcurrentDownloads
@@ -217,7 +344,49 @@ final class DownloadManager: ObservableObject {
             engines[.ytdlp] = ytdlpEngine
         }
         self.engines = engines
-        self.jobs = historyStore.load()
+
+        let loadedEntries = historyStore.loadWithLaunchStatus()
+        var initialJobs: [DownloadJob] = []
+        var promotedAnyUnfinished = false
+        initialJobs.reserveCapacity(loadedEntries.count)
+        for entry in loadedEntries {
+            var job = entry.job
+            if entry.wasUnfinishedAtLaunch,
+               Self.isRecoverableAtLaunch(job, torrentStore: torrentStore, engines: engines) {
+                job.status = .paused
+                job.completedAt = nil
+                job.errorMessage = nil
+                job.stage = nil
+                job.speed = nil
+                job.eta = nil
+                job.uploadSpeed = nil
+                job.peerCount = nil
+                job.seederCount = nil
+                job.uploadedBytes = nil
+                job.seedRatio = nil
+                job.torrentPrivacy = nil
+                job.p2pRoute = nil
+                promotedAnyUnfinished = true
+            }
+            initialJobs.append(job)
+        }
+        self.jobs = initialJobs
+        if promotedAnyUnfinished {
+            persistHistory(force: true)
+        }
+
+        networkMonitor.start(
+            onRestored: { [weak self] in
+                self?.handleNetworkRestored()
+            },
+            onLost: { [weak self] in
+                self?.handleNetworkLost()
+            }
+        )
+    }
+
+    deinit {
+        networkMonitor.stop()
     }
 
     // MARK: - Derived state
@@ -367,7 +536,10 @@ final class DownloadManager: ObservableObject {
             return false
         }
         if job.metadata["browserDownload"] == "true" {
-            return false
+            guard job.metadata["browserStaticDirectURL"] == "true",
+                  job.metadata["acceptRanges"] != "false" else {
+                return false
+            }
         }
         switch job.engineID {
         case .ytdlp:
@@ -385,6 +557,8 @@ final class DownloadManager: ObservableObject {
             return true
         case .aria2, .cloudPublic:
             return job.metadata["acceptRanges"] != "false"
+        case .rclone:
+            return job.isDirectory || RcloneDownloadEngine.supportsSingleFileResume(for: job)
         case .torrent:
             return job.stage != .seeding
         default:
@@ -423,7 +597,7 @@ final class DownloadManager: ObservableObject {
         if let task = runningTasks[jobID] {
             await task.value
         }
-        if let current = jobs.first(where: { $0.id == jobID }), current.status.isActive {
+        if !isShuttingDown, let current = jobs.first(where: { $0.id == jobID }), current.status.isActive {
             finishJob(jobID, status: .paused)
         }
     }
@@ -486,6 +660,8 @@ final class DownloadManager: ObservableObject {
     }
 
     func cancel(jobID: UUID) async {
+        pendingNetworkRetryJobIDs.remove(jobID)
+        networkAutoRetryCounts.removeValue(forKey: jobID)
         guard let job = jobs.first(where: { $0.id == jobID }) else { return }
 
         switch job.status {
@@ -667,33 +843,43 @@ final class DownloadManager: ObservableObject {
 
     @discardableResult
     func retry(jobID: UUID) -> UUID? {
+        performRetry(jobID: jobID, resetAutoRetryCount: true)
+    }
+
+    @discardableResult
+    private func performRetry(jobID: UUID, resetAutoRetryCount: Bool) -> UUID? {
         guard let job = jobs.first(where: { $0.id == jobID }), canRetry(job) else {
             return nil
         }
-        // H1: для .p2pShare с сохранённым 6-часовым состоянием (p2p-resume/<jobID>.json)
-        // возобновляем на месте с тем же UUID, сохраняя bytesDownloaded и allowOverwrite.
-        if job.engineID == .p2pShare,
-           (job.status == .failed || job.status == .interrupted),
-           let p2p = engines[.p2pShare] as? any P2PResumableEngine,
-           p2p.hasResumableState(jobID: job.id) {
-            resumedFromPauseJobIDs.insert(job.id)
-            updateJob(job.id) { current in
-                current.status = .queued
-                current.completedAt = nil
-                current.errorMessage = nil
-                current.stage = nil
-                current.speed = nil
-                current.eta = nil
-            }
-            persistHistory(force: true)
-            startNextIfNeeded()
-            return job.id
+        pendingNetworkRetryJobIDs.remove(job.id)
+        if resetAutoRetryCount {
+            networkAutoRetryCounts.removeValue(forKey: job.id)
         }
-        let request = DownloadRequest(
-            job: job,
-            torrentSourceJobID: job.engineID == .torrent ? job.id : nil
-        )
-        return enqueue([request]).first
+        resumedFromPauseJobIDs.insert(job.id)
+        updateJob(job.id) { current in
+            current.status = .queued
+            current.completedAt = nil
+            current.errorMessage = nil
+            current.stage = nil
+            current.speed = nil
+            current.eta = nil
+            current.uploadSpeed = nil
+            current.peerCount = nil
+            current.seederCount = nil
+            current.uploadedBytes = nil
+            current.seedRatio = nil
+            current.torrentPrivacy = nil
+            current.p2pRoute = nil
+            if current.engineID != .p2pShare {
+                current.allowOverwrite = true
+            }
+            if current.engineID == .torrent {
+                current.metadata["torrentResume"] = "true"
+            }
+        }
+        persistHistory(force: true)
+        startNextIfNeeded()
+        return job.id
     }
 
     @discardableResult
@@ -736,10 +922,13 @@ final class DownloadManager: ObservableObject {
             }
         }
 
+        for id in idsToRemove {
+            pendingNetworkRetryJobIDs.remove(id)
+            networkAutoRetryCounts.removeValue(forKey: id)
+        }
         let removedJobs = jobs.filter { idsToRemove.contains($0.id) }
         jobs.removeAll { idsToRemove.contains($0.id) }
-        cleanupP2PStates(for: removedJobs)
-        cleanupTorrentDirectories(for: removedJobs)
+        cleanupRemovedEngineStates(for: removedJobs)
         persistHistory(force: true)
         return true
     }
@@ -748,9 +937,12 @@ final class DownloadManager: ObservableObject {
     /// (ошибки и отменённые). Файлы на диске не удаляются.
     func clearAttentionJobs() {
         let removed = jobs.filter { $0.status == .cancelled || $0.status == .failed }
+        for job in removed {
+            pendingNetworkRetryJobIDs.remove(job.id)
+            networkAutoRetryCounts.removeValue(forKey: job.id)
+        }
         jobs.removeAll { $0.status == .cancelled || $0.status == .failed }
-        cleanupP2PStates(for: removed)
-        cleanupTorrentDirectories(for: removed)
+        cleanupRemovedEngineStates(for: removed)
         persistHistory(force: true)
     }
 
@@ -758,16 +950,20 @@ final class DownloadManager: ObservableObject {
     /// Активные и ожидающие задания сохраняются, файлы на диске не удаляются.
     func clearHistory() {
         let removed = jobs.filter { $0.status.isTerminal }
+        for job in removed {
+            pendingNetworkRetryJobIDs.remove(job.id)
+            networkAutoRetryCounts.removeValue(forKey: job.id)
+        }
         jobs.removeAll { $0.status.isTerminal }
-        cleanupP2PStates(for: removed)
-        cleanupTorrentDirectories(for: removed)
+        cleanupRemovedEngineStates(for: removed)
         persistHistory(force: true)
     }
 
-    /// Идентификаторы всех незавершённых торрент-заданий (активных, в очереди
-    /// и на паузе). Их приватные каталоги метаданных никогда не очищаются.
+    /// Идентификаторы всех восстанавливаемых торрент-заданий (активных, в очереди,
+    /// на паузе, прерванных и завершившихся ошибкой). Их приватные каталоги
+    /// метаданных никогда не очищаются, пока задание не завершено или не отменено.
     var protectedTorrentJobIDs: Set<UUID> {
-        Set(jobs.filter { !$0.status.isTerminal && $0.engineID == .torrent }.map(\.id))
+        Set(jobs.filter { $0.engineID == .torrent && $0.status != .completed && $0.status != .cancelled }.map(\.id))
     }
 
     /// Возвращает сводку по приватным копиям метаданных завершённых торрентов,
@@ -789,6 +985,14 @@ final class DownloadManager: ObservableObject {
         )
     }
 
+    private func cleanupRemovedEngineStates(for removedJobs: [DownloadJob]) {
+        cleanupP2PStates(for: removedJobs)
+        cleanupTorrentDirectories(for: removedJobs)
+        for job in removedJobs {
+            engines[job.engineID]?.cleanupRemovedJob(job)
+        }
+    }
+
     private func cleanupTorrentDirectories(for removedJobs: [DownloadJob]) {
         let protected = protectedTorrentJobIDs
         for job in removedJobs where job.engineID == .torrent && !protected.contains(job.id) {
@@ -808,10 +1012,36 @@ final class DownloadManager: ObservableObject {
         persistHistory(force: true)
     }
 
+    /// Штатное завершение при выходе из приложения или перезагрузке Mac:
+    /// сохраняет активное состояние истории, просит движки сбросить чекпоинты
+    /// и отменяет задачи без перезаписи истории на `.cancelled`.
+    func shutdownForTermination() async {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        networkRetryDebounceTask?.cancel()
+        networkRetryDebounceTask = nil
+        pendingNetworkRetryJobIDs.removeAll()
+        networkMonitor.stop()
+        persistHistory(force: true)
+        for engine in engines.values {
+            await engine.prepareForTermination()
+        }
+        for task in runningTasks.values {
+            task.cancel()
+        }
+        sleepPreventer.release()
+    }
+
     /// Аварийное завершение при выходе из приложения: отменяет Tasks,
     /// что через ProcessRunner отправляет rclone сигнал завершения.
     func cancelAllImmediately() {
+        isShuttingDown = true
+        networkRetryDebounceTask?.cancel()
+        networkRetryDebounceTask = nil
+        pendingNetworkRetryJobIDs.removeAll()
+        networkMonitor.stop()
         persistHistory(force: true)
+        (engines[.p2pShare] as? P2PDownloadEngine)?.markTerminating()
         for task in runningTasks.values {
             task.cancel()
         }
@@ -846,6 +1076,9 @@ final class DownloadManager: ObservableObject {
 
     func finishLANReceive(id: UUID, result: Result<URL, Error>) {
         guard lanCancellations.removeValue(forKey: id) != nil else { return }
+        if isShuttingDown, case .failure = result {
+            return
+        }
         switch result {
         case .success(let url):
             updateJob(id) {
@@ -863,6 +1096,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func startNextIfNeeded() {
+        guard !isShuttingDown else { return }
         // Слоты разделены по категориям: обычные загрузки не ждут торрент
         // и наоборот. Приостановленный торрент слот не занимает.
         // Загрузки .rclone одного аккаунта сериализуются (B-1), чтобы
@@ -929,6 +1163,7 @@ final class DownloadManager: ObservableObject {
                 job.totalBytes = job.totalBytes ?? job.expectedSize
             }
         }
+        persistHistory(force: true)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -938,9 +1173,11 @@ final class DownloadManager: ObservableObject {
     }
 
     private func resolveEngineAndRun(_ jobID: UUID) async {
+        if isShuttingDown { return }
         guard let job = jobs.first(where: { $0.id == jobID }) else { return }
 
         if Task.isCancelled || cancellationRequested.contains(jobID) {
+            if isShuttingDown { return }
             finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
             return
         }
@@ -960,14 +1197,17 @@ final class DownloadManager: ObservableObject {
 
         do {
             try await engine.download(job: job, progress: progressCallback)
+            if isShuttingDown { return }
             finishJob(jobID, status: .completed)
         } catch TorrentEngineError.pausedByUser {
+            if isShuttingDown { return }
             if cancellationRequested.contains(jobID) || Task.isCancelled {
                 finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
             } else {
                 finishJob(jobID, status: .paused)
             }
         } catch DownloadEngineError.pausedByUser {
+            if isShuttingDown { return }
             if cancellationRequested.contains(jobID) || Task.isCancelled {
                 await engine.cancelQueued(job: job)
                 finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
@@ -975,6 +1215,7 @@ final class DownloadManager: ObservableObject {
                 finishJob(jobID, status: .paused)
             }
         } catch P2PShareError.pausedByUser {
+            if isShuttingDown { return }
             if cancellationRequested.contains(jobID) || Task.isCancelled {
                 await engine.cancelQueued(job: job)
                 finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
@@ -982,17 +1223,24 @@ final class DownloadManager: ObservableObject {
                 finishJob(jobID, status: .paused)
             }
         } catch is CancellationError {
+            if isShuttingDown { return }
             if job.engineID == .p2pShare {
                 await engine.cancelQueued(job: job)
             }
             finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
         } catch {
+            if isShuttingDown { return }
+            let wasCancelledByUser = cancellationRequested.contains(jobID)
             finishJob(jobID, status: .failed, errorMessage: error.localizedDescription)
+            if !wasCancelledByUser {
+                scheduleNetworkRetryIfEligible(jobID: jobID, error: error, startedAt: job.startedAt)
+            }
         }
     }
 
     private func applyProgress(_ snapshot: DownloadEngineProgress, to jobID: UUID) {
-        guard let index = jobs.firstIndex(where: { $0.id == jobID }),
+        guard !isShuttingDown,
+              let index = jobs.firstIndex(where: { $0.id == jobID }),
               jobs[index].status.isActive else {
             return
         }
@@ -1130,9 +1378,373 @@ final class DownloadManager: ObservableObject {
         cancellationRequested.remove(jobID)
         resumedFromPauseJobIDs.remove(jobID)
         speedSamples.removeValue(forKey: jobID)
+        if status != .failed {
+            pendingNetworkRetryJobIDs.remove(jobID)
+        }
+        if status == .completed || status == .cancelled {
+            networkAutoRetryCounts.removeValue(forKey: jobID)
+        }
         persistHistory(force: true)
         startNextIfNeeded()
         updateSleepAssertion()
+    }
+
+    // MARK: - Launch recovery & network-recovery auto-resume
+
+    func isPendingNetworkRetry(_ jobID: UUID) -> Bool {
+        pendingNetworkRetryJobIDs.contains(jobID)
+    }
+
+    func handleNetworkRestored() {
+        guard !isShuttingDown, !pendingNetworkRetryJobIDs.isEmpty else { return }
+        schedulePendingNetworkRetry()
+    }
+
+    func simulateNetworkRestoredForTesting() {
+        handleNetworkRestored()
+    }
+
+    private func handleNetworkLost() {
+        networkRetryDebounceTask?.cancel()
+        networkRetryDebounceTask = nil
+    }
+
+    private func scheduleNetworkRetryIfEligible(
+        jobID: UUID,
+        error: Error,
+        startedAt: Date?
+    ) {
+        guard !isShuttingDown else { return }
+        guard let job = jobs.first(where: { $0.id == jobID }),
+              job.status == .failed,
+              canRetry(job),
+              Self.isTransientNetworkError(error) else {
+            return
+        }
+        let retryCount = networkAutoRetryCounts[jobID, default: 0]
+        guard retryCount < Self.maxNetworkAutoRetries else {
+            return
+        }
+        pendingNetworkRetryJobIDs.insert(jobID)
+        if networkMonitor.wasRestored(since: startedAt ?? job.startedAt) {
+            schedulePendingNetworkRetry()
+        }
+    }
+
+    private func schedulePendingNetworkRetry() {
+        networkRetryDebounceTask?.cancel()
+        let debounceNanoseconds = UInt64(max(0, networkRetryDebounceSeconds) * 1_000_000_000)
+        networkRetryDebounceTask = Task { [weak self] in
+            if debounceNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: debounceNanoseconds)
+            }
+            guard !Task.isCancelled else { return }
+            self?.performPendingNetworkRetries()
+        }
+    }
+
+    private func performPendingNetworkRetries() {
+        networkRetryDebounceTask = nil
+        guard !isShuttingDown else { return }
+
+        let candidateIDs = jobs
+            .map(\.id)
+            .filter { pendingNetworkRetryJobIDs.contains($0) }
+
+        for jobID in candidateIDs {
+            pendingNetworkRetryJobIDs.remove(jobID)
+            guard let job = jobs.first(where: { $0.id == jobID }),
+                  job.status == .failed,
+                  canRetry(job) else {
+                continue
+            }
+            let currentCount = networkAutoRetryCounts[jobID, default: 0]
+            guard currentCount < Self.maxNetworkAutoRetries else {
+                continue
+            }
+            networkAutoRetryCounts[jobID] = currentCount + 1
+            _ = performRetry(jobID: jobID, resetAutoRetryCount: false)
+        }
+    }
+
+    static func isRecoverableAtLaunch(
+        _ job: DownloadJob,
+        torrentStore: TorrentSessionStore,
+        engines: [DownloadEngineKind: any DownloadEngine]
+    ) -> Bool {
+        if job.metadata["browserDownload"] == "true",
+           job.metadata["browserStaticDirectURL"] != "true" {
+            return false
+        }
+        switch job.engineID {
+        case .rclone, .iCloudDrive, .publicHTTP, .aria2, .cloudPublic, .ytdlp:
+            return true
+        case .torrent:
+            return job.torrent != nil && torrentStore.hasSource(job.id)
+        case .p2pShare:
+            return (engines[.p2pShare] as? any P2PResumableEngine)?.hasResumableState(jobID: job.id) == true
+        case .webkit, .lanShare:
+            return false
+        }
+    }
+
+    static func isTransientNetworkError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet,
+                 .networkConnectionLost,
+                 .timedOut,
+                 .cannotFindHost,
+                 .cannotConnectToHost,
+                 .dnsLookupFailed,
+                 .dataNotAllowed,
+                 .internationalRoamingOff:
+                return true
+            default:
+                return false
+            }
+        }
+
+        if let engineError = error as? DownloadEngineError {
+            switch engineError {
+            case .rcloneTimedOut:
+                return true
+            case .rcloneFailed(let message):
+                return indicatesTransientNetworkFailure(message)
+            case .unsupportedEngine, .missingPublicKey, .pausedByUser:
+                return false
+            }
+        }
+
+        if let rcloneError = error as? RcloneError {
+            switch rcloneError {
+            case .timedOut:
+                return true
+            case .commandFailed(let message, _):
+                return indicatesTransientNetworkFailure(message)
+            case .notFound, .launchFailed, .invalidOutput, .noYandexRemotes, .cancelled:
+                return false
+            }
+        }
+
+        if let publicAPIError = error as? PublicAPIError {
+            switch publicAPIError {
+            case .network:
+                return true
+            default:
+                return false
+            }
+        }
+
+        if let rangeError = error as? HTTPRangeDownloadError {
+            switch rangeError {
+            case .network:
+                return true
+            default:
+                return false
+            }
+        }
+
+        if let probeError = error as? HTTPProbeError {
+            switch probeError {
+            case .network:
+                return true
+            default:
+                return false
+            }
+        }
+
+        if let cloudError = error as? CloudPublicEngineError {
+            switch cloudError {
+            case .resolveFailed(let details):
+                return indicatesTransientNetworkFailure(details)
+            case .invalidSourceURL, .directUnavailable:
+                return false
+            }
+        }
+
+        if let credentialError = error as? CloudCredentialUnavailableError {
+            switch credentialError.failure {
+            case .network, .timeout:
+                return true
+            case .rateLimit, .invalidGrant, .cooldownRetry:
+                return false
+            }
+        }
+
+        if let aria2Error = error as? Aria2EngineError {
+            switch aria2Error {
+            case .downloadFailed(let code):
+                guard let code else { return false }
+                return [2, 6, 19, 22, 28, 29].contains(code)
+            default:
+                return false
+            }
+        }
+
+        if let torrentError = error as? TorrentEngineError {
+            switch torrentError {
+            case .downloadFailed(let code):
+                guard let code else { return false }
+                return [2, 6, 19, 22, 28, 29].contains(code)
+            default:
+                return false
+            }
+        }
+
+        if let mediaError = error as? MediaError {
+            switch mediaError {
+            case .downloadFailed(let message):
+                return indicatesTransientNetworkFailure(message)
+            default:
+                return false
+            }
+        }
+
+        if let p2pError = error as? P2PShareError {
+            switch p2pError {
+            case .natFailure:
+                return true
+            case .signalingFailed(let code, let message):
+                let upperCode = code.uppercased()
+                let permanentCodes: Set<String> = [
+                    "SESSION_REVOKED",
+                    "SESSION_EXPIRED",
+                    "SESSION_COMPLETED",
+                    "SESSION_NOT_FOUND",
+                    "SESSION_ALREADY_CLAIMED",
+                    "AUTH_REJECTED"
+                ]
+                if permanentCodes.contains(upperCode) {
+                    return false
+                }
+                if upperCode == "WS_CLOSED" || upperCode == "NETWORK_ERROR" {
+                    return !containsPermanentFailureIndicators(message)
+                }
+                return indicatesTransientNetworkFailure(message)
+            case .protocolError(let message):
+                return indicatesTransientNetworkFailure(message)
+            default:
+                return false
+            }
+        }
+
+        if let posixError = error as? POSIXError {
+            switch posixError.code {
+            case .ENETDOWN, .ENETUNREACH, .ENETRESET, .ECONNABORTED, .ECONNRESET, .ETIMEDOUT, .EHOSTDOWN, .EHOSTUNREACH:
+                return true
+            default:
+                return false
+            }
+        }
+
+        return false
+    }
+
+    private static func containsPermanentFailureIndicators(_ raw: String) -> Bool {
+        let text = raw.lowercased()
+        if text.range(of: #"\b(401|403|404|410)\b"#, options: .regularExpression) != nil {
+            return true
+        }
+        let permanentSubstrings = [
+            "unauthorized",
+            "forbidden",
+            "access denied",
+            "permission denied",
+            "invalid_grant",
+            "token expired",
+            "invalid refresh",
+            "invalid token",
+            "authentication",
+            "already exists",
+            "destination folder does not exist",
+            "destination unavailable",
+            "no space left",
+            "disk full",
+            "insufficient space",
+            "insufficient disk",
+            "size mismatch",
+            "sha256",
+            "sha-256",
+            "checksum",
+            "hash mismatch",
+            "verification failed",
+            "not installed",
+            "unsupported engine",
+            "unsupported resource",
+            "session_revoked",
+            "session_expired",
+            "session_completed",
+            "session_not_found",
+            "resume window",
+            "auth_rejected",
+            "invalid auth",
+            "unexpected offer",
+            "failed to encode",
+            "object not found",
+            "file not found",
+            "directory not found",
+            "path not found",
+            "cancelled",
+            "canceled",
+            "paused"
+        ]
+        return permanentSubstrings.contains { text.contains($0) }
+    }
+
+    private static func indicatesTransientNetworkFailure(_ raw: String) -> Bool {
+        guard !raw.isEmpty, !containsPermanentFailureIndicators(raw) else {
+            return false
+        }
+        let text = raw.lowercased()
+        let transientIndicators = [
+            "not connected to the internet",
+            "network is unreachable",
+            "network is down",
+            "network connection lost",
+            "network",
+            "no route to host",
+            "host is down",
+            "connection reset",
+            "connection refused",
+            "connection closed",
+            "connection aborted",
+            "connection timed out",
+            "connection was closed",
+            "connection was interrupted",
+            "failed to connect",
+            "could not connect",
+            "unable to connect",
+            "timed out",
+            "timeout",
+            "deadline exceeded",
+            "dns",
+            "lookup",
+            "name resolution",
+            "temporary failure in name resolution",
+            "nodename nor servname",
+            "name or service not known",
+            "could not resolve",
+            "no such host",
+            "broken pipe",
+            "unexpected eof",
+            "eof",
+            "tls handshake timeout",
+            "i/o timeout",
+            "context deadline exceeded",
+            "socket",
+            "offline",
+            "unreachable",
+            "disconnected",
+            "data channel closed",
+            "dial tcp",
+            "dial udp"
+        ]
+        return transientIndicators.contains { text.contains($0) }
     }
 
     private func persistHistory(force: Bool) {

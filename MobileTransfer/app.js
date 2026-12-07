@@ -35,6 +35,16 @@
       failed: (name) => `Could not send ${name}. Choose the file to try again.`,
       canceled: 'Transfer canceled',
       cancelFailed: 'Could not cancel. Check your connection and try again.',
+      notesHeading: 'Quick Notes',
+      notePlaceholder: 'Write a note for devices on this network…',
+      postNote: 'Post',
+      noNotes: 'No shared notes yet.',
+      copyNote: 'Copy',
+      copiedNote: 'Copied',
+      deleteNote: 'Delete note',
+      justNow: 'Just now',
+      noteLimitReached: 'Note limit reached (5 / 5). Delete a note to post another.',
+      noteFailed: 'Could not update notes. Check your connection and try again.',
       units: ['B', 'KB', 'MB', 'GB', 'TB', 'PB'],
     },
     ru: {
@@ -70,6 +80,16 @@
       failed: (name) => `Не удалось отправить ${name}. Выберите файл ещё раз.`,
       canceled: 'Передача отменена',
       cancelFailed: 'Не удалось отменить отправку. Проверьте подключение и попробуйте ещё раз.',
+      notesHeading: 'Быстрые заметки',
+      notePlaceholder: 'Напишите заметку для устройств в сети…',
+      postNote: 'Разместить',
+      noNotes: 'Общих заметок пока нет.',
+      copyNote: 'Копировать',
+      copiedNote: 'Скопировано',
+      deleteNote: 'Удалить заметку',
+      justNow: 'Только что',
+      noteLimitReached: 'Достигнут лимит (5 / 5). Удалите заметку, чтобы разместить новую.',
+      noteFailed: 'Не удалось обновить заметки. Проверьте подключение и попробуйте снова.',
       units: ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ', 'ПБ'],
     },
   };
@@ -80,6 +100,9 @@
   document.title = `DownDone · ${t.title}`;
   for (const element of document.querySelectorAll('[data-text]')) {
     element.textContent = t[element.dataset.text];
+  }
+  for (const element of document.querySelectorAll('[data-placeholder]')) {
+    element.placeholder = t[element.dataset.placeholder];
   }
 
   const byId = (id) => document.getElementById(id);
@@ -94,6 +117,13 @@
   const uploadResult = byId('upload-result');
   const downloadsList = byId('downloads');
   const emptyDownloads = byId('empty-downloads');
+  const notesList = byId('notes');
+  const emptyNotes = byId('empty-notes');
+  const notesCount = byId('notes-count');
+  const noteInput = byId('note-input');
+  const noteChars = byId('note-chars');
+  const notePostButton = byId('note-post');
+  const notesStatus = byId('notes-status');
   const photoViewer = byId('photo-viewer');
   const photoImage = byId('photo-image');
   const photoError = byId('photo-error');
@@ -101,8 +131,14 @@
   const appleMobile = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const numberFormat = new Intl.NumberFormat(language, { maximumFractionDigits: 1 });
+  const relativeFormat = typeof Intl.RelativeTimeFormat === 'function'
+    ? new Intl.RelativeTimeFormat(language, { numeric: 'auto', style: 'narrow' })
+    : null;
   const storageKey = 'downdone.mobile.session';
   const pathIdentifier = /^[A-Za-z0-9_-]{1,128}$/;
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const MAX_NOTES = 5;
+  const MAX_NOTE_CHARS = 5000;
 
   let session = null;
   let socket = null;
@@ -111,9 +147,25 @@
   let retryTimer;
   let attempts = 0;
   let lastDownloadList = '';
+  let lastNotesList = '';
+  let currentNotes = [];
+  let noteBusy = false;
   let remoteUpload = null;
   let queuedFiles = [];
   let activeUpload = null;
+
+  function updateNotesComposerState() {
+    const chars = Array.from(noteInput.value);
+    if (chars.length > MAX_NOTE_CHARS) {
+      noteInput.value = chars.slice(0, MAX_NOTE_CHARS).join('');
+    }
+    const count = Math.min(chars.length, MAX_NOTE_CHARS);
+    const limitReached = currentNotes.length >= MAX_NOTES;
+    notesCount.textContent = `${currentNotes.length} / ${MAX_NOTES}`;
+    noteChars.textContent = limitReached ? t.noteLimitReached : `${count} / ${MAX_NOTE_CHARS}`;
+    noteInput.disabled = !connected || disconnecting || limitReached || noteBusy;
+    notePostButton.disabled = !connected || disconnecting || limitReached || noteBusy || !noteInput.value.trim();
+  }
 
   function setConnection(state, message) {
     connectionStatus.dataset.state = state;
@@ -121,6 +173,7 @@
     for (const input of fileInputs) input.disabled = !connected || disconnecting;
     disconnectButton.hidden = !session;
     disconnectButton.disabled = disconnecting;
+    updateNotesComposerState();
   }
 
   function readSession() {
@@ -216,6 +269,7 @@
       attempts = 0;
       setConnection('connected', t.connected);
       renderDownloads(snapshot.downloads);
+      if (Array.isArray(snapshot.notes)) renderNotes(snapshot.notes);
       remoteUpload = snapshot.upload;
       applyUploadStatus();
       sendNextFile();
@@ -300,6 +354,127 @@
     }
     emptyDownloads.hidden = list.childElementCount !== 0;
     downloadsList.replaceChildren(list);
+  }
+
+  function formatRelativeTime(createdAtMs) {
+    const seconds = Math.max(0, Math.floor((Date.now() - createdAtMs) / 1000));
+    if (seconds < 45 || !relativeFormat) return t.justNow;
+    if (seconds < 3600) return relativeFormat.format(-Math.floor(seconds / 60), 'minute');
+    if (seconds < 86400) return relativeFormat.format(-Math.floor(seconds / 3600), 'hour');
+    return relativeFormat.format(-Math.floor(seconds / 86400), 'day');
+  }
+
+  async function copyNoteText(text) {
+    if (navigator.clipboard?.writeText && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const helper = document.createElement('textarea');
+    helper.className = 'copy-helper';
+    helper.value = text;
+    helper.setAttribute('readonly', '');
+    document.body.append(helper);
+    helper.select();
+    helper.setSelectionRange(0, helper.value.length);
+    const ok = document.execCommand('copy');
+    helper.remove();
+    if (!ok) throw new Error('Copy failed');
+  }
+
+  function renderNotes(notes) {
+    const valid = notes.filter((n) =>
+      n && typeof n.id === 'string' && uuidPattern.test(n.id) &&
+      typeof n.text === 'string' && typeof n.authorName === 'string' &&
+      Number.isFinite(n.createdAtMs)
+    );
+    const key = JSON.stringify(valid);
+    currentNotes = valid;
+    updateNotesComposerState();
+    if (key === lastNotesList) return;
+    lastNotesList = key;
+    const list = document.createDocumentFragment();
+    for (const note of valid) {
+      const item = document.createElement('li');
+      const body = document.createElement('p');
+      body.className = 'note-text';
+      body.textContent = note.text;
+
+      const footer = document.createElement('div');
+      footer.className = 'note-footer';
+      const meta = document.createElement('span');
+      meta.className = 'note-meta';
+      meta.textContent = `${note.authorName} · ${formatRelativeTime(note.createdAtMs)}`;
+
+      const actions = document.createElement('div');
+      actions.className = 'note-actions';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'quiet';
+      copyBtn.textContent = t.copyNote;
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await copyNoteText(note.text);
+          copyBtn.textContent = t.copiedNote;
+          copyBtn.dataset.copied = 'true';
+          window.setTimeout(() => {
+            copyBtn.textContent = t.copyNote;
+            delete copyBtn.dataset.copied;
+          }, 1800);
+        } catch {
+          notesStatus.dataset.error = 'true';
+          notesStatus.textContent = t.noteFailed;
+        }
+      });
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'quiet';
+      deleteBtn.textContent = '×';
+      deleteBtn.setAttribute('aria-label', t.deleteNote);
+      deleteBtn.addEventListener('click', () => void removeNote(note.id));
+
+      actions.append(copyBtn, deleteBtn);
+      footer.append(meta, actions);
+      item.append(body, footer);
+      list.append(item);
+    }
+    emptyNotes.hidden = list.childElementCount !== 0;
+    notesList.replaceChildren(list);
+  }
+
+  async function postNote() {
+    if (!connected || disconnecting || noteBusy) return;
+    const text = noteInput.value;
+    if (!text.trim() || currentNotes.length >= MAX_NOTES) return;
+    noteBusy = true;
+    notesStatus.textContent = '';
+    updateNotesComposerState();
+    try {
+      const created = await request(sessionPath('notes'), 'POST', { text }, true);
+      noteInput.value = '';
+      if (created?.id) {
+        renderNotes([created, ...currentNotes.filter((n) => n.id !== created.id)]);
+      }
+    } catch {
+      notesStatus.dataset.error = 'true';
+      notesStatus.textContent = currentNotes.length >= MAX_NOTES ? t.noteLimitReached : t.noteFailed;
+    } finally {
+      noteBusy = false;
+      updateNotesComposerState();
+    }
+  }
+
+  async function removeNote(id) {
+    if (!connected || disconnecting || !uuidPattern.test(id)) return;
+    notesStatus.textContent = '';
+    try {
+      await request(sessionPath(`notes/${id}`), 'DELETE');
+      renderNotes(currentNotes.filter((n) => n.id !== id));
+    } catch {
+      notesStatus.dataset.error = 'true';
+      notesStatus.textContent = t.noteFailed;
+    }
   }
 
   function renderUpload() {
@@ -428,9 +603,17 @@
     uploadResult.textContent = '';
     if (photoViewer.open) photoViewer.close();
     renderDownloads([]);
+    renderNotes([]);
+    notesStatus.textContent = '';
     renderUpload();
     setConnection(state, message);
   }
+
+  noteInput.addEventListener('input', () => {
+    notesStatus.textContent = '';
+    updateNotesComposerState();
+  });
+  notePostButton.addEventListener('click', () => void postNote());
 
   for (const input of fileInputs) {
     input.addEventListener('change', () => {

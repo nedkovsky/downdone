@@ -47,6 +47,8 @@ final class PublicDownloadEngineAdapter: PausableDownloadEngine {
                 destinationURL: job.destinationURL,
                 expectedSize: job.expectedSize,
                 allowOverwrite: job.allowOverwrite,
+                expectedSHA256: job.metadata["sha256"],
+                expectedMD5: job.metadata["md5"],
                 progress: { snapshot in
                     let mapped = DownloadEngineProgress(
                         bytes: snapshot.bytes,

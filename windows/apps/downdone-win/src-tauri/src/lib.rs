@@ -159,6 +159,44 @@ fn spawn_windows_taskbar_theme_watcher(app: tauri::AppHandle, initial_light: boo
     });
 }
 
+fn shutdown_app_for_termination(state: &Arc<state::AppState>) {
+    {
+        let mut receives = state
+            .p2p_receives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for active in receives.values_mut() {
+            active.session.keep_staging_on_drop(true);
+        }
+    }
+    if !state.download_manager.is_shutting_down() {
+        let dm = state.download_manager.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(1500),
+                        dm.shutdown_for_termination(),
+                    )
+                    .await;
+                });
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(1600));
+        } else {
+            tauri::async_runtime::block_on(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(1500),
+                    dm.shutdown_for_termination(),
+                )
+                .await;
+            });
+        }
+    }
+    state.shutdown();
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -166,6 +204,19 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let state = Arc::new(state::AppState::new()?);
+            let deps_for_aria2 = state.dependencies.clone();
+            downdone_core::downloads::set_default_aria2_resolver(Arc::new(move || {
+                deps_for_aria2.sync_candidate_path("aria2")
+            }));
+            let deps_for_pause = state.dependencies.clone();
+            state
+                .download_manager
+                .set_rclone_pause_checker(Arc::new(move |job| {
+                    downdone_core::downloads::is_resumable_rclone_job(
+                        job,
+                        deps_for_pause.sync_candidate_path("aria2").is_some(),
+                    )
+                }));
             let mut events = state.download_manager.subscribe();
             let handle = app.handle().clone();
             app.manage(state.clone());
@@ -194,7 +245,7 @@ pub fn run() {
                     "tray-quit" => {
                         if let Some(state) = app.try_state::<Arc<state::AppState>>() {
                             state.force_quit.store(true, Ordering::SeqCst);
-                            state.shutdown();
+                            shutdown_app_for_termination(state.inner());
                         }
                         app.exit(0);
                     }
@@ -309,7 +360,7 @@ pub fn run() {
                             }
                             settings::CloseBehavior::Quit => {
                                 state.force_quit.store(true, Ordering::SeqCst);
-                                state.shutdown();
+                                shutdown_app_for_termination(state.inner());
                                 window.app_handle().exit(0);
                             }
                             settings::CloseBehavior::Ask => {
@@ -324,7 +375,7 @@ pub fn run() {
                 }
                 tauri::WindowEvent::Destroyed => {
                     if let Some(state) = window.try_state::<Arc<state::AppState>>() {
-                        state.shutdown();
+                        shutdown_app_for_termination(state.inner());
                     }
                 }
                 _ => {}
@@ -332,6 +383,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::lan_get_state,
+            commands::lan_add_note,
+            commands::lan_delete_note,
             commands::lan_mobile_get_state,
             commands::lan_mobile_start,
             commands::lan_mobile_stop,
@@ -444,13 +497,17 @@ pub fn run() {
                 if let Some(state) = app_handle.try_state::<Arc<state::AppState>>() {
                     if !state.force_quit.load(Ordering::SeqCst) {
                         api.prevent_exit();
+                        return;
                     }
                 }
+            }
+            if let Some(state) = app_handle.try_state::<Arc<state::AppState>>() {
+                shutdown_app_for_termination(state.inner());
             }
         }
         tauri::RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<Arc<state::AppState>>() {
-                state.shutdown();
+                shutdown_app_for_termination(state.inner());
             }
         }
         _ => {}
@@ -544,6 +601,7 @@ mod tests {
         let p2p_started = P2pReceiveStartedDto {
             receive_id: "recv-1".into(),
             job_id: "job-2".into(),
+            staging_dir: "/tmp/.downdone-p2p-1".into(),
         };
         let account = serde_json::to_value(account).unwrap();
         let job = serde_json::to_value(job).unwrap();

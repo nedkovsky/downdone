@@ -41,6 +41,7 @@ pub struct JobControl {
 pub(crate) struct ControlState {
     pub cancelled: bool,
     pub paused: bool,
+    pub terminating: bool,
 }
 impl Default for JobControl {
     fn default() -> Self {
@@ -55,11 +56,17 @@ impl JobControl {
     pub fn is_paused(&self) -> bool {
         self.sender.borrow().paused
     }
+    pub fn is_terminating(&self) -> bool {
+        self.sender.borrow().terminating
+    }
     pub(crate) fn cancel(&self) {
         self.sender.send_modify(|s| s.cancelled = true);
     }
     pub(crate) fn pause(&self) {
         self.sender.send_modify(|s| s.paused = true);
+    }
+    pub(crate) fn terminate(&self) {
+        self.sender.send_modify(|s| s.terminating = true);
     }
     pub async fn cancelled(&self) {
         let mut r = self.sender.subscribe();
@@ -72,6 +79,14 @@ impl JobControl {
     pub async fn paused(&self) {
         let mut r = self.sender.subscribe();
         while !r.borrow_and_update().paused {
+            if r.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+    pub async fn terminated(&self) {
+        let mut r = self.sender.subscribe();
+        while !r.borrow_and_update().terminating {
             if r.changed().await.is_err() {
                 break;
             }
@@ -93,6 +108,7 @@ pub trait DownloadEngine: Send + Sync {
     ) -> DownloadExecutionOutcome;
     async fn cancel_queued(&self, _job: &DownloadJob) {}
     async fn stop_seeding(&self, _job_id: Uuid) {}
+    async fn prepare_for_termination(&self) {}
     fn has_resumable_state(&self, _job_id: Uuid) -> bool {
         false
     }
@@ -100,6 +116,7 @@ pub trait DownloadEngine: Send + Sync {
         false
     }
     fn cleanup_private_metadata(&self, _job_id: Uuid) {}
+    fn cleanup_removed_job(&self, _job: &DownloadJob) {}
 }
 #[derive(Debug, Clone)]
 pub struct DownloadRequest {

@@ -197,7 +197,7 @@ enum MediaFileFinalizer {
         }
     }
 
-    private static func verifyCompanion(at file: URL, source: URL) throws {
+    static func verifyCompanion(at file: URL, source: URL) throws {
         let invalid = MediaError.fileVerificationFailed(source.lastPathComponent)
         switch source.pathExtension {
         case "jpg":
@@ -262,6 +262,132 @@ struct ProbedMediaStream: Sendable, Equatable {
 struct ProbedMedia: Sendable, Equatable {
     let streams: [ProbedMediaStream]
     let formatName: String
+    var duration: Double? = nil
+}
+
+struct MediaPinnedFormats: Codable, Equatable, Sendable {
+    let videoFormatID: String?
+    let audioFormatID: String?
+}
+
+enum MediaResumeFormatPin {
+    static let fileName = "resume-formats.json"
+
+    static func fileURL(in workingDirectory: URL) -> URL {
+        workingDirectory.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    static func load(from workingDirectory: URL) -> MediaPinnedFormats? {
+        let url = fileURL(in: workingDirectory)
+        var statInfo = stat()
+        guard lstat(url.path, &statInfo) == 0,
+              (statInfo.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true,
+              values.isSymbolicLink != true,
+              let data = try? Data(contentsOf: url),
+              let pinned = try? JSONDecoder().decode(MediaPinnedFormats.self, from: data),
+              pinned.videoFormatID != nil || pinned.audioFormatID != nil else {
+            return nil
+        }
+        return pinned
+    }
+
+    static func save(_ selection: MediaFormatSelection, to workingDirectory: URL) {
+        let url = fileURL(in: workingDirectory)
+        guard selection.formatExpression != "bv*+ba/b" else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let pinned = MediaPinnedFormats(
+            videoFormatID: selection.videoFormat?.formatID,
+            audioFormatID: selection.audioFormat?.formatID
+        )
+        guard pinned.videoFormatID != nil || pinned.audioFormatID != nil,
+              let data = try? JSONEncoder().encode(pinned) else {
+            return
+        }
+        try? SecureFiles.writePrivateAtomic(data, to: url)
+    }
+
+    static func clear(in workingDirectory: URL) {
+        try? FileManager.default.removeItem(at: fileURL(in: workingDirectory))
+    }
+
+    static func selectAndPersist(
+        metadata: MediaMetadata,
+        options: MediaDownloadOptions,
+        workingDirectory: URL
+    ) throws -> MediaFormatSelection {
+        guard !metadata.isLive else {
+            return try MediaFormatSelector.select(metadata: metadata, options: options)
+        }
+
+        if let pinned = load(from: workingDirectory),
+           let pinnedSelection = tryPinnedSelection(
+               pinned: pinned,
+               metadata: metadata,
+               options: options
+           ) {
+            return pinnedSelection
+        }
+
+        let selected = try MediaFormatSelector.select(metadata: metadata, options: options)
+        save(selected, to: workingDirectory)
+        return selected
+    }
+
+    private static func tryPinnedSelection(
+        pinned: MediaPinnedFormats,
+        metadata: MediaMetadata,
+        options: MediaDownloadOptions
+    ) -> MediaFormatSelection? {
+        var pinnedFormats: [MediaFormat] = []
+        switch options.mode {
+        case .video:
+            guard let videoID = pinned.videoFormatID,
+                  let video = metadata.formats.first(where: {
+                      $0.formatID == videoID && !$0.hasDRM && $0.hasVideo
+                  }) else {
+                return nil
+            }
+            pinnedFormats.append(video)
+            if let audioID = pinned.audioFormatID {
+                guard let audio = metadata.formats.first(where: {
+                    $0.formatID == audioID && !$0.hasDRM && $0.hasAudio
+                }) else {
+                    return nil
+                }
+                if audio.formatID != video.formatID {
+                    pinnedFormats.append(audio)
+                }
+            }
+        case .audio:
+            guard pinned.videoFormatID == nil,
+                  let audioID = pinned.audioFormatID,
+                  let audio = metadata.formats.first(where: {
+                      $0.formatID == audioID && !$0.hasDRM && $0.hasAudio
+                  }) else {
+                return nil
+            }
+            pinnedFormats.append(audio)
+        }
+
+        var pinnedMetadata = metadata
+        pinnedMetadata.formats = pinnedFormats
+        guard let selection = try? MediaFormatSelector.select(
+            metadata: pinnedMetadata,
+            options: options
+        ),
+        selection.formatExpression != "bv*+ba/b",
+        selection.videoFormat?.formatID == pinned.videoFormatID,
+        selection.audioFormat?.formatID == pinned.audioFormatID else {
+            return nil
+        }
+        return selection
+    }
 }
 
 /// Сверяет фактический файл с выбором, сделанным по метаданным yt-dlp.
@@ -294,7 +420,8 @@ enum MediaFileVerifier {
         let format = object["format"] as? [String: Any]
         return ProbedMedia(
             streams: streams,
-            formatName: (format?["format_name"] as? String)?.lowercased() ?? ""
+            formatName: (format?["format_name"] as? String)?.lowercased() ?? "",
+            duration: doubleValue(format?["duration"])
         )
     }
 
@@ -302,8 +429,10 @@ enum MediaFileVerifier {
         _ media: ProbedMedia,
         options: MediaDownloadOptions,
         selection: MediaFormatSelection,
-        actualExtension: String
+        actualExtension: String,
+        expectedDuration: Double? = nil
     ) throws {
+        try verifyDuration(media, expectedDuration: expectedDuration)
         switch options.mode {
         case .video:
             try verifyVideo(
@@ -314,6 +443,32 @@ enum MediaFileVerifier {
             )
         case .audio:
             try verifyAudio(media, options: options, selection: selection, actualExtension: actualExtension)
+        }
+    }
+
+    static func verifyDuration(
+        _ media: ProbedMedia,
+        expectedDuration: Double?
+    ) throws {
+        if let actual = media.duration, actual <= 0 {
+            throw MediaError.fileVerificationFailed(L10n.t("the file is empty."))
+        }
+        guard let expected = expectedDuration, expected.isFinite, expected >= 15 else {
+            return
+        }
+        guard let actual = media.duration, actual > 0 else {
+            throw MediaError.fileVerificationFailed(L10n.t("the file is empty."))
+        }
+        let minAllowed = max(0, expected * 0.90 - 3.0)
+        if actual < minAllowed {
+            let progressDetail = L10n.f(
+                "%@ of %@",
+                MediaDurationFormatter.string(actual),
+                MediaDurationFormatter.string(expected)
+            )
+            throw MediaError.fileVerificationFailed(
+                "\(L10n.t("unexpected end of data")) (\(progressDetail))"
+            )
         }
     }
 
@@ -629,11 +784,30 @@ enum MediaFileVerifier {
     }
 
     private static func intValue(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return nil
+        }
         switch value {
         case let value as Int: return value
         case let value as NSNumber: return value.intValue
         case let value as String: return Int(value)
-        case let value as Double: return Int(value)
+        case let value as Double: return value.isFinite ? Int(value) : nil
+        default: return nil
+        }
+    }
+
+    private static func doubleValue(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return nil
+        }
+        switch value {
+        case let value as Double: return value.isFinite ? value : nil
+        case let value as Int: return Double(value)
+        case let value as NSNumber: return value.doubleValue.isFinite ? value.doubleValue : nil
+        case let value as String:
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let parsed = Double(trimmed), parsed.isFinite else { return nil }
+            return parsed
         default: return nil
         }
     }
@@ -830,7 +1004,7 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
         }
         try Task.checkCancellation()
 
-        let workingRoot = workingRootProvider()
+        let workingRoot = workingRootProvider().standardizedFileURL
         let key = MediaFileFinalizer.uniqueDirectoryKey(url: sourceURL, options: options)
         let recordingLive = metadata.isLive
         let transferID = job.metadata["mediaTransferID"].flatMap(UUID.init(uuidString:))
@@ -848,6 +1022,38 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
         let directoryStart = trace.checkpoint()
         try SecureFiles.ensurePrivateDirectory(workingDirectory)
         trace.record("engine.workdir", since: directoryStart)
+
+        if !recordingLive {
+            let pinStart = trace.checkpoint()
+            selection = try MediaResumeFormatPin.selectAndPersist(
+                metadata: metadata,
+                options: options,
+                workingDirectory: workingDirectory
+            )
+            trace.record("engine.pinSelection", since: pinStart)
+
+            if !temporary,
+               let recovered = try await sanitizeWorkingDirectory(
+                   workingDirectory,
+                   tools: tools,
+                   options: options,
+                   selection: selection,
+                   expectedDuration: metadata.duration
+               ) {
+                try Task.checkCancellation()
+                try finalizeDownloadedMedia(
+                    source: recovered.source,
+                    actualExtension: recovered.actualExtension,
+                    workingDirectory: workingDirectory,
+                    job: job,
+                    options: options,
+                    selection: selection,
+                    trace: trace,
+                    progress: progress
+                )
+                return
+            }
+        }
 
         // 3. Скачивание + постобработка силами yt-dlp/FFmpeg.
         let jobID = job.id
@@ -889,6 +1095,9 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
                 platform: platform,
                 authContext: authContext
             )
+            if !recordingLive {
+                MediaResumeFormatPin.clear(in: workingDirectory)
+            }
             progress(DownloadEngineProgress(
                 bytes: 0,
                 totalBytes: job.expectedSize,
@@ -903,8 +1112,25 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
             trace.record("engine.metadata", since: metadataStart)
             cache.store(metadata, url: sourceURL, platform: platform, authContext: authContext)
             let selectionStart = trace.checkpoint()
-            selection = try MediaFormatSelector.select(metadata: metadata, options: options)
+            if metadata.isLive {
+                selection = try MediaFormatSelector.select(metadata: metadata, options: options)
+            } else {
+                selection = try MediaResumeFormatPin.selectAndPersist(
+                    metadata: metadata,
+                    options: options,
+                    workingDirectory: workingDirectory
+                )
+            }
             trace.record("engine.selection", since: selectionStart)
+            if !metadata.isLive, !temporary {
+                _ = try await sanitizeWorkingDirectory(
+                    workingDirectory,
+                    tools: tools,
+                    options: options,
+                    selection: selection,
+                    expectedDuration: metadata.duration
+                )
+            }
             result = try await service.download(
                 url: sourceURL,
                 platform: platform,
@@ -939,11 +1165,244 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
             tools: tools,
             options: options,
             selection: selection,
-            actualExtension: actualExt
+            actualExtension: actualExt,
+            expectedDuration: metadata.isLive ? nil : metadata.duration
         )
         trace.record("engine.ffprobe", since: verifyStart)
         try Task.checkCancellation()
 
+        try finalizeDownloadedMedia(
+            source: source,
+            actualExtension: actualExt,
+            workingDirectory: workingDirectory,
+            job: job,
+            options: options,
+            selection: selection,
+            trace: trace,
+            progress: progress
+        )
+    }
+
+    func cancelQueued(job: DownloadJob) async {
+        // Keep partial downloads so the user can resume the saved transfer.
+    }
+
+    func cleanupRemovedJob(_ job: DownloadJob) {
+        guard job.engineID == .ytdlp else { return }
+        let workingRoot = workingRootProvider().standardizedFileURL
+        let directoryName: String
+        if let transferID = job.metadata["mediaTransferID"].flatMap(UUID.init(uuidString:)) {
+            directoryName = transferID.uuidString
+        } else if let sourceURL = URL(string: job.sourcePath) {
+            let options = Self.options(from: job.metadata)
+            directoryName = MediaFileFinalizer.uniqueDirectoryKey(url: sourceURL, options: options)
+        } else {
+            return
+        }
+        guard !directoryName.isEmpty,
+              directoryName != ".",
+              directoryName != "..",
+              !directoryName.contains("/") else {
+            return
+        }
+
+        var rootStat = stat()
+        guard lstat(workingRoot.path, &rootStat) == 0,
+              (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+            return
+        }
+
+        let candidate = workingRoot.appendingPathComponent(directoryName, isDirectory: true).standardizedFileURL
+        guard candidate.deletingLastPathComponent() == workingRoot,
+              candidate != workingRoot else {
+            return
+        }
+        let resolvedCandidate = candidate.resolvingSymlinksInPath()
+        guard !activeDirectories.contains(where: {
+            $0.standardizedFileURL == candidate || $0.standardizedFileURL.resolvingSymlinksInPath() == resolvedCandidate
+        }),
+        !MediaWorkingDirectoryRegistry.isActive(candidate) else {
+            return
+        }
+
+        var statInfo = stat()
+        guard lstat(candidate.path, &statInfo) == 0,
+              (statInfo.st_mode & S_IFMT) == S_IFDIR else {
+            return
+        }
+        let values = try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        guard values?.isSymbolicLink != true,
+              values?.isDirectory == true,
+              resolvedCandidate.deletingLastPathComponent() == workingRoot.resolvingSymlinksInPath() else {
+            return
+        }
+
+        try? FileManager.default.removeItem(at: candidate)
+    }
+
+    struct RecoveredMediaFile: Sendable, Equatable {
+        let source: URL
+        let actualExtension: String
+    }
+
+    /// Cleans up leftover temporary/truncated files from interrupted post-processing
+    /// before relaunching yt-dlp, or recovers an already-verified output ready for publishing.
+    func sanitizeWorkingDirectory(
+        _ workingDirectory: URL,
+        tools: MediaToolPaths,
+        options: MediaDownloadOptions,
+        selection: MediaFormatSelection,
+        expectedDuration: Double?
+    ) async throws -> RecoveredMediaFile? {
+        let manager = FileManager.default
+        guard let rawEntries = try? manager.contentsOfDirectory(
+            at: workingDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        var entries: [URL] = []
+        for entry in rawEntries {
+            let name = entry.lastPathComponent
+            if Self.isTempMergeFile(name) {
+                try? manager.removeItem(at: entry)
+                continue
+            }
+            let values = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            if values?.isSymbolicLink == true, name.hasPrefix("source.") {
+                try? manager.removeItem(at: entry)
+                continue
+            }
+            if values?.isRegularFile == true, values?.isSymbolicLink != true {
+                entries.append(entry)
+            }
+        }
+
+        let hasPartialOrStreamFiles = entries.contains { entry in
+            let name = entry.lastPathComponent
+            return Self.isPartialFile(name) || Self.isFormatStreamFile(name)
+        }
+        let finalCandidates = entries.filter { Self.isFinalizedSourceCandidate($0.lastPathComponent) }
+
+        if hasPartialOrStreamFiles {
+            for candidate in finalCandidates {
+                try? manager.removeItem(at: candidate)
+            }
+            return nil
+        }
+
+        guard !finalCandidates.isEmpty else {
+            return nil
+        }
+
+        let targetExt = MediaFileVerifier.normalizeExtension(selection.expectedExtension)
+        let rawSourceExt: String? = {
+            if options.mode == .audio && selection.requiresAudioConversion {
+                return selection.audioFormat.map { MediaFileVerifier.normalizeExtension($0.ext) }
+            }
+            if options.mode == .video && selection.requiresRemux {
+                return selection.videoFormat.map { MediaFileVerifier.normalizeExtension($0.ext) }
+            }
+            return nil
+        }()
+
+        if finalCandidates.count > 1 {
+            if let rawExt = rawSourceExt, !rawExt.isEmpty, rawExt != targetExt {
+                let rawMatches = finalCandidates.filter {
+                    MediaFileVerifier.normalizeExtension($0.pathExtension) == rawExt
+                }
+                if rawMatches.count == 1, let preserved = rawMatches.first {
+                    for candidate in finalCandidates where candidate != preserved {
+                        try? manager.removeItem(at: candidate)
+                    }
+                    do {
+                        try await verifyRawSourceStream(
+                            at: preserved,
+                            tools: tools,
+                            options: options,
+                            expectedDuration: expectedDuration
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try? manager.removeItem(at: preserved)
+                    }
+                    return nil
+                }
+            }
+            for candidate in finalCandidates {
+                try? manager.removeItem(at: candidate)
+            }
+            return nil
+        }
+
+        let candidate = finalCandidates[0]
+        let candidateExt = MediaFileVerifier.normalizeExtension(candidate.pathExtension)
+
+        if let rawExt = rawSourceExt, !rawExt.isEmpty, candidateExt == rawExt, candidateExt != targetExt {
+            do {
+                try await verifyRawSourceStream(
+                    at: candidate,
+                    tools: tools,
+                    options: options,
+                    expectedDuration: expectedDuration
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try? manager.removeItem(at: candidate)
+            }
+            return nil
+        }
+
+        guard MediaFileFinalizer.fileSize(atPath: candidate.path) > 0 else {
+            try? manager.removeItem(at: candidate)
+            return nil
+        }
+
+        do {
+            try await verifyMedia(
+                at: candidate,
+                tools: tools,
+                options: options,
+                selection: selection,
+                actualExtension: candidateExt,
+                expectedDuration: expectedDuration
+            )
+            for (sourceName, _) in options.companionFiles {
+                let companionURL = workingDirectory.appendingPathComponent(sourceName)
+                do {
+                    let verifiedCompanion = try MediaFileFinalizer.verifiedSourcePath(
+                        reported: companionURL.path,
+                        workingDirectory: workingDirectory
+                    )
+                    try MediaFileFinalizer.verifyCompanion(at: verifiedCompanion, source: verifiedCompanion)
+                } catch {
+                    try? manager.removeItem(at: companionURL)
+                    throw error
+                }
+            }
+            return RecoveredMediaFile(source: candidate, actualExtension: candidateExt)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try? manager.removeItem(at: candidate)
+            return nil
+        }
+    }
+
+    private func finalizeDownloadedMedia(
+        source: URL,
+        actualExtension: String,
+        workingDirectory: URL,
+        job: DownloadJob,
+        options: MediaDownloadOptions,
+        selection: MediaFormatSelection,
+        trace: MediaPerformanceTrace,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) throws {
         // 5. Перенос в выбранную папку с защитой от перезаписи.
         nonPausableJobs.insert(job.id)
         progress(DownloadEngineProgress(
@@ -954,7 +1413,7 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
         ))
         let destination = MediaFileFinalizer.mediaDestination(
             job: job,
-            actualExtension: actualExt.isEmpty ? selection.expectedExtension : actualExt
+            actualExtension: actualExtension.isEmpty ? selection.expectedExtension : actualExtension
         )
         let moveStart = trace.checkpoint()
         try MediaFileFinalizer.publishMedia(
@@ -976,8 +1435,31 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
         try? FileManager.default.removeItem(at: workingDirectory)
     }
 
-    func cancelQueued(job: DownloadJob) async {
-        // Keep partial downloads so the user can resume the saved transfer.
+    private static func isTempMergeFile(_ name: String) -> Bool {
+        name.hasPrefix("source.temp.") || name == "source.temp"
+    }
+
+    private static func isPartialFile(_ name: String) -> Bool {
+        name.hasSuffix(".part") || name.hasSuffix(".ytdl") || name.contains(".part-Frag")
+    }
+
+    private static func isFormatStreamFile(_ name: String) -> Bool {
+        guard name.hasPrefix("source.") else { return false }
+        let rest = name.dropFirst("source.".count)
+        // Matches yt-dlp intermediate stream files like source.f137.mp4, not finalized source.flac.
+        return rest.hasPrefix("f") && rest.dropFirst().contains(".")
+    }
+
+    private static func isIgnoredHelperFile(_ name: String) -> Bool {
+        (name.hasPrefix("cookies-") && name.hasSuffix(".txt")) || name == MediaResumeFormatPin.fileName
+    }
+
+    private static func isFinalizedSourceCandidate(_ name: String) -> Bool {
+        name.hasPrefix("source.")
+            && !isTempMergeFile(name)
+            && !isPartialFile(name)
+            && !isFormatStreamFile(name)
+            && !isIgnoredHelperFile(name)
     }
 
     // MARK: - Metadata options
@@ -1028,13 +1510,7 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
 
     // MARK: - FFprobe
 
-    private func verifyMedia(
-        at url: URL,
-        tools: MediaToolPaths,
-        options: MediaDownloadOptions,
-        selection: MediaFormatSelection,
-        actualExtension: String
-    ) async throws {
+    private func probeMedia(at url: URL, tools: MediaToolPaths) async throws -> ProbedMedia {
         let result: ProcessResult
         do {
             result = try await runner.run(
@@ -1066,9 +1542,8 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
         guard result.exitCode == 0, !result.timedOut else {
             throw MediaError.fileVerificationFailed(L10n.t("FFprobe could not read the file."))
         }
-        let media: ProbedMedia
         do {
-            media = try MediaFileVerifier.parse(result.stdout)
+            return try MediaFileVerifier.parse(result.stdout)
         } catch {
             // Оставляем файл на месте: пользователь/разработчик может
             // проверить его вручную, а задание не считается успешным.
@@ -1077,13 +1552,47 @@ final class YTDLPDownloadEngine: PausableDownloadEngine {
                     ?? L10n.f("FFprobe returned no streams. File kept at: %@", url.path)
             )
         }
+    }
 
+    private func verifyRawSourceStream(
+        at url: URL,
+        tools: MediaToolPaths,
+        options: MediaDownloadOptions,
+        expectedDuration: Double?
+    ) async throws {
+        guard MediaFileFinalizer.fileSize(atPath: url.path) > 0 else {
+            throw MediaError.fileVerificationFailed(L10n.t("the file is empty."))
+        }
+        let media = try await probeMedia(at: url, tools: tools)
+        try MediaFileVerifier.verifyDuration(media, expectedDuration: expectedDuration)
+        switch options.mode {
+        case .audio:
+            guard media.streams.contains(where: { $0.type == "audio" }) else {
+                throw MediaError.fileVerificationFailed(L10n.t("no audio stream found in the file."))
+            }
+        case .video:
+            guard media.streams.contains(where: { $0.type == "video" && !$0.isAttachedPicture }) else {
+                throw MediaError.fileVerificationFailed(L10n.t("no video stream found in the file."))
+            }
+        }
+    }
+
+    private func verifyMedia(
+        at url: URL,
+        tools: MediaToolPaths,
+        options: MediaDownloadOptions,
+        selection: MediaFormatSelection,
+        actualExtension: String,
+        expectedDuration: Double? = nil
+    ) async throws {
+        let media = try await probeMedia(at: url, tools: tools)
         do {
             try MediaFileVerifier.verify(
                 media,
                 options: options,
                 selection: selection,
-                actualExtension: actualExtension
+                actualExtension: actualExtension,
+                expectedDuration: expectedDuration
             )
         } catch let error as MediaError {
             if case .fileVerificationFailed(let details) = error {

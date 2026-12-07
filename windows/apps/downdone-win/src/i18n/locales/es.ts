@@ -290,4 +290,16 @@ export const es: TranslationDict = {
   closeBehaviorAsk: 'Preguntar siempre',
   closeBehaviorMinimize: 'Minimizar a la bandeja',
   closeBehaviorQuit: 'Salir',
+  // Quick Notes
+  quickNotes: 'Notas rápidas',
+  quickNotesPlaceholder: 'Escribe una nota para los dispositivos de esta red…',
+  postNote: 'Publicar',
+  quickNotesLimitReached: 'Límite de notas alcanzado. Elimina una para publicar otra.',
+  quickNotesEmpty: 'Todavía no hay notas compartidas.',
+  quickNotesNoDevicesHint: 'Conecta otro dispositivo a la misma red para que las notas estén disponibles en él.',
+  copy: 'Copiar',
+  deleteNote: 'Eliminar nota',
+  justNow: 'Ahora mismo',
+  showMore: 'Mostrar más',
+  showLess: 'Mostrar menos',
 };

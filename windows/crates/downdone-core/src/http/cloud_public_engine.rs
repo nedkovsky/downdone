@@ -62,7 +62,7 @@ impl DownloadEngine for CloudPublicDownloadEngine {
         if control.is_cancelled() {
             return DownloadExecutionOutcome::Cancelled;
         }
-        if control.is_paused() {
+        if control.is_paused() || control.is_terminating() {
             return DownloadExecutionOutcome::Paused;
         }
 
@@ -87,12 +87,13 @@ impl DownloadEngine for CloudPublicDownloadEngine {
             },
             _ = control.cancelled() => return DownloadExecutionOutcome::Cancelled,
             _ = control.paused() => return DownloadExecutionOutcome::Paused,
+            _ = control.terminated() => return DownloadExecutionOutcome::Paused,
         };
 
         if control.is_cancelled() {
             return DownloadExecutionOutcome::Cancelled;
         }
-        if control.is_paused() {
+        if control.is_paused() || control.is_terminating() {
             return DownloadExecutionOutcome::Paused;
         }
 
@@ -135,9 +136,45 @@ impl DownloadEngine for CloudPublicDownloadEngine {
                 let mut exec_job = job.clone();
                 exec_job.transient_source_url = Some(direct_url);
                 exec_job.persisted.is_directory = false;
+                if matches!(resolved.kind, ResolvedLinkKind::YandexPublicFile)
+                    && exec_job.persisted.public_key.is_none()
+                {
+                    exec_job.persisted.public_key = Some(resolved.original_url.clone());
+                }
                 if exec_job.persisted.expected_size.is_none() {
                     exec_job.persisted.expected_size =
                         resolved.size_bytes.and_then(|s| i64::try_from(s).ok());
+                }
+                if let Some(sha256) = resolved
+                    .sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    exec_job
+                        .persisted
+                        .metadata
+                        .entry("sha256".to_string())
+                        .or_insert_with(|| sha256.to_string());
+                }
+                if let Some(md5) = resolved
+                    .md5
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    exec_job
+                        .persisted
+                        .metadata
+                        .entry("md5".to_string())
+                        .or_insert_with(|| md5.to_string());
+                }
+                if resolved.is_folder {
+                    exec_job
+                        .persisted
+                        .metadata
+                        .entry("folderZip".to_string())
+                        .or_insert_with(|| "true".to_string());
                 }
 
                 // Aria2DownloadEngine uses aria2c when available and falls back to PublicHttpDownloadEngine.
@@ -149,5 +186,15 @@ impl DownloadEngine for CloudPublicDownloadEngine {
     async fn cancel_queued(&self, job: &DownloadJob) {
         self.aria2.cancel_queued(job).await;
         self.public_http.cancel_queued(job).await;
+    }
+
+    async fn prepare_for_termination(&self) {
+        self.aria2.prepare_for_termination().await;
+        self.public_http.prepare_for_termination().await;
+    }
+
+    fn cleanup_removed_job(&self, job: &DownloadJob) {
+        self.aria2.cleanup_removed_job(job);
+        self.public_http.cleanup_removed_job(job);
     }
 }

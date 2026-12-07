@@ -47,9 +47,65 @@ fn logs_and_arguments() {
         Some("127.0.0.1:123"),
     );
     assert_eq!(&args[..3], ["copyto", "remote:--dry-run", "destination"]);
+    assert!(!args.contains(&"--inplace".to_string()));
+    assert!(RCLONE_PARTIAL_SUFFIX.len() <= 16);
+    assert_eq!(RCLONE_PARTIAL_SUFFIX, ".downdone.part");
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--partial-suffix", ".downdone.part"]));
+    assert!(args.windows(2).any(|w| w == ["--retries-sleep", "5s"]));
     assert!(!args.iter().any(|a| a.contains("RCLONE_RC_")));
     assert!(build_download_args("r:a", Path::new("d"), true, None, None)
         .contains(&"--create-empty-src-dirs".to_string()));
+
+    let serve_args = build_serve_http_args(
+        "YD:folder",
+        "127.0.0.1:4567",
+        Path::new("/tmp/files.raw"),
+        Some(Path::new("/tmp/rclone.conf")),
+    );
+    assert_eq!(&serve_args[..3], ["serve", "http", "YD:folder"]);
+    assert!(serve_args
+        .windows(2)
+        .any(|w| w == ["--addr", "127.0.0.1:4567"]));
+    assert!(serve_args.contains(&"--read-only".to_string()));
+    assert!(serve_args.contains(&"--no-modtime".to_string()));
+    assert!(serve_args
+        .windows(2)
+        .any(|w| w == ["--files-from-raw", "/tmp/files.raw"]));
+    assert!(!serve_args.iter().any(|a| a.contains("RCLONE_USER")));
+
+    let conf = build_rclone_http_aria2_conf(6800, "rpcsecret", "user1", "pass1");
+    assert!(conf.contains("http-user=user1\n"));
+    assert!(conf.contains("http-passwd=pass1\n"));
+    assert!(conf.contains("no-proxy=127.0.0.1\n"));
+    assert!(conf.contains("continue=true\n"));
+    assert!(conf.contains("split=8\n"));
+    assert!(conf.contains("auto-save-interval=1\n"));
+    assert!(conf.contains("file-allocation=none\n"));
+
+    let aria2_args = build_rclone_http_aria2_args(Path::new("/tmp/aria2.conf"));
+    assert!(aria2_args.contains(&"--conf-path=/tmp/aria2.conf".to_string()));
+    assert!(aria2_args.contains(&"--continue=true".to_string()));
+    assert!(aria2_args.contains(&"--split=8".to_string()));
+    assert!(aria2_args.contains(&"--auto-save-interval=1".to_string()));
+    assert!(aria2_args.contains(&"--file-allocation=none".to_string()));
+    assert!(!aria2_args.iter().any(|a| a.contains("http-passwd")));
+
+    assert_eq!(
+        split_remote_source("YD:folder/sub/file.bin"),
+        Some(("YD:folder/sub".into(), "file.bin".into()))
+    );
+    assert_eq!(
+        split_remote_source("YD:file.bin"),
+        Some(("YD:".into(), "file.bin".into()))
+    );
+    assert_eq!(split_remote_source("YD:"), None);
+    assert_eq!(split_remote_source("YD:../escape.bin"), None);
+    assert_eq!(split_remote_source("YD:folder/../escape.bin"), None);
+    assert_eq!(split_remote_source("/tmp/local.bin"), None);
+    assert_eq!(split_remote_source(r"C:\Users\demo\local.bin"), None);
+    assert_eq!(split_remote_source("C:/Users/demo/local.bin"), None);
 }
 
 use async_trait::async_trait;
@@ -368,6 +424,7 @@ async fn transfer_conflict_overwrite_progress_and_partial_cleanup() {
         dest_path: dest.clone(),
         is_directory: false,
         allow_overwrite: false,
+        expected_size: None,
     };
     let progress = Arc::new(Mutex::new(Vec::new()));
     let sink = progress.clone();
@@ -386,15 +443,17 @@ async fn transfer_conflict_overwrite_progress_and_partial_cleanup() {
         .unwrap();
     assert_eq!(*progress.lock().unwrap(), [17]);
     assert!(dest.exists());
-    std::fs::remove_file(&dest).unwrap();
-    spec.allow_overwrite = false;
-    let mut failure = step(1, "", "transfer failed");
-    failure.write_partial = true;
+
+    // Failure never deletes destination file, and cleans orphaned *.downdone.part files.
+    let orphaned_part = root.path().join("file.abc123.downdone.part");
+    std::fs::write(&orphaned_part, "partial").unwrap();
+    let failure = step(1, "", "transfer failed");
     runner.steps.lock().unwrap().push_back(failure);
     assert!(execute_rclone_transfer(&service, &spec, callback)
         .await
         .is_err());
-    assert!(!dest.exists());
+    assert!(dest.exists());
+    assert!(!orphaned_part.exists());
 }
 
 #[tokio::test]
@@ -403,6 +462,7 @@ async fn transfer_retries_auth_and_syncs_updated_config_token() {
     let session = RcloneRuntimeSession::new(root.path()).unwrap();
     let runner = TestRunner::default();
     let mut success = step(0, "", "");
+    success.write_partial = true;
     success.updated_token = Some(test_token("back-synced"));
     runner
         .steps
@@ -425,6 +485,7 @@ async fn transfer_retries_auth_and_syncs_updated_config_token() {
         dest_path: root.path().join("file"),
         is_directory: false,
         allow_overwrite: false,
+        expected_size: None,
     };
     execute_rclone_transfer(&service, &spec, Arc::new(|_| {}))
         .await
@@ -437,4 +498,282 @@ async fn transfer_retries_auth_and_syncs_updated_config_token() {
     let stored: CloudAccountCredentials =
         serde_json::from_str(&secrets.read_token(id).unwrap().unwrap()).unwrap();
     assert_eq!(stored.token, test_token("back-synced"));
+}
+
+#[tokio::test]
+async fn transfer_verifies_destination_existence_and_expected_size_after_zero_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let session = RcloneRuntimeSession::new(root.path()).unwrap();
+    let runner = TestRunner::default();
+    let dest = root.path().join("verified.bin");
+    runner.steps.lock().unwrap().push_back(step(0, "", ""));
+    let service = RcloneService::new(
+        Path::new("rclone"),
+        &runner,
+        &session,
+        None,
+        RcloneConfigMode::Standard,
+    );
+    let mut spec = RcloneDownloadSpec {
+        source_spec: "remote:verified.bin".into(),
+        dest_path: dest.clone(),
+        is_directory: false,
+        allow_overwrite: false,
+        expected_size: Some(7),
+    };
+    let err = execute_rclone_transfer(&service, &spec, Arc::new(|_| {}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("verification failed"));
+
+    // Size mismatch when exit_code == 0 fails verification.
+    let mut wrong_size = step(0, "", "");
+    wrong_size.write_partial = true; // writes "partial" (7 bytes), expect 100
+    runner.steps.lock().unwrap().push_back(wrong_size);
+    spec.expected_size = Some(100);
+    let err = execute_rclone_transfer(&service, &spec, Arc::new(|_| {}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("size mismatch"));
+
+    // Unknown size (e.g. Google Docs export with expected_size = None) passes if file exists.
+    spec.allow_overwrite = true;
+    spec.expected_size = None;
+    runner.steps.lock().unwrap().push_back(step(0, "", ""));
+    execute_rclone_transfer(&service, &spec, Arc::new(|_| {}))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn rclone_engine_pause_eligibility_and_http_sidecar_preparation() {
+    use downdone_core::{
+        downloads::{DownloadEngine, RcloneDownloadEngine},
+        models::download_job::{DownloadEngineKind, DownloadJob, LinkResourceType, PersistedDownloadJob},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let helpers = root.path().join("helpers");
+    std::fs::create_dir_all(&helpers).unwrap();
+    let fake_rclone = helpers.join("rclone");
+    let fake_aria2 = helpers.join(if cfg!(windows) { "aria2c.exe" } else { "aria2c" });
+    std::fs::write(&fake_rclone, b"").unwrap();
+    std::fs::write(&fake_aria2, b"").unwrap();
+    let session = Arc::new(RcloneRuntimeSession::new(root.path()).unwrap());
+
+    let engine = RcloneDownloadEngine {
+        rclone_path: fake_rclone,
+        runner: Arc::new(TestRunner::default()),
+        session: session.clone(),
+        coordinator: None,
+        mode: RcloneConfigMode::Standard,
+    };
+
+    let make_job = |remote: &str, source: &str, is_dir: bool, expected: Option<i64>| {
+        let mut job = DownloadJob::from(PersistedDownloadJob {
+            id: Uuid::new_v4(),
+            account_id: "acc".into(),
+            remote_name: remote.into(),
+            public_key: None,
+            provider_id: "yandex-disk".into(),
+            engine_id: DownloadEngineKind::Rclone,
+            is_directory: is_dir,
+            resource_type: if is_dir {
+                LinkResourceType::Folder
+            } else {
+                LinkResourceType::File
+            },
+            source_path: source.into(),
+            name: "item".into(),
+            local_path: root.path().join("out").to_string_lossy().into_owned(),
+            expected_size: expected,
+            allow_overwrite: false,
+            metadata: BTreeMap::new(),
+            added_at: Utc::now(),
+            status: downdone_core::models::download_job::DownloadStatus::Downloading,
+            started_at: None,
+            completed_at: None,
+            bytes_downloaded: 0,
+            total_bytes: expected,
+            error_message: None,
+            torrent: None,
+            media_options_json: None,
+            selected_torrent_files: None,
+            torrent_metadata_path: None,
+            provider_label: None,
+            media_thumbnail_url: None,
+            schema_version: 4,
+        });
+        job.persisted.status = downdone_core::models::download_job::DownloadStatus::Downloading;
+        job
+    };
+
+    // Folders always support pause.
+    assert!(engine.supports_pause(&make_job("YD", "Folder", true, None)));
+    // Remote single files >= 1 MiB support pause when aria2c is available.
+    assert!(engine.supports_pause(&make_job("YD", "big.bin", false, Some(1024 * 1024))));
+    // Small (< 1 MiB), unknown size (Google Docs), or local paths fall back and cannot pause.
+    assert!(!engine.supports_pause(&make_job("YD", "small.bin", false, Some(1024 * 1024 - 1))));
+    assert!(!engine.supports_pause(&make_job("YD", "doc.gdoc", false, None)));
+    assert!(!engine.supports_pause(&make_job("YD", "doc.gdoc", false, Some(0))));
+    assert!(!engine.supports_pause(&make_job("", "/tmp/local.bin", false, Some(2 * 1024 * 1024))));
+
+    // Engine without aria2c binary cannot pause single files, even >= 1 MiB.
+    let engine_no_aria2 = RcloneDownloadEngine {
+        rclone_path: root.path().join("isolated-rclone"),
+        runner: Arc::new(TestRunner::default()),
+        session,
+        coordinator: None,
+        mode: RcloneConfigMode::Standard,
+    };
+    assert!(!engine_no_aria2.supports_pause(&make_job("YD", "big.bin", false, Some(5 * 1024 * 1024))));
+    assert!(engine_no_aria2.supports_pause(&make_job("YD", "Folder", true, None)));
+
+    // Sidecar and orphaned .aria2 control file handling.
+    let dest = root.path().join("big.bin");
+    let aria2_file = aria2_state_path(&dest);
+    let sidecar_file = rclone_http_sidecar_path(&dest);
+    std::fs::write(&aria2_file, b"orphan").unwrap();
+    prepare_rclone_http_destination(&dest, "YD:big.bin", Some(2_000_000), false).unwrap();
+    assert!(!aria2_file.exists());
+    assert!(sidecar_file.exists());
+
+    // Resuming matching partial + .aria2 + sidecar succeeds even with allow_overwrite == false.
+    std::fs::write(&dest, b"partial-bytes").unwrap();
+    std::fs::write(&aria2_file, b"control").unwrap();
+    prepare_rclone_http_destination(&dest, "YD:big.bin", Some(2_000_000), false).unwrap();
+
+    // Mismatched source against existing partial + .aria2 fails without allow_overwrite.
+    let err = prepare_rclone_http_destination(&dest, "YD:other.bin", Some(2_000_000), false)
+        .unwrap_err();
+    assert!(matches!(err, RcloneError::DestinationExists(_)));
+
+    // allow_overwrite = true removes stale existing file without .aria2 so aria2c never splices.
+    let overwrite_dest = root.path().join("replace.bin");
+    std::fs::write(&overwrite_dest, b"old-data").unwrap();
+    prepare_rclone_http_destination(&overwrite_dest, "YD:replace.bin", Some(2_000_000), true)
+        .unwrap();
+    assert!(!overwrite_dest.exists());
+
+    // cleanup_rclone_http_partial_files removes partial + .aria2 + sidecar when .aria2 exists.
+    cleanup_rclone_http_partial_files(&dest);
+    assert!(!dest.exists());
+    assert!(!aria2_file.exists());
+    assert!(!sidecar_file.exists());
+}
+
+#[tokio::test]
+async fn rclone_folder_pause_and_resume_preserves_directory() {
+    use downdone_core::{
+        downloads::{
+            DownloadEngine, DownloadManager, DownloadManagerConfig, DownloadRequest,
+            RcloneDownloadEngine,
+        },
+        models::download_job::{DownloadEngineKind, DownloadStatus, LinkResourceType},
+        platform::SleepProtecting,
+        stores::DownloadHistoryStore,
+    };
+
+    #[derive(Default)]
+    struct NoopSleep;
+    impl SleepProtecting for NoopSleep {
+        fn acquire(&self) {}
+        fn release(&self) {}
+        fn is_active(&self) -> bool {
+            false
+        }
+    }
+
+    struct FolderPauseRunner {
+        dest_dir: std::path::PathBuf,
+        calls: AtomicUsize,
+        first_started: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl ProcessRunning for FolderPauseRunner {
+        async fn run(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: Duration,
+            _: Option<&HashMap<String, String>>,
+            _: Option<ProcessOutputHandler>,
+        ) -> Result<ProcessResult, PlatformError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::create_dir_all(&self.dest_dir).unwrap();
+            if n == 0 {
+                self.first_started.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            Ok(ProcessResult {
+                exit_code: 0,
+                stdout: vec![],
+                stderr: vec![],
+                timed_out: false,
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Arc::new(RcloneRuntimeSession::new(root.path()).unwrap());
+    let folder_dest = root.path().join("MyFolder");
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let runner = Arc::new(FolderPauseRunner {
+        dest_dir: folder_dest.clone(),
+        calls: AtomicUsize::new(0),
+        first_started: first_started.clone(),
+    });
+    let engine = Arc::new(RcloneDownloadEngine {
+        rclone_path: "rclone".into(),
+        runner: runner.clone(),
+        session,
+        coordinator: None,
+        mode: RcloneConfigMode::Standard,
+    });
+    let mut engines: HashMap<DownloadEngineKind, Arc<dyn DownloadEngine>> = HashMap::new();
+    engines.insert(DownloadEngineKind::Rclone, engine);
+
+    let manager = DownloadManager::new(
+        DownloadHistoryStore::new(root.path().join("store")),
+        Arc::new(NoopSleep),
+        engines,
+        Arc::new(TestClock),
+        DownloadManagerConfig::default(),
+    )
+    .unwrap();
+
+    let id = manager.enqueue(vec![DownloadRequest {
+        account_id: "acc".into(),
+        remote_name: "YD".into(),
+        public_key: None,
+        provider_id: "yandex-disk".into(),
+        engine_id: DownloadEngineKind::Rclone,
+        is_directory: true,
+        resource_type: LinkResourceType::Folder,
+        source_path: "MyFolder".into(),
+        name: "MyFolder".into(),
+        local_path: folder_dest.to_string_lossy().into_owned(),
+        expected_size: None,
+        allow_overwrite: false,
+        metadata: BTreeMap::new(),
+        torrent: None,
+        transient_source_url: None,
+    }])[0];
+
+    first_started.notified().await;
+    assert!(manager.can_pause(&manager.jobs()[0]));
+    manager.pause(id).await;
+    assert_eq!(manager.jobs()[0].persisted.status, DownloadStatus::Paused);
+    assert!(folder_dest.is_dir());
+
+    manager.resume(id);
+    for _ in 0..40 {
+        if manager.jobs()[0].persisted.status == DownloadStatus::Completed {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(manager.jobs()[0].persisted.status, DownloadStatus::Completed);
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
 }

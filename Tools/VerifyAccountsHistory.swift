@@ -486,13 +486,13 @@ struct VerifyAccountsHistory {
         ))?.filter { $0.lastPathComponent.hasPrefix("download-history.corrupt-") } ?? []
         check(!backups.isEmpty, "повреждённый файл истории сохраняется для диагностики")
 
-        // MARK: - Persistent manager: interrupted retry and clear
+        // MARK: - Persistent manager: launch recovery, in-place retry and clear
 
         let localSource = testRoot.appendingPathComponent("retry-source.txt")
         let localDestination = testRoot.appendingPathComponent("retry-destination.txt")
         try? Data("retry content".utf8).write(to: localSource)
 
-        var interrupted = DownloadJob(
+        var recoverableUnfinished = DownloadJob(
             accountID: "local:test",
             remoteName: "",
             sourcePath: localSource.path,
@@ -502,39 +502,94 @@ struct VerifyAccountsHistory {
             expectedSize: 13,
             allowOverwrite: false
         )
-        interrupted.status = .downloading
-        interrupted.startedAt = Date()
-        interrupted.bytesDownloaded = 4
-        interrupted.totalBytes = 13
+        recoverableUnfinished.status = .downloading
+        recoverableUnfinished.startedAt = Date()
+        recoverableUnfinished.bytesDownloaded = 4
+        recoverableUnfinished.totalBytes = 13
+
+        var nonRecoverableUnfinished = DownloadJob(
+            accountID: "browser",
+            remoteName: "",
+            providerID: .browser,
+            engineID: .webkit,
+            resourceType: .file,
+            sourcePath: "https://example.test/session.bin",
+            name: "session.bin",
+            isDirectory: false,
+            destinationURL: testRoot.appendingPathComponent("session.bin"),
+            expectedSize: 10,
+            allowOverwrite: false,
+            metadata: ["browserDownload": "true", "webkitDownloadID": UUID().uuidString]
+        )
+        nonRecoverableUnfinished.status = .downloading
+        nonRecoverableUnfinished.startedAt = Date()
+
+        let previouslyInterruptedDest = testRoot.appendingPathComponent("prev-interrupted.txt")
+        var previouslyInterrupted = DownloadJob(
+            accountID: "local:test",
+            remoteName: "",
+            sourcePath: localSource.path,
+            name: "prev-interrupted.txt",
+            isDirectory: false,
+            destinationURL: previouslyInterruptedDest,
+            expectedSize: 13,
+            allowOverwrite: false
+        )
+        previouslyInterrupted.status = .interrupted
+        previouslyInterrupted.startedAt = Date()
 
         let integrationHistoryURL = testRoot.appendingPathComponent("integration-history.json")
         let integrationStore = DownloadHistoryStore(fileURL: integrationHistoryURL)
-        try? integrationStore.save([interrupted])
+        try? integrationStore.save([recoverableUnfinished, nonRecoverableUnfinished, previouslyInterrupted])
 
         let manager = DownloadManager(
             maxConcurrentDownloads: 1,
             historyStore: integrationStore,
             serviceProvider: { _ in rcloneService }
         )
-        check(manager.jobs.count == 1, "DownloadManager загружает историю при запуске")
-        check(manager.jobs.first?.status == .interrupted, "незавершённое задание становится interrupted")
-        check(manager.activeJobs.isEmpty, "interrupted не запускается автоматически")
+        check(manager.jobs.count == 3, "DownloadManager loads persisted history on launch")
+        check(
+            manager.jobs.first { $0.id == recoverableUnfinished.id }?.status == .paused,
+            "recoverable unfinished rclone job is promoted to .paused on launch"
+        )
+        check(
+            manager.jobs.first { $0.id == nonRecoverableUnfinished.id }?.status == .interrupted,
+            "non-recoverable unfinished webkit job remains .interrupted on launch"
+        )
+        check(
+            manager.jobs.first { $0.id == previouslyInterrupted.id }?.status == .interrupted,
+            "previously .interrupted job is not promoted to .paused"
+        )
+        check(manager.activeJobs.isEmpty, "promoted .paused and .interrupted jobs do not auto-start")
 
-        if let interruptedID = manager.jobs.first?.id {
-            let retryID = manager.retry(jobID: interruptedID)
-            check(retryID != nil, "повтор interrupted создаёт новое задание")
-            if let retryID {
-                let done = await waitUntil(timeout: 30) {
-                    manager.jobs.first { $0.id == retryID }?.status.isTerminal == true
-                }
-                let retryJob = manager.jobs.first { $0.id == retryID }
-                check(done && retryJob?.status == .completed, "повтор interrupted завершается успешно")
-                check(FileManager.default.fileExists(atPath: localDestination.path), "повтор создаёт файл")
-                check(
-                    (try? String(contentsOf: localDestination, encoding: .utf8)) == "retry content",
-                    "повтор сохраняет корректное содержимое"
-                )
+        manager.resume(jobID: recoverableUnfinished.id)
+        let resumedDone = await waitUntil(timeout: 30) {
+            manager.jobs.first { $0.id == recoverableUnfinished.id }?.status.isTerminal == true
+        }
+        let resumedJob = manager.jobs.first { $0.id == recoverableUnfinished.id }
+        check(resumedDone && resumedJob?.status == .completed, "resuming launch-recovered .paused job completes")
+        check(FileManager.default.fileExists(atPath: localDestination.path), "resumed job creates file")
+        check(
+            (try? String(contentsOf: localDestination, encoding: .utf8)) == "retry content",
+            "resumed job writes expected content"
+        )
+
+        let retryID = manager.retry(jobID: previouslyInterrupted.id)
+        check(retryID == previouslyInterrupted.id, "retry of .interrupted job reuses the same UUID in place")
+        if let retryID {
+            let done = await waitUntil(timeout: 30) {
+                manager.jobs.first { $0.id == retryID }?.status.isTerminal == true
             }
+            let retryJob = manager.jobs.first { $0.id == retryID }
+            check(done && retryJob?.status == .completed, "in-place retry of .interrupted job completes")
+            check(
+                manager.jobs.filter { $0.id == previouslyInterrupted.id }.count == 1,
+                "in-place retry leaves no duplicate entry in jobs"
+            )
+            check(
+                (try? String(contentsOf: previouslyInterruptedDest, encoding: .utf8)) == "retry content",
+                "in-place retry preserves expected content"
+            )
         }
 
         manager.clearHistory()

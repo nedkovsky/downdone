@@ -967,8 +967,14 @@ final class YTDLPService: @unchecked Sendable {
             "--print", "before_dl:DD_STAGE downloading",
             "--print", "after_move:DD_FILE %(.{filepath,title,uploader,width,height,duration,ext})j"
         ]
+        if !isLive {
+            // Abort VOD HLS/DASH downloads instead of silently skipping unavailable fragments.
+            arguments.append("--abort-on-unavailable-fragment")
+        }
 
         if isLive {
+            // Do not pass -xerror to ffmpeg here: with -live_start_index -2 -dts_delta_threshold 1,
+            // ffmpeg treats benign initial DTS adjustments on healthy HLS streams as fatal (exit 234).
             arguments += ["--no-live-from-start", "--no-hls-use-mpegts",
                           "--downloader-args", "ffmpeg_o:-t \(options.boundedLiveMinutes * 60)"]
             let selectedFormats = [selection.videoFormat, selection.audioFormat].compactMap { $0 }

@@ -1235,7 +1235,7 @@ exit 0
     // Mock ffprobe script returning valid MKV 1080p video + opus audio
     let fake_ffprobe = bin_dir.join("ffprobe");
     let ffprobe_script = r#"#!/bin/sh
-echo '{"format":{"format_name":"matroska,webm"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"opus"}]}'
+echo '{"format":{"format_name":"matroska,webm","duration":"212.5"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"opus"}]}'
 exit 0
 "#;
     std::fs::write(&fake_ffprobe, ffprobe_script).unwrap();
@@ -1732,4 +1732,1003 @@ async fn photo_item_download_verifies_magic_bytes_and_delivers_atomically() {
     .unwrap_err();
     assert!(matches!(err, MediaError::FileVerificationFailed(_)));
     assert!(!dest_dir.join("Bad Pin.png").exists());
+}
+
+// MARK: - 10. Duration Verification, Format Pinning, Sanitization & Cleanup Tests
+
+mod media_engine_integrity_tests {
+    use super::*;
+    use downdone_core::media::{
+        engine::{
+            clear_pinned_formats, load_pinned_formats, sanitize_working_directory,
+            save_pinned_formats, select_and_persist_format_plan, unique_directory_key,
+            verify_probed_duration, verify_probed_media_with_duration, RecoveredMediaFile,
+            RESUME_FORMATS_FILENAME,
+        },
+        MediaStreamFormat, MediaTrackState,
+    };
+
+    fn make_media_job(
+        url: &str,
+        name: &str,
+        local_path: &Path,
+        engine_id: DownloadEngineKind,
+        metadata: BTreeMap<String, String>,
+    ) -> DownloadJob {
+        DownloadJob::from(PersistedDownloadJob {
+            id: Uuid::new_v4(),
+            account_id: String::new(),
+            remote_name: String::new(),
+            public_key: None,
+            provider_id: "media".into(),
+            engine_id,
+            is_directory: false,
+            resource_type: LinkResourceType::Video,
+            source_path: url.into(),
+            name: name.into(),
+            local_path: local_path.to_string_lossy().into_owned(),
+            expected_size: None,
+            allow_overwrite: false,
+            metadata,
+            added_at: Utc::now(),
+            status: DownloadStatus::Preparing,
+            started_at: None,
+            completed_at: None,
+            bytes_downloaded: 0,
+            total_bytes: None,
+            error_message: None,
+            torrent: None,
+            media_options_json: None,
+            selected_torrent_files: None,
+            torrent_metadata_path: None,
+            provider_label: None,
+            media_thumbnail_url: None,
+            schema_version: 4,
+        })
+    }
+
+    #[test]
+    fn vod_args_abort_on_unavailable_fragment_but_live_and_probe_omit_it() {
+        let tools = MediaToolPaths {
+            yt_dlp: PathBuf::from("/opt/bin/yt-dlp"),
+            ffmpeg: None,
+            ffprobe: None,
+            quickjs: None,
+        };
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let vod_dl_args = build_hardened_ytdlp_args(&YtdlpArgsConfig {
+            tools: &tools,
+            proxy_url: None,
+            cookie_file: None,
+            is_live: false,
+            no_playlist: true,
+            extra_args: &["--newline".to_string()],
+            url,
+        });
+        assert!(vod_dl_args.contains(&"--abort-on-unavailable-fragment".to_string()));
+
+        let probe_args = build_hardened_ytdlp_args(&YtdlpArgsConfig {
+            tools: &tools,
+            proxy_url: None,
+            cookie_file: None,
+            is_live: false,
+            no_playlist: true,
+            extra_args: &["--dump-single-json".to_string(), "--no-download".to_string()],
+            url,
+        });
+        assert!(!probe_args.contains(&"--abort-on-unavailable-fragment".to_string()));
+
+        let live_args = build_hardened_ytdlp_args(&YtdlpArgsConfig {
+            tools: &tools,
+            proxy_url: None,
+            cookie_file: None,
+            is_live: true,
+            no_playlist: true,
+            extra_args: &["--newline".to_string()],
+            url,
+        });
+        assert!(!live_args.contains(&"--abort-on-unavailable-fragment".to_string()));
+
+        // build_download_args sets it for VOD and omits for live.
+        let meta = parse_ytdlp_json(
+            &serde_json::to_vec(&youtube_multi_stream_fixture()).unwrap(),
+            MediaPlatform::Youtube,
+            url,
+        )
+        .unwrap();
+        let opts = MediaExportOptions::default();
+        let plan = build_format_selector(&meta, &opts).unwrap();
+        let dir = TempDir::new().unwrap();
+        let vod_full =
+            build_download_args(&tools, url, dir.path(), &plan, &opts, None, None, false, &[]);
+        assert!(vod_full.contains(&"--abort-on-unavailable-fragment".to_string()));
+        let live_full =
+            build_download_args(&tools, url, dir.path(), &plan, &opts, None, None, true, &[]);
+        assert!(!live_full.contains(&"--abort-on-unavailable-fragment".to_string()));
+    }
+
+    #[test]
+    fn ffprobe_duration_parsing_and_truncation_verification() {
+        // String and numeric durations parsed cleanly; N/A / NaN ignored.
+        let p_num = parse_ffprobe_json(
+            br#"{"format":{"format_name":"matroska,webm","duration":185.5},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"opus"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p_num.duration, Some(185.5));
+
+        let p_str = parse_ffprobe_json(
+            br#"{"format":{"format_name":"mp4","duration":"177.000"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p_str.duration, Some(177.0));
+
+        let p_na = parse_ffprobe_json(
+            br#"{"format":{"format_name":"mp4","duration":"N/A"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p_na.duration, None);
+
+        let p_nan = parse_ffprobe_json(
+            br#"{"format":{"format_name":"mp4","duration":"NaN"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p_nan.duration, None);
+
+        // Zero/negative durations always fail regardless of expected_duration.
+        let mut p_zero = p_num.clone();
+        p_zero.duration = Some(0.0);
+        assert!(matches!(
+            verify_probed_duration(&p_zero, None),
+            Err(MediaError::FileVerificationFailed(_))
+        ));
+        assert!(matches!(
+            verify_probed_duration(&p_zero, Some(5.0)),
+            Err(MediaError::FileVerificationFailed(_))
+        ));
+        p_zero.duration = Some(-1.0);
+        assert!(matches!(
+            verify_probed_duration(&p_zero, None),
+            Err(MediaError::FileVerificationFailed(_))
+        ));
+
+        // Expected < 15.0 or None permits missing duration.
+        assert!(verify_probed_duration(&p_na, None).is_ok());
+        assert!(verify_probed_duration(&p_na, Some(10.0)).is_ok());
+
+        // Expected >= 15.0 enforces actual > 0 and actual >= (expected * 0.90 - 3.0).max(0.0).
+        // For expected = 200.0 -> min_allowed = 177.0.
+        assert!(verify_probed_duration(&p_na, Some(200.0)).is_err());
+        assert!(verify_probed_duration(&p_str, Some(200.0)).is_ok());
+
+        let mut p_trunc = p_num.clone();
+        p_trunc.duration = Some(120.0);
+        let yt_meta = parse_ytdlp_json(
+            &serde_json::to_vec(&youtube_multi_stream_fixture()).unwrap(),
+            MediaPlatform::Youtube,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+        .unwrap();
+        let opts = MediaExportOptions::default();
+        let plan = build_format_selector(&yt_meta, &opts).unwrap();
+        assert!(matches!(
+            verify_probed_media_with_duration(&p_trunc, &opts, &plan, "mkv", Some(200.0)),
+            Err(MediaError::FileVerificationFailed(_))
+        ));
+        assert!(verify_probed_media_with_duration(&p_num, &opts, &plan, "mkv", Some(200.0)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_engine_rejects_truncated_output_duration_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let app_support = tmp.path().join("app_support");
+        let dest_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let fixture_path = tmp.path().join("fixture.json");
+        std::fs::write(
+            &fixture_path,
+            serde_json::to_string(&youtube_multi_stream_fixture()).unwrap(),
+        )
+        .unwrap();
+
+        let fake_ytdlp = bin_dir.join("yt-dlp");
+        std::fs::write(
+            &fake_ytdlp,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"--dump-single-json\" ]; then cat \"{}\"; exit 0; fi; done\nWORK=\"\"; PREV=\"\"\nfor a in \"$@\"; do if [ \"$PREV\" = \"--paths\" ]; then WORK=\"$a\"; fi; PREV=\"$a\"; done\nprintf 'TRUNCATED_MKV' > \"$WORK/source.mkv\"\necho \"DDFILE $WORK/source.mkv\"\n",
+                fixture_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Expected duration in fixture is 212.5s; return truncated 42.0s from ffprobe!
+        let fake_ffprobe = bin_dir.join("ffprobe");
+        std::fs::write(
+            &fake_ffprobe,
+            "#!/bin/sh\necho '{\"format\":{\"format_name\":\"matroska,webm\",\"duration\":\"42.0\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":1920,\"height\":1080},{\"codec_type\":\"audio\",\"codec_name\":\"opus\"}]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = MediaToolPaths {
+            yt_dlp: fake_ytdlp,
+            ffmpeg: None,
+            ffprobe: Some(fake_ffprobe),
+            quickjs: None,
+        };
+        let secret_store = Arc::new(InMemorySecretStore::default());
+        let cache = Arc::new(MediaMetadataCache::new());
+        let cookies = Arc::new(MediaCookieStore::with_cache(secret_store, Arc::clone(&cache)));
+        let service = Arc::new(
+            MediaService::new(tools, cookies, cache).with_temp_root(tmp.path().join("temp")),
+        );
+        let engine = YtdlpDownloadEngine::new(service, &app_support);
+
+        let mut meta_map = BTreeMap::new();
+        meta_map.insert("mediaMode".into(), "video".into());
+        meta_map.insert("mediaQuality".into(), "1080p".into());
+        meta_map.insert("mediaContainer".into(), "mkv".into());
+        let job = make_media_job(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "Truncated",
+            &dest_dir.join("Truncated.mkv"),
+            DownloadEngineKind::Ytdlp,
+            meta_map,
+        );
+
+        let outcome = engine
+            .execute(
+                &job,
+                JobControl::default(),
+                Arc::new(|_: DownloadEngineProgress| {}),
+            )
+            .await;
+        assert!(
+            matches!(outcome, DownloadExecutionOutcome::Failed(ref m) if m.contains("unexpected end of data")),
+            "expected truncated VOD failure, got {outcome:?}"
+        );
+        assert!(!dest_dir.join("Truncated.mkv").exists());
+    }
+
+    #[test]
+    fn format_pinning_persists_prefers_pinned_and_falls_back_on_missing_or_corrupt() {
+        let tmp = TempDir::new().unwrap();
+        let work_dir = tmp.path();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let mut metadata = parse_ytdlp_json(
+            &serde_json::to_vec(&youtube_multi_stream_fixture()).unwrap(),
+            MediaPlatform::Youtube,
+            url,
+        )
+        .unwrap();
+        let opts = MediaExportOptions {
+            mode: MediaDownloadMode::Video,
+            quality_id: "1080p".into(),
+            video_container: MediaVideoContainer::Auto,
+            ..Default::default()
+        };
+
+        // 1. Initial selection persists `resume-formats.json`.
+        let first_plan = select_and_persist_format_plan(&metadata, &opts, work_dir).unwrap();
+        assert_eq!(first_plan.format_selector, "137+251");
+        let pinned = load_pinned_formats(work_dir).expect("pin file must be created");
+        assert_eq!(pinned.video_format_id.as_deref(), Some("137"));
+        assert_eq!(pinned.audio_format_id.as_deref(), Some("251"));
+
+        // 2. Fresh metadata adds a higher-scored format `999-better` at 1080p MP4:
+        //    pinned `137+251` MUST still be chosen on resume!
+        metadata.formats.push(MediaStreamFormat {
+            format_id: "999-better".into(),
+            ext: "mp4".into(),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(60.0),
+            video_codec: Some("h264".into()),
+            audio_codec: None,
+            total_bitrate: Some(9000.0),
+            audio_bitrate: None,
+            file_size: Some(80_000_000),
+            file_size_approx: None,
+            language: None,
+            has_drm: false,
+            video_state: MediaTrackState::Present,
+            audio_state: MediaTrackState::Absent,
+            is_hls: false,
+        });
+        let direct_fresh = build_format_selector(&metadata, &opts).unwrap();
+        assert_eq!(direct_fresh.video_format_id.as_deref(), Some("999-better"));
+
+        let resumed_plan = select_and_persist_format_plan(&metadata, &opts, work_dir).unwrap();
+        assert_eq!(resumed_plan.format_selector, "137+251");
+
+        // 3. Corrupt JSON falls back cleanly and refreshes `resume-formats.json`.
+        std::fs::write(work_dir.join(RESUME_FORMATS_FILENAME), b"{corrupt-json").unwrap();
+        assert!(load_pinned_formats(work_dir).is_none());
+        let recovered = select_and_persist_format_plan(&metadata, &opts, work_dir).unwrap();
+        assert_eq!(recovered.video_format_id.as_deref(), Some("999-better"));
+        assert_eq!(
+            load_pinned_formats(work_dir)
+                .unwrap()
+                .video_format_id
+                .as_deref(),
+            Some("999-better")
+        );
+
+        // 4. Missing pinned ID in fresh metadata falls back cleanly to available stream.
+        metadata.formats.retain(|f| f.format_id != "999-better");
+        let fallback_plan = select_and_persist_format_plan(&metadata, &opts, work_dir).unwrap();
+        assert_eq!(fallback_plan.format_selector, "137+251");
+        assert_eq!(
+            load_pinned_formats(work_dir)
+                .unwrap()
+                .video_format_id
+                .as_deref(),
+            Some("137")
+        );
+
+        // 5. `bv*+ba/b` fallback removes `resume-formats.json`.
+        let fb_meta = parse_ytdlp_json(
+            &serde_json::to_vec(&facebook_incomplete_fixture()).unwrap(),
+            MediaPlatform::Facebook,
+            "https://www.facebook.com/watch/?v=123",
+        )
+        .unwrap();
+        let fb_plan = build_format_selector(&fb_meta, &MediaExportOptions::default()).unwrap();
+        assert_eq!(fb_plan.format_selector, "bv*+ba/b");
+        save_pinned_formats(&fb_plan, work_dir);
+        assert!(!work_dir.join(RESUME_FORMATS_FILENAME).exists());
+
+        // 6. Live streams never persist pin files.
+        let mut live_meta = metadata.clone();
+        live_meta.is_live = true;
+        let _live_plan = select_and_persist_format_plan(&live_meta, &opts, work_dir).unwrap();
+        assert!(!work_dir.join(RESUME_FORMATS_FILENAME).exists());
+
+        // 7. clear_pinned_formats removes existing pin file.
+        let _ = select_and_persist_format_plan(&metadata, &opts, work_dir).unwrap();
+        assert!(work_dir.join(RESUME_FORMATS_FILENAME).exists());
+        clear_pinned_formats(work_dir);
+        assert!(!work_dir.join(RESUME_FORMATS_FILENAME).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_engine_stale_cache_format_unavailable_clears_pin_and_retries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let app_support = tmp.path().join("app_support");
+        let dest_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let fresh_fixture = tmp.path().join("fresh.json");
+        std::fs::write(
+            &fresh_fixture,
+            serde_json::to_string(&youtube_multi_stream_fixture()).unwrap(),
+        )
+        .unwrap();
+
+        let dl_counter = tmp.path().join("dl_count.txt");
+        let fake_ytdlp = bin_dir.join("yt-dlp");
+        std::fs::write(
+            &fake_ytdlp,
+            format!(
+                r#"#!/bin/sh
+for a in "$@"; do if [ "$a" = "--dump-single-json" ]; then cat "{}"; exit 0; fi; done
+FMT=""
+WORK=""
+PREV=""
+for a in "$@"; do
+  if [ "$PREV" = "-f" ]; then FMT="$a"; fi
+  if [ "$PREV" = "--paths" ]; then WORK="$a"; fi
+  PREV="$a"
+done
+echo "$FMT" >> "{}"
+if [ "$FMT" = "stale999+stale_aud" ]; then
+  echo "ERROR: Requested format is not available" >&2
+  exit 1
+fi
+printf 'FRESH_MKV_OK' > "$WORK/source.mkv"
+echo "DDFILE $WORK/source.mkv"
+"#,
+                fresh_fixture.display(),
+                dl_counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_ffprobe = bin_dir.join("ffprobe");
+        std::fs::write(
+            &fake_ffprobe,
+            "#!/bin/sh\necho '{\"format\":{\"format_name\":\"matroska,webm\",\"duration\":\"212.5\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":1920,\"height\":1080},{\"codec_type\":\"audio\",\"codec_name\":\"opus\"}]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = MediaToolPaths {
+            yt_dlp: fake_ytdlp,
+            ffmpeg: None,
+            ffprobe: Some(fake_ffprobe),
+            quickjs: None,
+        };
+        let secret_store = Arc::new(InMemorySecretStore::default());
+        let cache = Arc::new(MediaMetadataCache::new());
+        let cookies = Arc::new(MediaCookieStore::with_cache(secret_store, Arc::clone(&cache)));
+
+        // Pre-populate cache with stale format IDs `stale999` + `stale_aud`.
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let mut stale_meta = parse_ytdlp_json(
+            &serde_json::to_vec(&youtube_multi_stream_fixture()).unwrap(),
+            MediaPlatform::Youtube,
+            url,
+        )
+        .unwrap();
+        stale_meta.formats = vec![
+            MediaStreamFormat {
+                format_id: "stale999".into(),
+                ext: "mp4".into(),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(60.0),
+                video_codec: Some("h264".into()),
+                audio_codec: None,
+                total_bitrate: Some(5000.0),
+                audio_bitrate: None,
+                file_size: Some(40_000_000),
+                file_size_approx: None,
+                language: None,
+                has_drm: false,
+                video_state: MediaTrackState::Present,
+                audio_state: MediaTrackState::Absent,
+                is_hls: false,
+            },
+            MediaStreamFormat {
+                format_id: "stale_aud".into(),
+                ext: "webm".into(),
+                width: None,
+                height: None,
+                fps: None,
+                video_codec: None,
+                audio_codec: Some("opus".into()),
+                total_bitrate: Some(160.0),
+                audio_bitrate: Some(160.0),
+                file_size: Some(3_000_000),
+                file_size_approx: None,
+                language: None,
+                has_drm: false,
+                video_state: MediaTrackState::Absent,
+                audio_state: MediaTrackState::Present,
+                is_hls: false,
+            },
+        ];
+        let rev = cache.auth_revision("youtube");
+        cache.put(url, MediaPlatform::Youtube, rev, stale_meta);
+
+        let service = Arc::new(
+            MediaService::new(tools, cookies, cache).with_temp_root(tmp.path().join("temp")),
+        );
+        let engine = YtdlpDownloadEngine::new(service, &app_support);
+
+        let mut meta_map = BTreeMap::new();
+        meta_map.insert("mediaMode".into(), "video".into());
+        meta_map.insert("mediaQuality".into(), "1080p".into());
+        meta_map.insert("mediaContainer".into(), "mkv".into());
+        let job = make_media_job(
+            url,
+            "Recovered Format",
+            &dest_dir.join("Recovered Format.mkv"),
+            DownloadEngineKind::Ytdlp,
+            meta_map,
+        );
+
+        let outcome = engine
+            .execute(
+                &job,
+                JobControl::default(),
+                Arc::new(|_: DownloadEngineProgress| {}),
+            )
+            .await;
+        assert_eq!(outcome, DownloadExecutionOutcome::Completed);
+        assert_eq!(
+            std::fs::read(dest_dir.join("Recovered Format.mkv")).unwrap(),
+            b"FRESH_MKV_OK"
+        );
+        let attempts: Vec<String> = std::fs::read_to_string(&dl_counter)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(attempts, vec!["stale999+stale_aud", "248+251"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sanitize_working_directory_cleans_partials_and_recovers_valid_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_ffprobe = bin_dir.join("ffprobe");
+        let ffprobe_status_file = tmp.path().join("ffprobe_duration.txt");
+        std::fs::write(&ffprobe_status_file, "212.5").unwrap();
+        std::fs::write(
+            &fake_ffprobe,
+            format!(
+                r#"#!/bin/sh
+DUR=$(cat "{}")
+echo '{{"format":{{"format_name":"matroska,webm","duration":"'"$DUR"'"}},"streams":[{{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}},{{"codec_type":"audio","codec_name":"opus"}}]}}'
+"#,
+                ffprobe_status_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = MediaToolPaths {
+            yt_dlp: PathBuf::from("/bin/true"),
+            ffmpeg: None,
+            ffprobe: Some(fake_ffprobe),
+            quickjs: None,
+        };
+
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let meta = parse_ytdlp_json(
+            &serde_json::to_vec(&youtube_multi_stream_fixture()).unwrap(),
+            MediaPlatform::Youtube,
+            url,
+        )
+        .unwrap();
+        let opts = MediaExportOptions {
+            mode: MediaDownloadMode::Video,
+            quality_id: "1080p".into(),
+            video_container: MediaVideoContainer::Mkv,
+            include_subtitles: true,
+            subtitle_language: Some("en".into()),
+            include_thumbnail: true,
+            ..Default::default()
+        };
+        let plan = build_format_selector(&meta, &opts).unwrap();
+
+        // Case A: `.temp` files, symlinks, and half-written `source.mkv` alongside `.part` are cleaned!
+        let work_a = tmp.path().join("work_a");
+        std::fs::create_dir_all(&work_a).unwrap();
+        let outside = tmp.path().join("outside_secret.txt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::write(work_a.join("source.temp"), b"t").unwrap();
+        std::fs::write(work_a.join("source.temp.mkv"), b"t2").unwrap();
+        std::os::unix::fs::symlink(&outside, work_a.join("source.mkv")).unwrap();
+        assert!(sanitize_working_directory(&work_a, &tools, &meta, &opts, &plan)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!work_a.join("source.temp").exists());
+        assert!(!work_a.join("source.temp.mkv").exists());
+        assert!(std::fs::symlink_metadata(work_a.join("source.mkv")).is_err());
+        assert!(outside.exists());
+
+        std::fs::write(work_a.join("source.mkv"), b"half-written").unwrap();
+        std::fs::write(work_a.join("source.f137.mp4"), b"stream1").unwrap();
+        std::fs::write(work_a.join("source.f251.webm.part"), b"part").unwrap();
+        assert!(sanitize_working_directory(&work_a, &tools, &meta, &opts, &plan)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!work_a.join("source.mkv").exists());
+        assert!(work_a.join("source.f137.mp4").exists());
+        assert!(work_a.join("source.f251.webm.part").exists());
+
+        // Case B: Truncated standalone `source.mkv` fails duration check and is removed.
+        let work_b = tmp.path().join("work_b");
+        std::fs::create_dir_all(&work_b).unwrap();
+        std::fs::write(&ffprobe_status_file, "10.0").unwrap();
+        std::fs::write(work_b.join("source.mkv"), b"truncated-mkv").unwrap();
+        assert!(sanitize_working_directory(&work_b, &tools, &meta, &opts, &plan)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!work_b.join("source.mkv").exists());
+
+        // Case C: Valid finalized `source.mkv` + corrupt `cover.jpg` -> removes both and re-downloads.
+        std::fs::write(&ffprobe_status_file, "212.5").unwrap();
+        std::fs::write(work_b.join("source.mkv"), b"valid-mkv").unwrap();
+        std::fs::write(work_b.join("captions.en.srt"), b"1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+            .unwrap();
+        std::fs::write(work_b.join("cover.jpg"), b"NOT_A_JPEG").unwrap();
+        assert!(sanitize_working_directory(&work_b, &tools, &meta, &opts, &plan)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!work_b.join("cover.jpg").exists());
+        assert!(!work_b.join("source.mkv").exists());
+
+        // Case D: Valid finalized `source.mkv` + valid companions recovers directly!
+        std::fs::write(work_b.join("source.mkv"), b"READY_MKV").unwrap();
+        std::fs::write(work_b.join("cover.jpg"), &[0xFF, 0xD8, 0xFF, 0xE0, 0x00]).unwrap();
+        let recovered = sanitize_working_directory(&work_b, &tools, &meta, &opts, &plan)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered,
+            Some(RecoveredMediaFile {
+                source: work_b.join("source.mkv"),
+                actual_extension: "mkv".into(),
+            })
+        );
+
+        // Case E: Audio Mp3 conversion crash preserves valid raw `source.webm` and deletes broken `source.mp3`.
+        let audio_opts = MediaExportOptions {
+            mode: MediaDownloadMode::Audio,
+            audio_format: MediaAudioFormat::Mp3,
+            mp3_bitrate_kbps: 192,
+            ..Default::default()
+        };
+        let audio_plan = build_format_selector(&meta, &audio_opts).unwrap();
+        let work_aud = tmp.path().join("work_aud");
+        std::fs::create_dir_all(&work_aud).unwrap();
+        std::fs::write(work_aud.join("source.webm"), b"RAW_OPUS_WEBM").unwrap();
+        std::fs::write(work_aud.join("source.mp3"), b"BROKEN_MP3").unwrap();
+        assert!(
+            sanitize_working_directory(&work_aud, &tools, &meta, &audio_opts, &audio_plan)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(work_aud.join("source.webm").exists());
+        assert!(!work_aud.join("source.mp3").exists());
+
+        // Case F: End-to-end crash-before-move recovery in `YtdlpDownloadEngine::execute`:
+        //         yt-dlp would fail (`exit 1`) under `--no-overwrites`, but recovery finalizes `source.mkv`!
+        let app_support = tmp.path().join("app_support");
+        let dl_dir = tmp.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let failing_ytdlp = bin_dir.join("yt-dlp-fail");
+        let fixture_path = tmp.path().join("fixture_recover.json");
+        std::fs::write(
+            &fixture_path,
+            serde_json::to_string(&youtube_multi_stream_fixture()).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &failing_ytdlp,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"--dump-single-json\" ]; then cat \"{}\"; exit 0; fi; done\necho \"yt-dlp should not have run\" >&2\nexit 1\n",
+                fixture_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&failing_ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut engine_tools = tools;
+        engine_tools.yt_dlp = failing_ytdlp;
+        let secret_store = Arc::new(InMemorySecretStore::default());
+        let cache = Arc::new(MediaMetadataCache::new());
+        let cookies = Arc::new(MediaCookieStore::with_cache(secret_store, Arc::clone(&cache)));
+        let service = Arc::new(
+            MediaService::new(engine_tools, cookies, cache).with_temp_root(tmp.path().join("t")),
+        );
+        let engine = YtdlpDownloadEngine::new(service, &app_support);
+
+        let transfer_id = Uuid::new_v4();
+        let pre_work = app_support.join("MediaWork").join(transfer_id.to_string());
+        std::fs::create_dir_all(&pre_work).unwrap();
+        std::fs::write(pre_work.join("source.mkv"), b"CRASH_BEFORE_MOVE_MKV").unwrap();
+        std::fs::write(
+            pre_work.join("captions.en.srt"),
+            b"1\n00:00:01,000 --> 00:00:02,000\nLine 1\n",
+        )
+        .unwrap();
+        std::fs::write(pre_work.join("cover.jpg"), &[0xFF, 0xD8, 0xFF, 0xE0, 0x00]).unwrap();
+
+        let mut job_meta = BTreeMap::new();
+        job_meta.insert("mediaMode".into(), "video".into());
+        job_meta.insert("mediaQuality".into(), "1080p".into());
+        job_meta.insert("mediaContainer".into(), "mkv".into());
+        job_meta.insert("mediaIncludeSubtitles".into(), "true".into());
+        job_meta.insert("mediaSubtitleLanguage".into(), "en".into());
+        job_meta.insert("mediaSaveCover".into(), "true".into());
+        job_meta.insert("mediaTransferID".into(), transfer_id.to_string());
+
+        let job = make_media_job(
+            url,
+            "Recovered Video",
+            &dl_dir.join("Recovered Video.mkv"),
+            DownloadEngineKind::Ytdlp,
+            job_meta,
+        );
+        let outcome = engine
+            .execute(
+                &job,
+                JobControl::default(),
+                Arc::new(|_: DownloadEngineProgress| {}),
+            )
+            .await;
+        assert_eq!(outcome, DownloadExecutionOutcome::Completed);
+        assert_eq!(
+            std::fs::read(dl_dir.join("Recovered Video.mkv")).unwrap(),
+            b"CRASH_BEFORE_MOVE_MKV"
+        );
+        assert!(dl_dir.join("Recovered Video.en.srt").exists());
+        assert!(dl_dir.join("Recovered Video.cover.jpg").exists());
+        assert!(!pre_work.exists());
+    }
+
+    #[test]
+    fn cleanup_removed_job_safely_removes_work_dirs_and_blocks_unsafe_targets() {
+        let tmp = TempDir::new().unwrap();
+        let app_support = tmp.path().join("app_support");
+        let secret_store = Arc::new(InMemorySecretStore::default());
+        let cache = Arc::new(MediaMetadataCache::new());
+        let cookies = Arc::new(MediaCookieStore::with_cache(secret_store, Arc::clone(&cache)));
+        let service = Arc::new(MediaService::new(
+            MediaToolPaths {
+                yt_dlp: PathBuf::from("yt-dlp"),
+                ffmpeg: None,
+                ffprobe: None,
+                quickjs: None,
+            },
+            cookies,
+            cache,
+        ));
+        let engine = YtdlpDownloadEngine::new(service, &app_support);
+        let work_root = engine.work_root().to_path_buf();
+        std::fs::create_dir_all(&work_root).unwrap();
+
+        // 1. Removes transferID directory and job_id directory for Ytdlp jobs.
+        let tid = Uuid::new_v4();
+        let tid_dir = work_root.join(tid.to_string());
+        std::fs::create_dir_all(&tid_dir).unwrap();
+        std::fs::write(tid_dir.join("source.mp4.part"), b"partial").unwrap();
+
+        let mut job_tid_meta = BTreeMap::new();
+        job_tid_meta.insert("mediaTransferID".into(), tid.to_string());
+        let job_tid = make_media_job(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "Clip",
+            &tmp.path().join("Clip.mp4"),
+            DownloadEngineKind::Ytdlp,
+            job_tid_meta,
+        );
+        let id_dir = engine.job_work_dir(job_tid.persisted.id);
+        std::fs::create_dir_all(&id_dir).unwrap();
+
+        engine.cleanup_removed_job(&job_tid);
+        assert!(!tid_dir.exists());
+        assert!(!id_dir.exists());
+
+        // 2. Removes legacy `unique_directory_key` work dir.
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let opts = MediaExportOptions::default();
+        let key_dir = work_root.join(unique_directory_key(url, &opts));
+        std::fs::create_dir_all(&key_dir).unwrap();
+        let job_legacy = make_media_job(
+            url,
+            "Legacy",
+            &tmp.path().join("Legacy.mp4"),
+            DownloadEngineKind::Ytdlp,
+            opts.to_job_metadata(),
+        );
+        engine.cleanup_removed_job(&job_legacy);
+        assert!(!key_dir.exists());
+
+        // 3. Ignores non-Ytdlp jobs even if directory matches job_id.
+        let non_media = make_media_job(
+            url,
+            "Other",
+            &tmp.path().join("Other.bin"),
+            DownloadEngineKind::Rclone,
+            BTreeMap::new(),
+        );
+        let non_media_dir = engine.job_work_dir(non_media.persisted.id);
+        std::fs::create_dir_all(&non_media_dir).unwrap();
+        engine.cleanup_removed_job(&non_media);
+        assert!(non_media_dir.exists());
+
+        // 4. Rejects symlinks pointing outside `work_root`.
+        #[cfg(unix)]
+        {
+            let outside_dir = tmp.path().join("outside_keep");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::fs::write(outside_dir.join("important.txt"), b"do-not-delete").unwrap();
+            let sym_tid = Uuid::new_v4();
+            let sym_path = work_root.join(sym_tid.to_string());
+            std::os::unix::fs::symlink(&outside_dir, &sym_path).unwrap();
+
+            let mut sym_meta = BTreeMap::new();
+            sym_meta.insert("mediaTransferID".into(), sym_tid.to_string());
+            let sym_job = make_media_job(
+                url,
+                "Sym",
+                &tmp.path().join("Sym.mp4"),
+                DownloadEngineKind::Ytdlp,
+                sym_meta,
+            );
+            engine.cleanup_removed_job(&sym_job);
+            assert!(std::fs::symlink_metadata(&sym_path).is_ok());
+            assert!(outside_dir.join("important.txt").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn sanitize_working_directory_cross_platform_temp_partial_and_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let tools = MediaToolPaths {
+            yt_dlp: PathBuf::from("yt-dlp"),
+            ffmpeg: None,
+            ffprobe: None,
+            quickjs: None,
+        };
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let meta = parse_ytdlp_json(
+            &serde_json::to_vec(&youtube_multi_stream_fixture()).unwrap(),
+            MediaPlatform::Youtube,
+            url,
+        )
+        .unwrap();
+        let opts = MediaExportOptions {
+            mode: MediaDownloadMode::Video,
+            quality_id: "1080p".into(),
+            video_container: MediaVideoContainer::Mkv,
+            ..Default::default()
+        };
+        let plan = build_format_selector(&meta, &opts).unwrap();
+
+        let work = tmp.path().join("work_xplat");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("source.temp.mkv"), b"stale-temp").unwrap();
+        std::fs::write(work.join("source.mkv"), b"half-merged").unwrap();
+        std::fs::write(work.join("source.f248.webm.part"), b"partial").unwrap();
+
+        let res = sanitize_working_directory(&work, &tools, &meta, &opts, &plan)
+            .await
+            .unwrap();
+        assert!(res.is_none());
+        assert!(!work.join("source.temp.mkv").exists());
+        assert!(!work.join("source.mkv").exists());
+        assert!(work.join("source.f248.webm.part").exists());
+
+        std::fs::remove_file(work.join("source.f248.webm.part")).unwrap();
+        std::fs::write(work.join("source.mkv"), b"complete-mkv").unwrap();
+        let recovered = sanitize_working_directory(&work, &tools, &meta, &opts, &plan)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered,
+            Some(RecoveredMediaFile {
+                source: work.join("source.mkv"),
+                actual_extension: "mkv".into(),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_engine_graceful_termination_preserves_partials_and_pin_file() {
+        use downdone_core::{
+            cloud::coordinator::SystemClock,
+            downloads::{DownloadManager, DownloadManagerConfig},
+            platform::SleepProtecting,
+            stores::DownloadHistoryStore,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Default)]
+        struct NoopSleep;
+        impl SleepProtecting for NoopSleep {
+            fn acquire(&self) {}
+            fn release(&self) {}
+            fn is_active(&self) -> bool {
+                false
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let app_support = tmp.path().join("app_support");
+        let dest_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let fixture_path = tmp.path().join("fixture_term.json");
+        std::fs::write(
+            &fixture_path,
+            serde_json::to_string(&youtube_multi_stream_fixture()).unwrap(),
+        )
+        .unwrap();
+
+        let started_marker = tmp.path().join("started.marker");
+        let fake_ytdlp = bin_dir.join("yt-dlp");
+        std::fs::write(
+            &fake_ytdlp,
+            format!(
+                r#"#!/bin/sh
+for a in "$@"; do if [ "$a" = "--dump-single-json" ]; then cat "{}"; exit 0; fi; done
+WORK=""
+PREV=""
+for a in "$@"; do if [ "$PREV" = "--paths" ]; then WORK="$a"; fi; PREV="$a"; done
+printf 'PARTIAL_DATA' > "$WORK/source.f248.webm.part"
+touch "{}"
+echo "DDPROG downloading|128|1024|NA|1000|1"
+sleep 30
+"#,
+                fixture_path.display(),
+                started_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = MediaToolPaths {
+            yt_dlp: fake_ytdlp,
+            ffmpeg: None,
+            ffprobe: None,
+            quickjs: None,
+        };
+        let secret_store = Arc::new(InMemorySecretStore::default());
+        let cache = Arc::new(MediaMetadataCache::new());
+        let cookies = Arc::new(MediaCookieStore::with_cache(secret_store, Arc::clone(&cache)));
+        let service = Arc::new(
+            MediaService::new(tools, cookies, cache).with_temp_root(tmp.path().join("temp")),
+        );
+        let engine = Arc::new(YtdlpDownloadEngine::new(service, &app_support));
+
+        let mut engines: HashMap<DownloadEngineKind, Arc<dyn DownloadEngine>> = HashMap::new();
+        engines.insert(
+            DownloadEngineKind::Ytdlp,
+            Arc::clone(&engine) as Arc<dyn DownloadEngine>,
+        );
+        let manager = DownloadManager::new(
+            DownloadHistoryStore::new(tmp.path()),
+            Arc::new(NoopSleep),
+            engines,
+            Arc::new(SystemClock),
+            DownloadManagerConfig::default(),
+        )
+        .unwrap();
+
+        let transfer_id = Uuid::new_v4();
+        let mut meta_map = BTreeMap::new();
+        meta_map.insert("mediaMode".into(), "video".into());
+        meta_map.insert("mediaQuality".into(), "1080p".into());
+        meta_map.insert("mediaContainer".into(), "mkv".into());
+        meta_map.insert("mediaTransferID".into(), transfer_id.to_string());
+        let job = make_media_job(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "Term Video",
+            &dest_dir.join("Term Video.mkv"),
+            DownloadEngineKind::Ytdlp,
+            meta_map,
+        );
+        let _ = manager.enqueue_job(job);
+
+        for _ in 0..100 {
+            if started_marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(started_marker.exists(), "mock yt-dlp should have started");
+
+        manager.shutdown_for_termination().await;
+
+        let work_dir = app_support.join("MediaWork").join(transfer_id.to_string());
+        assert!(work_dir.join("source.f248.webm.part").exists());
+        assert!(work_dir.join(RESUME_FORMATS_FILENAME).exists());
+
+        let saved_jobs = DownloadHistoryStore::new(tmp.path()).load_raw().unwrap();
+        assert_eq!(saved_jobs.len(), 1);
+        assert_ne!(saved_jobs[0].persisted.status, DownloadStatus::Completed);
+        assert_ne!(saved_jobs[0].persisted.status, DownloadStatus::Cancelled);
+    }
 }

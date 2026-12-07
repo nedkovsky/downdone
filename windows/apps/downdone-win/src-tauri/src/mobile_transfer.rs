@@ -10,6 +10,7 @@ use downdone_core::{
     lan::{
         manager::{sanitize_device_name, LanShareManager},
         network,
+        notes::{normalize_note_id, LanNote},
     },
 };
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
@@ -80,6 +81,12 @@ struct Controller {
 struct BrowserState {
     downloads: Vec<DownloadInfo>,
     upload: Option<UploadInfo>,
+    notes: Vec<LanNote>,
+}
+
+#[derive(Deserialize)]
+struct NoteBody {
+    text: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -450,6 +457,11 @@ impl Bridge {
     }
 
     fn publish(&self, session: &Session) {
+        let notes = self
+            .controller
+            .upgrade()
+            .map(|c| c.lan.notes())
+            .unwrap_or_default();
         self.events.send_replace(BrowserState {
             downloads: session
                 .downloads
@@ -463,7 +475,19 @@ impl Bridge {
                 })
                 .collect(),
             upload: session.upload.as_ref().map(|upload| upload.info.clone()),
+            notes,
         });
+    }
+
+    fn publish_current(&self) {
+        let state = self.state.lock().unwrap();
+        if let Pairing::Connected(session) = &*state {
+            self.publish(session);
+        }
+    }
+
+    pub(super) fn lan_subscribe(&self) -> Option<watch::Receiver<downdone_core::lan::manager::LanSnapshot>> {
+        self.controller.upgrade().map(|c| c.lan.subscribe())
     }
 
     fn authorize(&self, key: &str, peer: IpAddr) -> bool {
@@ -522,6 +546,8 @@ impl Bridge {
                     (&Method::POST, "offer", []) if same_origin => self.offer(request).await,
                     (&Method::PUT, "upload", [id]) if same_origin => self.upload(request, id).await,
                     (&Method::DELETE, "upload", [id]) if same_origin => self.cancel_upload(id),
+                    (&Method::POST, "notes", []) if same_origin => self.add_note(request).await,
+                    (&Method::DELETE, "notes", [id]) if same_origin => self.delete_note(id),
                     (&Method::POST, "disconnect", []) if same_origin => {
                         // Let the acknowledgement leave the connection before stopping the listener.
                         let shutdown = self.shutdown.clone();
@@ -582,6 +608,9 @@ impl Bridge {
                 trusted_destination: None,
                 last_activity: Instant::now(),
             });
+            if let Pairing::Connected(connected) = &*state {
+                self.publish(connected);
+            }
             controller.events.send_replace(MobileSnapshot {
                 qr_url: None,
                 peer_name: Some(peer_name),
@@ -589,6 +618,45 @@ impl Bridge {
             });
         }
         json(&serde_json::json!({ "session": session }))
+    }
+
+    async fn add_note(&self, request: Request<Incoming>) -> Response {
+        let Some(payload) = read_json_limited::<NoteBody>(request, 24_576).await else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        let Some(controller) = self.controller.upgrade() else {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let peer_name = {
+            let state = self.state.lock().unwrap();
+            match &*state {
+                Pairing::Connected(session) => session.peer_name.clone(),
+                _ => return empty(StatusCode::FORBIDDEN),
+            }
+        };
+        match controller.lan.add_mobile_note(&payload.text, &peer_name) {
+            Ok(note) => {
+                self.publish_current();
+                let body = serde_json::to_value(note).unwrap_or_default();
+                let mut res = json(&body);
+                *res.status_mut() = StatusCode::CREATED;
+                res
+            }
+            Err(error) if error.contains("Maximum") => empty(StatusCode::CONFLICT),
+            Err(_) => empty(StatusCode::BAD_REQUEST),
+        }
+    }
+
+    fn delete_note(&self, raw_id: &str) -> Response {
+        let Some(note_id) = normalize_note_id(raw_id) else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        let Some(controller) = self.controller.upgrade() else {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let _ = controller.lan.delete_mobile_note(&note_id);
+        self.publish_current();
+        empty(StatusCode::NO_CONTENT)
     }
 }
 
@@ -604,12 +672,19 @@ fn header_is(request: &Request<Incoming>, name: &'static str, expected: &str) ->
 }
 
 async fn read_json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -> Option<T> {
+    read_json_limited(request, 2048).await
+}
+
+async fn read_json_limited<T: serde::de::DeserializeOwned>(
+    request: Request<Incoming>,
+    limit: usize,
+) -> Option<T> {
     if !header_is(&request, "content-type", "application/json") {
         return None;
     }
     let data = timeout(
         Duration::from_secs(5),
-        Limited::new(request.into_body(), 2048).collect(),
+        Limited::new(request.into_body(), limit).collect(),
     )
     .await
     .ok()?

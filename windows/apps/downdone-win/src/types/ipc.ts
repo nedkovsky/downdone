@@ -234,6 +234,14 @@ export interface LanReceivedInfo {
   path: string;
 }
 
+export interface LanNote {
+  id: string;
+  text: string;
+  authorDeviceID: string;
+  authorName: string;
+  createdAtMs: number;
+}
+
 export interface LanSnapshot {
   deviceId: string;
   deviceName: string;
@@ -245,6 +253,7 @@ export interface LanSnapshot {
   transfers: LanTransferInfo[];
   lastReceived: LanReceivedInfo | null;
   hasTrustedSenders: boolean;
+  notes: LanNote[];
 }
 
 export interface ShareFileDetails {
@@ -475,6 +484,7 @@ export interface P2pPreparedSendDto {
 export interface P2pReceiveStartedDto {
   receiveId: string;
   jobId: string;
+  stagingDir: string;
 }
 
 export interface TorrentAssociationStatusDto {

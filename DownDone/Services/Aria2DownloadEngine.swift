@@ -64,6 +64,7 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
     private let allowLoopbackForTesting: Bool
     private var pauseRequested: Set<UUID> = []
     private var sleepTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeRPCClients: [UUID: Aria2RPCClient] = [:]
 
     init(
         resolver: HTTPResolver = HTTPResolver(),
@@ -87,11 +88,23 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
         sleepTasks.removeValue(forKey: jobID)?.cancel()
     }
 
+    func prepareForTermination() async {
+        let clients = Array(activeRPCClients.values)
+        await withTaskGroup(of: Void.self) { group in
+            for rpc in clients {
+                group.addTask {
+                    await rpc.shutdown(force: false)
+                }
+            }
+        }
+    }
+
     func download(
         job: DownloadJob,
         progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
     ) async throws {
         defer {
+            activeRPCClients.removeValue(forKey: job.id)
             sleepTasks.removeValue(forKey: job.id)?.cancel()
             pauseRequested.remove(job.id)
         }
@@ -170,6 +183,7 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
 
         do {
             try await rpc.waitUntilReady()
+            activeRPCClients[job.id] = rpc
             SecureFiles.hideFromFinderIfPresent(aria2StateURL)
         } catch {
             processTask.cancel()
@@ -190,6 +204,7 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
 
                 if pauseRequested.contains(job.id) {
                     await Self.gracefulStop(processTask: processTask, rpc: rpc)
+                    activeRPCClients.removeValue(forKey: job.id)
                     pauseRequested.remove(job.id)
                     if Task.isCancelled {
                         throw CancellationError()
@@ -200,7 +215,12 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
                     let knownSize = info.size ?? lastSnapshot?.totalLength ?? job.expectedSize ?? 0
                     if !stateExists,
                        (lastSnapshot?.isComplete == true || knownSize > 0),
-                       (try? verifyResult(for: job, info: info, lastStatus: lastSnapshot)) != nil {
+                       (try? verifyResult(
+                           for: job,
+                           info: info,
+                           lastStatus: lastSnapshot,
+                           requireCompleteStatus: false
+                       )) != nil {
                         try? FileManager.default.removeItem(at: Self.sidecarURL(for: job.destinationURL))
                         return
                     }
@@ -244,9 +264,8 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
                 sleepTasks.removeValue(forKey: job.id)
             }
 
-            await rpc.shutdown(force: false)
-            processTask.cancel()
-            _ = try? await processTask.value
+            await Self.gracefulStop(processTask: processTask, rpc: rpc)
+            activeRPCClients.removeValue(forKey: job.id)
 
             if let lastSnapshot {
                 report(lastSnapshot, info: info, job: job, progress: progress)
@@ -303,11 +322,21 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
             throw Aria2EngineError.destinationUnavailable
         }
 
-        let destinationExists = FileManager.default.fileExists(atPath: job.destinationURL.path)
+        var destinationExists = FileManager.default.fileExists(atPath: job.destinationURL.path)
         let aria2StateURL = Self.aria2StateURL(for: job.destinationURL)
-        let stateExists = FileManager.default.fileExists(atPath: aria2StateURL.path)
+        var stateExists = FileManager.default.fileExists(atPath: aria2StateURL.path)
         let sidecarURL = Self.sidecarURL(for: job.destinationURL)
         let identity = Self.partialIdentity(for: job)
+
+        if stateExists && !destinationExists {
+            do {
+                try FileManager.default.removeItem(at: aria2StateURL)
+            } catch {
+                throw Aria2EngineError.destinationUnavailable
+            }
+            try? FileManager.default.removeItem(at: sidecarURL)
+            stateExists = false
+        }
 
         if stateExists {
             guard let sidecarData = try? Data(contentsOf: sidecarURL),
@@ -315,8 +344,19 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
                   sidecar.identity == identity else {
                 throw Aria2EngineError.partialFromDifferentURL
             }
-            guard info.acceptsRanges else {
-                throw Aria2EngineError.resumeUnavailable
+            if !info.acceptsRanges {
+                guard job.allowOverwrite else {
+                    throw Aria2EngineError.resumeUnavailable
+                }
+                do {
+                    try FileManager.default.removeItem(at: job.destinationURL)
+                    try FileManager.default.removeItem(at: aria2StateURL)
+                    try? FileManager.default.removeItem(at: sidecarURL)
+                } catch {
+                    throw Aria2EngineError.destinationUnavailable
+                }
+                destinationExists = false
+                stateExists = false
             }
         } else if destinationExists {
             let isOwnEmptyPartial: Bool = {
@@ -356,20 +396,94 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
     private func verifyResult(
         for job: DownloadJob,
         info: HTTPResourceInfo,
-        lastStatus: Aria2DownloadStatus?
+        lastStatus: Aria2DownloadStatus?,
+        requireCompleteStatus: Bool = true
     ) throws {
+        if requireCompleteStatus {
+            guard lastStatus?.isComplete == true else {
+                throw Aria2EngineError.downloadFailed(lastStatus?.errorCode)
+            }
+        }
+
+        let aria2StateURL = Self.aria2StateURL(for: job.destinationURL)
+        guard !FileManager.default.fileExists(atPath: aria2StateURL.path) else {
+            throw Aria2EngineError.downloadFailed(lastStatus?.errorCode)
+        }
+
         let path = job.destinationURL.path
         guard FileManager.default.fileExists(atPath: path) else {
             throw Aria2EngineError.processFailed(-1)
         }
 
-        let expected = info.size ?? lastStatus?.totalLength ?? job.expectedSize
-        guard let expected, expected > 0 else { return }
-
         let attributes = try? FileManager.default.attributesOfItem(atPath: path)
         let actual = (attributes?[.size] as? NSNumber)?.int64Value ?? -1
-        guard actual == expected else {
-            throw Aria2EngineError.sizeMismatch(expected: expected, actual: actual)
+        guard actual >= 0 else {
+            throw Aria2EngineError.processFailed(-1)
+        }
+
+        let expected = info.size ?? job.expectedSize
+        if let expected, expected > 0 {
+            guard actual == expected else {
+                throw Aria2EngineError.sizeMismatch(expected: expected, actual: actual)
+            }
+            return
+        }
+        if let expected, expected == 0 {
+            guard actual == 0 else {
+                throw Aria2EngineError.sizeMismatch(expected: 0, actual: actual)
+            }
+            return
+        }
+
+        if let reportedTotal = lastStatus?.totalLength, reportedTotal > 0, actual != reportedTotal {
+            throw Aria2EngineError.sizeMismatch(expected: reportedTotal, actual: actual)
+        }
+
+        guard actual > 0 else {
+            throw Aria2EngineError.downloadFailed(nil)
+        }
+
+        let isZIP = job.metadata["folderZip"] == "true"
+            || job.destinationURL.pathExtension.lowercased() == "zip"
+        if isZIP, !Self.hasValidZIPEOCD(at: job.destinationURL, fileSize: actual) {
+            throw Aria2EngineError.downloadFailed(nil)
+        }
+    }
+
+    static func hasValidZIPEOCD(at url: URL, fileSize: Int64) -> Bool {
+        guard fileSize >= 22 else { return false }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+
+        let maxTail = Int64(65_557)
+        let readSize = Int(min(fileSize, maxTail))
+        let tailStart = fileSize - Int64(readSize)
+
+        do {
+            try handle.seek(toOffset: UInt64(tailStart))
+            guard let tail = try handle.read(upToCount: readSize),
+                  tail.count == readSize,
+                  tail.count >= 22 else {
+                return false
+            }
+
+            let bytes = [UInt8](tail)
+            let maxStart = bytes.count - 22
+            for index in stride(from: maxStart, through: 0, by: -1) {
+                if bytes[index] == 0x50,
+                   bytes[index + 1] == 0x4B,
+                   bytes[index + 2] == 0x05,
+                   bytes[index + 3] == 0x06 {
+                    let commentLength = Int(bytes[index + 20]) | (Int(bytes[index + 21]) << 8)
+                    let fileOffset = tailStart + Int64(index)
+                    if fileOffset + 22 + Int64(commentLength) == fileSize {
+                        return true
+                    }
+                }
+            }
+            return false
+        } catch {
+            return false
         }
     }
 

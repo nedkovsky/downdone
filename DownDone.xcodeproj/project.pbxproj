@@ -152,6 +152,7 @@
 		BC00000000000000000D1028 /* FTPShareServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1028 /* FTPShareServer.swift */; };
 		BC00000000000000000D1020 /* MobileHTTP.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1020 /* MobileHTTP.swift */; };
 		BC00000000000000000D0003 /* LANTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0003 /* LANTransfer.swift */; };
+		BC00000000000000000D0020 /* LANNotesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0020 /* LANNotesStore.swift */; };
 		BC00000000000000000D0004 /* LANShareManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0004 /* LANShareManager.swift */; };
 		BC00000000000000000E1001 /* ProviderIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E1001 /* ProviderIcon.swift */; };
 		BC00000000000000000E1002 /* providers in Resources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E1002 /* providers */; };
@@ -316,6 +317,7 @@
 		FB00000000000000000D1028 /* FTPShareServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FTPShareServer.swift; sourceTree = "<group>"; };
 		FB00000000000000000D1020 /* MobileHTTP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileHTTP.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0003 /* LANTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANTransfer.swift; sourceTree = "<group>"; };
+		FB00000000000000000D0020 /* LANNotesStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANNotesStore.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0004 /* LANShareManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANShareManager.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0005 /* Verify11LAN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tools/Verify11LAN.swift; sourceTree = SOURCE_ROOT; };
 		FB00000000000000000E1001 /* ProviderIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderIcon.swift; sourceTree = "<group>"; };
@@ -559,6 +561,7 @@
 				FB00000000000000000D1028 /* FTPShareServer.swift */,
 				FB00000000000000000D1020 /* MobileHTTP.swift */,
 				FB00000000000000000D0003 /* LANTransfer.swift */,
+				FB00000000000000000D0020 /* LANNotesStore.swift */,
 				FB00000000000000000D0004 /* LANShareManager.swift */,
 				AA000000000000000000000C /* Platform */,
 			);
@@ -917,6 +920,7 @@
 				BC00000000000000000D1028 /* FTPShareServer.swift in Sources */,
 				BC00000000000000000D1020 /* MobileHTTP.swift in Sources */,
 				BC00000000000000000D0003 /* LANTransfer.swift in Sources */,
+				BC00000000000000000D0020 /* LANNotesStore.swift in Sources */,
 				BC00000000000000000D0004 /* LANShareManager.swift in Sources */,
 				BC00000000000000000000BA /* ShareView.swift in Sources */,
 				BC00000000000000000000C3 /* BentoNavigation.swift in Sources */,
@@ -984,8 +988,8 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				CURRENT_PROJECT_VERSION = 10100;
-				MARKETING_VERSION = 1.1.0;
+				CURRENT_PROJECT_VERSION = 10200;
+				MARKETING_VERSION = 1.2.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -1042,8 +1046,8 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				CURRENT_PROJECT_VERSION = 10100;
-				MARKETING_VERSION = 1.1.0;
+				CURRENT_PROJECT_VERSION = 10200;
+				MARKETING_VERSION = 1.2.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = macosx;

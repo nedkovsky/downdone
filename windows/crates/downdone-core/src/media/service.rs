@@ -114,6 +114,16 @@ pub fn build_hardened_ytdlp_args(config: &YtdlpArgsConfig<'_>) -> Vec<String> {
         "--no-js-runtimes".to_string(),
     ];
 
+    if !config.is_live
+        && !config
+            .extra_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--no-download" | "--skip-download"))
+    {
+        // Abort VOD HLS/DASH downloads instead of silently skipping unavailable fragments.
+        args.push("--abort-on-unavailable-fragment".to_string());
+    }
+
     if config.no_playlist {
         args.push("--no-playlist".to_string());
     }

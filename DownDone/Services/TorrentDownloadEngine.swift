@@ -61,11 +61,45 @@ enum TorrentEngineError: LocalizedError, Equatable {
     }
 }
 
+protocol TorrentProxyProtocol: Sendable {
+    var proxyURL: String { get }
+    func stop()
+}
+
+extension Aria2SafeProxy: TorrentProxyProtocol {}
+
+protocol TorrentRPCClientProtocol: Sendable {
+    func waitUntilReady(timeout: TimeInterval) async throws
+    func torrentStatus(gid: String) async throws -> Aria2TorrentStatus?
+    func saveSession() async throws
+    func shutdown(force: Bool) async
+}
+
+extension Aria2RPCClient: TorrentRPCClientProtocol {}
+
 /// BitTorrent-движок поверх встроенного aria2c. Очередь, история, прогресс,
 /// сон и рабочие каталоги остаются в DownloadManager; движок выполняет одно
 /// задание и управляет одним процессом aria2.
 @MainActor
 final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngine {
+    typealias ProxyFactory = @Sendable (_ allowLocalForTesting: Bool) async throws -> any TorrentProxyProtocol
+    typealias RPCFactory = @Sendable (Aria2RPCEndpoint) -> any TorrentRPCClientProtocol
+
+    struct DestinationPreparation: Equatable, Sendable {
+        let controlExists: Bool
+        let shouldVerifyExisting: Bool
+
+        var shouldCheckIntegrity: Bool {
+            controlExists || shouldVerifyExisting
+        }
+    }
+
+    private enum TorrentStopOutcome: Sendable {
+        case exited(ProcessResult)
+        case failed(any Error)
+        case timedOut
+    }
+
     let kind: DownloadEngineKind = .torrent
 
     private let locator: @MainActor () -> URL?
@@ -73,22 +107,35 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
     private let settingsProvider: @MainActor () -> TorrentSettings
     private let policy: TorrentNetworkPolicy
     private let runner: any ProcessRunning
+    private let proxyFactory: ProxyFactory
+    private let rpcFactory: RPCFactory
     private var pauseRequested: Set<UUID> = []
     private var stopSeedingRequested: Set<UUID> = []
-    private var activeRPCClients: [UUID: Aria2RPCClient] = [:]
+    private var activeRPCClients: [UUID: any TorrentRPCClientProtocol] = [:]
 
     init(
         locator: @escaping @MainActor () -> URL? = { Aria2Locator.currentExecutableURL() },
         store: TorrentSessionStore = TorrentSessionStore(),
         settingsProvider: @escaping @MainActor () -> TorrentSettings = { TorrentSettings.load() },
         policy: TorrentNetworkPolicy = .appDefault,
-        runner: any ProcessRunning = ProcessRunner.shared
+        runner: any ProcessRunning = ProcessRunner.shared,
+        proxyFactory: @escaping ProxyFactory = { allowLocalForTesting in
+            try await Aria2SafeProxy.start(
+                allowLoopbackForTesting: allowLocalForTesting,
+                restrictToStandardPorts: false
+            )
+        },
+        rpcFactory: @escaping RPCFactory = { endpoint in
+            Aria2RPCClient(endpoint: endpoint)
+        }
     ) {
         self.locator = locator
         self.store = store
         self.settingsProvider = settingsProvider
         self.policy = policy
         self.runner = runner
+        self.proxyFactory = proxyFactory
+        self.rpcFactory = rpcFactory
     }
 
     func pause(jobID: UUID) async {
@@ -100,6 +147,19 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
         if let rpc = activeRPCClients[jobID] {
             try? await rpc.saveSession()
             await rpc.shutdown(force: false)
+        }
+    }
+
+    func prepareForTermination() async {
+        let clients = Array(activeRPCClients.values)
+        guard !clients.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for rpc in clients {
+                group.addTask {
+                    try? await rpc.saveSession()
+                    await rpc.shutdown(force: false)
+                }
+            }
         }
     }
 
@@ -184,12 +244,12 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             )
         }
 
-        try prepareDestination(job: job, info: torrentInfo)
+        let preparation = try prepareDestination(job: job, info: torrentInfo)
 
         let destinationDirectory = job.destinationURL.deletingLastPathComponent()
         let controlURL = destinationDirectory
             .appendingPathComponent("\(torrentInfo.output.controlName).aria2", isDirectory: false)
-        let isResume = FileManager.default.fileExists(atPath: controlURL.path)
+        let isResume = preparation.shouldCheckIntegrity
         SecureFiles.hideFromFinderIfPresent(controlURL)
         defer { SecureFiles.hideFromFinderIfPresent(controlURL) }
 
@@ -203,12 +263,9 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             throw TorrentEngineError.startupFailed(L10n.t("failed to allocate BitTorrent port"))
         }
 
-        let proxy: Aria2SafeProxy
+        let proxy: any TorrentProxyProtocol
         do {
-            proxy = try await Aria2SafeProxy.start(
-                allowLoopbackForTesting: policy.allowLocalForTesting,
-                restrictToStandardPorts: false
-            )
+            proxy = try await proxyFactory(policy.allowLocalForTesting)
         } catch {
             throw TorrentEngineError.startupFailed(L10n.t("secure proxy failed to start"))
         }
@@ -277,10 +334,10 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             processTask.cancel()
         }
 
-        let rpc = Aria2RPCClient(endpoint: endpoint)
+        let rpc = rpcFactory(endpoint)
         activeRPCClients[job.id] = rpc
         do {
-            try await rpc.waitUntilReady()
+            try await rpc.waitUntilReady(timeout: 10)
             SecureFiles.hideFromFinderIfPresent(controlURL)
         } catch {
             processTask.cancel()
@@ -294,11 +351,19 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
         var lastStatus: Aria2TorrentStatus?
         var transferStarted = isResume
         var enteredSeeding = false
+        var downloadCompleted = false
+        var stopOutcome: TorrentStopOutcome?
 
         do {
             while true {
                 if enteredSeeding, stopSeedingRequested.contains(job.id) {
-                    await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
+                    downloadCompleted = true
+                    stopOutcome = await Self.stop(
+                        processTask: processTask,
+                        rpc: rpc,
+                        graceful: true,
+                        processFinished: processState.isFinished
+                    )
                     break
                 }
                 try Task.checkCancellation()
@@ -308,7 +373,12 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                     if enteredSeeding {
                         pauseRequested.remove(job.id)
                     } else {
-                        await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
+                        _ = await Self.stop(
+                            processTask: processTask,
+                            rpc: rpc,
+                            graceful: true,
+                            processFinished: processState.isFinished
+                        )
                         throw TorrentEngineError.pausedByUser
                     }
                 }
@@ -322,6 +392,7 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                         }
                         if status.isSeeder, settings.seedAfterDownload {
                             enteredSeeding = true
+                            downloadCompleted = true
                             let total = torrentInfo.selectedSize
                             let ratio: Double? = total > 0
                                 ? Double(status.uploadLength) / Double(total)
@@ -340,7 +411,12 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                                 torrentPrivacy: settings.privacyModes
                             ))
                             if stopSeedingRequested.contains(job.id) {
-                                await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
+                                stopOutcome = await Self.stop(
+                                    processTask: processTask,
+                                    rpc: rpc,
+                                    graceful: true,
+                                    processFinished: processState.isFinished
+                                )
                                 break
                             }
                         } else {
@@ -354,20 +430,27 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                         }
 
                         if status.isError {
-                            await Self.stop(processTask: processTask, rpc: rpc, graceful: false)
+                            _ = await Self.stop(
+                                processTask: processTask,
+                                rpc: rpc,
+                                graceful: false,
+                                processFinished: processState.isFinished
+                            )
                             throw TorrentEngineError.downloadFailed(status.errorCode)
                         }
                         if status.isComplete, !status.verifyIntegrityPending {
+                            downloadCompleted = true
                             break
                         }
                     }
                 } catch let error as Aria2RPCError {
                     consecutiveRPCFailures += 1
                     if enteredSeeding && stopSeedingRequested.contains(job.id) {
+                        downloadCompleted = true
                         break
                     }
                     if processState.isFinished {
-                        // Процесс мог завершиться сразу после скачивания или остановки раздачи.
+                        // Процесс мог завершиться сразу после скачивания, ошибки или остановки раздачи.
                         break
                     }
                     if consecutiveRPCFailures >= 30 {
@@ -378,11 +461,50 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                 try await Task.sleep(nanoseconds: 500_000_000)
             }
 
-            await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
-            if let lastStatus, !lastStatus.isComplete {
-                // Последний RPC-снимок не подтвердил завершение: проверяем
-                // файлы, но не выдаём это за успех aria2.
-                _ = lastStatus
+            let finalOutcome: TorrentStopOutcome
+            if let stopOutcome {
+                finalOutcome = stopOutcome
+            } else {
+                finalOutcome = await Self.stop(
+                    processTask: processTask,
+                    rpc: rpc,
+                    graceful: true,
+                    processFinished: processState.isFinished
+                )
+            }
+
+            let processResult: ProcessResult?
+            let processError: (any Error)?
+            switch finalOutcome {
+            case .exited(let result):
+                processResult = result
+                processError = nil
+            case .failed(let error):
+                processResult = nil
+                processError = error
+            case .timedOut:
+                processResult = nil
+                processError = nil
+            }
+
+            if !downloadCompleted {
+                if lastStatus?.isError == true {
+                    throw TorrentEngineError.downloadFailed(lastStatus?.errorCode)
+                }
+                if let result = processResult, result.exitCode != 0 {
+                    throw TorrentEngineError.processFailed(result.exitCode)
+                }
+                if processError != nil {
+                    throw TorrentEngineError.downloadFailed(lastStatus?.errorCode)
+                }
+                let controlStillExists = FileManager.default.fileExists(atPath: controlURL.path)
+                let cleanFastExit = processState.isFinished
+                    && processResult?.exitCode == 0
+                    && lastStatus?.isError != true
+                    && !controlStillExists
+                if !cleanFastExit {
+                    throw TorrentEngineError.downloadFailed(lastStatus?.errorCode)
+                }
             }
 
             progress(DownloadEngineProgress(
@@ -397,7 +519,12 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             ))
             try verifyResult(job: job, info: torrentInfo)
         } catch is CancellationError {
-            await Self.stop(processTask: processTask, rpc: rpc, graceful: true)
+            _ = await Self.stop(
+                processTask: processTask,
+                rpc: rpc,
+                graceful: true,
+                processFinished: processState.isFinished
+            )
             if enteredSeeding && stopSeedingRequested.contains(job.id) {
                 progress(DownloadEngineProgress(
                     bytes: torrentInfo.selectedSize,
@@ -417,17 +544,28 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             if case .pausedByUser = error {
                 throw error
             }
-            await Self.stop(processTask: processTask, rpc: rpc, graceful: false)
+            _ = await Self.stop(
+                processTask: processTask,
+                rpc: rpc,
+                graceful: false,
+                processFinished: processState.isFinished
+            )
             throw error
         } catch {
-            await Self.stop(processTask: processTask, rpc: rpc, graceful: false)
+            _ = await Self.stop(
+                processTask: processTask,
+                rpc: rpc,
+                graceful: false,
+                processFinished: processState.isFinished
+            )
             throw error
         }
     }
 
     // MARK: - Destination
 
-    private func prepareDestination(job: DownloadJob, info: TorrentJobInfo) throws {
+    @discardableResult
+    func prepareDestination(job: DownloadJob, info: TorrentJobInfo) throws -> DestinationPreparation {
         let parent = job.destinationURL.deletingLastPathComponent()
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDirectory),
@@ -439,21 +577,28 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
         let controlURL = parent.appendingPathComponent("\(info.output.controlName).aria2", isDirectory: false)
         let controlExists = FileManager.default.fileExists(atPath: controlURL.path)
         let destinationExists = FileManager.default.fileExists(atPath: job.destinationURL.path)
+        let isTorrentResume = job.metadata["torrentResume"] == "true"
 
         if controlExists {
-            guard job.metadata["torrentResume"] == "true",
+            guard isTorrentResume,
                   TorrentControlFile.infoHash(at: controlURL) == info.metadata.infoHash else {
                 throw TorrentEngineError.controlConflict
             }
         }
 
+        var shouldVerifyExisting = false
         if destinationExists {
             let values = try? job.destinationURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
             if values?.isSymbolicLink == true {
                 throw TorrentEngineError.unsafePath(L10n.t("destination folder or file is a symbolic link"))
             }
             if !controlExists {
-                if values?.isDirectory == true {
+                let actualIsDirectory = values?.isDirectory == true
+                if isTorrentResume, actualIsDirectory == info.output.isDirectory {
+                    // Seeding-reboot (aria2 deleted .aria2 upon completion) or <1s crash
+                    // before first .aria2 flush: keep existing files and force piece verification.
+                    shouldVerifyExisting = true
+                } else if actualIsDirectory {
                     let contents = try? FileManager.default.contentsOfDirectory(atPath: job.destinationURL.path)
                     guard job.allowOverwrite, contents?.isEmpty == true else {
                         throw TorrentEngineError.destinationExists
@@ -473,7 +618,7 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             root: parent
         )
 
-        if !controlExists, info.selectedSize > 0 {
+        if !controlExists && !shouldVerifyExisting, info.selectedSize > 0 {
             let values = try? parent.resourceValues(
                 forKeys: [.volumeAvailableCapacityForImportantUsageKey]
             )
@@ -483,6 +628,11 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                 throw TorrentEngineError.insufficientSpace
             }
         }
+
+        return DestinationPreparation(
+            controlExists: controlExists,
+            shouldVerifyExisting: shouldVerifyExisting
+        )
     }
 
     private func ensureNoSymlinkComponents(
@@ -537,6 +687,14 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
 
     private func verifyResult(job: DownloadJob, info: TorrentJobInfo) throws {
         let parent = job.destinationURL.deletingLastPathComponent()
+        if Set(info.selectedIndices).count == info.metadata.files.count {
+            let controlURL = parent.appendingPathComponent("\(info.output.controlName).aria2", isDirectory: false)
+            if FileManager.default.fileExists(atPath: controlURL.path) {
+                throw TorrentEngineError.verificationFailed(
+                    L10n.t("An incomplete aria2 session for this torrent was found in this folder.")
+                )
+            }
+        }
         var actualTotal: Int64 = 0
 
         for file in info.selectedFiles {
@@ -627,35 +785,46 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
 
     // MARK: - Process control
 
+    @discardableResult
     private static func stop(
         processTask: Task<ProcessResult, Error>,
-        rpc: Aria2RPCClient,
-        graceful: Bool
-    ) async {
-        if graceful {
-            try? await rpc.saveSession()
-            await rpc.shutdown(force: false)
-        } else {
-            await rpc.shutdown(force: true)
+        rpc: any TorrentRPCClientProtocol,
+        graceful: Bool,
+        processFinished: Bool = false
+    ) async -> TorrentStopOutcome {
+        if !processFinished {
+            if graceful {
+                try? await rpc.saveSession()
+                await rpc.shutdown(force: false)
+            } else {
+                await rpc.shutdown(force: true)
+            }
         }
 
         // Даём aria2 до 5 секунд на сохранение control-файла. После этого
         // завершаем процесс штатным SIGTERM через ProcessRunner.
-        await withTaskGroup(of: Void.self) { group in
+        let outcome = await withTaskGroup(of: TorrentStopOutcome.self) { group in
             group.addTask {
                 await withTaskCancellationHandler {
-                    _ = try? await processTask.value
+                    do {
+                        return .exited(try await processTask.value)
+                    } catch {
+                        return .failed(error)
+                    }
                 } onCancel: {
                     processTask.cancel()
                 }
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: graceful ? 5_000_000_000 : 1_000_000_000)
+                return .timedOut
             }
-            _ = await group.next()
+            let first = await group.next() ?? .timedOut
             group.cancelAll()
+            return first
         }
         processTask.cancel()
+        return outcome
     }
 
     // MARK: - Arguments & Seeding

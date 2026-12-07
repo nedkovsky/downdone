@@ -6,8 +6,8 @@ use crate::{
         cookies::ensure_private_dir,
         metadata::{
             build_format_selector, is_valid_language_tag, FormatPlan, MediaAudioFormat,
-            MediaDownloadMode, MediaExportOptions, MediaVideoContainer, MAX_LIVE_DURATION_SECONDS,
-            MIN_LIVE_DURATION_SECONDS,
+            MediaDownloadMode, MediaExportOptions, MediaMetadata, MediaStreamFormat,
+            MediaVideoContainer, MAX_LIVE_DURATION_SECONDS, MIN_LIVE_DURATION_SECONDS,
         },
         photo::download_photo_item,
         platforms::classify_media_url,
@@ -20,10 +20,13 @@ use crate::{
     models::download_job::{DownloadEngineKind, DownloadJob},
 };
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -388,9 +391,10 @@ fn find_output_file_in_working_dir(
         if name.starts_with("cookies-")
             || name.starts_with("captions.")
             || name.starts_with("cover.")
-            || name.ends_with(".part")
-            || name.ends_with(".ytdl")
-            || name.ends_with(".temp")
+            || name == RESUME_FORMATS_FILENAME
+            || is_temp_merge_file(name)
+            || is_partial_file(name)
+            || is_format_stream_file(name)
         {
             continue;
         }
@@ -497,9 +501,10 @@ pub struct ProbedMediaStream {
     pub channels: Option<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProbedMedia {
     pub format_name: String,
+    pub duration: Option<f64>,
     pub streams: Vec<ProbedMediaStream>,
 }
 
@@ -550,15 +555,17 @@ pub fn parse_ffprobe_json(raw: &[u8]) -> Result<ProbedMedia, MediaError> {
         })
         .collect();
 
-    let format_name = root
-        .get("format")
+    let format_obj = root.get("format");
+    let format_name = format_obj
         .and_then(|f| f.get("format_name"))
         .and_then(Value::as_str)
         .map(|v| v.to_ascii_lowercase())
         .unwrap_or_default();
+    let duration = value_f64(format_obj.and_then(|f| f.get("duration")));
 
     Ok(ProbedMedia {
         format_name,
+        duration,
         streams,
     })
 }
@@ -567,6 +574,14 @@ fn value_u32(v: Option<&Value>) -> Option<u32> {
     match v? {
         Value::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
         Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn value_f64(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     }
 }
@@ -597,12 +612,51 @@ fn extract_rotation(stream: &serde_json::Map<String, Value>) -> i32 {
     0
 }
 
+pub fn verify_probed_duration(
+    probed: &ProbedMedia,
+    expected_duration: Option<f64>,
+) -> Result<(), MediaError> {
+    if let Some(actual) = probed.duration {
+        if !actual.is_finite() || actual <= 0.0 {
+            return Err(MediaError::FileVerificationFailed(
+                "the output file has zero or invalid duration.".into(),
+            ));
+        }
+    }
+    let Some(expected) = expected_duration.filter(|e| e.is_finite() && *e >= 15.0) else {
+        return Ok(());
+    };
+    let Some(actual) = probed.duration.filter(|a| a.is_finite() && *a > 0.0) else {
+        return Err(MediaError::FileVerificationFailed(
+            "FFprobe did not report a valid output duration.".into(),
+        ));
+    };
+    let min_allowed = (expected * 0.90 - 3.0).max(0.0);
+    if actual < min_allowed {
+        return Err(MediaError::FileVerificationFailed(format!(
+            "unexpected end of data ({actual:.1}s of {expected:.1}s)."
+        )));
+    }
+    Ok(())
+}
+
 pub fn verify_probed_media(
     probed: &ProbedMedia,
     options: &MediaExportOptions,
     plan: &FormatPlan,
     actual_ext: &str,
 ) -> Result<(), MediaError> {
+    verify_probed_media_with_duration(probed, options, plan, actual_ext, None)
+}
+
+pub fn verify_probed_media_with_duration(
+    probed: &ProbedMedia,
+    options: &MediaExportOptions,
+    plan: &FormatPlan,
+    actual_ext: &str,
+    expected_duration: Option<f64>,
+) -> Result<(), MediaError> {
+    verify_probed_duration(probed, expected_duration)?;
     let ext = actual_ext
         .trim_matches(|c: char| c.is_whitespace() || c == '.')
         .to_ascii_lowercase();
@@ -770,13 +824,7 @@ pub fn verify_probed_media(
     }
 }
 
-pub async fn run_ffprobe_verification(
-    ffprobe_path: &Path,
-    file_path: &Path,
-    options: &MediaExportOptions,
-    plan: &FormatPlan,
-    actual_ext: &str,
-) -> Result<ProbedMedia, MediaError> {
+async fn run_ffprobe_raw(ffprobe_path: &Path, file_path: &Path) -> Result<ProbedMedia, MediaError> {
     let mut cmd = Command::new(ffprobe_path);
     cmd.args([
         "-v",
@@ -787,6 +835,7 @@ pub async fn run_ffprobe_verification(
         "-show_streams",
         "-protocol_whitelist",
         "file",
+        "--",
     ])
     .arg(file_path)
     .stdin(Stdio::null())
@@ -842,9 +891,563 @@ pub async fn run_ffprobe_verification(
         ));
     }
 
-    let probed = parse_ffprobe_json(&stdout)?;
-    verify_probed_media(&probed, options, plan, actual_ext)?;
+    parse_ffprobe_json(&stdout)
+}
+
+pub async fn run_ffprobe_verification(
+    ffprobe_path: &Path,
+    file_path: &Path,
+    options: &MediaExportOptions,
+    plan: &FormatPlan,
+    actual_ext: &str,
+) -> Result<ProbedMedia, MediaError> {
+    run_ffprobe_verification_with_duration(ffprobe_path, file_path, options, plan, actual_ext, None)
+        .await
+}
+
+pub async fn run_ffprobe_verification_with_duration(
+    ffprobe_path: &Path,
+    file_path: &Path,
+    options: &MediaExportOptions,
+    plan: &FormatPlan,
+    actual_ext: &str,
+    expected_duration: Option<f64>,
+) -> Result<ProbedMedia, MediaError> {
+    let probed = run_ffprobe_raw(ffprobe_path, file_path).await?;
+    verify_probed_media_with_duration(&probed, options, plan, actual_ext, expected_duration)?;
     Ok(probed)
+}
+
+// MARK: - Format Pinning & Directory Sanitization
+
+pub const RESUME_FORMATS_FILENAME: &str = "resume-formats.json";
+const MAX_RESUME_FORMATS_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPinnedFormats {
+    pub video_format_id: Option<String>,
+    pub audio_format_id: Option<String>,
+}
+
+pub fn load_pinned_formats(working_dir: &Path) -> Option<MediaPinnedFormats> {
+    let path = working_dir.join(RESUME_FORMATS_FILENAME);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_RESUME_FORMATS_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let mut pinned: MediaPinnedFormats = serde_json::from_slice(&bytes).ok()?;
+    pinned.video_format_id = pinned.video_format_id.filter(|s| !s.trim().is_empty());
+    pinned.audio_format_id = pinned.audio_format_id.filter(|s| !s.trim().is_empty());
+    if pinned.video_format_id.is_none() && pinned.audio_format_id.is_none() {
+        return None;
+    }
+    Some(pinned)
+}
+
+pub fn save_pinned_formats(plan: &FormatPlan, working_dir: &Path) {
+    let path = working_dir.join(RESUME_FORMATS_FILENAME);
+    if plan.format_selector == "bv*+ba/b" {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let pinned = MediaPinnedFormats {
+        video_format_id: plan.video_format_id.clone(),
+        audio_format_id: plan.audio_format_id.clone(),
+    };
+    if pinned.video_format_id.is_none() && pinned.audio_format_id.is_none() {
+        return;
+    }
+    let Ok(json) = serde_json::to_vec(&pinned) else {
+        return;
+    };
+    let staging = working_dir.join(format!(".resume-formats-{}.tmp", Uuid::new_v4()));
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let write_res = open.open(&staging).and_then(|mut file| {
+        file.write_all(&json)?;
+        file.flush()?;
+        file.sync_all()
+    });
+    if write_res.is_ok() {
+        if replace_file(&staging, &path).is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+    } else {
+        let _ = fs::remove_file(&staging);
+    }
+}
+
+pub fn clear_pinned_formats(working_dir: &Path) {
+    let _ = fs::remove_file(working_dir.join(RESUME_FORMATS_FILENAME));
+}
+
+pub fn select_and_persist_format_plan(
+    metadata: &MediaMetadata,
+    options: &MediaExportOptions,
+    working_dir: &Path,
+) -> Result<FormatPlan, MediaError> {
+    if metadata.is_live {
+        return build_format_selector(metadata, options);
+    }
+
+    if let Some(pinned) = load_pinned_formats(working_dir) {
+        if let Some(pinned_plan) = try_pinned_selection(&pinned, metadata, options) {
+            return Ok(pinned_plan);
+        }
+    }
+
+    let selected = build_format_selector(metadata, options)?;
+    save_pinned_formats(&selected, working_dir);
+    Ok(selected)
+}
+
+fn try_pinned_selection(
+    pinned: &MediaPinnedFormats,
+    metadata: &MediaMetadata,
+    options: &MediaExportOptions,
+) -> Option<FormatPlan> {
+    let mut pinned_formats: Vec<MediaStreamFormat> = Vec::new();
+    match options.mode {
+        MediaDownloadMode::Video => {
+            let video_id = pinned.video_format_id.as_deref()?;
+            let video = metadata
+                .formats
+                .iter()
+                .find(|f| f.format_id == video_id && !f.has_drm && f.has_video())?;
+            pinned_formats.push(video.clone());
+            if let Some(audio_id) = pinned.audio_format_id.as_deref() {
+                let audio = metadata
+                    .formats
+                    .iter()
+                    .find(|f| f.format_id == audio_id && !f.has_drm && f.has_audio())?;
+                if audio.format_id != video.format_id {
+                    pinned_formats.push(audio.clone());
+                }
+            }
+        }
+        MediaDownloadMode::Audio => {
+            if pinned.video_format_id.is_some() {
+                return None;
+            }
+            let audio_id = pinned.audio_format_id.as_deref()?;
+            let audio = metadata
+                .formats
+                .iter()
+                .find(|f| f.format_id == audio_id && !f.has_drm && f.has_audio())?;
+            pinned_formats.push(audio.clone());
+        }
+    }
+
+    let mut pinned_metadata = metadata.clone();
+    pinned_metadata.formats = pinned_formats;
+    let plan = build_format_selector(&pinned_metadata, options).ok()?;
+    if plan.format_selector == "bv*+ba/b"
+        || plan.video_format_id != pinned.video_format_id
+        || plan.audio_format_id != pinned.audio_format_id
+    {
+        return None;
+    }
+    Some(plan)
+}
+
+pub fn unique_directory_key(url: &str, options: &MediaExportOptions) -> String {
+    let mode_str = match options.mode {
+        MediaDownloadMode::Video => "video",
+        MediaDownloadMode::Audio => "audio",
+    };
+    let mut parts = vec![
+        url.to_string(),
+        mode_str.to_string(),
+        options.quality_id.clone(),
+        options.video_container.as_str().to_string(),
+        options.audio_format.as_str().to_string(),
+        options.mp3_bitrate_kbps.to_string(),
+    ];
+    for (k, v) in options.to_job_metadata() {
+        parts.push(format!("{k}={v}"));
+    }
+    let raw = parts.join("|");
+    let digest = Sha256::digest(raw.as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredMediaFile {
+    pub source: PathBuf,
+    pub actual_extension: String,
+}
+
+fn is_temp_merge_file(name: &str) -> bool {
+    name == "source.temp" || name.starts_with("source.temp.")
+}
+
+fn is_partial_file(name: &str) -> bool {
+    name.ends_with(".part") || name.ends_with(".ytdl") || name.contains(".part-Frag")
+}
+
+fn is_format_stream_file(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("source.") else {
+        return false;
+    };
+    rest.strip_prefix('f')
+        .is_some_and(|after_f| after_f.contains('.'))
+}
+
+fn is_ignored_helper_file(name: &str) -> bool {
+    (name.starts_with("cookies-") && name.ends_with(".txt")) || name == RESUME_FORMATS_FILENAME
+}
+
+fn is_finalized_source_candidate(name: &str) -> bool {
+    name.starts_with("source.")
+        && !is_temp_merge_file(name)
+        && !is_partial_file(name)
+        && !is_format_stream_file(name)
+        && !is_ignored_helper_file(name)
+}
+
+fn normalize_ext(raw: &str) -> String {
+    raw.trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_ascii_lowercase()
+}
+
+fn chosen_subtitle_language<'a>(
+    options: &'a MediaExportOptions,
+    available_subtitles: &'a [String],
+) -> Option<&'a str> {
+    if !options.include_subtitles {
+        return None;
+    }
+    options
+        .subtitle_language
+        .as_deref()
+        .filter(|s| is_valid_language_tag(s))
+        .or_else(|| {
+            available_subtitles
+                .iter()
+                .find(|l| l.eq_ignore_ascii_case("en"))
+                .or_else(|| available_subtitles.first())
+                .map(String::as_str)
+        })
+}
+
+fn verify_jpg_companion(path: &Path) -> Result<(), MediaError> {
+    let mut buf = [0u8; 4];
+    let mut file = fs::File::open(path)
+        .map_err(|_| MediaError::FileVerificationFailed("cover.jpg".into()))?;
+    let n = std::io::Read::read(&mut file, &mut buf)
+        .map_err(|_| MediaError::FileVerificationFailed("cover.jpg".into()))?;
+    if n < 3 || buf[..3] != [0xFF, 0xD8, 0xFF] {
+        return Err(MediaError::FileVerificationFailed("cover.jpg".into()));
+    }
+    Ok(())
+}
+
+fn is_srt_timestamp(raw: &str) -> bool {
+    let Some((hms, millis)) = raw.split_once(',') else {
+        return false;
+    };
+    if millis.len() != 3 || !millis.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let parts: Vec<&str> = hms.split(':').collect();
+    parts.len() == 3
+        && parts[0].len() >= 2
+        && parts[0].bytes().all(|b| b.is_ascii_digit())
+        && parts[1].len() == 2
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+        && parts[2].len() == 2
+        && parts[2].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn verify_srt_companion(path: &Path) -> Result<(), MediaError> {
+    let mut file = fs::File::open(path)
+        .map_err(|_| MediaError::FileVerificationFailed("captions.srt".into()))?;
+    let mut buf = vec![0u8; 8192];
+    let n = std::io::Read::read(&mut file, &mut buf)
+        .map_err(|_| MediaError::FileVerificationFailed("captions.srt".into()))?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    let has_cue = text.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some((left, right)) = trimmed.split_once(" --> ") else {
+            return false;
+        };
+        let end_ts = right.split_whitespace().next().unwrap_or("");
+        is_srt_timestamp(left.trim()) && is_srt_timestamp(end_ts)
+    });
+    if !has_cue {
+        return Err(MediaError::FileVerificationFailed("captions.srt".into()));
+    }
+    Ok(())
+}
+
+async fn verify_raw_source_stream(
+    path: &Path,
+    tools: &MediaToolPaths,
+    options: &MediaExportOptions,
+    expected_duration: Option<f64>,
+) -> Result<(), MediaError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| MediaError::FileVerificationFailed("raw source stream missing.".into()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return Err(MediaError::FileVerificationFailed(
+            "the raw source stream is empty.".into(),
+        ));
+    }
+    if let Some(ffprobe) = &tools.ffprobe {
+        let probed = run_ffprobe_raw(ffprobe, path).await?;
+        verify_probed_duration(&probed, expected_duration)?;
+        match options.mode {
+            MediaDownloadMode::Audio => {
+                if !probed.streams.iter().any(|s| s.codec_type == "audio") {
+                    return Err(MediaError::FileVerificationFailed(
+                        "no audio stream found in raw source.".into(),
+                    ));
+                }
+            }
+            MediaDownloadMode::Video => {
+                if !probed
+                    .streams
+                    .iter()
+                    .any(|s| s.codec_type == "video" && !s.is_attached_pic)
+                {
+                    return Err(MediaError::FileVerificationFailed(
+                        "no video stream found in raw source.".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cleans up leftover temporary/truncated files from interrupted post-processing
+/// before relaunching `yt-dlp`, or recovers an already-verified output ready for publishing.
+pub async fn sanitize_working_directory(
+    working_dir: &Path,
+    tools: &MediaToolPaths,
+    metadata: &MediaMetadata,
+    options: &MediaExportOptions,
+    plan: &FormatPlan,
+) -> Result<Option<RecoveredMediaFile>, MediaError> {
+    let Ok(dir_entries) = fs::read_dir(working_dir) else {
+        return Ok(None);
+    };
+
+    let mut regular_files = Vec::new();
+    for entry in dir_entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if is_temp_merge_file(name) {
+            if let Ok(temp_meta) = fs::symlink_metadata(&path) {
+                if temp_meta.file_type().is_symlink() {
+                    if fs::remove_file(&path).is_err() {
+                        let _ = fs::remove_dir(&path);
+                    }
+                } else if !temp_meta.is_dir() {
+                    let _ = fs::remove_file(&path);
+                } else {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if fs::remove_file(&path).is_err() {
+                let _ = fs::remove_dir(&path);
+            }
+            continue;
+        }
+        if meta.is_file() {
+            regular_files.push(path);
+        }
+    }
+
+    let has_partial_or_stream_files = regular_files.iter().any(|path| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| is_partial_file(name) || is_format_stream_file(name))
+    });
+    let final_candidates: Vec<PathBuf> = regular_files
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_finalized_source_candidate)
+        })
+        .collect();
+
+    if has_partial_or_stream_files {
+        for candidate in final_candidates {
+            let _ = fs::remove_file(candidate);
+        }
+        return Ok(None);
+    }
+
+    if final_candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let expected_duration = if metadata.is_live {
+        None
+    } else {
+        metadata.duration_seconds
+    };
+    let target_ext = normalize_ext(&plan.expected_extension);
+    let raw_source_ext: Option<String> = if options.mode == MediaDownloadMode::Audio
+        && plan.extract_audio
+    {
+        plan.audio_format_id
+            .as_deref()
+            .and_then(|id| metadata.formats.iter().find(|f| f.format_id == id))
+            .map(|f| normalize_ext(&f.ext))
+    } else if options.mode == MediaDownloadMode::Video
+        && plan.remux_video.is_some()
+        && plan.audio_format_id.is_none()
+    {
+        plan.video_format_id
+            .as_deref()
+            .and_then(|id| metadata.formats.iter().find(|f| f.format_id == id))
+            .map(|f| normalize_ext(&f.ext))
+    } else {
+        None
+    };
+
+    if final_candidates.len() > 1 {
+        if let Some(ref raw_ext) = raw_source_ext {
+            if !raw_ext.is_empty() && *raw_ext != target_ext {
+                let raw_matches: Vec<&PathBuf> = final_candidates
+                    .iter()
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| normalize_ext(e) == *raw_ext)
+                    })
+                    .collect();
+                if raw_matches.len() == 1 {
+                    let preserved = raw_matches[0].clone();
+                    for candidate in &final_candidates {
+                        if candidate != &preserved {
+                            let _ = fs::remove_file(candidate);
+                        }
+                    }
+                    if verify_raw_source_stream(&preserved, tools, options, expected_duration)
+                        .await
+                        .is_err()
+                    {
+                        let _ = fs::remove_file(&preserved);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        for candidate in final_candidates {
+            let _ = fs::remove_file(candidate);
+        }
+        return Ok(None);
+    }
+
+    let candidate = &final_candidates[0];
+    let candidate_ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(normalize_ext)
+        .unwrap_or_default();
+
+    if let Some(ref raw_ext) = raw_source_ext {
+        if !raw_ext.is_empty() && candidate_ext == *raw_ext && candidate_ext != target_ext {
+            if verify_raw_source_stream(candidate, tools, options, expected_duration)
+                .await
+                .is_err()
+            {
+                let _ = fs::remove_file(candidate);
+            }
+            return Ok(None);
+        }
+    }
+
+    let candidate_ok = fs::symlink_metadata(candidate)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() > 0);
+    if !candidate_ok {
+        let _ = fs::remove_file(candidate);
+        return Ok(None);
+    }
+
+    let verify_res = if let Some(ffprobe) = &tools.ffprobe {
+        run_ffprobe_verification_with_duration(
+            ffprobe,
+            candidate,
+            options,
+            plan,
+            &candidate_ext,
+            expected_duration,
+        )
+        .await
+        .map(|_| ())
+    } else if target_ext.is_empty()
+        || plan.is_limited_metadata
+        || candidate_ext == target_ext
+        || (target_ext == "m4a" && candidate_ext == "mp4")
+    {
+        Ok(())
+    } else {
+        Err(MediaError::FileVerificationFailed(
+            "output extension does not match expected format.".into(),
+        ))
+    };
+
+    if verify_res.is_err() {
+        let _ = fs::remove_file(candidate);
+        return Ok(None);
+    }
+
+    if let Some(lang) = chosen_subtitle_language(options, &metadata.subtitle_languages) {
+        let sub_path = working_dir.join(format!("captions.{lang}.srt"));
+        let sub_ok = verify_output_in_working_dir(&sub_path, working_dir)
+            .and_then(|verified| verify_srt_companion(&verified));
+        if sub_ok.is_err() {
+            let _ = fs::remove_file(&sub_path);
+            let _ = fs::remove_file(candidate);
+            return Ok(None);
+        }
+    }
+
+    if options.include_thumbnail {
+        let cover_path = working_dir.join("cover.jpg");
+        if cover_path.exists() || metadata.thumbnail_url.is_some() {
+            let cover_ok = verify_output_in_working_dir(&cover_path, working_dir)
+                .and_then(|verified| verify_jpg_companion(&verified));
+            if cover_ok.is_err() {
+                let _ = fs::remove_file(&cover_path);
+                let _ = fs::remove_file(candidate);
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some(RecoveredMediaFile {
+        source: candidate.clone(),
+        actual_extension: if candidate_ext.is_empty() {
+            target_ext
+        } else {
+            candidate_ext
+        },
+    }))
 }
 
 // MARK: - Download arguments builder
@@ -905,32 +1508,19 @@ pub fn build_download_args(
         }
     }
 
-    if options.include_subtitles {
-        let chosen_sub = options
-            .subtitle_language
-            .as_deref()
-            .filter(|s| is_valid_language_tag(s))
-            .or_else(|| {
-                available_subtitles
-                    .iter()
-                    .find(|l| l.eq_ignore_ascii_case("en"))
-                    .or_else(|| available_subtitles.first())
-                    .map(String::as_str)
-            });
-        if let Some(lang) = chosen_sub {
-            extra.extend([
-                "--write-subs".to_string(),
-                "--write-auto-subs".to_string(),
-                "--sub-langs".to_string(),
-                lang.to_string(),
-                "--sub-format".to_string(),
-                "srt/vtt/ass/ttml".to_string(),
-                "--convert-subs".to_string(),
-                "srt".to_string(),
-                "--output".to_string(),
-                "subtitle:captions.%(ext)s".to_string(),
-            ]);
-        }
+    if let Some(lang) = chosen_subtitle_language(options, available_subtitles) {
+        extra.extend([
+            "--write-subs".to_string(),
+            "--write-auto-subs".to_string(),
+            "--sub-langs".to_string(),
+            lang.to_string(),
+            "--sub-format".to_string(),
+            "srt/vtt/ass/ttml".to_string(),
+            "--convert-subs".to_string(),
+            "srt".to_string(),
+            "--output".to_string(),
+            "subtitle:captions.%(ext)s".to_string(),
+        ]);
     }
 
     if options.include_thumbnail {
@@ -985,6 +1575,25 @@ pub struct YtdlpDownloadEngine {
     service: Arc<MediaService>,
     work_root: PathBuf,
     non_pausable_jobs: Mutex<HashSet<Uuid>>,
+    active_directories: Mutex<HashSet<PathBuf>>,
+}
+
+struct ActiveDirGuard<'a> {
+    active: &'a Mutex<HashSet<PathBuf>>,
+    dir: PathBuf,
+    temporary: bool,
+}
+
+impl Drop for ActiveDirGuard<'_> {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.dir);
+        if self.temporary {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
 }
 
 impl YtdlpDownloadEngine {
@@ -994,11 +1603,41 @@ impl YtdlpDownloadEngine {
             service,
             work_root: app_support_dir.as_ref().join("MediaWork"),
             non_pausable_jobs: Mutex::new(HashSet::new()),
+            active_directories: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn work_root(&self) -> &Path {
+        &self.work_root
     }
 
     pub fn job_work_dir(&self, job_id: Uuid) -> PathBuf {
         self.work_root.join(job_id.to_string())
+    }
+
+    fn resolve_resume_dir(
+        &self,
+        job: &DownloadJob,
+        normalized_url: &str,
+        options: &MediaExportOptions,
+    ) -> PathBuf {
+        if let Some(tid) = job
+            .persisted
+            .metadata
+            .get("mediaTransferID")
+            .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        {
+            return self.work_root.join(tid.to_string());
+        }
+        let id_dir = self.job_work_dir(job.persisted.id);
+        let legacy_dir = self
+            .work_root
+            .join(unique_directory_key(normalized_url, options));
+        if !id_dir.exists() && legacy_dir.is_dir() {
+            legacy_dir
+        } else {
+            id_dir
+        }
     }
 
     fn mark_non_pausable(&self, job_id: Uuid) {
@@ -1092,6 +1731,11 @@ impl YtdlpDownloadEngine {
                     let _ = child.wait().await;
                     return Ok(RunOutcome::Cancelled);
                 }
+                _ = control.terminated() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Ok(RunOutcome::Paused);
+                }
                 _ = control.paused(), if !parser.is_postprocessing() && !is_live => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
@@ -1137,6 +1781,11 @@ impl YtdlpDownloadEngine {
                 let _ = child.wait().await;
                 return Ok(RunOutcome::Cancelled);
             }
+            _ = control.terminated() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(RunOutcome::Paused);
+            }
             _ = control.paused(), if !parser.is_postprocessing() && !is_live => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -1153,6 +1802,9 @@ impl YtdlpDownloadEngine {
             if control.is_cancelled() {
                 return Ok(RunOutcome::Cancelled);
             }
+            if control.is_terminating() {
+                return Ok(RunOutcome::Paused);
+            }
             if control.is_paused() && !parser.is_postprocessing() && !is_live {
                 return Ok(RunOutcome::Paused);
             }
@@ -1164,6 +1816,91 @@ impl YtdlpDownloadEngine {
         Ok(RunOutcome::Finished {
             reported_filepath: parser.reported_filepath().map(Path::to_path_buf),
         })
+    }
+
+    fn finalize_downloaded_media(
+        &self,
+        source_file: &Path,
+        actual_ext: &str,
+        work_dir: &Path,
+        job: &DownloadJob,
+        fallback_title: &str,
+        on_progress: &ProgressSink,
+    ) -> Result<(), MediaError> {
+        self.mark_non_pausable(job.persisted.id);
+        on_progress(DownloadEngineProgress {
+            bytes_downloaded: 0,
+            total_bytes: None,
+            stage: Some("finishing".to_string()),
+            indeterminate: true,
+            ..Default::default()
+        });
+
+        let local_target = PathBuf::from(&job.persisted.local_path);
+        let (dest_dir, base_name) = if local_target.is_dir() || job.persisted.is_directory {
+            let name = if !job.persisted.name.trim().is_empty() {
+                job.persisted.name.clone()
+            } else {
+                fallback_title.to_string()
+            };
+            (local_target, name)
+        } else {
+            let parent = local_target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let stem = local_target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if !job.persisted.name.trim().is_empty() {
+                        job.persisted.name.clone()
+                    } else {
+                        fallback_title.to_string()
+                    }
+                });
+            (parent, stem)
+        };
+
+        let destination = resolve_destination_path(
+            &dest_dir,
+            &base_name,
+            actual_ext,
+            job.persisted.allow_overwrite,
+        );
+
+        move_file_atomically(source_file, &destination, job.persisted.allow_overwrite)?;
+        move_companion_files(work_dir, &destination, job.persisted.allow_overwrite);
+
+        let final_size = fs::metadata(&destination)
+            .map_err(|e| MediaError::FileVerificationFailed(e.to_string()))?
+            .len();
+        if final_size == 0 {
+            return Err(MediaError::FileVerificationFailed(
+                "final file is empty after moving.".into(),
+            ));
+        }
+
+        let delivered_name = destination
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned);
+        on_progress(DownloadEngineProgress {
+            bytes_downloaded: i64::try_from(final_size).unwrap_or(i64::MAX),
+            total_bytes: Some(i64::try_from(final_size).unwrap_or(i64::MAX)),
+            stage: Some("finishing".to_string()),
+            indeterminate: false,
+            delivered_name,
+            delivered_destination: Some(destination),
+            delivered_is_directory: Some(false),
+            ..Default::default()
+        });
+
+        let _ = fs::remove_dir_all(work_dir);
+        Ok(())
     }
 
     async fn execute_inner(
@@ -1183,6 +1920,9 @@ impl YtdlpDownloadEngine {
         if let Some(photo_index) = options.photo_index {
             if control.is_cancelled() {
                 return Ok(DownloadExecutionOutcome::Cancelled);
+            }
+            if control.is_terminating() {
+                return Ok(DownloadExecutionOutcome::Paused);
             }
             self.mark_non_pausable(job.persisted.id);
             on_progress(DownloadEngineProgress {
@@ -1213,6 +1953,7 @@ impl YtdlpDownloadEngine {
 
             let (destination, final_size) = tokio::select! {
                 _ = control.cancelled() => return Ok(DownloadExecutionOutcome::Cancelled),
+                _ = control.terminated() => return Ok(DownloadExecutionOutcome::Paused),
                 res = download_photo_item(
                     &matched.normalized_url,
                     photo_index,
@@ -1249,7 +1990,7 @@ impl YtdlpDownloadEngine {
         if control.is_cancelled() {
             return Ok(DownloadExecutionOutcome::Cancelled);
         }
-        if control.is_paused() && !requested_live {
+        if control.is_terminating() || (control.is_paused() && !requested_live) {
             return Ok(DownloadExecutionOutcome::Paused);
         }
 
@@ -1261,19 +2002,26 @@ impl YtdlpDownloadEngine {
             ..Default::default()
         });
 
-        let had_cached = !requested_live
+        let mut used_cache = !requested_live
             && self
                 .service
                 .cache()
                 .get(&matched.normalized_url, matched.platform)
                 .is_some();
 
-        let mut metadata = if requested_live {
-            self.service
-                .probe_metadata_uncached(&matched.normalized_url)
-                .await?
-        } else {
-            self.service.probe_metadata(&matched.normalized_url).await?
+        let mut metadata = tokio::select! {
+            biased;
+            _ = control.cancelled() => return Ok(DownloadExecutionOutcome::Cancelled),
+            _ = control.terminated() => return Ok(DownloadExecutionOutcome::Paused),
+            res = async {
+                if requested_live {
+                    self.service
+                        .probe_metadata_uncached(&matched.normalized_url)
+                        .await
+                } else {
+                    self.service.probe_metadata(&matched.normalized_url).await
+                }
+            } => res?,
         };
 
         if requested_live && !metadata.is_live {
@@ -1284,14 +2032,17 @@ impl YtdlpDownloadEngine {
 
         let mut plan = match build_format_selector(&metadata, &options) {
             Ok(p) => p,
-            Err(_) if had_cached => {
+            Err(_) if used_cache => {
+                used_cache = false;
                 self.service
                     .cache()
                     .invalidate_url(&matched.normalized_url, matched.platform);
-                metadata = self
-                    .service
-                    .probe_metadata_uncached(&matched.normalized_url)
-                    .await?;
+                metadata = tokio::select! {
+                    biased;
+                    _ = control.cancelled() => return Ok(DownloadExecutionOutcome::Cancelled),
+                    _ = control.terminated() => return Ok(DownloadExecutionOutcome::Paused),
+                    res = self.service.probe_metadata_uncached(&matched.normalized_url) => res?,
+                };
                 build_format_selector(&metadata, &options)?
             }
             Err(e) => return Err(e),
@@ -1300,12 +2051,62 @@ impl YtdlpDownloadEngine {
         if control.is_cancelled() {
             return Ok(DownloadExecutionOutcome::Cancelled);
         }
-        if control.is_paused() && !metadata.is_live {
+        if control.is_terminating() || (control.is_paused() && !metadata.is_live) {
             return Ok(DownloadExecutionOutcome::Paused);
         }
 
-        let work_dir = self.job_work_dir(job.persisted.id);
+        let resume_dir = self.resolve_resume_dir(job, &matched.normalized_url, &options);
+        let (work_dir, temporary) = {
+            let mut active = self
+                .active_directories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let temp = metadata.is_live || active.contains(&resume_dir);
+            let dir = if temp {
+                self.work_root.join(Uuid::new_v4().to_string())
+            } else {
+                resume_dir
+            };
+            active.insert(dir.clone());
+            (dir, temp)
+        };
+        let _active_guard = ActiveDirGuard {
+            active: &self.active_directories,
+            dir: work_dir.clone(),
+            temporary,
+        };
         ensure_private_dir(&work_dir)?;
+
+        if !metadata.is_live {
+            plan = select_and_persist_format_plan(&metadata, &options, &work_dir)?;
+            if !temporary {
+                if let Some(recovered) = sanitize_working_directory(
+                    &work_dir,
+                    self.service.tools(),
+                    &metadata,
+                    &options,
+                    &plan,
+                )
+                .await?
+                {
+                    if control.is_cancelled() {
+                        return Ok(DownloadExecutionOutcome::Cancelled);
+                    }
+                    if control.is_terminating() {
+                        return Ok(DownloadExecutionOutcome::Paused);
+                    }
+                    self.finalize_downloaded_media(
+                        &recovered.source,
+                        &recovered.actual_extension,
+                        &work_dir,
+                        job,
+                        &metadata.title,
+                        &on_progress,
+                    )?;
+                    return Ok(DownloadExecutionOutcome::Completed);
+                }
+            }
+        }
 
         let run_result = self
             .run_ytdlp_download(
@@ -1326,11 +2127,14 @@ impl YtdlpDownloadEngine {
             Ok(RunOutcome::Cancelled) => return Ok(DownloadExecutionOutcome::Cancelled),
             Ok(RunOutcome::Paused) => return Ok(DownloadExecutionOutcome::Paused),
             Ok(RunOutcome::Finished { reported_filepath }) => reported_filepath,
-            Err(err) if had_cached && err.is_format_unavailable() => {
+            Err(err) if used_cache && err.is_format_unavailable() => {
                 // Single fresh re-probe and retry when cached format IDs expired.
                 self.service
                     .cache()
                     .invalidate_url(&matched.normalized_url, matched.platform);
+                if !metadata.is_live {
+                    clear_pinned_formats(&work_dir);
+                }
                 on_progress(DownloadEngineProgress {
                     bytes_downloaded: 0,
                     total_bytes: job.persisted.expected_size,
@@ -1338,11 +2142,27 @@ impl YtdlpDownloadEngine {
                     indeterminate: true,
                     ..Default::default()
                 });
-                metadata = self
-                    .service
-                    .probe_metadata_uncached(&matched.normalized_url)
+                metadata = tokio::select! {
+                    biased;
+                    _ = control.cancelled() => return Ok(DownloadExecutionOutcome::Cancelled),
+                    _ = control.terminated() => return Ok(DownloadExecutionOutcome::Paused),
+                    res = self.service.probe_metadata_uncached(&matched.normalized_url) => res?,
+                };
+                plan = if metadata.is_live {
+                    build_format_selector(&metadata, &options)?
+                } else {
+                    select_and_persist_format_plan(&metadata, &options, &work_dir)?
+                };
+                if !metadata.is_live && !temporary {
+                    let _ = sanitize_working_directory(
+                        &work_dir,
+                        self.service.tools(),
+                        &metadata,
+                        &options,
+                        &plan,
+                    )
                     .await?;
-                plan = build_format_selector(&metadata, &options)?;
+                }
                 match self
                     .run_ytdlp_download(
                         job.persisted.id,
@@ -1369,6 +2189,9 @@ impl YtdlpDownloadEngine {
         if control.is_cancelled() {
             return Ok(DownloadExecutionOutcome::Cancelled);
         }
+        if control.is_terminating() {
+            return Ok(DownloadExecutionOutcome::Paused);
+        }
 
         let source_file = find_output_file_in_working_dir(&work_dir, reported_filepath.as_deref())?;
         let actual_ext = source_file
@@ -1388,88 +2211,95 @@ impl YtdlpDownloadEngine {
             ..Default::default()
         });
 
+        let expected_duration = if metadata.is_live {
+            None
+        } else {
+            metadata.duration_seconds
+        };
         if let Some(ffprobe) = &self.service.tools().ffprobe {
-            run_ffprobe_verification(ffprobe, &source_file, &options, &plan, &actual_ext).await?;
+            run_ffprobe_verification_with_duration(
+                ffprobe,
+                &source_file,
+                &options,
+                &plan,
+                &actual_ext,
+                expected_duration,
+            )
+            .await?;
         }
 
         if control.is_cancelled() {
             return Ok(DownloadExecutionOutcome::Cancelled);
         }
-
-        on_progress(DownloadEngineProgress {
-            bytes_downloaded: 0,
-            total_bytes: None,
-            stage: Some("finishing".to_string()),
-            indeterminate: true,
-            ..Default::default()
-        });
-
-        let local_target = PathBuf::from(&job.persisted.local_path);
-        let (dest_dir, base_name) = if local_target.is_dir() || job.persisted.is_directory {
-            let name = if !job.persisted.name.trim().is_empty() {
-                job.persisted.name.clone()
-            } else {
-                metadata.title.clone()
-            };
-            (local_target, name)
-        } else {
-            let parent = local_target
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let stem = local_target
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    if !job.persisted.name.trim().is_empty() {
-                        job.persisted.name.clone()
-                    } else {
-                        metadata.title.clone()
-                    }
-                });
-            (parent, stem)
-        };
-
-        let destination = resolve_destination_path(
-            &dest_dir,
-            &base_name,
-            &actual_ext,
-            job.persisted.allow_overwrite,
-        );
-
-        move_file_atomically(&source_file, &destination, job.persisted.allow_overwrite)?;
-        move_companion_files(&work_dir, &destination, job.persisted.allow_overwrite);
-
-        let final_size = fs::metadata(&destination)
-            .map_err(|e| MediaError::FileVerificationFailed(e.to_string()))?
-            .len();
-        if final_size == 0 {
-            return Err(MediaError::FileVerificationFailed(
-                "final file is empty after moving.".into(),
-            ));
+        if control.is_terminating() {
+            return Ok(DownloadExecutionOutcome::Paused);
         }
 
-        let delivered_name = destination
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(ToOwned::to_owned);
-        on_progress(DownloadEngineProgress {
-            bytes_downloaded: i64::try_from(final_size).unwrap_or(i64::MAX),
-            total_bytes: Some(i64::try_from(final_size).unwrap_or(i64::MAX)),
-            stage: Some("finishing".to_string()),
-            indeterminate: false,
-            delivered_name,
-            delivered_destination: Some(destination),
-            delivered_is_directory: Some(false),
-            ..Default::default()
-        });
-
-        // Clean up working directory on successful delivery.
-        let _ = fs::remove_dir_all(&work_dir);
+        self.finalize_downloaded_media(
+            &source_file,
+            &actual_ext,
+            &work_dir,
+            job,
+            &metadata.title,
+            &on_progress,
+        )?;
         Ok(DownloadExecutionOutcome::Completed)
+    }
+    fn remove_work_dirs_safely(&self, dir_names: &[String]) {
+        let Ok(root_meta) = fs::symlink_metadata(&self.work_root) else {
+            return;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return;
+        }
+        let Ok(canon_root) = fs::canonicalize(&self.work_root) else {
+            return;
+        };
+
+        let (active_paths, active_canon): (HashSet<PathBuf>, HashSet<PathBuf>) = {
+            let guard = self
+                .active_directories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let paths = guard.iter().cloned().collect();
+            let canons = guard.iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
+            (paths, canons)
+        };
+
+        for dir_name in dir_names {
+            if dir_name.is_empty()
+                || dir_name == "."
+                || dir_name == ".."
+                || dir_name.contains('/')
+                || dir_name.contains('\\')
+                || dir_name.contains('\0')
+            {
+                continue;
+            }
+            let candidate = self.work_root.join(dir_name);
+            if candidate.parent() != Some(self.work_root.as_path()) || candidate == self.work_root {
+                continue;
+            }
+            if active_paths.contains(&candidate) {
+                continue;
+            }
+            let Ok(cand_meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if cand_meta.file_type().is_symlink() || !cand_meta.is_dir() {
+                continue;
+            }
+            let Ok(canon_cand) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if canon_cand.parent() != Some(canon_root.as_path()) || canon_cand == canon_root {
+                continue;
+            }
+            if active_canon.contains(&canon_cand) {
+                continue;
+            }
+            let _ = fs::remove_dir_all(&candidate);
+        }
     }
 }
 
@@ -1561,7 +2391,40 @@ impl DownloadEngine for YtdlpDownloadEngine {
 
     fn cleanup_private_metadata(&self, job_id: Uuid) {
         self.clear_non_pausable(job_id);
-        let _ = fs::remove_dir_all(self.job_work_dir(job_id));
+        self.remove_work_dirs_safely(&[job_id.to_string()]);
+    }
+
+    fn cleanup_removed_job(&self, job: &DownloadJob) {
+        if job.persisted.engine_id != DownloadEngineKind::Ytdlp {
+            return;
+        }
+        let mut dir_names = Vec::new();
+        if let Some(tid) = job
+            .persisted
+            .metadata
+            .get("mediaTransferID")
+            .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        {
+            dir_names.push(tid.to_string());
+        } else {
+            let options = job
+                .persisted
+                .media_options_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<MediaExportOptions>(raw).ok())
+                .unwrap_or_else(|| MediaExportOptions::from_job_metadata(&job.persisted.metadata));
+            let normalized = classify_media_url(&job.persisted.source_path)
+                .map(|m| m.normalized_url)
+                .unwrap_or_else(|| job.persisted.source_path.trim().to_string());
+            if !normalized.is_empty() {
+                dir_names.push(unique_directory_key(&normalized, &options));
+            }
+        }
+        let job_id_str = job.persisted.id.to_string();
+        if !dir_names.contains(&job_id_str) {
+            dir_names.push(job_id_str);
+        }
+        self.remove_work_dirs_safely(&dir_names);
     }
 
     async fn execute(
@@ -1578,6 +2441,8 @@ impl DownloadEngine for YtdlpDownloadEngine {
             Err(err) => {
                 if control.is_cancelled() {
                     DownloadExecutionOutcome::Cancelled
+                } else if control.is_terminating() {
+                    DownloadExecutionOutcome::Paused
                 } else {
                     DownloadExecutionOutcome::Failed(err.to_string())
                 }

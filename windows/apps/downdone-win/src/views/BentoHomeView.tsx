@@ -16,9 +16,11 @@ import {
   Play,
   PlaySquare,
   Plus,
+  RotateCw,
   Square,
   X,
 } from 'lucide-react';
+import { api } from '../api/tauri';
 import { ProviderIcon } from '../components/ProviderIcon';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
 import { createTranslator } from '../i18n/translations';
@@ -45,6 +47,7 @@ export interface BentoHomeViewProps {
   onStopSeeding: (id: string) => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
+  onRetry?: (id: string) => void;
 }
 
 function JobEngineIcon({ job, size = 15 }: { job: DownloadJobDto; size?: number }) {
@@ -188,6 +191,7 @@ export function BentoHomeView({
   onStopSeeding,
   onPauseAll,
   onResumeAll,
+  onRetry,
 }: BentoHomeViewProps) {
   const t = createTranslator(language);
   const [showAllActive, setShowAllActive] = useState(false);
@@ -617,43 +621,69 @@ export function BentoHomeView({
                 const isDone = job.status === 'completed' || job.status === 'finished';
                 const canReveal = isDone && job.destinationExists;
                 return (
-                  <button
-                    className="completed-row"
-                    key={job.id}
-                    title={canReveal ? t('revealInExplorer') : job.name}
-                    onClick={() => {
-                      if (canReveal) {
-                        onRevealFile(job.destinationPath);
-                      } else {
-                        onNavigate('/completed');
-                      }
-                    }}
-                  >
-                    {job.status === 'failed' ? (
-                      <AlertCircle size={16} className="error-text" />
-                    ) : job.status === 'cancelled' || job.status === 'interrupted' ? (
-                      <Clock3 size={16} className="warning-text" />
-                    ) : (
-                      <Check size={16} />
+                  <div className="completed-row" key={job.id}>
+                    <button
+                      type="button"
+                      className="completed-row"
+                      style={{
+                        borderTop: 0,
+                        padding: 0,
+                        flex: 1,
+                        minWidth: 0,
+                        background: 'transparent',
+                      }}
+                      title={canReveal ? t('revealInExplorer') : job.errorMessage || job.name}
+                      onClick={() => {
+                        if (canReveal) {
+                          onRevealFile(job.destinationPath);
+                        } else {
+                          onNavigate('/completed');
+                        }
+                      }}
+                    >
+                      {job.status === 'failed' ? (
+                        <AlertCircle size={16} className="error-text" />
+                      ) : job.status === 'cancelled' || job.status === 'interrupted' ? (
+                        <Clock3 size={16} className="warning-text" />
+                      ) : (
+                        <Check size={16} />
+                      )}
+                      <span>
+                        <strong title={job.name}>{job.name}</strong>
+                        <small>
+                          {[
+                            formatBytes(job.totalBytes ?? (job.downloadedBytes > 0 ? job.downloadedBytes : null)),
+                            isDone
+                              ? formatRelativeDate(job.finishedAt ?? job.createdAt, language)
+                              : job.status === 'failed'
+                                ? t('statusFailed')
+                                : job.status === 'cancelled'
+                                  ? t('statusCancelled')
+                                  : t('statusInterrupted'),
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </small>
+                      </span>
+                    </button>
+                    {!isDone && job.canRetry && (
+                      <button
+                        type="button"
+                        className="round-button sm"
+                        aria-label={t('retry')}
+                        title={t('retry')}
+                        onClick={() => {
+                          if (onRetry) {
+                            onRetry(job.id);
+                          } else {
+                            void api.retryDownload(job.id).catch(() => {});
+                          }
+                        }}
+                      >
+                        <RotateCw size={12} />
+                      </button>
                     )}
-                    <span>
-                      <strong title={job.name}>{job.name}</strong>
-                      <small>
-                        {[
-                          formatBytes(job.totalBytes ?? (job.downloadedBytes > 0 ? job.downloadedBytes : null)),
-                          isDone
-                            ? formatRelativeDate(job.finishedAt ?? job.createdAt, language)
-                            : job.status === 'failed'
-                              ? t('statusFailed')
-                              : job.status === 'cancelled'
-                                ? t('statusCancelled')
-                                : t('statusInterrupted'),
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </small>
-                    </span>
-                  </button>
+                  </div>
                 );
               })}
             </div>

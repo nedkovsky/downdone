@@ -1140,9 +1140,13 @@ struct Verify10B {
             check(dedupManager.attentionJobs.count == 1, "dedup attention: после 1-й отмены ровно 1 карточка")
             check(dedupManager.attentionJobs[0].id == firstAttempt, "dedup attention: показана 1-я отменённая попытка")
 
-            // Retry: пока 2-я попытка активна, 1-я отменённая скрыта из attentionJobs
+            // Retry: reuses the SAME UUID in-place, so no duplicate card is left behind
             let secondAttempt = dedupManager.retry(jobID: firstAttempt)
-            check(secondAttempt != nil, "dedup attention: retry создал 2-ю попытку")
+            check(secondAttempt == firstAttempt, "dedup attention: retry reuses the same UUID in place")
+            check(
+                dedupManager.jobs.filter { $0.destinationURL == retryDest }.count == 1,
+                "dedup attention: in-place retry keeps strictly 1 job without duplicates"
+            )
             if let secondAttempt {
                 _ = await waitUntil(timeout: 5) {
                     dedupManager.jobs.first { $0.id == secondAttempt }?.status == .downloading
@@ -1173,6 +1177,7 @@ struct Verify10B {
                 // 3-я попытка завершается — все старые отменённые скрыты из attentionJobs
                 dedupEngine.completeOnNextRun(forPath: retryDest.standardizedFileURL.path)
                 let thirdAttempt = dedupManager.retry(jobID: secondAttempt)
+                check(thirdAttempt == firstAttempt, "dedup attention: 3rd attempt reuses the same UUID")
                 let thirdDone = await waitUntil(timeout: 5) {
                     guard let thirdAttempt else { return false }
                     return dedupManager.jobs.first { $0.id == thirdAttempt }?.status == .completed
@@ -1205,6 +1210,7 @@ struct Verify10B {
             _ = await waitUntil(timeout: 5) { dedupManager.jobs.first { $0.id == l3First }?.status == .downloading }
             await dedupManager.cancel(jobID: l3First)
             let l3Second = dedupManager.retry(jobID: l3First)!
+            check(l3Second == l3First, "L3: in-place retry keeps same UUID")
             _ = await waitUntil(timeout: 5) { dedupManager.jobs.first { $0.id == l3Second }?.status == .downloading }
             await dedupManager.cancel(jobID: l3Second)
             check(dedupManager.attentionJobs.count == 1 && dedupManager.attentionJobs[0].id == l3Second, "L3: перед removeJob в attentionJobs ровно 1 карточка")
@@ -1273,6 +1279,514 @@ struct Verify10B {
             check(m5ID3 != m5ID1, "M5: enqueue с другими параметрами metadata (videoQuality) НЕ переиспользует .paused задание")
             await dedupManager.cancel(jobID: m5ID3)
             await dedupManager.cancel(jobID: m5ID1)
+        }
+
+        // MARK: - 9. rclone folder pause, browserStaticDirectURL, protectedTorrentJobIDs & cleanupRemovedJob
+
+        print("— rclone folder pause, browserStaticDirectURL, protectedTorrentJobIDs и cleanupRemovedJob")
+        do {
+            let rcloneMock = MockPausableRcloneEngine()
+            let cleanupMock = CleanupTrackingEngine()
+            let rcloneHistoryURL = testRoot.appendingPathComponent("rclone-folder-pause-history.json")
+            let rcloneManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: rcloneHistoryURL),
+                rcloneEngine: rcloneMock,
+                ytdlpEngine: cleanupMock,
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+
+            var rcloneDirJob = DownloadJob(
+                accountID: "yd",
+                remoteName: "yd",
+                providerID: .yandexDisk,
+                engineID: .rclone,
+                sourcePath: "/Folder",
+                name: "Folder",
+                isDirectory: true,
+                destinationURL: testRoot.appendingPathComponent("Folder", isDirectory: true),
+                expectedSize: nil,
+                allowOverwrite: false
+            )
+            rcloneDirJob.status = .downloading
+            check(
+                rcloneManager.canPause(rcloneDirJob),
+                "canPause: rclone directory job с PausableDownloadEngine → true"
+            )
+
+            var rcloneFileJob = DownloadJob(
+                accountID: "yd",
+                remoteName: "yd",
+                providerID: .yandexDisk,
+                engineID: .rclone,
+                sourcePath: "/file.bin",
+                name: "file.bin",
+                isDirectory: false,
+                destinationURL: testRoot.appendingPathComponent("rclone-file.bin"),
+                expectedSize: 1024,
+                allowOverwrite: false
+            )
+            rcloneFileJob.status = .downloading
+            check(
+                !rcloneManager.canPause(rcloneFileJob),
+                "canPause: rclone single-file job → false"
+            )
+
+            var browserStaticJob = DownloadJob(
+                accountID: "browser",
+                remoteName: "",
+                providerID: .http,
+                engineID: .aria2,
+                sourcePath: "https://example.com/static.zip",
+                name: "static.zip",
+                isDirectory: false,
+                destinationURL: testRoot.appendingPathComponent("static.zip"),
+                expectedSize: 1024,
+                allowOverwrite: false,
+                metadata: [
+                    "browserDownload": "true",
+                    "browserStaticDirectURL": "true",
+                    "acceptRanges": "true"
+                ]
+            )
+            browserStaticJob.status = .downloading
+            check(
+                rcloneManager.canPause(browserStaticJob),
+                "canPause: browserStaticDirectURL=true + acceptRanges=true → true"
+            )
+
+            browserStaticJob.metadata["acceptRanges"] = "false"
+            check(
+                !rcloneManager.canPause(browserStaticJob),
+                "canPause: browserStaticDirectURL=true + acceptRanges=false → false"
+            )
+
+            // cleanupRemovedJob called on removeJob, clearAttentionJobs, clearHistory
+            let ytID1 = rcloneManager.enqueue([
+                DownloadRequest(
+                    accountID: "media",
+                    remoteName: "",
+                    providerID: .media,
+                    engineID: .ytdlp,
+                    resourceType: .file,
+                    sourcePath: "https://www.youtube.com/watch?v=cleanup1",
+                    name: "cleanup1.mp4",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: testRoot.appendingPathComponent("cleanup1.mp4"),
+                    allowOverwrite: false,
+                    metadata: ["mode": "complete"]
+                )
+            ])[0]
+            _ = await waitUntil(timeout: 5) { rcloneManager.jobs.first { $0.id == ytID1 }?.status == .completed }
+            check(rcloneManager.removeJob(jobID: ytID1), "cleanupRemovedJob: removeJob удаляет завершённое задание")
+            check(cleanupMock.cleanedJobIDs == [ytID1], "cleanupRemovedJob: вызван при removeJob")
+
+            let ytID2 = rcloneManager.enqueue([
+                DownloadRequest(
+                    accountID: "media",
+                    remoteName: "",
+                    providerID: .media,
+                    engineID: .ytdlp,
+                    resourceType: .file,
+                    sourcePath: "https://www.youtube.com/watch?v=cleanup2",
+                    name: "cleanup2.mp4",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: testRoot.appendingPathComponent("cleanup2.mp4"),
+                    allowOverwrite: false,
+                    metadata: ["mode": "fail"]
+                )
+            ])[0]
+            _ = await waitUntil(timeout: 5) { rcloneManager.jobs.first { $0.id == ytID2 }?.status == .failed }
+            rcloneManager.clearAttentionJobs()
+            check(cleanupMock.cleanedJobIDs == [ytID1, ytID2], "cleanupRemovedJob: вызван при clearAttentionJobs")
+
+            let ytID3 = rcloneManager.enqueue([
+                DownloadRequest(
+                    accountID: "media",
+                    remoteName: "",
+                    providerID: .media,
+                    engineID: .ytdlp,
+                    resourceType: .file,
+                    sourcePath: "https://www.youtube.com/watch?v=cleanup3",
+                    name: "cleanup3.mp4",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: testRoot.appendingPathComponent("cleanup3.mp4"),
+                    allowOverwrite: false,
+                    metadata: ["mode": "complete"]
+                )
+            ])[0]
+            _ = await waitUntil(timeout: 5) { rcloneManager.jobs.first { $0.id == ytID3 }?.status == .completed }
+            rcloneManager.clearHistory()
+            check(cleanupMock.cleanedJobIDs == [ytID1, ytID2, ytID3], "cleanupRemovedJob: вызван при clearHistory")
+
+            // protectedTorrentJobIDs must protect .interrupted and .failed (plus .paused/.downloading/.queued),
+            // and exclude .completed and .cancelled.
+            let protHistoryURL = testRoot.appendingPathComponent("protected-torrent-history.json")
+            let protHistoryStore = DownloadHistoryStore(fileURL: protHistoryURL)
+
+            func makePersistedTorrentJob(status: DownloadStatus, name: String) -> DownloadJob {
+                var job = DownloadJob(
+                    accountID: "torrent",
+                    remoteName: "",
+                    providerID: .torrent,
+                    engineID: .torrent,
+                    resourceType: .torrent,
+                    sourcePath: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                    name: name,
+                    isDirectory: false,
+                    destinationURL: testRoot.appendingPathComponent(name),
+                    expectedSize: 100,
+                    allowOverwrite: false
+                )
+                job.status = status
+                return job
+            }
+
+            let interruptedTorrent = makePersistedTorrentJob(status: .downloading, name: "interrupted.bin")
+            let failedTorrent = makePersistedTorrentJob(status: .failed, name: "failed.bin")
+            let pausedTorrent = makePersistedTorrentJob(status: .paused, name: "paused.bin")
+            let completedTorrent = makePersistedTorrentJob(status: .completed, name: "completed.bin")
+            let cancelledTorrent = makePersistedTorrentJob(status: .cancelled, name: "cancelled.bin")
+            try protHistoryStore.save([
+                interruptedTorrent,
+                failedTorrent,
+                pausedTorrent,
+                completedTorrent,
+                cancelledTorrent
+            ])
+
+            let torrentHoldEngine = DelayedPauseEngine(kind: .torrent, throwTorrentError: true)
+            let protManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: protHistoryStore,
+                torrentEngine: torrentHoldEngine,
+                maxConcurrentTorrentDownloads: 1,
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+
+            let activeTorrentID = protManager.enqueue([
+                DownloadRequest(
+                    accountID: "torrent",
+                    remoteName: "",
+                    providerID: .torrent,
+                    engineID: .torrent,
+                    resourceType: .torrent,
+                    sourcePath: "magnet:?xt=urn:btih:1123456789abcdef0123456789abcdef01234567",
+                    name: "active.bin",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: testRoot.appendingPathComponent("active-prot.bin"),
+                    allowOverwrite: false
+                )
+            ])[0]
+            let queuedTorrentID = protManager.enqueue([
+                DownloadRequest(
+                    accountID: "torrent",
+                    remoteName: "",
+                    providerID: .torrent,
+                    engineID: .torrent,
+                    resourceType: .torrent,
+                    sourcePath: "magnet:?xt=urn:btih:2123456789abcdef0123456789abcdef01234567",
+                    name: "queued.bin",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: testRoot.appendingPathComponent("queued-prot.bin"),
+                    allowOverwrite: false
+                )
+            ])[0]
+            _ = await waitUntil(timeout: 5) { protManager.jobs.first { $0.id == activeTorrentID }?.status == .downloading }
+
+            let protected = protManager.protectedTorrentJobIDs
+            check(
+                protected.contains(interruptedTorrent.id),
+                "protectedTorrentJobIDs: защищает .interrupted торрент"
+            )
+            check(
+                protected.contains(failedTorrent.id),
+                "protectedTorrentJobIDs: защищает .failed торрент"
+            )
+            check(
+                protected.contains(pausedTorrent.id)
+                    && protected.contains(activeTorrentID)
+                    && protected.contains(queuedTorrentID),
+                "protectedTorrentJobIDs: защищает .paused, активный и .queued торренты"
+            )
+            check(
+                !protected.contains(completedTorrent.id) && !protected.contains(cancelledTorrent.id),
+                "protectedTorrentJobIDs: исключает .completed и .cancelled торренты"
+            )
+
+            await protManager.cancel(jobID: queuedTorrentID)
+            torrentHoldEngine.releasePause()
+            await protManager.cancel(jobID: activeTorrentID)
+        } catch {
+            check(false, "Секция 9 упала с ошибкой: \(error.localizedDescription)")
+        }
+
+        // MARK: - 10. Launch recovery, in-place retry & network-recovery auto-resume
+
+        print("-- Launch recovery, in-place retry & network-recovery auto-resume")
+        do {
+            let s10Root = testRoot.appendingPathComponent("section10", isDirectory: true)
+            try FileManager.default.createDirectory(at: s10Root, withIntermediateDirectories: true)
+
+            let s10HistoryURL = s10Root.appendingPathComponent("launch-history.json")
+            let s10TorrentStore = TorrentSessionStore(root: s10Root.appendingPathComponent("torrents", isDirectory: true))
+            let s10P2PStore = P2PResumeStore(baseDirectory: s10Root.appendingPathComponent("p2p-resume", isDirectory: true))
+            let s10P2PEngine = P2PDownloadEngine(resumeStore: s10P2PStore)
+
+            let torrentMeta = TorrentMetadata(
+                infoHash: String(repeating: "b", count: 40),
+                name: "recover.iso",
+                controlName: "recover.iso",
+                files: [TorrentFile(index: 1, pathComponents: [], length: 1024)],
+                totalSize: 1024,
+                pieceLength: 16384,
+                isPrivate: false,
+                sourceKind: .torrentFile,
+                sanitizedMagnet: nil,
+                warnings: []
+            )
+            let torrentInfo = TorrentJobInfo(
+                metadata: torrentMeta,
+                selectedIndices: [1],
+                output: TorrentOutputPlan(
+                    rootName: "recover.iso",
+                    controlName: "recover.iso",
+                    isDirectory: false,
+                    relativePaths: [1: "recover.iso"],
+                    warnings: []
+                )
+            )
+
+            func makePersisted(
+                engine: DownloadEngineKind,
+                status: DownloadStatus,
+                name: String,
+                torrent: TorrentJobInfo? = nil,
+                metadata: [String: String] = [:]
+            ) -> DownloadJob {
+                var job = DownloadJob(
+                    accountID: "test",
+                    remoteName: engine == .rclone ? "YD" : "",
+                    publicKey: engine == .publicHTTP ? "https://disk.yandex.ru/d/s10" : nil,
+                    providerID: engine == .torrent ? .torrent : (engine == .p2pShare ? .p2pShare : (engine == .ytdlp ? .media : (engine == .webkit ? .browser : (engine == .rclone ? .yandexDisk : .http)))),
+                    engineID: engine,
+                    resourceType: engine == .torrent ? .torrent : .file,
+                    sourcePath: "https://example.com/\(name)",
+                    name: name,
+                    isDirectory: false,
+                    destinationURL: s10Root.appendingPathComponent(name),
+                    expectedSize: 1024,
+                    allowOverwrite: false,
+                    metadata: metadata,
+                    torrent: torrent
+                )
+                job.status = status
+                job.bytesDownloaded = 64
+                return job
+            }
+
+            let ariaRecover = makePersisted(engine: .aria2, status: .downloading, name: "s10-aria.bin")
+            let rcloneRecover = makePersisted(engine: .rclone, status: .queued, name: "s10-rclone.bin")
+            let ytdlpRecover = makePersisted(engine: .ytdlp, status: .preparing, name: "s10-ytdlp.mp4")
+            let torrentRecover = makePersisted(engine: .torrent, status: .downloading, name: "s10-torrent.iso", torrent: torrentInfo)
+            try s10TorrentStore.saveSource(torrentRecover.id, data: Data("d4:infod4:name11:recover.isoee".utf8))
+
+            let p2pRecover = makePersisted(engine: .p2pShare, status: .downloading, name: "s10-p2p-ok.bin")
+            let p2pStaging = s10P2PStore.stagingDirectory(for: p2pRecover.id)
+            try SecureFiles.ensurePrivateDirectory(p2pStaging)
+            try s10P2PStore.save(
+                P2PReceiverResumeState(
+                    jobID: p2pRecover.id,
+                    sessionId: "s10-sess",
+                    baseURLString: "https://downdone.denbych.com",
+                    secretString: "c2VjcmV0",
+                    resumeTokenHex: String(repeating: "1", count: 64),
+                    manifest: P2PManifest(
+                        shareName: "s10-p2p-ok.bin",
+                        totalSize: 1024,
+                        isMultiFile: false,
+                        files: [P2PFileEntry(id: 0, relPath: "s10-p2p-ok.bin", size: 1024)]
+                    ),
+                    currentFileIndex: 0,
+                    currentFileOffset: 64,
+                    completedFiles: [],
+                    stagingRootPath: p2pStaging.path,
+                    destinationDirectoryPath: s10Root.path,
+                    allowOverwrite: false,
+                    expiresAt: Date().addingTimeInterval(3600)
+                )
+            )
+
+            let webkitInterrupted = makePersisted(engine: .webkit, status: .downloading, name: "s10-webkit.bin")
+            let lanInterrupted = makePersisted(engine: .lanShare, status: .downloading, name: "s10-lan.bin")
+            let p2pNoStateInterrupted = makePersisted(engine: .p2pShare, status: .downloading, name: "s10-p2p-no.bin")
+            let alreadyInterrupted = makePersisted(engine: .aria2, status: .interrupted, name: "s10-prev-int.bin")
+
+            try DownloadHistoryStore(fileURL: s10HistoryURL).save([
+                ariaRecover, rcloneRecover, ytdlpRecover, torrentRecover, p2pRecover,
+                webkitInterrupted, lanInterrupted, p2pNoStateInterrupted, alreadyInterrupted
+            ])
+
+            let s10LaunchManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: s10HistoryURL),
+                p2pEngine: s10P2PEngine,
+                torrentStore: s10TorrentStore,
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+            check(
+                [ariaRecover.id, rcloneRecover.id, ytdlpRecover.id, torrentRecover.id, p2pRecover.id]
+                    .allSatisfy { id in s10LaunchManager.jobs.first(where: { $0.id == id })?.status == .paused },
+                "Section 10: recoverable unfinished jobs become .paused on launch"
+            )
+            check(
+                [webkitInterrupted.id, lanInterrupted.id, p2pNoStateInterrupted.id, alreadyInterrupted.id]
+                    .allSatisfy { id in s10LaunchManager.jobs.first(where: { $0.id == id })?.status == .interrupted },
+                "Section 10: non-recoverable and previously .interrupted jobs become/stay .interrupted"
+            )
+
+            // Network recovery + in-place retry
+            let networkEngine = NetworkTestEngine(kind: .aria2)
+            let netManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: s10Root.appendingPathComponent("net-history.json")),
+                aria2Engine: networkEngine,
+                networkRetryDebounceSeconds: 0.05,
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+
+            let okDest = s10Root.appendingPathComponent("net-ok.bin")
+            networkEngine.configure(path: okDest.path, outcomes: [
+                .fail(URLError(.notConnectedToInternet)),
+                .complete
+            ])
+            let okID = netManager.enqueue([
+                DownloadRequest(
+                    accountID: "http",
+                    remoteName: "",
+                    providerID: .http,
+                    engineID: .aria2,
+                    resourceType: .file,
+                    sourcePath: "https://example.com/net-ok.bin",
+                    name: "net-ok.bin",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: okDest,
+                    allowOverwrite: false
+                )
+            ])[0]
+            _ = await waitUntil(timeout: 5) { netManager.jobs.first(where: { $0.id == okID })?.status == .failed }
+            check(netManager.isPendingNetworkRetry(okID), "Section 10: transient network failure marks pending auto-retry")
+            netManager.handleNetworkRestored()
+            let netRecovered = await waitUntil(timeout: 5) {
+                netManager.jobs.first(where: { $0.id == okID })?.status == .completed
+            }
+            check(netRecovered, "Section 10: handleNetworkRestored auto-retries and completes")
+            check(netManager.jobs.filter { $0.id == okID }.count == 1, "Section 10: auto-retry leaves no duplicate job")
+            check(netManager.jobs.first(where: { $0.id == okID })?.allowOverwrite == true, "Section 10: in-place retry sets allowOverwrite = true")
+
+            let permDest = s10Root.appendingPathComponent("net-perm.bin")
+            networkEngine.configure(path: permDest.path, outcomes: [
+                .fail(MediaError.downloadFailed("HTTP Error 404: Not Found")),
+                .complete
+            ])
+            let permID = netManager.enqueue([
+                DownloadRequest(
+                    accountID: "http",
+                    remoteName: "",
+                    providerID: .http,
+                    engineID: .aria2,
+                    resourceType: .file,
+                    sourcePath: "https://example.com/net-perm.bin",
+                    name: "net-perm.bin",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: permDest,
+                    allowOverwrite: false
+                )
+            ])[0]
+            _ = await waitUntil(timeout: 5) { netManager.jobs.first(where: { $0.id == permID })?.status == .failed }
+            check(!netManager.isPendingNetworkRetry(permID), "Section 10: 404 permanent failure is not marked for auto-retry")
+            netManager.handleNetworkRestored()
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            check(networkEngine.attempts(forPath: permDest.path) == 1, "Section 10: permanent failure never auto-retries")
+
+            // Removing a pending auto-retry job cancels auto-retry
+            let removedDest = s10Root.appendingPathComponent("net-removed.bin")
+            networkEngine.configure(path: removedDest.path, outcomes: [
+                .fail(PublicAPIError.network("offline")),
+                .complete
+            ])
+            let removedID = netManager.enqueue([
+                DownloadRequest(
+                    accountID: "http",
+                    remoteName: "",
+                    providerID: .http,
+                    engineID: .aria2,
+                    resourceType: .file,
+                    sourcePath: "https://example.com/net-removed.bin",
+                    name: "net-removed.bin",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: removedDest,
+                    allowOverwrite: false
+                )
+            ])[0]
+            _ = await waitUntil(timeout: 5) { netManager.jobs.first(where: { $0.id == removedID })?.status == .failed }
+            check(netManager.isPendingNetworkRetry(removedID), "Section 10: PublicAPIError.network marks pending auto-retry")
+            check(netManager.removeJob(jobID: removedID), "Section 10: removeJob removes failed job")
+            check(!netManager.isPendingNetworkRetry(removedID), "Section 10: removeJob clears pending auto-retry")
+            netManager.handleNetworkRestored()
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            check(networkEngine.attempts(forPath: removedDest.path) == 1, "Section 10: removed job does not retry on handleNetworkRestored")
+
+            // Max cap = 3
+            let capDest = s10Root.appendingPathComponent("net-cap.bin")
+            networkEngine.configure(path: capDest.path, outcomes: [
+                .fail(Aria2EngineError.downloadFailed(2)),
+                .fail(Aria2EngineError.downloadFailed(6)),
+                .fail(Aria2EngineError.downloadFailed(28)),
+                .fail(Aria2EngineError.downloadFailed(29)),
+                .complete
+            ])
+            let capID = netManager.enqueue([
+                DownloadRequest(
+                    accountID: "http",
+                    remoteName: "",
+                    providerID: .http,
+                    engineID: .aria2,
+                    resourceType: .file,
+                    sourcePath: "https://example.com/net-cap.bin",
+                    name: "net-cap.bin",
+                    isDirectory: false,
+                    expectedSize: 100,
+                    destinationURL: capDest,
+                    allowOverwrite: false
+                )
+            ])[0]
+            for round in 1...3 {
+                _ = await waitUntil(timeout: 5) {
+                    netManager.jobs.first(where: { $0.id == capID })?.status == .failed
+                        && networkEngine.attempts(forPath: capDest.path) == round
+                }
+                netManager.handleNetworkRestored()
+                _ = await waitUntil(timeout: 5) { networkEngine.attempts(forPath: capDest.path) == round + 1 }
+            }
+            _ = await waitUntil(timeout: 5) {
+                netManager.jobs.first(where: { $0.id == capID })?.status == .failed
+                    && networkEngine.attempts(forPath: capDest.path) == 4
+            }
+            check(!netManager.isPendingNetworkRetry(capID), "Section 10: auto-retry stops after max cap of 3")
+            netManager.handleNetworkRestored()
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            check(networkEngine.attempts(forPath: capDest.path) == 4, "Section 10: no 4th auto-retry beyond cap")
+        } catch {
+            check(false, "Section 10 failed with error: \(error.localizedDescription)")
         }
 
         print("----------------------------------------------------------------")
@@ -1576,6 +2090,81 @@ private final class MultiStepPauseEngine: PausableDownloadEngine {
                 throw DownloadEngineError.pausedByUser
             }
             throw CancellationError()
+        }
+    }
+}
+
+@MainActor
+private final class MockPausableRcloneEngine: PausableDownloadEngine {
+    let kind: DownloadEngineKind = .rclone
+
+    func pause(jobID: UUID) async {}
+
+    func download(
+        job: DownloadJob,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {}
+}
+
+@MainActor
+private final class CleanupTrackingEngine: DownloadEngine {
+    let kind: DownloadEngineKind = .ytdlp
+    private(set) var cleanedJobIDs: [UUID] = []
+
+    func cleanupRemovedJob(_ job: DownloadJob) {
+        cleanedJobIDs.append(job.id)
+    }
+
+    func download(
+        job: DownloadJob,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {
+        if job.metadata["mode"] == "fail" {
+            throw DownloadEngineError.unsupportedEngine
+        }
+        progress(DownloadEngineProgress(bytes: 100, totalBytes: 100))
+    }
+}
+
+@MainActor
+private final class NetworkTestEngine: DownloadEngine {
+    enum Outcome {
+        case complete
+        case fail(Error)
+    }
+
+    let kind: DownloadEngineKind
+    private var plans: [String: [Outcome]] = [:]
+    private var attemptCounts: [String: Int] = [:]
+
+    init(kind: DownloadEngineKind) {
+        self.kind = kind
+    }
+
+    func configure(path: String, outcomes: [Outcome]) {
+        plans[path] = outcomes
+        attemptCounts[path] = 0
+    }
+
+    func attempts(forPath path: String) -> Int {
+        attemptCounts[path, default: 0]
+    }
+
+    func download(
+        job: DownloadJob,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {
+        let path = job.destinationURL.path
+        attemptCounts[path, default: 0] += 1
+        var list = plans[path] ?? []
+        let outcome = list.isEmpty ? Outcome.complete : list.removeFirst()
+        plans[path] = list
+
+        switch outcome {
+        case .complete:
+            progress(DownloadEngineProgress(bytes: 100, totalBytes: 100))
+        case .fail(let error):
+            throw error
         }
     }
 }

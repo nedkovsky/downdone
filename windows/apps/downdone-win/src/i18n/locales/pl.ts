@@ -290,4 +290,16 @@ export const pl: TranslationDict = {
   closeBehaviorAsk: 'Pytaj za każdym razem',
   closeBehaviorMinimize: 'Minimalizuj do zasobnika',
   closeBehaviorQuit: 'Zakończ',
+  // Quick Notes
+  quickNotes: 'Szybkie notatki',
+  quickNotesPlaceholder: 'Napisz notatkę dla urządzeń w tej sieci…',
+  postNote: 'Zamieść',
+  quickNotesLimitReached: 'Osiągnięto limit notatek. Usuń jedną, aby zamieścić kolejną.',
+  quickNotesEmpty: 'Brak udostępnionych notatek.',
+  quickNotesNoDevicesHint: 'Podłącz inne urządzenie do tej samej sieci, aby notatki były na nim dostępne.',
+  copy: 'Kopiuj',
+  deleteNote: 'Usuń notatkę',
+  justNow: 'Przed chwilą',
+  showMore: 'Pokaż więcej',
+  showLess: 'Pokaż mniej',
 };

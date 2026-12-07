@@ -957,52 +957,88 @@ private struct BentoProgressBar: View {
 // MARK: - Recent Completed Row
 
 private struct BentoRecentRow: View {
+    @EnvironmentObject private var downloads: DownloadManager
     let job: DownloadJob
     let palette: BentoPalette
 
     @State private var isHovering = false
 
-    var body: some View {
-        Button {
-            if job.status == .completed,
-               FileManager.default.fileExists(atPath: job.destinationURL.path) {
-                NSWorkspace.shared.activateFileViewerSelecting([job.destinationURL])
-            }
-        } label: {
-            VStack(spacing: 0) {
-                Rectangle()
-                    .fill(palette.line)
-                    .frame(height: 1)
+    private var canRetry: Bool {
+        job.status.isProblem && downloads.canRetry(job)
+    }
 
-                HStack(spacing: 10) {
-                    Image(systemName: statusIcon)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(statusColor)
-                        .frame(width: 18)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(job.name)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-
-                        Text(metaLine)
-                            .font(.system(size: 11))
-                            .foregroundStyle(palette.muted)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-                }
-                .padding(.vertical, 10)
-                .background(isHovering ? palette.soft.opacity(0.55) : Color.clear)
-                .contentShape(Rectangle())
-            }
+    private var problemHelpText: String {
+        if let message = job.errorMessage, !message.isEmpty {
+            return message
         }
-        .buttonStyle(.plain)
+        return job.status.title
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(palette.line)
+                .frame(height: 1)
+
+            HStack(spacing: 10) {
+                if job.status == .completed {
+                    Button {
+                        if FileManager.default.fileExists(atPath: job.destinationURL.path) {
+                            NSWorkspace.shared.activateFileViewerSelecting([job.destinationURL])
+                        }
+                    } label: {
+                        rowSummary
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("Show in Finder"))
+                } else {
+                    rowSummary
+                        .help(problemHelpText)
+                }
+
+                if canRetry {
+                    BentoRoundButton(
+                        systemImage: "arrow.clockwise",
+                        help: L10n.t("Retry download"),
+                        palette: palette,
+                        size: 24,
+                        iconSize: 10
+                    ) {
+                        downloads.retry(jobID: job.id)
+                    }
+                    .accessibilityLabel(L10n.t("Retry download"))
+                }
+            }
+            .padding(.vertical, 10)
+            .background(isHovering ? palette.soft.opacity(0.55) : Color.clear)
+            .contentShape(Rectangle())
+        }
         .onHover { isHovering = $0 }
-        .help(job.status == .completed ? L10n.t("Show in Finder") : job.status.title)
+    }
+
+    private var rowSummary: some View {
+        HStack(spacing: 10) {
+            Image(systemName: statusIcon)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(statusColor)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(job.name)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Text(metaLine)
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.muted)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+        }
+        .contentShape(Rectangle())
     }
 
     private var statusIcon: String {

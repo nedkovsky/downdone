@@ -3,7 +3,10 @@ use crate::http::policy::{
     resolve_and_validate_host_with_policy, safe_local_name, validate_url_with_policy, HttpError,
 };
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    IF_RANGE, LOCATION, RANGE, USER_AGENT,
+};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
@@ -27,6 +30,10 @@ pub struct PublicFolderItem {
     pub size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +67,10 @@ pub struct ResolvedLink {
     pub supports_resume: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_items: Option<Vec<PublicFolderItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -105,12 +116,26 @@ pub fn normalize_yandex_public_url(url: &Url) -> Option<Url> {
     if !(path.starts_with("/d/") || path.starts_with("/i/")) {
         return None;
     }
-    if path.len() <= 3 {
+    if path.len() <= 3 || path[3..].trim_matches('/').is_empty() {
         return None;
     }
     let mut normalized = Url::parse(&format!("https://{host}{path}")).ok()?;
     normalized.set_fragment(None);
     Some(normalized)
+}
+
+pub(crate) fn normalize_yandex_public_key_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).ok()?;
+    normalize_yandex_public_url(&parsed).map(|u| u.to_string())
 }
 
 pub(crate) fn is_allowed_yandex_download_url(url: &Url) -> bool {
@@ -690,6 +715,25 @@ pub(crate) async fn send_following_safe_redirects(
     allow_private: bool,
     timeout: Duration,
 ) -> Result<(Url, Response), HttpError> {
+    send_following_safe_redirects_with_if_range(
+        initial_url,
+        method,
+        range,
+        None,
+        allow_private,
+        timeout,
+    )
+    .await
+}
+
+pub(crate) async fn send_following_safe_redirects_with_if_range(
+    initial_url: &Url,
+    method: Method,
+    range: Option<&str>,
+    if_range: Option<&str>,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<(Url, Response), HttpError> {
     let mut current = validate_url_with_policy(initial_url.as_str(), allow_private)?;
 
     for _hop in 0..=MAX_REDIRECTS {
@@ -701,6 +745,9 @@ pub(crate) async fn send_following_safe_redirects(
             .header(ACCEPT_ENCODING, "identity");
         if let Some(r) = range {
             req = req.header(RANGE, r);
+            if let Some(ir) = if_range.map(str::trim).filter(|v| !v.is_empty()) {
+                req = req.header(IF_RANGE, ir);
+            }
         }
 
         let resp = req
@@ -758,13 +805,47 @@ pub(crate) struct HttpProbeInfo {
     pub html_snippet: Option<String>,
 }
 
-fn parse_content_range_total(header: &str) -> Option<u64> {
-    // e.g. "bytes 0-0/12345"
-    let total = header.rsplit('/').next()?.trim();
-    if total == "*" {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentRangeParts {
+    pub start: u64,
+    pub end: u64,
+    pub total: Option<u64>,
+}
+
+pub(crate) fn parse_content_range(header: &str) -> Option<ContentRangeParts> {
+    // e.g. "bytes 0-1023/12345" or "bytes 0-1023/*"
+    let trimmed = header.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes ") {
         return None;
     }
-    total.parse::<u64>().ok()
+    let remainder = trimmed.get(6..)?.trim();
+    let (range_part, total_part) = remainder.split_once('/')?;
+    let range_part = range_part.trim();
+    let total_part = total_part.trim();
+    if range_part == "*" || range_part.is_empty() {
+        return None;
+    }
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_part == "*" {
+        None
+    } else {
+        let parsed_total = total_part.parse::<u64>().ok()?;
+        if parsed_total <= end {
+            return None;
+        }
+        Some(parsed_total)
+    };
+    Some(ContentRangeParts { start, end, total })
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    parse_content_range(header).and_then(|parts| parts.total)
 }
 
 fn header_str<'a>(resp: &'a Response, name: &reqwest::header::HeaderName) -> Option<&'a str> {
@@ -838,8 +919,15 @@ struct YandexResourceDto {
     path: Option<String>,
     size: Option<u64>,
     mime_type: Option<String>,
+    sha256: Option<String>,
+    md5: Option<String>,
     #[serde(rename = "_embedded")]
     embedded: Option<YandexEmbeddedDto>,
+}
+
+fn normalize_hex_opt(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
 }
 
 #[derive(Debug, Deserialize)]
@@ -950,8 +1038,14 @@ impl YandexPublicApiClient {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("public_key", public_key);
             if let Some(p) = path {
-                if !p.is_empty() && p != "/" {
-                    pairs.append_pair("path", p);
+                let trimmed = p.trim();
+                if !trimmed.is_empty() && trimmed != "/" {
+                    let normalized = if trimmed.starts_with('/') {
+                        trimmed.to_string()
+                    } else {
+                        format!("/{trimmed}")
+                    };
+                    pairs.append_pair("path", &normalized);
                 }
             }
             if let Some(l) = limit {
@@ -974,11 +1068,16 @@ impl YandexPublicApiClient {
         let dto: YandexResourceDto = serde_json::from_slice(&bytes)
             .map_err(|e| HttpError::InvalidResponse(format!("invalid Yandex API JSON: {e}")))?;
         Ok(PublicFolderItem {
-            name: dto.name.unwrap_or_else(|| "Yandex Disk Item".to_string()),
+            name: dto
+                .name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Yandex Disk Item".to_string()),
             path: dto.path.unwrap_or_else(|| path.to_string()),
             is_directory: dto.resource_type.as_deref() == Some("dir"),
             size_bytes: dto.size,
             mime_type: dto.mime_type,
+            sha256: normalize_hex_opt(dto.sha256),
+            md5: normalize_hex_opt(dto.md5),
         })
     }
 
@@ -1017,11 +1116,17 @@ impl YandexPublicApiClient {
 
             for item in items {
                 all.push(PublicFolderItem {
-                    name: item.name.clone().unwrap_or_else(|| "item".to_string()),
+                    name: item
+                        .name
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "item".to_string()),
                     path: item.path.clone().unwrap_or_default(),
                     is_directory: item.resource_type.as_deref() == Some("dir"),
                     size_bytes: item.size,
                     mime_type: item.mime_type.clone(),
+                    sha256: normalize_hex_opt(item.sha256.clone()),
+                    md5: normalize_hex_opt(item.md5.clone()),
                 });
             }
 
@@ -1152,6 +1257,8 @@ impl HttpResolverClient {
                 is_folder: true,
                 supports_resume: true,
                 folder_items: Some(items),
+                sha256: meta.sha256.clone(),
+                md5: meta.md5.clone(),
                 warning: None,
             });
         }
@@ -1168,6 +1275,8 @@ impl HttpResolverClient {
             is_folder: false,
             supports_resume: true,
             folder_items: None,
+            sha256: meta.sha256,
+            md5: meta.md5,
             warning: None,
         })
     }
@@ -1200,6 +1309,8 @@ impl HttpResolverClient {
                         is_folder: false,
                         supports_resume: probe.supports_resume,
                         folder_items: None,
+                        sha256: None,
+                        md5: None,
                         warning: None,
                     });
                 }
@@ -1234,6 +1345,8 @@ impl HttpResolverClient {
                         is_folder: false,
                         supports_resume: probe.supports_resume,
                         folder_items: None,
+                        sha256: None,
+                        md5: None,
                         warning: None,
                     });
                 }
@@ -1274,6 +1387,8 @@ impl HttpResolverClient {
                                         is_folder: false,
                                         supports_resume: confirmed.supports_resume,
                                         folder_items: None,
+                                        sha256: None,
+                                        md5: None,
                                         warning: None,
                                     });
                                 }
@@ -1304,6 +1419,8 @@ impl HttpResolverClient {
                             is_folder: false,
                             supports_resume: false,
                             folder_items: None,
+                            sha256: None,
+                            md5: None,
                             warning: Some(
                                 "Google Drive requires manual confirmation in a browser.".into(),
                             ),
@@ -1339,6 +1456,8 @@ impl HttpResolverClient {
                         is_folder: false,
                         supports_resume: probe.supports_resume,
                         folder_items: None,
+                        sha256: None,
+                        md5: None,
                         warning: None,
                     });
                 }
@@ -1367,6 +1486,8 @@ impl HttpResolverClient {
                         is_folder: false,
                         supports_resume: fb_probe.supports_resume,
                         folder_items: None,
+                        sha256: None,
+                        md5: None,
                         warning: None,
                     });
                 }
@@ -1388,6 +1509,8 @@ impl HttpResolverClient {
                         is_folder: false,
                         supports_resume: probe.supports_resume,
                         folder_items: None,
+                        sha256: None,
+                        md5: None,
                         warning: Some("Dropbox folder will be downloaded as a ZIP archive.".into()),
                     });
                 }
@@ -1417,6 +1540,8 @@ impl HttpResolverClient {
                 is_folder: false,
                 supports_resume: probe.supports_resume,
                 folder_items: None,
+                sha256: None,
+                md5: None,
                 warning: None,
             });
         }
@@ -1451,6 +1576,8 @@ impl HttpResolverClient {
             is_folder: false,
             supports_resume: false,
             folder_items: None,
+            sha256: None,
+            md5: None,
             warning: Some("OneDrive returned a preview or folder web page.".into()),
         })
     }
@@ -1471,6 +1598,8 @@ impl HttpResolverClient {
                 is_folder: false,
                 supports_resume: false,
                 folder_items: None,
+                sha256: None,
+                md5: None,
                 warning: Some("The URL points to an HTML web page rather than a direct file.".into()),
             });
         }
@@ -1486,6 +1615,8 @@ impl HttpResolverClient {
             is_folder: false,
             supports_resume: probe.supports_resume,
             folder_items: None,
+            sha256: None,
+            md5: None,
             warning: None,
         })
     }
@@ -1576,7 +1707,11 @@ impl HttpResolverClient {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_ascii_lowercase().contains("bytes"))
             .unwrap_or(false);
-        let supports_resume = (used_range && status == 206) || accept_ranges;
+        let supports_resume = if used_range {
+            status == 206
+        } else {
+            accept_ranges
+        };
 
         let file_name = derive_file_name(
             disposition.as_deref(),

@@ -249,6 +249,10 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
             }
             var metadata = pendingMetadata(pending)
             metadata["acceptRanges"] = "true"
+            let isStaticDirect = Self.isStaticPublicDirectURL(directURL)
+            if isStaticDirect {
+                metadata["browserStaticDirectURL"] = "true"
+            }
             let request = DownloadRequest(
                 accountID: "browser",
                 remoteName: "",
@@ -256,7 +260,7 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
                 providerID: .http,
                 engineID: .aria2,
                 resourceType: .file,
-                sourcePath: source,
+                sourcePath: isStaticDirect ? directURL.absoluteString : source,
                 name: safeName,
                 isDirectory: false,
                 expectedSize: pending.size,
@@ -392,11 +396,21 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
             }
 
             let actual = fileSize(at: pending.stagingURL)
-            let expected = pending.size ?? expectedSize
-            if let expected, expected > 0, actual != expected {
+            let progressTotal = pending.download.progress.totalUnitCount > 0
+                ? pending.download.progress.totalUnitCount
+                : nil
+            let expected = pending.size ?? expectedSize ?? progressTotal
+            do {
+                try Self.validateCompletedWebKitDownload(
+                    actualSize: actual,
+                    pendingSize: pending.size,
+                    expectedSize: expectedSize,
+                    progressTotalUnitCount: pending.download.progress.totalUnitCount
+                )
+            } catch {
                 try? FileManager.default.removeItem(at: pending.stagingDirectory)
                 await cleanupSession()
-                throw WebKitDownloadError.sizeMismatch(expected: expected, actual: actual)
+                throw error
             }
             do {
                 try FileManager.default.moveItem(at: pending.stagingURL, to: destination)
@@ -578,6 +592,39 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
     private func removePartial(at url: URL) {
         if FileManager.default.fileExists(atPath: url.path) {
             try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    static func isStaticPublicDirectURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = components.host, !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.fragment == nil,
+              url.fragment == nil,
+              components.queryItems == nil,
+              url.query == nil else {
+            return false
+        }
+        return true
+    }
+
+    static func validateCompletedWebKitDownload(
+        actualSize: Int64,
+        pendingSize: Int64?,
+        expectedSize: Int64?,
+        progressTotalUnitCount: Int64
+    ) throws {
+        let progressTotal = progressTotalUnitCount > 0 ? progressTotalUnitCount : nil
+        let expected = pendingSize ?? expectedSize ?? progressTotal
+        if let expected, expected > 0 {
+            if actualSize != expected {
+                throw WebKitDownloadError.sizeMismatch(expected: expected, actual: actualSize)
+            }
+        } else if actualSize <= 0 {
+            throw WebKitDownloadError.failed(L10n.t("the file is empty."))
         }
     }
 }

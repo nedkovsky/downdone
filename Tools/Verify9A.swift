@@ -48,6 +48,7 @@ struct Verify9A {
         verifyProgress(check)
         verifyFileHandling(check)
         await verifyCancellation(check)
+        await verifyResumeIntegrityAndCleanup(check, fixtures: fixtures)
 
         print("================================================================")
         print("— Безопасность аргументов и URL")
@@ -975,6 +976,324 @@ struct Verify9A {
     }
 
     @MainActor
+    private static func verifyResumeIntegrityAndCleanup(
+        _ check: @MainActor (Bool, String) -> Void,
+        fixtures: Fixtures
+    ) async {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory
+            .appendingPathComponent("verify9a-resume-\(UUID().uuidString)", isDirectory: true)
+        try? manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+
+        let page = httpURL("https://www.youtube.com/watch?v=resumepin")
+
+        // 1. Format ID pinning across restart + fallback when pinned format disappears.
+        do {
+            let pinDir = root.appendingPathComponent("pin-work", isDirectory: true)
+            try manager.createDirectory(at: pinDir, withIntermediateDirectories: true)
+
+            let f137 = MediaFormat(
+                formatID: "137", ext: "mp4", width: 1920, height: 1080, fps: 30,
+                videoCodec: "h264", audioCodec: nil, totalBitrate: 4500, audioBitrate: nil,
+                fileSize: 100_000_000, fileSizeApprox: nil, formatNote: nil, language: nil, hasDRM: false
+            )
+            let f140 = MediaFormat(
+                formatID: "140", ext: "m4a", width: nil, height: nil, fps: nil,
+                videoCodec: nil, audioCodec: "aac", totalBitrate: nil, audioBitrate: 128,
+                fileSize: 10_000_000, fileSizeApprox: nil, formatNote: nil, language: nil, hasDRM: false
+            )
+            let f315 = MediaFormat(
+                formatID: "315", ext: "webm", width: 3840, height: 2160, fps: 60,
+                videoCodec: "vp9", audioCodec: nil, totalBitrate: 14000, audioBitrate: nil,
+                fileSize: 500_000_000, fileSizeApprox: nil, formatNote: nil, language: nil, hasDRM: false
+            )
+            let f251 = MediaFormat(
+                formatID: "251", ext: "webm", width: nil, height: nil, fps: nil,
+                videoCodec: nil, audioCodec: "opus", totalBitrate: nil, audioBitrate: 160,
+                fileSize: 12_000_000, fileSizeApprox: nil, formatNote: nil, language: nil, hasDRM: false
+            )
+
+            let meta1 = MediaMetadata(
+                platform: .youtube, title: "Pin Test", author: nil, duration: 300,
+                thumbnailURL: nil, webpageURL: page, extractorKey: "Youtube",
+                formats: [f137, f140]
+            )
+            let options = MediaDownloadOptions()
+            let initial = try MediaResumeFormatPin.selectAndPersist(
+                metadata: meta1, options: options, workingDirectory: pinDir
+            )
+            let pinFile = MediaResumeFormatPin.fileURL(in: pinDir)
+            let attrs = try? manager.attributesOfItem(atPath: pinFile.path)
+            let permissions = (attrs?[.posixPermissions] as? NSNumber)?.intValue
+            check(initial.videoFormat?.formatID == "137" && initial.audioFormat?.formatID == "140"
+                  && permissions == 0o600,
+                  "Resume pin: saves initial format IDs with 0600 permissions")
+
+            // After restart: new higher quality (315+251) appears, but pinned 137+140 must win.
+            let meta2 = MediaMetadata(
+                platform: .youtube, title: "Pin Test", author: nil, duration: 300,
+                thumbnailURL: nil, webpageURL: page, extractorKey: "Youtube",
+                formats: [f315, f251, f137, f140]
+            )
+            let resumed = try MediaResumeFormatPin.selectAndPersist(
+                metadata: meta2, options: options, workingDirectory: pinDir
+            )
+            check(resumed.videoFormat?.formatID == "137" && resumed.audioFormat?.formatID == "140",
+                  "Resume pin: preserves pinned format IDs across restart despite newer formats")
+
+            // When pinned video format 137 disappears, fall back cleanly and update resume-formats.json.
+            let meta3 = MediaMetadata(
+                platform: .youtube, title: "Pin Test", author: nil, duration: 300,
+                thumbnailURL: nil, webpageURL: page, extractorKey: "Youtube",
+                formats: [f315, f251, f140]
+            )
+            let fallback = try MediaResumeFormatPin.selectAndPersist(
+                metadata: meta3, options: options, workingDirectory: pinDir
+            )
+            let updatedPin = MediaResumeFormatPin.load(from: pinDir)
+            check(fallback.videoFormat?.formatID == "315" && fallback.audioFormat?.formatID == "251"
+                  && updatedPin?.videoFormatID == "315" && updatedPin?.audioFormatID == "251",
+                  "Resume pin: falls back cleanly and updates resume-formats.json when pinned format vanishes")
+
+            // Corrupt resume-formats.json recovers gracefully.
+            try Data("{not-json".utf8).write(to: pinFile)
+            let recoveredPin = try MediaResumeFormatPin.selectAndPersist(
+                metadata: meta3, options: options, workingDirectory: pinDir
+            )
+            check(recoveredPin.videoFormat?.formatID == "315" && MediaResumeFormatPin.load(from: pinDir)?.videoFormatID == "315",
+                  "Resume pin: corrupt resume-formats.json falls back cleanly")
+        } catch {
+            check(false, "Resume pin failed: \(error)")
+        }
+
+        // 2. Stale/truncated post-processed files sanitization and verified recovery.
+        do {
+            let fakeFFprobe = root.appendingPathComponent("fake-ffprobe")
+            let modeFile = root.appendingPathComponent("ffprobe-mode")
+            let ffprobeScript = """
+            #!/bin/sh
+            MODE=$(cat "\(modeFile.path)" 2>/dev/null)
+            case "$MODE" in
+              truncated_mp4)
+                printf '{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"12.0"}}\\n'
+                ;;
+              valid_mp4)
+                printf '{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"298.0"}}\\n'
+                ;;
+              valid_flac)
+                printf '{"streams":[{"codec_type":"audio","codec_name":"flac"}],"format":{"format_name":"flac","duration":"298.0"}}\\n'
+                ;;
+              *)
+                exit 1
+                ;;
+            esac
+            """
+            try Data(ffprobeScript.utf8).write(to: fakeFFprobe)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeFFprobe.path)
+
+            let tools = MediaToolPaths(
+                ytDlp: fakeFFprobe, ffmpeg: fakeFFprobe, ffprobe: fakeFFprobe, quickJS: nil
+            )
+            let mediaRoot = root.appendingPathComponent("media-work", isDirectory: true)
+            try manager.createDirectory(at: mediaRoot, withIntermediateDirectories: true)
+            let engine = YTDLPDownloadEngine(
+                service: YTDLPService(toolsProvider: StaticMediaTools(paths: tools)),
+                workingRootProvider: { mediaRoot }
+            )
+
+            // 2a. Stale source.temp.* and half-merged source.mp4 alongside source.f* / .part / .ytdl.
+            var videoOptions = MediaDownloadOptions()
+            videoOptions.videoQualityHeight = 1080
+            videoOptions.container = .mp4
+            let videoSelection = try MediaFormatSelector.select(metadata: fixtures.landscape, options: videoOptions)
+
+            let workA = mediaRoot.appendingPathComponent("case-a", isDirectory: true)
+            try manager.createDirectory(at: workA, withIntermediateDirectories: true)
+            let tempMerge = workA.appendingPathComponent("source.temp.mp4")
+            let staleMP4 = workA.appendingPathComponent("source.mp4")
+            let partFile = workA.appendingPathComponent("source.f137.mp4.part")
+            let ytdlFile = workA.appendingPathComponent("source.f137.mp4.ytdl")
+            let streamAudio = workA.appendingPathComponent("source.f140.m4a")
+            let pinKeep = workA.appendingPathComponent("resume-formats.json")
+            for f in [tempMerge, staleMP4, partFile, ytdlFile, streamAudio, pinKeep] {
+                try Data("bytes".utf8).write(to: f)
+            }
+            let recA = try await engine.sanitizeWorkingDirectory(
+                workA, tools: tools, options: videoOptions, selection: videoSelection, expectedDuration: 300
+            )
+            check(recA == nil
+                  && !manager.fileExists(atPath: tempMerge.path)
+                  && !manager.fileExists(atPath: staleMP4.path)
+                  && manager.fileExists(atPath: partFile.path)
+                  && manager.fileExists(atPath: ytdlFile.path)
+                  && manager.fileExists(atPath: streamAudio.path)
+                  && manager.fileExists(atPath: pinKeep.path),
+                  "Sanitize: removes source.temp.* and half-merged source.mp4 while preserving .part/.ytdl/source.f*")
+
+            // 2b. Truncated source.mp3 alongside preserved source.m4a stream.
+            var mp3Options = MediaDownloadOptions()
+            mp3Options.mode = .audio
+            mp3Options.audioFormat = .mp3
+            mp3Options.mp3Bitrate = 192
+            let mp3Selection = try MediaFormatSelector.select(metadata: fixtures.landscape, options: mp3Options)
+
+            let workB = mediaRoot.appendingPathComponent("case-b", isDirectory: true)
+            try manager.createDirectory(at: workB, withIntermediateDirectories: true)
+            let staleTempAudio = workB.appendingPathComponent("source.temp.mp3")
+            let halfMP3 = workB.appendingPathComponent("source.mp3")
+            let sourceM4A = workB.appendingPathComponent("source.m4a")
+            try Data("temp".utf8).write(to: staleTempAudio)
+            try Data("partial-mp3".utf8).write(to: halfMP3)
+            try Data("full-m4a".utf8).write(to: sourceM4A)
+            try Data("valid_mp4".utf8).write(to: modeFile)
+            let recB = try await engine.sanitizeWorkingDirectory(
+                workB, tools: tools, options: mp3Options, selection: mp3Selection, expectedDuration: 300
+            )
+            check(recB == nil
+                  && !manager.fileExists(atPath: staleTempAudio.path)
+                  && !manager.fileExists(atPath: halfMP3.path)
+                  && manager.fileExists(atPath: sourceM4A.path),
+                  "Sanitize: deletes truncated source.mp3 while keeping preserved source.m4a stream")
+
+            // 2c. Finalized source.mp4 that fails duration verification (12s vs 300s) is deleted.
+            let workC = mediaRoot.appendingPathComponent("case-c", isDirectory: true)
+            try manager.createDirectory(at: workC, withIntermediateDirectories: true)
+            let truncatedFinal = workC.appendingPathComponent("source.mp4")
+            try Data("truncated-video".utf8).write(to: truncatedFinal)
+            try Data("truncated_mp4".utf8).write(to: modeFile)
+            let recC = try await engine.sanitizeWorkingDirectory(
+                workC, tools: tools, options: videoOptions, selection: videoSelection, expectedDuration: 300
+            )
+            check(recC == nil && !manager.fileExists(atPath: truncatedFinal.path),
+                  "Sanitize: deletes finalized source.mp4 when FFprobe duration is truncated")
+
+            // 2d. Valid finalized source.mp4 with companions recovers directly; missing companion deletes it.
+            let workD = mediaRoot.appendingPathComponent("case-d", isDirectory: true)
+            try manager.createDirectory(at: workD, withIntermediateDirectories: true)
+            let validFinal = workD.appendingPathComponent("source.mp4")
+            try Data("valid-video".utf8).write(to: validFinal)
+            try Data("valid_mp4".utf8).write(to: modeFile)
+            var companionOptions = videoOptions
+            companionOptions.saveCover = true
+            let recMissingCover = try await engine.sanitizeWorkingDirectory(
+                workD, tools: tools, options: companionOptions, selection: videoSelection, expectedDuration: 300
+            )
+            check(recMissingCover == nil && !manager.fileExists(atPath: validFinal.path),
+                  "Sanitize: deletes finalized source.mp4 if required companion is missing")
+
+            try Data("valid-video".utf8).write(to: validFinal)
+            let jpeg = Data(base64Encoded: "/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYzLjI4LjEwMAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABMAAEBAAAAAAAAAAAAAAAAAAAABgEBAQAAAAAAAAAAAAAAAAAABgcQAQAAAAAAAAAAAAAAAAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAACAAIDASIAAhEAAxEA/9oADAMBAAIRAxEAPwCLAFF/f//Z")!
+            try jpeg.write(to: workD.appendingPathComponent("cover.jpg"))
+            let recValid = try await engine.sanitizeWorkingDirectory(
+                workD, tools: tools, options: companionOptions, selection: videoSelection, expectedDuration: 300
+            )
+            check(recValid?.source.lastPathComponent == "source.mp4" && recValid?.actualExtension == "mp4",
+                  "Sanitize: recovers already-verified source.mp4 with valid companions for direct publishing")
+
+            // 2e. source.flac must not be confused with source.f<id>.<ext>.
+            var flacOptions = MediaDownloadOptions()
+            flacOptions.mode = .audio
+            flacOptions.audioFormat = .flac
+            let flacSelection = try MediaFormatSelector.select(metadata: fixtures.landscape, options: flacOptions)
+            let workE = mediaRoot.appendingPathComponent("case-e", isDirectory: true)
+            try manager.createDirectory(at: workE, withIntermediateDirectories: true)
+            let flacFile = workE.appendingPathComponent("source.flac")
+            try Data("valid-flac".utf8).write(to: flacFile)
+            try Data("valid_flac".utf8).write(to: modeFile)
+            let recFlac = try await engine.sanitizeWorkingDirectory(
+                workE, tools: tools, options: flacOptions, selection: flacSelection, expectedDuration: 300
+            )
+            check(recFlac?.source.lastPathComponent == "source.flac" && recFlac?.actualExtension == "flac",
+                  "Sanitize: recognizes finalized source.flac without mistaking it for source.f* stream")
+
+            // 3. cleanupRemovedJob removes media/<transferID> and uniqueDirectoryKey safely.
+            let transferID = UUID()
+            let transferDir = mediaRoot.appendingPathComponent(transferID.uuidString, isDirectory: true)
+            try manager.createDirectory(at: transferDir, withIntermediateDirectories: true)
+            try Data("partial".utf8).write(to: transferDir.appendingPathComponent("source.mp4.part"))
+
+            var metaDict = YTDLPDownloadEngine.metadataDictionary(options: videoOptions)
+            metaDict["mediaTransferID"] = transferID.uuidString
+            let transferJob = DownloadJob(
+                accountID: "media",
+                remoteName: "",
+                providerID: .media,
+                engineID: .ytdlp,
+                resourceType: .video,
+                sourcePath: page.absoluteString,
+                name: "Cleanup Test",
+                isDirectory: false,
+                destinationURL: root.appendingPathComponent("Cleanup.mp4"),
+                expectedSize: nil,
+                allowOverwrite: false,
+                metadata: metaDict
+            )
+
+            MediaWorkingDirectoryRegistry.activate(transferDir)
+            engine.cleanupRemovedJob(transferJob)
+            check(manager.fileExists(atPath: transferDir.path),
+                  "Cleanup: active working directory is protected from cleanupRemovedJob")
+            MediaWorkingDirectoryRegistry.deactivate(transferDir)
+            engine.cleanupRemovedJob(transferJob)
+            check(!manager.fileExists(atPath: transferDir.path),
+                  "Cleanup: cleanupRemovedJob deletes media/<transferID> when job is removed")
+
+            // Legacy job without mediaTransferID uses uniqueDirectoryKey.
+            let legacyKey = MediaFileFinalizer.uniqueDirectoryKey(url: page, options: videoOptions)
+            let legacyDir = mediaRoot.appendingPathComponent(legacyKey, isDirectory: true)
+            try manager.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+            let legacyJob = DownloadJob(
+                accountID: "media",
+                remoteName: "",
+                providerID: .media,
+                engineID: .ytdlp,
+                resourceType: .video,
+                sourcePath: page.absoluteString,
+                name: "Legacy Cleanup",
+                isDirectory: false,
+                destinationURL: root.appendingPathComponent("Legacy.mp4"),
+                expectedSize: nil,
+                allowOverwrite: false,
+                metadata: YTDLPDownloadEngine.metadataDictionary(options: videoOptions)
+            )
+            engine.cleanupRemovedJob(legacyJob)
+            check(!manager.fileExists(atPath: legacyDir.path),
+                  "Cleanup: cleanupRemovedJob removes uniqueDirectoryKey folder for legacy job")
+
+            // Symlink protection: never follow or delete symlink target.
+            let externalDir = root.appendingPathComponent("external-keep", isDirectory: true)
+            try manager.createDirectory(at: externalDir, withIntermediateDirectories: true)
+            let keepMarker = externalDir.appendingPathComponent("keep.txt")
+            try Data("keep".utf8).write(to: keepMarker)
+            let symlinkID = UUID()
+            let symlinkPath = mediaRoot.appendingPathComponent(symlinkID.uuidString, isDirectory: true)
+            try manager.createSymbolicLink(at: symlinkPath, withDestinationURL: externalDir)
+            var symlinkMeta = metaDict
+            symlinkMeta["mediaTransferID"] = symlinkID.uuidString
+            let symlinkJob = DownloadJob(
+                accountID: "media",
+                remoteName: "",
+                providerID: .media,
+                engineID: .ytdlp,
+                resourceType: .video,
+                sourcePath: page.absoluteString,
+                name: "Symlink Test",
+                isDirectory: false,
+                destinationURL: root.appendingPathComponent("Symlink.mp4"),
+                expectedSize: nil,
+                allowOverwrite: false,
+                metadata: symlinkMeta
+            )
+            engine.cleanupRemovedJob(symlinkJob)
+            check(manager.fileExists(atPath: keepMarker.path) && manager.fileExists(atPath: externalDir.path),
+                  "Cleanup: symlink in media/ is never followed or deleted")
+        } catch {
+            check(false, "Sanitize/cleanup tests failed: \(error)")
+        }
+    }
+
+    @MainActor
     private static func verifySecurity(
         _ check: @MainActor (Bool, String) -> Void,
         fixtures: Fixtures
@@ -1089,6 +1408,8 @@ struct Verify9A {
         check(args.contains("--merge-output-format") && args.contains("mp4"), "62b. Контейнер MP4 передан")
         check(args.contains("--no-overwrites") && args.contains("--continue"),
               "62c. Защита от перезаписи и докачка включены")
+        check(args.contains("--abort-on-unavailable-fragment") && !liveArgs.contains("--abort-on-unavailable-fragment"),
+              "62e. VOD downloads abort on unavailable HLS/DASH fragments")
         check(args.contains("--progress-template") && args.contains("--newline"),
               "62d. Структурированный прогресс включён")
 

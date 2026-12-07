@@ -290,4 +290,16 @@ export const ko: TranslationDict = {
   closeBehaviorAsk: '매번 묻기',
   closeBehaviorMinimize: '트레이로 최소화',
   closeBehaviorQuit: '종료',
+  // Quick Notes
+  quickNotes: '빠른 메모',
+  quickNotesPlaceholder: '이 네트워크의 기기와 공유할 메모를 입력하세요…',
+  postNote: '게시',
+  quickNotesLimitReached: '메모 한도에 도달했습니다. 새 메모를 게시하려면 기존 메모를 삭제하세요.',
+  quickNotesEmpty: '아직 공유된 메모가 없습니다.',
+  quickNotesNoDevicesHint: '다른 기기를 같은 네트워크에 연결하면 해당 기기에서도 메모를 볼 수 있습니다.',
+  copy: '복사',
+  deleteNote: '메모 삭제',
+  justNow: '방금 전',
+  showMore: '더 보기',
+  showLess: '접기',
 };

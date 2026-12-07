@@ -3,15 +3,128 @@ use super::engine::{
 };
 use crate::{
     cloud::{coordinator::CloudCredentialCoordinator, runtime_session::RcloneRuntimeSession},
-    models::download_job::{DownloadEngineKind, DownloadJob},
+    dependencies::DownloadedComponentStore,
+    models::download_job::{DownloadEngineKind, DownloadJob, DownloadStatus},
     platform::ProcessRunning,
     rclone::{
         service::{RcloneConfigMode, RcloneService},
-        transfer::{execute_rclone_transfer, RcloneDownloadSpec},
+        transfer::{
+            cleanup_orphaned_partials, cleanup_rclone_http_partial_files,
+            execute_rclone_http_aria2_transfer, execute_rclone_transfer_with_control,
+            prepare_rclone_http_for_termination, split_remote_source, RcloneDownloadSpec,
+            RcloneTransferOutcome, RCLONE_HTTP_MIN_RESUME_BYTES,
+        },
     },
 };
 use async_trait::async_trait;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
+use uuid::Uuid;
+
+pub type Aria2BinaryResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+static DEFAULT_ARIA2_RESOLVER: OnceLock<Aria2BinaryResolver> = OnceLock::new();
+static PAUSED_FOLDER_JOBS: OnceLock<Mutex<HashSet<(String, Uuid)>>> = OnceLock::new();
+
+pub fn set_default_aria2_resolver(resolver: Aria2BinaryResolver) {
+    let _ = DEFAULT_ARIA2_RESOLVER.set(resolver);
+}
+
+fn paused_folder_jobs() -> &'static Mutex<HashSet<(String, Uuid)>> {
+    PAUSED_FOLDER_JOBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn insert_paused_folder_job(session_name: &str, job_id: Uuid) {
+    paused_folder_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((session_name.to_string(), job_id));
+}
+
+fn take_paused_folder_job(session_name: &str, job_id: Uuid) -> bool {
+    paused_folder_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(session_name.to_string(), job_id))
+}
+
+fn remove_paused_folder_job(session_name: &str, job_id: Uuid) {
+    paused_folder_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(session_name.to_string(), job_id));
+}
+
+fn is_regular_executable(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+pub fn resolve_aria2_for_rclone(
+    rclone_path: &Path,
+    session: &RcloneRuntimeSession,
+) -> Option<PathBuf> {
+    if let Some(parent) = rclone_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        for name in ["aria2c.exe", "aria2c"] {
+            let candidate = parent.join(name);
+            if is_regular_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if session.base_dir.file_name() == Some(OsStr::new("RuntimeConfigs")) {
+        if let Some(app_support_dir) = session.base_dir.parent() {
+            let verified_dir = app_support_dir.join("VerifiedComponents");
+            if let Some((path, _)) = DownloadedComponentStore::new(verified_dir).resolve("aria2") {
+                if is_regular_executable(&path) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    if let Some(resolver) = DEFAULT_ARIA2_RESOLVER.get() {
+        if let Some(path) = resolver() {
+            if is_regular_executable(&path) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_resumable_rclone_job(job: &DownloadJob, aria2_available: bool) -> bool {
+    if job.persisted.is_directory {
+        return true;
+    }
+    if !aria2_available {
+        return false;
+    }
+    let expected = job
+        .persisted
+        .expected_size
+        .or(job.persisted.total_bytes)
+        .filter(|&s| s > 0)
+        .map(|s| s as u64);
+    expected.is_some_and(|s| s >= RCLONE_HTTP_MIN_RESUME_BYTES)
+        && split_remote_source(&job.source_spec()).is_some()
+}
+
+pub async fn prepare_rclone_session_for_termination(session: &RcloneRuntimeSession) {
+    prepare_rclone_http_for_termination(&session.current_session_name).await;
+}
+
+pub fn cleanup_rclone_job_partials(session: &RcloneRuntimeSession, job: &DownloadJob) {
+    remove_paused_folder_job(&session.current_session_name, job.persisted.id);
+    if !matches!(job.persisted.status, DownloadStatus::Completed) && !job.persisted.is_directory {
+        let dest = PathBuf::from(&job.persisted.local_path);
+        cleanup_orphaned_partials(&dest, false);
+        cleanup_rclone_http_partial_files(&dest);
+    }
+}
 
 pub struct RcloneDownloadEngine {
     pub rclone_path: PathBuf,
@@ -20,17 +133,80 @@ pub struct RcloneDownloadEngine {
     pub coordinator: Option<Arc<CloudCredentialCoordinator>>,
     pub mode: RcloneConfigMode,
 }
+
+impl RcloneDownloadEngine {
+    fn resolve_aria2_path(&self) -> Option<PathBuf> {
+        resolve_aria2_for_rclone(&self.rclone_path, &self.session)
+    }
+}
+
 #[async_trait]
 impl DownloadEngine for RcloneDownloadEngine {
     fn kind(&self) -> DownloadEngineKind {
         DownloadEngineKind::Rclone
     }
+
+    fn supports_pause(&self, job: &DownloadJob) -> bool {
+        if job.persisted.is_directory {
+            return true;
+        }
+        is_resumable_rclone_job(job, self.resolve_aria2_path().is_some())
+    }
+
+    async fn prepare_for_termination(&self) {
+        prepare_rclone_http_for_termination(&self.session.current_session_name).await;
+    }
+
+    async fn cancel_queued(&self, job: &DownloadJob) {
+        remove_paused_folder_job(&self.session.current_session_name, job.persisted.id);
+        let dest = PathBuf::from(&job.persisted.local_path);
+        if !job.persisted.is_directory {
+            cleanup_orphaned_partials(&dest, false);
+            cleanup_rclone_http_partial_files(&dest);
+        }
+    }
+
+    fn cleanup_removed_job(&self, job: &DownloadJob) {
+        remove_paused_folder_job(&self.session.current_session_name, job.persisted.id);
+        if !matches!(job.persisted.status, DownloadStatus::Completed) && !job.persisted.is_directory
+        {
+            let dest = PathBuf::from(&job.persisted.local_path);
+            cleanup_orphaned_partials(&dest, false);
+            cleanup_rclone_http_partial_files(&dest);
+        }
+    }
+
     async fn execute(
         &self,
         job: &DownloadJob,
         control: JobControl,
         on_progress: ProgressSink,
     ) -> DownloadExecutionOutcome {
+        let session_name = self.session.current_session_name.clone();
+        let was_paused_folder = job.persisted.is_directory
+            && take_paused_folder_job(&session_name, job.persisted.id);
+        let can_resume_directory = job.persisted.is_directory
+            && (was_paused_folder
+                || job.persisted.bytes_downloaded > 0
+                || job
+                    .persisted
+                    .metadata
+                    .get("rcloneResume")
+                    .is_some_and(|v| v == "true"));
+
+        if control.is_cancelled() {
+            return DownloadExecutionOutcome::Cancelled;
+        }
+        if control.is_terminating() {
+            return DownloadExecutionOutcome::Paused;
+        }
+        if control.is_paused() && self.supports_pause(job) {
+            if job.persisted.is_directory {
+                insert_paused_folder_job(&session_name, job.persisted.id);
+            }
+            return DownloadExecutionOutcome::Paused;
+        }
+
         let service = RcloneService::new(
             &self.rclone_path,
             self.runner.as_ref(),
@@ -38,11 +214,18 @@ impl DownloadEngine for RcloneDownloadEngine {
             self.coordinator.as_deref(),
             self.mode.clone(),
         );
+        let expected_size = job
+            .persisted
+            .expected_size
+            .or(job.persisted.total_bytes)
+            .filter(|&s| s > 0)
+            .map(|s| s as u64);
         let spec = RcloneDownloadSpec {
             source_spec: job.source_spec(),
             dest_path: PathBuf::from(&job.persisted.local_path),
             is_directory: job.persisted.is_directory,
             allow_overwrite: job.persisted.allow_overwrite,
+            expected_size,
         };
         let callback = Arc::new(move |s: crate::rclone::error::RcloneStatsSnapshot| {
             on_progress(DownloadEngineProgress {
@@ -53,6 +236,56 @@ impl DownloadEngine for RcloneDownloadEngine {
                 ..Default::default()
             });
         });
-        tokio::select! { result = execute_rclone_transfer(&service, &spec, callback) => match result { Ok(()) => DownloadExecutionOutcome::Completed, Err(e) => DownloadExecutionOutcome::Failed(e.to_string()) }, _ = control.cancelled() => DownloadExecutionOutcome::Cancelled }
+
+        let use_http_aria2 = !spec.is_directory
+            && expected_size.is_some_and(|s| s >= RCLONE_HTTP_MIN_RESUME_BYTES)
+            && split_remote_source(&spec.source_spec).is_some();
+
+        let outcome = if use_http_aria2 {
+            if let Some(aria2_path) = self.resolve_aria2_path() {
+                execute_rclone_http_aria2_transfer(
+                    &service,
+                    &aria2_path,
+                    job.persisted.id,
+                    &spec,
+                    &control,
+                    callback,
+                )
+                .await
+            } else {
+                execute_rclone_transfer_with_control(
+                    &service,
+                    &spec,
+                    can_resume_directory,
+                    Some(&control),
+                    callback,
+                )
+                .await
+            }
+        } else {
+            execute_rclone_transfer_with_control(
+                &service,
+                &spec,
+                can_resume_directory,
+                Some(&control),
+                callback,
+            )
+            .await
+        };
+
+        match outcome {
+            Ok(RcloneTransferOutcome::Completed) => DownloadExecutionOutcome::Completed,
+            Ok(RcloneTransferOutcome::Paused) => {
+                if job.persisted.is_directory {
+                    insert_paused_folder_job(&session_name, job.persisted.id);
+                }
+                DownloadExecutionOutcome::Paused
+            }
+            Ok(RcloneTransferOutcome::Terminating) => DownloadExecutionOutcome::Paused,
+            Err(crate::rclone::error::RcloneError::Cancelled) => {
+                DownloadExecutionOutcome::Cancelled
+            }
+            Err(e) => DownloadExecutionOutcome::Failed(e.to_string()),
+        }
     }
 }

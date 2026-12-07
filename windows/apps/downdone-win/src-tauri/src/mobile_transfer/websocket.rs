@@ -98,6 +98,11 @@ async fn run(stream: impl AsyncRead + AsyncWrite + Unpin, bridge: Arc<Bridge>) -
     };
     let write = async {
         let mut updates = bridge.events.subscribe();
+        let mut lan_updates = bridge.lan_subscribe();
+        let mut last_lan_notes = lan_updates
+            .as_mut()
+            .map(|rx| rx.borrow_and_update().notes.clone())
+            .unwrap_or_default();
         let initial = serde_json::to_vec(&*updates.borrow_and_update())?;
         timeout(WRITE_TIMEOUT, send_frame(&mut writer, 0x1, &initial)).await??;
         let mut heartbeat = interval(PING_EVERY);
@@ -108,6 +113,27 @@ async fn run(stream: impl AsyncRead + AsyncWrite + Unpin, bridge: Arc<Bridge>) -
                     result.map_err(io::Error::other)?;
                     let json = serde_json::to_vec(&*updates.borrow_and_update())?;
                     timeout(WRITE_TIMEOUT, send_frame(&mut writer, 0x1, &json)).await??;
+                }
+                result = async {
+                    match lan_updates.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match result {
+                        Ok(()) => {
+                            if let Some(rx) = lan_updates.as_mut() {
+                                let current_notes = rx.borrow_and_update().notes.clone();
+                                if current_notes != last_lan_notes {
+                                    last_lan_notes = current_notes;
+                                    bridge.publish_current();
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            lan_updates = None;
+                        }
+                    }
                 }
                 Some(payload) = pong_rx.recv() => timeout(WRITE_TIMEOUT, send_frame(&mut writer, 0xA, &payload)).await??,
                 _ = heartbeat.tick() => timeout(WRITE_TIMEOUT, send_frame(&mut writer, 0x9, &[])).await??,

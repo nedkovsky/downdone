@@ -98,6 +98,7 @@ struct ContentView: View {
                     let model = appModel
                     tray.attachWindow(window)
                     tray.lanShareManager = lanShareManager
+                    tray.downloadManager = downloads
                     tray.onClosePromptRequested = { [weak model] in
                         model?.showingClosePrompt = true
                     }
@@ -146,6 +147,7 @@ struct ContentView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .task {
+            AppTrayController.shared?.downloadManager = downloads
             await appModel.start()
             updater.start()
         }

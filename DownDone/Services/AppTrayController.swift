@@ -37,6 +37,7 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
     var closeBehavior: CloseBehavior = CloseBehavior.load()
     var onClosePromptRequested: (() -> Void)?
     weak var lanShareManager: LANShareManager?
+    weak var downloadManager: DownloadManager?
 
     private var statusItem: NSStatusItem?
     private var openMenuItem: NSMenuItem?
@@ -46,6 +47,7 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private weak var mainWindow: NSWindow?
     nonisolated(unsafe) private weak var forwardedWindowDelegate: NSWindowDelegate?
     private var isForceQuitting = false
+    private var terminationReplyPending = false
     private var languageCancellable: AnyCancellable?
 
     override init() {
@@ -69,7 +71,29 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         isForceQuitting = true
-        return .terminateNow
+        if terminationReplyPending {
+            return .terminateLater
+        }
+        guard let downloadManager else {
+            return .terminateNow
+        }
+        guard !downloadManager.activeJobs.isEmpty else {
+            downloadManager.cancelAllImmediately()
+            return .terminateNow
+        }
+
+        terminationReplyPending = true
+        let replyBox = TerminationReplyBox(sender: sender)
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            replyBox.replyOnce()
+        }
+        Task { @MainActor in
+            await downloadManager.shutdownForTermination()
+            timeoutTask.cancel()
+            replyBox.replyOnce()
+        }
+        return .terminateLater
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -291,5 +315,21 @@ final class AppTrayController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func handleQuitDownDone() {
         quitCompletely()
+    }
+}
+
+@MainActor
+private final class TerminationReplyBox {
+    private var replied = false
+    private let sender: NSApplication
+
+    init(sender: NSApplication) {
+        self.sender = sender
+    }
+
+    func replyOnce() {
+        guard !replied else { return }
+        replied = true
+        sender.reply(toApplicationShouldTerminate: true)
     }
 }

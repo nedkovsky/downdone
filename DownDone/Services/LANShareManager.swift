@@ -22,6 +22,8 @@ struct LANPeer: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
     let os: String
+    let supportsNotes: Bool
+    let notesRevision: String?
     fileprivate let endpoint: NWEndpoint
 }
 
@@ -75,6 +77,11 @@ final class LANShareManager: ObservableObject {
     @Published private(set) var discoveryError: String?
     @Published private(set) var mobile = MobileShareState()
     @Published private(set) var ftp = FTPShareState()
+    @Published private(set) var notes: [LANNote] = []
+
+    var hasConnectedLANDevices: Bool {
+        !peers.isEmpty || mobile.peerName != nil
+    }
 
     var onAccepted: (@MainActor (UUID, LANOffer, URL) -> Void)?
     var onProgress: (@MainActor (UUID, DownloadEngineProgress) -> Void)?
@@ -110,8 +117,13 @@ final class LANShareManager: ObservableObject {
     private var listenerError: String?
     private var actionError: String?
     private var operations: [UUID: Operation] = [:]
-    private var addressAttempts = AttemptLimiter<Data>()
-    private var deviceAttempts = AttemptLimiter<String>()
+    private var incomingConnectionAttempts = AttemptLimiter<Data>(limit: 24)
+    private var addressAttempts = AttemptLimiter<Data>(limit: 4)
+    private var deviceAttempts = AttemptLimiter<String>(limit: 4)
+    private let notesStore: LANNotesStore
+    private var notesState: LANNotesState
+    private var notesSyncTasks: [String: Task<Void, Never>] = [:]
+    private var lastSyncedNotesKey: [String: String] = [:]
     private lazy var mobileServer = MobileShareServer(owner: self)
     private lazy var ftpServer = FTPShareServer(owner: self)
 
@@ -140,7 +152,12 @@ final class LANShareManager: ObservableObject {
     }
 
     struct AttemptLimiter<Key: Hashable> {
+        let limit: Int
         private var recent: [Key: [ContinuousClock.Instant]] = [:]
+
+        init(limit: Int = 4) {
+            self.limit = limit
+        }
 
         mutating func admit(_ key: Key, now: ContinuousClock.Instant) -> Bool {
             let cutoff = now.advanced(by: .seconds(-60))
@@ -149,7 +166,7 @@ final class LANShareManager: ObservableObject {
                 return remaining.isEmpty ? nil : remaining
             }
             let attempts = recent[key] ?? []
-            guard attempts.count < 4, recent[key] != nil || recent.count < 128 else { return false }
+            guard attempts.count < limit, recent[key] != nil || recent.count < 128 else { return false }
             recent[key] = attempts + [now]
             return true
         }
@@ -157,8 +174,12 @@ final class LANShareManager: ObservableObject {
         mutating func reset(_ key: Key) { recent.removeValue(forKey: key) }
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, notesStore: LANNotesStore = LANNotesStore()) {
         self.defaults = defaults
+        self.notesStore = notesStore
+        let loadedNotes = notesStore.load()
+        self.notesState = loadedNotes
+        self.notes = loadedNotes.notes
         trustedSenders = (defaults.dictionary(forKey: Self.trustedSendersKey) as? [String: String] ?? [:])
             .mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
         if let stored = defaults.data(forKey: Self.signingKey),
@@ -222,6 +243,9 @@ final class LANShareManager: ObservableObject {
 
     func shutdown() {
         stopped = true
+        for task in notesSyncTasks.values { task.cancel() }
+        notesSyncTasks.removeAll()
+        lastSyncedNotesKey.removeAll()
         mobileServer.stop()
         ftpServer.stop()
         stopBrowser()
@@ -230,6 +254,49 @@ final class LANShareManager: ObservableObject {
             interrupt(id, with: CancellationError())
         }
         sleepPreventer.release()
+    }
+
+    @discardableResult
+    func addNote(_ text: String) throws -> LANNote {
+        let note = try notesState.add(text: text, authorDeviceID: deviceID, authorName: deviceName)
+        persistAndBroadcastNotes()
+        return note
+    }
+
+    @discardableResult
+    func deleteNote(id: String) -> Bool {
+        let changed = notesState.delete(id: id)
+        if changed {
+            persistAndBroadcastNotes()
+        }
+        return changed
+    }
+
+    @discardableResult
+    func addMobileNote(_ text: String, authorName: String) throws -> LANNote {
+        let note = try notesState.add(text: text, authorDeviceID: "mobile", authorName: authorName)
+        persistAndBroadcastNotes()
+        return note
+    }
+
+    @discardableResult
+    func deleteMobileNote(id: String) -> Bool {
+        let changed = notesState.delete(id: id)
+        if changed {
+            persistAndBroadcastNotes()
+        }
+        return changed
+    }
+
+    private func persistAndBroadcastNotes(excludePeerID: String? = nil) {
+        notesStore.save(notesState)
+        if notes != notesState.notes {
+            notes = notesState.notes
+        }
+        if let listener {
+            listener.service = advertisedService
+        }
+        syncNotesWithAllPeers(force: true, excludePeerID: excludePeerID)
     }
 
     func send(_ urls: [URL], to peer: LANPeer) {
@@ -590,7 +657,14 @@ final class LANShareManager: ObservableObject {
     private var advertisedService: NWListener.Service {
         NWListener.Service(
             name: "DownDone-\(deviceID)", type: Self.serviceType, domain: Self.serviceDomain,
-            txtRecord: NWTXTRecord(["v": "1", "id": deviceID, "name": deviceName, "os": "macos"])
+            txtRecord: NWTXTRecord([
+                "v": "1",
+                "id": deviceID,
+                "name": deviceName,
+                "os": "macos",
+                "notes": "1",
+                "nv": notesState.revision,
+            ])
         )
     }
 
@@ -708,7 +782,18 @@ final class LANShareManager: ObservableObject {
                   let name = txt["name"].flatMap(Self.validName),
                   let os = txt["os"], os == "macos" || os == "windows" else { continue }
             guard unique[id] != nil || unique.count < 128 else { continue }
-            let peer = LANPeer(id: id, name: name, os: os, endpoint: result.endpoint)
+            let supportsNotes = txt["notes"] == "1"
+            let rawRev = txt["nv"]
+            let notesRevision = rawRev.flatMap { rev in
+                (1...32).contains(rev.utf8.count) && rev.utf8.allSatisfy({
+                    (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                }) ? rev : nil
+            }
+            let peer = LANPeer(
+                id: id, name: name, os: os,
+                supportsNotes: supportsNotes, notesRevision: notesRevision,
+                endpoint: result.endpoint
+            )
             let rank = result.interfaces.map { Self.interfaceRank(name: $0.name, type: $0.type) }.max() ?? 0
             if let previous = unique[id], previous.rank > rank ||
                 (previous.rank == rank && previous.peer.endpoint.debugDescription <= peer.endpoint.debugDescription) { continue }
@@ -718,7 +803,112 @@ final class LANShareManager: ObservableObject {
             let order = left.name.localizedStandardCompare(right.name)
             return order == .orderedSame ? left.id < right.id : order == .orderedAscending
         }
-        if sorted != peers { peers = sorted }
+        if sorted != peers {
+            peers = sorted
+            let activeIDs = Set(sorted.map(\.id))
+            lastSyncedNotesKey = lastSyncedNotesKey.filter { activeIDs.contains($0.key) }
+            for (peerID, task) in notesSyncTasks where !activeIDs.contains(peerID) {
+                task.cancel()
+                notesSyncTasks.removeValue(forKey: peerID)
+            }
+            syncNotesWithAllPeers(force: false)
+        }
+    }
+
+    private func syncNotesWithAllPeers(force: Bool, excludePeerID: String? = nil) {
+        guard !stopped else { return }
+        let localRev = notesState.revision
+        for peer in peers where peer.supportsNotes && peer.id != excludePeerID {
+            let syncKey = "\(localRev):\(peer.notesRevision ?? "")"
+            if !force {
+                if peer.notesRevision == localRev {
+                    lastSyncedNotesKey[peer.id] = syncKey
+                    continue
+                }
+                if lastSyncedNotesKey[peer.id] == syncKey { continue }
+            }
+            if notesSyncTasks[peer.id] != nil {
+                if force {
+                    notesSyncTasks[peer.id]?.cancel()
+                    notesSyncTasks.removeValue(forKey: peer.id)
+                } else {
+                    continue
+                }
+            }
+            let payload = notesState.payload
+            notesSyncTasks[peer.id] = Task { [weak self] in
+                guard let self else { return }
+                defer { self.notesSyncTasks.removeValue(forKey: peer.id) }
+                do {
+                    let socket = try await self.connectForNotes(to: peer.endpoint)
+                    let remote = try await LANTransfer.syncNotes(over: socket, local: payload)
+                    guard !self.stopped else { return }
+                    let changed = self.notesState.merge(remote)
+                    self.lastSyncedNotesKey[peer.id] = "\(self.notesState.revision):\(peer.notesRevision ?? "")"
+                    if changed {
+                        self.persistAndBroadcastNotes(excludePeerID: peer.id)
+                    }
+                } catch {
+                    // Transient LAN sync failures retry on the next discovery or note change.
+                }
+            }
+        }
+    }
+
+    private func connectForNotes(to endpoint: NWEndpoint) async throws -> LANConnection {
+        try Task.checkCancellation()
+        let rawConnection = NWConnection(to: endpoint, using: Self.tcpParameters())
+        let connection = LANConnection(rawConnection)
+        do {
+            try await withTaskCancellationHandler {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                            var didResume = false
+                            let finish: @MainActor (Result<Void, Error>) -> Void = { result in
+                                guard !didResume else { return }
+                                didResume = true
+                                rawConnection.stateUpdateHandler = nil
+                                switch result {
+                                case .success: continuation.resume()
+                                case .failure(let error): continuation.resume(throwing: error)
+                                }
+                            }
+                            rawConnection.stateUpdateHandler = { state in
+                                Task { @MainActor in
+                                    switch state {
+                                    case .ready:
+                                        if Self.isSameSubnet(rawConnection.currentPath) {
+                                            finish(.success(()))
+                                        } else {
+                                            finish(.failure(LANError.disconnected))
+                                        }
+                                    case .failed(let error):
+                                        finish(.failure(error))
+                                    case .cancelled:
+                                        finish(.failure(LANError.disconnected))
+                                    default:
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(8))
+                        throw LANError.timedOut
+                    }
+                    defer { group.cancelAll() }
+                    _ = try await group.next()
+                }
+            } onCancel: {
+                connection.close()
+            }
+            return connection
+        } catch {
+            connection.close()
+            throw error
+        }
     }
 
     nonisolated static func interfaceRank(name: String, type: NWInterface.InterfaceType) -> Int {
@@ -748,9 +938,9 @@ final class LANShareManager: ObservableObject {
     private func beginReceiving(_ rawConnection: NWConnection) {
         guard receivingEnabled, !stopped,
               let address = Self.sourceAddress(rawConnection.endpoint),
-              operations.values.filter(\.isIncoming).count < 4,
-              !operations.values.contains(where: { $0.address == address }),
-              addressAttempts.admit(address, now: clock.now) else {
+              operations.values.filter(\.isIncoming).count < 8,
+              operations.values.filter({ $0.isIncoming && $0.address == address }).count < 2,
+              incomingConnectionAttempts.admit(address, now: clock.now) else {
             rawConnection.forceCancel()
             return
         }
@@ -764,7 +954,7 @@ final class LANShareManager: ObservableObject {
         operation.task = Task { [weak self] in
             guard let self else { return }
             do {
-                let delivered = try await LANTransfer.receive(
+                let result = try await LANTransfer.receiveIncoming(
                     over: connection,
                     approval: { [weak self] offer, code in
                         guard let self else { throw CancellationError() }
@@ -774,13 +964,36 @@ final class LANShareManager: ObservableObject {
                         if await progressThrottle.shouldReport(bytes: bytes, total: total) {
                             await self?.recordProgress(id, bytes: bytes, total: total)
                         }
+                    },
+                    onNotesSync: { [weak self] remote in
+                        guard let self else { throw CancellationError() }
+                        return await self.handleIncomingNotesSync(remote)
                     }
                 )
-                self.finish(id, deliveredURL: delivered, error: nil)
+                switch result {
+                case .file(let delivered):
+                    self.finish(id, deliveredURL: delivered, error: nil)
+                case .notesSynced:
+                    self.finishNotesSync(id)
+                }
             } catch {
                 self.finish(id, deliveredURL: nil, error: error)
             }
         }
+    }
+
+    private func handleIncomingNotesSync(_ remote: LANNotesPayload) -> LANNotesPayload {
+        let changed = notesState.merge(remote)
+        if changed {
+            persistAndBroadcastNotes()
+        }
+        return notesState.payload
+    }
+
+    private func finishNotesSync(_ id: UUID) {
+        guard let operation = operations.removeValue(forKey: id) else { return }
+        operation.timeout?.cancel()
+        operation.connection?.close()
     }
 
     private func requestConfirmation(_ id: UUID, code: String) async throws -> Bool {
@@ -808,6 +1021,7 @@ final class LANShareManager: ObservableObject {
         guard receivingEnabled, let operation = operations[id], operation.interruption == nil,
               let senderID = LANIdentity.normalizedID(offer.senderID), senderID != deviceID,
               !operations.values.contains(where: { $0.isIncoming && $0.peerID == senderID }),
+              operation.address.map({ addressAttempts.admit($0, now: clock.now) }) ?? true,
               deviceAttempts.admit(senderID, now: clock.now) else { return nil }
         let savedDirectory = offer.deviceKey.flatMap { trustedSenders[$0.base64EncodedString()] }
         let destination = savedDirectory.flatMap(LANStaging.availableDestination)

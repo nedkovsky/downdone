@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, File, FileDown, Folder, Link, Monitor, QrCode, Shield, Smartphone, Upload, X } from 'lucide-react';
+import { Check, Copy, File, FileDown, Folder, Link, Monitor, QrCode, Shield, Smartphone, StickyNote, Upload, Wifi, X } from 'lucide-react';
 import { api } from '../api/tauri';
 import { usePhonePairingCode } from '../components/PhonePairingCode';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatSpeed } from '../utils/format';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
-import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpSettings, LanMobileSnapshot, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
+import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpSettings, LanMobileSnapshot, LanNote, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
 
 function pathParts(path: string) {
@@ -232,9 +232,11 @@ export function ShareView({
   const transfers = lan?.transfers ?? [];
   const hasTransfers = transfers.length > 0 || createdTorrent ||
     (p2pSender && p2pSender.status !== 'idle') || (p2pReceiver && p2pReceiver.status !== 'idle');
+  const hasConnectedLanDevices = (lan?.peers.length ?? 0) > 0 || Boolean(mobile?.peerName);
 
   return (
     <main className={phoneRequestPending ? 'page share-page share-request-pending' : 'page share-page'}>
+      <div className="share-main-column">
       <section className={isDragOver ? 'share-drop-zone is-targeted' : 'share-drop-zone'} aria-label={t('shareSelectedFiles')}>
         {stagedPaths.length ? (
           <>
@@ -558,7 +560,198 @@ export function ShareView({
         <summary><Shield size={15} aria-hidden="true" /> P2P · {t('shareTrust')}</summary>
         <p>{t('keepOpenNotice')}</p>
       </details>
+      </div>
+
+      <QuickNotesPanel
+        notes={lan?.notes ?? []}
+        hasConnectedDevices={hasConnectedLanDevices}
+        language={language}
+        onError={onError}
+      />
     </main>
+  );
+}
+
+const MAX_LAN_NOTES = 5;
+const MAX_LAN_NOTE_CHARS = 5000;
+
+function formatNoteTime(createdAtMs: number, language: Language, justNowLabel: string, now: number): string {
+  const seconds = Math.max(0, Math.floor((now - createdAtMs) / 1000));
+  if (seconds < 45) return justNowLabel;
+  try {
+    const rtf = new Intl.RelativeTimeFormat(language, { numeric: 'auto', style: 'narrow' });
+    if (seconds < 3600) return rtf.format(-Math.floor(seconds / 60), 'minute');
+    if (seconds < 86400) return rtf.format(-Math.floor(seconds / 3600), 'hour');
+    return rtf.format(-Math.floor(seconds / 86400), 'day');
+  } catch {
+    return justNowLabel;
+  }
+}
+
+function QuickNotesPanel({
+  notes,
+  hasConnectedDevices,
+  language,
+  onError,
+}: {
+  notes: LanNote[];
+  hasConnectedDevices: boolean;
+  language: Language;
+  onError: (e: unknown) => void;
+}) {
+  const t = createTranslator(language);
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const charCount = Array.from(draft).length;
+  const limitReached = notes.length >= MAX_LAN_NOTES;
+  const canPost = !busy && !limitReached && draft.trim().length > 0 && charCount <= MAX_LAN_NOTE_CHARS;
+
+  const handleDraftChange = (value: string) => {
+    const chars = Array.from(value);
+    setDraft(chars.length > MAX_LAN_NOTE_CHARS ? chars.slice(0, MAX_LAN_NOTE_CHARS).join('') : value);
+  };
+
+  const handlePost = async () => {
+    if (!canPost) return;
+    setBusy(true);
+    try {
+      await api.lanAddNote(draft);
+      setDraft('');
+    } catch (e) {
+      onError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    try {
+      await api.lanDeleteNote(id);
+      setExpandedIds((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    } catch (e) {
+      onError(e);
+    }
+  };
+
+  const handleCopy = async (note: LanNote) => {
+    try {
+      await navigator.clipboard.writeText(note.text);
+      setCopiedId(note.id);
+      window.setTimeout(() => {
+        setCopiedId((curr) => (curr === note.id ? null : curr));
+      }, 2000);
+    } catch (e) {
+      onError(e);
+    }
+  };
+
+  return (
+    <aside className="bento-card share-panel share-notes-panel" aria-label={t('quickNotes')}>
+      <div className="share-section-heading">
+        <div className="share-notes-title">
+          <StickyNote size={16} aria-hidden="true" />
+          <h2>{t('quickNotes')}</h2>
+        </div>
+        <span className="badge">{notes.length} / {MAX_LAN_NOTES}</span>
+      </div>
+
+      <div className="share-notes-composer">
+        <textarea
+          rows={5}
+          value={draft}
+          disabled={limitReached || busy}
+          placeholder={t('quickNotesPlaceholder')}
+          onChange={(event) => handleDraftChange(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && canPost) {
+              event.preventDefault();
+              void handlePost();
+            }
+          }}
+        />
+        <div className="share-notes-composer-footer">
+          <span className={charCount >= MAX_LAN_NOTE_CHARS - 200 ? 'share-notes-counter is-warn' : 'share-notes-counter'}>
+            {limitReached ? t('quickNotesLimitReached') : `${charCount} / ${MAX_LAN_NOTE_CHARS}`}
+          </span>
+          <button type="button" className="primary" disabled={!canPost} onClick={() => void handlePost()}>
+            {t('postNote')}
+          </button>
+        </div>
+      </div>
+
+      {notes.length === 0 ? (
+        <p className="muted">{t('quickNotesEmpty')}</p>
+      ) : (
+        <ul className="share-notes-list">
+          {notes.map((note) => {
+            const expanded = Boolean(expandedIds[note.id]);
+            const isLong = note.text.length > 220 || note.text.split('\n').length > 5;
+            const isCopied = copiedId === note.id;
+            return (
+              <li className="share-note-card" key={note.id}>
+                <div className="share-note-top">
+                  <div className={expanded ? 'share-note-text' : 'share-note-text is-clamped'}>
+                    {note.text}
+                  </div>
+                  <div className="share-note-actions">
+                    <button
+                      type="button"
+                      className={isCopied ? 'is-copied' : undefined}
+                      onClick={() => void handleCopy(note)}
+                    >
+                      {isCopied ? t('copied') : t('copy')}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t('deleteNote')}
+                      title={t('deleteNote')}
+                      onClick={() => void handleDelete(note.id)}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+                <div className="share-note-footer">
+                  <span className="share-note-meta">
+                    {note.authorName} · {formatNoteTime(note.createdAtMs, language, t('justNow'), now)}
+                  </span>
+                  {isLong && (
+                    <button
+                      type="button"
+                      className="share-note-toggle"
+                      onClick={() => setExpandedIds((prev) => ({ ...prev, [note.id]: !prev[note.id] }))}
+                    >
+                      {expanded ? t('showLess') : t('showMore')}
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {!hasConnectedDevices && (
+        <div className="share-notes-network-hint">
+          <Wifi size={14} aria-hidden="true" />
+          <span>{t('quickNotesNoDevicesHint')}</span>
+        </div>
+      )}
+    </aside>
   );
 }
 

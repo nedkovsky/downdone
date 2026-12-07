@@ -87,6 +87,9 @@ struct VerifyDownloads {
         check(fileArguments[2] == fileDestination.path, "destination передаётся как отдельный аргумент")
         check(fileArguments.contains("8") && fileArguments.contains("100M"), "переданы multi-thread параметры")
         check(fileArguments.contains("10") && fileArguments.contains("20"), "переданы retries параметры")
+        check(!fileArguments.contains("--inplace"), "no --inplace flag")
+        check(fileArguments.contains("--partial-suffix") && fileArguments.contains(".downdone.part"), "uses --partial-suffix .downdone.part")
+        check(fileArguments.contains("--retries-sleep"), "uses --retries-sleep")
         check(fileArguments.contains("--use-json-log"), "включён структурированный JSON-лог")
         check(!fileArguments.contains("sync") && !fileArguments.contains("move") && !fileArguments.contains("delete"), "нет sync/move/delete")
         check(fileArguments.filter { $0 == "--dry-run" }.isEmpty, "имя файла не становится отдельной опцией")
@@ -385,7 +388,8 @@ struct VerifyDownloads {
         )
 
         let retriedID = manager.retry(jobID: queuedID)
-        check(retriedID != nil, "повтор отменённого задания создаёт новое выполнение")
+        check(retriedID == queuedID, "повтор отменённого задания переиспользует тот же UUID на месте")
+        check(manager.jobs.filter { $0.id == queuedID }.count == 1, "повтор не оставляет дубликат в jobs")
         if let retriedID {
             check(
                 manager.jobs.first(where: { $0.id == retriedID })?.status == .queued,
@@ -448,13 +452,434 @@ struct VerifyDownloads {
             )
         ]
         let failureIDs = manager.enqueue(failureRequests)
-        let failureDone = await waitUntil(timeout: 30) {
+        let failureDone = await waitUntil(timeout: 65) {
             manager.jobs.filter { failureIDs.contains($0.id) }.allSatisfy { $0.status.isTerminal }
         }
         let failedJob = manager.jobs.first(where: { $0.id == failureIDs[0] })
         let goodJob = manager.jobs.first(where: { $0.id == failureIDs[1] })
         check(failureDone && failedJob?.status == .failed, "ошибка одного задания фиксируется")
         check(goodJob?.status == .completed, "ошибка не блокирует следующее задание")
+
+        // MARK: - Launch recovery, in-place retry & network-recovery auto-resume
+
+        let upgradeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dd-upgrade-tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: upgradeRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: upgradeRoot) }
+
+        let recoveryHistoryURL = upgradeRoot.appendingPathComponent("recovery-history.json")
+        let recoveryTorrentStore = TorrentSessionStore(
+            root: upgradeRoot.appendingPathComponent("torrents", isDirectory: true)
+        )
+        let recoveryP2PStore = P2PResumeStore(
+            baseDirectory: upgradeRoot.appendingPathComponent("p2p-resume", isDirectory: true)
+        )
+        let recoveryP2PEngine = P2PDownloadEngine(resumeStore: recoveryP2PStore)
+
+        func makePersistedJob(
+            engine: DownloadEngineKind,
+            status: DownloadStatus,
+            name: String,
+            metadata: [String: String] = [:],
+            torrent: TorrentJobInfo? = nil,
+            bytesDownloaded: Int64 = 128
+        ) -> DownloadJob {
+            var job = DownloadJob(
+                accountID: "test",
+                remoteName: engine == .rclone ? "YD" : "",
+                publicKey: engine == .publicHTTP ? "https://disk.yandex.ru/d/test" : nil,
+                providerID: engine == .torrent ? .torrent : (engine == .p2pShare ? .p2pShare : (engine == .ytdlp ? .media : (engine == .webkit ? .browser : (engine == .rclone ? .yandexDisk : .http)))),
+                engineID: engine,
+                resourceType: engine == .torrent ? .torrent : .file,
+                sourcePath: "https://example.com/\(name)",
+                name: name,
+                isDirectory: false,
+                destinationURL: upgradeRoot.appendingPathComponent(name),
+                expectedSize: 1024,
+                allowOverwrite: false,
+                metadata: metadata,
+                torrent: torrent
+            )
+            job.status = status
+            job.bytesDownloaded = bytesDownloaded
+            return job
+        }
+
+        let sampleTorrentMeta = TorrentMetadata(
+            infoHash: String(repeating: "a", count: 40),
+            name: "sample.iso",
+            controlName: "sample.iso",
+            files: [TorrentFile(index: 1, pathComponents: [], length: 1024)],
+            totalSize: 1024,
+            pieceLength: 16384,
+            isPrivate: false,
+            sourceKind: .torrentFile,
+            sanitizedMagnet: nil,
+            warnings: []
+        )
+        let sampleTorrentInfo = TorrentJobInfo(
+            metadata: sampleTorrentMeta,
+            selectedIndices: [1],
+            output: TorrentOutputPlan(
+                rootName: "sample.iso",
+                controlName: "sample.iso",
+                isDirectory: false,
+                relativePaths: [1: "sample.iso"],
+                warnings: []
+            )
+        )
+
+        let recRclone = makePersistedJob(engine: .rclone, status: .downloading, name: "rec-rclone.bin")
+        let recPublic = makePersistedJob(engine: .publicHTTP, status: .queued, name: "rec-public.bin")
+        let recAria2 = makePersistedJob(engine: .aria2, status: .preparing, name: "rec-aria2.bin")
+        let recCloud = makePersistedJob(engine: .cloudPublic, status: .downloading, name: "rec-cloud.bin")
+        let recYtdlp = makePersistedJob(engine: .ytdlp, status: .downloading, name: "rec-ytdlp.mp4")
+        let recICloud = makePersistedJob(engine: .iCloudDrive, status: .downloading, name: "rec-icloud.bin")
+        let recBrowserStatic = makePersistedJob(
+            engine: .aria2,
+            status: .downloading,
+            name: "rec-browser-static.zip",
+            metadata: ["browserDownload": "true", "browserStaticDirectURL": "true"]
+        )
+        let recTorrent = makePersistedJob(
+            engine: .torrent,
+            status: .downloading,
+            name: "rec-torrent.iso",
+            torrent: sampleTorrentInfo
+        )
+        try? recoveryTorrentStore.saveSource(recTorrent.id, data: Data("d4:infod4:name10:sample.isoee".utf8))
+
+        let recP2P = makePersistedJob(engine: .p2pShare, status: .downloading, name: "rec-p2p.bin")
+        let p2pStaging = recoveryP2PStore.stagingDirectory(for: recP2P.id)
+        try? SecureFiles.ensurePrivateDirectory(p2pStaging)
+        try? recoveryP2PStore.save(
+            P2PReceiverResumeState(
+                jobID: recP2P.id,
+                sessionId: "sess-rec",
+                baseURLString: "https://downdone.denbych.com",
+                secretString: "c2VjcmV0",
+                resumeTokenHex: String(repeating: "0", count: 64),
+                manifest: P2PManifest(
+                    shareName: "rec-p2p.bin",
+                    totalSize: 1024,
+                    isMultiFile: false,
+                    files: [P2PFileEntry(id: 0, relPath: "rec-p2p.bin", size: 1024)]
+                ),
+                currentFileIndex: 0,
+                currentFileOffset: 128,
+                completedFiles: [],
+                stagingRootPath: p2pStaging.path,
+                destinationDirectoryPath: upgradeRoot.path,
+                allowOverwrite: false,
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+
+        let nonRecWebkit = makePersistedJob(engine: .webkit, status: .downloading, name: "nonrec-webkit.bin")
+        let nonRecLAN = makePersistedJob(engine: .lanShare, status: .downloading, name: "nonrec-lan.bin")
+        let nonRecBrowserEphemeral = makePersistedJob(
+            engine: .aria2,
+            status: .downloading,
+            name: "nonrec-browser.bin",
+            metadata: ["browserDownload": "true"]
+        )
+        let nonRecTorrentNoSource = makePersistedJob(
+            engine: .torrent,
+            status: .downloading,
+            name: "nonrec-torrent.iso",
+            torrent: sampleTorrentInfo
+        )
+        let nonRecP2PNoState = makePersistedJob(engine: .p2pShare, status: .downloading, name: "nonrec-p2p.bin")
+        let prevInterrupted = makePersistedJob(engine: .aria2, status: .interrupted, name: "prev-interrupted.bin")
+
+        let allRecoveryJobs = [
+            recRclone, recPublic, recAria2, recCloud, recYtdlp, recICloud,
+            recBrowserStatic, recTorrent, recP2P,
+            nonRecWebkit, nonRecLAN, nonRecBrowserEphemeral, nonRecTorrentNoSource, nonRecP2PNoState,
+            prevInterrupted
+        ]
+        try? DownloadHistoryStore(fileURL: recoveryHistoryURL).save(allRecoveryJobs)
+
+        let recoveryManager = DownloadManager(
+            maxConcurrentDownloads: 1,
+            historyStore: DownloadHistoryStore(fileURL: recoveryHistoryURL),
+            p2pEngine: recoveryP2PEngine,
+            torrentStore: recoveryTorrentStore,
+            serviceProvider: { _ in service }
+        )
+        let recoverableIDs = [
+            recRclone.id, recPublic.id, recAria2.id, recCloud.id, recYtdlp.id,
+            recICloud.id, recBrowserStatic.id, recTorrent.id, recP2P.id
+        ]
+        let nonRecoverableIDs = [
+            nonRecWebkit.id, nonRecLAN.id, nonRecBrowserEphemeral.id,
+            nonRecTorrentNoSource.id, nonRecP2PNoState.id, prevInterrupted.id
+        ]
+        check(
+            recoverableIDs.allSatisfy { id in recoveryManager.jobs.first(where: { $0.id == id })?.status == .paused },
+            "launch recovery: recoverable unfinished jobs transition to .paused"
+        )
+        check(
+            nonRecoverableIDs.allSatisfy { id in recoveryManager.jobs.first(where: { $0.id == id })?.status == .interrupted },
+            "launch recovery: non-recoverable unfinished and previously .interrupted jobs become/stay .interrupted"
+        )
+        check(recoveryManager.activeJobs.isEmpty, "launch recovery: promoted .paused jobs do not auto-start")
+        check(
+            DownloadHistoryStore(fileURL: recoveryHistoryURL).load().first(where: { $0.id == recAria2.id })?.status == .paused,
+            "launch recovery: promoted .paused status is persisted back to history"
+        )
+
+        // Error classification matrix
+        check(
+            DownloadManager.isTransientNetworkError(URLError(.notConnectedToInternet))
+                && DownloadManager.isTransientNetworkError(URLError(.networkConnectionLost))
+                && DownloadManager.isTransientNetworkError(URLError(.timedOut))
+                && DownloadManager.isTransientNetworkError(URLError(.cannotFindHost))
+                && DownloadManager.isTransientNetworkError(URLError(.cannotConnectToHost))
+                && DownloadManager.isTransientNetworkError(URLError(.dnsLookupFailed))
+                && DownloadManager.isTransientNetworkError(URLError(.dataNotAllowed))
+                && DownloadManager.isTransientNetworkError(URLError(.internationalRoamingOff))
+                && DownloadManager.isTransientNetworkError(PublicAPIError.network("offline"))
+                && DownloadManager.isTransientNetworkError(HTTPProbeError.network("timeout"))
+                && DownloadManager.isTransientNetworkError(Aria2EngineError.downloadFailed(2))
+                && DownloadManager.isTransientNetworkError(Aria2EngineError.downloadFailed(6))
+                && DownloadManager.isTransientNetworkError(Aria2EngineError.downloadFailed(19))
+                && DownloadManager.isTransientNetworkError(Aria2EngineError.downloadFailed(22))
+                && DownloadManager.isTransientNetworkError(Aria2EngineError.downloadFailed(28))
+                && DownloadManager.isTransientNetworkError(Aria2EngineError.downloadFailed(29))
+                && DownloadManager.isTransientNetworkError(DownloadEngineError.rcloneTimedOut)
+                && DownloadManager.isTransientNetworkError(P2PShareError.natFailure)
+                && DownloadManager.isTransientNetworkError(P2PShareError.signalingFailed(code: "WS_CLOSED", message: "Connection closed"))
+                && DownloadManager.isTransientNetworkError(P2PShareError.protocolError("connection reset by peer"))
+                && DownloadManager.isTransientNetworkError(DownloadEngineError.rcloneFailed("dial tcp: lookup example.com: no such host"))
+                && DownloadManager.isTransientNetworkError(MediaError.downloadFailed("HTTP connection timed out")),
+            "network classifier: transient network errors return true"
+        )
+        check(
+            !DownloadManager.isTransientNetworkError(Aria2EngineError.destinationExists)
+                && !DownloadManager.isTransientNetworkError(Aria2EngineError.destinationUnavailable)
+                && !DownloadManager.isTransientNetworkError(Aria2EngineError.sizeMismatch(expected: 10, actual: 5))
+                && !DownloadManager.isTransientNetworkError(Aria2EngineError.notInstalled)
+                && !DownloadManager.isTransientNetworkError(Aria2EngineError.unsupportedResource)
+                && !DownloadManager.isTransientNetworkError(Aria2EngineError.webPage)
+                && !DownloadManager.isTransientNetworkError(Aria2EngineError.invalidSourceURL)
+                && !DownloadManager.isTransientNetworkError(Aria2EngineError.partialFromDifferentURL)
+                && !DownloadManager.isTransientNetworkError(Aria2EngineError.downloadFailed(8))
+                && !DownloadManager.isTransientNetworkError(TorrentEngineError.insufficientSpace)
+                && !DownloadManager.isTransientNetworkError(TorrentEngineError.controlConflict)
+                && !DownloadManager.isTransientNetworkError(TorrentEngineError.verificationFailed("hash"))
+                && !DownloadManager.isTransientNetworkError(DownloadEngineError.unsupportedEngine)
+                && !DownloadManager.isTransientNetworkError(DownloadEngineError.pausedByUser)
+                && !DownloadManager.isTransientNetworkError(DownloadEngineError.rcloneFailed("HTTP 404 object not found"))
+                && !DownloadManager.isTransientNetworkError(DownloadEngineError.rcloneFailed("401 Unauthorized"))
+                && !DownloadManager.isTransientNetworkError(MediaError.downloadFailed("HTTP Error 403: Forbidden"))
+                && !DownloadManager.isTransientNetworkError(P2PShareError.signalingFailed(code: "SESSION_REVOKED", message: ""))
+                && !DownloadManager.isTransientNetworkError(P2PShareError.signalingFailed(code: "SESSION_EXPIRED", message: ""))
+                && !DownloadManager.isTransientNetworkError(P2PShareError.signalingFailed(code: "SESSION_COMPLETED", message: ""))
+                && !DownloadManager.isTransientNetworkError(P2PShareError.signalingFailed(code: "SESSION_NOT_FOUND", message: ""))
+                && !DownloadManager.isTransientNetworkError(P2PShareError.resumeExpired)
+                && !DownloadManager.isTransientNetworkError(P2PShareError.authFailed("AUTH_REJECTED"))
+                && !DownloadManager.isTransientNetworkError(P2PShareError.sha256Mismatch("file.bin"))
+                && !DownloadManager.isTransientNetworkError(CancellationError()),
+            "network classifier: permanent errors return false"
+        )
+
+        // End-to-end in-place retry & network-recovery auto-resume tests
+        let netEngine = ScriptedDownloadEngine(kind: .aria2)
+        let netTorrentEngine = ScriptedDownloadEngine(kind: .torrent)
+        let netTorrentStore = TorrentSessionStore(
+            root: upgradeRoot.appendingPathComponent("net-torrents", isDirectory: true)
+        )
+        let netManager = DownloadManager(
+            maxConcurrentDownloads: 1,
+            historyStore: DownloadHistoryStore(fileURL: upgradeRoot.appendingPathComponent("net-history.json")),
+            aria2Engine: netEngine,
+            torrentEngine: netTorrentEngine,
+            torrentStore: netTorrentStore,
+            networkRetryDebounceSeconds: 0.05,
+            serviceProvider: { _ in service }
+        )
+
+        // 1) Transient failure -> pending auto-retry -> handleNetworkRestored -> completes in-place
+        netEngine.enqueuePlan(
+            forPath: upgradeRoot.appendingPathComponent("net-recover.bin").path,
+            outcomes: [
+                .progressThenFail(bytes: 320, total: 1000, error: URLError(.notConnectedToInternet)),
+                .complete(total: 1000)
+            ]
+        )
+        let recoverID = netManager.enqueue([
+            DownloadRequest(
+                accountID: "http",
+                remoteName: "",
+                providerID: .http,
+                engineID: .aria2,
+                resourceType: .file,
+                sourcePath: "https://example.com/net-recover.bin",
+                name: "net-recover.bin",
+                isDirectory: false,
+                expectedSize: 1000,
+                destinationURL: upgradeRoot.appendingPathComponent("net-recover.bin"),
+                allowOverwrite: false
+            )
+        ])[0]
+        _ = await waitUntil(timeout: 5) { netManager.jobs.first(where: { $0.id == recoverID })?.status == .failed }
+        check(netManager.isPendingNetworkRetry(recoverID), "network recovery: transient failure queues pending retry")
+        check(
+            netManager.jobs.first(where: { $0.id == recoverID })?.bytesDownloaded == 320,
+            "network recovery: failed job retains bytesDownloaded"
+        )
+        netManager.handleNetworkRestored()
+        let recoveredDone = await waitUntil(timeout: 5) {
+            netManager.jobs.first(where: { $0.id == recoverID })?.status == .completed
+        }
+        check(recoveredDone, "network recovery: handleNetworkRestored auto-retries and completes job")
+        check(
+            netManager.jobs.filter { $0.destinationURL == upgradeRoot.appendingPathComponent("net-recover.bin") }.count == 1
+                && netManager.historyJobs.filter { $0.id == recoverID }.count == 1,
+            "in-place retry: no duplicate .failed entry left in history"
+        )
+        check(
+            netManager.jobs.first(where: { $0.id == recoverID })?.allowOverwrite == true,
+            "in-place retry: sets allowOverwrite = true for non-P2P jobs"
+        )
+
+        // 2) Permanent failure does NOT auto-retry
+        netEngine.enqueuePlan(
+            forPath: upgradeRoot.appendingPathComponent("perm-fail.bin").path,
+            outcomes: [
+                .fail(Aria2EngineError.destinationExists),
+                .complete(total: 500)
+            ]
+        )
+        let permID = netManager.enqueue([
+            DownloadRequest(
+                accountID: "http",
+                remoteName: "",
+                providerID: .http,
+                engineID: .aria2,
+                resourceType: .file,
+                sourcePath: "https://example.com/perm-fail.bin",
+                name: "perm-fail.bin",
+                isDirectory: false,
+                expectedSize: 500,
+                destinationURL: upgradeRoot.appendingPathComponent("perm-fail.bin"),
+                allowOverwrite: false
+            )
+        ])[0]
+        _ = await waitUntil(timeout: 5) { netManager.jobs.first(where: { $0.id == permID })?.status == .failed }
+        check(!netManager.isPendingNetworkRetry(permID), "network recovery: permanent failure is NOT pending auto-retry")
+        netManager.handleNetworkRestored()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        check(
+            netManager.jobs.first(where: { $0.id == permID })?.status == .failed
+                && netEngine.attempts(forPath: upgradeRoot.appendingPathComponent("perm-fail.bin").path) == 1,
+            "network recovery: permanent failure does NOT auto-retry on handleNetworkRestored"
+        )
+
+        // 3) Max auto-retry cap (3) + manual retry resets counter
+        let capPath = upgradeRoot.appendingPathComponent("cap.bin")
+        netEngine.enqueuePlan(
+            forPath: capPath.path,
+            outcomes: [
+                .fail(URLError(.timedOut)),
+                .fail(URLError(.networkConnectionLost)),
+                .fail(Aria2EngineError.downloadFailed(6)),
+                .fail(URLError(.cannotFindHost)),
+                .complete(total: 800)
+            ]
+        )
+        let capID = netManager.enqueue([
+            DownloadRequest(
+                accountID: "http",
+                remoteName: "",
+                providerID: .http,
+                engineID: .aria2,
+                resourceType: .file,
+                sourcePath: "https://example.com/cap.bin",
+                name: "cap.bin",
+                isDirectory: false,
+                expectedSize: 800,
+                destinationURL: capPath,
+                allowOverwrite: false
+            )
+        ])[0]
+        for expectedAttempt in 1...3 {
+            _ = await waitUntil(timeout: 5) {
+                netManager.jobs.first(where: { $0.id == capID })?.status == .failed
+                    && netEngine.attempts(forPath: capPath.path) == expectedAttempt
+            }
+            check(
+                netManager.isPendingNetworkRetry(capID),
+                "network recovery cap: failure #\(expectedAttempt) queued for auto-retry"
+            )
+            netManager.handleNetworkRestored()
+            _ = await waitUntil(timeout: 5) {
+                netEngine.attempts(forPath: capPath.path) == expectedAttempt + 1
+            }
+        }
+        _ = await waitUntil(timeout: 5) {
+            netManager.jobs.first(where: { $0.id == capID })?.status == .failed
+                && netEngine.attempts(forPath: capPath.path) == 4
+        }
+        check(
+            !netManager.isPendingNetworkRetry(capID)
+                && netManager.networkAutoRetryCounts[capID] == DownloadManager.maxNetworkAutoRetries,
+            "network recovery cap: stops auto-retrying after 3 auto-retries"
+        )
+        netManager.handleNetworkRestored()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        check(
+            netEngine.attempts(forPath: capPath.path) == 4,
+            "network recovery cap: extra handleNetworkRestored does not exceed cap"
+        )
+        let manualCapRetryID = netManager.retry(jobID: capID)
+        check(manualCapRetryID == capID, "manual retry after cap reuses same UUID")
+        check(netManager.networkAutoRetryCounts[capID] == nil, "manual retry resets auto-retry counter")
+        let capCompleted = await waitUntil(timeout: 5) {
+            netManager.jobs.first(where: { $0.id == capID })?.status == .completed
+        }
+        check(capCompleted, "manual retry after cap succeeds")
+
+        // 4) Torrent in-place retry sets torrentResume = true and reuses UUID
+        let torrentDest = upgradeRoot.appendingPathComponent("in-place.iso")
+        netTorrentEngine.enqueuePlan(
+            forPath: torrentDest.path,
+            outcomes: [
+                .progressThenFail(bytes: 200, total: 1024, error: TorrentEngineError.downloadFailed(6)),
+                .complete(total: 1024)
+            ]
+        )
+        let torrentID = netManager.enqueue([
+            DownloadRequest(
+                accountID: "torrent",
+                remoteName: "",
+                providerID: .torrent,
+                engineID: .torrent,
+                resourceType: .torrent,
+                sourcePath: "torrent:\(sampleTorrentMeta.infoHash)",
+                name: "in-place.iso",
+                isDirectory: false,
+                expectedSize: 1024,
+                destinationURL: torrentDest,
+                allowOverwrite: false,
+                torrent: sampleTorrentInfo,
+                torrentData: Data("d4:infod4:name12:in-place.isoee".utf8)
+            )
+        ])[0]
+        _ = await waitUntil(timeout: 5) {
+            netManager.jobs.first(where: { $0.id == torrentID })?.status == .failed
+        }
+        let torrentRetryID = netManager.retry(jobID: torrentID)
+        check(torrentRetryID == torrentID, "torrent in-place retry reuses same UUID")
+        check(
+            netManager.jobs.first(where: { $0.id == torrentID })?.metadata["torrentResume"] == "true",
+            "torrent in-place retry sets torrentResume = true"
+        )
+        let torrentDone = await waitUntil(timeout: 5) {
+            netManager.jobs.first(where: { $0.id == torrentID })?.status == .completed
+        }
+        check(torrentDone, "torrent in-place retry completes cleanly")
 
         // MARK: - Summary
 
@@ -486,5 +911,52 @@ private final class SnapshotCollector: @unchecked Sendable {
         lock.lock()
         storage.append(snapshot)
         lock.unlock()
+    }
+}
+
+@MainActor
+private final class ScriptedDownloadEngine: DownloadEngine {
+    enum Outcome {
+        case complete(total: Int64)
+        case fail(Error)
+        case progressThenFail(bytes: Int64, total: Int64, error: Error)
+    }
+
+    let kind: DownloadEngineKind
+    private var plans: [String: [Outcome]] = [:]
+    private var attemptCounts: [String: Int] = [:]
+
+    init(kind: DownloadEngineKind) {
+        self.kind = kind
+    }
+
+    func enqueuePlan(forPath path: String, outcomes: [Outcome]) {
+        plans[path] = outcomes
+        attemptCounts[path] = 0
+    }
+
+    func attempts(forPath path: String) -> Int {
+        attemptCounts[path, default: 0]
+    }
+
+    func download(
+        job: DownloadJob,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {
+        let path = job.destinationURL.path
+        attemptCounts[path, default: 0] += 1
+        var list = plans[path] ?? []
+        let outcome = list.isEmpty ? Outcome.complete(total: job.expectedSize ?? 0) : list.removeFirst()
+        plans[path] = list
+
+        switch outcome {
+        case .complete(let total):
+            progress(DownloadEngineProgress(bytes: total, totalBytes: total))
+        case .fail(let error):
+            throw error
+        case .progressThenFail(let bytes, let total, let error):
+            progress(DownloadEngineProgress(bytes: bytes, totalBytes: total))
+            throw error
+        }
     }
 }

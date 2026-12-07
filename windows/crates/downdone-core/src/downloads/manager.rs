@@ -10,11 +10,16 @@ use crate::{
 use chrono::{DateTime, Utc};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::Duration,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
+
+pub const MAX_NETWORK_RETRY_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct DownloadManagerConfig {
@@ -40,6 +45,8 @@ pub struct DownloadEvent {
 struct Running {
     control: JobControl,
     done: watch::Receiver<bool>,
+    abort: tokio::task::AbortHandle,
+    kind: Kind,
 }
 struct State {
     jobs: Vec<DownloadJob>,
@@ -47,11 +54,17 @@ struct State {
     resumed: HashSet<Uuid>,
     stopping_seeding: HashSet<Uuid>,
     samples: HashMap<Uuid, (DateTime<Utc>, i64, Option<f64>)>,
+    pending_network_retries: Vec<Uuid>,
+    network_retry_attempts: HashMap<Uuid, u32>,
+    network_watcher: Option<tokio::task::AbortHandle>,
     last_save: Option<DateTime<Utc>>,
     config: DownloadManagerConfig,
     sleep_held: bool,
     shutting_down: bool,
 }
+
+pub type RclonePauseChecker = Arc<dyn Fn(&DownloadJob) -> bool + Send + Sync>;
+
 struct Inner {
     state: Mutex<State>,
     store: DownloadHistoryStore,
@@ -59,10 +72,15 @@ struct Inner {
     engines: HashMap<Kind, Arc<dyn DownloadEngine>>,
     clock: Arc<dyn Clock>,
     events: watch::Sender<DownloadEvent>,
+    is_shutting_down: AtomicBool,
+    rclone_pause_checker: RwLock<Option<RclonePauseChecker>>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(watcher) = s.network_watcher.take() {
+            watcher.abort();
+        }
         if s.sleep_held {
             self.sleep.release();
             s.sleep_held = false;
@@ -94,7 +112,7 @@ fn clear_live(j: &mut DownloadJob) {
     j.torrent_privacy = None;
     j.p2p_route = None;
 }
-fn resume_job(j: &mut DownloadJob) {
+fn prepare_job_for_requeue(j: &mut DownloadJob) {
     j.persisted.status = Status::Queued;
     j.persisted.completed_at = None;
     j.persisted.error_message = None;
@@ -104,6 +122,11 @@ fn resume_job(j: &mut DownloadJob) {
             .metadata
             .insert("torrentResume".into(), "true".into());
     }
+    if j.persisted.engine_id == Kind::Rclone && j.persisted.is_directory {
+        j.persisted
+            .metadata
+            .insert("rcloneResume".into(), "true".into());
+    }
 }
 fn matches_request(j: &DownloadJob, r: &DownloadRequest) -> bool {
     let p = &j.persisted;
@@ -111,6 +134,8 @@ fn matches_request(j: &DownloadJob, r: &DownloadRequest) -> bool {
     let mut b = r.metadata.clone();
     a.remove("torrentResume");
     b.remove("torrentResume");
+    a.remove("rcloneResume");
+    b.remove("rcloneResume");
     p.local_path == r.local_path
         && p.source_path == r.source_path
         && p.engine_id == r.engine_id
@@ -133,6 +158,299 @@ async fn wait_done(wait: Option<watch::Receiver<bool>>) {
         }
     }
 }
+
+fn is_resumable_at_launch(
+    job: &DownloadJob,
+    engines: &HashMap<Kind, Arc<dyn DownloadEngine>>,
+) -> bool {
+    let p = &job.persisted;
+    if p.metadata
+        .get("browserDownload")
+        .is_some_and(|v| v == "true")
+        && p.metadata
+            .get("browserStaticDirectURL")
+            .is_none_or(|v| v != "true")
+    {
+        return false;
+    }
+    match p.engine_id {
+        Kind::Webkit | Kind::LanShare => false,
+        Kind::Rclone
+        | Kind::PublicHttp
+        | Kind::Aria2
+        | Kind::CloudPublic
+        | Kind::Ytdlp
+        | Kind::IcloudDrive => true,
+        Kind::Torrent => {
+            let engine_has_source = engines
+                .get(&Kind::Torrent)
+                .is_none_or(|e| e.has_torrent_source(p.id));
+            let job_has_source = p.torrent.is_some()
+                || !p.source_path.trim().is_empty()
+                || p.torrent_metadata_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || p.metadata
+                    .get("torrentFilePath")
+                    .is_some_and(|s| !s.trim().is_empty())
+                || p.metadata
+                    .get("torrent_file_path")
+                    .is_some_and(|s| !s.trim().is_empty());
+            engine_has_source && job_has_source
+        }
+        Kind::P2pShare => engines
+            .get(&Kind::P2pShare)
+            .is_some_and(|e| e.has_resumable_state(p.id)),
+    }
+}
+
+fn recover_launch_jobs(
+    jobs: &mut [DownloadJob],
+    engines: &HashMap<Kind, Arc<dyn DownloadEngine>>,
+) -> bool {
+    let mut changed = false;
+    for job in jobs {
+        job.speed = None;
+        job.eta = None;
+        if job.is_unfinished_at_launch() {
+            changed = true;
+            clear_live(job);
+            if is_resumable_at_launch(job, engines) {
+                job.persisted.status = Status::Paused;
+                job.persisted.error_message = None;
+                job.persisted.completed_at = None;
+            } else {
+                job.persisted.status = Status::Interrupted;
+            }
+        }
+    }
+    changed
+}
+
+fn contains_token(haystack_lower: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let tbytes = token.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + tbytes.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_aria2_network_code(lower: &str) -> bool {
+    const NETWORK_CODES: [&str; 6] = ["2", "6", "19", "22", "28", "29"];
+    for prefix in ["error code ", "code "] {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(prefix) {
+            let num_start = search_from + rel + prefix.len();
+            let rest = &lower[num_start..];
+            for code in NETWORK_CODES {
+                if let Some(after) = rest.strip_prefix(code) {
+                    if after
+                        .as_bytes()
+                        .first()
+                        .is_none_or(|b| !b.is_ascii_alphanumeric())
+                    {
+                        return true;
+                    }
+                }
+            }
+            search_from = num_start;
+        }
+    }
+    false
+}
+
+pub fn is_transient_network_failure(engine: Kind, error: &str) -> bool {
+    if matches!(engine, Kind::Webkit | Kind::LanShare) {
+        return false;
+    }
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Never auto-retry user actions, missing binaries, permanent HTTP client errors,
+    // filesystem conflicts, integrity failures, or terminal P2P signaling errors.
+    for perm in [
+        "cancelled",
+        "canceled",
+        "paused",
+        "destinationexists",
+        "destination exists",
+        "destination file already exists",
+        "file already exists",
+        "file or folder already exists",
+        "overwrite is disabled",
+        "sizemismatch",
+        "size mismatch",
+        "verificationfailed",
+        "verification failed",
+        "sha-256 mismatch",
+        "checksum mismatch",
+        "session_revoked",
+        "session_expired",
+        "session_completed",
+        "session_not_found",
+        "auth_failed",
+        "unauthorized",
+        "forbidden",
+        "access denied",
+        "invalid_grant",
+        "invalid token",
+        "token expired",
+        "authentication required",
+        "authorization required",
+        "requires authentication",
+        "login required",
+        "private video",
+        "no space left",
+        "insufficient disk",
+        "quota exceeded",
+        "download quota exceeded",
+        "permission denied",
+        "missing parent directory",
+        "destination folder does not exist",
+        "does not support resuming",
+        "partial data from a different",
+        "invalid url",
+        "unsupported",
+        "not found",
+        "forbidden by security policy",
+        "blocked address",
+        "too many redirects",
+        "too large",
+    ] {
+        if lower.contains(perm) {
+            return false;
+        }
+    }
+    for code in ["401", "403", "404", "410", "451"] {
+        if contains_token(&lower, code) {
+            return false;
+        }
+    }
+    if contains_token(&lower, "drm") {
+        return false;
+    }
+
+    if contains_aria2_network_code(&lower) {
+        return true;
+    }
+
+    for transient in [
+        "timed out",
+        "timeout",
+        "time-out",
+        "deadline has elapsed",
+        "dns",
+        "could not resolve host",
+        "failed to resolve",
+        "name resolution",
+        "lookup error",
+        "no such host",
+        "temporary failure in name resolution",
+        "nodename nor servname",
+        "getaddrinfo",
+        "err_name_not_resolved",
+        "connection reset",
+        "connection lost",
+        "lost connection",
+        "connection closed",
+        "connection refused",
+        "connection aborted",
+        "broken pipe",
+        "unexpected eof",
+        "network error",
+        "network is unreachable",
+        "network unreachable",
+        "host is unreachable",
+        "host unreachable",
+        "no route to host",
+        "network changed",
+        "network down",
+        "internet connection",
+        "not connected to the internet",
+        "offline",
+        "transport error",
+        "socket",
+        "wsarecv",
+        "wsasend",
+        "10053",
+        "10054",
+        "10060",
+        "10061",
+        "10065",
+        "tls handshake",
+        "dial tcp",
+        "i/o timeout",
+        "error sending request",
+        "connect error",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "server error (http 5",
+        "rate limited",
+        "too many requests",
+        "temporarily unavailable",
+        "try again",
+        "channel closed",
+        "datachannel closed",
+        "signaling disconnected",
+        "webrtc disconnected",
+        "ice disconnected",
+        "peer disconnected",
+    ] {
+        if lower.contains(transient) {
+            return true;
+        }
+    }
+
+    if contains_token(&lower, "eof") || contains_token(&lower, "429") {
+        return true;
+    }
+    if engine == Kind::Ytdlp && lower.contains("unable to download") && lower.contains("connection")
+    {
+        return true;
+    }
+    if engine == Kind::P2pShare && lower.contains("disconnected") {
+        return true;
+    }
+
+    false
+}
+
+async fn probe_network_connectivity() -> bool {
+    for addr in ["1.1.1.1:443", "8.8.8.8:443"] {
+        if tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+        {
+            return true;
+        }
+    }
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host("dns.google:443"),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok_and(|mut addrs| addrs.next().is_some()))
+}
+
 impl DownloadManager {
     pub fn new(
         store: DownloadHistoryStore,
@@ -143,7 +461,10 @@ impl DownloadManager {
     ) -> Result<Self, StoreError> {
         config.max_concurrent_downloads = config.max_concurrent_downloads.max(1);
         config.max_concurrent_torrent_downloads = config.max_concurrent_torrent_downloads.max(1);
-        let jobs = store.load()?;
+        let mut jobs = store.load_raw()?;
+        if recover_launch_jobs(&mut jobs, &engines) {
+            let _ = store.save(&jobs);
+        }
         let (events, _) = watch::channel(DownloadEvent { jobs: jobs.clone() });
         Ok(Self {
             inner: Arc::new(Inner {
@@ -153,6 +474,9 @@ impl DownloadManager {
                     resumed: HashSet::new(),
                     stopping_seeding: HashSet::new(),
                     samples: HashMap::new(),
+                    pending_network_retries: Vec::new(),
+                    network_retry_attempts: HashMap::new(),
+                    network_watcher: None,
                     last_save: None,
                     config,
                     sleep_held: false,
@@ -163,9 +487,45 @@ impl DownloadManager {
                 engines,
                 clock,
                 events,
+                is_shutting_down: AtomicBool::new(false),
+                rclone_pause_checker: RwLock::new(None),
             }),
         })
     }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner.is_shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn set_rclone_pause_checker(&self, checker: RclonePauseChecker) {
+        *self
+            .inner
+            .rclone_pause_checker
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(checker);
+    }
+
+    pub fn pending_network_retries(&self) -> Vec<Uuid> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_network_retries
+            .clone()
+    }
+
+    pub fn protected_torrent_job_ids(&self) -> HashSet<Uuid> {
+        let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.jobs
+            .iter()
+            .filter(|j| {
+                j.persisted.engine_id == Kind::Torrent
+                    && !matches!(j.persisted.status, Status::Completed | Status::Cancelled)
+            })
+            .map(|j| j.persisted.id)
+            .collect()
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<DownloadEvent> {
         self.inner.events.subscribe()
     }
@@ -208,6 +568,7 @@ impl DownloadManager {
             s.last_save = Some(now);
         }
         let should_hold = !s.shutting_down
+            && !self.is_shutting_down()
             && s.config.prevent_sleep_during_downloads
             && s.jobs.iter().any(|j| active(j.persisted.status));
         if should_hold && !s.sleep_held {
@@ -251,7 +612,7 @@ impl DownloadManager {
                 if job.transient_source_url.is_some() {
                     s.jobs[i].transient_source_url = job.transient_source_url;
                 }
-                resume_job(&mut s.jobs[i]);
+                prepare_job_for_requeue(&mut s.jobs[i]);
                 s.resumed.insert(existing_id);
                 self.update(&mut s, true);
                 existing_id
@@ -279,7 +640,13 @@ impl DownloadManager {
             .expect("enqueued job must exist in state")
     }
     pub fn update_external_job(&self, job_id: Uuid, mutate: impl FnOnce(&mut DownloadJob)) {
+        if self.is_shutting_down() {
+            return;
+        }
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.shutting_down {
+            return;
+        }
         let force = if let Some(j) = s.jobs.iter_mut().find(|j| j.persisted.id == job_id) {
             let prev_status = j.persisted.status;
             mutate(j);
@@ -345,9 +712,139 @@ impl DownloadManager {
             control.cancel();
         }
     }
+
+    pub async fn shutdown_for_termination(&self) {
+        if self.inner.is_shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (running_entries, mut aria2_pauses) = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.shutting_down = true;
+            if let Some(watcher) = s.network_watcher.take() {
+                watcher.abort();
+            }
+            s.pending_network_retries.clear();
+            let now = self.inner.clock.now();
+            // Persist history FIRST while active/queued jobs are still active/queued.
+            if self.inner.store.save(&s.jobs).is_ok() {
+                s.last_save = Some(now);
+            }
+            if s.sleep_held {
+                self.inner.sleep.release();
+                s.sleep_held = false;
+            }
+            let mut entries = Vec::with_capacity(s.running.len());
+            let mut pauses = Vec::new();
+            for r in s.running.values() {
+                r.control.terminate();
+                entries.push((r.kind, r.control.clone(), r.done.clone(), r.abort.clone()));
+                if matches!(r.kind, Kind::Aria2 | Kind::CloudPublic | Kind::Torrent) {
+                    pauses.push((r.control.clone(), r.done.clone()));
+                }
+            }
+            self.inner.events.send_replace(DownloadEvent {
+                jobs: s.jobs.clone(),
+            });
+            (entries, pauses)
+        };
+
+        // Allow each engine to flush checkpoints cleanly during termination.
+        let engine_futs: Vec<_> = self
+            .inner
+            .engines
+            .values()
+            .cloned()
+            .map(|engine| {
+                tokio::spawn(async move {
+                    engine.prepare_for_termination().await;
+                })
+            })
+            .collect();
+        let _ = tokio::time::timeout(Duration::from_millis(500), async move {
+            for handle in engine_futs {
+                let _ = handle.await;
+            }
+        })
+        .await;
+
+        // Wait briefly for termination-aware engines (such as Rclone) to wrap up cleanly.
+        let termination_waits: Vec<_> = running_entries
+            .iter()
+            .map(|(_, _, done, _)| {
+                let mut rx = done.clone();
+                tokio::spawn(async move {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            })
+            .collect();
+        let _ = tokio::time::timeout(Duration::from_millis(500), async move {
+            for handle in termination_waits {
+                let _ = handle.await;
+            }
+        })
+        .await;
+
+        // Flush unowned aria2/torrent engines that save `.aria2` control files via `paused()`.
+        let pending_pauses: Vec<_> = aria2_pauses
+            .drain(..)
+            .filter_map(|(control, done)| {
+                if *done.borrow() {
+                    None
+                } else {
+                    control.pause();
+                    let mut rx = done;
+                    Some(tokio::spawn(async move {
+                        while !*rx.borrow_and_update() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }))
+                }
+            })
+            .collect();
+        if !pending_pauses.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(400), async move {
+                for handle in pending_pauses {
+                    let _ = handle.await;
+                }
+            })
+            .await;
+        }
+
+        for (_, _, _, abort) in running_entries {
+            abort.abort();
+        }
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.sleep_held {
+            self.inner.sleep.release();
+            s.sleep_held = false;
+        }
+    }
+
     pub fn shutdown(&self) {
+        if self.inner.is_shutting_down.swap(true, Ordering::SeqCst) {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.shutting_down = true;
+            if let Some(watcher) = s.network_watcher.take() {
+                watcher.abort();
+            }
+            if s.sleep_held {
+                self.inner.sleep.release();
+                s.sleep_held = false;
+            }
+            return;
+        }
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         s.shutting_down = true;
+        if let Some(watcher) = s.network_watcher.take() {
+            watcher.abort();
+        }
+        s.pending_network_retries.clear();
         let now = self.inner.clock.now();
         for r in s.running.values() {
             r.control.cancel();
@@ -384,7 +881,7 @@ impl DownloadManager {
                 if r.transient_source_url.is_some() {
                     s.jobs[i].transient_source_url = r.transient_source_url;
                 }
-                resume_job(&mut s.jobs[i]);
+                prepare_job_for_requeue(&mut s.jobs[i]);
                 s.resumed.insert(id);
                 ids.push(id);
                 continue;
@@ -436,7 +933,7 @@ impl DownloadManager {
     }
     pub fn start_next_if_needed(&self) {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.shutting_down {
+        if s.shutting_down || self.is_shutting_down() {
             return;
         }
         loop {
@@ -480,38 +977,49 @@ impl DownloadManager {
             }
             clear_live(j);
             let job = j.clone();
+            self.update(&mut s, true);
             let control = JobControl::default();
             let (done_tx, done) = watch::channel(false);
-            s.running.insert(
-                id,
-                Running {
-                    control: control.clone(),
-                    done,
-                },
-            );
             let manager = self.clone();
-            let engine = self.inner.engines.get(&job.persisted.engine_id).cloned();
-            tokio::spawn(async move {
+            let engine_kind = job.persisted.engine_id;
+            let engine = self.inner.engines.get(&engine_kind).cloned();
+            let ctrl_for_task = control.clone();
+            let handle = tokio::spawn(async move {
                 let outcome = if let Some(engine) = engine {
                     let m = manager.clone();
                     engine
                         .execute(
                             &job,
-                            control.clone(),
+                            ctrl_for_task.clone(),
                             Arc::new(move |p| m.apply_progress(id, p)),
                         )
                         .await
                 } else {
                     DownloadExecutionOutcome::Failed("Download engine unavailable.".into())
                 };
-                manager.finish(id, control, outcome);
+                manager.finish(id, ctrl_for_task, outcome);
                 done_tx.send_replace(true);
             });
+            s.running.insert(
+                id,
+                Running {
+                    control,
+                    done,
+                    abort: handle.abort_handle(),
+                    kind: engine_kind,
+                },
+            );
         }
-        self.update(&mut s, true);
+        self.update(&mut s, false);
     }
     pub fn apply_progress(&self, id: Uuid, p: DownloadEngineProgress) {
+        if self.is_shutting_down() {
+            return;
+        }
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.shutting_down {
+            return;
+        }
         let Some(i) = s
             .jobs
             .iter()
@@ -578,9 +1086,71 @@ impl DownloadManager {
         }
         self.update(&mut s, false);
     }
+
+    fn ensure_network_watcher_locked(&self, s: &mut State) {
+        if s.shutting_down
+            || self.is_shutting_down()
+            || s.pending_network_retries.is_empty()
+            || s.network_watcher
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let manager = self.clone();
+        let join = handle.spawn(async move {
+            const BACKOFFS_SECS: [u64; 4] = [5, 10, 15, 30];
+            let mut attempt_idx = 0usize;
+            loop {
+                let secs = BACKOFFS_SECS[attempt_idx.min(BACKOFFS_SECS.len() - 1)];
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                {
+                    let mut s = manager.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.shutting_down
+                        || manager.is_shutting_down()
+                        || s.pending_network_retries.is_empty()
+                    {
+                        s.network_watcher = None;
+                        return;
+                    }
+                }
+                if probe_network_connectivity().await {
+                    manager.trigger_network_restored();
+                    let mut s = manager.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.shutting_down
+                        || manager.is_shutting_down()
+                        || s.pending_network_retries.is_empty()
+                    {
+                        s.network_watcher = None;
+                        return;
+                    }
+                }
+                attempt_idx = attempt_idx.saturating_add(1);
+            }
+        });
+        s.network_watcher = Some(join.abort_handle());
+    }
+
     fn finish(&self, id: Uuid, control: JobControl, outcome: DownloadExecutionOutcome) {
+        if self.is_shutting_down() || control.is_terminating() {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.running.remove(&id);
+            s.samples.remove(&id);
+            return;
+        }
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.shutting_down {
+            s.running.remove(&id);
+            s.samples.remove(&id);
+            return;
+        }
         let stopped_seeding = s.stopping_seeding.remove(&id);
+        let mut transient_failed_job = None;
+        let mut final_completed = false;
+        let mut user_paused_or_cancelled = false;
         if let Some(j) = s
             .jobs
             .iter_mut()
@@ -589,21 +1159,31 @@ impl DownloadManager {
             let outcome = if stopped_seeding {
                 DownloadExecutionOutcome::Completed
             } else if control.is_cancelled() {
+                user_paused_or_cancelled = true;
                 DownloadExecutionOutcome::Cancelled
             } else if control.is_paused() && !matches!(outcome, DownloadExecutionOutcome::Completed)
             {
+                user_paused_or_cancelled = true;
                 DownloadExecutionOutcome::Paused
             } else {
                 outcome
             };
             clear_live(j);
             j.persisted.error_message = None;
+            let mut failed_err = None;
             j.persisted.status = match outcome {
-                DownloadExecutionOutcome::Completed => Status::Completed,
+                DownloadExecutionOutcome::Completed => {
+                    final_completed = true;
+                    Status::Completed
+                }
                 DownloadExecutionOutcome::Paused => Status::Paused,
-                DownloadExecutionOutcome::Cancelled => Status::Cancelled,
-                DownloadExecutionOutcome::Failed(e) => {
-                    j.persisted.error_message = Some(e);
+                DownloadExecutionOutcome::Cancelled => {
+                    user_paused_or_cancelled = true;
+                    Status::Cancelled
+                }
+                DownloadExecutionOutcome::Failed(ref e) => {
+                    j.persisted.error_message = Some(e.clone());
+                    failed_err = Some(e.clone());
                     Status::Failed
                 }
             };
@@ -612,6 +1192,23 @@ impl DownloadManager {
             } else {
                 Some(self.inner.clock.now())
             };
+            if let Some(err) = failed_err {
+                transient_failed_job = Some((j.clone(), err));
+            }
+        }
+        if final_completed || user_paused_or_cancelled {
+            s.pending_network_retries.retain(|x| *x != id);
+            s.network_retry_attempts.remove(&id);
+        } else if let Some((failed_job, err_msg)) = transient_failed_job {
+            let attempts = s.network_retry_attempts.get(&id).copied().unwrap_or(0);
+            if attempts < MAX_NETWORK_RETRY_ATTEMPTS
+                && self.can_retry(&failed_job)
+                && is_transient_network_failure(failed_job.persisted.engine_id, &err_msg)
+                && !s.pending_network_retries.contains(&id)
+            {
+                s.pending_network_retries.push(id);
+                self.ensure_network_watcher_locked(&mut s);
+            }
         }
         s.running.remove(&id);
         s.samples.remove(&id);
@@ -619,19 +1216,83 @@ impl DownloadManager {
         drop(s);
         self.start_next_if_needed();
     }
+
+    pub fn trigger_network_restored(&self) -> Vec<Uuid> {
+        if self.is_shutting_down() {
+            return Vec::new();
+        }
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.shutting_down {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut s.pending_network_retries);
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let mut retried = Vec::new();
+        for id in pending {
+            let attempts = s.network_retry_attempts.get(&id).copied().unwrap_or(0);
+            if attempts >= MAX_NETWORK_RETRY_ATTEMPTS {
+                continue;
+            }
+            let Some(i) = s.jobs.iter().position(|j| j.persisted.id == id) else {
+                continue;
+            };
+            if s.jobs[i].persisted.status != Status::Failed || !self.can_retry(&s.jobs[i]) {
+                continue;
+            }
+            s.network_retry_attempts.insert(id, attempts + 1);
+            let job = &mut s.jobs[i];
+            prepare_job_for_requeue(job);
+            if job.persisted.engine_id != Kind::P2pShare {
+                job.persisted.allow_overwrite = true;
+            }
+            s.resumed.insert(id);
+            retried.push(id);
+        }
+        if !retried.is_empty() {
+            self.update(&mut s, true);
+        }
+        drop(s);
+        if !retried.is_empty() {
+            self.start_next_if_needed();
+        }
+        retried
+    }
+
     pub fn can_pause(&self, j: &DownloadJob) -> bool {
         let p = &j.persisted;
-        active(p.status)
-            && self
-                .inner
-                .engines
-                .get(&p.engine_id)
-                .is_some_and(|e| e.supports_pause(j))
-            && p.metadata
+        if !active(p.status) {
+            return false;
+        }
+        let engine_supports = self
+            .inner
+            .engines
+            .get(&p.engine_id)
+            .is_some_and(|e| e.supports_pause(j))
+            || (p.engine_id == Kind::Rclone
+                && self
+                    .inner
+                    .rclone_pause_checker
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|checker| checker(j)));
+        engine_supports
+            && !(p
+                .metadata
                 .get("browserDownload")
-                .is_none_or(|v| v != "true")
+                .is_some_and(|v| v == "true")
+                && (p
+                    .metadata
+                    .get("browserStaticDirectURL")
+                    .is_none_or(|v| v != "true")
+                    || p.metadata
+                        .get("acceptRanges")
+                        .is_some_and(|v| v == "false")))
             && !(p.engine_id == Kind::Ytdlp
                 && (p.metadata.contains_key("mediaLiveMinutes")
+                    || p.metadata.contains_key("mediaLiveDurationSeconds")
                     || matches!(
                         j.stage.as_deref(),
                         Some("merging" | "converting" | "verifying" | "finishing")
@@ -644,7 +1305,7 @@ impl DownloadManager {
     }
     pub async fn pause(&self, id: Uuid) {
         let wait = {
-            let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if !s
                 .jobs
                 .iter()
@@ -652,6 +1313,7 @@ impl DownloadManager {
             {
                 return;
             }
+            s.pending_network_retries.retain(|x| *x != id);
             s.running.get(&id).map(|r| {
                 r.control.pause();
                 r.done.clone()
@@ -661,12 +1323,13 @@ impl DownloadManager {
     }
     pub fn resume(&self, id: Uuid) {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.pending_network_retries.retain(|x| *x != id);
         if let Some(j) = s
             .jobs
             .iter_mut()
             .find(|j| j.persisted.id == id && j.persisted.status == Status::Paused)
         {
-            resume_job(j);
+            prepare_job_for_requeue(j);
             s.resumed.insert(id);
             self.update(&mut s, true);
         }
@@ -687,6 +1350,8 @@ impl DownloadManager {
     pub async fn cancel(&self, id: Uuid) {
         let (wait, queued) = {
             let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.pending_network_retries.retain(|x| *x != id);
+            s.network_retry_attempts.remove(&id);
             let Some(i) = s.jobs.iter().position(|j| j.persisted.id == id) else {
                 return;
             };
@@ -731,6 +1396,11 @@ impl DownloadManager {
     pub async fn cancel_all_immediately(&self) {
         let (queued, waits) = {
             let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.pending_network_retries.clear();
+            s.network_retry_attempts.clear();
+            if let Some(watcher) = s.network_watcher.take() {
+                watcher.abort();
+            }
             let mut queued = Vec::new();
             let now = self.inner.clock.now();
             let running_ids: HashSet<Uuid> = s.running.keys().copied().collect();
@@ -784,35 +1454,22 @@ impl DownloadManager {
     }
     pub fn retry(&self, id: Uuid) -> Option<Uuid> {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let j = s.jobs.iter().find(|j| j.persisted.id == id)?.clone();
-        if !self.can_retry(&j) {
+        let i = s.jobs.iter().position(|j| j.persisted.id == id)?;
+        if !self.can_retry(&s.jobs[i]) {
             return None;
         }
-        if j.persisted.engine_id == Kind::P2pShare
-            && matches!(j.persisted.status, Status::Failed | Status::Interrupted)
-            && self
-                .inner
-                .engines
-                .get(&Kind::P2pShare)
-                .is_some_and(|e| e.has_resumable_state(id))
-        {
-            let j = s.jobs.iter_mut().find(|j| j.persisted.id == id)?;
-            resume_job(j);
-            s.resumed.insert(id);
-            self.update(&mut s, true);
-            drop(s);
-            self.start_next_if_needed();
-            return Some(id);
+        s.pending_network_retries.retain(|x| *x != id);
+        s.network_retry_attempts.remove(&id);
+        let job = &mut s.jobs[i];
+        prepare_job_for_requeue(job);
+        if job.persisted.engine_id != Kind::P2pShare {
+            job.persisted.allow_overwrite = true;
         }
+        s.resumed.insert(id);
+        self.update(&mut s, true);
         drop(s);
-        let mut r = DownloadRequest::from(&j);
-        if r.engine_id != Kind::P2pShare {
-            r.allow_overwrite = true;
-        }
-        if r.engine_id == Kind::Torrent {
-            r.metadata.insert("torrentResume".into(), "true".into());
-        }
-        self.enqueue_internal(vec![r], false).into_iter().next()
+        self.start_next_if_needed();
+        Some(id)
     }
     pub fn can_redownload(&self, j: &DownloadJob) -> bool {
         let p = &j.persisted;
@@ -835,53 +1492,61 @@ impl DownloadManager {
         self.enqueue_internal(vec![r], false).into_iter().next()
     }
     fn remove_where(&self, pred: impl Fn(&DownloadJob) -> bool) {
-        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let removed: Vec<_> = s
-            .jobs
-            .iter()
-            .filter(|j| pred(j))
-            .map(|j| (j.persisted.engine_id, j.persisted.id))
-            .collect();
-        s.jobs.retain(|j| !pred(j));
-        for (kind, id) in removed {
-            if let Some(e) = self.inner.engines.get(&kind) {
-                e.cleanup_private_metadata(id);
+        let removed_jobs = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let removed: Vec<DownloadJob> = s.jobs.iter().filter(|j| pred(j)).cloned().collect();
+            for job in &removed {
+                let id = job.persisted.id;
+                s.pending_network_retries.retain(|x| *x != id);
+                s.network_retry_attempts.remove(&id);
+            }
+            s.jobs.retain(|j| !pred(j));
+            self.update(&mut s, true);
+            removed
+        };
+        for job in removed_jobs {
+            if let Some(e) = self.inner.engines.get(&job.persisted.engine_id) {
+                e.cleanup_private_metadata(job.persisted.id);
+                e.cleanup_removed_job(&job);
             }
         }
-        self.update(&mut s, true);
     }
     pub fn remove_job(&self, id: Uuid) {
-        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(j) = s
-            .jobs
-            .iter()
-            .find(|j| j.persisted.id == id && terminal(j.persisted.status))
-        else {
-            return;
+        let removed_jobs = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(j) = s
+                .jobs
+                .iter()
+                .find(|j| j.persisted.id == id && terminal(j.persisted.status))
+            else {
+                return;
+            };
+            let path = j.persisted.local_path.clone();
+            let added = j.persisted.added_at;
+            let prune = matches!(j.persisted.status, Status::Failed | Status::Cancelled);
+            let pred = |j: &DownloadJob| {
+                j.persisted.id == id
+                    || (prune
+                        && matches!(j.persisted.status, Status::Failed | Status::Cancelled)
+                        && j.persisted.local_path == path
+                        && j.persisted.added_at <= added)
+            };
+            let removed: Vec<DownloadJob> = s.jobs.iter().filter(|j| pred(j)).cloned().collect();
+            for job in &removed {
+                let removed_id = job.persisted.id;
+                s.pending_network_retries.retain(|x| *x != removed_id);
+                s.network_retry_attempts.remove(&removed_id);
+            }
+            s.jobs.retain(|j| !pred(j));
+            self.update(&mut s, true);
+            removed
         };
-        let path = j.persisted.local_path.clone();
-        let added = j.persisted.added_at;
-        let prune = matches!(j.persisted.status, Status::Failed | Status::Cancelled);
-        let pred = |j: &DownloadJob| {
-            j.persisted.id == id
-                || (prune
-                    && matches!(j.persisted.status, Status::Failed | Status::Cancelled)
-                    && j.persisted.local_path == path
-                    && j.persisted.added_at <= added)
-        };
-        let removed: Vec<_> = s
-            .jobs
-            .iter()
-            .filter(|j| pred(j))
-            .map(|j| (j.persisted.engine_id, j.persisted.id))
-            .collect();
-        s.jobs.retain(|j| !pred(j));
-        for (kind, id) in removed {
-            if let Some(e) = self.inner.engines.get(&kind) {
-                e.cleanup_private_metadata(id);
+        for job in removed_jobs {
+            if let Some(e) = self.inner.engines.get(&job.persisted.engine_id) {
+                e.cleanup_private_metadata(job.persisted.id);
+                e.cleanup_removed_job(&job);
             }
         }
-        self.update(&mut s, true);
     }
     pub fn clear_attention_jobs(&self) {
         self.remove_where(|j| matches!(j.persisted.status, Status::Failed | Status::Cancelled));

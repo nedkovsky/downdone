@@ -3,7 +3,8 @@ use downdone_core::downloads::engine::{
     DownloadEngine, DownloadExecutionOutcome, JobControl, ProgressSink,
 };
 use downdone_core::http::aria2_engine::Aria2DownloadEngine;
-use downdone_core::http::aria2_rpc::{build_aria2_args, Aria2RpcClient};
+use downdone_core::http::aria2_rpc::{build_aria2_args, Aria2RpcClient, Aria2Status};
+use downdone_core::http::cloud_public_engine::CloudPublicDownloadEngine;
 use downdone_core::http::policy::{
     extract_clipboard_url, is_blocked_ip, parse_content_disposition_filename, safe_local_name,
     validate_public_url, HttpError,
@@ -21,7 +22,9 @@ use downdone_core::http::safe_proxy::SafeHttpProxy;
 use downdone_core::models::download_job::{
     DownloadEngineKind, DownloadJob, PersistedDownloadJob,
 };
+use sha2::{Digest, Sha256};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -632,24 +635,25 @@ fn make_test_job(url: &str, local_path: &str, engine: DownloadEngineKind) -> Dow
 async fn public_http_engine_streams_and_resumes_with_range() {
     let payload: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
     let payload_clone = payload.clone();
+    let observed_ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed_ranges_srv = Arc::clone(&observed_ranges);
 
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut s, _)) = server.accept().await {
             let data = payload_clone.clone();
+            let ranges_log = Arc::clone(&observed_ranges_srv);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let n = s.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let range_start = req.lines().find_map(|line| {
-                    let lower = line.to_ascii_lowercase();
-                    lower
-                        .strip_prefix("range:")
-                        .and_then(|v| v.trim().strip_prefix("bytes="))
-                        .and_then(|v| v.split('-').next())
-                        .and_then(|v| v.parse::<usize>().ok())
-                });
+                let req = read_http_request(&mut s).await;
+                let range_header = header_value(&req, "range");
+                if let Some(ref rh) = range_header {
+                    ranges_log.lock().unwrap().push(rh.clone());
+                }
+                let range_start = range_header
+                    .as_deref()
+                    .and_then(|v| v.to_ascii_lowercase().strip_prefix("bytes=").map(str::to_string))
+                    .and_then(|v| v.split('-').next().and_then(|n| n.parse::<usize>().ok()));
 
                 if let Some(start) = range_start {
                     let slice = &data[start..];
@@ -675,12 +679,19 @@ async fn public_http_engine_streams_and_resumes_with_range() {
 
     let tmp = tempdir().unwrap();
     let dest = tmp.path().join("resumed.bin");
-    let part = tmp.path().join("resumed.bin.downdone.part");
-
-    // Pre-seed the first 300 bytes to verify Range resume!
-    std::fs::write(&part, &payload[..300]).unwrap();
-
+    let part = PublicHttpDownloadEngine::partial_file_path(&dest);
+    let sidecar = PublicHttpDownloadEngine::partial_sidecar_path(&part);
     let url = format!("http://{server_addr}/resumed.bin");
+    let identity = PublicHttpDownloadEngine::partial_identity(&url, "", None, None, None);
+
+    // Pre-seed the first 300 bytes + matching source identity sidecar to verify Range resume!
+    std::fs::write(&part, &payload[..300]).unwrap();
+    std::fs::write(
+        &sidecar,
+        serde_json::json!({ "identity": identity }).to_string(),
+    )
+    .unwrap();
+
     let job = make_test_job(&url, dest.to_str().unwrap(), DownloadEngineKind::PublicHttp);
 
     // Use Aria2DownloadEngine with missing aria2c to verify fallback to PublicHttpDownloadEngine!
@@ -694,7 +705,12 @@ async fn public_http_engine_streams_and_resumes_with_range() {
 
     let outcome = engine.execute(&job, JobControl::default(), sink).await;
     assert_eq!(outcome, DownloadExecutionOutcome::Completed);
-    assert!(!part.exists(), ".downdone.part should be moved into place");
+    assert_eq!(
+        observed_ranges.lock().unwrap().as_slice(),
+        &["bytes=300-".to_string()]
+    );
+    assert!(!part.exists(), ".downdone-part should be moved into place");
+    assert!(!sidecar.exists(), "sidecar should be cleaned on finalize");
     let downloaded = std::fs::read(&dest).unwrap();
     assert_eq!(downloaded, payload);
     assert!(!progress_events.lock().unwrap().is_empty());
@@ -848,8 +864,6 @@ async fn aria2_rpc_client_and_args_work_against_mock_server() {
 
 #[tokio::test]
 async fn cloud_public_engine_downloads_yandex_folder_recursively_without_persisting_tokens() {
-    use downdone_core::http::cloud_public_engine::CloudPublicDownloadEngine;
-
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = server.local_addr().unwrap();
     let base_api = format!("http://{addr}/v1/disk/public/resources");
@@ -969,4 +983,993 @@ async fn cloud_public_engine_downloads_yandex_folder_recursively_without_persist
         std::fs::read(dest_dir.join("sub").join("b.txt")).unwrap(),
         b"BBBBB"
     );
+}
+
+// ============================================================================
+// 6. Integrity, Partial Sidecar, Checksum, EOF & Aria2 Verification Tests
+// ============================================================================
+
+async fn read_http_request(s: &mut TcpStream) -> String {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 1024];
+    loop {
+        match s.read(&mut tmp).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16_384 {
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn header_value(req: &str, header_name: &str) -> Option<String> {
+    let prefix = format!("{}:", header_name.to_ascii_lowercase());
+    req.lines().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with(&prefix) {
+            Some(line[prefix.len()..].trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn make_zip_with_comment(comment: &[u8]) -> Vec<u8> {
+    let mut out = b"PK\x03\x04minimal-zip-body".to_vec();
+    let comment_len = u16::try_from(comment.len()).unwrap();
+    out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&comment_len.to_le_bytes());
+    out.extend_from_slice(comment);
+    out
+}
+
+#[tokio::test]
+async fn public_http_engine_isolates_partial_across_sources_and_missing_sidecar() {
+    let payload: Vec<u8> = (0..1024u32).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let payload_clone = payload.clone();
+    let observed_ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed_ranges_srv = Arc::clone(&observed_ranges);
+
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            let data = payload_clone.clone();
+            let ranges_log = Arc::clone(&observed_ranges_srv);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut s).await;
+                if let Some(rh) = header_value(&req, "range") {
+                    ranges_log.lock().unwrap().push(rh);
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&data).await;
+            });
+        }
+    });
+
+    let engine = PublicHttpDownloadEngine::new().with_allow_private_for_tests(true);
+    let tmp = tempdir().unwrap();
+
+    // Case A: Pre-seeded partial belongs to a different source link -> must NOT splice via Range.
+    let dest_a = tmp.path().join("crosslink.bin");
+    let part_a = PublicHttpDownloadEngine::partial_file_path(&dest_a);
+    let sidecar_a = PublicHttpDownloadEngine::partial_sidecar_path(&part_a);
+    let wrong_identity = PublicHttpDownloadEngine::partial_identity(
+        "https://example.com/other-source.bin",
+        "",
+        None,
+        None,
+        None,
+    );
+    std::fs::write(&part_a, vec![0xAAu8; 400]).unwrap();
+    std::fs::write(
+        &sidecar_a,
+        serde_json::json!({ "identity": wrong_identity }).to_string(),
+    )
+    .unwrap();
+
+    let link_b = format!("http://{addr}/link-b.bin");
+    let job_a = make_test_job(&link_b, dest_a.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    let outcome_a = engine
+        .execute(&job_a, JobControl::default(), Arc::new(|_| {}))
+        .await;
+    assert_eq!(outcome_a, DownloadExecutionOutcome::Completed);
+    assert!(
+        observed_ranges.lock().unwrap().is_empty(),
+        "cross-link partial must be wiped rather than resumed with Range"
+    );
+    assert_eq!(std::fs::read(&dest_a).unwrap(), payload);
+    assert!(!part_a.exists());
+    assert!(!sidecar_a.exists());
+
+    // Case B: Orphaned .downdone-part without .json sidecar -> must restart cleanly from byte 0.
+    let dest_b = tmp.path().join("nosidecar.bin");
+    let part_b = PublicHttpDownloadEngine::partial_file_path(&dest_b);
+    let sidecar_b = PublicHttpDownloadEngine::partial_sidecar_path(&part_b);
+    std::fs::write(&part_b, vec![0xBBu8; 300]).unwrap();
+    assert!(!sidecar_b.exists());
+
+    let job_b = make_test_job(&link_b, dest_b.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    let outcome_b = engine
+        .execute(&job_b, JobControl::default(), Arc::new(|_| {}))
+        .await;
+    assert_eq!(outcome_b, DownloadExecutionOutcome::Completed);
+    assert!(
+        observed_ranges.lock().unwrap().is_empty(),
+        "partial without sidecar must not send Range"
+    );
+    assert_eq!(std::fs::read(&dest_b).unwrap(), payload);
+    assert!(!part_b.exists());
+    assert!(!sidecar_b.exists());
+}
+
+#[tokio::test]
+async fn public_http_engine_sends_if_range_handles_200_reset_and_ignores_weak_etag() {
+    let payload: Vec<u8> = (0..1024u32).map(|i| (i % 199) as u8).collect();
+    let payload_clone = payload.clone();
+    let recorded_if_ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let recorded_clone = Arc::clone(&recorded_if_ranges);
+
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            let data = payload_clone.clone();
+            let log = Arc::clone(&recorded_clone);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut s).await;
+                let range_hdr = header_value(&req, "range");
+                let if_range_hdr = header_value(&req, "if-range");
+                log.lock().unwrap().push(if_range_hdr.clone());
+
+                let start = range_hdr
+                    .as_deref()
+                    .and_then(|v| v.to_ascii_lowercase().strip_prefix("bytes=").map(str::to_string))
+                    .and_then(|v| v.split('-').next().and_then(|n| n.parse::<usize>().ok()));
+
+                if let (Some(off), Some(ir)) = (start, if_range_hdr) {
+                    if ir == "\"fresh-v2\"" {
+                        let slice = &data[off..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"fresh-v2\"\r\nContent-Range: bytes {off}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len() - 1,
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(slice).await;
+                        return;
+                    }
+                }
+
+                // Stale If-Range triggers 200 OK full reset from byte 0.
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"fresh-v2\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&data).await;
+            });
+        }
+    });
+
+    let engine = PublicHttpDownloadEngine::new().with_allow_private_for_tests(true);
+    let url = format!("http://{addr}/validated.bin");
+    let identity = PublicHttpDownloadEngine::partial_identity(&url, "", None, None, None);
+    let tmp = tempdir().unwrap();
+
+    // 1. Stale strong ETag -> sends If-Range: "stale-v1", server replies 200 OK -> wipes garbage partial cleanly.
+    let dest1 = tmp.path().join("stale-etag.bin");
+    let part1 = PublicHttpDownloadEngine::partial_file_path(&dest1);
+    let sidecar1 = PublicHttpDownloadEngine::partial_sidecar_path(&part1);
+    std::fs::write(&part1, vec![0xEEu8; 350]).unwrap();
+    std::fs::write(
+        &sidecar1,
+        serde_json::json!({ "identity": identity, "etag": "\"stale-v1\"" }).to_string(),
+    )
+    .unwrap();
+    let job1 = make_test_job(&url, dest1.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    assert_eq!(
+        engine.execute(&job1, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(std::fs::read(&dest1).unwrap(), payload);
+
+    // 2. Matching strong ETag -> sends If-Range: "fresh-v2", server replies 206 Partial Content.
+    let dest2 = tmp.path().join("fresh-etag.bin");
+    let part2 = PublicHttpDownloadEngine::partial_file_path(&dest2);
+    let sidecar2 = PublicHttpDownloadEngine::partial_sidecar_path(&part2);
+    std::fs::write(&part2, &payload[..350]).unwrap();
+    std::fs::write(
+        &sidecar2,
+        serde_json::json!({ "identity": identity, "etag": "\"fresh-v2\"" }).to_string(),
+    )
+    .unwrap();
+    let job2 = make_test_job(&url, dest2.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    assert_eq!(
+        engine.execute(&job2, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(std::fs::read(&dest2).unwrap(), payload);
+
+    // 3. Weak ETag + Last-Modified -> must NOT send weak ETag, falls back to Last-Modified.
+    let dest3 = tmp.path().join("weak-etag.bin");
+    let part3 = PublicHttpDownloadEngine::partial_file_path(&dest3);
+    let sidecar3 = PublicHttpDownloadEngine::partial_sidecar_path(&part3);
+    let lm = "Wed, 21 Oct 2015 07:28:00 GMT";
+    std::fs::write(&part3, vec![0x11u8; 200]).unwrap();
+    std::fs::write(
+        &sidecar3,
+        serde_json::json!({
+            "identity": identity,
+            "etag": "W/\"weak-1\"",
+            "lastModified": lm
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let job3 = make_test_job(&url, dest3.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    assert_eq!(
+        engine.execute(&job3, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(std::fs::read(&dest3).unwrap(), payload);
+
+    let captured = recorded_if_ranges.lock().unwrap();
+    assert_eq!(
+        captured.as_slice(),
+        &[
+            Some("\"stale-v1\"".to_string()),
+            Some("\"fresh-v2\"".to_string()),
+            Some(lm.to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn public_http_engine_enforces_checksum_and_refuses_blind_size_only_skip() {
+    let authentic = b"authentic-verified-file-contents-1234567890".to_vec();
+    let valid_sha256 = sha256_hex(&authentic);
+    let serve_corrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serve_corrupt_srv = Arc::clone(&serve_corrupt);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let data_srv = authentic.clone();
+
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            let valid = data_srv.clone();
+            let corrupt_flag = Arc::clone(&serve_corrupt_srv);
+            let counter = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _req = read_http_request(&mut s).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = if corrupt_flag.load(Ordering::SeqCst) {
+                    vec![b'Z'; valid.len()]
+                } else {
+                    valid
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            });
+        }
+    });
+
+    let engine = PublicHttpDownloadEngine::new().with_allow_private_for_tests(true);
+    let url = format!("http://{addr}/asset.bin");
+    let tmp = tempdir().unwrap();
+    let dest = tmp.path().join("asset.bin");
+    let garbage = vec![b'X'; authentic.len()];
+
+    // 1. Existing file with matching size & !allow_overwrite -> must fail conflict, 0 HTTP hits.
+    std::fs::write(&dest, &garbage).unwrap();
+    let mut job_no_overwrite = make_test_job(&url, dest.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    job_no_overwrite.persisted.allow_overwrite = false;
+    job_no_overwrite.persisted.expected_size = Some(authentic.len() as i64);
+    job_no_overwrite
+        .persisted
+        .metadata
+        .insert("sha256".into(), valid_sha256.clone());
+    assert!(matches!(
+        engine.execute(&job_no_overwrite, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Failed(_)
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&dest).unwrap(), garbage);
+
+    // 2. Existing file with matching size & allow_overwrite = true WITHOUT checksum -> must NOT blindly skip!
+    let mut job_overwrite_no_hash = make_test_job(&url, dest.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    job_overwrite_no_hash.persisted.allow_overwrite = true;
+    job_overwrite_no_hash.persisted.expected_size = Some(authentic.len() as i64);
+    assert_eq!(
+        engine
+            .execute(&job_overwrite_no_hash, JobControl::default(), Arc::new(|_| {}))
+            .await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&dest).unwrap(), authentic);
+
+    // 3. Existing file corrupted again, same size, allow_overwrite = true WITH sha256 -> re-downloads!
+    std::fs::write(&dest, &garbage).unwrap();
+    let mut job_with_hash = make_test_job(&url, dest.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    job_with_hash.persisted.allow_overwrite = true;
+    job_with_hash.persisted.expected_size = Some(authentic.len() as i64);
+    job_with_hash
+        .persisted
+        .metadata
+        .insert("sha256".into(), valid_sha256.clone());
+    assert_eq!(
+        engine.execute(&job_with_hash, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read(&dest).unwrap(), authentic);
+
+    // 4. Existing file has valid sha256 & allow_overwrite = true -> skips cleanly with 0 extra HTTP hits!
+    assert_eq!(
+        engine.execute(&job_with_hash, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 5. partial_size == expected_size with matching sidecar:
+    //    - Corrupt partial fails SHA-256 and re-downloads cleanly.
+    //    - Valid partial finalizes directly without HTTP hits.
+    std::fs::remove_file(&dest).unwrap();
+    let part = PublicHttpDownloadEngine::partial_file_path(&dest);
+    let sidecar = PublicHttpDownloadEngine::partial_sidecar_path(&part);
+    let hash_identity = PublicHttpDownloadEngine::partial_identity(
+        &url,
+        "",
+        Some(authentic.len() as u64),
+        Some(&valid_sha256),
+        None,
+    );
+    std::fs::write(&part, &garbage).unwrap();
+    std::fs::write(
+        &sidecar,
+        serde_json::json!({ "identity": hash_identity }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.execute(&job_with_hash, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(std::fs::read(&dest).unwrap(), authentic);
+
+    std::fs::remove_file(&dest).unwrap();
+    std::fs::write(&part, &authentic).unwrap();
+    std::fs::write(
+        &sidecar,
+        serde_json::json!({ "identity": hash_identity }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.execute(&job_with_hash, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(std::fs::read(&dest).unwrap(), authentic);
+    assert!(!part.exists());
+    assert!(!sidecar.exists());
+
+    // 6. Server delivers wrong bytes for declared SHA-256 -> deletes partial & sidecar and fails!
+    std::fs::remove_file(&dest).unwrap();
+    serve_corrupt.store(true, Ordering::SeqCst);
+    let outcome = engine
+        .execute(&job_with_hash, JobControl::default(), Arc::new(|_| {}))
+        .await;
+    match outcome {
+        DownloadExecutionOutcome::Failed(msg) => assert!(msg.contains("SHA-256"), "got: {msg}"),
+        other => panic!("expected Failed on checksum mismatch, got {other:?}"),
+    }
+    assert!(!dest.exists());
+    assert!(!part.exists());
+    assert!(!sidecar.exists());
+
+    // 7. MD5-only verification: rejects corrupt bytes & accepts authentic bytes + verified skip.
+    let valid_md5 = "490b91a979c9760b5816c03e32606962".to_string();
+    let mut job_with_md5 = make_test_job(&url, dest.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    job_with_md5.persisted.allow_overwrite = true;
+    job_with_md5.persisted.expected_size = Some(authentic.len() as i64);
+    job_with_md5
+        .persisted
+        .metadata
+        .insert("md5".into(), valid_md5.clone());
+
+    let md5_fail = engine
+        .execute(&job_with_md5, JobControl::default(), Arc::new(|_| {}))
+        .await;
+    match md5_fail {
+        DownloadExecutionOutcome::Failed(msg) => assert!(msg.contains("MD5"), "got: {msg}"),
+        other => panic!("expected Failed on MD5 mismatch, got {other:?}"),
+    }
+    assert!(!dest.exists());
+    assert!(!part.exists());
+    assert!(!sidecar.exists());
+
+    serve_corrupt.store(false, Ordering::SeqCst);
+    let hits_before_md5 = hits.load(Ordering::SeqCst);
+    assert_eq!(
+        engine.execute(&job_with_md5, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_md5 + 1);
+    assert_eq!(std::fs::read(&dest).unwrap(), authentic);
+
+    // Re-running with valid MD5 on existing file skips cleanly with 0 extra HTTP hits.
+    assert_eq!(
+        engine.execute(&job_with_md5, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_md5 + 1);
+}
+
+#[tokio::test]
+async fn yandex_public_api_decodes_hashes_validates_folder_items_and_refreshes_expired_single_link() {
+    let a_bytes = b"verified-folder-item-A!".to_vec();
+    let a_sha256 = sha256_hex(&a_bytes);
+    let nohash_bytes = b"no-hash-ok".to_vec();
+    let single_bytes = b"single-yandex-file-payload-ok".to_vec();
+    let single_sha256 = sha256_hex(&single_bytes);
+
+    let a_hits = Arc::new(AtomicUsize::new(0));
+    let nohash_hits = Arc::new(AtomicUsize::new(0));
+    let cdn_single_calls = Arc::new(AtomicUsize::new(0));
+    let dl_api_calls = Arc::new(AtomicUsize::new(0));
+
+    let a_hits_srv = Arc::clone(&a_hits);
+    let nohash_hits_srv = Arc::clone(&nohash_hits);
+    let cdn_single_srv = Arc::clone(&cdn_single_calls);
+    let dl_api_srv = Arc::clone(&dl_api_calls);
+
+    let a_sha_srv = a_sha256.to_ascii_uppercase();
+    let single_sha_srv = single_sha256.to_ascii_uppercase();
+    let a_data_srv = a_bytes.clone();
+    let nohash_data_srv = nohash_bytes.clone();
+    let single_data_srv = single_bytes.clone();
+
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let base_api = format!("http://{addr}/v1/disk/public/resources");
+
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            let a_hits_c = Arc::clone(&a_hits_srv);
+            let nohash_hits_c = Arc::clone(&nohash_hits_srv);
+            let cdn_single_c = Arc::clone(&cdn_single_srv);
+            let dl_api_c = Arc::clone(&dl_api_srv);
+            let a_sha_c = a_sha_srv.clone();
+            let single_sha_c = single_sha_srv.clone();
+            let a_data = a_data_srv.clone();
+            let nohash_data = nohash_data_srv.clone();
+            let single_data = single_data_srv.clone();
+
+            tokio::spawn(async move {
+                let req = read_http_request(&mut s).await;
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (status_line, content_type, body): (&str, &str, Vec<u8>) =
+                    if target.starts_with("/v1/disk/public/resources/download") {
+                        dl_api_c.fetch_add(1, Ordering::SeqCst);
+                        let href = if target.contains("SingleHash99") {
+                            let seq = dl_api_c.load(Ordering::SeqCst);
+                            format!("http://{addr}/cdn/single?gen={seq}")
+                        } else if target.contains("nohash.bin") {
+                            format!("http://{addr}/cdn/nohash.bin")
+                        } else {
+                            format!("http://{addr}/cdn/a.bin")
+                        };
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({"href": href, "method": "GET", "templated": false})
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else if target.starts_with("/v1/disk/public/resources") {
+                        if target.contains("SingleHash99") {
+                            (
+                                "200 OK",
+                                "application/json",
+                                serde_json::json!({
+                                    "name": "single.bin",
+                                    "type": "file",
+                                    "path": "/",
+                                    "size": single_data.len(),
+                                    "sha256": format!("  {single_sha_c} "),
+                                    "md5": " 6C2F5DC65FD97920625AA4A0CA3CC190 "
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                "application/json",
+                                serde_json::json!({
+                                    "name": "HashFolder",
+                                    "type": "dir",
+                                    "path": "/",
+                                    "_embedded": {
+                                        "total": 2,
+                                        "items": [
+                                            {
+                                                "name": "a.bin",
+                                                "type": "file",
+                                                "path": "/a.bin",
+                                                "size": a_data.len(),
+                                                "sha256": format!(" {a_sha_c} "),
+                                                "md5": "42D2B52E5AE92FCBE9655BC78DEC8495"
+                                            },
+                                            {
+                                                "name": "nohash.bin",
+                                                "type": "file",
+                                                "path": "/nohash.bin",
+                                                "size": nohash_data.len()
+                                            }
+                                        ]
+                                    }
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                        }
+                    } else if target.starts_with("/cdn/a.bin") {
+                        a_hits_c.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", "application/octet-stream", a_data)
+                    } else if target.starts_with("/cdn/nohash.bin") {
+                        nohash_hits_c.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", "application/octet-stream", nohash_data)
+                    } else if target.starts_with("/cdn/single") {
+                        let n = cdn_single_c.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            ("403 Forbidden", "text/plain", b"expired".to_vec())
+                        } else {
+                            ("200 OK", "application/octet-stream", single_data)
+                        }
+                    } else {
+                        ("404 Not Found", "text/plain", b"missing".to_vec())
+                    };
+
+                let hdr = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            });
+        }
+    });
+
+    let resolver = HttpResolverClient::with_test_policy(true, Some(base_api.clone()));
+    let folder_link = resolver
+        .resolve_link("https://disk.yandex.ru/d/FolderHashes")
+        .await
+        .unwrap();
+    assert_eq!(folder_link.kind, ResolvedLinkKind::YandexPublicFolder);
+    let items = folder_link.folder_items.unwrap();
+    assert_eq!(items[0].sha256.as_deref(), Some(a_sha256.as_str()));
+    assert_eq!(
+        items[0].md5.as_deref(),
+        Some("42d2b52e5ae92fcbe9655bc78dec8495")
+    );
+    assert_eq!(items[1].sha256, None);
+
+    let single_link = resolver
+        .resolve_link("https://disk.yandex.ru/i/SingleHash99")
+        .await
+        .unwrap();
+    assert_eq!(single_link.kind, ResolvedLinkKind::YandexPublicFile);
+    assert_eq!(single_link.sha256.as_deref(), Some(single_sha256.as_str()));
+    assert_eq!(
+        single_link.md5.as_deref(),
+        Some("6c2f5dc65fd97920625aa4a0ca3cc190")
+    );
+
+    let public_http = PublicHttpDownloadEngine::new()
+        .with_allow_private_for_tests(true)
+        .with_yandex_api_base_url(base_api);
+    let aria2 = Aria2DownloadEngine::new(Arc::new(|| None))
+        .with_allow_private_for_tests(true)
+        .with_fallback_engine(public_http.clone());
+    let cloud_engine = CloudPublicDownloadEngine::with_components(resolver, aria2, public_http.clone());
+
+    let tmp = tempdir().unwrap();
+    let folder_dest = tmp.path().join("HashFolder");
+    std::fs::create_dir_all(&folder_dest).unwrap();
+    // Same length garbage for a.bin must NOT be skipped; valid nohash.bin skips with allow_overwrite = true.
+    std::fs::write(folder_dest.join("a.bin"), vec![b'B'; a_bytes.len()]).unwrap();
+    std::fs::write(folder_dest.join("nohash.bin"), &nohash_bytes).unwrap();
+
+    let mut folder_job = make_test_job(
+        "https://disk.yandex.ru/d/FolderHashes",
+        folder_dest.to_str().unwrap(),
+        DownloadEngineKind::CloudPublic,
+    );
+    folder_job.persisted.allow_overwrite = true;
+    assert_eq!(
+        cloud_engine
+            .execute(&folder_job, JobControl::default(), Arc::new(|_| {}))
+            .await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(nohash_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(folder_dest.join("a.bin")).unwrap(), a_bytes);
+
+    // Single Yandex file via DownloadJob::new_cloud_public (note new_cloud_public populates
+    // public_key + transient_source_url with share URL; PublicHttpDownloadEngine resolves API fresh
+    // and refreshes after first 403 expired CDN response while verifying SHA-256).
+    let single_dest = tmp.path().join("single.bin");
+    let single_job = DownloadJob::new_cloud_public(
+        "yandex-disk",
+        "Yandex Disk",
+        "https://disk.yandex.ru/i/SingleHash99",
+        "single.bin",
+        single_dest.to_str().unwrap(),
+        None,
+    );
+    assert_eq!(
+        public_http
+            .execute(&single_job, JobControl::default(), Arc::new(|_| {}))
+            .await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(std::fs::read(&single_dest).unwrap(), single_bytes);
+    assert!(cdn_single_calls.load(Ordering::SeqCst) >= 2);
+    assert!(dl_api_calls.load(Ordering::SeqCst) >= 3);
+
+    // Also verify CloudPublicDownloadEngine -> Aria2 fallback -> PublicHttpDownloadEngine on single Yandex link.
+    let single_dest2 = tmp.path().join("single-via-cloud.bin");
+    let single_job2 = make_test_job(
+        "https://disk.yandex.ru/i/SingleHash99",
+        single_dest2.to_str().unwrap(),
+        DownloadEngineKind::CloudPublic,
+    );
+    assert_eq!(
+        cloud_engine
+            .execute(&single_job2, JobControl::default(), Arc::new(|_| {}))
+            .await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(std::fs::read(&single_dest2).unwrap(), single_bytes);
+}
+
+#[tokio::test]
+async fn public_http_engine_rejects_premature_eof_bad_content_range_416_and_empty_unknown_size() {
+    let payload: Vec<u8> = (0..2048u32).map(|i| (i % 241) as u8).collect();
+    let trunc_attempt = Arc::new(AtomicUsize::new(0));
+    let trunc_attempt_srv = Arc::clone(&trunc_attempt);
+    let payload_srv = payload.clone();
+
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            let trunc_c = Arc::clone(&trunc_attempt_srv);
+            let data = payload_srv.clone();
+            tokio::spawn(async move {
+                let req = read_http_request(&mut s).await;
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let range_start = header_value(&req, "range")
+                    .and_then(|v| v.to_ascii_lowercase().strip_prefix("bytes=").map(str::to_string))
+                    .and_then(|v| v.split('-').next().and_then(|n| n.parse::<usize>().ok()));
+
+                if target == "/trunc-then-recover" {
+                    let n = trunc_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Advertise 2048 bytes, cut off stream at 700 bytes.
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(&data[..700]).await;
+                    } else {
+                        let start = range_start.unwrap_or(0);
+                        let slice = &data[start..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len() - 1,
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(slice).await;
+                    }
+                } else if target == "/bad-content-range" {
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-999/1000\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&data[..1000]).await;
+                } else if target == "/gone-416" {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else if target == "/chunked-empty" {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")
+                        .await;
+                } else if target == "/explicit-empty" {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let engine = PublicHttpDownloadEngine::new().with_allow_private_for_tests(true);
+    let tmp = tempdir().unwrap();
+
+    // 1. Premature EOF caught at Content-Length mismatch -> retries & resumes to completion.
+    let dest_trunc = tmp.path().join("trunc.bin");
+    let mut job_trunc = make_test_job(
+        &format!("http://{addr}/trunc-then-recover"),
+        dest_trunc.to_str().unwrap(),
+        DownloadEngineKind::PublicHttp,
+    );
+    job_trunc.persisted.expected_size = Some(payload.len() as i64);
+    assert_eq!(
+        engine.execute(&job_trunc, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(std::fs::read(&dest_trunc).unwrap(), payload);
+    assert!(trunc_attempt.load(Ordering::SeqCst) >= 2);
+
+    // 2. Bad Content-Range start offset -> fails cleanly rather than corrupting partial.
+    let dest_cr = tmp.path().join("badcr.bin");
+    let part_cr = PublicHttpDownloadEngine::partial_file_path(&dest_cr);
+    let sidecar_cr = PublicHttpDownloadEngine::partial_sidecar_path(&part_cr);
+    let url_cr = format!("http://{addr}/bad-content-range");
+    let id_cr = PublicHttpDownloadEngine::partial_identity(&url_cr, "", None, None, None);
+    std::fs::write(&part_cr, vec![1u8; 500]).unwrap();
+    std::fs::write(&sidecar_cr, serde_json::json!({ "identity": id_cr }).to_string()).unwrap();
+    let job_cr = make_test_job(&url_cr, dest_cr.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    assert!(matches!(
+        engine.execute(&job_cr, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Failed(_)
+    ));
+    assert!(!dest_cr.exists());
+
+    // 3. 416 removes both partial and sidecar on failure.
+    let dest_416 = tmp.path().join("416.bin");
+    let part_416 = PublicHttpDownloadEngine::partial_file_path(&dest_416);
+    let sidecar_416 = PublicHttpDownloadEngine::partial_sidecar_path(&part_416);
+    let url_416 = format!("http://{addr}/gone-416");
+    let id_416 = PublicHttpDownloadEngine::partial_identity(&url_416, "", Some(1024), None, None);
+    std::fs::write(&part_416, vec![1u8; 300]).unwrap();
+    std::fs::write(&sidecar_416, serde_json::json!({ "identity": id_416 }).to_string()).unwrap();
+    let mut job_416 = make_test_job(&url_416, dest_416.to_str().unwrap(), DownloadEngineKind::PublicHttp);
+    job_416.persisted.expected_size = Some(1024);
+    assert!(matches!(
+        engine.execute(&job_416, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Failed(_)
+    ));
+    assert!(!part_416.exists());
+    assert!(!sidecar_416.exists());
+
+    // 4. Unknown-size 0-byte chunked body without Content-Length: 0 fails & cleans sidecar.
+    let dest_empty = tmp.path().join("chunked-empty.bin");
+    let part_empty = PublicHttpDownloadEngine::partial_file_path(&dest_empty);
+    let sidecar_empty = PublicHttpDownloadEngine::partial_sidecar_path(&part_empty);
+    let job_empty = make_test_job(
+        &format!("http://{addr}/chunked-empty"),
+        dest_empty.to_str().unwrap(),
+        DownloadEngineKind::PublicHttp,
+    );
+    assert!(matches!(
+        engine.execute(&job_empty, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Failed(_)
+    ));
+    assert!(!part_empty.exists());
+    assert!(!sidecar_empty.exists());
+    assert!(!dest_empty.exists());
+
+    // 5. Explicit Content-Length: 0 completes cleanly with empty file.
+    let dest_zero = tmp.path().join("explicit-empty.bin");
+    let job_zero = make_test_job(
+        &format!("http://{addr}/explicit-empty"),
+        dest_zero.to_str().unwrap(),
+        DownloadEngineKind::PublicHttp,
+    );
+    assert_eq!(
+        engine.execute(&job_zero, JobControl::default(), Arc::new(|_| {})).await,
+        DownloadExecutionOutcome::Completed
+    );
+    assert_eq!(std::fs::read(&dest_zero).unwrap(), b"");
+}
+
+#[tokio::test]
+async fn aria2_engine_cleans_orphaned_state_enforces_range_loss_and_verifies_zip_eocd() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Orphaned `.aria2` control file + sidecar when `dest` is missing -> both removed cleanly.
+    let dest_orphan = tmp.path().join("orphan.bin");
+    let ctrl_orphan = Aria2DownloadEngine::control_file_path(&dest_orphan);
+    let sidecar_orphan = Aria2DownloadEngine::http_sidecar_path(&dest_orphan);
+    std::fs::write(&ctrl_orphan, b"stale-control-state").unwrap();
+    std::fs::write(&sidecar_orphan, b"{\"identity\":\"old\"}").unwrap();
+
+    let job_orphan = make_test_job(
+        "https://example.com/orphan.bin",
+        dest_orphan.to_str().unwrap(),
+        DownloadEngineKind::Aria2,
+    );
+    Aria2DownloadEngine::prepare_destination_for_job(&job_orphan, true)
+        .await
+        .unwrap();
+    assert!(!ctrl_orphan.exists(), "orphaned .aria2 must be deleted");
+    assert!(sidecar_orphan.is_file(), "fresh sidecar must be created");
+
+    // 2. Existing dest + `.aria2` from a DIFFERENT source -> refuses to mix downloads.
+    let dest_mix = tmp.path().join("mix.bin");
+    let ctrl_mix = Aria2DownloadEngine::control_file_path(&dest_mix);
+    let sidecar_mix = Aria2DownloadEngine::http_sidecar_path(&dest_mix);
+    std::fs::write(&dest_mix, b"partial-from-other-link").unwrap();
+    std::fs::write(&ctrl_mix, b"ctrl").unwrap();
+    std::fs::write(&sidecar_mix, b"{\"identity\":\"other\"}").unwrap();
+    let job_mix = make_test_job(
+        "https://example.com/mix.bin",
+        dest_mix.to_str().unwrap(),
+        DownloadEngineKind::Aria2,
+    );
+    assert!(Aria2DownloadEngine::prepare_destination_for_job(&job_mix, true)
+        .await
+        .is_err());
+    assert!(dest_mix.is_file());
+    assert!(ctrl_mix.is_file());
+
+    // 3. Matching state + !accepts_ranges: keeps files if !allow_overwrite; cleans for restart if allow_overwrite.
+    let dest_nr = tmp.path().join("nonresumable.bin");
+    let ctrl_nr = Aria2DownloadEngine::control_file_path(&dest_nr);
+    let sidecar_nr = Aria2DownloadEngine::http_sidecar_path(&dest_nr);
+    let mut job_nr = make_test_job(
+        "https://example.com/nonresumable.bin",
+        dest_nr.to_str().unwrap(),
+        DownloadEngineKind::Aria2,
+    );
+    let id_nr = Aria2DownloadEngine::partial_identity_for_job(&job_nr);
+    std::fs::write(&dest_nr, b"partial-bytes").unwrap();
+    std::fs::write(&ctrl_nr, b"ctrl").unwrap();
+    std::fs::write(&sidecar_nr, serde_json::json!({ "identity": id_nr }).to_string()).unwrap();
+
+    job_nr.persisted.allow_overwrite = false;
+    assert!(Aria2DownloadEngine::prepare_destination_for_job(&job_nr, false)
+        .await
+        .is_err());
+    assert!(dest_nr.is_file());
+    assert!(ctrl_nr.is_file());
+
+    job_nr.persisted.allow_overwrite = true;
+    Aria2DownloadEngine::prepare_destination_for_job(&job_nr, false)
+        .await
+        .unwrap();
+    assert!(!dest_nr.exists(), "overwrite restart must remove partial dest");
+    assert!(!ctrl_nr.exists(), "overwrite restart must remove .aria2");
+
+    // 4. verify_download_result: complete status, absent .aria2, unknown-size non-empty & ZIP EOCD.
+    let valid_zip = make_zip_with_comment(b"ok-comment");
+    let zip_path = tmp.path().join("archive.zip");
+    std::fs::write(&zip_path, &valid_zip).unwrap();
+    assert!(Aria2DownloadEngine::has_valid_zip_eocd(&zip_path, valid_zip.len() as u64).await);
+
+    let complete_status = Aria2Status {
+        gid: "g1".into(),
+        status: "complete".into(),
+        total_length: None,
+        completed_length: valid_zip.len() as u64,
+        download_speed: None,
+        connections: None,
+        error_code: None,
+        error_message: None,
+    };
+    let zip_job = make_test_job(
+        "https://example.com/archive.zip",
+        zip_path.to_str().unwrap(),
+        DownloadEngineKind::Aria2,
+    );
+    Aria2DownloadEngine::verify_download_result(&zip_job, None, Some(&complete_status), true)
+        .await
+        .unwrap();
+
+    // Must reject if status is not "complete"
+    let active_status = Aria2Status {
+        status: "active".into(),
+        ..complete_status.clone()
+    };
+    assert!(Aria2DownloadEngine::verify_download_result(&zip_job, None, Some(&active_status), true)
+        .await
+        .is_err());
+
+    // Must reject if `.aria2` still survives on disk
+    let zip_ctrl = Aria2DownloadEngine::control_file_path(&zip_path);
+    std::fs::write(&zip_ctrl, b"leftover").unwrap();
+    assert!(Aria2DownloadEngine::verify_download_result(&zip_job, None, Some(&complete_status), true)
+        .await
+        .is_err());
+    std::fs::remove_file(&zip_ctrl).unwrap();
+
+    // Truncated unknown-size ZIP (missing tail of comment / EOCD) MUST be rejected!
+    let truncated = &valid_zip[..valid_zip.len() - 5];
+    std::fs::write(&zip_path, truncated).unwrap();
+    assert!(!Aria2DownloadEngine::has_valid_zip_eocd(&zip_path, truncated.len() as u64).await);
+    assert!(Aria2DownloadEngine::verify_download_result(&zip_job, None, Some(&complete_status), true)
+        .await
+        .is_err());
+
+    // Same truncated check when extension isn't .zip but metadata["folderZip"] == "true"
+    let folder_zip_path = tmp.path().join("DropboxFolder");
+    std::fs::write(&folder_zip_path, truncated).unwrap();
+    let mut folder_zip_job = make_test_job(
+        "https://www.dropbox.com/scl/fo/abc/fol",
+        folder_zip_path.to_str().unwrap(),
+        DownloadEngineKind::CloudPublic,
+    );
+    folder_zip_job
+        .persisted
+        .metadata
+        .insert("folderZip".into(), "true".into());
+    assert!(Aria2DownloadEngine::verify_download_result(
+        &folder_zip_job,
+        None,
+        Some(&complete_status),
+        true
+    )
+    .await
+    .is_err());
+
+    // Empty unknown-size file is rejected
+    let empty_path = tmp.path().join("empty.bin");
+    std::fs::write(&empty_path, b"").unwrap();
+    let empty_job = make_test_job(
+        "https://example.com/empty.bin",
+        empty_path.to_str().unwrap(),
+        DownloadEngineKind::Aria2,
+    );
+    assert!(Aria2DownloadEngine::verify_download_result(
+        &empty_job,
+        None,
+        Some(&Aria2Status {
+            completed_length: 0,
+            ..complete_status
+        }),
+        true
+    )
+    .await
+    .is_err());
 }

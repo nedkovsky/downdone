@@ -290,4 +290,16 @@ export const id: TranslationDict = {
   closeBehaviorAsk: 'Tanyakan setiap kali',
   closeBehaviorMinimize: 'Perkecil ke baki sistem',
   closeBehaviorQuit: 'Keluar',
+  // Quick Notes
+  quickNotes: 'Catatan Cepat',
+  quickNotesPlaceholder: 'Tulis catatan untuk perangkat di jaringan ini…',
+  postNote: 'Pasang',
+  quickNotesLimitReached: 'Batas catatan tercapai. Hapus satu catatan untuk memasang yang baru.',
+  quickNotesEmpty: 'Belum ada catatan bersama.',
+  quickNotesNoDevicesHint: 'Hubungkan perangkat lain ke jaringan yang sama agar catatan tersedia di perangkat tersebut.',
+  copy: 'Salin',
+  deleteNote: 'Hapus catatan',
+  justNow: 'Baru saja',
+  showMore: 'Tampilkan lebih banyak',
+  showLess: 'Tampilkan lebih sedikit',
 };

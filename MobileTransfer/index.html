@@ -49,6 +49,23 @@
       <p id="upload-result" class="upload-result" role="status"></p>
     </section>
 
+    <section class="card" aria-labelledby="notes-heading">
+      <div class="notes-heading">
+        <h2 id="notes-heading" data-text="notesHeading">Quick Notes</h2>
+        <span id="notes-count" class="notes-badge">0 / 5</span>
+      </div>
+      <div class="notes-composer">
+        <textarea id="note-input" rows="5" maxlength="5000" disabled data-placeholder="notePlaceholder" placeholder="Write a note for devices on this network…"></textarea>
+        <div class="notes-composer-footer">
+          <span id="note-chars" class="note-chars">0 / 5000</span>
+          <button id="note-post" class="button" type="button" disabled data-text="postNote">Post</button>
+        </div>
+      </div>
+      <p id="notes-status" class="upload-result" role="status"></p>
+      <p id="empty-notes" role="status" data-text="noNotes">No shared notes yet.</p>
+      <ul id="notes" class="notes-list" aria-labelledby="notes-heading"></ul>
+    </section>
+
     <noscript>
       <p>Enable JavaScript to connect to your computer.</p>
     </noscript>

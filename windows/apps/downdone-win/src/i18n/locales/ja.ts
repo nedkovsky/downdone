@@ -290,4 +290,16 @@ export const ja: TranslationDict = {
   closeBehaviorAsk: '毎回確認する',
   closeBehaviorMinimize: 'トレイに最小化',
   closeBehaviorQuit: '終了',
+  // Quick Notes
+  quickNotes: 'クイックメモ',
+  quickNotesPlaceholder: 'このネットワーク上のデバイス向けにメモを入力…',
+  postNote: '投稿',
+  quickNotesLimitReached: 'メモの上限に達しました。新しく投稿するには1件削除してください。',
+  quickNotesEmpty: '共有メモはまだありません。',
+  quickNotesNoDevicesHint: '別のデバイスを同じネットワークに接続すると、そのデバイスでもメモを利用できます。',
+  copy: 'コピー',
+  deleteNote: 'メモを削除',
+  justNow: 'たった今',
+  showMore: 'もっと見る',
+  showLess: '折りたたむ',
 };

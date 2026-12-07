@@ -83,5 +83,6 @@ pub use manifest::{
 };
 pub use resume::{
     compute_tail_hash, verify_sender_tail_hash, P2pResumeCheckpoint, P2pResumeStore,
-    P2P_RESUME_WINDOW_SECS, P2P_TAIL_HASH_LEN,
+    P2P_CHECKPOINT_INTERVAL_BYTES, P2P_CHECKPOINT_INTERVAL_SECS, P2P_RESUME_WINDOW_SECS,
+    P2P_TAIL_HASH_LEN,
 };

@@ -11,6 +11,8 @@ pub struct Peer {
     pub id: String,
     pub name: String,
     pub os: String,
+    pub supports_notes: bool,
+    pub notes_revision: Option<String>,
 }
 pub fn validate_txt(txt: &HashMap<String, String>, local_id: &str) -> Option<Peer> {
     let id = txt.get("id")?;
@@ -41,10 +43,17 @@ pub fn validate_txt(txt: &HashMap<String, String>, local_id: &str) -> Option<Pee
     {
         return None;
     }
+    let supports_notes = txt.get("notes").is_some_and(|v| v == "1");
+    let notes_revision = txt
+        .get("nv")
+        .filter(|v| (1..=32).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .cloned();
     Some(Peer {
         id: id.clone(),
         name: name.to_owned(),
         os: os.clone(),
+        supports_notes,
+        notes_revision,
     })
 }
 pub fn interface_priority(name: &str) -> u8 {

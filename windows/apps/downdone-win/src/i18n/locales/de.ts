@@ -290,4 +290,16 @@ export const de: TranslationDict = {
   closeBehaviorAsk: 'Jedes Mal fragen',
   closeBehaviorMinimize: 'In den Infobereich minimieren',
   closeBehaviorQuit: 'Beenden',
+  // Quick Notes
+  quickNotes: 'Kurznotizen',
+  quickNotesPlaceholder: 'Notiz für Geräte in diesem Netzwerk schreiben…',
+  postNote: 'Einstellen',
+  quickNotesLimitReached: 'Notizlimit erreicht. Löschen Sie eine Notiz, um eine neue einzustellen.',
+  quickNotesEmpty: 'Noch keine geteilten Notizen.',
+  quickNotesNoDevicesHint: 'Verbinden Sie ein weiteres Gerät mit demselben Netzwerk, damit die Notizen dort verfügbar sind.',
+  copy: 'Kopieren',
+  deleteNote: 'Notiz löschen',
+  justNow: 'Gerade eben',
+  showMore: 'Mehr anzeigen',
+  showLess: 'Weniger anzeigen',
 };

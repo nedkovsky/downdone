@@ -288,6 +288,18 @@ export const en = {
   closeBehaviorAsk: 'Ask every time',
   closeBehaviorMinimize: 'Minimize to tray',
   closeBehaviorQuit: 'Quit',
+  // Quick Notes
+  quickNotes: 'Quick Notes',
+  quickNotesPlaceholder: 'Write a note for devices on this network…',
+  postNote: 'Post',
+  quickNotesLimitReached: 'Note limit reached. Delete a note to post another.',
+  quickNotesEmpty: 'No shared notes yet.',
+  quickNotesNoDevicesHint: 'Connect another device to the same network to make notes available on it.',
+  copy: 'Copy',
+  deleteNote: 'Delete note',
+  justNow: 'Just now',
+  showMore: 'Show more',
+  showLess: 'Show less',
 } as const;
 
 export type TranslationKey = keyof typeof en;

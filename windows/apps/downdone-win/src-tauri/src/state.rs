@@ -18,8 +18,9 @@ use downdone_core::{
     },
     dependencies::{DependencyManager, HostArch, UserPathStore},
     downloads::{
-        DownloadEngine, DownloadExecutionOutcome, DownloadManager, DownloadManagerConfig,
-        JobControl, ProgressSink, RcloneDownloadEngine,
+        cleanup_rclone_job_partials, is_resumable_rclone_job,
+        prepare_rclone_session_for_termination, DownloadEngine, DownloadExecutionOutcome,
+        DownloadManager, DownloadManagerConfig, JobControl, ProgressSink, RcloneDownloadEngine,
     },
     http::{
         Aria2DownloadEngine, Aria2PathResolver, CloudPublicDownloadEngine,
@@ -268,6 +269,23 @@ impl DownloadEngine for DynamicRcloneDownloadEngine {
     fn kind(&self) -> DownloadEngineKind {
         DownloadEngineKind::Rclone
     }
+
+    fn supports_pause(&self, job: &DownloadJob) -> bool {
+        is_resumable_rclone_job(job, self.dependencies.sync_candidate_path("aria2").is_some())
+    }
+
+    async fn prepare_for_termination(&self) {
+        prepare_rclone_session_for_termination(&self.session).await;
+    }
+
+    async fn cancel_queued(&self, job: &DownloadJob) {
+        cleanup_rclone_job_partials(&self.session, job);
+    }
+
+    fn cleanup_removed_job(&self, job: &DownloadJob) {
+        cleanup_rclone_job_partials(&self.session, job);
+    }
+
     async fn execute(
         &self,
         job: &DownloadJob,
@@ -372,6 +390,41 @@ impl DownloadEngine for DynamicYtdlpDownloadEngine {
         let _ = std::fs::remove_dir_all(self.job_work_dir(job_id));
     }
 
+    fn cleanup_removed_job(&self, job: &DownloadJob) {
+        if matches!(job.persisted.status, DownloadStatus::Completed) {
+            return;
+        }
+        if self
+            .active_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&job.persisted.id)
+        {
+            return;
+        }
+        let work_root = self.app_support_dir.join("MediaWork");
+        let mut dir_names = vec![job.persisted.id.to_string()];
+        if let Some(tid) = job
+            .persisted
+            .metadata
+            .get("mediaTransferID")
+            .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        {
+            let tid_str = tid.to_string();
+            if !dir_names.contains(&tid_str) {
+                dir_names.push(tid_str);
+            }
+        }
+        for name in dir_names {
+            let candidate = work_root.join(&name);
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    let _ = std::fs::remove_dir_all(&candidate);
+                }
+            }
+        }
+    }
+
     async fn execute(
         &self,
         job: &DownloadJob,
@@ -472,6 +525,19 @@ impl DownloadEngine for DynamicTorrentDownloadEngine {
         let engine = self.active_engines.lock().await.get(&job_id).cloned();
         if let Some(engine) = engine {
             engine.stop_seeding(job_id).await;
+        }
+    }
+
+    async fn prepare_for_termination(&self) {
+        let engines: Vec<Arc<TorrentDownloadEngine>> = self
+            .active_engines
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for engine in engines {
+            engine.prepare_for_termination().await;
         }
     }
 

@@ -36,17 +36,45 @@ struct ShareView: View {
     }
 
     var body: some View {
-        ScrollViewReader { scroll in
-            ScrollView {
-                shareContent
-            }
-            .background(colorScheme == .dark ? Color(white: 0.105) : palette.canvas)
-            .onChange(of: lanShareTransfers.map(\.id)) { previous, current in
-                guard let firstNewTransfer = current.first(where: { !previous.contains($0) }) else { return }
-                scroll.scrollTo(firstNewTransfer, anchor: .top)
-            }
-            .onChange(of: lanShareManager.mobile.qrURL, initial: true) { _, url in
-                if url != nil { scroll.scrollTo("phone-pairing", anchor: .top) }
+        GeometryReader { geo in
+            let isSplitLayout = !isCompact && geo.size.width >= 720
+            let outerPadding: CGFloat = isCompact ? 16 : 24
+            let columnSpacing: CGFloat = 16
+            let availableWidth = max(320, min(geo.size.width - outerPadding * 2, 1440))
+            let notesWidth = max(248, floor((availableWidth - columnSpacing) / 3))
+            let mainWidth = max(320, availableWidth - columnSpacing - notesWidth)
+            let minNotesHeight = max(400, geo.size.height - outerPadding * 2)
+
+            ScrollViewReader { scroll in
+                ScrollView {
+                    Group {
+                        if isSplitLayout {
+                            HStack(alignment: .top, spacing: columnSpacing) {
+                                shareMainColumn
+                                    .frame(width: mainWidth, alignment: .leading)
+                                LANQuickNotesCard(minCardHeight: minNotesHeight)
+                                    .frame(width: notesWidth, alignment: .leading)
+                            }
+                            .frame(width: availableWidth, alignment: .leading)
+                        } else {
+                            VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
+                                shareMainColumn
+                                LANQuickNotesCard(minCardHeight: nil)
+                            }
+                            .frame(maxWidth: 900, alignment: .leading)
+                        }
+                    }
+                    .padding(outerPadding)
+                    .frame(maxWidth: .infinity)
+                }
+                .background(colorScheme == .dark ? Color(white: 0.105) : palette.canvas)
+                .onChange(of: lanShareTransfers.map(\.id)) { previous, current in
+                    guard let firstNewTransfer = current.first(where: { !previous.contains($0) }) else { return }
+                    scroll.scrollTo(firstNewTransfer, anchor: .top)
+                }
+                .onChange(of: lanShareManager.mobile.qrURL, initial: true) { _, url in
+                    if url != nil { scroll.scrollTo("phone-pairing", anchor: .top) }
+                }
             }
         }
         .navigationTitle(L10n.t("Share"))
@@ -57,7 +85,7 @@ struct ShareView: View {
         }
     }
 
-    private var shareContent: some View {
+    private var shareMainColumn: some View {
         VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
             dropZoneCard
 
@@ -95,9 +123,7 @@ struct ShareView: View {
 
             shareFooter
         }
-        .frame(maxWidth: 900, alignment: .leading)
-        .padding(isCompact ? 16 : 24)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var activeError: String? {
@@ -1319,5 +1345,264 @@ struct TrayPhoneShareView: View {
             Button(L10n.t("Connect phone (QR)")) { lanShareManager.startMobileSharing(fromTray: true) }
                 .buttonStyle(.borderedProminent)
         }
+    }
+}
+
+private struct LANQuickNotesCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var locale
+    @EnvironmentObject private var lanShareManager: LANShareManager
+
+    let minCardHeight: CGFloat?
+
+    @State private var draft = ""
+    @State private var noteError: String?
+    @State private var copiedNoteID: String?
+    @State private var expandedNoteIDs: Set<String> = []
+
+    private var palette: BentoPalette { BentoPalette(colorScheme: colorScheme) }
+    private var notesCount: Int { lanShareManager.notes.count }
+    private var isLimitReached: Bool { notesCount >= LANNotesPolicy.maxNotes }
+    private var scalarCount: Int { draft.unicodeScalars.count }
+    private var canPost: Bool {
+        !isLimitReached
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && scalarCount <= LANNotesPolicy.maxCharacters
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "note.text")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(L10n.t("Quick Notes"))
+                    .font(.headline)
+                Spacer(minLength: 6)
+                Text("\(notesCount) / \(LANNotesPolicy.maxNotes)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isLimitReached ? .orange : .secondary)
+                    .monospacedDigit()
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(palette.soft, in: Capsule())
+            }
+
+            composerSection
+
+            if let noteError {
+                Label(noteError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                if lanShareManager.notes.isEmpty {
+                    Text(L10n.t("No shared notes yet."))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(lanShareManager.notes) { note in
+                            noteRow(note, now: context.date)
+                        }
+                    }
+                }
+            }
+
+            if minCardHeight != nil {
+                Spacer(minLength: 8)
+            }
+
+            if !lanShareManager.hasConnectedLANDevices {
+                Divider()
+                    .overlay(palette.line)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "wifi")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    Text(L10n.t("Connect another device to the same network to make notes available on it."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: minCardHeight, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(colorScheme == .dark ? Color(white: 0.135) : palette.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.line)
+        )
+    }
+
+    private var composerSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .topLeading) {
+                if draft.isEmpty {
+                    Text(L10n.t("Write a note for devices on this network…"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary.opacity(0.75))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .allowsHitTesting(false)
+                }
+                TextEditor(text: $draft)
+                    .font(.callout)
+                    .scrollContentBackground(.hidden)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 4)
+                    .frame(height: 96)
+                    .disabled(isLimitReached)
+                    .opacity(isLimitReached ? 0.55 : 1)
+                    .onChange(of: draft) { _, newValue in
+                        if newValue.unicodeScalars.count > LANNotesPolicy.maxCharacters {
+                            draft = String(newValue.unicodeScalars.prefix(LANNotesPolicy.maxCharacters))
+                        }
+                        if noteError != nil { noteError = nil }
+                    }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(colorScheme == .dark ? Color(white: 0.105) : palette.soft.opacity(0.65))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(palette.line)
+            )
+
+            HStack(spacing: 8) {
+                if isLimitReached {
+                    Text(L10n.t("Note limit reached. Delete a note to post another."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("\(scalarCount) / \(LANNotesPolicy.maxCharacters)")
+                        .font(.caption)
+                        .foregroundStyle(scalarCount >= LANNotesPolicy.maxCharacters - 200 ? .orange : .secondary)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 6)
+                Button(L10n.t("Post"), action: postNote)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canPost)
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+        }
+    }
+
+    private func noteRow(_ note: LANNote, now: Date) -> some View {
+        let isExpanded = expandedNoteIDs.contains(note.id)
+        let isLong = note.text.count > 220 || note.text.filter({ $0 == "\n" }).count >= 5
+        let isCopied = copiedNoteID == note.id
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(note.text)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .lineLimit(isExpanded ? nil : 5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    Button(isCopied ? L10n.t("Copied") : L10n.t("Copy")) {
+                        copyNote(note)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isCopied ? palette.green : .secondary)
+
+                    Button {
+                        expandedNoteIDs.remove(note.id)
+                        lanShareManager.deleteNote(id: note.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("Delete note"))
+                    .accessibilityLabel(L10n.t("Delete note"))
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("\(note.authorName) · \(relativeTimeString(for: note.createdAtMs, now: now))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if isLong {
+                    Button(isExpanded ? L10n.t("Show less") : L10n.t("Show more")) {
+                        if isExpanded {
+                            expandedNoteIDs.remove(note.id)
+                        } else {
+                            expandedNoteIDs.insert(note.id)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                }
+            }
+        }
+        .padding(11)
+        .background(palette.soft.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(palette.line.opacity(0.6))
+        )
+    }
+
+    private func postNote() {
+        guard canPost else { return }
+        do {
+            try lanShareManager.addNote(draft)
+            draft = ""
+            noteError = nil
+        } catch {
+            noteError = error.localizedDescription
+        }
+    }
+
+    private func copyNote(_ note: LANNote) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(note.text, forType: .string)
+        copiedNoteID = note.id
+        let id = note.id
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if copiedNoteID == id {
+                copiedNoteID = nil
+            }
+        }
+    }
+
+    private func relativeTimeString(for createdAtMs: Int64, now: Date) -> String {
+        let created = Date(timeIntervalSince1970: TimeInterval(createdAtMs) / 1000.0)
+        let elapsed = max(0, now.timeIntervalSince(created))
+        if elapsed < 45 {
+            return L10n.t("Just now")
+        }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = locale
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: created, relativeTo: now)
     }
 }

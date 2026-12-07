@@ -1,7 +1,7 @@
 //! 6-hour P2P resume checkpoint store and tail-hash verification for DownDone-P2P-v1.
 
 use super::{
-    manifest::{constant_time_eq, hex_lower, open_regular_nofollow, P2pManifest},
+    manifest::{constant_time_eq, hex_lower, open_regular_nofollow, P2pManifest, P2pReceiveSession},
     P2pError,
 };
 use crate::stores::replace_file;
@@ -19,6 +19,10 @@ use uuid::Uuid;
 pub const P2P_RESUME_WINDOW_SECS: u64 = 6 * 3600;
 /// Maximum number of trailing bytes hashed when validating a resume offset (64 KiB).
 pub const P2P_TAIL_HASH_LEN: usize = 65_536;
+/// Tightened receiver checkpoint byte interval (512 KiB).
+pub const P2P_CHECKPOINT_INTERVAL_BYTES: u64 = 512 * 1024;
+/// Tightened receiver checkpoint time interval (2 seconds).
+pub const P2P_CHECKPOINT_INTERVAL_SECS: u64 = 2;
 
 /// Persisted state allowing an interrupted P2P receive session to resume within 6 hours.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +139,7 @@ impl P2pResumeStore {
         })?;
 
         if checkpoint.is_expired_at(now_unix) {
+            remove_staging_dir_if_safe(&checkpoint.staging_dir);
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -154,6 +159,30 @@ impl P2pResumeStore {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
             Err(err) => Err(P2pError::Io(err)),
         }
+    }
+
+    /// Removes both a checkpoint JSON and its associated `.downdone-p2p-*` staging directory
+    /// (for user cancellation / explicit discard, unlike termination).
+    pub fn remove_with_staging(&self, session_id: &str) -> Result<(), P2pError> {
+        let path = self.checkpoint_path(session_id)?;
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(checkpoint) = serde_json::from_slice::<P2pResumeCheckpoint>(&bytes) {
+                remove_staging_dir_if_safe(&checkpoint.staging_dir);
+            }
+        }
+        self.remove(session_id)
+    }
+
+    /// Persists a checkpoint atomically and marks the active receive session so `.staging` is
+    /// preserved on drop during graceful termination rather than deleted.
+    pub fn preserve_for_termination(
+        &self,
+        session: &mut P2pReceiveSession,
+        checkpoint: &P2pResumeCheckpoint,
+    ) -> Result<(), P2pError> {
+        self.save(checkpoint)?;
+        session.keep_staging_on_drop(true);
+        Ok(())
     }
 
     /// Deletes all expired checkpoint files in the store and returns the number removed.
@@ -190,6 +219,7 @@ impl P2pResumeStore {
                 continue;
             };
             if checkpoint.is_expired_at(now_unix) && fs::remove_file(&path).is_ok() {
+                remove_staging_dir_if_safe(&checkpoint.staging_dir);
                 removed += 1;
             }
         }
@@ -292,9 +322,82 @@ fn ensure_private_dir(dir: &Path) -> Result<(), P2pError> {
     Ok(())
 }
 
+fn remove_staging_dir_if_safe(staging_dir: &Path) {
+    let Some(name) = staging_dir.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if !name.starts_with(".downdone-p2p-") {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(staging_dir) {
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            let _ = fs::remove_dir_all(staging_dir);
+        }
+    }
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p2p::P2pManifestFile;
+    use tempfile::TempDir;
+
+    #[test]
+    fn termination_preserves_checkpoint_and_staging_while_remove_cleans_both() {
+        assert_eq!(P2P_CHECKPOINT_INTERVAL_BYTES, 512 * 1024);
+        assert_eq!(P2P_CHECKPOINT_INTERVAL_SECS, 2);
+
+        let app_dir = TempDir::new().unwrap();
+        let dest_dir = TempDir::new().unwrap();
+        let store = P2pResumeStore::new(app_dir.path());
+
+        let manifest = P2pManifest {
+            root_name: "sample.bin".into(),
+            is_directory: false,
+            total_bytes: 1024,
+            files: vec![P2pManifestFile {
+                id: 0,
+                relative_path: "sample.bin".into(),
+                size_bytes: 1024,
+            }],
+        };
+
+        let mut session = P2pReceiveSession::new(dest_dir.path(), manifest.clone()).unwrap();
+        session.write_chunk(0, 0, &[0x42u8; 256]).unwrap();
+        let staging_dir = session.staging_dir().to_path_buf();
+
+        let now = now_unix_secs();
+        let checkpoint = P2pResumeCheckpoint {
+            session_id: "sess_preserve_01".into(),
+            resume_token_hex: "aa".repeat(32),
+            resume_auth_key_hex: "bb".repeat(32),
+            manifest,
+            destination_dir: dest_dir.path().to_path_buf(),
+            staging_dir: staging_dir.clone(),
+            completed_file_ids: vec![],
+            current_file_id: Some(0),
+            current_file_offset: 256,
+            created_at_unix: now,
+            expires_at_unix: now + P2P_RESUME_WINDOW_SECS,
+        };
+
+        store
+            .preserve_for_termination(&mut session, &checkpoint)
+            .unwrap();
+        drop(session);
+
+        assert!(staging_dir.is_dir(), "staging dir must be preserved");
+        assert!(store.load("sess_preserve_01").unwrap().is_some());
+
+        store.remove_with_staging("sess_preserve_01").unwrap();
+        assert!(!staging_dir.exists(), "cancel discard must remove staging");
+        assert!(store.load("sess_preserve_01").unwrap().is_none());
+    }
 }

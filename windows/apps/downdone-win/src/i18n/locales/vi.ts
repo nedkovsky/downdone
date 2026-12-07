@@ -290,4 +290,16 @@ export const vi: TranslationDict = {
   closeBehaviorAsk: 'Hỏi mỗi lần',
   closeBehaviorMinimize: 'Thu nhỏ vào khay hệ thống',
   closeBehaviorQuit: 'Thoát',
+  // Quick Notes
+  quickNotes: 'Ghi chú nhanh',
+  quickNotesPlaceholder: 'Viết ghi chú cho các thiết bị trong mạng này…',
+  postNote: 'Đăng',
+  quickNotesLimitReached: 'Đã đạt giới hạn ghi chú. Xóa một ghi chú để đăng ghi chú mới.',
+  quickNotesEmpty: 'Chưa có ghi chú chia sẻ nào.',
+  quickNotesNoDevicesHint: 'Kết nối thiết bị khác vào cùng mạng để ghi chú khả dụng trên thiết bị đó.',
+  copy: 'Sao chép',
+  deleteNote: 'Xóa ghi chú',
+  justNow: 'Vừa xong',
+  showMore: 'Xem thêm',
+  showLess: 'Thu gọn',
 };

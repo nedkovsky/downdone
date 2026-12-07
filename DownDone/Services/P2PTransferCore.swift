@@ -4,12 +4,14 @@ import Foundation
 
 /// События обратного вызова протокола отправителя (для интеграции с Signaling / UI).
 struct P2PSenderHooks: Sendable {
-    /// Вызывается ПОСЛЕ проверки `AUTH_RECEIVER` и ДО отправки `AUTH_SENDER`/`MANIFEST` на `mode == 0x01`.
+    /// Вызывается на `mode == 0x01` при первом запросе передачи (`REQUEST_RANGE` или
+    /// `TRANSFER_COMPLETE_ACK` для пустой шары) ПОСЛЕ доставки `MANIFEST` получателю и
+    /// ДО отправки `RANGE_ACK` или файловых байтов.
     /// Должен выполнить атомарный `CLAIM(resumeAuthKey, peerId)` на сервере сигналинга.
     let onClaimRequired: @Sendable (_ resumeAuthKeyHex: String) async throws -> Void
     /// Вызывается при ошибке проверки `AUTH_RECEIVER` (для отправки `AUTH_REJECTED` на сигналинг).
     let onAuthRejected: @Sendable () async -> Void
-    /// Вызывается после отправки `MANIFEST` на `mode == 0x01` (для отправки `TRANSFER_STARTED`).
+    /// Вызывается после успешного `CLAIM` на `mode == 0x01` (для отправки `TRANSFER_STARTED`).
     let onTransferStarted: @Sendable () async -> Void
     /// Вызывается по мере отправки байтов.
     let onProgress: @Sendable (_ bytesSent: UInt64, _ totalBytes: UInt64) -> Void
@@ -52,6 +54,8 @@ actor P2PSenderProtocolSession {
     private var transcriptHash: Data?
     private var authKey: SymmetricKey?
     private var cipher: P2PSessionCipher?
+    private var hasClaimedInitialSession = false
+    private var isClaimingInitialSession = false
 
     // Состояние активного стриминга (единый владелец внутри actor)
     private var streamingTask: Task<Void, Never>?
@@ -212,13 +216,6 @@ actor P2PSenderProtocolSession {
                 )
             }
 
-            // Атомарный CLAIM до отправки AUTH_SENDER и MANIFEST (только при initial)
-            if mode == P2PWire.modeInitial {
-                let resumeAuthKey = try P2PCrypto.deriveResumeAuthKey(resumeTokenBytes: resumeTokenBytes)
-                let resumeAuthKeyHex = P2PCrypto.bytesToHex(resumeAuthKey)
-                try await hooks.onClaimRequired(resumeAuthKeyHex)
-            }
-
             let authSender = P2PCrypto.computeAuthMessage(
                 authKey: authKey,
                 transcriptHash: transcriptHash,
@@ -239,9 +236,8 @@ actor P2PSenderProtocolSession {
             let manifestFrame = try cipher.encrypt(manifestInner)
             try transport.send(manifestFrame)
 
-            if mode == P2PWire.modeInitial {
-                await hooks.onTransferStarted()
-            }
+            // CLAIM и TRANSFER_STARTED отложены до REQUEST_RANGE / TRANSFER_COMPLETE_ACK,
+            // чтобы падение получателя до сохранения p2p-resume не сжигало одноразовую ссылку.
             phase = .readyForRange
 
         case .readyForRange:
@@ -340,6 +336,23 @@ actor P2PSenderProtocolSession {
         }
     }
 
+    private func ensureInitialSessionClaimedIfNeeded() async throws {
+        guard mode == P2PWire.modeInitial, !hasClaimedInitialSession else { return }
+        guard !isClaimingInitialSession else {
+            throw P2PShareError.protocolError(
+                L10n.t("Duplicate REQUEST_RANGE is not allowed during active file transfer")
+            )
+        }
+        isClaimingInitialSession = true
+        defer { isClaimingInitialSession = false }
+
+        let resumeAuthKey = try P2PCrypto.deriveResumeAuthKey(resumeTokenBytes: resumeTokenBytes)
+        let resumeAuthKeyHex = P2PCrypto.bytesToHex(resumeAuthKey)
+        try await hooks.onClaimRequired(resumeAuthKeyHex)
+        hasClaimedInitialSession = true
+        await hooks.onTransferStarted()
+    }
+
     private func handleRequestRange(_ req: P2PRequestRangePayload) async throws {
         guard let cipher else { throw P2PShareError.protocolError(L10n.t("Missing session cipher")) }
         guard let snapshot = preparedShare.filesById[req.fileId] else {
@@ -363,6 +376,11 @@ actor P2PSenderProtocolSession {
             )
             try sendEncrypted(P2PWire.innerRangeAck, payload: reject, cipher: cipher)
             return
+        }
+
+        try await ensureInitialSessionClaimedIfNeeded()
+        guard phase == .readyForRange else {
+            throw P2PShareError.cancelled
         }
 
         // Проверяем TOCTOU перед началом отправки
@@ -592,6 +610,10 @@ actor P2PSenderProtocolSession {
                 throw P2PShareError.sha256Mismatch(file.relPath)
             }
         }
+        try await ensureInitialSessionClaimedIfNeeded()
+        guard phase == .readyForRange else {
+            throw P2PShareError.cancelled
+        }
         phase = .completed
         try await hooks.onTransferComplete(ack)
     }
@@ -670,6 +692,9 @@ actor P2PReceiverProtocolSession {
         case failed
     }
 
+    static let checkpointIntervalBytes: UInt64 = 512 * 1024
+    static let checkpointIntervalSeconds: TimeInterval = 2.0
+
     private let sessionIdBytes: Data
     private let secretBytes: Data
     private var resumeTokenBytes: Data?
@@ -699,6 +724,7 @@ actor P2PReceiverProtocolSession {
     private var outstandingCredit: Int = 0
     private var ungrantedFlushedBytes: Int = 0
     private var checkpointBytesAccum: UInt64 = 0
+    private var lastCheckpointAt: Date = Date()
 
     init(
         sessionIdBytes: Data,
@@ -1041,6 +1067,8 @@ actor P2PReceiverProtocolSession {
             )
         }
         activeFd = fd
+        checkpointBytesAccum = 0
+        lastCheckpointAt = Date()
         phase = .receiving
         hooks.onProgress(completedBytesBeforeCurrentFile + expectedFileOffset, manifest.totalSize, .downloading)
     }
@@ -1093,8 +1121,11 @@ actor P2PReceiverProtocolSession {
 
         hooks.onProgress(completedBytesBeforeCurrentFile + expectedFileOffset, manifest.totalSize, .downloading)
 
-        if checkpointBytesAccum >= 2 * 1024 * 1024 {
+        let now = Date()
+        if checkpointBytesAccum >= Self.checkpointIntervalBytes
+            || now.timeIntervalSince(lastCheckpointAt) >= Self.checkpointIntervalSeconds {
             checkpointBytesAccum = 0
+            lastCheckpointAt = now
             await hooks.onStateCheckpoint(currentFileIndex, expectedFileOffset, verifiedFiles)
         }
 
@@ -1148,6 +1179,8 @@ actor P2PReceiverProtocolSession {
         currentFileIndex += 1
         expectedFileOffset = 0
         requestedOffset = 0
+        checkpointBytesAccum = 0
+        lastCheckpointAt = Date()
         await hooks.onStateCheckpoint(currentFileIndex, 0, verifiedFiles)
 
         if currentFileIndex < manifest.files.count {

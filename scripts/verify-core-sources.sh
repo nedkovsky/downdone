@@ -51,6 +51,7 @@ SERVICES_CORE=(
     DownDone/Services/DownloadHistoryStore.swift
     DownDone/Services/RcloneRuntimeSession.swift
     DownDone/Services/DownloadEngine.swift
+    DownDone/Services/ICloudFolder.swift
     DownDone/Services/RcloneDownloadEngine.swift
     DownDone/Services/PublicDownloadEngineAdapter.swift
     DownDone/Services/PublicURLPolicy.swift
@@ -98,7 +99,9 @@ SERVICES_CORE=(
     DownDone/Services/LANWire.swift
     DownDone/Services/LANStaging.swift
     DownDone/Services/LANTransfer.swift
+    DownDone/Services/LANNotesStore.swift
     DownDone/Services/LANShareManager.swift
+    DownDone/Services/FTPShareServer.swift
     DownDone/Services/MobileHTTP.swift
     DownDone/Services/MobileShareServer.swift
     DownDone/Services/MobileTransferFiles.swift

@@ -146,17 +146,25 @@ impl DownloadHistoryStore {
             path: data_dir.as_ref().join("download-history.json"),
         }
     }
-    pub fn load(&self) -> Result<Vec<DownloadJob>, StoreError> {
+    pub fn load_raw(&self) -> Result<Vec<DownloadJob>, StoreError> {
         let records: Vec<crate::models::download_job::PersistedDownloadJob> =
             load_array(&self.path)?;
         Ok(records
             .into_iter()
             .map(|record| {
                 let mut job = DownloadJob::from(record);
-                job.recover_at_launch();
+                job.speed = None;
+                job.eta = None;
                 job
             })
             .collect())
+    }
+    pub fn load(&self) -> Result<Vec<DownloadJob>, StoreError> {
+        let mut jobs = self.load_raw()?;
+        for job in &mut jobs {
+            job.recover_at_launch();
+        }
+        Ok(jobs)
     }
     pub fn save(&self, jobs: &[DownloadJob]) -> Result<(), StoreError> {
         let records: Vec<_> = jobs

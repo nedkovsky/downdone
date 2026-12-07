@@ -534,13 +534,19 @@ impl DownloadJob {
                 .metadata
                 .get("browserDownload")
                 .is_some_and(|v| v == "true")
-                && self.transient_source_url.is_none())
+                && self.transient_source_url.is_none()
+                && j.metadata
+                    .get("browserStaticDirectURL")
+                    .is_none_or(|v| v != "true"))
     }
-    pub fn recover_at_launch(&mut self) {
-        if matches!(
+    pub fn is_unfinished_at_launch(&self) -> bool {
+        matches!(
             self.persisted.status,
             DownloadStatus::Queued | DownloadStatus::Preparing | DownloadStatus::Downloading
-        ) {
+        )
+    }
+    pub fn recover_at_launch(&mut self) {
+        if self.is_unfinished_at_launch() {
             self.persisted.status = DownloadStatus::Interrupted;
         }
         self.speed = None;

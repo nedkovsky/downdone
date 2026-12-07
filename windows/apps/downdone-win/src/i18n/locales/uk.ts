@@ -290,4 +290,16 @@ export const uk: TranslationDict = {
   closeBehaviorAsk: 'Запитувати щоразу',
   closeBehaviorMinimize: 'Згортати в трей',
   closeBehaviorQuit: 'Виходити',
+  // Quick Notes
+  quickNotes: 'Швидкі нотатки',
+  quickNotesPlaceholder: 'Напишіть нотатку для пристроїв у цій мережі…',
+  postNote: 'Розмістити',
+  quickNotesLimitReached: 'Досягнуто ліміт нотаток. Видаліть одну, щоб розмістити нову.',
+  quickNotesEmpty: 'Спільних нотаток поки немає.',
+  quickNotesNoDevicesHint: 'Підключіть інший пристрій до тієї ж мережі, щоб нотатки стали доступними на ньому.',
+  copy: 'Копіювати',
+  deleteNote: 'Видалити нотатку',
+  justNow: 'Щойно',
+  showMore: 'Показати більше',
+  showLess: 'Згорнути',
 };

@@ -951,6 +951,732 @@ struct Verify11C {
             check(false, "Регрессионный тест Security & QA упал: \(error.localizedDescription)")
         }
 
+        // MARK: - 10. Graceful Termination / Reboot Preservation (DownloadManager + P2PDownloadEngine)
+
+        print("— 10. Завершение / перезагрузка Mac: сохранение p2p-resume, .staging и статуса для восстановления")
+        do {
+            let termDir = testRoot.appendingPathComponent("term-p2p-resume", isDirectory: true)
+            let termStore = P2PResumeStore(baseDirectory: termDir)
+            let termHistoryURL = testRoot.appendingPathComponent("term-history.json")
+            let termDeliveredURL = testRoot.appendingPathComponent("term-delivered.bin")
+            try Data("term-delivered-content".utf8).write(to: termDeliveredURL)
+
+            // 10a. DownloadManager.shutdownForTermination() with active + queued P2P jobs
+            let termMock = MockResumableP2PEngine(resumeStore: termStore, deliveredURL: termDeliveredURL)
+            termMock.holdForTermination = true
+            let termManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: termHistoryURL),
+                p2pEngine: termMock,
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+
+            let termSid = P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 16))
+            let termSec = P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 32))
+            let termReq1 = DownloadRequest(
+                accountID: "p2p",
+                remoteName: "",
+                providerID: .p2pShare,
+                engineID: .p2pShare,
+                resourceType: .file,
+                sourcePath: "https://dd.denbych.com/s/\(termSid)-1",
+                name: "term-active.bin",
+                isDirectory: false,
+                expectedSize: 1000,
+                destinationURL: testRoot.appendingPathComponent("term-active.bin"),
+                allowOverwrite: false,
+                metadata: ["p2pShare": "true"],
+                transientSourceURL: URL(string: "https://dd.denbych.com/s/\(termSid)-1#\(termSec)")!
+            )
+            let termReq2 = DownloadRequest(
+                accountID: "p2p",
+                remoteName: "",
+                providerID: .p2pShare,
+                engineID: .p2pShare,
+                resourceType: .file,
+                sourcePath: "https://dd.denbych.com/s/\(termSid)-2",
+                name: "term-queued.bin",
+                isDirectory: false,
+                expectedSize: 1000,
+                destinationURL: testRoot.appendingPathComponent("term-queued.bin"),
+                allowOverwrite: false,
+                metadata: ["p2pShare": "true"],
+                transientSourceURL: URL(string: "https://dd.denbych.com/s/\(termSid)-2#\(termSec)")!
+            )
+
+            let termIDs = termManager.enqueue([termReq1, termReq2])
+            let activeID = termIDs[0]
+            let queuedID = termIDs[1]
+            let started = await waitUntil11C(timeout: 5) {
+                termManager.jobs.first { $0.id == activeID }?.status == .downloading
+                    && termStore.load(jobID: activeID) != nil
+            }
+            check(started, "Termination: активная P2P-загрузка стартовала и сохранила p2p-resume/<jobID>.json")
+            let stagingPart = termStore.stagingDirectory(for: activeID).appendingPathComponent("term-active.bin")
+            check(FileManager.default.fileExists(atPath: stagingPart.path), "Termination: файл в .staging существует до выхода")
+
+            await termManager.shutdownForTermination()
+            try? await Task.sleep(nanoseconds: 100_000_000)
+
+            check(termMock.didPrepareForTermination, "Termination: shutdownForTermination вызвал prepareForTermination() на движке")
+            check(
+                FileManager.default.fileExists(atPath: termStore.stateFileURL(for: activeID).path),
+                "Termination: p2p-resume/<jobID>.json сохранён после shutdownForTermination"
+            )
+            check(
+                FileManager.default.fileExists(atPath: stagingPart.path),
+                "Termination: .staging сохранён после shutdownForTermination"
+            )
+            check(
+                termManager.jobs.first { $0.id == activeID }?.status == .downloading
+                    && termManager.jobs.first { $0.id == queuedID }?.status == .queued,
+                "Termination: активные и ожидающие задания в памяти не перезаписаны как .cancelled"
+            )
+
+            let rawHistoryText = try String(contentsOf: termHistoryURL, encoding: .utf8)
+            check(
+                !rawHistoryText.contains("\"cancelled\""),
+                "Termination: download-history.json не перезаписан статусом .cancelled"
+            )
+
+            // Reload from DownloadHistoryStore (simulates relaunch after Mac reboot / Quit)
+            termMock.holdForTermination = false
+            termMock.resetForRelaunch()
+            let relaunchedManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: termHistoryURL),
+                p2pEngine: termMock,
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+            let reloadedActive = relaunchedManager.jobs.first { $0.id == activeID }
+            let reloadedQueued = relaunchedManager.jobs.first { $0.id == queuedID }
+            check(
+                reloadedActive?.status == .paused && reloadedQueued?.status == .interrupted,
+                "Termination: recoverable P2P job with p2p-resume becomes .paused after relaunch while unstarted queued job becomes .interrupted"
+            )
+            check(
+                FileManager.default.fileExists(atPath: termStore.stateFileURL(for: activeID).path),
+                "Termination: p2p-resume/<jobID>.json is preserved after relaunch"
+            )
+            relaunchedManager.resume(jobID: activeID)
+            check(
+                relaunchedManager.jobs.filter { $0.id == activeID }.count == 1,
+                "Termination: resume keeps the same jobID for P2P resume"
+            )
+            let completedAfterReboot = await waitUntil11C(timeout: 5) {
+                relaunchedManager.jobs.first { $0.id == activeID }?.status == .completed
+            }
+            check(
+                completedAfterReboot && termMock.resumedWithSameID,
+                "Termination: resume after relaunch completes P2P transfer with the same UUID"
+            )
+
+            // 10b. Real P2PDownloadEngine termination preservation (prepareForTermination + cancelQueued + shutdownForTermination)
+            let realResumeDir = testRoot.appendingPathComponent("real-term-p2p-resume", isDirectory: true)
+            let realResumeStore = P2PResumeStore(baseDirectory: realResumeDir)
+            let realHistoryURL = testRoot.appendingPathComponent("real-term-history.json")
+            let realJobID = UUID()
+            let realStaging = realResumeStore.stagingDirectory(for: realJobID)
+            try SecureFiles.ensurePrivateDirectory(realStaging)
+            let realPart = realStaging.appendingPathComponent("movie.bin")
+            try Data("partial-movie-data".utf8).write(to: realPart)
+
+            let realState = P2PReceiverResumeState(
+                jobID: realJobID,
+                sessionId: P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 16)),
+                baseURLString: "http://127.0.0.1:1",
+                secretString: P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 32)),
+                resumeTokenHex: P2PCrypto.bytesToHex(P2PCrypto.randomBytes(count: 32)),
+                manifest: P2PManifest(
+                    shareName: "movie.bin",
+                    totalSize: 1024,
+                    isMultiFile: false,
+                    files: [P2PFileEntry(id: 0, relPath: "movie.bin", size: 1024)]
+                ),
+                currentFileIndex: 0,
+                currentFileOffset: 18,
+                completedFiles: [],
+                stagingRootPath: realStaging.path,
+                destinationDirectoryPath: testRoot.path,
+                allowOverwrite: false,
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+            try realResumeStore.save(realState)
+
+            let realEngine = P2PDownloadEngine(
+                resumeStore: realResumeStore,
+                allowLoopback: true
+            )
+            let realJob = DownloadJob(
+                id: realJobID,
+                accountID: "p2p",
+                remoteName: "",
+                providerID: .p2pShare,
+                engineID: .p2pShare,
+                sourcePath: "https://dd.denbych.com/s/real-term",
+                name: "movie.bin",
+                isDirectory: false,
+                destinationURL: testRoot.appendingPathComponent("movie.bin"),
+                expectedSize: 1024,
+                allowOverwrite: false
+            )
+            let realManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: realHistoryURL),
+                p2pEngine: realEngine,
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+            await realManager.shutdownForTermination()
+            await realEngine.cancelQueued(job: realJob)
+            check(
+                FileManager.default.fileExists(atPath: realResumeStore.stateFileURL(for: realJobID).path)
+                    && FileManager.default.fileExists(atPath: realPart.path),
+                "Termination (real P2PDownloadEngine): prepareForTermination + cancelQueued НЕ удаляют p2p-resume и .staging"
+            )
+        } catch {
+            check(false, "Тест graceful termination упал: \(error.localizedDescription)")
+        }
+
+        // MARK: - 11. Hardening: Deferred CLAIM (No Bricking) & 512 KiB / 2s Checkpoints
+
+        print("— 11. Hardening: Deferred CLAIM (no link bricking) & 512 KiB / 2s checkpoints")
+        do {
+            // 11a. Receiver disconnects immediately after MANIFEST (before REQUEST_RANGE) -> onClaimRequired NOT called
+            let abortSrc = testRoot.appendingPathComponent("claim-abort-src.bin")
+            try P2PCrypto.randomBytes(count: 65_536).write(to: abortSrc)
+            let abortPrepared = try P2PFileManifestBuilder.build(from: [abortSrc])
+            let abortPair = InMemoryP2PTransport.makePair()
+            let abortSid = P2PCrypto.randomBytes(count: 16)
+            let abortSecret = P2PCrypto.randomBytes(count: 32)
+            let abortResumeTok = P2PCrypto.randomBytes(count: 32)
+
+            let abortClaimCalled = AtomicBool()
+            let abortStartedCalled = AtomicBool()
+            let abortManifestReceived = AtomicBool()
+            let abortTokenLen = AtomicInt()
+            let abortSentPostManifestFrame = AtomicBool()
+
+            abortPair.sender.setOutgoingInterceptor { frame in
+                if frame.first == P2PWire.msgEncryptedFrame, frame.count >= 13 {
+                    let seq = P2PCrypto.readUInt64BE(frame, offset: frame.startIndex + 5)
+                    if seq >= 1 {
+                        abortSentPostManifestFrame.set(true)
+                    }
+                }
+                return frame
+            }
+
+            let abortSender = P2PSenderProtocolSession(
+                preparedShare: abortPrepared,
+                sessionIdBytes: abortSid,
+                secretBytes: abortSecret,
+                resumeTokenBytes: abortResumeTok,
+                mode: P2PWire.modeInitial,
+                transport: abortPair.sender,
+                hooks: P2PSenderHooks(
+                    onClaimRequired: { _ in abortClaimCalled.set(true) },
+                    onAuthRejected: {},
+                    onTransferStarted: { abortStartedCalled.set(true) },
+                    onProgress: { _, _ in },
+                    onTransferComplete: { _ in }
+                )
+            )
+            let abortReceiver = P2PReceiverProtocolSession(
+                sessionIdBytes: abortSid,
+                secretBytes: abortSecret,
+                mode: P2PWire.modeInitial,
+                stagingRootURL: testRoot.appendingPathComponent("stg-abort-11a", isDirectory: true),
+                transport: abortPair.receiver,
+                hooks: P2PReceiverHooks(
+                    onManifestReceived: { _, tokenBytes in
+                        abortManifestReceived.set(true)
+                        abortTokenLen.set(tokenBytes?.count ?? 0)
+                        abortPair.receiver.close()
+                        throw CancellationError()
+                    },
+                    onStateCheckpoint: { _, _, _ in },
+                    onProgress: { _, _, _ in },
+                    onBeforeCompleteAck: { _, _ in }
+                )
+            )
+
+            do {
+                try await pumpPair(pair: abortPair, sender: abortSender, receiver: abortReceiver)
+            } catch {
+                abortPair.sender.close()
+                abortPair.receiver.close()
+            }
+
+            check(
+                abortManifestReceived.get() && abortTokenLen.get() == 32,
+                "Hardening 11a: receiver received MANIFEST with 32-byte resumeToken before disconnect"
+            )
+            check(
+                !abortClaimCalled.get() && !abortStartedCalled.get(),
+                "Hardening 11a: onClaimRequired & onTransferStarted NOT called when receiver disconnects after MANIFEST"
+            )
+            check(
+                !abortSentPostManifestFrame.get(),
+                "Hardening 11a: sender sent neither RANGE_ACK nor chunks after MANIFEST-only disconnect"
+            )
+
+            // 11b. Unwritable P2PResumeStore fails inside onManifestReceived -> REQUEST_RANGE never sent & link not claimed
+            let blockedFile = testRoot.appendingPathComponent("blocked-resume-dir-file")
+            try Data("not-a-directory".utf8).write(to: blockedFile)
+            let blockedResumeStore = P2PResumeStore(baseDirectory: blockedFile)
+            let blockedPair = InMemoryP2PTransport.makePair()
+            let blockedClaimCalled = AtomicBool()
+            let blockedSaveFailed = AtomicBool()
+            let blockedPostManifestSent = AtomicBool()
+
+            blockedPair.sender.setOutgoingInterceptor { frame in
+                if frame.first == P2PWire.msgEncryptedFrame, frame.count >= 13 {
+                    let seq = P2PCrypto.readUInt64BE(frame, offset: frame.startIndex + 5)
+                    if seq >= 1 {
+                        blockedPostManifestSent.set(true)
+                    }
+                }
+                return frame
+            }
+
+            let blockedSender = P2PSenderProtocolSession(
+                preparedShare: abortPrepared,
+                sessionIdBytes: abortSid,
+                secretBytes: abortSecret,
+                resumeTokenBytes: abortResumeTok,
+                mode: P2PWire.modeInitial,
+                transport: blockedPair.sender,
+                hooks: P2PSenderHooks(
+                    onClaimRequired: { _ in blockedClaimCalled.set(true) },
+                    onAuthRejected: {},
+                    onTransferStarted: {},
+                    onProgress: { _, _ in },
+                    onTransferComplete: { _ in }
+                )
+            )
+            let blockedReceiver = P2PReceiverProtocolSession(
+                sessionIdBytes: abortSid,
+                secretBytes: abortSecret,
+                mode: P2PWire.modeInitial,
+                stagingRootURL: testRoot.appendingPathComponent("stg-blocked-11b", isDirectory: true),
+                transport: blockedPair.receiver,
+                hooks: P2PReceiverHooks(
+                    onManifestReceived: { manifest, tokenBytes in
+                        let st = P2PReceiverResumeState(
+                            jobID: UUID(),
+                            sessionId: P2PCrypto.base64UrlEncode(abortSid),
+                            baseURLString: "https://dd.denbych.com",
+                            secretString: P2PCrypto.base64UrlEncode(abortSecret),
+                            resumeTokenHex: P2PCrypto.bytesToHex(tokenBytes ?? Data()),
+                            manifest: manifest,
+                            currentFileIndex: 0,
+                            currentFileOffset: 0,
+                            completedFiles: [],
+                            stagingRootPath: testRoot.path,
+                            destinationDirectoryPath: testRoot.path,
+                            allowOverwrite: false,
+                            expiresAt: Date().addingTimeInterval(3600)
+                        )
+                        do {
+                            try blockedResumeStore.save(st)
+                        } catch {
+                            blockedSaveFailed.set(true)
+                            blockedPair.receiver.close()
+                            throw error
+                        }
+                    },
+                    onStateCheckpoint: { _, _, _ in },
+                    onProgress: { _, _, _ in },
+                    onBeforeCompleteAck: { _, _ in }
+                )
+            )
+            do {
+                try await pumpPair(pair: blockedPair, sender: blockedSender, receiver: blockedReceiver)
+            } catch {
+                blockedPair.sender.close()
+                blockedPair.receiver.close()
+            }
+            check(
+                blockedSaveFailed.get() && !blockedClaimCalled.get() && !blockedPostManifestSent.get(),
+                "Hardening 11b: resumeStore.save failure aborts before REQUEST_RANGE and does not claim link"
+            )
+
+            // 11c. Full transfer: onClaimRequired fires strictly AFTER MANIFEST and strictly BEFORE RANGE_ACK / first CHUNK
+            let orderSrc = testRoot.appendingPathComponent("claim-order-src.bin")
+            let orderData = P2PCrypto.randomBytes(count: 256_000)
+            try orderData.write(to: orderSrc)
+            let orderPrepared = try P2PFileManifestBuilder.build(from: [orderSrc])
+            let orderPair = InMemoryP2PTransport.makePair()
+            let orderSid = P2PCrypto.randomBytes(count: 16)
+            let orderSecret = P2PCrypto.randomBytes(count: 32)
+            let orderResumeTok = P2PCrypto.randomBytes(count: 32)
+            let orderLog = EventLog()
+
+            orderPair.sender.setOutgoingInterceptor { frame in
+                if frame.first == P2PWire.msgEncryptedFrame, frame.count >= 13 {
+                    let seq = P2PCrypto.readUInt64BE(frame, offset: frame.startIndex + 5)
+                    if seq == 0 {
+                        orderLog.append("wire:send_manifest")
+                    } else if seq == 1 {
+                        orderLog.append("wire:send_range_ack")
+                    } else if seq == 2 {
+                        orderLog.append("wire:send_first_chunk")
+                    }
+                }
+                return frame
+            }
+
+            let orderOutDir = testRoot.appendingPathComponent("out-order-11c", isDirectory: true)
+            let orderStaging = testRoot.appendingPathComponent("stg-order-11c", isDirectory: true)
+
+            let orderSender = P2PSenderProtocolSession(
+                preparedShare: orderPrepared,
+                sessionIdBytes: orderSid,
+                secretBytes: orderSecret,
+                resumeTokenBytes: orderResumeTok,
+                mode: P2PWire.modeInitial,
+                transport: orderPair.sender,
+                hooks: P2PSenderHooks(
+                    onClaimRequired: { _ in orderLog.append("hook:claim") },
+                    onAuthRejected: {},
+                    onTransferStarted: { orderLog.append("hook:started") },
+                    onProgress: { _, _ in },
+                    onTransferComplete: { _ in orderLog.append("hook:complete") }
+                )
+            )
+            let orderReceiver = P2PReceiverProtocolSession(
+                sessionIdBytes: orderSid,
+                secretBytes: orderSecret,
+                mode: P2PWire.modeInitial,
+                stagingRootURL: orderStaging,
+                transport: orderPair.receiver,
+                hooks: P2PReceiverHooks(
+                    onManifestReceived: { _, _ in orderLog.append("hook:receiver_manifest") },
+                    onStateCheckpoint: { _, _, _ in },
+                    onProgress: { _, _, _ in },
+                    onBeforeCompleteAck: { manifest, _ in
+                        _ = try P2PDownloadEngine.finalizeDeliveredFiles(
+                            manifest: manifest,
+                            stagingRootURL: orderStaging,
+                            destinationDirectory: orderOutDir,
+                            allowOverwrite: false
+                        )
+                    }
+                )
+            )
+
+            try await pumpPair(pair: orderPair, sender: orderSender, receiver: orderReceiver)
+            let events = orderLog.snapshot()
+            let iSendManifest = events.firstIndex(of: "wire:send_manifest")
+            let iRecvManifest = events.firstIndex(of: "hook:receiver_manifest")
+            let iClaim = events.firstIndex(of: "hook:claim")
+            let iStarted = events.firstIndex(of: "hook:started")
+            let iRangeAck = events.firstIndex(of: "wire:send_range_ack")
+            let iFirstChunk = events.firstIndex(of: "wire:send_first_chunk")
+            let iComplete = events.firstIndex(of: "hook:complete")
+
+            let strictOrderOK: Bool = {
+                guard let i0 = iSendManifest,
+                      let i1 = iRecvManifest,
+                      let i2 = iClaim,
+                      let i3 = iStarted,
+                      let i4 = iRangeAck,
+                      let i5 = iFirstChunk,
+                      let i6 = iComplete else {
+                    return false
+                }
+                return i0 < i1 && i1 < i2 && i2 < i3 && i3 < i4 && i4 < i5 && i5 < i6
+            }()
+            check(
+                strictOrderOK && events.filter({ $0 == "hook:claim" }).count == 1,
+                "Hardening 11c: strict order MANIFEST -> receiver_manifest -> CLAIM -> TRANSFER_STARTED -> RANGE_ACK -> CHUNK -> COMPLETE"
+            )
+            check(
+                try P2PFileManifestBuilder.computeFileSHA256(fileURL: orderOutDir.appendingPathComponent("claim-order-src.bin"))
+                    == P2PCrypto.bytesToHex(Data(SHA256.hash(data: orderData))),
+                "Hardening 11c: delivered file SHA-256 matches"
+            )
+
+            // 11d. 0-file share in modeInitial claims on TRANSFER_COMPLETE_ACK
+            let emptyShare = P2PPreparedShare(
+                manifest: P2PManifest(shareName: "EmptyShare", totalSize: 0, isMultiFile: true, files: []),
+                filesById: [:],
+                orderedSnapshots: []
+            )
+            let emptyPair = InMemoryP2PTransport.makePair()
+            let emptySid = P2PCrypto.randomBytes(count: 16)
+            let emptySecret = P2PCrypto.randomBytes(count: 32)
+            let emptyResumeTok = P2PCrypto.randomBytes(count: 32)
+            let emptyLog = EventLog()
+
+            let emptySender = P2PSenderProtocolSession(
+                preparedShare: emptyShare,
+                sessionIdBytes: emptySid,
+                secretBytes: emptySecret,
+                resumeTokenBytes: emptyResumeTok,
+                mode: P2PWire.modeInitial,
+                transport: emptyPair.sender,
+                hooks: P2PSenderHooks(
+                    onClaimRequired: { _ in emptyLog.append("claim") },
+                    onAuthRejected: {},
+                    onTransferStarted: { emptyLog.append("started") },
+                    onProgress: { _, _ in },
+                    onTransferComplete: { _ in emptyLog.append("complete") }
+                )
+            )
+            try emptyPair.sender.startOffer(channelLabel: P2PWire.dataChannelLabel)
+            let emptyOffer = emptyPair.sender.localSDP!
+            try emptyPair.receiver.setRemoteDescription(sdp: emptyOffer, type: "offer")
+            let emptyAnswer = emptyPair.receiver.localSDP!
+            try emptyPair.sender.setRemoteDescription(sdp: emptyAnswer, type: "answer")
+            try await emptySender.handleTransportOpen()
+            var emptyIter = emptyPair.receiver.events.makeAsyncIterator()
+            var emptyHelloData: Data?
+            while let ev = await emptyIter.next() {
+                if case .dataChannelMessage(let d) = ev { emptyHelloData = d; break }
+            }
+            let emptyHelloS = try P2PCrypto.decodeHello(emptyHelloData!, expectedType: P2PWire.msgHelloSender)
+            let emptyRKP = P2PCrypto.generateEphemeralKeyPair()
+            let emptyRNonce = P2PCrypto.randomBytes(count: 32)
+            let emptyTH = try P2PCrypto.computeTranscriptHash(
+                sessionIdBytes: emptySid,
+                mode: P2PWire.modeInitial,
+                fpSender: try P2PCrypto.extractDtlsFingerprint(sdp: emptyOffer),
+                fpReceiver: try P2PCrypto.extractDtlsFingerprint(sdp: emptyAnswer),
+                pubSender: emptyHelloS.publicKeyBytes,
+                pubReceiver: emptyRKP.publicKeyBytes,
+                nonceSender: emptyHelloS.nonce,
+                nonceReceiver: emptyRNonce
+            )
+            let emptyRKeys = try P2PCrypto.deriveHandshakeKeys(
+                mode: P2PWire.modeInitial,
+                sessionIdBytes: emptySid,
+                secretBytes: emptySecret,
+                localPrivateKey: emptyRKP.privateKey,
+                remotePublicKeyBytes: emptyHelloS.publicKeyBytes,
+                transcriptHash: emptyTH
+            )
+            let emptyRCipher = try P2PSessionCipher(sessionKey: emptyRKeys.sessionKey, sessionIdBytes: emptySid, localRole: .receiver, epoch: 0)
+            try await emptySender.handleIncomingMessage(try P2PCrypto.encodeHello(type: P2PWire.msgHelloReceiver, mode: P2PWire.modeInitial, publicKeyBytes: emptyRKP.publicKeyBytes, nonce: emptyRNonce))
+            try await emptySender.handleIncomingMessage(P2PCrypto.computeAuthMessage(authKey: emptyRKeys.authKey, transcriptHash: emptyTH, role: .receiver))
+            check(emptyLog.snapshot().isEmpty, "Hardening 11d: 0-file share stays unclaimed after MANIFEST")
+            let emptyAck = P2PTransferCompleteAckPayload(mode: "disk_saved", verifiedFiles: [])
+            let emptyAckFrame = try emptyRCipher.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerTransferCompleteAck, payload: emptyAck))
+            try await emptySender.handleIncomingMessage(emptyAckFrame)
+            let emptyCompleted = await emptySender.isCompleted()
+            check(
+                emptyLog.snapshot() == ["claim", "started", "complete"] && emptyCompleted,
+                "Hardening 11d: 0-file share triggers CLAIM -> TRANSFER_STARTED -> COMPLETE on TRANSFER_COMPLETE_ACK"
+            )
+            emptyPair.sender.close()
+            emptyPair.receiver.close()
+
+            // 11e. Tighter receiver checkpoints: 512 KiB interval (1.5 MiB transfer) and 2.0s time interval
+            check(
+                P2PReceiverProtocolSession.checkpointIntervalBytes == 512 * 1024
+                    && P2PReceiverProtocolSession.checkpointIntervalSeconds == 2.0,
+                "Hardening 11e: checkpoint constants are 512 KiB and 2.0s"
+            )
+
+            let cpSize = 1_572_864 // 1.5 MiB
+            let cpSrc = testRoot.appendingPathComponent("checkpoint-1.5mib.bin")
+            let cpData = P2PCrypto.randomBytes(count: cpSize)
+            try cpData.write(to: cpSrc)
+            let cpPrepared = try P2PFileManifestBuilder.build(from: [cpSrc])
+            let cpPair = InMemoryP2PTransport.makePair()
+            let cpSid = P2PCrypto.randomBytes(count: 16)
+            let cpSecret = P2PCrypto.randomBytes(count: 32)
+            let cpResumeTok = P2PCrypto.randomBytes(count: 32)
+            let cpOutDir = testRoot.appendingPathComponent("out-cp-11e", isDirectory: true)
+            let cpStaging = testRoot.appendingPathComponent("stg-cp-11e", isDirectory: true)
+            let cpRecorder = CheckpointRecorder()
+
+            let cpSender = P2PSenderProtocolSession(
+                preparedShare: cpPrepared,
+                sessionIdBytes: cpSid,
+                secretBytes: cpSecret,
+                resumeTokenBytes: cpResumeTok,
+                mode: P2PWire.modeInitial,
+                transport: cpPair.sender,
+                hooks: P2PSenderHooks(
+                    onClaimRequired: { _ in },
+                    onAuthRejected: {},
+                    onTransferStarted: {},
+                    onProgress: { _, _ in },
+                    onTransferComplete: { _ in }
+                )
+            )
+            let cpReceiver = P2PReceiverProtocolSession(
+                sessionIdBytes: cpSid,
+                secretBytes: cpSecret,
+                mode: P2PWire.modeInitial,
+                stagingRootURL: cpStaging,
+                transport: cpPair.receiver,
+                hooks: P2PReceiverHooks(
+                    onManifestReceived: { _, _ in },
+                    onStateCheckpoint: { fileIndex, offset, completed in
+                        cpRecorder.record(fileIndex: fileIndex, offset: offset, completedCount: completed.count)
+                    },
+                    onProgress: { _, _, _ in },
+                    onBeforeCompleteAck: { manifest, _ in
+                        _ = try P2PDownloadEngine.finalizeDeliveredFiles(
+                            manifest: manifest,
+                            stagingRootURL: cpStaging,
+                            destinationDirectory: cpOutDir,
+                            allowOverwrite: false
+                        )
+                    }
+                )
+            )
+            try await pumpPair(pair: cpPair, sender: cpSender, receiver: cpReceiver)
+            let cpSnapshots = cpRecorder.snapshot()
+            let midFileCheckpoints = cpSnapshots.filter { $0.fileIndex == 0 && $0.offset > 0 }
+            check(
+                midFileCheckpoints.count >= 2,
+                "Hardening 11e: 1.5 MiB transfer triggers >= 2 mid-file checkpoints before FILE_COMPLETE (got \(midFileCheckpoints.count))"
+            )
+            check(
+                midFileCheckpoints.map(\.offset).prefix(2) == [524_288, 1_048_576],
+                "Hardening 11e: first two mid-file checkpoints fire at 512 KiB and 1024 KiB"
+            )
+            check(
+                cpSnapshots.last.map { $0.fileIndex == 1 && $0.offset == 0 && $0.completedCount == 1 } == true,
+                "Hardening 11e: final FILE_COMPLETE checkpoint recorded at (1, 0, completed=1)"
+            )
+            check(
+                try P2PFileManifestBuilder.computeFileSHA256(fileURL: cpOutDir.appendingPathComponent("checkpoint-1.5mib.bin"))
+                    == P2PCrypto.bytesToHex(Data(SHA256.hash(data: cpData))),
+                "Hardening 11e: 1.5 MiB transfer SHA-256 matches"
+            )
+
+            // 11f. Time-based 2.0s checkpoint trigger on small 128 KiB file (< 512 KiB)
+            let timeData = P2PCrypto.randomBytes(count: 131_072) // 128 KiB = 2 x 64 KiB
+            let timeHash = P2PCrypto.bytesToHex(Data(SHA256.hash(data: timeData)))
+            let timePair = InMemoryP2PTransport.makePair()
+            let timeSid = P2PCrypto.randomBytes(count: 16)
+            let timeSecret = P2PCrypto.randomBytes(count: 32)
+            let timeResumeTok = P2PCrypto.randomBytes(count: 32)
+            let timeRecorder = CheckpointRecorder()
+            let timeStaging = testRoot.appendingPathComponent("stg-time-11f", isDirectory: true)
+            let timeOutDir = testRoot.appendingPathComponent("out-time-11f", isDirectory: true)
+            try SecureFiles.ensurePrivateDirectory(timeStaging)
+
+            let timeReceiver = P2PReceiverProtocolSession(
+                sessionIdBytes: timeSid,
+                secretBytes: timeSecret,
+                mode: P2PWire.modeInitial,
+                stagingRootURL: timeStaging,
+                transport: timePair.receiver,
+                hooks: P2PReceiverHooks(
+                    onManifestReceived: { _, _ in },
+                    onStateCheckpoint: { fileIndex, offset, completed in
+                        timeRecorder.record(fileIndex: fileIndex, offset: offset, completedCount: completed.count)
+                    },
+                    onProgress: { _, _, _ in },
+                    onBeforeCompleteAck: { manifest, _ in
+                        _ = try P2PDownloadEngine.finalizeDeliveredFiles(
+                            manifest: manifest,
+                            stagingRootURL: timeStaging,
+                            destinationDirectory: timeOutDir,
+                            allowOverwrite: false
+                        )
+                    }
+                )
+            )
+
+            try timePair.sender.startOffer(channelLabel: P2PWire.dataChannelLabel)
+            let timeOffer = timePair.sender.localSDP!
+            try await timeReceiver.setFingerprints(localSDP: nil, remoteSDP: timeOffer)
+            try timePair.receiver.setRemoteDescription(sdp: timeOffer, type: "offer")
+            let timeAnswer = timePair.receiver.localSDP!
+            try timePair.sender.setRemoteDescription(sdp: timeAnswer, type: "answer")
+            try await timeReceiver.handleTransportOpen()
+
+            var timeSenderIter = timePair.sender.events.makeAsyncIterator()
+            var helloRData: Data?
+            while let ev = await timeSenderIter.next() {
+                if case .dataChannelMessage(let d) = ev { helloRData = d; break }
+            }
+            let helloRMsg = try P2PCrypto.decodeHello(helloRData!, expectedType: P2PWire.msgHelloReceiver)
+            let timeSKP = P2PCrypto.generateEphemeralKeyPair()
+            let timeSNonce = P2PCrypto.randomBytes(count: 32)
+            let timeTH = try P2PCrypto.computeTranscriptHash(
+                sessionIdBytes: timeSid,
+                mode: P2PWire.modeInitial,
+                fpSender: try P2PCrypto.extractDtlsFingerprint(sdp: timeOffer),
+                fpReceiver: try P2PCrypto.extractDtlsFingerprint(sdp: timeAnswer),
+                pubSender: timeSKP.publicKeyBytes,
+                pubReceiver: helloRMsg.publicKeyBytes,
+                nonceSender: timeSNonce,
+                nonceReceiver: helloRMsg.nonce
+            )
+            let timeSKeys = try P2PCrypto.deriveHandshakeKeys(
+                mode: P2PWire.modeInitial,
+                sessionIdBytes: timeSid,
+                secretBytes: timeSecret,
+                localPrivateKey: timeSKP.privateKey,
+                remotePublicKeyBytes: helloRMsg.publicKeyBytes,
+                transcriptHash: timeTH
+            )
+            let timeSCipher = try P2PSessionCipher(sessionKey: timeSKeys.sessionKey, sessionIdBytes: timeSid, localRole: .sender, epoch: 0)
+
+            try await timeReceiver.handleIncomingMessage(try P2PCrypto.encodeHello(type: P2PWire.msgHelloSender, mode: P2PWire.modeInitial, publicKeyBytes: timeSKP.publicKeyBytes, nonce: timeSNonce))
+            var authRData: Data?
+            while let ev = await timeSenderIter.next() {
+                if case .dataChannelMessage(let d) = ev { authRData = d; break }
+            }
+            _ = authRData
+            try await timeReceiver.handleIncomingMessage(P2PCrypto.computeAuthMessage(authKey: timeSKeys.authKey, transcriptHash: timeTH, role: .sender))
+
+            let timeManifest = P2PManifest(
+                shareName: "timed-128kib.bin",
+                totalSize: UInt64(timeData.count),
+                isMultiFile: false,
+                files: [P2PFileEntry(id: 0, relPath: "timed-128kib.bin", size: UInt64(timeData.count))],
+                resumeToken: P2PCrypto.bytesToHex(timeResumeTok)
+            )
+            try await timeReceiver.handleIncomingMessage(try timeSCipher.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerManifest, payload: timeManifest)))
+            var reqRangeData: Data?
+            while let ev = await timeSenderIter.next() {
+                if case .dataChannelMessage(let d) = ev { reqRangeData = d; break }
+            }
+            _ = reqRangeData
+
+            let timeRangeAck = P2PRangeAckPayload(fileId: 0, ok: true, reason: nil, acceptedOffset: 0, chunkSize: 65_536)
+            try await timeReceiver.handleIncomingMessage(try timeSCipher.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerRangeAck, payload: timeRangeAck)))
+
+            let chunk1 = Data(timeData.prefix(65_536))
+            try await timeReceiver.handleIncomingMessage(try timeSCipher.encrypt(P2PCrypto.encodeChunkInner(fileId: 0, offset: 0, payload: chunk1)))
+            check(
+                timeRecorder.snapshot().isEmpty,
+                "Hardening 11f: 64 KiB chunk at t=0 does not prematurely trigger checkpoint"
+            )
+
+            try await Task.sleep(nanoseconds: 2_100_000_000)
+
+            let chunk2 = Data(timeData.suffix(65_536))
+            try await timeReceiver.handleIncomingMessage(try timeSCipher.encrypt(P2PCrypto.encodeChunkInner(fileId: 0, offset: 65_536, payload: chunk2)))
+            let afterTimeChunk = timeRecorder.snapshot()
+            check(
+                afterTimeChunk.count == 1 && afterTimeChunk[0].fileIndex == 0 && afterTimeChunk[0].offset == 131_072,
+                "Hardening 11f: 2.0s elapsed triggers mid-file checkpoint at 128 KiB even below 512 KiB"
+            )
+
+            let timeComplete = P2PFileCompletePayload(fileId: 0, totalBytes: UInt64(timeData.count), sha256: timeHash)
+            try await timeReceiver.handleIncomingMessage(try timeSCipher.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerFileComplete, payload: timeComplete)))
+            let timeCompleted = await timeReceiver.isCompleted()
+            check(
+                timeCompleted
+                    && timeRecorder.snapshot().count == 2
+                    && (try? P2PFileManifestBuilder.computeFileSHA256(fileURL: timeOutDir.appendingPathComponent("timed-128kib.bin"))) == timeHash,
+                "Hardening 11f: timed transfer completes cleanly with SHA-256 verified"
+            )
+            timePair.sender.close()
+            timePair.receiver.close()
+        } catch {
+            check(false, "Hardening regression suite failed: \(error.localizedDescription)")
+        }
+
         print("----------------------------------------------------------------")
         if failures == 0 {
             print("ВСЕ ПРОВЕРКИ ЭТАПА 11C ПРОЙДЕНЫ")
@@ -1151,6 +1877,48 @@ private final class AtomicBool: @unchecked Sendable {
     func get() -> Bool { lock.lock(); defer { lock.unlock() }; return val }
 }
 
+private final class AtomicInt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var val = 0
+    func set(_ v: Int) { lock.lock(); val = v; lock.unlock() }
+    func get() -> Int { lock.lock(); defer { lock.unlock() }; return val }
+}
+
+private final class EventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func append(_ item: String) {
+        lock.lock()
+        items.append(item)
+        lock.unlock()
+    }
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+}
+
+private final class CheckpointRecorder: @unchecked Sendable {
+    struct Entry: Equatable, Sendable {
+        let fileIndex: Int
+        let offset: UInt64
+        let completedCount: Int
+    }
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+    func record(fileIndex: Int, offset: UInt64, completedCount: Int) {
+        lock.lock()
+        entries.append(Entry(fileIndex: fileIndex, offset: offset, completedCount: completedCount))
+        lock.unlock()
+    }
+    func snapshot() -> [Entry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+}
+
 private final class MinOffsetBox: @unchecked Sendable {
     private let lock = NSLock()
     private var firstValue: UInt64?
@@ -1199,13 +1967,21 @@ private final class MockResumableP2PEngine: P2PResumableEngine {
 
     var forceFailAll = false
     var holdForPauseCancelRace = false
+    var holdForTermination = false
     private(set) var resumedWithSameID = false
     private(set) var didEnterPause = false
+    private(set) var didPrepareForTermination = false
+    private var isTerminating = false
     private var pauseContinuation: CheckedContinuation<Void, Never>?
 
     init(resumeStore: P2PResumeStore, deliveredURL: URL) {
         self.resumeStore = resumeStore
         self.deliveredURL = deliveredURL
+    }
+
+    func resetForRelaunch() {
+        isTerminating = false
+        resumedWithSameID = false
     }
 
     func hasResumableState(jobID: UUID) -> Bool {
@@ -1218,7 +1994,13 @@ private final class MockResumableP2PEngine: P2PResumableEngine {
         resumeStore.delete(jobID: jobID)
     }
 
+    func prepareForTermination() async {
+        isTerminating = true
+        didPrepareForTermination = true
+    }
+
     func cancelQueued(job: DownloadJob) async {
+        guard !isTerminating else { return }
         cleanupState(jobID: job.id)
     }
 
@@ -1261,6 +2043,21 @@ private final class MockResumableP2PEngine: P2PResumableEngine {
                 expiresAt: Date().addingTimeInterval(3600)
             )
             try? resumeStore.save(st)
+        }
+
+        if holdForTermination {
+            saveSampleResume(offset: 600)
+            let partURL = staging.appendingPathComponent(job.name)
+            try? Data(repeating: 0x2A, count: 600).write(to: partURL)
+            progress(DownloadEngineProgress(bytes: 600, totalBytes: 1000, stage: .downloading))
+            do {
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+            } catch is CancellationError {
+                if !isTerminating {
+                    resumeStore.delete(jobID: job.id)
+                }
+                throw CancellationError()
+            }
         }
 
         if holdForPauseCancelRace {

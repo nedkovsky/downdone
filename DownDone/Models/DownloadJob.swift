@@ -87,7 +87,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     var destinationURL: URL
     let expectedSize: Int64?
     let addedAt: Date
-    let allowOverwrite: Bool
+    var allowOverwrite: Bool
     /// Безопасные метаданные источника: тип, домен, поддержка Range.
     /// Здесь не должно быть cookies, Authorization и временных URL.
     var metadata: [String: String]
@@ -207,7 +207,11 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         if engineID == .lanShare { return false }
         if engineID == .torrent, torrent == nil { return false }
         if engineID == .p2pShare, transientSourceURL == nil { return false }
-        if metadata["browserDownload"] == "true", transientSourceURL == nil { return false }
+        if metadata["browserDownload"] == "true",
+           transientSourceURL == nil,
+           metadata["browserStaticDirectURL"] != "true" {
+            return false
+        }
         return true
     }
 
@@ -391,6 +395,15 @@ struct DownloadRequest: Equatable, Sendable {
         allowOverwrite: Bool
     ) {
         let safeName = PublicURLPolicy.safeLocalName(entry.name)
+        var metadata: [String: String] = [:]
+        if !entry.isDirectory {
+            if let md5 = entry.md5, !md5.isEmpty {
+                metadata["md5"] = md5
+            }
+            if let sha256 = entry.sha256, !sha256.isEmpty {
+                metadata["sha256"] = sha256
+            }
+        }
         self.init(
             accountID: "public",
             remoteName: "",
@@ -403,7 +416,8 @@ struct DownloadRequest: Equatable, Sendable {
             isDirectory: entry.isDirectory,
             expectedSize: entry.isDirectory ? nil : entry.size,
             destinationURL: destinationDirectory.appendingPathComponent(safeName, isDirectory: entry.isDirectory),
-            allowOverwrite: allowOverwrite
+            allowOverwrite: allowOverwrite,
+            metadata: metadata
         )
     }
 

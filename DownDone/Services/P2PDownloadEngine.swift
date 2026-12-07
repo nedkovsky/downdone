@@ -135,6 +135,7 @@ final class P2PDownloadEngine: P2PResumableEngine {
 
     private var pauseRequested: Set<UUID> = []
     private var activeCoordinators: [UUID: ReceiverRunCoordinator] = [:]
+    private var isTerminating = false
 
     init(
         transportFactory: @escaping P2PTransportFactory = P2PDefaultTransport.makeTransport,
@@ -165,6 +166,18 @@ final class P2PDownloadEngine: P2PResumableEngine {
         resumeStore.delete(jobID: jobID)
     }
 
+    func markTerminating() {
+        isTerminating = true
+    }
+
+    func prepareForTermination() async {
+        isTerminating = true
+        let coordinators = Array(activeCoordinators.values)
+        for coordinator in coordinators {
+            await coordinator.pauseAndPersist()
+        }
+    }
+
     func pause(jobID: UUID) async {
         pauseRequested.insert(jobID)
         if let coordinator = activeCoordinators[jobID] {
@@ -173,6 +186,7 @@ final class P2PDownloadEngine: P2PResumableEngine {
     }
 
     func cancelQueued(job: DownloadJob) async {
+        guard !isTerminating else { return }
         cleanupState(jobID: job.id)
     }
 
@@ -183,6 +197,10 @@ final class P2PDownloadEngine: P2PResumableEngine {
         defer {
             activeCoordinators.removeValue(forKey: job.id)
             pauseRequested.remove(job.id)
+        }
+
+        if isTerminating {
+            throw CancellationError()
         }
 
         let jobID = job.id
@@ -273,9 +291,17 @@ final class P2PDownloadEngine: P2PResumableEngine {
             }
 
             // Успешное завершение: удаляем 0600 resume-файл, staging и секрет из памяти.
+            if isTerminating {
+                throw CancellationError()
+            }
             resumeStore.delete(jobID: jobID)
             secretVault.remove(jobID: jobID)
         } catch {
+            // При штатном завершении / перезагрузке Mac сохраняем checkpoint и не удаляем resume-данные.
+            if isTerminating {
+                await coordinator.persistLatestCheckpointIfPossible()
+                throw CancellationError()
+            }
             // КРИТИЧНО (M4): при внешней отмене (в т.ч. в гонке Pause -> Cancel)
             // немедленно удаляем 0600 resume-файл, staging и секрет из памяти.
             if Task.isCancelled || error is CancellationError {
@@ -460,6 +486,7 @@ private actor ReceiverRunCoordinator {
     private var transportTask: Task<Void, Never>?
     private var connectTimeoutTask: Task<Void, Never>?
     private var finishContinuation: CheckedContinuation<Void, Error>?
+    private var finishResult: Result<Void, Error>?
     private var finished = false
     private var didCompleteProtocol = false
     private var isPaused = false
@@ -499,6 +526,10 @@ private actor ReceiverRunCoordinator {
     }
 
     func run() async throws {
+        if let finishResult {
+            try finishResult.get()
+            return
+        }
         let client = P2PSignalingClient(baseURL: link.baseURL, urlSession: urlSession)
         self.signaling = client
         let stream = try client.connectWebSocket()
@@ -514,7 +545,9 @@ private actor ReceiverRunCoordinator {
         }
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            if finished {
+            if let finishResult {
+                continuation.resume(with: finishResult)
+            } else if finished {
                 continuation.resume()
             } else {
                 self.finishContinuation = continuation
@@ -523,6 +556,7 @@ private actor ReceiverRunCoordinator {
     }
 
     func pauseAndPersist() async {
+        guard !finished, !didCompleteProtocol else { return }
         isPaused = true
         await persistLatestCheckpointIfPossible()
         finish(with: .failure(DownloadEngineError.pausedByUser))
@@ -534,6 +568,7 @@ private actor ReceiverRunCoordinator {
     }
 
     func persistLatestCheckpointIfPossible() async {
+        guard !didCompleteProtocol else { return }
         guard let session = protocolSession else { return }
         await session.flushAndCloseOpenFile()
         guard var state = resumeState else { return }
@@ -679,7 +714,8 @@ private actor ReceiverRunCoordinator {
 
         let hooks = P2PReceiverHooks(
             onManifestReceived: { [weak self] manifest, tokenBytes in
-                await self?.handleManifestReceived(
+                guard let self else { throw CancellationError() }
+                try await self.handleManifestReceived(
                     manifest: manifest,
                     tokenBytes: tokenBytes,
                     jobID: jobID,
@@ -841,8 +877,13 @@ private actor ReceiverRunCoordinator {
         destinationDirectory: URL,
         allowOverwrite: Bool,
         resumeStore: P2PResumeStore
-    ) {
-        if mode == P2PWire.modeInitial, let tokenBytes {
+    ) throws {
+        if mode == P2PWire.modeInitial {
+            guard let tokenBytes else {
+                throw P2PShareError.protocolError(
+                    L10n.t("Invalid resumeToken format in manifest")
+                )
+            }
             let cleanManifest = P2PManifest(
                 version: manifest.version,
                 shareName: manifest.shareName,
@@ -866,8 +907,8 @@ private actor ReceiverRunCoordinator {
                 allowOverwrite: allowOverwrite,
                 expiresAt: Date().addingTimeInterval(P2PShareConstants.defaultResumeWindowSeconds)
             )
+            try resumeStore.save(state)
             self.resumeState = state
-            try? resumeStore.save(state)
         }
         emitProgress(
             bytesReceived: (resumeState?.completedFiles.reduce(UInt64(0)) { $0 + $1.size } ?? 0)
@@ -954,6 +995,7 @@ private actor ReceiverRunCoordinator {
     private func finish(with result: Result<Void, Error>) {
         guard !finished else { return }
         finished = true
+        finishResult = result
         teardownTransportAndTimers()
         signaling?.close()
         let cont = finishContinuation

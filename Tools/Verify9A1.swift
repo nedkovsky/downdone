@@ -548,6 +548,98 @@ struct Verify9A1 {
         check(parsed?.streams.first?.rotation == 90, "38. FFprobe rotation разобран")
         check(parsed?.streams.first?.isAttachedPicture == false, "38a. attached_pic разобран")
         check(parsed?.formatName.contains("mp4") == true, "38b. Контейнер разобран")
+        check(parsed?.duration == 19.0, "38d. FFprobe format.duration parsed")
+
+        let numericDurationJSON = """
+        {"streams":[{"codec_type":"audio","codec_name":"aac"}],"format":{"format_name":"m4a","duration":298.5}}
+        """
+        let numericParsed = try? MediaFileVerifier.parse(Data(numericDurationJSON.utf8))
+        check(numericParsed?.duration == 298.5, "38e. Numeric format.duration parsed")
+
+        let naDurationJSON = """
+        {"streams":[{"codec_type":"audio","codec_name":"aac"}],"format":{"format_name":"m4a","duration":"N/A"}}
+        """
+        let naParsed = try? MediaFileVerifier.parse(Data(naDurationJSON.utf8))
+        check(naParsed != nil && naParsed?.duration == nil, "38f. Non-numeric N/A duration parses as nil")
+
+        let truncatedProbe = ProbedMedia(
+            streams: [stream("video", "h264", width: 1920, height: 1080), stream("audio", "aac")],
+            formatName: "mov,mp4,m4a,3gp,3g2,mj2",
+            duration: 12.0
+        )
+        check((try? MediaFileVerifier.verify(
+            truncatedProbe,
+            options: videoOptions,
+            selection: landscapeSelection,
+            actualExtension: "mp4",
+            expectedDuration: 300.0
+        )) == nil, "38g. Truncated VOD video (12s vs 300s) rejected")
+
+        let validDurationProbe = ProbedMedia(
+            streams: [stream("video", "h264", width: 1920, height: 1080), stream("audio", "aac")],
+            formatName: "mov,mp4,m4a,3gp,3g2,mj2",
+            duration: 298.0
+        )
+        check((try? MediaFileVerifier.verify(
+            validDurationProbe,
+            options: videoOptions,
+            selection: landscapeSelection,
+            actualExtension: "mp4",
+            expectedDuration: 300.0
+        )) != nil, "38h. Valid VOD duration (298s vs 300s) accepted")
+
+        let zeroDurationProbe = ProbedMedia(
+            streams: [stream("video", "h264", width: 1920, height: 1080), stream("audio", "aac")],
+            formatName: "mov,mp4,m4a,3gp,3g2,mj2",
+            duration: 0.0
+        )
+        check((try? MediaFileVerifier.verify(
+            zeroDurationProbe,
+            options: videoOptions,
+            selection: landscapeSelection,
+            actualExtension: "mp4",
+            expectedDuration: nil
+        )) == nil, "38i. Zero-second empty container rejected even without expectedDuration")
+
+        let missingDurationProbe = ProbedMedia(
+            streams: [stream("video", "h264", width: 1920, height: 1080), stream("audio", "aac")],
+            formatName: "mov,mp4,m4a,3gp,3g2,mj2",
+            duration: nil
+        )
+        check((try? MediaFileVerifier.verify(
+            missingDurationProbe,
+            options: videoOptions,
+            selection: landscapeSelection,
+            actualExtension: "mp4",
+            expectedDuration: 300.0
+        )) == nil, "38j. Missing duration rejected when VOD expectedDuration >= 15s")
+
+        let truncatedAudioProbe = ProbedMedia(
+            streams: [stream("audio", "mp3")],
+            formatName: "mp3",
+            duration: 12.0
+        )
+        audioOptions.audioFormat = .mp3
+        check((try? MediaFileVerifier.verify(
+            truncatedAudioProbe,
+            options: audioOptions,
+            selection: mp3Selection,
+            actualExtension: "mp3",
+            expectedDuration: 300.0
+        )) == nil, "38k. Truncated VOD audio (12s vs 300s) rejected")
+
+        let validAudioProbe = ProbedMedia(
+            streams: [stream("audio", "mp3")],
+            formatName: "mp3",
+            duration: 298.0
+        )
+        check((try? MediaFileVerifier.verify(
+            validAudioProbe,
+            options: audioOptions,
+            selection: mp3Selection,
+            actualExtension: "mp3",
+            expectedDuration: 300.0
+        )) != nil, "38l. Valid VOD audio duration (298s vs 300s) accepted")
 
         let coverJSON = """
         {"streams":[

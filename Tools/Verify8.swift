@@ -156,6 +156,37 @@ struct Verify8 {
         check(cloudRequests.first?.engineID == .cloudPublic, "18. Облачная публичная ссылка → cloudPublic")
         check(cloudRequests.first?.providerID == .dropbox, "18a. Провайдер сохранён без аккаунта")
 
+        // Одиночный файл Яндекс Диска → publicKey и sourcePath == "/" + хеши
+        let yandexMockAPI = CannedYandexPublicAPI()
+        let yandexRegistry = ProviderRegistry(registerBuiltIns: false)
+        yandexRegistry.register(
+            provider: ProviderRegistry.yandexDiskProvider,
+            resolver: YandexLinkResolver(api: yandexMockAPI)
+        )
+        let yandexVM = await MainActor.run {
+            LinkDownloadViewModel(registry: yandexRegistry, api: yandexMockAPI)
+        }
+        await MainActor.run {
+            yandexVM.linkText = "https://disk.yandex.ru/i/singlefile123"
+        }
+        await yandexVM.resolveCurrentLink()
+        let yandexRequests = await MainActor.run { yandexVM.buildDownloadRequests() }
+        check(yandexRequests.count == 1, "19. Одиночный файл Яндекс Диска формирует 1 задание")
+        check(yandexRequests.first?.engineID == .publicHTTP, "19a. Одиночный файл Яндекса → publicHTTP")
+        check(
+            yandexRequests.first?.publicKey == "https://disk.yandex.ru/i/singlefile123",
+            "19b. Одиночный файл Яндекса заполняет publicKey"
+        )
+        check(yandexRequests.first?.sourcePath == "/", "19c. Одиночный файл Яндекса имеет sourcePath == '/'")
+        check(
+            yandexRequests.first?.metadata["md5"] == yandexMockAPI.sampleMD5,
+            "19d. Одиночный файл Яндекса сохраняет md5 в metadata"
+        )
+        check(
+            yandexRequests.first?.metadata["sha256"] == yandexMockAPI.sampleSHA256,
+            "19e. Одиночный файл Яндекса сохраняет sha256 в metadata"
+        )
+
         // =====================================================================
         print("— Ошибки")
 
@@ -324,5 +355,39 @@ private struct CannedDropboxResolver: LinkResolver {
             availableActions: [.download],
             payload: ["directURL": "https://dl.dropboxusercontent.com/s/abc/Report.pdf"]
         )
+    }
+}
+
+private struct CannedYandexPublicAPI: YandexPublicAPIProtocol {
+    let sampleMD5 = "d41d8cd98f00b204e9800998ecf8427e"
+    let sampleSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    func resource(
+        publicKey: String,
+        path: String,
+        limit: Int?,
+        offset: Int?
+    ) async throws -> PublicResource {
+        PublicResource(
+            name: "Report.pdf",
+            path: "/",
+            type: "file",
+            size: 12_345,
+            mimeType: "application/pdf",
+            modified: nil,
+            publicKey: publicKey,
+            publicURL: publicKey,
+            embedded: nil,
+            md5: sampleMD5,
+            sha256: sampleSHA256
+        )
+    }
+
+    func listAll(publicKey: String, path: String) async throws -> [PublicResource] {
+        []
+    }
+
+    func downloadLink(publicKey: String, path: String) async throws -> URL {
+        throw PublicAPIError.unsupportedLink
     }
 }

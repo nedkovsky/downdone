@@ -68,6 +68,12 @@ enum LANMessage {
     static let delivered: UInt8 = 0x36
     static let deliveryReceived: UInt8 = 0x37
     static let directoryBatch: UInt8 = 0x38
+    static let notesSync: UInt8 = 0x39
+}
+
+enum LANIncomingResult: Sendable {
+    case file(URL)
+    case notesSynced
 }
 
 struct LANChannel: Sendable {
@@ -178,6 +184,24 @@ enum LANTransfer {
         try? await channel.send(Data([LANMessage.deliveryReceived]))
     }
 
+    static func syncNotes(
+        over connection: LANConnection,
+        local: LANNotesPayload
+    ) async throws -> LANNotesPayload {
+        defer { connection.close() }
+        let validatedLocal = try LANNotesPolicy.validatePayload(local)
+        let encoded = try P2PCrypto.encodeJsonInner(LANMessage.notesSync, payload: validatedLocal)
+        guard encoded.count <= LANNotesPolicy.maxSyncPayloadBytes else { throw LANError.invalidFrame }
+        let channel = try await LANChannel.open(connection, role: .sender)
+        try await channel.send(encoded)
+        let replyFrame = try await channel.receive(timeout: .seconds(10))
+        guard replyFrame.count <= LANNotesPolicy.maxSyncPayloadBytes else { throw LANError.invalidFrame }
+        let remote = try P2PCrypto.decodeJsonInner(
+            replyFrame, expectedType: LANMessage.notesSync, as: LANNotesPayload.self
+        )
+        return try LANNotesPolicy.validatePayload(remote)
+    }
+
     static func receive(
         over connection: LANConnection,
         approval: @escaping @Sendable (LANOffer, String) async throws -> URL?,
@@ -185,7 +209,44 @@ enum LANTransfer {
     ) async throws -> URL {
         defer { connection.close() }
         let channel = try await LANChannel.open(connection, role: .receiver)
-        var offer = try await P2PCrypto.decodeJsonInner(channel.receive(), expectedType: LANMessage.offer, as: LANOffer.self)
+        let firstFrame = try await channel.receive()
+        return try await receiveOffer(firstFrame, over: channel, approval: approval, progress: progress)
+    }
+
+    static func receiveIncoming(
+        over connection: LANConnection,
+        approval: @escaping @Sendable (LANOffer, String) async throws -> URL?,
+        progress: @escaping Progress = { _, _ in },
+        onNotesSync: @escaping @Sendable (LANNotesPayload) async throws -> LANNotesPayload
+    ) async throws -> LANIncomingResult {
+        defer { connection.close() }
+        let channel = try await LANChannel.open(connection, role: .receiver)
+        let firstFrame = try await channel.receive(timeout: .seconds(15))
+        guard let messageType = firstFrame.first else { throw LANError.protocolViolation }
+        if messageType == LANMessage.notesSync {
+            guard firstFrame.count <= LANNotesPolicy.maxSyncPayloadBytes else { throw LANError.invalidFrame }
+            let remote = try P2PCrypto.decodeJsonInner(
+                firstFrame, expectedType: LANMessage.notesSync, as: LANNotesPayload.self
+            )
+            let validatedRemote = try LANNotesPolicy.validatePayload(remote)
+            let reply = try await onNotesSync(validatedRemote)
+            let validatedReply = try LANNotesPolicy.validatePayload(reply)
+            let encodedReply = try P2PCrypto.encodeJsonInner(LANMessage.notesSync, payload: validatedReply)
+            guard encodedReply.count <= LANNotesPolicy.maxSyncPayloadBytes else { throw LANError.invalidFrame }
+            try await channel.send(encodedReply)
+            return .notesSynced
+        }
+        let delivered = try await receiveOffer(firstFrame, over: channel, approval: approval, progress: progress)
+        return .file(delivered)
+    }
+
+    private static func receiveOffer(
+        _ firstFrame: Data,
+        over channel: LANChannel,
+        approval: @escaping @Sendable (LANOffer, String) async throws -> URL?,
+        progress: @escaping Progress
+    ) async throws -> URL {
+        var offer = try P2PCrypto.decodeJsonInner(firstFrame, expectedType: LANMessage.offer, as: LANOffer.self)
         try validateOffer(offer)
         // Only a key verified against this connection can reach the approval callback.
         let verifiedKey = offer.deviceKey.flatMap { rawKey -> Data? in

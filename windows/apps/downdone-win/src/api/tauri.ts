@@ -18,6 +18,7 @@ import type {
   EnqueueTorrentRequest,
   LanMobileSnapshot,
   LanFtpSettings,
+  LanNote,
   LanSnapshot,
   ShareFileDetails,
   OAuthPendingResultDto,
@@ -35,6 +36,8 @@ import type {
 
 export const api = {
   lanGetState: () => invoke<LanSnapshot>('lan_get_state'),
+  lanAddNote: (text: string) => invoke<LanNote>('lan_add_note', { text }),
+  lanDeleteNote: (noteId: string) => invoke<boolean>('lan_delete_note', { noteId }),
   lanSetReceiving: (enabled: boolean) => invoke<void>('lan_set_receiving', { enabled }),
   lanSetBrowsing: (enabled: boolean, sharing: boolean) => invoke<void>('lan_set_browsing', { enabled, sharing }),
   lanSetDeviceName: (name: string) => invoke<LanSnapshot>('lan_set_device_name', { name }),

@@ -541,6 +541,193 @@ struct VerifyHTTP {
             check(false, "повтор HTTP-задания создаёт новое выполнение")
         }
 
+        // MARK: - Aria2 integrity & edge-case regressions
+
+        // 1. Orphaned hidden .aria2 when destination file is missing
+        let orphanDestination = testRoot.appendingPathComponent("orphan.bin")
+        let orphanStateURL = URL(fileURLWithPath: orphanDestination.path + ".aria2")
+        let orphanJob = makeJob(
+            url: base.appendingPathComponent("slow-range"),
+            name: "orphan.bin",
+            destination: orphanDestination,
+            size: server.payloadSize
+        )
+        let orphanTask = Task {
+            try await engine.download(job: orphanJob) { _ in }
+        }
+        let orphanStarted = await waitUntil(timeout: 20) {
+            fileSize(orphanDestination) > 100_000
+                && FileManager.default.fileExists(atPath: orphanStateURL.path)
+        }
+        check(orphanStarted, "orphan тест: начата загрузка и создан .aria2")
+        orphanTask.cancel()
+        _ = try? await orphanTask.value
+        try? FileManager.default.removeItem(at: orphanDestination)
+        check(
+            !FileManager.default.fileExists(atPath: orphanDestination.path)
+                && FileManager.default.fileExists(atPath: orphanStateURL.path),
+            "orphan тест: файл удалён вручную, скрытый .aria2 остался"
+        )
+        let orphanRestartJob = makeJob(
+            url: base.appendingPathComponent("slow-range"),
+            name: "orphan.bin",
+            destination: orphanDestination,
+            size: server.payloadSize,
+            allowOverwrite: false
+        )
+        do {
+            try await engine.download(job: orphanRestartJob) { _ in }
+            check(fileSize(orphanDestination) == server.payloadSize, "orphan .aria2 очищен и файл скачан с нуля")
+            check(sha256(orphanDestination) == server.payloadSHA256, "orphan файл без нулевых дыр (SHA-256 совпадает)")
+        } catch {
+            check(false, "orphan перезапуск: \(error.localizedDescription)")
+        }
+
+        // 2. Extra server tests: Range disappears + unknown-size ZIP + prepareForTermination
+        if let extraServer = try? ExtraAria2TestServer() {
+            defer { extraServer.stop() }
+            let extraBase = URL(string: "http://127.0.0.1:\(extraServer.port)")!
+
+            // 2a. Server stops supporting Range between pause and resume
+            let toggleDest = testRoot.appendingPathComponent("toggle-range.bin")
+            let toggleStateURL = URL(fileURLWithPath: toggleDest.path + ".aria2")
+            let toggleJob = makeJob(
+                url: extraBase.appendingPathComponent("toggle-range"),
+                name: "toggle-range.bin",
+                destination: toggleDest,
+                size: extraServer.payloadSize
+            )
+            let toggleTask = Task {
+                try await engine.download(job: toggleJob) { _ in }
+            }
+            let toggleStarted = await waitUntil(timeout: 20) {
+                fileSize(toggleDest) > 65_536
+                    && FileManager.default.fileExists(atPath: toggleStateURL.path)
+            }
+            check(toggleStarted, "toggle-range тест: начата загрузка с Range")
+            toggleTask.cancel()
+            _ = try? await toggleTask.value
+
+            // Flip server to no-range mode
+            _ = try? await URLSession.shared.data(from: extraBase.appendingPathComponent("control-disable-range"))
+
+            let noOverwriteResume = makeJob(
+                url: extraBase.appendingPathComponent("toggle-range"),
+                name: "toggle-range.bin",
+                destination: toggleDest,
+                size: extraServer.payloadSize,
+                allowOverwrite: false
+            )
+            do {
+                try await engine.download(job: noOverwriteResume) { _ in }
+                check(false, "без allowOverwrite при потере Range возвращается resumeUnavailable")
+            } catch let error as Aria2EngineError {
+                check(error == .resumeUnavailable, "без allowOverwrite при потере Range ошибка == resumeUnavailable")
+            } catch {
+                check(false, "неожиданная ошибка потери Range: \(error)")
+            }
+
+            let overwriteResume = makeJob(
+                url: extraBase.appendingPathComponent("toggle-range"),
+                name: "toggle-range.bin",
+                destination: toggleDest,
+                size: extraServer.payloadSize,
+                allowOverwrite: true
+            )
+            do {
+                try await engine.download(job: overwriteResume) { _ in }
+                check(fileSize(toggleDest) == extraServer.payloadSize, "при allowOverwrite и потере Range файл перезапущен с байта 0")
+                check(sha256(toggleDest) == extraServer.payloadSHA256, "перезапущенный файл при потере Range совпадает по SHA-256")
+            } catch {
+                check(false, "перезапуск при потере Range: \(error.localizedDescription)")
+            }
+
+            // 2b. Truncated unknown-size ZIP without EOCD MUST be rejected
+            let truncZipDest = testRoot.appendingPathComponent("truncated-folder.zip")
+            let truncZipJob = DownloadJob(
+                accountID: "http",
+                remoteName: "",
+                providerID: .dropbox,
+                engineID: .aria2,
+                resourceType: .file,
+                sourcePath: extraBase.appendingPathComponent("chunked-truncated-zip").absoluteString,
+                name: "truncated-folder.zip",
+                isDirectory: false,
+                destinationURL: truncZipDest,
+                expectedSize: nil,
+                allowOverwrite: false,
+                metadata: ["domain": "127.0.0.1", "folderZip": "true"]
+            )
+            do {
+                try await engine.download(job: truncZipJob) { _ in }
+                check(false, "усечённый chunked ZIP без EOCD отклоняется")
+            } catch {
+                check(true, "усечённый chunked ZIP без EOCD не помечается completed")
+            }
+
+            // Valid unknown-size chunked ZIP with EOCD succeeds
+            let validZipDest = testRoot.appendingPathComponent("valid-folder.zip")
+            let validZipJob = DownloadJob(
+                accountID: "http",
+                remoteName: "",
+                providerID: .dropbox,
+                engineID: .aria2,
+                resourceType: .file,
+                sourcePath: extraBase.appendingPathComponent("chunked-valid-zip").absoluteString,
+                name: "valid-folder.zip",
+                isDirectory: false,
+                destinationURL: validZipDest,
+                expectedSize: nil,
+                allowOverwrite: false,
+                metadata: ["domain": "127.0.0.1", "folderZip": "true"]
+            )
+            do {
+                try await engine.download(job: validZipJob) { _ in }
+                check(fileSize(validZipDest) > 22, "валидный chunked ZIP с EOCD завершается успешно")
+            } catch {
+                check(false, "валидный chunked ZIP с EOCD упал: \(error.localizedDescription)")
+            }
+
+            // 0-byte chunked stream without Content-Length rejected
+            let emptyChunkedDest = testRoot.appendingPathComponent("empty-chunked.bin")
+            let emptyChunkedJob = makeJob(
+                url: extraBase.appendingPathComponent("chunked-empty"),
+                name: "empty-chunked.bin",
+                destination: emptyChunkedDest,
+                size: nil
+            )
+            do {
+                try await engine.download(job: emptyChunkedJob) { _ in }
+                check(false, "пустой chunked поток (0 байт) отклоняется")
+            } catch {
+                check(true, "пустой chunked поток (0 байт) не помечается completed")
+            }
+
+            // 2c. prepareForTermination cleanly shuts down active aria2 RPC
+            let termDest = testRoot.appendingPathComponent("term-slow.bin")
+            let termStateURL = URL(fileURLWithPath: termDest.path + ".aria2")
+            let termJob = makeJob(
+                url: base.appendingPathComponent("slow-range"),
+                name: "term-slow.bin",
+                destination: termDest,
+                size: server.payloadSize
+            )
+            let termTask = Task {
+                try await engine.download(job: termJob) { _ in }
+            }
+            let termStarted = await waitUntil(timeout: 20) {
+                fileSize(termDest) > 65_536
+                    && FileManager.default.fileExists(atPath: termStateURL.path)
+            }
+            check(termStarted, "prepareForTermination: медленная загрузка активна")
+            await engine.prepareForTermination()
+            termTask.cancel()
+            _ = try? await termTask.value
+            check(FileManager.default.fileExists(atPath: termStateURL.path), "prepareForTermination: .aria2 сохранён после штатного завершения")
+        } else {
+            check(false, "ExtraAria2TestServer не запустился")
+        }
+
         print("Временный каталог теста: \(testRoot.path)")
         print(failures == 0 ? "ИТОГ: все проверки пройдены" : "ИТОГ: ошибок — \(failures)")
         exit(failures == 0 ? 0 : 1)
@@ -665,6 +852,153 @@ private final class TestServer {
             guard let byte = try? handle.read(upToCount: 1), !byte.isEmpty else {
                 break
             }
+            if byte.first == 0x0A { break }
+            data.append(byte)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+private final class ExtraAria2TestServer {
+    let port: Int
+    let payloadSize: Int64
+    let payloadSHA256: String
+    private let process: Process
+    private let scriptURL: URL
+
+    init() throws {
+        let serverCode = """
+        import hashlib, io, sys, threading, time, zipfile
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import urlparse
+
+        PAYLOAD = bytes((i * 11 + 5) & 0xFF for i in range(2 * 1024 * 1024))
+        LOCK = threading.Lock()
+        STATE = {"range_enabled": True}
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.comment = b"DownDone-Archive-Comment"
+            zf.writestr("hello.txt", b"hello world\\n" * 64)
+        VALID_ZIP = buf.getvalue()
+        TRUNCATED_ZIP = VALID_ZIP[:-25]
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt, *args): pass
+            def do_HEAD(self): self.route(head=True)
+            def do_GET(self): self.route(head=False)
+            def route(self, head):
+                path = urlparse(self.path).path
+                if path == "/control-disable-range":
+                    with LOCK:
+                        STATE["range_enabled"] = False
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    if not head: self.wfile.write(b"ok")
+                elif path == "/toggle-range":
+                    with LOCK:
+                        range_enabled = STATE["range_enabled"]
+                    total = len(PAYLOAD)
+                    start, end, status = 0, total - 1, 200
+                    rh = self.headers.get("Range") if range_enabled else None
+                    if rh and rh.startswith("bytes="):
+                        spec = rh[6:].split(",", 1)[0].strip()
+                        left, right = spec.split("-", 1)
+                        if left: start = int(left)
+                        if right: end = min(int(right), total - 1)
+                        if start < total: status = 206
+                    body = PAYLOAD[start:end + 1]
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    if range_enabled:
+                        self.send_header("Accept-Ranges", "bytes")
+                    if status == 206:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.end_headers()
+                    if head: return
+                    try:
+                        for offset in range(0, len(body), 65536):
+                            self.wfile.write(body[offset:offset + 65536])
+                            self.wfile.flush()
+                            if range_enabled:
+                                time.sleep(0.15)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                elif path == "/chunked-truncated-zip":
+                    self.send_chunked(head, TRUNCATED_ZIP, "application/zip")
+                elif path == "/chunked-valid-zip":
+                    self.send_chunked(head, VALID_ZIP, "application/zip")
+                elif path == "/chunked-empty":
+                    self.send_chunked(head, b"", "application/octet-stream")
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+            def send_chunked(self, head, data, content_type):
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                if head:
+                    return
+                if data:
+                    self.wfile.write(f"{len(data):x}\\r\\n".encode() + data + b"\\r\\n")
+                self.wfile.write(b"0\\r\\n\\r\\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        print(f"PORT={server.server_address[1]}", flush=True)
+        print(f"SHA256={hashlib.sha256(PAYLOAD).hexdigest()}", flush=True)
+        server.serve_forever()
+        """
+
+        scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yd-extra-http-server-\(UUID().uuidString).py")
+        try Data(serverCode.utf8).write(to: scriptURL)
+
+        process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [scriptURL.path]
+        process.environment = ProcessInfo.processInfo.environment.merging(
+            ["PYTHONUNBUFFERED": "1"]
+        ) { _, new in new }
+
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+
+        let portLine = Self.readLine(stdout.fileHandleForReading)
+        let hashLine = Self.readLine(stdout.fileHandleForReading)
+        guard portLine.hasPrefix("PORT="),
+              let parsedPort = Int(portLine.dropFirst("PORT=".count)),
+              hashLine.hasPrefix("SHA256=") else {
+            process.terminate()
+            try? FileManager.default.removeItem(at: scriptURL)
+            throw NSError(domain: "VerifyHTTP", code: 2)
+        }
+        port = parsedPort
+        payloadSHA256 = String(hashLine.dropFirst("SHA256=".count))
+        payloadSize = Int64(2 * 1024 * 1024)
+    }
+
+    func stop() {
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        try? FileManager.default.removeItem(at: scriptURL)
+    }
+
+    private static func readLine(_ handle: FileHandle) -> String {
+        var data = Data()
+        while true {
+            guard let byte = try? handle.read(upToCount: 1), !byte.isEmpty else { break }
             if byte.first == 0x0A { break }
             data.append(byte)
         }

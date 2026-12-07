@@ -269,6 +269,7 @@ pub struct P2pPreparedSendDto {
 pub struct P2pReceiveStartedDto {
     pub receive_id: String,
     pub job_id: String,
+    pub staging_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

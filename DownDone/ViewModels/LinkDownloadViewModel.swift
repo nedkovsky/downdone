@@ -349,7 +349,30 @@ final class LinkDownloadViewModel: ObservableObject {
         let resource = try await api.resource(publicKey: publicKey, path: "/")
         guard activeRequestID == requestID else { return }
 
-        self.resolvedLink = resolved
+        var updatedMetadata = resolved.metadata
+        if let md5 = resource.md5, !md5.isEmpty, updatedMetadata["md5"] == nil {
+            updatedMetadata["md5"] = md5
+        }
+        if let sha256 = resource.sha256, !sha256.isEmpty, updatedMetadata["sha256"] == nil {
+            updatedMetadata["sha256"] = sha256
+        }
+        if updatedMetadata != resolved.metadata {
+            self.resolvedLink = ResolvedLink(
+                providerID: resolved.providerID,
+                originalURL: resolved.originalURL,
+                normalizedURL: resolved.normalizedURL,
+                resourceType: resolved.resourceType,
+                name: resolved.name,
+                size: resolved.size,
+                metadata: updatedMetadata,
+                availableActions: resolved.availableActions,
+                payload: resolved.payload,
+                mediaCollection: resolved.mediaCollection,
+                mediaMetadata: resolved.mediaMetadata
+            )
+        } else {
+            self.resolvedLink = resolved
+        }
         if resource.isDirectory {
             yandexFolder = YandexFolderInfo(publicKey: publicKey, name: resource.name)
         }
@@ -1026,19 +1049,24 @@ final class LinkDownloadViewModel: ObservableObject {
 
         let isHTTP = providerID == .http
         let isCloudPublic = [ProviderID.googleDrive, .dropbox, .oneDrive].contains(providerID)
+        let isYandexPublic = providerID == .yandexDisk
 
         let localName = PublicURLPolicy.uniqueLocalName(link.name, usedNames: &usedNames)
         let destination = destinationDirectory.appendingPathComponent(localName, isDirectory: false)
+        let publicKey = isYandexPublic
+            ? (link.payload["publicKey"] ?? link.normalizedURL.absoluteString)
+            : nil
+        let sourcePath = isYandexPublic ? "/" : link.normalizedURL.absoluteString
 
         return [
             DownloadRequest(
                 accountID: isHTTP ? "http" : "public",
                 remoteName: "",
-                publicKey: nil,
+                publicKey: publicKey,
                 providerID: providerID,
                 engineID: isHTTP ? .aria2 : (isCloudPublic ? .cloudPublic : .publicHTTP),
                 resourceType: .file,
-                sourcePath: link.normalizedURL.absoluteString,
+                sourcePath: sourcePath,
                 name: link.name,
                 isDirectory: false,
                 expectedSize: link.size,

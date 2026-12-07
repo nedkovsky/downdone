@@ -290,4 +290,16 @@ export const ru: TranslationDict = {
   closeBehaviorAsk: 'Спрашивать каждый раз',
   closeBehaviorMinimize: 'Сворачивать в трей',
   closeBehaviorQuit: 'Выходить',
+  // Quick Notes
+  quickNotes: 'Быстрые заметки',
+  quickNotesPlaceholder: 'Напишите заметку для устройств в сети…',
+  postNote: 'Разместить',
+  quickNotesLimitReached: 'Достигнут лимит заметок. Удалите одну, чтобы разместить новую.',
+  quickNotesEmpty: 'Общих заметок пока нет.',
+  quickNotesNoDevicesHint: 'Подключите другое устройство к той же сети, чтобы заметки стали доступны на нём.',
+  copy: 'Копировать',
+  deleteNote: 'Удалить заметку',
+  justNow: 'Только что',
+  showMore: 'Показать полностью',
+  showLess: 'Свернуть',
 };

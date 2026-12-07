@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct PublicProgressSnapshot: Sendable {
@@ -9,9 +10,14 @@ struct PublicProgressSnapshot: Sendable {
 /// Файлы пишутся потоково в скрытый partial-файл; при повторе используется Range.
 struct PublicDownloadEngine: Sendable {
     let api: any YandexPublicAPIProtocol
+    private let isAllowedDownloadURL: @Sendable (URL) -> Bool
 
-    init(api: any YandexPublicAPIProtocol = YandexPublicAPI.shared) {
+    init(
+        api: any YandexPublicAPIProtocol = YandexPublicAPI.shared,
+        isAllowedDownloadURL: @escaping @Sendable (URL) -> Bool = PublicURLPolicy.isAllowedDownloadURL
+    ) {
         self.api = api
+        self.isAllowedDownloadURL = isAllowedDownloadURL
     }
 
     func download(
@@ -21,6 +27,8 @@ struct PublicDownloadEngine: Sendable {
         destinationURL: URL,
         expectedSize: Int64?,
         allowOverwrite: Bool,
+        expectedSHA256: String? = nil,
+        expectedMD5: String? = nil,
         progress: @escaping @Sendable (PublicProgressSnapshot) -> Void
     ) async throws {
         if isDirectory {
@@ -38,6 +46,9 @@ struct PublicDownloadEngine: Sendable {
                 destination: destinationURL,
                 expectedSize: expectedSize,
                 allowOverwrite: allowOverwrite,
+                isFolderItem: false,
+                expectedSHA256: expectedSHA256,
+                expectedMD5: expectedMD5,
                 baseCompletedBytes: 0,
                 aggregateTotal: expectedSize,
                 progress: progress
@@ -78,7 +89,9 @@ struct PublicDownloadEngine: Sendable {
                     let file = PlannedPublicFile(
                         apiPath: item.path.isEmpty ? joinedAPIPath(apiPath, item.name) : item.path,
                         relativePath: localName,
-                        size: item.size
+                        size: item.size,
+                        sha256: item.sha256,
+                        md5: item.md5
                     )
                     files.append(file)
                     total += max(0, item.size ?? 0)
@@ -109,23 +122,15 @@ struct PublicDownloadEngine: Sendable {
                 withIntermediateDirectories: true
             )
 
-            if let size = file.size,
-               let existingSize = Self.fileSize(at: fileDestination),
-               existingSize == size {
-                completedBytes += size
-                progress(PublicProgressSnapshot(
-                    bytes: completedBytes,
-                    totalBytes: total > 0 ? total : nil
-                ))
-                continue
-            }
-
             try await downloadFile(
                 publicKey: publicKey,
                 apiPath: file.apiPath,
                 destination: fileDestination,
                 expectedSize: file.size,
                 allowOverwrite: allowOverwrite,
+                isFolderItem: true,
+                expectedSHA256: file.sha256,
+                expectedMD5: file.md5,
                 baseCompletedBytes: completedBytes,
                 aggregateTotal: total > 0 ? total : nil,
                 progress: progress
@@ -151,35 +156,120 @@ struct PublicDownloadEngine: Sendable {
         destination: URL,
         expectedSize: Int64?,
         allowOverwrite: Bool,
+        isFolderItem: Bool,
+        expectedSHA256: String?,
+        expectedMD5: String?,
         baseCompletedBytes: Int64,
         aggregateTotal: Int64?,
         progress: @escaping @Sendable (PublicProgressSnapshot) -> Void
     ) async throws {
-        if let expectedSize,
-           let existing = Self.fileSize(at: destination),
-           existing == expectedSize {
-            progress(PublicProgressSnapshot(
-                bytes: baseCompletedBytes + existing,
-                totalBytes: aggregateTotal ?? expectedSize
-            ))
-            return
-        }
+        let normalizedSHA256 = Self.normalizedHex(expectedSHA256)
+        let normalizedMD5 = Self.normalizedHex(expectedMD5)
+        let hasExpectedChecksum = (normalizedSHA256 != nil || normalizedMD5 != nil)
+        let identity = Self.partialIdentity(
+            publicKey: publicKey,
+            apiPath: apiPath,
+            expectedSize: expectedSize,
+            sha256: normalizedSHA256,
+            md5: normalizedMD5
+        )
 
-        if FileManager.default.fileExists(atPath: destination.path) && !allowOverwrite {
-            throw PublicDownloadConflict.destinationExists
+        if FileManager.default.fileExists(atPath: destination.path) {
+            let existingSize = Self.fileSize(at: destination)
+            let sizeMatches = expectedSize == nil || existingSize == expectedSize
+            if !allowOverwrite {
+                if isFolderItem,
+                   hasExpectedChecksum,
+                   sizeMatches,
+                   Self.matchesChecksums(
+                       at: destination,
+                       expectedSHA256: normalizedSHA256,
+                       expectedMD5: normalizedMD5
+                   ) {
+                    if let existingSize {
+                        progress(PublicProgressSnapshot(
+                            bytes: baseCompletedBytes + existingSize,
+                            totalBytes: aggregateTotal ?? expectedSize
+                        ))
+                    }
+                    return
+                }
+                throw PublicDownloadConflict.destinationExists
+            } else {
+                if hasExpectedChecksum {
+                    if sizeMatches,
+                       Self.matchesChecksums(
+                           at: destination,
+                           expectedSHA256: normalizedSHA256,
+                           expectedMD5: normalizedMD5
+                       ) {
+                        if let existingSize {
+                            progress(PublicProgressSnapshot(
+                                bytes: baseCompletedBytes + existingSize,
+                                totalBytes: aggregateTotal ?? expectedSize
+                            ))
+                        }
+                        return
+                    }
+                } else if isFolderItem,
+                          let expectedSize,
+                          let existingSize,
+                          existingSize == expectedSize {
+                    progress(PublicProgressSnapshot(
+                        bytes: baseCompletedBytes + existingSize,
+                        totalBytes: aggregateTotal ?? expectedSize
+                    ))
+                    return
+                }
+            }
         }
 
         let partialURL = Self.partialURL(for: destination)
-        if let expectedSize,
-           let partialSize = Self.fileSize(at: partialURL),
-           partialSize == expectedSize {
-            try Self.finalize(partialURL: partialURL, destination: destination, allowOverwrite: allowOverwrite)
-            progress(PublicProgressSnapshot(
-                bytes: baseCompletedBytes + expectedSize,
-                totalBytes: aggregateTotal ?? expectedSize
-            ))
-            return
+        let sidecarURL = Self.sidecarURL(for: partialURL)
+        var existingSidecar: PublicPartialSidecar?
+
+        if FileManager.default.fileExists(atPath: partialURL.path) {
+            if let sidecar = Self.readSidecar(at: sidecarURL),
+               sidecar.identity == identity {
+                existingSidecar = sidecar
+                if let expectedSize,
+                   let partialSize = Self.fileSize(at: partialURL),
+                   partialSize == expectedSize {
+                    if !hasExpectedChecksum || Self.matchesChecksums(
+                        at: partialURL,
+                        expectedSHA256: normalizedSHA256,
+                        expectedMD5: normalizedMD5
+                    ) {
+                        try Self.finalize(
+                            partialURL: partialURL,
+                            sidecarURL: sidecarURL,
+                            destination: destination,
+                            allowOverwrite: allowOverwrite
+                        )
+                        progress(PublicProgressSnapshot(
+                            bytes: baseCompletedBytes + expectedSize,
+                            totalBytes: aggregateTotal ?? expectedSize
+                        ))
+                        return
+                    } else {
+                        Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
+                        existingSidecar = nil
+                    }
+                }
+            } else {
+                Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: sidecarURL)
         }
+
+        let initialSidecar = PublicPartialSidecar(
+            identity: identity,
+            etag: existingSidecar?.etag,
+            lastModified: existingSidecar?.lastModified
+        )
+        try Self.writeSidecar(initialSidecar, to: sidecarURL)
+        let sidecarBox = SidecarStateBox(sidecar: initialSidecar, sidecarURL: sidecarURL)
 
         let maxAttempts = 5
         var lastError: Error?
@@ -202,10 +292,21 @@ struct PublicDownloadEngine: Sendable {
             }
 
             do {
+                let hasPartialBytes = (Self.fileSize(at: partialURL) ?? 0) > 0
+                let ifRange = hasPartialBytes ? sidecarBox.ifRangeValidator() : nil
                 let downloader = try HTTPRangeDownloader(
                     url: downloadURL,
                     partialURL: partialURL,
-                    expectedTotal: expectedSize
+                    expectedTotal: expectedSize,
+                    ifRangeValidator: ifRange,
+                    isAllowedDownloadURL: isAllowedDownloadURL,
+                    onValidators: { etag, lastModified, isFullReset in
+                        sidecarBox.updateValidators(
+                            etag: etag,
+                            lastModified: lastModified,
+                            isFullReset: isFullReset
+                        )
+                    }
                 ) { fileBytes in
                     progress(PublicProgressSnapshot(
                         bytes: baseCompletedBytes + fileBytes,
@@ -214,13 +315,41 @@ struct PublicDownloadEngine: Sendable {
                 }
                 _ = try await downloader.start()
 
-                if let expectedSize,
-                   let actualSize = Self.fileSize(at: partialURL),
-                   actualSize != expectedSize {
-                    throw PublicDownloadError.sizeMismatch(expected: expectedSize, actual: actualSize)
+                let actualSize = Self.fileSize(at: partialURL)
+                if let expectedSize {
+                    let actual = actualSize ?? -1
+                    if actual != expectedSize {
+                        throw PublicDownloadError.sizeMismatch(expected: expectedSize, actual: actual)
+                    }
+                } else if (actualSize ?? 0) == 0 && !downloader.reportedZeroLength {
+                    Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
+                    throw PublicDownloadError.emptyFile
                 }
 
-                try Self.finalize(partialURL: partialURL, destination: destination, allowOverwrite: allowOverwrite)
+                if hasExpectedChecksum {
+                    let matched: Bool
+                    do {
+                        matched = try Self.verifyChecksums(
+                            at: partialURL,
+                            expectedSHA256: normalizedSHA256,
+                            expectedMD5: normalizedMD5
+                        )
+                    } catch {
+                        Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
+                        throw error
+                    }
+                    guard matched else {
+                        Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
+                        throw PublicDownloadError.checksumMismatch(fileName: destination.lastPathComponent)
+                    }
+                }
+
+                try Self.finalize(
+                    partialURL: partialURL,
+                    sidecarURL: sidecarURL,
+                    destination: destination,
+                    allowOverwrite: allowOverwrite
+                )
 
                 if let finalSize = Self.fileSize(at: destination) {
                     progress(PublicProgressSnapshot(
@@ -234,7 +363,7 @@ struct PublicDownloadEngine: Sendable {
             } catch let error as HTTPRangeDownloadError {
                 lastError = error
                 if case .rangeNotSatisfiable = error {
-                    try? FileManager.default.removeItem(at: partialURL)
+                    Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
                 }
                 if case .httpStatus(let status) = error,
                    [401, 403, 410].contains(status) {
@@ -327,7 +456,115 @@ struct PublicDownloadEngine: Sendable {
             .appendingPathComponent(".\(destination.lastPathComponent).downdone-part")
     }
 
-    private static func finalize(partialURL: URL, destination: URL, allowOverwrite: Bool) throws {
+    static func sidecarURL(for partialURL: URL) -> URL {
+        partialURL.appendingPathExtension("json")
+    }
+
+    static func partialIdentity(
+        publicKey: String,
+        apiPath: String,
+        expectedSize: Int64?,
+        sha256: String?,
+        md5: String?
+    ) -> String {
+        let sizeToken = expectedSize.map(String.init) ?? "unknown"
+        let hashToken = normalizedHex(sha256) ?? normalizedHex(md5) ?? ""
+        let raw = "\(publicKey)|\(apiPath)|\(sizeToken)|\(hashToken)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func normalizedHex(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func readSidecar(at url: URL) -> PublicPartialSidecar? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(PublicPartialSidecar.self, from: data)
+    }
+
+    fileprivate static func writeSidecar(_ sidecar: PublicPartialSidecar, to url: URL) throws {
+        let data = try JSONEncoder().encode(sidecar)
+        do {
+            try data.write(to: url, options: [.atomic])
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: url.path
+            )
+        } catch {
+            throw PublicDownloadError.writeFailed(error.localizedDescription)
+        }
+    }
+
+    private static func removePartialAndSidecar(partialURL: URL, sidecarURL: URL) {
+        try? FileManager.default.removeItem(at: partialURL)
+        try? FileManager.default.removeItem(at: sidecarURL)
+    }
+
+    private static func matchesChecksums(
+        at url: URL,
+        expectedSHA256: String?,
+        expectedMD5: String?
+    ) -> Bool {
+        (try? verifyChecksums(at: url, expectedSHA256: expectedSHA256, expectedMD5: expectedMD5)) == true
+    }
+
+    private static func verifyChecksums(
+        at url: URL,
+        expectedSHA256: String?,
+        expectedMD5: String?
+    ) throws -> Bool {
+        let targetSHA256 = normalizedHex(expectedSHA256)
+        let targetMD5 = normalizedHex(expectedMD5)
+        guard targetSHA256 != nil || targetMD5 != nil else { return true }
+
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            throw PublicDownloadError.checksumVerificationFailed(
+                L10n.t("Failed to open file to compute SHA-256.")
+            )
+        }
+        defer { try? handle.close() }
+
+        var sha256Hasher = targetSHA256 != nil ? SHA256() : nil
+        var md5Hasher = targetMD5 != nil ? Insecure.MD5() : nil
+
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: 256 * 1024)
+            } catch {
+                throw PublicDownloadError.checksumVerificationFailed(
+                    L10n.t("Read error during SHA-256 verification.")
+                )
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            sha256Hasher?.update(data: chunk)
+            md5Hasher?.update(data: chunk)
+        }
+
+        if let targetSHA256, let sha256Hasher {
+            let actual = sha256Hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            if actual != targetSHA256 {
+                return false
+            }
+        }
+        if let targetMD5, let md5Hasher {
+            let actual = md5Hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            if actual != targetMD5 {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func finalize(
+        partialURL: URL,
+        sidecarURL: URL,
+        destination: URL,
+        allowOverwrite: Bool
+    ) throws {
         let manager = FileManager.default
         if manager.fileExists(atPath: destination.path) {
             guard allowOverwrite else {
@@ -336,6 +573,53 @@ struct PublicDownloadEngine: Sendable {
             try manager.removeItem(at: destination)
         }
         try manager.moveItem(at: partialURL, to: destination)
+        try? manager.removeItem(at: sidecarURL)
+    }
+}
+
+private struct PublicPartialSidecar: Codable, Sendable {
+    let identity: String
+    var etag: String?
+    var lastModified: String?
+}
+
+private final class SidecarStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sidecar: PublicPartialSidecar
+    private let sidecarURL: URL
+
+    init(sidecar: PublicPartialSidecar, sidecarURL: URL) {
+        self.sidecar = sidecar
+        self.sidecarURL = sidecarURL
+    }
+
+    func ifRangeValidator() -> String? {
+        lock.lock()
+        let etag = sidecar.etag
+        let lastModified = sidecar.lastModified
+        lock.unlock()
+
+        if let etag, !etag.isEmpty, !etag.hasPrefix("W/"), !etag.hasPrefix("w/") {
+            return etag
+        }
+        if let lastModified, !lastModified.isEmpty {
+            return lastModified
+        }
+        return nil
+    }
+
+    func updateValidators(etag: String?, lastModified: String?, isFullReset: Bool) {
+        lock.lock()
+        if isFullReset {
+            sidecar.etag = etag
+            sidecar.lastModified = lastModified
+        } else {
+            if let etag { sidecar.etag = etag }
+            if let lastModified { sidecar.lastModified = lastModified }
+        }
+        let snapshot = sidecar
+        lock.unlock()
+        try? PublicDownloadEngine.writeSidecar(snapshot, to: sidecarURL)
     }
 }
 
@@ -343,6 +627,8 @@ private struct PlannedPublicFile {
     let apiPath: String
     let relativePath: String
     let size: Int64?
+    let sha256: String?
+    let md5: String?
 }
 
 private struct LocalPathAllocator {
@@ -381,6 +667,9 @@ enum PublicDownloadError: LocalizedError {
     case rangeNotSatisfiable
     case writeFailed(String)
     case sizeMismatch(expected: Int64, actual: Int64)
+    case checksumMismatch(fileName: String)
+    case checksumVerificationFailed(String)
+    case emptyFile
     case exhaustedRetries
 
     var errorDescription: String? {
@@ -391,6 +680,12 @@ enum PublicDownloadError: LocalizedError {
             L10n.f("Could not write file: %@", details)
         case .sizeMismatch(let expected, let actual):
             L10n.f("Downloaded file size mismatch: expected %lld, got %lld.", expected, actual)
+        case .checksumMismatch(let fileName):
+            L10n.f("SHA-256 checksum mismatch for file “%@”.", fileName)
+        case .checksumVerificationFailed(let details):
+            L10n.f("Downloaded file verification failed. %@", details)
+        case .emptyFile:
+            L10n.f("Downloaded file verification failed. %@", L10n.t("the file is empty."))
         case .exhaustedRetries:
             L10n.t("Could not download the file after several attempts.")
         }
@@ -413,6 +708,9 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     private let url: URL
     private let partialURL: URL
     private let expectedTotal: Int64?
+    private let ifRangeValidator: String?
+    private let isAllowedDownloadURL: @Sendable (URL) -> Bool
+    private let onValidators: (@Sendable (String?, String?, Bool) -> Void)?
     private let onProgress: @Sendable (Int64) -> Void
 
     private let lock = NSLock()
@@ -421,6 +719,9 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     private var fileHandle: FileHandle?
     private var continuation: CheckedContinuation<Int64, Error>?
     private var currentOffset: Int64 = 0
+    private var expectedFinalSize: Int64?
+    private var explicitlyReportedZeroLength = false
+    private var completedBy416 = false
     private var responseAccepted = false
     private var failure: Error?
     private var finished = false
@@ -428,15 +729,27 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     private var redirectCount = 0
     private var lastProgressAt = Date.distantPast
 
+    var reportedZeroLength: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return explicitlyReportedZeroLength
+    }
+
     init(
         url: URL,
         partialURL: URL,
         expectedTotal: Int64?,
+        ifRangeValidator: String? = nil,
+        isAllowedDownloadURL: @escaping @Sendable (URL) -> Bool = PublicURLPolicy.isAllowedDownloadURL,
+        onValidators: (@Sendable (String?, String?, Bool) -> Void)? = nil,
         onProgress: @escaping @Sendable (Int64) -> Void
     ) throws {
         self.url = url
         self.partialURL = partialURL
         self.expectedTotal = expectedTotal
+        self.ifRangeValidator = ifRangeValidator
+        self.isAllowedDownloadURL = isAllowedDownloadURL
+        self.onValidators = onValidators
         self.onProgress = onProgress
         super.init()
 
@@ -510,12 +823,21 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if currentOffset > 0 {
             request.setValue("bytes=\(currentOffset)-", forHTTPHeaderField: "Range")
+            if let ifRangeValidator, !ifRangeValidator.isEmpty {
+                request.setValue(ifRangeValidator, forHTTPHeaderField: "If-Range")
+            }
         }
 
         let task = session.dataTask(with: request)
         self.task = task
         task.resume()
         onProgress(currentOffset)
+    }
+
+    private var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
     }
 
     func cancel() {
@@ -538,7 +860,7 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard !cancelled else {
+        guard !isCancelled else {
             completionHandler(.cancel)
             return
         }
@@ -548,11 +870,19 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
             return
         }
 
-        if let finalURL = http.url, !PublicURLPolicy.isAllowedDownloadURL(finalURL) {
+        if let finalURL = http.url, !isAllowedDownloadURL(finalURL) {
             failure = HTTPRangeDownloadError.redirectBlocked
             completionHandler(.cancel)
             return
         }
+
+        let rawETag = http.value(forHTTPHeaderField: "ETag")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let etag = (rawETag?.isEmpty == false) ? rawETag : nil
+        let rawLastModified = http.value(forHTTPHeaderField: "Last-Modified")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lastModified = (rawLastModified?.isEmpty == false) ? rawLastModified : nil
+        let contentLength = Self.parseContentLength(http.value(forHTTPHeaderField: "Content-Length"))
 
         switch http.statusCode {
         case 200:
@@ -568,22 +898,46 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
                     return
                 }
             }
+            expectedFinalSize = contentLength
+            lock.lock()
+            explicitlyReportedZeroLength = (contentLength == 0)
+            lock.unlock()
+            onValidators?(etag, lastModified, true)
             responseAccepted = true
             completionHandler(.allow)
 
         case 206:
-            if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-               let rangeStart = Self.rangeStart(from: contentRange),
-               rangeStart != currentOffset {
+            guard let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+                  let parsed = Self.parseContentRange(contentRange),
+                  parsed.start == currentOffset else {
                 failure = HTTPRangeDownloadError.invalidResponse
                 completionHandler(.cancel)
                 return
+            }
+            if let total = parsed.total {
+                expectedFinalSize = total
+            } else if let contentLength {
+                expectedFinalSize = currentOffset + contentLength
+            } else if let end = parsed.end {
+                expectedFinalSize = end + 1
+            } else {
+                expectedFinalSize = nil
+            }
+            if parsed.total == 0 {
+                lock.lock()
+                explicitlyReportedZeroLength = true
+                lock.unlock()
+            }
+            if etag != nil || lastModified != nil {
+                onValidators?(etag, lastModified, false)
             }
             responseAccepted = true
             completionHandler(.allow)
 
         case 416:
             if let expectedTotal, currentOffset == expectedTotal {
+                completedBy416 = true
+                expectedFinalSize = expectedTotal
                 responseAccepted = true
                 completionHandler(.cancel)
             } else {
@@ -606,7 +960,7 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !cancelled, failure == nil, responseAccepted else { return }
+        guard !isCancelled, failure == nil, responseAccepted else { return }
         guard let fileHandle else {
             failure = HTTPRangeDownloadError.writeFailed(L10n.t("File is closed."))
             dataTask.cancel()
@@ -638,16 +992,26 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         }
 
         if let error {
-            if (error as? URLError)?.code == .cancelled || cancelled {
+            if completedBy416 && !isCancelled && (error as? URLError)?.code == .cancelled {
+                // Expected cancellation triggered by HTTP 416 when partial already reached expectedTotal.
+            } else if (error as? URLError)?.code == .cancelled || isCancelled {
                 finish(with: CancellationError())
+                return
             } else {
                 finish(with: HTTPRangeDownloadError.network(error.localizedDescription))
+                return
             }
-            return
         }
 
         if !responseAccepted {
             finish(with: HTTPRangeDownloadError.invalidResponse)
+            return
+        }
+
+        if let expectedFinal = expectedFinalSize, currentOffset != expectedFinal {
+            finish(with: HTTPRangeDownloadError.network(
+                L10n.f("Downloaded file size mismatch: expected %lld, got %lld.", expectedFinal, currentOffset)
+            ))
             return
         }
 
@@ -663,7 +1027,7 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         guard let targetURL = request.url,
-              PublicURLPolicy.isAllowedDownloadURL(targetURL),
+              isAllowedDownloadURL(targetURL),
               redirectCount < 5 else {
             failure = HTTPRangeDownloadError.redirectBlocked
             completionHandler(nil)
@@ -699,14 +1063,41 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         }
     }
 
-    private static func rangeStart(from value: String) -> Int64? {
-        // bytes 0-1023/12345
-        guard value.hasPrefix("bytes "),
-              let rangePart = value.split(separator: "/").first else {
+    private static func parseContentLength(_ raw: String?) -> Int64? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int64(trimmed), value >= 0 else { return nil }
+        return value
+    }
+
+    private static func parseContentRange(_ value: String) -> (start: Int64, end: Int64?, total: Int64?)? {
+        // bytes 0-1023/12345 or bytes 0-1023/*
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+        let remainder = trimmed.dropFirst("bytes ".count)
+        let slashParts = remainder.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard slashParts.count == 2 else { return nil }
+
+        let rangePart = slashParts[0].trimmingCharacters(in: .whitespaces)
+        let totalPart = slashParts[1].trimmingCharacters(in: .whitespaces)
+        guard rangePart != "*" else { return nil }
+
+        let dashParts = rangePart.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard dashParts.count == 2,
+              let start = Int64(dashParts[0].trimmingCharacters(in: .whitespaces)),
+              start >= 0,
+              let end = Int64(dashParts[1].trimmingCharacters(in: .whitespaces)),
+              end >= start else {
             return nil
         }
-        let parts = rangePart.dropFirst("bytes ".count).split(separator: "-", maxSplits: 1)
-        guard let first = parts.first else { return nil }
-        return Int64(first.trimmingCharacters(in: .whitespaces))
+
+        let total: Int64?
+        if totalPart == "*" {
+            total = nil
+        } else {
+            guard let parsedTotal = Int64(totalPart), parsedTotal > end else { return nil }
+            total = parsedTotal
+        }
+        return (start: start, end: end, total: total)
     }
 }

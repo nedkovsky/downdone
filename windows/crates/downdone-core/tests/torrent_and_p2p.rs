@@ -1002,3 +1002,1080 @@ fn p2p_resumed_file_with_tampered_prefix_fails_full_sha256_verification() {
         Err(P2pError::ChecksumMismatch { file_id: 0, .. })
     ));
 }
+
+// ============================================================================
+// 10. BitTorrent Integrity, Early-Exit Rejection, Resume & Termination Tests
+// ============================================================================
+
+mod torrent_engine_integrity_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use downdone_core::{
+        cloud::coordinator::SystemClock,
+        downloads::{
+            DownloadEngine, DownloadEngineProgress, DownloadExecutionOutcome, DownloadManager,
+            DownloadManagerConfig, JobControl, ProgressSink,
+        },
+        models::download_job::{
+            DownloadEngineKind as Kind, DownloadJob, DownloadStatus as Status,
+            TorrentFileEntry as JobTorrentFileEntry, TorrentJobInfo,
+            TorrentMetadata as JobTorrentMetadata, TorrentOutputPlan, TorrentSourceKind,
+        },
+        platform::SleepProtecting,
+        stores::DownloadHistoryStore,
+        torrent::engine::{
+            evaluate_post_loop_completion, read_control_file_info_hash, Aria2StatusSnapshot,
+            DestinationPreparation, TorrentDownloadEngine, TorrentProcess, TorrentProcessExit,
+            TorrentRpcClient, TorrentRpcError, TorrentTransport,
+        },
+    };
+    use serde_json::Value;
+    use std::{
+        collections::{HashMap, VecDeque},
+        path::Path,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+    };
+    use tokio::sync::{watch, Notify};
+
+    #[derive(Default)]
+    struct TestSleep;
+    impl SleepProtecting for TestSleep {
+        fn acquire(&self) {}
+        fn release(&self) {}
+        fn is_active(&self) -> bool {
+            false
+        }
+    }
+
+    fn fast_test_config(seed_after_download: bool) -> TorrentRuntimeConfig {
+        TorrentRuntimeConfig {
+            seed_after_download,
+            proxy_url: Some("http://127.0.0.1:1".to_string()),
+            ..TorrentRuntimeConfig::default()
+        }
+    }
+
+    fn noop_progress() -> ProgressSink {
+        Arc::new(|_: DownloadEngineProgress| {})
+    }
+
+    fn write_control_file(path: &Path, info_hash_hex: &str) {
+        let mut raw = vec![0u8; 30];
+        raw[8] = 0;
+        raw[9] = 20;
+        for i in 0..20 {
+            let byte = u8::from_str_radix(&info_hash_hex[i * 2..i * 2 + 2], 16).unwrap();
+            raw[10 + i] = byte;
+        }
+        fs::write(path, raw).unwrap();
+    }
+
+    fn create_test_single_torrent(tmp: &Path, file_name: &str, payload: &[u8]) -> (PathBuf, TorrentJobInfo) {
+        let src_dir = tmp.join("source_fixture");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join(file_name);
+        fs::write(&src_file, payload).unwrap();
+
+        let torrent_path = tmp.join(format!("{file_name}.torrent"));
+        let _created = create_torrent_from_path(&src_file, &torrent_path, &[], false).unwrap();
+        let parsed = parse_torrent_bytes(&fs::read(&torrent_path).unwrap()).unwrap();
+
+        let mut relative_paths = BTreeMap::new();
+        relative_paths.insert(1, parsed.files[0].path.clone());
+        let info = TorrentJobInfo {
+            metadata: JobTorrentMetadata {
+                info_hash: parsed.info_hash.clone(),
+                name: parsed.name.clone(),
+                control_name: parsed.name.clone(),
+                files: vec![JobTorrentFileEntry {
+                    index: 1,
+                    path_components: vec![parsed.name.clone()],
+                    length: parsed.total_size_bytes as i64,
+                }],
+                total_size: parsed.total_size_bytes as i64,
+                piece_length: parsed.piece_length as i64,
+                is_private: parsed.is_private,
+                source_kind: TorrentSourceKind::TorrentFile,
+                sanitized_magnet: None,
+                warnings: Vec::new(),
+            },
+            selected_indices: vec![1],
+            output: TorrentOutputPlan {
+                root_name: parsed.name.clone(),
+                control_name: parsed.name.clone(),
+                is_directory: false,
+                relative_paths,
+                warnings: Vec::new(),
+            },
+        };
+        (torrent_path, info)
+    }
+
+    fn create_test_multi_torrent(
+        tmp: &Path,
+        folder_name: &str,
+        files: &[(&str, &[u8])],
+        selected_indices: &[i64],
+    ) -> (PathBuf, TorrentJobInfo) {
+        let src_root = tmp.join("source_multi").join(folder_name);
+        fs::create_dir_all(&src_root).unwrap();
+        for (rel, data) in files {
+            let full = src_root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, data).unwrap();
+        }
+
+        let torrent_path = tmp.join(format!("{folder_name}.torrent"));
+        let _created = create_torrent_from_path(&src_root, &torrent_path, &[], false).unwrap();
+        let parsed = parse_torrent_bytes(&fs::read(&torrent_path).unwrap()).unwrap();
+
+        let mut job_files = Vec::new();
+        let mut relative_paths = BTreeMap::new();
+        for f in &parsed.files {
+            let idx = i64::from(f.index);
+            let inner_components: Vec<String> = f.path.split('/').map(ToOwned::to_owned).collect();
+            let mut rooted_components = Vec::with_capacity(1 + inner_components.len());
+            rooted_components.push(parsed.name.clone());
+            rooted_components.extend(inner_components.iter().cloned());
+            relative_paths.insert(idx, rooted_components.join("/"));
+            job_files.push(JobTorrentFileEntry {
+                index: idx,
+                path_components: inner_components,
+                length: f.size_bytes as i64,
+            });
+        }
+
+        let info = TorrentJobInfo {
+            metadata: JobTorrentMetadata {
+                info_hash: parsed.info_hash.clone(),
+                name: parsed.name.clone(),
+                control_name: parsed.name.clone(),
+                files: job_files,
+                total_size: parsed.total_size_bytes as i64,
+                piece_length: parsed.piece_length as i64,
+                is_private: parsed.is_private,
+                source_kind: TorrentSourceKind::TorrentFile,
+                sanitized_magnet: None,
+                warnings: Vec::new(),
+            },
+            selected_indices: selected_indices.to_vec(),
+            output: TorrentOutputPlan {
+                root_name: parsed.name.clone(),
+                control_name: parsed.name.clone(),
+                is_directory: true,
+                relative_paths,
+                warnings: Vec::new(),
+            },
+        };
+        (torrent_path, info)
+    }
+
+    type StatusStep = Box<dyn FnMut(&str) -> Result<Aria2StatusSnapshot, TorrentRpcError> + Send>;
+
+    struct MockRpcState {
+        get_version_error: Option<TorrentRpcError>,
+        add_result_gid: String,
+        tell_steps: VecDeque<StatusStep>,
+        default_status: Result<Aria2StatusSnapshot, TorrentRpcError>,
+        auto_exit_on_shutdown: bool,
+        calls: Vec<String>,
+        add_options: Vec<Value>,
+        poll_notify: Option<Arc<Notify>>,
+    }
+
+    struct MockRpcClient {
+        state: Arc<Mutex<MockRpcState>>,
+        exit_tx: watch::Sender<Option<TorrentProcessExit>>,
+    }
+
+    #[async_trait]
+    impl TorrentRpcClient for MockRpcClient {
+        async fn get_version(&self) -> Result<(), TorrentRpcError> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push("aria2.getVersion".into());
+            match &st.get_version_error {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
+        }
+
+        async fn add_torrent(
+            &self,
+            _torrent_base64: &str,
+            options: Value,
+        ) -> Result<String, TorrentRpcError> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push("aria2.addTorrent".into());
+            st.add_options.push(options);
+            Ok(st.add_result_gid.clone())
+        }
+
+        async fn add_uri(&self, _uri: &str, options: Value) -> Result<String, TorrentRpcError> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push("aria2.addUri".into());
+            st.add_options.push(options);
+            Ok(st.add_result_gid.clone())
+        }
+
+        async fn tell_status(&self, gid: &str) -> Result<Aria2StatusSnapshot, TorrentRpcError> {
+            let (res, notify) = {
+                let mut st = self.state.lock().unwrap();
+                st.calls.push(format!("aria2.tellStatus:{gid}"));
+                let step = st.tell_steps.pop_front();
+                let res = match step {
+                    Some(mut f) => f(gid),
+                    None => st.default_status.clone(),
+                };
+                (res, st.poll_notify.clone())
+            };
+            if let Some(n) = notify {
+                n.notify_waiters();
+            }
+            res
+        }
+
+        async fn pause(&self, gid: &str) -> Result<(), TorrentRpcError> {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .push(format!("aria2.pause:{gid}"));
+            Ok(())
+        }
+
+        async fn remove(&self, gid: &str) -> Result<(), TorrentRpcError> {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .push(format!("aria2.remove:{gid}"));
+            Ok(())
+        }
+
+        async fn force_remove(&self, gid: &str) -> Result<(), TorrentRpcError> {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .push(format!("aria2.forceRemove:{gid}"));
+            Ok(())
+        }
+
+        async fn save_session(&self) -> Result<(), TorrentRpcError> {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .push("aria2.saveSession".into());
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<(), TorrentRpcError> {
+            let auto = {
+                let mut st = self.state.lock().unwrap();
+                st.calls.push("aria2.shutdown".into());
+                st.auto_exit_on_shutdown
+            };
+            if auto {
+                let _ = self.exit_tx.send(Some(TorrentProcessExit {
+                    exit_code: Some(0),
+                    success: true,
+                }));
+            }
+            Ok(())
+        }
+
+        async fn force_shutdown(&self) -> Result<(), TorrentRpcError> {
+            let auto = {
+                let mut st = self.state.lock().unwrap();
+                st.calls.push("aria2.forceShutdown".into());
+                st.auto_exit_on_shutdown
+            };
+            if auto {
+                let _ = self.exit_tx.send(Some(TorrentProcessExit {
+                    exit_code: Some(0),
+                    success: true,
+                }));
+            }
+            Ok(())
+        }
+    }
+
+    struct MockProcess {
+        exit_rx: watch::Receiver<Option<TorrentProcessExit>>,
+        exit_tx: watch::Sender<Option<TorrentProcessExit>>,
+        killed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl TorrentProcess for MockProcess {
+        async fn try_wait(&mut self) -> Result<Option<TorrentProcessExit>, TorrentError> {
+            Ok(*self.exit_rx.borrow())
+        }
+
+        async fn wait(&mut self) -> Result<TorrentProcessExit, TorrentError> {
+            loop {
+                if let Some(exit) = *self.exit_rx.borrow_and_update() {
+                    return Ok(exit);
+                }
+                if self.exit_rx.changed().await.is_err() {
+                    return Ok(TorrentProcessExit {
+                        exit_code: None,
+                        success: false,
+                    });
+                }
+            }
+        }
+
+        async fn kill(&mut self) -> Result<(), TorrentError> {
+            self.killed.store(true, Ordering::SeqCst);
+            let _ = self.exit_tx.send(Some(TorrentProcessExit {
+                exit_code: None,
+                success: false,
+            }));
+            Ok(())
+        }
+    }
+
+    struct SpawnRecord {
+        args: Vec<String>,
+        rpc_state: Arc<Mutex<MockRpcState>>,
+    }
+
+    struct MockTransport {
+        on_spawn: Arc<
+            Mutex<
+                Box<
+                    dyn FnMut(&[String], &Arc<Mutex<MockRpcState>>, &watch::Sender<Option<TorrentProcessExit>>)
+                        + Send,
+                >,
+            >,
+        >,
+        records: Arc<Mutex<Vec<SpawnRecord>>>,
+    }
+
+    impl MockTransport {
+        fn new<F>(on_spawn: F) -> Self
+        where
+            F: FnMut(
+                    &[String],
+                    &Arc<Mutex<MockRpcState>>,
+                    &watch::Sender<Option<TorrentProcessExit>>,
+                ) + Send
+                + 'static,
+        {
+            Self {
+                on_spawn: Arc::new(Mutex::new(Box::new(on_spawn))),
+                records: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TorrentTransport for MockTransport {
+        async fn spawn(
+            &self,
+            _aria2_path: &Path,
+            args: &[String],
+            _rpc_port: u16,
+            _rpc_secret: &str,
+            _has_proxy: bool,
+        ) -> Result<(Box<dyn TorrentProcess>, Arc<dyn TorrentRpcClient>), TorrentError> {
+            let (exit_tx, exit_rx) = watch::channel(None);
+            let rpc_state = Arc::new(Mutex::new(MockRpcState {
+                get_version_error: None,
+                add_result_gid: "gid1".into(),
+                tell_steps: VecDeque::new(),
+                default_status: Err(TorrentRpcError::Transport("eof".into())),
+                auto_exit_on_shutdown: true,
+                calls: Vec::new(),
+                add_options: Vec::new(),
+                poll_notify: None,
+            }));
+
+            (self.on_spawn.lock().unwrap())(args, &rpc_state, &exit_tx);
+            self.records.lock().unwrap().push(SpawnRecord {
+                args: args.to_vec(),
+                rpc_state: Arc::clone(&rpc_state),
+            });
+
+            let proc_box: Box<dyn TorrentProcess> = Box::new(MockProcess {
+                exit_rx,
+                exit_tx: exit_tx.clone(),
+                killed: Arc::new(AtomicBool::new(false)),
+            });
+            let rpc_arc: Arc<dyn TorrentRpcClient> = Arc::new(MockRpcClient {
+                state: rpc_state,
+                exit_tx,
+            });
+            Ok((proc_box, rpc_arc))
+        }
+    }
+
+    #[test]
+    fn evaluate_post_loop_completion_enforces_exit_code_rpc_and_control_rules() {
+        // 1. Confirmed completion succeeds regardless of transient flags.
+        assert!(evaluate_post_loop_completion(true, false, None, None, false, None, true).is_ok());
+
+        // 2. Error status or RPC protocol error rejects completion.
+        assert!(evaluate_post_loop_completion(
+            false,
+            true,
+            Some(9),
+            Some("not enough disk space"),
+            false,
+            Some(TorrentProcessExit {
+                exit_code: Some(0),
+                success: true
+            }),
+            false
+        )
+        .is_err());
+
+        assert!(evaluate_post_loop_completion(
+            false,
+            false,
+            None,
+            None,
+            true,
+            Some(TorrentProcessExit {
+                exit_code: Some(0),
+                success: true
+            }),
+            false
+        )
+        .is_err());
+
+        // 3. Non-zero or signal exit NEVER allows fast-completion even if control file is missing.
+        assert!(evaluate_post_loop_completion(
+            false,
+            false,
+            None,
+            None,
+            false,
+            Some(TorrentProcessExit {
+                exit_code: Some(1),
+                success: false
+            }),
+            false
+        )
+        .is_err());
+
+        assert!(evaluate_post_loop_completion(
+            false,
+            false,
+            None,
+            None,
+            false,
+            Some(TorrentProcessExit {
+                exit_code: None,
+                success: false
+            }),
+            false
+        )
+        .is_err());
+
+        // Missing exit status rejected.
+        assert!(evaluate_post_loop_completion(false, false, None, None, false, None, false).is_err());
+
+        // 4. Exit 0 without RPC confirmation still rejected if `.aria2` control file exists.
+        assert!(evaluate_post_loop_completion(
+            false,
+            false,
+            None,
+            None,
+            false,
+            Some(TorrentProcessExit {
+                exit_code: Some(0),
+                success: true
+            }),
+            true
+        )
+        .is_err());
+
+        // 5. Fast-completion fallback ONLY permitted on exit code 0, no RPC error, and no `.aria2`.
+        assert!(evaluate_post_loop_completion(
+            false,
+            false,
+            None,
+            None,
+            false,
+            Some(TorrentProcessExit {
+                exit_code: Some(0),
+                success: true
+            }),
+            false
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn torrent_engine_rejects_early_exit_crash_and_incomplete_control_file() {
+        let tmp = TempDir::new().unwrap();
+        let payload = vec![0x5Au8; 4096];
+        let (torrent_path, info) = create_test_single_torrent(tmp.path(), "movie.mkv", &payload);
+
+        let dest_dir = tmp.path().join("downloads");
+        fs::create_dir_all(&dest_dir).unwrap();
+        // Pre-write an exact-sized file on disk (simulating pre-allocated or existing target on resume):
+        // an early non-zero crash MUST fail instead of falling through to verify_result!
+        fs::write(dest_dir.join("movie.mkv"), &payload).unwrap();
+
+        let mut job = DownloadJob::new_torrent(
+            torrent_path.to_string_lossy(),
+            "movie.mkv",
+            dest_dir.join("movie.mkv").to_string_lossy(),
+            Some(info.clone()),
+            Some(vec![1]),
+            Some(torrent_path.to_string_lossy().into_owned()),
+        );
+        job.persisted
+            .metadata
+            .insert("torrentResume".into(), "true".into());
+
+        // Case A: Crash after addTorrent with exit code 139 (SIGSEGV).
+        let crash_transport = Arc::new(MockTransport::new(|_args, rpc_state, exit_tx| {
+            let exit = exit_tx.clone();
+            let mut st = rpc_state.lock().unwrap();
+            st.tell_steps.push_back(Box::new(move |_gid| {
+                let _ = exit.send(Some(TorrentProcessExit {
+                    exit_code: Some(139),
+                    success: false,
+                }));
+                Err(TorrentRpcError::Transport("connection reset".into()))
+            }));
+        }));
+
+        let engine = TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+            .with_transport(crash_transport);
+        let outcome = engine
+            .execute(&job, JobControl::default(), noop_progress())
+            .await;
+        assert!(
+            matches!(outcome, DownloadExecutionOutcome::Failed(ref m) if m.contains("139")),
+            "expected early non-zero crash to fail without verifying, got {outcome:?}"
+        );
+
+        // Case B: `<1s` crash before RPC becomes ready.
+        let early_crash_transport = Arc::new(MockTransport::new(|_args, rpc_state, exit_tx| {
+            let _ = exit_tx.send(Some(TorrentProcessExit {
+                exit_code: Some(1),
+                success: false,
+            }));
+            rpc_state.lock().unwrap().get_version_error =
+                Some(TorrentRpcError::Transport("refused".into()));
+        }));
+        let engine_early =
+            TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+                .with_transport(early_crash_transport);
+        let outcome_early = engine_early
+            .execute(&job, JobControl::default(), noop_progress())
+            .await;
+        assert!(matches!(outcome_early, DownloadExecutionOutcome::Failed(_)));
+
+        // Case C: Process exits 0 cleanly WITHOUT RPC completion while `.aria2` control file exists.
+        write_control_file(&dest_dir.join("movie.mkv.aria2"), &info.metadata.info_hash);
+        let clean_exit_incomplete = Arc::new(MockTransport::new(|_args, rpc_state, exit_tx| {
+            let exit = exit_tx.clone();
+            let mut st = rpc_state.lock().unwrap();
+            st.tell_steps.push_back(Box::new(move |_gid| {
+                let _ = exit.send(Some(TorrentProcessExit {
+                    exit_code: Some(0),
+                    success: true,
+                }));
+                Err(TorrentRpcError::Transport("eof".into()))
+            }));
+        }));
+        let engine_ctrl =
+            TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+                .with_transport(clean_exit_incomplete);
+        let outcome_ctrl = engine_ctrl
+            .execute(&job, JobControl::default(), noop_progress())
+            .await;
+        assert!(
+            matches!(outcome_ctrl, DownloadExecutionOutcome::Failed(_)),
+            "exit 0 with remaining .aria2 must not complete, got {outcome_ctrl:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn torrent_engine_real_early_crash_binary_fails_before_completion() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("fake-aria2c");
+        fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (torrent_path, info) = create_test_single_torrent(tmp.path(), "crash.bin", &[9u8; 512]);
+        let dest_dir = tmp.path().join("downloads");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let job = DownloadJob::new_torrent(
+            torrent_path.to_string_lossy(),
+            "crash.bin",
+            dest_dir.join("crash.bin").to_string_lossy(),
+            Some(info),
+            Some(vec![1]),
+            Some(torrent_path.to_string_lossy().into_owned()),
+        );
+
+        let engine = TorrentDownloadEngine::new(script, fast_test_config(false));
+        let outcome = engine
+            .execute(&job, JobControl::default(), noop_progress())
+            .await;
+        assert!(matches!(outcome, DownloadExecutionOutcome::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn torrent_engine_fast_completion_and_control_file_verification() {
+        let tmp = TempDir::new().unwrap();
+        let payload_a = vec![1u8; 2048];
+        let payload_b = vec![2u8; 1024];
+
+        // 1. Single-file fast completion: exit_code == 0, no RPC error, no `.aria2`, valid file on disk.
+        let (single_torrent, single_info) =
+            create_test_single_torrent(tmp.path(), "fast.iso", &payload_a);
+        let fast_dir = tmp.path().join("fast_dl");
+        fs::create_dir_all(&fast_dir).unwrap();
+        let fast_target = fast_dir.join("fast.iso");
+        fs::write(&fast_target, &payload_a).unwrap();
+
+        let mut fast_job = DownloadJob::new_torrent(
+            single_torrent.to_string_lossy(),
+            "fast.iso",
+            fast_target.to_string_lossy(),
+            Some(single_info.clone()),
+            Some(vec![1]),
+            Some(single_torrent.to_string_lossy().into_owned()),
+        );
+        fast_job
+            .persisted
+            .metadata
+            .insert("torrentResume".into(), "true".into());
+
+        let fast_transport = Arc::new(MockTransport::new(|_args, rpc_state, exit_tx| {
+            let exit = exit_tx.clone();
+            rpc_state.lock().unwrap().tell_steps.push_back(Box::new(move |_gid| {
+                let _ = exit.send(Some(TorrentProcessExit {
+                    exit_code: Some(0),
+                    success: true,
+                }));
+                Err(TorrentRpcError::Transport("eof".into()))
+            }));
+        }));
+        let engine = TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+            .with_transport(fast_transport);
+        assert_eq!(
+            engine
+                .execute(&fast_job, JobControl::default(), noop_progress())
+                .await,
+            DownloadExecutionOutcome::Completed
+        );
+
+        // 2. Full-torrent verification rejects lingering `<controlName>.aria2` even if RPC said complete.
+        let full_ctrl = fast_dir.join(format!("{}.aria2", single_info.output.control_name));
+        write_control_file(&full_ctrl, &single_info.metadata.info_hash);
+        let complete_rpc_transport = Arc::new(MockTransport::new(|_args, rpc_state, _exit_tx| {
+            rpc_state.lock().unwrap().tell_steps.push_back(Box::new(|_gid| {
+                Ok(Aria2StatusSnapshot {
+                    status: "complete".into(),
+                    verify_pending: false,
+                    total_length: 2048,
+                    completed_length: 2048,
+                    ..Default::default()
+                })
+            }));
+        }));
+        let engine_full =
+            TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+                .with_transport(complete_rpc_transport);
+        let full_res = engine_full
+            .execute(&fast_job, JobControl::default(), noop_progress())
+            .await;
+        assert!(
+            matches!(full_res, DownloadExecutionOutcome::Failed(ref m) if m.contains("incomplete aria2 session")),
+            "full selection with remaining .aria2 must fail verification, got {full_res:?}"
+        );
+        fs::remove_file(&full_ctrl).unwrap();
+        engine_full.verify_result(&fast_job).unwrap();
+
+        // 3. Partial selection (`[1]` of 2 files): `.aria2` on disk is expected and passes verify_result
+        //    when RPC confirmed completion; exit 0 WITHOUT RPC completion still fails when `.aria2` exists.
+        let (multi_torrent, multi_info) = create_test_multi_torrent(
+            tmp.path(),
+            "Bundle",
+            &[("part1.bin", &payload_a), ("part2.bin", &payload_b)],
+            &[1],
+        );
+        let multi_dir = tmp.path().join("multi_dl");
+        fs::create_dir_all(multi_dir.join("Bundle")).unwrap();
+        fs::write(multi_dir.join("Bundle/part1.bin"), &payload_a).unwrap();
+        let multi_ctrl = multi_dir.join(format!("{}.aria2", multi_info.output.control_name));
+        write_control_file(&multi_ctrl, &multi_info.metadata.info_hash);
+
+        let mut partial_job = DownloadJob::new_torrent(
+            multi_torrent.to_string_lossy(),
+            "Bundle",
+            multi_dir.to_string_lossy(),
+            Some(multi_info),
+            Some(vec![1]),
+            Some(multi_torrent.to_string_lossy().into_owned()),
+        );
+        partial_job
+            .persisted
+            .metadata
+            .insert("torrentResume".into(), "true".into());
+
+        engine_full.verify_result(&partial_job).unwrap();
+
+        // Also verify Windows commands.rs convention where relative_paths omits root_name prefix.
+        let mut unrooted_job = partial_job.clone();
+        if let Some(ref mut t) = unrooted_job.persisted.torrent {
+            for f in &t.metadata.files {
+                t.output
+                    .relative_paths
+                    .insert(f.index, f.path_components.join("/"));
+            }
+        }
+        engine_full.verify_result(&unrooted_job).unwrap();
+
+        let partial_early_exit = Arc::new(MockTransport::new(|_args, rpc_state, exit_tx| {
+            let exit = exit_tx.clone();
+            rpc_state.lock().unwrap().tell_steps.push_back(Box::new(move |_gid| {
+                let _ = exit.send(Some(TorrentProcessExit {
+                    exit_code: Some(0),
+                    success: true,
+                }));
+                Err(TorrentRpcError::Transport("eof".into()))
+            }));
+        }));
+        let engine_partial =
+            TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+                .with_transport(partial_early_exit);
+        assert!(matches!(
+            engine_partial
+                .execute(&partial_job, JobControl::default(), noop_progress())
+                .await,
+            DownloadExecutionOutcome::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn torrent_engine_magnet_followed_by_does_not_mark_metadata_as_complete() {
+        let tmp = TempDir::new().unwrap();
+        let (_tp, info) = create_test_single_torrent(tmp.path(), "magnet.iso", &[7u8; 1024]);
+        let dest_dir = tmp.path().join("dl");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("magnet.iso"), &[7u8; 1024]).unwrap();
+
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&dn=magnet.iso",
+            info.metadata.info_hash
+        );
+        let mut job = DownloadJob::new_torrent(
+            magnet,
+            "magnet.iso",
+            dest_dir.join("magnet.iso").to_string_lossy(),
+            Some(info),
+            Some(vec![1]),
+            None,
+        );
+        job.persisted
+            .metadata
+            .insert("torrentResume".into(), "true".into());
+
+        let transport = Arc::new(MockTransport::new(|_args, rpc_state, exit_tx| {
+            let exit = exit_tx.clone();
+            let mut st = rpc_state.lock().unwrap();
+            // First poll for metadata GID returns complete + followed_by payload GID.
+            st.tell_steps.push_back(Box::new(|_gid| {
+                Ok(Aria2StatusSnapshot {
+                    status: "complete".into(),
+                    followed_by: vec!["payload_gid".into()],
+                    ..Default::default()
+                })
+            }));
+            // Second poll for payload_gid fails cleanly only with non-zero crash -> must fail!
+            st.tell_steps.push_back(Box::new(move |gid| {
+                assert_eq!(gid, "payload_gid");
+                let _ = exit.send(Some(TorrentProcessExit {
+                    exit_code: Some(1),
+                    success: false,
+                }));
+                Err(TorrentRpcError::Transport("eof".into()))
+            }));
+        }));
+
+        let engine = TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+            .with_transport(transport);
+        let outcome = engine
+            .execute(&job, JobControl::default(), noop_progress())
+            .await;
+        assert!(matches!(outcome, DownloadExecutionOutcome::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn torrent_engine_prepare_destination_preserves_data_on_seeding_reboot_and_rejects_conflicts() {
+        let tmp = TempDir::new().unwrap();
+        let file_data = b"verified-single-file-payload".to_vec();
+        let (single_torrent, single_info) =
+            create_test_single_torrent(tmp.path(), "release.tar", &file_data);
+        let single_dir = tmp.path().join("single_dest");
+        fs::create_dir_all(&single_dir).unwrap();
+        let target_file = single_dir.join("release.tar");
+        fs::write(&target_file, &file_data).unwrap();
+
+        let engine = TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false));
+
+        // 1. Fresh download into existing single file fails without deleting it.
+        let mut fresh_single = DownloadJob::new_torrent(
+            single_torrent.to_string_lossy(),
+            "release.tar",
+            target_file.to_string_lossy(),
+            Some(single_info.clone()),
+            Some(vec![1]),
+            Some(single_torrent.to_string_lossy().into_owned()),
+        );
+        assert!(engine.prepare_destination(&fresh_single).is_err());
+        assert_eq!(fs::read(&target_file).unwrap(), file_data);
+
+        // 2. Seeding-reboot / <1s crash (`torrentResume = "true"` and `!control_exists`)
+        //    preserves single file and sets `should_verify_existing = true`.
+        fresh_single
+            .persisted
+            .metadata
+            .insert("torrentResume".into(), "true".into());
+        let prep_single = engine.prepare_destination(&fresh_single).unwrap();
+        assert_eq!(
+            prep_single,
+            DestinationPreparation {
+                control_exists: false,
+                should_verify_existing: true,
+            }
+        );
+        assert!(prep_single.should_check_integrity());
+        assert_eq!(fs::read(&target_file).unwrap(), file_data);
+
+        // 3. Valid `.aria2` control header with matching info_hash gives `control_exists = true`.
+        let single_ctrl = single_dir.join("release.tar.aria2");
+        write_control_file(&single_ctrl, &single_info.metadata.info_hash);
+        assert_eq!(
+            read_control_file_info_hash(&single_ctrl).as_deref(),
+            Some(single_info.metadata.info_hash.as_str())
+        );
+        let prep_with_ctrl = engine.prepare_destination(&fresh_single).unwrap();
+        assert_eq!(
+            prep_with_ctrl,
+            DestinationPreparation {
+                control_exists: true,
+                should_verify_existing: false,
+            }
+        );
+        assert!(prep_with_ctrl.should_check_integrity());
+
+        // Mismatched hash or fresh download with control file must be rejected.
+        fresh_single.persisted.metadata.remove("torrentResume");
+        assert!(engine.prepare_destination(&fresh_single).is_err());
+        fresh_single
+            .persisted
+            .metadata
+            .insert("torrentResume".into(), "true".into());
+        write_control_file(&single_ctrl, &"00".repeat(20));
+        assert!(engine.prepare_destination(&fresh_single).is_err());
+
+        // 4. Multi-file seeding-reboot / <1s crash: non-empty folder preserved EVEN when
+        //    allow_overwrite = true (as set by DownloadManager::retry), and `--check-integrity=true`
+        //    is passed to aria2c CLI and RPC options!
+        let track1 = vec![0xAAu8; 1024];
+        let track2 = vec![0xBBu8; 2048];
+        let (multi_torrent, mut multi_info) = create_test_multi_torrent(
+            tmp.path(),
+            "Album",
+            &[("t1.flac", &track1), ("sub/t2.flac", &track2)],
+            &[1, 2],
+        );
+        // Also mimic Windows `commands.rs` convention where `control_name` already ends in `.aria2`
+        multi_info.metadata.control_name = "Album.aria2".into();
+        multi_info.output.control_name = "Album.aria2".into();
+
+        let multi_dir = tmp.path().join("multi_dest");
+        fs::create_dir_all(multi_dir.join("Album/sub")).unwrap();
+        fs::write(multi_dir.join("Album/t1.flac"), &track1).unwrap();
+        fs::write(multi_dir.join("Album/sub/t2.flac"), &track2).unwrap();
+
+        let mut fresh_multi = DownloadJob::new_torrent(
+            multi_torrent.to_string_lossy(),
+            "Album",
+            multi_dir.to_string_lossy(),
+            Some(multi_info.clone()),
+            Some(vec![1, 2]),
+            Some(multi_torrent.to_string_lossy().into_owned()),
+        );
+        fresh_multi.persisted.allow_overwrite = true;
+        // Fresh non-empty folder MUST fail even with allow_overwrite = true.
+        assert!(engine.prepare_destination(&fresh_multi).is_err());
+        assert!(multi_dir.join("Album/t1.flac").exists());
+
+        // With `torrentResume = "true"` and `!control_exists`, preserves folder and passes `--check-integrity=true`.
+        fresh_multi
+            .persisted
+            .metadata
+            .insert("torrentResume".into(), "true".into());
+        let prep_multi = engine.prepare_destination(&fresh_multi).unwrap();
+        assert_eq!(
+            prep_multi,
+            DestinationPreparation {
+                control_exists: false,
+                should_verify_existing: true,
+            }
+        );
+
+        let verify_transport = Arc::new(MockTransport::new(|_args, rpc_state, _exit_tx| {
+            rpc_state.lock().unwrap().tell_steps.push_back(Box::new(|_gid| {
+                Ok(Aria2StatusSnapshot {
+                    status: "complete".into(),
+                    verify_pending: false,
+                    total_length: 3072,
+                    completed_length: 3072,
+                    ..Default::default()
+                })
+            }));
+        }));
+        let records = Arc::clone(&verify_transport.records);
+        let engine_verify =
+            TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+                .with_transport(verify_transport);
+        assert_eq!(
+            engine_verify
+                .execute(&fresh_multi, JobControl::default(), noop_progress())
+                .await,
+            DownloadExecutionOutcome::Completed
+        );
+        let rec = records.lock().unwrap();
+        assert!(rec[0].args.contains(&"--check-integrity=true".to_string()));
+        let rpc_st = rec[0].rpc_state.lock().unwrap();
+        assert_eq!(
+            rpc_st.add_options[0].get("check-integrity").and_then(Value::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            fs::read(multi_dir.join("Album/sub/t2.flac")).unwrap(),
+            track2
+        );
+
+        // 5. Symlink destination must be rejected.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside_sym.tar");
+            fs::write(&outside, b"outside").unwrap();
+            let sym_dir = tmp.path().join("sym_dest");
+            fs::create_dir_all(&sym_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dir.join("release.tar")).unwrap();
+            let mut sym_job = DownloadJob::new_torrent(
+                single_torrent.to_string_lossy(),
+                "release.tar",
+                sym_dir.join("release.tar").to_string_lossy(),
+                Some(single_info),
+                Some(vec![1]),
+                Some(single_torrent.to_string_lossy().into_owned()),
+            );
+            sym_job
+                .persisted
+                .metadata
+                .insert("torrentResume".into(), "true".into());
+            assert!(engine.prepare_destination(&sym_job).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn torrent_engine_prepare_for_termination_and_manager_shutdown_pause_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let (torrent_path, info) =
+            create_test_single_torrent(tmp.path(), "term.bin", &[0x11u8; 2048]);
+        let dest_dir = tmp.path().join("term_dl");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let rpc_state_holder: Arc<Mutex<Option<Arc<Mutex<MockRpcState>>>>> =
+            Arc::new(Mutex::new(None));
+        let holder_clone = Arc::clone(&rpc_state_holder);
+        let poll_notify = Arc::new(Notify::new());
+        let poll_notify_clone = Arc::clone(&poll_notify);
+
+        let transport = Arc::new(MockTransport::new(move |_args, rpc_state, _exit_tx| {
+            let mut st = rpc_state.lock().unwrap();
+            st.poll_notify = Some(Arc::clone(&poll_notify_clone));
+            st.default_status = Ok(Aria2StatusSnapshot {
+                status: "active".into(),
+                total_length: 2048,
+                completed_length: 512,
+                connections: 1,
+                ..Default::default()
+            });
+            *holder_clone.lock().unwrap() = Some(Arc::clone(rpc_state));
+        }));
+
+        let engine: Arc<TorrentDownloadEngine> = Arc::new(
+            TorrentDownloadEngine::new(PathBuf::from("aria2c"), fast_test_config(false))
+                .with_transport(transport),
+        );
+        let mut engines: HashMap<Kind, Arc<dyn DownloadEngine>> = HashMap::new();
+        engines.insert(Kind::Torrent, Arc::clone(&engine) as Arc<dyn DownloadEngine>);
+
+        let manager = DownloadManager::new(
+            DownloadHistoryStore::new(tmp.path()),
+            Arc::new(TestSleep),
+            engines,
+            Arc::new(SystemClock),
+            DownloadManagerConfig::default(),
+        )
+        .unwrap();
+
+        let job = DownloadJob::new_torrent(
+            torrent_path.to_string_lossy(),
+            "term.bin",
+            dest_dir.join("term.bin").to_string_lossy(),
+            Some(info),
+            Some(vec![1]),
+            Some(torrent_path.to_string_lossy().into_owned()),
+        );
+        let _enqueued = manager.enqueue_job(job);
+
+        // Wait until RPC polling has started so active_rpc_clients is populated.
+        poll_notify.notified().await;
+
+        manager.shutdown_for_termination().await;
+
+        let rpc_st = rpc_state_holder
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .calls
+            .clone();
+        assert!(
+            rpc_st.iter().any(|c| c == "aria2.saveSession"),
+            "prepare_for_termination must save session, calls={rpc_st:?}"
+        );
+        assert!(
+            rpc_st.iter().any(|c| c == "aria2.shutdown"),
+            "prepare_for_termination must issue graceful shutdown, calls={rpc_st:?}"
+        );
+        assert!(
+            !rpc_st.iter().any(|c| c == "aria2.forceShutdown"),
+            "termination must not force-kill active aria2 RPC, calls={rpc_st:?}"
+        );
+
+        let saved_jobs = DownloadHistoryStore::new(tmp.path()).load_raw().unwrap();
+        assert_eq!(saved_jobs.len(), 1);
+        assert_ne!(saved_jobs[0].persisted.status, Status::Completed);
+        assert_ne!(saved_jobs[0].persisted.status, Status::Cancelled);
+    }
+}

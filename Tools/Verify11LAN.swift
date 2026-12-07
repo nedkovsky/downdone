@@ -33,6 +33,7 @@ struct Verify11LAN {
             ("receiver cancellation cleans private staging", verifyCancellation),
             ("sender socket loss cleans private staging", verifyDisconnect),
             ("LAN receive queue progress, cancellation and persisted delivered path", verifyDownloadQueue),
+            ("LAN notes limits, persistence, tombstones and encrypted TCP sync", verifyLANNotes),
         ]
         var failures = 0
         for (name, run) in checks {
@@ -711,5 +712,89 @@ struct Verify11LAN {
         }
 
         func recordAction(_ success: Bool) { actionSucceeded = success }
+    }
+
+    private static func verifyLANNotes() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("downdone-verify-notes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = LANNotesStore(fileURL: dir.appendingPathComponent("lan-notes.json"))
+        let devA = UUID().uuidString.lowercased()
+        let devB = UUID().uuidString.lowercased()
+
+        // 1. Validation: empty, 5000 chars allowed, 5001 rejected, CRLF normalized, NUL rejected.
+        var stateA = LANNotesState()
+        try expectRejected("Empty note accepted") {
+            _ = try stateA.add(text: "   \n\t ", authorDeviceID: devA, authorName: "MacBook Pro", nowMs: 1_000)
+        }
+        try expectRejected("5001-char note accepted") {
+            _ = try stateA.add(text: String(repeating: "a", count: 5_001), authorDeviceID: devA, authorName: "MacBook Pro", nowMs: 1_001)
+        }
+        try expectRejected("Control character NUL accepted") {
+            _ = try stateA.add(text: "bad\u{0000}text", authorDeviceID: devA, authorName: "MacBook Pro", nowMs: 1_002)
+        }
+
+        let maxNote = try stateA.add(text: String(repeating: "x", count: 5_000), authorDeviceID: devA, authorName: "MacBook Pro", nowMs: 1_000)
+        try expect(maxNote.text.unicodeScalars.count == 5_000, "5000-char note truncated")
+        let multiline = try stateA.add(text: "line1\r\nline2\tcol", authorDeviceID: devA, authorName: "MacBook Pro", nowMs: 2_000)
+        try expect(multiline.text == "line1\nline2\tcol", "CRLF was not normalized")
+        for i in 3...5 {
+            _ = try stateA.add(text: "note \(i)", authorDeviceID: devA, authorName: "MacBook Pro", nowMs: Int64(i * 1_000))
+        }
+        try expect(stateA.notes.count == 5, "Expected 5 notes")
+        try expectRejected("6th note accepted above max limit") {
+            _ = try stateA.add(text: "note 6", authorDeviceID: devA, authorName: "MacBook Pro", nowMs: 6_000)
+        }
+
+        // 2. Persistence across sessions (notes + tombstones survive reload).
+        try expect(stateA.delete(id: maxNote.id, nowMs: 6_500), "Expected deletion to succeed")
+        store.save(stateA)
+        let reloaded = store.load()
+        try expect(reloaded == stateA, "Reloaded notes state differs from saved state")
+        try expect(reloaded.notes.count == 4, "Expected 4 active notes after manual delete")
+        try expect(reloaded.deleted.contains { $0.id == maxNote.id }, "Tombstone was not persisted")
+
+        // 3. Encrypted bidirectional TCP sync over LANChannel (0x39).
+        var stateB = LANNotesState()
+        let noteFromB = try stateB.add(text: "From Windows PC", authorDeviceID: devB, authorName: "Windows PC", nowMs: 7_000)
+        // Re-inject the deleted note on B to verify A's tombstone wins and does not resurrect it.
+        _ = stateB.merge(LANNotesPayload(notes: [maxNote], deleted: []))
+        try expect(stateB.notes.contains { $0.id == maxNote.id }, "Fixture setup failed")
+
+        let bStateBox = NotesStateBox(stateB)
+        try await withLoopback { sender, receiver in
+            async let receiverResult = LANTransfer.receiveIncoming(
+                over: receiver,
+                approval: { _, _ in nil },
+                progress: { _, _ in },
+                onNotesSync: { remote in
+                    await bStateBox.mergeAndSnapshot(remote)
+                }
+            )
+            let remotePayload = try await LANTransfer.syncNotes(over: sender, local: stateA.payload)
+            let incomingResult = try await receiverResult
+            guard case .notesSynced = incomingResult else {
+                throw TestFailure("Expected notesSynced result")
+            }
+            _ = stateA.merge(remotePayload)
+        }
+        let finalB = await bStateBox.current()
+        try expect(stateA.revision == finalB.revision, "Peers converged to different revisions")
+        try expect(stateA.notes.count == 5 && finalB.notes.count == 5, "Expected 5 merged notes on both peers")
+        try expect(stateA.notes.first?.id == noteFromB.id, "Newest note should appear first")
+        try expect(!stateA.notes.contains { $0.id == maxNote.id } && !finalB.notes.contains { $0.id == maxNote.id },
+                   "Deleted note resurrected during sync")
+    }
+
+    private actor NotesStateBox {
+        private var state: LANNotesState
+        init(_ state: LANNotesState) { self.state = state }
+        func mergeAndSnapshot(_ incoming: LANNotesPayload) -> LANNotesPayload {
+            _ = state.merge(incoming)
+            return state.payload
+        }
+        func current() -> LANNotesState { state }
     }
 }

@@ -100,10 +100,21 @@ protocol DownloadEngine {
     /// Вызывается, если задание отменено до запуска. Для большинства
     /// движков ничего делать не нужно.
     func cancelQueued(job: DownloadJob) async
+
+    /// Вызывается при штатном завершении приложения (перезагрузка Mac / Cmd+Q),
+    /// чтобы движок успел сохранить чекпоинты и не трактовал остановку как
+    /// пользовательскую отмену с удалением временных данных докачки.
+    func prepareForTermination() async
+
+    /// Вызывается при удалении терминального задания из истории (или очистке
+    /// истории), чтобы движок удалил приватные временные каталоги докачки.
+    func cleanupRemovedJob(_ job: DownloadJob)
 }
 
 extension DownloadEngine {
     func cancelQueued(job: DownloadJob) async {}
+    func prepareForTermination() async {}
+    func cleanupRemovedJob(_ job: DownloadJob) {}
 }
 
 /// Движки, которые поддерживают паузу без потери уже полученных данных.

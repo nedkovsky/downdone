@@ -59,10 +59,15 @@ struct Engine {
     kind: Kind,
     done: Notify,
     cancelled: Mutex<Vec<Uuid>>,
+    cleaned_jobs: Mutex<Vec<Uuid>>,
     stopped_seeding: Mutex<Vec<Uuid>>,
+    prepare_termination_calls: AtomicUsize,
+    saw_terminating: AtomicBool,
     pause: bool,
     fail: AtomicBool,
+    fail_message: Mutex<String>,
     resumable: bool,
+    torrent_source: bool,
 }
 impl Engine {
     fn new(kind: Kind) -> Self {
@@ -70,10 +75,15 @@ impl Engine {
             kind,
             done: Notify::new(),
             cancelled: Mutex::new(Vec::new()),
+            cleaned_jobs: Mutex::new(Vec::new()),
             stopped_seeding: Mutex::new(Vec::new()),
+            prepare_termination_calls: AtomicUsize::new(0),
+            saw_terminating: AtomicBool::new(false),
             pause: true,
             fail: AtomicBool::new(false),
+            fail_message: Mutex::new("failure".into()),
             resumable: kind == Kind::P2pShare,
+            torrent_source: true,
         }
     }
 }
@@ -82,8 +92,8 @@ impl DownloadEngine for Engine {
     fn kind(&self) -> Kind {
         self.kind
     }
-    fn supports_pause(&self, _: &DownloadJob) -> bool {
-        self.pause && self.kind != Kind::Rclone
+    fn supports_pause(&self, j: &DownloadJob) -> bool {
+        self.pause && (self.kind != Kind::Rclone || j.persisted.is_directory)
     }
     async fn execute(
         &self,
@@ -91,7 +101,21 @@ impl DownloadEngine for Engine {
         control: JobControl,
         _: ProgressSink,
     ) -> DownloadExecutionOutcome {
-        tokio::select! {_ = self.done.notified()=>if self.fail.load(Ordering::SeqCst) { DownloadExecutionOutcome::Failed("failure".into()) } else { DownloadExecutionOutcome::Completed },_ = control.cancelled()=>DownloadExecutionOutcome::Paused,_ = control.paused()=>DownloadExecutionOutcome::Paused}
+        tokio::select! {
+            _ = self.done.notified() => {
+                if self.fail.load(Ordering::SeqCst) {
+                    DownloadExecutionOutcome::Failed(self.fail_message.lock().unwrap().clone())
+                } else {
+                    DownloadExecutionOutcome::Completed
+                }
+            }
+            _ = control.cancelled() => DownloadExecutionOutcome::Paused,
+            _ = control.paused() => DownloadExecutionOutcome::Paused,
+            _ = control.terminated() => {
+                self.saw_terminating.store(true, Ordering::SeqCst);
+                DownloadExecutionOutcome::Paused
+            }
+        }
     }
     async fn cancel_queued(&self, j: &DownloadJob) {
         self.cancelled.lock().unwrap().push(j.persisted.id);
@@ -99,11 +123,18 @@ impl DownloadEngine for Engine {
     async fn stop_seeding(&self, job_id: Uuid) {
         self.stopped_seeding.lock().unwrap().push(job_id);
     }
+    async fn prepare_for_termination(&self) {
+        self.prepare_termination_calls
+            .fetch_add(1, Ordering::SeqCst);
+    }
     fn has_resumable_state(&self, _: Uuid) -> bool {
         self.resumable
     }
     fn has_torrent_source(&self, _: Uuid) -> bool {
-        true
+        self.torrent_source
+    }
+    fn cleanup_removed_job(&self, j: &DownloadJob) {
+        self.cleaned_jobs.lock().unwrap().push(j.persisted.id);
     }
 }
 struct Fixture {
@@ -282,6 +313,14 @@ async fn pause_resume_and_duplicate() {
         .metadata
         .insert("browserDownload".into(), "true".into());
     assert!(!f.manager.can_pause(&job));
+    job.persisted
+        .metadata
+        .insert("browserStaticDirectURL".into(), "true".into());
+    assert!(f.manager.can_pause(&job));
+    job.persisted
+        .metadata
+        .insert("acceptRanges".into(), "false".into());
+    assert!(!f.manager.can_pause(&job));
     job = original.clone();
     job.persisted.engine_id = Kind::Aria2;
     job.persisted
@@ -299,6 +338,8 @@ async fn pause_resume_and_duplicate() {
     job = original;
     job.persisted.engine_id = Kind::Rclone;
     assert!(!f.manager.can_pause(&job));
+    job.persisted.is_directory = true;
+    assert!(f.manager.can_pause(&job));
     f.manager.pause(ids[0]).await;
     assert_eq!(status(&f.manager, ids[0]), Status::Paused);
     assert_eq!(status(&f.manager, ids[1]), Status::Preparing);
@@ -319,13 +360,16 @@ async fn cancel_retry_redownload() {
     assert_eq!(*f.normal.cancelled.lock().unwrap(), vec![ids[1]]);
     f.manager.cancel(ids[0]).await;
     assert_eq!(status(&f.manager, ids[0]), Status::Cancelled);
-    let new = f.manager.retry(ids[0]).unwrap();
+    let retried = f.manager.retry(ids[0]).unwrap();
+    assert_eq!(retried, ids[0]);
+    assert_eq!(f.manager.jobs().len(), 2);
     tick().await;
     f.normal.done.notify_one();
     tick().await;
-    assert_eq!(status(&f.manager, new), Status::Completed);
-    assert_ne!(f.manager.redownload(new).unwrap(), new);
+    assert_eq!(status(&f.manager, retried), Status::Completed);
+    assert_ne!(f.manager.redownload(retried).unwrap(), retried);
     let mut web = f.manager.jobs()[0].clone();
+    web.persisted.status = Status::Failed;
     web.persisted.engine_id = Kind::Webkit;
     assert!(!f.manager.can_retry(&web));
     web.persisted.engine_id = Kind::LanShare;
@@ -540,7 +584,7 @@ impl downdone_core::platform::ProcessRunning for RcloneRunner {
     async fn run(
         &self,
         _: &std::path::Path,
-        _: &[String],
+        args: &[String],
         _: std::time::Duration,
         _: Option<&HashMap<String, String>>,
         handler: Option<downdone_core::platform::ProcessOutputHandler>,
@@ -548,6 +592,9 @@ impl downdone_core::platform::ProcessRunning for RcloneRunner {
     {
         if self.pending {
             std::future::pending::<()>().await;
+        }
+        if args.len() > 2 {
+            let _ = std::fs::write(&args[2], vec![0u8; 1000]);
         }
         if let Some(handler) = handler {
             handler(
@@ -905,4 +952,397 @@ fn persisted_job_backwards_compat_new_fields_and_torrent_settings() {
     assert_eq!(partial.seed_time_minutes, 60);
     assert!(!partial.require_encryption);
     assert!(partial.anonymous_mode);
+}
+
+#[tokio::test]
+async fn shutdown_for_termination_preserves_history_and_notifies_engines() {
+    let f = Fixture::new(1);
+    let ids = f.manager.enqueue(vec![
+        request(Kind::PublicHttp, "active-http"),
+        request(Kind::PublicHttp, "queued-http"),
+    ]);
+    tick().await;
+    f.manager.apply_progress(
+        ids[0],
+        DownloadEngineProgress {
+            bytes_downloaded: 500,
+            total_bytes: Some(1000),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status(&f.manager, ids[0]), Status::Downloading);
+    assert_eq!(status(&f.manager, ids[1]), Status::Queued);
+    assert!(f.sleep.is_active());
+
+    f.manager.shutdown_for_termination().await;
+    assert!(f.manager.is_shutting_down());
+    assert!(!f.sleep.is_active());
+    assert_eq!(f.normal.prepare_termination_calls.load(Ordering::SeqCst), 1);
+    assert!(f.normal.saw_terminating.load(Ordering::SeqCst));
+    assert!(f.normal.cancelled.lock().unwrap().is_empty());
+
+    // Subsequent shutdown() must not overwrite preserved active/queued jobs.
+    f.manager.shutdown();
+    let stored = DownloadHistoryStore::new(f._dir.path()).load_raw().unwrap();
+    let active_job = stored.iter().find(|j| j.persisted.id == ids[0]).unwrap();
+    let queued_job = stored.iter().find(|j| j.persisted.id == ids[1]).unwrap();
+    assert_eq!(active_job.persisted.status, Status::Downloading);
+    assert_eq!(active_job.persisted.bytes_downloaded, 500);
+    assert_eq!(queued_job.persisted.status, Status::Queued);
+}
+
+#[test]
+fn launch_recovery_pauses_resumable_and_interrupts_nonresumable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DownloadHistoryStore::new(dir.path());
+
+    let make_job = |kind: Kind, status: Status, bytes: i64| {
+        let mut p = PersistedDownloadJob {
+            id: Uuid::new_v4(),
+            account_id: String::new(),
+            remote_name: String::new(),
+            public_key: None,
+            provider_id: String::new(),
+            engine_id: kind,
+            is_directory: false,
+            resource_type: LinkResourceType::File,
+            source_path: format!("src-{:?}", kind),
+            name: format!("name-{:?}", kind),
+            local_path: dir.path().join(Uuid::new_v4().to_string()).to_string_lossy().into_owned(),
+            expected_size: Some(2048),
+            allow_overwrite: false,
+            metadata: BTreeMap::new(),
+            added_at: Utc::now(),
+            status: Status::Queued,
+            started_at: None,
+            completed_at: None,
+            bytes_downloaded: bytes,
+            total_bytes: Some(2048),
+            error_message: None,
+            torrent: None,
+            media_options_json: None,
+            selected_torrent_files: None,
+            torrent_metadata_path: None,
+            provider_label: None,
+            media_thumbnail_url: None,
+            schema_version: 4,
+        };
+        p.status = status;
+        DownloadJob::from(p)
+    };
+
+    let rclone = make_job(Kind::Rclone, Status::Downloading, 300);
+    let http = make_job(Kind::PublicHttp, Status::Preparing, 150);
+    let aria2 = make_job(Kind::Aria2, Status::Queued, 0);
+    let cloud = make_job(Kind::CloudPublic, Status::Downloading, 400);
+    let ytdlp = make_job(Kind::Ytdlp, Status::Downloading, 500);
+    let icloud = make_job(Kind::IcloudDrive, Status::Preparing, 50);
+    let torrent_with_src = make_job(Kind::Torrent, Status::Downloading, 600);
+    let mut torrent_no_src = make_job(Kind::Torrent, Status::Downloading, 100);
+    torrent_no_src.persisted.source_path.clear();
+    let p2p_resumable = make_job(Kind::P2pShare, Status::Downloading, 700);
+    let p2p_not_resumable = make_job(Kind::P2pShare, Status::Downloading, 200);
+    let webkit = make_job(Kind::Webkit, Status::Downloading, 80);
+    let lan = make_job(Kind::LanShare, Status::Downloading, 90);
+    let mut browser_ephemeral = make_job(Kind::Aria2, Status::Downloading, 110);
+    browser_ephemeral
+        .persisted
+        .metadata
+        .insert("browserDownload".into(), "true".into());
+    let mut browser_static = make_job(Kind::Aria2, Status::Downloading, 120);
+    browser_static
+        .persisted
+        .metadata
+        .insert("browserDownload".into(), "true".into());
+    browser_static
+        .persisted
+        .metadata
+        .insert("browserStaticDirectURL".into(), "true".into());
+
+    store
+        .save(&[
+            rclone.clone(),
+            http.clone(),
+            aria2.clone(),
+            cloud.clone(),
+            ytdlp.clone(),
+            icloud.clone(),
+            torrent_with_src.clone(),
+            torrent_no_src.clone(),
+            p2p_resumable.clone(),
+            p2p_not_resumable.clone(),
+            webkit.clone(),
+            lan.clone(),
+            browser_ephemeral.clone(),
+            browser_static.clone(),
+        ])
+        .unwrap();
+
+    struct CustomTorrentEngine(Uuid);
+    #[async_trait]
+    impl DownloadEngine for CustomTorrentEngine {
+        fn kind(&self) -> Kind {
+            Kind::Torrent
+        }
+        async fn execute(
+            &self,
+            _: &DownloadJob,
+            _: JobControl,
+            _: ProgressSink,
+        ) -> DownloadExecutionOutcome {
+            DownloadExecutionOutcome::Completed
+        }
+        fn has_torrent_source(&self, job_id: Uuid) -> bool {
+            job_id == self.0
+        }
+    }
+
+    struct CustomP2pEngine(Uuid);
+    #[async_trait]
+    impl DownloadEngine for CustomP2pEngine {
+        fn kind(&self) -> Kind {
+            Kind::P2pShare
+        }
+        async fn execute(
+            &self,
+            _: &DownloadJob,
+            _: JobControl,
+            _: ProgressSink,
+        ) -> DownloadExecutionOutcome {
+            DownloadExecutionOutcome::Completed
+        }
+        fn has_resumable_state(&self, job_id: Uuid) -> bool {
+            job_id == self.0
+        }
+    }
+
+    let mut engines: HashMap<Kind, Arc<dyn DownloadEngine>> = HashMap::new();
+    engines.insert(
+        Kind::Torrent,
+        Arc::new(CustomTorrentEngine(torrent_with_src.persisted.id)),
+    );
+    engines.insert(
+        Kind::P2pShare,
+        Arc::new(CustomP2pEngine(p2p_resumable.persisted.id)),
+    );
+
+    let manager = DownloadManager::new(
+        store,
+        Arc::new(Sleep::default()),
+        engines,
+        Arc::new(ManualClock(Mutex::new(Utc::now()))),
+        DownloadManagerConfig::default(),
+    )
+    .unwrap();
+
+    for paused_id in [
+        rclone.persisted.id,
+        http.persisted.id,
+        aria2.persisted.id,
+        cloud.persisted.id,
+        ytdlp.persisted.id,
+        icloud.persisted.id,
+        torrent_with_src.persisted.id,
+        p2p_resumable.persisted.id,
+        browser_static.persisted.id,
+    ] {
+        assert_eq!(status(&manager, paused_id), Status::Paused, "{paused_id}");
+    }
+    for interrupted_id in [
+        torrent_no_src.persisted.id,
+        p2p_not_resumable.persisted.id,
+        webkit.persisted.id,
+        lan.persisted.id,
+        browser_ephemeral.persisted.id,
+    ] {
+        assert_eq!(
+            status(&manager, interrupted_id),
+            Status::Interrupted,
+            "{interrupted_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn in_place_retry_browser_static_protected_torrents_and_cleanup() {
+    let f = Fixture::new(1);
+
+    // Browser static direct URL is retryable even without transient_source_url.
+    let mut static_job = DownloadJob::new_http(
+        "https://example.com/static.zip",
+        "static.zip",
+        "/tmp/static.zip",
+        Some(512),
+    );
+    static_job.transient_source_url = None;
+    static_job.persisted.status = Status::Failed;
+    static_job
+        .persisted
+        .metadata
+        .insert("browserDownload".into(), "true".into());
+    static_job
+        .persisted
+        .metadata
+        .insert("browserStaticDirectURL".into(), "true".into());
+    assert!(static_job.is_retryable());
+    static_job
+        .persisted
+        .metadata
+        .insert("browserStaticDirectURL".into(), "false".into());
+    assert!(!static_job.is_retryable());
+
+    // In-place retry for failed Aria2 and Torrent preserves UUID, bytes_downloaded, and metadata.
+    f.normal.fail.store(true, Ordering::SeqCst);
+    let mut tor_req = request(Kind::Torrent, "tor-in-place");
+    tor_req.torrent = Some(downdone_core::models::download_job::TorrentJobInfo {
+        metadata: downdone_core::models::download_job::TorrentMetadata {
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            name: "tor-in-place".into(),
+            control_name: "tor-in-place".into(),
+            files: vec![],
+            total_size: 1000,
+            piece_length: 16384,
+            is_private: false,
+            source_kind: downdone_core::models::download_job::TorrentSourceKind::Magnet,
+            sanitized_magnet: None,
+            warnings: vec![],
+        },
+        selected_indices: vec![],
+        output: downdone_core::models::download_job::TorrentOutputPlan {
+            root_name: "tor-in-place".into(),
+            control_name: "tor-in-place".into(),
+            is_directory: false,
+            relative_paths: BTreeMap::new(),
+            warnings: vec![],
+        },
+    });
+    f.torrent.fail.store(true, Ordering::SeqCst);
+    let tor_id = f.manager.enqueue(vec![tor_req])[0];
+    tick().await;
+    f.manager.apply_progress(
+        tor_id,
+        DownloadEngineProgress {
+            bytes_downloaded: 345,
+            total_bytes: Some(1000),
+            ..Default::default()
+        },
+    );
+    f.torrent.done.notify_one();
+    tick().await;
+    assert_eq!(status(&f.manager, tor_id), Status::Failed);
+    assert!(f.manager.protected_torrent_job_ids().contains(&tor_id));
+
+    f.torrent.fail.store(false, Ordering::SeqCst);
+    assert_eq!(f.manager.retry(tor_id), Some(tor_id));
+    assert_eq!(f.manager.jobs().len(), 1);
+    let retried_job = f.manager.jobs()[0].clone();
+    assert_eq!(retried_job.persisted.id, tor_id);
+    assert!(retried_job.persisted.allow_overwrite);
+    assert_eq!(retried_job.persisted.bytes_downloaded, 345);
+    assert_eq!(
+        retried_job
+            .persisted
+            .metadata
+            .get("torrentResume")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    tick().await;
+    f.torrent.done.notify_one();
+    tick().await;
+    assert_eq!(status(&f.manager, tor_id), Status::Completed);
+    assert!(!f.manager.protected_torrent_job_ids().contains(&tor_id));
+
+    f.manager.remove_job(tor_id);
+    assert_eq!(*f.torrent.cleaned_jobs.lock().unwrap(), vec![tor_id]);
+}
+
+#[tokio::test]
+async fn transient_network_errors_classify_and_auto_resume_up_to_max_attempts() {
+    use downdone_core::downloads::is_transient_network_failure;
+
+    for msg in [
+        "operation timed out",
+        "could not resolve host \"cdn.example.com\"",
+        "connection reset by peer",
+        "aria2 failed with error code 2",
+        "aria2 failed with error code 6",
+        "aria2 failed with error code 19",
+        "aria2 failed with error code 22",
+        "aria2 failed with error code 28",
+        "aria2 failed with error code 29",
+        "rclone failed (1): 503 service unavailable",
+    ] {
+        assert!(is_transient_network_failure(Kind::Aria2, msg), "{msg}");
+        assert!(is_transient_network_failure(Kind::Rclone, msg), "{msg}");
+    }
+    assert!(is_transient_network_failure(
+        Kind::P2pShare,
+        "DataChannel closed unexpectedly"
+    ));
+
+    for perm in [
+        "HTTP error 401 Unauthorized",
+        "access denied (HTTP 403)",
+        "resource not found (HTTP 404)",
+        "destinationExists: destination file already exists",
+        "sizeMismatch: expected 100 got 50",
+        "downloaded file verification failed",
+        "SESSION_REVOKED",
+        "SESSION_EXPIRED",
+        "Download cancelled.",
+        "paused by user",
+        "rclone not found",
+    ] {
+        assert!(!is_transient_network_failure(Kind::Aria2, perm), "{perm}");
+        assert!(!is_transient_network_failure(Kind::Rclone, perm), "{perm}");
+        assert!(!is_transient_network_failure(Kind::P2pShare, perm), "{perm}");
+    }
+    assert!(!is_transient_network_failure(Kind::Webkit, "connection reset"));
+    assert!(!is_transient_network_failure(Kind::LanShare, "connection reset"));
+
+    let f = Fixture::new(1);
+    f.normal.fail.store(true, Ordering::SeqCst);
+    *f.normal.fail_message.lock().unwrap() = "aria2 failed with error code 6".into();
+    let id = f.manager.enqueue(vec![request(Kind::PublicHttp, "net-drop")])[0];
+
+    // Fail 4 times (initial + 3 auto-retries).
+    for attempt in 0..4 {
+        tick().await;
+        f.manager.apply_progress(
+            id,
+            DownloadEngineProgress {
+                bytes_downloaded: 100 + attempt * 50,
+                total_bytes: Some(1000),
+                ..Default::default()
+            },
+        );
+        f.normal.done.notify_one();
+        tick().await;
+        assert_eq!(status(&f.manager, id), Status::Failed);
+        if attempt < 3 {
+            assert_eq!(f.manager.pending_network_retries(), vec![id]);
+            assert_eq!(f.manager.trigger_network_restored(), vec![id]);
+            assert_eq!(status(&f.manager, id), Status::Preparing);
+        } else {
+            // Capped at 3 auto-retry attempts: 4th failure must NOT enqueue pending network retry.
+            assert!(f.manager.pending_network_retries().is_empty());
+        }
+    }
+
+    // Permanent error never triggers network recovery queue.
+    *f.normal.fail_message.lock().unwrap() = "resource not found (HTTP 404)".into();
+    let perm_id = f.manager.enqueue(vec![request(Kind::PublicHttp, "perm-404")])[0];
+    tick().await;
+    f.normal.done.notify_one();
+    tick().await;
+    assert_eq!(status(&f.manager, perm_id), Status::Failed);
+    assert!(f.manager.pending_network_retries().is_empty());
+
+    // Manual clear invokes cleanup_removed_job.
+    f.manager.clear_attention_jobs();
+    let cleaned = f.normal.cleaned_jobs.lock().unwrap();
+    assert!(cleaned.contains(&id));
+    assert!(cleaned.contains(&perm_id));
 }

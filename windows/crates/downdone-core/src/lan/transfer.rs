@@ -1,6 +1,7 @@
 //! Authenticated LAN transfer state machines.
 use super::{
     crypto::{handshake, Channel, Role},
+    notes::{self, LanNotesPayload},
     staging::{validate_component, PathSet, Staging},
     wire::{self, FileComplete, ManifestEntry, Message, Offer},
 };
@@ -300,6 +301,29 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub enum IncomingResult {
+    File(PathBuf),
+    NotesSynced,
+}
+
+/// Exchange shared LAN notes bidirectionally over an encrypted LAN channel.
+pub async fn sync_notes<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    local: LanNotesPayload,
+) -> io::Result<LanNotesPayload> {
+    let local = notes::validate_payload(&local)?;
+    let mut c = handshake(&mut stream, Role::Sender).await?;
+    send(&mut stream, &mut c, Message::NotesSync(local)).await?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), recv(&mut stream, &mut c))
+        .await
+        .map_err(|_| timeout_error())??;
+    match reply {
+        Message::NotesSync(remote) => notes::validate_payload(&remote),
+        _ => Err(invalid()),
+    }
+}
+
 /// Approval receives the offer and SAS; returning None declines the transfer.
 pub async fn receive_transfer<S, A, AF, P>(
     mut stream: S,
@@ -313,10 +337,57 @@ where
     P: FnMut(Progress),
 {
     let mut c = handshake(&mut stream, Role::Receiver).await?;
-    let mut offer = match recv(&mut stream, &mut c).await? {
+    let offer = match recv(&mut stream, &mut c).await? {
         Message::Offer(o) => o,
         _ => return Err(invalid()),
     };
+    receive_offer(stream, c, offer, approve, progress).await
+}
+
+/// Handle either an incoming file offer or a bidirectional notes sync on the same LAN listener.
+pub async fn receive_incoming<S, A, AF, P, N>(
+    mut stream: S,
+    approve: A,
+    progress: P,
+    on_notes_sync: N,
+) -> io::Result<IncomingResult>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: FnOnce(Offer, String) -> AF,
+    AF: Future<Output = Option<PathBuf>>,
+    P: FnMut(Progress),
+    N: FnOnce(LanNotesPayload) -> LanNotesPayload,
+{
+    let mut c = handshake(&mut stream, Role::Receiver).await?;
+    let first = tokio::time::timeout(Duration::from_secs(15), recv(&mut stream, &mut c))
+        .await
+        .map_err(|_| timeout_error())??;
+    match first {
+        Message::NotesSync(remote) => {
+            let reply = on_notes_sync(remote);
+            send(&mut stream, &mut c, Message::NotesSync(reply)).await?;
+            Ok(IncomingResult::NotesSynced)
+        }
+        Message::Offer(offer) => Ok(IncomingResult::File(
+            receive_offer(stream, c, offer, approve, progress).await?,
+        )),
+        _ => Err(invalid()),
+    }
+}
+
+async fn receive_offer<S, A, AF, P>(
+    mut stream: S,
+    mut c: Channel,
+    mut offer: Offer,
+    approve: A,
+    progress: P,
+) -> io::Result<PathBuf>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: FnOnce(Offer, String) -> AF,
+    AF: Future<Output = Option<PathBuf>>,
+    P: FnMut(Progress),
+{
     offer.validate()?;
     // The approval callback only sees the sender key after proof of possession.
     offer.device_key = verified_sender_key(&offer, &c);

@@ -290,4 +290,16 @@ export const zhHant: TranslationDict = {
   closeBehaviorAsk: '每次詢問',
   closeBehaviorMinimize: '最小化至系統匣',
   closeBehaviorQuit: '結束',
+  // Quick Notes
+  quickNotes: '快速備忘',
+  quickNotesPlaceholder: '為同一網路中的裝置寫一則備忘…',
+  postNote: '張貼',
+  quickNotesLimitReached: '已達備忘數量上限。請先刪除一則再張貼新備忘。',
+  quickNotesEmpty: '尚無共享備忘。',
+  quickNotesNoDevicesHint: '將其他裝置連接至同一網路，即可在該裝置上存取這些備忘。',
+  copy: '複製',
+  deleteNote: '刪除備忘',
+  justNow: '剛剛',
+  showMore: '展開',
+  showLess: '收起',
 };

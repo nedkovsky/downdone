@@ -2,9 +2,9 @@ import Foundation
 
 struct YandexLinkResolver: LinkResolver, Sendable {
     let providerID: ProviderID = .yandexDisk
-    let api: YandexPublicAPI
+    let api: any YandexPublicAPIProtocol
 
-    init(api: YandexPublicAPI = .shared) {
+    init(api: any YandexPublicAPIProtocol = YandexPublicAPI.shared) {
         self.api = api
     }
 
@@ -39,6 +39,12 @@ struct YandexLinkResolver: LinkResolver, Sendable {
         }
         if let publicURL = resource.publicURL {
             metadata["publicURL"] = publicURL
+        }
+        if let md5 = resource.md5, !md5.isEmpty {
+            metadata["md5"] = md5
+        }
+        if let sha256 = resource.sha256, !sha256.isEmpty {
+            metadata["sha256"] = sha256
         }
 
         return ResolvedLink(

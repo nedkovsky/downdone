@@ -343,6 +343,7 @@ pub fn build_aria2_args(port: u16, secret: &str, safe_proxy_url: &str) -> Vec<St
         "--split=8".to_string(),
         "--min-split-size=1M".to_string(),
         "--continue=true".to_string(),
+        "--auto-save-interval=1".to_string(),
         "--auto-file-renaming=false".to_string(),
         "--allow-overwrite=true".to_string(),
         "--file-allocation=none".to_string(),

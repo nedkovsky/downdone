@@ -55,10 +55,12 @@ final class MobileShareServer {
     private struct Snapshot: Codable, Equatable {
         let downloads: [MobileDownload.Listing]
         let upload: Upload?
+        let notes: [LANNote]
     }
 
     private struct OfferBody: Decodable { let name: String; let size: UInt64 }
     private struct ConnectBody: Decodable { let name: String }
+    private struct NoteBody: Decodable { let text: String }
 
     private struct Client {
         let token: String
@@ -414,6 +416,24 @@ final class MobileShareServer {
             guard let upload, UUID(uuidString: String(parts[3])) == upload.id else { throw MobileHTTPError(404) }
             cancel(upload.id)
             try await socket.response(204)
+        case ("POST", "notes", 3):
+            let body: NoteBody = try await readJSON(request, on: socket, maxSize: 24_576)
+            guard self.client?.token == client.token,
+                  let name = state.peerName, let owner else { throw MobileHTTPError(403) }
+            do {
+                let note = try owner.addMobileNote(body.text, authorName: name)
+                try await respondJSON(note, status: 201, on: socket)
+            } catch LANNotesError.noteLimitReached {
+                throw MobileHTTPError(409)
+            } catch {
+                throw MobileHTTPError(400)
+            }
+        case ("DELETE", "notes", 4):
+            guard let noteID = LANNotesPolicy.normalizedNoteID(String(parts[3])) else {
+                throw MobileHTTPError(400)
+            }
+            _ = owner?.deleteMobileNote(id: noteID)
+            try await socket.response(204)
         case ("POST", "disconnect", 3):
             // A failing response should still revoke the session.
             defer { if self.client?.token == client.token { stop() } }
@@ -484,14 +504,15 @@ final class MobileShareServer {
 
     private func snapshot(for id: UUID) -> Snapshot? {
         guard client?.events == id else { return nil }
-        return Snapshot(downloads: downloads.map(\.listing), upload: upload)
+        return Snapshot(downloads: downloads.map(\.listing), upload: upload, notes: owner?.notes ?? [])
     }
 
-    private func readJSON<T: Decodable>(_ request: MobileHTTPRequest, on socket: MobileHTTPSocket) async throws -> T {
+    private func readJSON<T: Decodable>(_ request: MobileHTTPRequest, on socket: MobileHTTPSocket,
+                                        maxSize: UInt64 = 4096) async throws -> T {
         guard request.headers["content-type"]?.split(separator: ";").first == "application/json" else {
             throw MobileHTTPError(415)
         }
-        guard let size = request.length, (1...4096).contains(size) else { throw MobileHTTPError(413) }
+        guard let size = request.length, (1...maxSize).contains(size) else { throw MobileHTTPError(413) }
         try await socket.acceptBody(for: request)
         let data = try await socket.readExactly(Int(size))
         guard let output = try? JSONDecoder().decode(T.self, from: data) else { throw MobileHTTPError(400) }

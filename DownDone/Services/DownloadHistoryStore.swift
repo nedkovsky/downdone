@@ -149,6 +149,12 @@ extension DownloadJob {
     }
 }
 
+/// Результат чтения записи истории с исходным незавершённым статусом на диске.
+struct LoadedHistoryEntry: Sendable {
+    let job: DownloadJob
+    let wasUnfinishedAtLaunch: Bool
+}
+
 /// Постоянное хранение истории загрузок в приватном JSON.
 /// Запись атомарная, повреждённые записи пропускаются поштучно.
 struct DownloadHistoryStore: Sendable {
@@ -163,7 +169,7 @@ struct DownloadHistoryStore: Sendable {
         }
     }
 
-    func load() -> [DownloadJob] {
+    func loadWithLaunchStatus() -> [LoadedHistoryEntry] {
         guard let data = try? Data(contentsOf: fileURL) else { return [] }
         guard let rawObject = try? JSONSerialization.jsonObject(with: data),
               let entries = rawObject as? [Any] else {
@@ -174,16 +180,25 @@ struct DownloadHistoryStore: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        var jobs: [DownloadJob] = []
+        var results: [LoadedHistoryEntry] = []
         for entry in entries {
             guard let entryData = try? JSONSerialization.data(withJSONObject: entry) else {
                 continue
             }
             if let persisted = try? decoder.decode(PersistedDownloadJob.self, from: entryData) {
-                jobs.append(DownloadJob(persisted: persisted))
+                results.append(
+                    LoadedHistoryEntry(
+                        job: DownloadJob(persisted: persisted),
+                        wasUnfinishedAtLaunch: persisted.status.isUnfinishedAtLaunch
+                    )
+                )
             }
         }
-        return jobs
+        return results
+    }
+
+    func load() -> [DownloadJob] {
+        loadWithLaunchStatus().map(\.job)
     }
 
     func save(_ jobs: [DownloadJob]) throws {

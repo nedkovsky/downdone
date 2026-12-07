@@ -1,3 +1,4 @@
+use super::notes::{self, LanNotesPayload};
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -114,6 +115,7 @@ pub enum Message {
     },
     Delivered,
     DeliveryReceived,
+    NotesSync(LanNotesPayload),
 }
 impl Message {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
@@ -165,6 +167,14 @@ impl Message {
             }
             Self::Delivered => out.push(0x36),
             Self::DeliveryReceived => out.push(0x37),
+            Self::NotesSync(v) => {
+                let valid = notes::validate_payload(v)?;
+                out.push(0x39);
+                out.extend(serde_json::to_vec(&valid)?);
+                if out.len() > notes::MAX_SYNC_PAYLOAD_BYTES {
+                    return Err(invalid());
+                }
+            }
         }
         Ok(out)
     }
@@ -209,6 +219,10 @@ impl Message {
             },
             0x36 if body.is_empty() => Self::Delivered,
             0x37 if body.is_empty() => Self::DeliveryReceived,
+            0x39 if data.len() <= notes::MAX_SYNC_PAYLOAD_BYTES => {
+                let payload: LanNotesPayload = serde_json::from_slice(body)?;
+                Self::NotesSync(notes::validate_payload(&payload)?)
+            }
             _ => return Err(invalid()),
         })
     }

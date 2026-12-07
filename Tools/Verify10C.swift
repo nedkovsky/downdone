@@ -50,10 +50,13 @@ struct Verify10C {
         section("B-10-5: Private Torrent Metadata Cache Cleanup & Protection")
         await verifyB105(tempRoot: tempRoot, check: check)
 
+        section("B-10-6: Download Integrity, Crash/Reboot Resume & Graceful Termination")
+        await verifyB106(tempRoot: tempRoot, check: check)
+
         print("----------------------------------------------------------------")
         print("ИТОГО verify-10c: PASS=\(passed), FAIL=\(failed)")
         if failed == 0 {
-            print("ВСЕ ПРОВЕРКИ ЭТАПА 10.3 (B-10-1..B-10-5) ПРОЙДЕНЫ")
+            print("ВСЕ ПРОВЕРКИ ЭТАПА 10.3 (B-10-1..B-10-6) ПРОЙДЕНЫ")
         } else {
             print("ПРОВАЛЕНО: \(failed)")
             exit(1)
@@ -82,7 +85,7 @@ struct Verify10C {
         return condition()
     }
 
-    private struct TorrentFixture {
+    private struct TorrentFixture: Sendable {
         let data: Data
         let infoHash: String
         let metadata: TorrentMetadata
@@ -894,13 +897,14 @@ struct Verify10C {
             check(false, "B-10-3.5: findExistingTorrentSession finds matching .failed job with source.torrent")
         }
 
-        // Retrying the failed job creates a new active/queued job; findExistingTorrentSession must prefer active/queued over older failed job!
+        // Retrying the failed job reuses the same UUID in place (no duplicate entry) and transitions it back to active/queued.
+        let startsBeforeRetry = engine.startCounts[pausedJobID, default: 0]
         let retriedOK = manager.resumeOrRetryExistingTorrent(jobID: pausedJobID)
-        let activeRetryJob = manager.jobs.last { $0.id != pausedJobID && $0.torrent?.metadata.infoHash == fixture.infoHash }
         let activeRetryStarted = await waitUntil {
-            guard let id = activeRetryJob?.id else { return false }
-            return engine.startedIDs.contains(id)
+            engine.startCounts[pausedJobID, default: 0] > startsBeforeRetry
+                && engine.isHolding(pausedJobID)
         }
+        let matchingJobsCount = manager.jobs.filter { $0.torrent?.metadata.infoHash == fixture.infoHash }.count
         let preferredMatch = manager.findExistingTorrentSession(
             infoHash: fixture.infoHash,
             controlName: fixture.metadata.controlName,
@@ -910,18 +914,17 @@ struct Verify10C {
             check(
                 retriedOK
                     && activeRetryStarted
-                    && matched.id == activeRetryJob?.id
+                    && matched.id == pausedJobID
+                    && matchingJobsCount == 1
                     && (matched.status.isActive || matched.status == .queued),
-                "B-10-3.6: resumeOrRetryExistingTorrent retries .failed job and active/queued match is preferred over older .failed job"
+                "B-10-3.6: resumeOrRetryExistingTorrent retries .failed job in place without duplicate entry"
             )
         } else {
-            check(false, "B-10-3.6: resumeOrRetryExistingTorrent retries .failed job and active/queued match is preferred over older .failed job")
+            check(false, "B-10-3.6: resumeOrRetryExistingTorrent retries .failed job in place without duplicate entry")
         }
-        if let activeRetryJob {
-            engine.finish(jobID: activeRetryJob.id)
-            _ = await waitUntil {
-                manager.jobs.first(where: { $0.id == activeRetryJob.id })?.status.isTerminal == true
-            }
+        engine.finish(jobID: pausedJobID)
+        _ = await waitUntil {
+            manager.jobs.first(where: { $0.id == pausedJobID })?.status.isTerminal == true
         }
 
         // 2. Interrupted job loaded from persisted history + resumeOrRetryExistingTorrent
@@ -970,24 +973,27 @@ struct Verify10C {
             destinationDirectory: interruptedDest
         )
         let interruptedRetryOK = interruptedManager.resumeOrRetryExistingTorrent(jobID: interruptedID)
-        let newInterruptedRetry = interruptedManager.jobs.first { $0.id != interruptedID }
+        let retriedInterruptedStarted = await waitUntil {
+            interruptedEngine.isHolding(interruptedID)
+        }
+        let retriedInterruptedJob = interruptedManager.jobs.first { $0.id == interruptedID }
         if case .matchingJob(let matched) = interruptedMatch {
             check(
                 matched.id == interruptedID
                     && matched.status == .interrupted
                     && interruptedRetryOK
-                    && newInterruptedRetry?.metadata["torrentResume"] == "true"
-                    && newInterruptedRetry.map { interruptedStore.hasSource($0.id) } == true,
-                "B-10-3.7: Matching .interrupted job with source.torrent detected and retried cleanly"
+                    && retriedInterruptedStarted
+                    && interruptedManager.jobs.count == 1
+                    && retriedInterruptedJob?.metadata["torrentResume"] == "true"
+                    && interruptedStore.hasSource(interruptedID),
+                "B-10-3.7: Matching .interrupted job with source.torrent detected and retried cleanly in place"
             )
         } else {
-            check(false, "B-10-3.7: Matching .interrupted job with source.torrent detected and retried cleanly")
+            check(false, "B-10-3.7: Matching .interrupted job with source.torrent detected and retried cleanly in place")
         }
-        if let newInterruptedRetry {
-            interruptedEngine.finish(jobID: newInterruptedRetry.id)
-            _ = await waitUntil {
-                interruptedManager.jobs.first(where: { $0.id == newInterruptedRetry.id })?.status.isTerminal == true
-            }
+        interruptedEngine.finish(jobID: interruptedID)
+        _ = await waitUntil {
+            interruptedManager.jobs.first(where: { $0.id == interruptedID })?.status.isTerminal == true
         }
 
         // 3. External matching .aria2 control file (no job in manager)
@@ -1341,19 +1347,23 @@ struct Verify10C {
             "B-10-4.17: Extra trackers & web seeds saved in 0600 network-overrides.json"
         )
 
-        // Fail job1 -> retry -> verify overrides copied to job2
+        // Fail job1 -> in-place retry -> verify overrides preserved on same job
+        let startsBeforeB104Retry = engine.startCounts[job1ID, default: 0]
         engine.fail(jobID: job1ID, message: "transient failure")
         _ = await waitUntil { manager.jobs.first(where: { $0.id == job1ID })?.status == .failed }
 
         let job2ID = manager.retry(jobID: job1ID)
         if let job2ID {
-            _ = await waitUntil { engine.startedIDs.contains(job2ID) }
+            _ = await waitUntil {
+                engine.startCounts[job2ID, default: 0] > startsBeforeB104Retry
+                    && engine.isHolding(job2ID)
+            }
         }
         check(
-            job2ID != nil
+            job2ID == job1ID
                 && job2ID.flatMap { store.loadNetworkOverrides($0) } == overrides
                 && job2ID.flatMap { posixPermissions(at: store.networkOverridesURL($0)) } == 0o600,
-            "B-10-4.18: retry(jobID:) copies 0600 network-overrides.json to new job"
+            "B-10-4.18: retry(jobID:) preserves 0600 network-overrides.json in place"
         )
 
         // Complete job2 -> redownload -> verify overrides copied to job3
@@ -1564,8 +1574,8 @@ struct Verify10C {
         let idF = manager.enqueue([makeTorrentRequest(fixture: fixF, destinationDirectory: destDir)]).first!
 
         check(
-            manager.protectedTorrentJobIDs == Set([idD, idE, idF]),
-            "B-10-5.5: protectedTorrentJobIDs contains exactly paused, active and queued torrent jobs"
+            manager.protectedTorrentJobIDs == Set([idB, idD, idE, idF]),
+            "B-10-5.5: protectedTorrentJobIDs contains failed/interrupted, paused, active and queued torrent jobs"
         )
 
         // removeJob on terminal Job B removes ONLY Job B's private directory
@@ -1639,10 +1649,12 @@ struct Verify10C {
         let jobG = retryManager.jobs.first { $0.id == idG }!
         let canRetryBefore = retryManager.canRetry(jobG)
         let prunedG = retryManager.cleanupCompletedTorrentMetadata()
-        let canRetryAfter = retryManager.canRetry(jobG)
+        let canRetryAfterCleanup = retryManager.canRetry(jobG)
+        _ = retryStore.removeJobDirectory(idG)
+        let canRetryAfterDelete = retryManager.canRetry(jobG)
         check(
-            canRetryBefore && prunedG.directoryCount == 1 && !canRetryAfter,
-            "B-10-5.10: canRetry returns false once a failed torrent's private source.torrent has been pruned"
+            canRetryBefore && prunedG.directoryCount == 0 && canRetryAfterCleanup && !canRetryAfterDelete,
+            "B-10-5.10: cleanupCompletedTorrentMetadata preserves failed torrent source.torrent for retry, and canRetry returns false if source is removed"
         )
 
         // Test clearHistory removes terminal Job H's private dir while preserving protected D, E, F
@@ -1676,6 +1688,636 @@ struct Verify10C {
         _ = await waitUntil { engine.startedIDs.contains(idF) }
         engine.finish(jobID: idF)
         _ = await waitUntil { manager.jobs.first(where: { $0.id == idF })?.status == .completed }
+    }
+
+    // MARK: - B-10-6
+
+    @MainActor
+    private static func verifyB106(
+        tempRoot: URL,
+        check: (Bool, String) -> Void
+    ) async {
+        let b106Dir = tempRoot.appendingPathComponent("b106", isDirectory: true)
+        try? FileManager.default.createDirectory(at: b106Dir, withIntermediateDirectories: true)
+        let fakeAria2 = b106Dir.appendingPathComponent("aria2c-fake", isDirectory: false)
+        try? Data("#!/bin/sh\n".utf8).write(to: fakeAria2)
+
+        func makeJob(
+            fixture: TorrentFixture,
+            destDir: URL,
+            allowOverwrite: Bool = false,
+            torrentResume: Bool = false,
+            store: TorrentSessionStore
+        ) -> (DownloadJob, TorrentJobInfo) {
+            let info = TorrentJobInfo(
+                metadata: fixture.metadata,
+                selectedIndices: fixture.metadata.files.map(\.index),
+                output: fixture.plan
+            )
+            let destURL = destDir.appendingPathComponent(
+                fixture.plan.rootName,
+                isDirectory: fixture.plan.isDirectory
+            )
+            var meta: [String: String] = ["infoHash": fixture.infoHash]
+            if torrentResume {
+                meta["torrentResume"] = "true"
+            }
+            let job = DownloadJob(
+                accountID: "torrent",
+                remoteName: "",
+                providerID: .torrent,
+                engineID: .torrent,
+                resourceType: .torrent,
+                sourcePath: "torrent:\(fixture.infoHash)",
+                name: fixture.plan.rootName,
+                isDirectory: fixture.plan.isDirectory,
+                destinationURL: destURL,
+                expectedSize: info.selectedSize,
+                allowOverwrite: allowOverwrite,
+                metadata: meta,
+                torrent: info
+            )
+            try? store.saveSource(job.id, data: fixture.data)
+            return (job, info)
+        }
+
+        // 1. Early aria2 crash (exitCode=1) with sparse file having st_size == file.length + .aria2 -> MUST fail
+        let crashPayload = Data(repeating: 0xAA, count: 32768)
+        let crashFixture = makeTorrentFixture(
+            name: "SparseCrash.bin",
+            files: [([], crashPayload)],
+            announce: nil
+        )
+        do {
+            let caseDir = b106Dir.appendingPathComponent("crash-with-ctrl", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+            let (job, info) = makeJob(fixture: crashFixture, destDir: destDir, store: store)
+            let controlURL = destDir.appendingPathComponent("\(info.output.controlName).aria2")
+            let gate = AsyncGate()
+            let rpc = MockTorrentRPCClient(
+                behavior: .sequence([
+                    Aria2TorrentStatus(dictionary: [
+                        "gid": "1", "status": "active", "totalLength": "32768",
+                        "completedLength": "16384", "downloadSpeed": "1024",
+                        "connections": "1", "seeder": "false", "verifyIntegrityPending": "false"
+                    ])!
+                ], fallbackError: .unavailable("crashed")),
+                onPoll: { poll in
+                    if poll >= 1 {
+                        await gate.open()
+                    }
+                }
+            )
+            let runner = MockTorrentProcessRunner { _ in
+                writeSparseFile(at: job.destinationURL, length: 32768)
+                try? makeControlFileData(infoHashHex: crashFixture.infoHash).write(to: controlURL)
+                await gate.wait()
+                return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+            let engine = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                policy: .debugForTesting,
+                runner: runner,
+                proxyFactory: { _ in MockTorrentProxy() },
+                rpcFactory: { _ in rpc }
+            )
+            var caughtError: TorrentEngineError?
+            do {
+                try await engine.download(job: job) { _ in }
+            } catch let error as TorrentEngineError {
+                caughtError = error
+            } catch {
+                caughtError = nil
+            }
+            check(
+                caughtError == .processFailed(1),
+                "B-10-6.1: Non-zero aria2 exit (1) with sparse file st_size == file.length fails with .processFailed(1) (never .completed)"
+            )
+        }
+
+        // 2. Crash <1s without .aria2 on disk and sparse file st_size == file.length -> MUST fail
+        do {
+            let caseDir = b106Dir.appendingPathComponent("crash-no-ctrl", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+            let (job, _) = makeJob(fixture: crashFixture, destDir: destDir, store: store)
+            let rpc = MockTorrentRPCClient(behavior: .failPollImmediately)
+            let runner = MockTorrentProcessRunner { _ in
+                writeSparseFile(at: job.destinationURL, length: 32768)
+                return ProcessResult(exitCode: 139, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+            let engine = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                policy: .debugForTesting,
+                runner: runner,
+                proxyFactory: { _ in MockTorrentProxy() },
+                rpcFactory: { _ in rpc }
+            )
+            var caughtError: TorrentEngineError?
+            do {
+                try await engine.download(job: job) { _ in }
+            } catch let error as TorrentEngineError {
+                caughtError = error
+            } catch {
+                caughtError = nil
+            }
+            check(
+                caughtError == .processFailed(139),
+                "B-10-6.2: Non-zero aria2 exit (139) without .aria2 and sparse file fails with .processFailed(139)"
+            )
+        }
+
+        // 3. Process exits 0 without ever reporting isComplete while .aria2 still exists -> MUST fail
+        do {
+            let caseDir = b106Dir.appendingPathComponent("exit0-with-ctrl", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+            let (job, info) = makeJob(fixture: crashFixture, destDir: destDir, store: store)
+            let controlURL = destDir.appendingPathComponent("\(info.output.controlName).aria2")
+            let rpc = MockTorrentRPCClient(behavior: .failPollImmediately)
+            let runner = MockTorrentProcessRunner { _ in
+                writeSparseFile(at: job.destinationURL, length: 32768)
+                try? makeControlFileData(infoHashHex: crashFixture.infoHash).write(to: controlURL)
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+            let engine = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                policy: .debugForTesting,
+                runner: runner,
+                proxyFactory: { _ in MockTorrentProxy() },
+                rpcFactory: { _ in rpc }
+            )
+            var caughtError: TorrentEngineError?
+            do {
+                try await engine.download(job: job) { _ in }
+            } catch let error as TorrentEngineError {
+                caughtError = error
+            } catch {
+                caughtError = nil
+            }
+            check(
+                caughtError == .downloadFailed(nil),
+                "B-10-6.3: Exit 0 without RPC isComplete while .aria2 remains on disk fails with .downloadFailed"
+            )
+        }
+
+        // 4. Full torrent where .aria2 still exists on disk fails verifyResult even if RPC reported complete
+        do {
+            let caseDir = b106Dir.appendingPathComponent("verify-rejects-ctrl", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+            let (job, info) = makeJob(fixture: crashFixture, destDir: destDir, store: store)
+            let controlURL = destDir.appendingPathComponent("\(info.output.controlName).aria2")
+            let gate = AsyncGate()
+            let rpc = MockTorrentRPCClient(
+                behavior: .sequence([
+                    Aria2TorrentStatus(dictionary: [
+                        "gid": "1", "status": "complete", "totalLength": "32768",
+                        "completedLength": "32768", "seeder": "false", "verifyIntegrityPending": "false"
+                    ])!
+                ], fallbackError: .unavailable("closed")),
+                onShutdown: { _ in
+                    await gate.open()
+                }
+            )
+            let runner = MockTorrentProcessRunner { _ in
+                try? crashPayload.write(to: job.destinationURL)
+                try? makeControlFileData(infoHashHex: crashFixture.infoHash).write(to: controlURL)
+                await gate.wait()
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+            let engine = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                policy: .debugForTesting,
+                runner: runner,
+                proxyFactory: { _ in MockTorrentProxy() },
+                rpcFactory: { _ in rpc }
+            )
+            var caughtVerification = false
+            do {
+                try await engine.download(job: job) { _ in }
+            } catch TorrentEngineError.verificationFailed {
+                caughtVerification = true
+            } catch {
+                caughtVerification = false
+            }
+            check(
+                caughtVerification,
+                "B-10-6.4: Full torrent fails verifyResult with .verificationFailed if .aria2 still exists on disk"
+            )
+        }
+
+        // 5. Legitimate fast-completion (seed-time=0, exitCode=0, .aria2 deleted before poll) succeeds
+        do {
+            let caseDir = b106Dir.appendingPathComponent("fast-complete", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+            let (job, _) = makeJob(fixture: crashFixture, destDir: destDir, store: store)
+            let rpc = MockTorrentRPCClient(behavior: .failPollImmediately)
+            let runner = MockTorrentProcessRunner { _ in
+                try? crashPayload.write(to: job.destinationURL)
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+            let engine = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                policy: .debugForTesting,
+                runner: runner,
+                proxyFactory: { _ in MockTorrentProxy() },
+                rpcFactory: { _ in rpc }
+            )
+            var succeeded = false
+            do {
+                try await engine.download(job: job) { _ in }
+                succeeded = true
+            } catch {
+                succeeded = false
+            }
+            check(
+                succeeded,
+                "B-10-6.5: Fast completion (exitCode=0, no .aria2, verified file sizes) succeeds cleanly"
+            )
+        }
+
+        // 6. Single-file resume without .aria2 (seeding reboot / <1s crash) keeps file and passes --check-integrity=true
+        let singlePayload = Data(repeating: 0xAB, count: 32768)
+        let singleFixture = makeTorrentFixture(
+            name: "SeedingSingle.bin",
+            files: [([], singlePayload)],
+            announce: nil
+        )
+        do {
+            let caseDir = b106Dir.appendingPathComponent("resume-single-no-ctrl", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+
+            for allowOverwrite in [false, true] {
+                let (job, info) = makeJob(
+                    fixture: singleFixture,
+                    destDir: destDir,
+                    allowOverwrite: allowOverwrite,
+                    torrentResume: true,
+                    store: store
+                )
+                try? singlePayload.write(to: job.destinationURL)
+
+                let runner = MockTorrentProcessRunner { _ in
+                    ProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), timedOut: false)
+                }
+                let rpc = MockTorrentRPCClient(behavior: .failPollImmediately)
+                let engine = TorrentDownloadEngine(
+                    locator: { fakeAria2 },
+                    store: store,
+                    settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                    policy: .debugForTesting,
+                    runner: runner,
+                    proxyFactory: { _ in MockTorrentProxy() },
+                    rpcFactory: { _ in rpc }
+                )
+
+                let prep = try? engine.prepareDestination(job: job, info: info)
+                let fileIntactAfterPrep = (try? Data(contentsOf: job.destinationURL)) == singlePayload
+
+                var downloadOK = false
+                do {
+                    try await engine.download(job: job) { _ in }
+                    downloadOK = true
+                } catch {
+                    downloadOK = false
+                }
+                let capturedArgs = await runner.lastArguments()
+                let fileIntactAfterDownload = (try? Data(contentsOf: job.destinationURL)) == singlePayload
+
+                check(
+                    prep == TorrentDownloadEngine.DestinationPreparation(controlExists: false, shouldVerifyExisting: true)
+                        && fileIntactAfterPrep
+                        && downloadOK
+                        && capturedArgs.contains("--check-integrity=true")
+                        && fileIntactAfterDownload,
+                    "B-10-6.6 (allowOverwrite=\(allowOverwrite)): Single-file resume without .aria2 preserves data and passes --check-integrity=true"
+                )
+            }
+        }
+
+        // 7. Multi-file resume without .aria2 (seeding reboot / <1s crash) keeps non-empty folder and passes --check-integrity=true
+        let multiFileA = Data(repeating: 0xCD, count: 16384)
+        let multiFileB = Data(repeating: 0xEF, count: 16384)
+        let multiFixture = makeTorrentFixture(
+            name: "SeedingMulti",
+            files: [(["a.bin"], multiFileA), (["sub", "b.bin"], multiFileB)],
+            announce: nil
+        )
+        do {
+            let caseDir = b106Dir.appendingPathComponent("resume-multi-no-ctrl", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+
+            for allowOverwrite in [false, true] {
+                let (job, info) = makeJob(
+                    fixture: multiFixture,
+                    destDir: destDir,
+                    allowOverwrite: allowOverwrite,
+                    torrentResume: true,
+                    store: store
+                )
+                let subDir = job.destinationURL.appendingPathComponent("sub", isDirectory: true)
+                try? FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+                let urlA = job.destinationURL.appendingPathComponent("a.bin")
+                let urlB = subDir.appendingPathComponent("b.bin")
+                try? multiFileA.write(to: urlA)
+                try? multiFileB.write(to: urlB)
+
+                let runner = MockTorrentProcessRunner { _ in
+                    ProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), timedOut: false)
+                }
+                let rpc = MockTorrentRPCClient(behavior: .failPollImmediately)
+                let engine = TorrentDownloadEngine(
+                    locator: { fakeAria2 },
+                    store: store,
+                    settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                    policy: .debugForTesting,
+                    runner: runner,
+                    proxyFactory: { _ in MockTorrentProxy() },
+                    rpcFactory: { _ in rpc }
+                )
+
+                let prep = try? engine.prepareDestination(job: job, info: info)
+                let filesIntactAfterPrep = (try? Data(contentsOf: urlA)) == multiFileA
+                    && (try? Data(contentsOf: urlB)) == multiFileB
+
+                var downloadOK = false
+                do {
+                    try await engine.download(job: job) { _ in }
+                    downloadOK = true
+                } catch {
+                    downloadOK = false
+                }
+                let capturedArgs = await runner.lastArguments()
+                let filesIntactAfterDownload = (try? Data(contentsOf: urlA)) == multiFileA
+                    && (try? Data(contentsOf: urlB)) == multiFileB
+
+                check(
+                    prep == TorrentDownloadEngine.DestinationPreparation(controlExists: false, shouldVerifyExisting: true)
+                        && filesIntactAfterPrep
+                        && downloadOK
+                        && capturedArgs.contains("--check-integrity=true")
+                        && filesIntactAfterDownload,
+                    "B-10-6.7 (allowOverwrite=\(allowOverwrite)): Multi-file non-empty folder resume without .aria2 preserves files and passes --check-integrity=true"
+                )
+            }
+        }
+
+        // 8. Fresh download (torrentResume != "true") into occupied path still throws .destinationExists
+        do {
+            let caseDir = b106Dir.appendingPathComponent("fresh-occupied", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+            let engine = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                policy: .debugForTesting
+            )
+
+            let (freshSingleJob, freshSingleInfo) = makeJob(
+                fixture: singleFixture,
+                destDir: destDir,
+                allowOverwrite: false,
+                torrentResume: false,
+                store: store
+            )
+            try? singlePayload.write(to: freshSingleJob.destinationURL)
+            var singleThrewExists = false
+            do {
+                _ = try engine.prepareDestination(job: freshSingleJob, info: freshSingleInfo)
+            } catch TorrentEngineError.destinationExists {
+                singleThrewExists = true
+            } catch {
+                singleThrewExists = false
+            }
+
+            let (freshMultiJob, freshMultiInfo) = makeJob(
+                fixture: multiFixture,
+                destDir: destDir,
+                allowOverwrite: false,
+                torrentResume: false,
+                store: store
+            )
+            let subDir = freshMultiJob.destinationURL.appendingPathComponent("sub", isDirectory: true)
+            try? FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            try? multiFileA.write(to: freshMultiJob.destinationURL.appendingPathComponent("a.bin"))
+            var multiThrewExists = false
+            do {
+                _ = try engine.prepareDestination(job: freshMultiJob, info: freshMultiInfo)
+            } catch TorrentEngineError.destinationExists {
+                multiThrewExists = true
+            } catch {
+                multiThrewExists = false
+            }
+
+            let (freshMultiOverwriteJob, freshMultiOverwriteInfo) = makeJob(
+                fixture: multiFixture,
+                destDir: destDir,
+                allowOverwrite: true,
+                torrentResume: false,
+                store: store
+            )
+            var multiOverwriteThrewExists = false
+            do {
+                _ = try engine.prepareDestination(job: freshMultiOverwriteJob, info: freshMultiOverwriteInfo)
+            } catch TorrentEngineError.destinationExists {
+                multiOverwriteThrewExists = true
+            } catch {
+                multiOverwriteThrewExists = false
+            }
+
+            check(
+                singleThrewExists
+                    && multiThrewExists
+                    && multiOverwriteThrewExists
+                    && FileManager.default.fileExists(atPath: freshSingleJob.destinationURL.path)
+                    && FileManager.default.fileExists(atPath: freshMultiJob.destinationURL.appendingPathComponent("a.bin").path),
+                "B-10-6.8: Fresh download without torrentResume into occupied single/multi destination throws .destinationExists safely"
+            )
+        }
+
+        // 9. prepareForTermination() flushes active RPC sessions (saveSession + graceful shutdown)
+        do {
+            let caseDir = b106Dir.appendingPathComponent("termination", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+            let (job, info) = makeJob(fixture: crashFixture, destDir: destDir, store: store)
+            let controlURL = destDir.appendingPathComponent("\(info.output.controlName).aria2")
+            let pollGate = AsyncGate()
+            let shutdownGate = AsyncGate()
+
+            let rpc = MockTorrentRPCClient(
+                behavior: .activeUntilShutdown(completedLength: 16384, totalLength: 32768),
+                onPoll: { poll in
+                    if poll >= 1 {
+                        await pollGate.open()
+                    }
+                },
+                onShutdown: { _ in
+                    try? makeControlFileData(infoHashHex: crashFixture.infoHash).write(to: controlURL)
+                    await shutdownGate.open()
+                }
+            )
+            let runner = MockTorrentProcessRunner { _ in
+                writeSparseFile(at: job.destinationURL, length: 32768)
+                await shutdownGate.wait()
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+            let engine = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                policy: .debugForTesting,
+                runner: runner,
+                proxyFactory: { _ in MockTorrentProxy() },
+                rpcFactory: { _ in rpc }
+            )
+
+            let downloadTask = Task {
+                try await engine.download(job: job) { _ in }
+            }
+            await pollGate.wait()
+            await engine.prepareForTermination()
+
+            var caughtError: TorrentEngineError?
+            do {
+                try await downloadTask.value
+            } catch let error as TorrentEngineError {
+                caughtError = error
+            } catch {
+                caughtError = nil
+            }
+            let saves = await rpc.saveSessionCount
+            let shutdowns = await rpc.shutdownForces
+            check(
+                saves == 1
+                    && shutdowns == [false]
+                    && caughtError == .downloadFailed(nil)
+                    && FileManager.default.fileExists(atPath: controlURL.path),
+                "B-10-6.9: prepareForTermination() saves session, requests graceful shutdown, preserves .aria2 and does not mark incomplete download .completed"
+            )
+        }
+
+        // 10. Partial file selection: RPC-confirmed completion allows .aria2, unconfirmed exit 0 with .aria2 fails
+        do {
+            let caseDir = b106Dir.appendingPathComponent("partial-selection", isDirectory: true)
+            let destDir = caseDir.appendingPathComponent("dest", isDirectory: true)
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let store = TorrentSessionStore(root: caseDir.appendingPathComponent("torrents", isDirectory: true))
+
+            let partialInfo = TorrentJobInfo(
+                metadata: multiFixture.metadata,
+                selectedIndices: [1],
+                output: multiFixture.plan
+            )
+            var partialJob = DownloadJob(
+                accountID: "torrent",
+                remoteName: "",
+                providerID: .torrent,
+                engineID: .torrent,
+                resourceType: .torrent,
+                sourcePath: "torrent:\(multiFixture.infoHash)",
+                name: multiFixture.plan.rootName,
+                isDirectory: true,
+                destinationURL: destDir.appendingPathComponent(multiFixture.plan.rootName, isDirectory: true),
+                expectedSize: partialInfo.selectedSize,
+                allowOverwrite: false,
+                metadata: ["infoHash": multiFixture.infoHash],
+                torrent: partialInfo
+            )
+            try? store.saveSource(partialJob.id, data: multiFixture.data)
+            let controlURL = destDir.appendingPathComponent("\(partialInfo.output.controlName).aria2")
+
+            // 10a: RPC confirmed complete + partial selection -> succeeds even if .aria2 remains
+            let gate = AsyncGate()
+            let rpcConfirmed = MockTorrentRPCClient(
+                behavior: .sequence([
+                    Aria2TorrentStatus(dictionary: [
+                        "gid": "1", "status": "complete", "totalLength": "32768",
+                        "completedLength": "16384", "seeder": "false", "verifyIntegrityPending": "false"
+                    ])!
+                ], fallbackError: .unavailable("closed")),
+                onShutdown: { _ in
+                    await gate.open()
+                }
+            )
+            let partialDestURL = partialJob.destinationURL
+            let runnerConfirmed = MockTorrentProcessRunner { _ in
+                try? FileManager.default.createDirectory(at: partialDestURL, withIntermediateDirectories: true)
+                try? multiFileA.write(to: partialDestURL.appendingPathComponent("a.bin"))
+                try? makeControlFileData(infoHashHex: multiFixture.infoHash).write(to: controlURL)
+                await gate.wait()
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+            let engineConfirmed = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                policy: .debugForTesting,
+                runner: runnerConfirmed,
+                proxyFactory: { _ in MockTorrentProxy() },
+                rpcFactory: { _ in rpcConfirmed }
+            )
+            var confirmedOK = false
+            do {
+                try await engineConfirmed.download(job: partialJob) { _ in }
+                confirmedOK = true
+            } catch {
+                confirmedOK = false
+            }
+
+            // 10b: RPC NEVER observed isComplete + .aria2 still exists -> fails even for partial selection
+            partialJob.metadata["torrentResume"] = "true"
+            let rpcUnconfirmed = MockTorrentRPCClient(behavior: .failPollImmediately)
+            let runnerUnconfirmed = MockTorrentProcessRunner { _ in
+                ProcessResult(exitCode: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+            let engineUnconfirmed = TorrentDownloadEngine(
+                locator: { fakeAria2 },
+                store: store,
+                settingsProvider: { TorrentSettings(seedAfterDownload: false) },
+                policy: .debugForTesting,
+                runner: runnerUnconfirmed,
+                proxyFactory: { _ in MockTorrentProxy() },
+                rpcFactory: { _ in rpcUnconfirmed }
+            )
+            var unconfirmedError: TorrentEngineError?
+            do {
+                try await engineUnconfirmed.download(job: partialJob) { _ in }
+            } catch let error as TorrentEngineError {
+                unconfirmedError = error
+            } catch {
+                unconfirmedError = nil
+            }
+
+            check(
+                confirmedOK && unconfirmedError == .downloadFailed(nil),
+                "B-10-6.10: Partial selection passes when RPC confirms completion even with .aria2, and fails if RPC never observed completion while .aria2 exists"
+            )
+        }
     }
 }
 
@@ -1750,9 +2392,14 @@ private final class MockControllableTorrentEngine: PausableDownloadEngine, Seedi
 
     let kind: DownloadEngineKind = .torrent
     private(set) var startedIDs: Set<UUID> = []
+    private(set) var startCounts: [UUID: Int] = [:]
     private var behaviors: [UUID: Behavior] = [:]
     private var progressHandlers: [UUID: @MainActor @Sendable (DownloadEngineProgress) -> Void] = [:]
     private var continuations: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    func isHolding(_ jobID: UUID) -> Bool {
+        continuations[jobID] != nil
+    }
 
     func setBehavior(for jobID: UUID, _ behavior: Behavior) {
         behaviors[jobID] = behavior
@@ -1763,6 +2410,7 @@ private final class MockControllableTorrentEngine: PausableDownloadEngine, Seedi
         progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
     ) async throws {
         startedIDs.insert(job.id)
+        startCounts[job.id, default: 0] += 1
         progressHandlers[job.id] = progress
         defer {
             progressHandlers.removeValue(forKey: job.id)
@@ -1808,5 +2456,140 @@ private final class MockControllableTorrentEngine: PausableDownloadEngine, Seedi
 
     func stopSeeding(jobID: UUID) async {
         continuations.removeValue(forKey: jobID)?.resume(returning: ())
+    }
+}
+
+private func writeSparseFile(at url: URL, length: Int64) {
+    FileManager.default.createFile(atPath: url.path, contents: nil)
+    if let handle = try? FileHandle(forUpdating: url) {
+        defer { try? handle.close() }
+        if length > 0 {
+            try? handle.seek(toOffset: UInt64(length - 1))
+            try? handle.write(contentsOf: Data([0x7F]))
+        }
+    }
+}
+
+private actor AsyncGate {
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func open() {
+        guard !opened else { return }
+        opened = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { continuation in
+            if opened {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+}
+
+private struct MockTorrentProxy: TorrentProxyProtocol {
+    var proxyURL: String { "http://mock:mock@127.0.0.1:1" }
+    func stop() {}
+}
+
+private actor MockTorrentRPCClient: TorrentRPCClientProtocol {
+    enum Behavior: Sendable {
+        case sequence([Aria2TorrentStatus], fallbackError: Aria2RPCError)
+        case activeUntilShutdown(completedLength: Int64, totalLength: Int64)
+        case failPollImmediately
+    }
+
+    private var behavior: Behavior
+    private(set) var pollCount = 0
+    private(set) var saveSessionCount = 0
+    private(set) var shutdownForces: [Bool] = []
+    private var isShutDown = false
+    private let onPoll: (@Sendable (Int) async -> Void)?
+    private let onShutdown: (@Sendable (Bool) async -> Void)?
+
+    init(
+        behavior: Behavior,
+        onPoll: (@Sendable (Int) async -> Void)? = nil,
+        onShutdown: (@Sendable (Bool) async -> Void)? = nil
+    ) {
+        self.behavior = behavior
+        self.onPoll = onPoll
+        self.onShutdown = onShutdown
+    }
+
+    func waitUntilReady(timeout: TimeInterval) async throws {}
+
+    func torrentStatus(gid: String) async throws -> Aria2TorrentStatus? {
+        pollCount += 1
+        let currentPoll = pollCount
+        await onPoll?(currentPoll)
+        if isShutDown {
+            throw Aria2RPCError.unavailable("shutdown")
+        }
+        switch behavior {
+        case .sequence(var items, let fallbackError):
+            if !items.isEmpty {
+                let next = items.removeFirst()
+                behavior = .sequence(items, fallbackError: fallbackError)
+                return next
+            }
+            throw fallbackError
+        case .activeUntilShutdown(let completed, let total):
+            return Aria2TorrentStatus(dictionary: [
+                "gid": gid,
+                "status": "active",
+                "totalLength": "\(total)",
+                "completedLength": "\(completed)",
+                "downloadSpeed": "1024",
+                "connections": "1",
+                "seeder": "false",
+                "verifyIntegrityPending": "false"
+            ])
+        case .failPollImmediately:
+            throw Aria2RPCError.unavailable("exited")
+        }
+    }
+
+    func saveSession() async throws {
+        saveSessionCount += 1
+    }
+
+    func shutdown(force: Bool) async {
+        shutdownForces.append(force)
+        isShutDown = true
+        await onShutdown?(force)
+    }
+}
+
+private actor MockTorrentProcessRunner: ProcessRunning {
+    private let handler: @Sendable ([String]) async throws -> ProcessResult
+    private var capturedArguments: [String] = []
+
+    init(handler: @escaping @Sendable ([String]) async throws -> ProcessResult) {
+        self.handler = handler
+    }
+
+    func lastArguments() -> [String] {
+        capturedArguments
+    }
+
+    func run(
+        executableURL: URL,
+        arguments: [String],
+        timeout: TimeInterval,
+        environment: [String: String]?,
+        onOutput: ProcessOutputHandler?
+    ) async throws -> ProcessResult {
+        capturedArguments = arguments
+        return try await handler(arguments)
     }
 }

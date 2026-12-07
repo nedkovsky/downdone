@@ -1,5 +1,10 @@
 //! Discovery, admission control and lifecycle management for LAN transfers.
-use super::{network, transfer, wire::Offer};
+use super::{
+    network,
+    notes::{LanNote, LanNotesPayload, LanNotesState},
+    transfer,
+    wire::Offer,
+};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use ring::{
     rand::{SecureRandom, SystemRandom},
@@ -64,6 +69,8 @@ pub struct LanPeerInfo {
     pub name: String,
     pub os: String,
     pub address: SocketAddr,
+    pub supports_notes: bool,
+    pub notes_revision: Option<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +114,7 @@ pub struct LanSnapshot {
     pub transfers: Vec<LanTransferInfo>,
     pub last_received: Option<LanReceivedInfo>,
     pub has_trusted_senders: bool,
+    pub notes: Vec<LanNote>,
 }
 
 fn identity_key(id: &str) -> String {
@@ -119,6 +127,7 @@ fn same_identity(a: &str, b: &str) -> bool {
 }
 #[derive(Default)]
 struct RateLimits {
+    connections: HashMap<IpAddr, VecDeque<Instant>>,
     ips: HashMap<IpAddr, VecDeque<Instant>>,
     senders: HashMap<String, VecDeque<Instant>>,
 }
@@ -126,6 +135,14 @@ pub(super) fn attempt<K: std::hash::Hash + Eq>(
     map: &mut HashMap<K, VecDeque<Instant>>,
     key: K,
     now: Instant,
+) -> bool {
+    attempt_limit(map, key, now, 3)
+}
+fn attempt_limit<K: std::hash::Hash + Eq>(
+    map: &mut HashMap<K, VecDeque<Instant>>,
+    key: K,
+    now: Instant,
+    limit: usize,
 ) -> bool {
     map.retain(|_, times| {
         while times
@@ -140,7 +157,7 @@ pub(super) fn attempt<K: std::hash::Hash + Eq>(
         return false;
     }
     let times = map.entry(key).or_default();
-    if times.len() >= 3 {
+    if times.len() >= limit {
         return false;
     }
     times.push_back(now);
@@ -148,6 +165,9 @@ pub(super) fn attempt<K: std::hash::Hash + Eq>(
 }
 struct State {
     snapshot: LanSnapshot,
+    notes: LanNotesState,
+    last_synced_notes_key: HashMap<String, String>,
+    notes_sync_tasks: HashMap<String, JoinHandle<()>>,
     rates: RateLimits,
     trusted_senders: HashMap<String, PathBuf>,
     incoming_names: HashMap<Uuid, String>,
@@ -175,6 +195,7 @@ fn initial_snapshot(identity: &LanIdentity) -> LanSnapshot {
         transfers: vec![],
         last_received: None,
         has_trusted_senders: false,
+        notes: vec![],
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -212,6 +233,7 @@ struct Inner {
     key_seed: [u8; 32],
     signing_key: Ed25519KeyPair,
     trust_path: Option<PathBuf>,
+    notes_path: Option<PathBuf>,
     daemon: Option<ServiceDaemon>,
     state: Mutex<State>,
     events: watch::Sender<LanSnapshot>,
@@ -231,6 +253,11 @@ impl LanShareManager {
         trust_path: Option<PathBuf>,
     ) -> Result<Self, String> {
         let trust = TrustStore::load(trust_path.as_deref()).map_err(|e| e.to_string())?;
+        let notes_path = trust_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("lan-notes.json"));
+        let notes = LanNotesState::load(notes_path.as_deref());
         let signing_key =
             Ed25519KeyPair::from_seed_unchecked(&trust.key_seed).map_err(|e| e.to_string())?;
         let uuid = Uuid::parse_str(&identity.id).map_err(|e| e.to_string())?;
@@ -242,6 +269,7 @@ impl LanShareManager {
         let mut snapshot = initial_snapshot(&identity);
         snapshot.discovery_error = discovery_error;
         snapshot.has_trusted_senders = !trust.senders.is_empty();
+        snapshot.notes = notes.notes().to_vec();
         let (events, _) = watch::channel(snapshot.clone());
         Ok(Self {
             inner: Arc::new(Inner {
@@ -249,11 +277,15 @@ impl LanShareManager {
                 key_seed: trust.key_seed,
                 signing_key,
                 trust_path,
+                notes_path,
                 daemon,
                 events,
                 control: tokio::sync::Mutex::new(()),
                 state: Mutex::new(State {
                     snapshot,
+                    notes,
+                    last_synced_notes_key: HashMap::new(),
+                    notes_sync_tasks: HashMap::new(),
                     rates: RateLimits::default(),
                     trusted_senders: trust.senders,
                     incoming_names: HashMap::new(),
@@ -291,7 +323,12 @@ impl LanShareManager {
     pub fn subscribe(&self) -> watch::Receiver<LanSnapshot> {
         self.inner.events.subscribe()
     }
-    fn register_mdns_service(&self, device_name: &str, port: u16) -> Result<String, String> {
+    fn register_mdns_service(
+        &self,
+        device_name: &str,
+        notes_revision: &str,
+        port: u16,
+    ) -> Result<String, String> {
         let id = &self.inner.identity;
         let instance = format!("DownDone-{}", id.id);
         let host = format!("downdone-{}.local.", id.id);
@@ -300,6 +337,8 @@ impl LanShareManager {
             ("id", id.id.as_str()),
             ("name", device_name),
             ("os", id.os.as_str()),
+            ("notes", "1"),
+            ("nv", notes_revision),
         ];
         let ipv4_addrs: Vec<IpAddr> = if_addrs::get_if_addrs()
             .unwrap_or_default()
@@ -338,13 +377,14 @@ impl LanShareManager {
             }
             s.snapshot.device_name = sanitized.clone();
             if s.snapshot.receiving_enabled && !s.stopped {
-                s.listen_port.map(|port| (port, sanitized))
+                s.listen_port
+                    .map(|port| (port, sanitized, s.notes.revision()))
             } else {
                 None
             }
         });
-        if let Some((port, new_name)) = reregister {
-            match self.register_mdns_service(&new_name, port) {
+        if let Some((port, new_name, notes_rev)) = reregister {
+            match self.register_mdns_service(&new_name, &notes_rev, port) {
                 Ok(fullname) => {
                     self.update(|s| {
                         s.service_name = Some(fullname);
@@ -357,6 +397,175 @@ impl LanShareManager {
                     });
                 }
             }
+        }
+    }
+
+    pub fn notes(&self) -> Vec<LanNote> {
+        self.inner.state.lock().unwrap().notes.notes().to_vec()
+    }
+
+    pub fn add_note(&self, text: &str) -> Result<LanNote, String> {
+        let (device_id, device_name) = {
+            let s = self.inner.state.lock().unwrap();
+            (self.inner.identity.id.clone(), s.snapshot.device_name.clone())
+        };
+        let note = self.update(|s| {
+            let note = s.notes.add(text, &device_id, &device_name)?;
+            s.snapshot.notes = s.notes.notes().to_vec();
+            Ok::<_, String>(note)
+        })?;
+        self.persist_and_broadcast_notes(None);
+        Ok(note)
+    }
+
+    pub fn delete_note(&self, id: &str) -> bool {
+        let changed = self.update(|s| {
+            let changed = s.notes.delete(id);
+            if changed {
+                s.snapshot.notes = s.notes.notes().to_vec();
+            }
+            changed
+        });
+        if changed {
+            self.persist_and_broadcast_notes(None);
+        }
+        changed
+    }
+
+    pub fn add_mobile_note(&self, text: &str, author_name: &str) -> Result<LanNote, String> {
+        let note = self.update(|s| {
+            let note = s.notes.add(text, "mobile", author_name)?;
+            s.snapshot.notes = s.notes.notes().to_vec();
+            Ok::<_, String>(note)
+        })?;
+        self.persist_and_broadcast_notes(None);
+        Ok(note)
+    }
+
+    pub fn delete_mobile_note(&self, id: &str) -> bool {
+        self.delete_note(id)
+    }
+
+    fn persist_and_broadcast_notes(&self, exclude_peer_id: Option<&str>) {
+        let (notes_snapshot, reregister) = {
+            let s = self.inner.state.lock().unwrap();
+            let reregister = if s.snapshot.receiving_enabled && !s.stopped {
+                s.listen_port
+                    .map(|port| (port, s.snapshot.device_name.clone(), s.notes.revision()))
+            } else {
+                None
+            };
+            (s.notes.clone(), reregister)
+        };
+        notes_snapshot.save(self.inner.notes_path.as_deref());
+        if let Some((port, device_name, notes_rev)) = reregister {
+            if let Ok(fullname) = self.register_mdns_service(&device_name, &notes_rev, port) {
+                self.update(|s| {
+                    s.service_name = Some(fullname);
+                });
+            }
+        }
+        self.sync_notes_with_peers(true, exclude_peer_id);
+    }
+
+    fn sync_notes_with_peers(&self, force: bool, exclude_peer_id: Option<&str>) {
+        let (targets, payload) = {
+            let mut s = self.inner.state.lock().unwrap();
+            if s.stopped {
+                return;
+            }
+            let local_rev = s.notes.revision();
+            let payload = s.notes.payload();
+            let mut targets = Vec::new();
+            for peer in s.snapshot.peers.clone() {
+                if !peer.supports_notes {
+                    continue;
+                }
+                if exclude_peer_id.is_some_and(|ex| same_identity(ex, &peer.id)) {
+                    continue;
+                }
+                let sync_key = format!(
+                    "{local_rev}:{}",
+                    peer.notes_revision.as_deref().unwrap_or("")
+                );
+                if !force {
+                    if peer.notes_revision.as_deref() == Some(local_rev.as_str()) {
+                        s.last_synced_notes_key.insert(peer.id.clone(), sync_key);
+                        continue;
+                    }
+                    if s.last_synced_notes_key.get(&peer.id) == Some(&sync_key) {
+                        continue;
+                    }
+                }
+                if let Some(existing) = s.notes_sync_tasks.get(&peer.id) {
+                    if !existing.is_finished() {
+                        if force {
+                            if let Some(task) = s.notes_sync_tasks.remove(&peer.id) {
+                                task.abort();
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+                targets.push(peer);
+            }
+            (targets, payload)
+        };
+
+        for peer in targets {
+            let manager = self.clone();
+            let payload = payload.clone();
+            let peer_id = peer.id.clone();
+            let peer_rev = peer.notes_revision.clone();
+            let handle = tokio::spawn(async move {
+                let work = async {
+                    if !network::same_subnet(peer.address.ip()).unwrap_or(false) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "peer is not on the local subnet",
+                        ));
+                    }
+                    let stream = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        TcpStream::connect(peer.address),
+                    )
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
+                    stream.set_nodelay(true)?;
+                    transfer::sync_notes(stream, payload).await
+                };
+                if let Ok(remote) = work.await {
+                    let changed = manager.update(|s| {
+                        let changed = s.notes.merge(&remote);
+                        if changed {
+                            s.snapshot.notes = s.notes.notes().to_vec();
+                        }
+                        let rev = s.notes.revision();
+                        s.last_synced_notes_key.insert(
+                            peer_id.clone(),
+                            format!("{rev}:{}", peer_rev.as_deref().unwrap_or("")),
+                        );
+                        changed
+                    });
+                    if changed {
+                        manager.persist_and_broadcast_notes(Some(&peer_id));
+                    }
+                }
+                manager
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .notes_sync_tasks
+                    .remove(&peer_id);
+            });
+            self.inner
+                .state
+                .lock()
+                .unwrap()
+                .notes_sync_tasks
+                .insert(peer.id, handle);
         }
     }
     pub async fn set_receiving_enabled(&self, enabled: bool) -> Result<(), String> {
@@ -388,8 +597,11 @@ impl LanShareManager {
             .await
             .map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let device_name = self.snapshot().device_name;
-        let fullname = self.register_mdns_service(&device_name, port)?;
+        let (device_name, notes_rev) = {
+            let s = self.inner.state.lock().unwrap();
+            (s.snapshot.device_name.clone(), s.notes.revision())
+        };
+        let fullname = self.register_mdns_service(&device_name, &notes_rev, port)?;
         let manager = self.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, addr)) = listener.accept().await {
@@ -450,7 +662,7 @@ impl LanShareManager {
     fn discovery_event(&self, event: ServiceEvent) {
         match event {
             ServiceEvent::ServiceResolved(info) => {
-                let txt: HashMap<String, String> = ["v", "id", "name", "os"]
+                let txt: HashMap<String, String> = ["v", "id", "name", "os", "notes", "nv"]
                     .iter()
                     .filter_map(|k| {
                         info.get_property_val_str(k)
@@ -475,6 +687,8 @@ impl LanShareManager {
                             name: peer.name,
                             os: peer.os,
                             address,
+                            supports_notes: peer.supports_notes,
+                            notes_revision: peer.notes_revision,
                         };
                     } else if s.snapshot.peers.len() < 128 {
                         s.snapshot.peers.push(LanPeerInfo {
@@ -482,17 +696,24 @@ impl LanShareManager {
                             name: peer.name,
                             os: peer.os,
                             address,
+                            supports_notes: peer.supports_notes,
+                            notes_revision: peer.notes_revision,
                         });
                     } else {
                         return;
                     }
                     s.peer_names.insert(info.get_fullname().to_owned(), peer.id);
                 });
+                self.sync_notes_with_peers(false, None);
             }
             ServiceEvent::ServiceRemoved(_, name) => {
                 self.update(|s| {
                     if let Some(id) = s.peer_names.remove(&name) {
                         s.snapshot.peers.retain(|p| p.id != id);
+                        s.last_synced_notes_key.remove(&id);
+                        if let Some(task) = s.notes_sync_tasks.remove(&id) {
+                            task.abort();
+                        }
                     }
                 });
             }
@@ -506,9 +727,13 @@ impl LanShareManager {
         let id = Uuid::new_v4();
         let (cancel, cancelled) = oneshot::channel();
         let admitted = self.update(|s| {
-            if !attempt(&mut s.rates.ips, addr.ip(), Instant::now())
-                || s.incoming_ips.len() >= 3
-                || s.incoming_ips.values().any(|ip| *ip == addr.ip())
+            if !attempt_limit(&mut s.rates.connections, addr.ip(), Instant::now(), 24)
+                || s.incoming_ips.len() >= 8
+                || s.incoming_ips
+                    .values()
+                    .filter(|ip| **ip == addr.ip())
+                    .count()
+                    >= 2
             {
                 return false;
             }
@@ -523,12 +748,14 @@ impl LanShareManager {
         tokio::spawn(async move {
             let approval_manager = manager.clone();
             let progress_manager = manager.clone();
-            let transfer = transfer::receive_transfer(
+            let notes_manager = manager.clone();
+            let incoming = transfer::receive_incoming(
                 stream,
                 move |offer, sas| async move {
                     let (tx, rx) = oneshot::channel();
                     let allowed = approval_manager.update(|s| {
                         if !s.snapshot.receiving_enabled
+                            || !attempt(&mut s.rates.ips, addr.ip(), Instant::now())
                             || !attempt(
                                 &mut s.rates.senders,
                                 identity_key(&offer.sender_id),
@@ -586,9 +813,34 @@ impl LanShareManager {
                         .flatten()
                 },
                 move |p| progress_manager.progress(id, p),
+                move |remote: LanNotesPayload| {
+                    let (changed, reply) = notes_manager.update(|s| {
+                        let changed = s.notes.merge(&remote);
+                        if changed {
+                            s.snapshot.notes = s.notes.notes().to_vec();
+                        }
+                        (changed, s.notes.payload())
+                    });
+                    if changed {
+                        notes_manager.persist_and_broadcast_notes(None);
+                    }
+                    reply
+                },
             );
-            let result = tokio::select! { r = transfer => r.map(Some), _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
-            manager.finish(id, result);
+            let result = tokio::select! {
+                r = incoming => r,
+                _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"))
+            };
+            match result {
+                Ok(transfer::IncomingResult::NotesSynced) => {
+                    manager.update(|s| {
+                        s.incoming_ips.remove(&id);
+                        s.cancels.remove(&id);
+                    });
+                }
+                Ok(transfer::IncomingResult::File(path)) => manager.finish(id, Ok(Some(path))),
+                Err(error) => manager.finish(id, Err(error)),
+            }
         });
     }
     pub async fn send_paths(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<Uuid, String> {
@@ -940,7 +1192,7 @@ impl LanShareManager {
         });
     }
     pub fn shutdown(&self) {
-        let (listener, browser, service_name, was_browsing) = self.update(|s| {
+        let (listener, browser, service_name, was_browsing, note_tasks) = self.update(|s| {
             s.stopped = true;
             let was_browsing = s.snapshot.browsing_enabled;
             s.snapshot.receiving_enabled = false;
@@ -948,6 +1200,7 @@ impl LanShareManager {
             s.snapshot.peers.clear();
             s.snapshot.incoming.clear();
             s.peer_names.clear();
+            s.last_synced_notes_key.clear();
             s.listen_port = None;
             for (_, tx) in s.approvals.drain() {
                 let _ = tx.send(None);
@@ -958,13 +1211,18 @@ impl LanShareManager {
             for (_, tx) in s.cancels.drain() {
                 let _ = tx.send(());
             }
+            let note_tasks: Vec<_> = s.notes_sync_tasks.drain().map(|(_, h)| h).collect();
             (
                 s.listener.take(),
                 s.browser.take(),
                 s.service_name.take(),
                 was_browsing,
+                note_tasks,
             )
         });
+        for task in note_tasks {
+            task.abort();
+        }
         if let Some(task) = listener {
             task.abort();
         }

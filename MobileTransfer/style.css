@@ -246,6 +246,128 @@ progress { width: 100%; accent-color: var(--accent); }
   border-radius: 8px;
 }
 
+.notes-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.notes-heading h2 { margin-bottom: 0; }
+
+.notes-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-composer {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.notes-composer textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--soft);
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.notes-composer textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.notes-composer textarea:disabled { opacity: .55; }
+
+.notes-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.note-chars {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.notes-list:not(:empty) { margin-top: 10px; }
+
+.notes-list > li {
+  display: grid;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 9px;
+  background: var(--soft);
+}
+
+.note-text {
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.note-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.note-meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.note-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.note-actions .quiet {
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 13px;
+  background: var(--card);
+}
+
+.note-actions .quiet[data-copied="true"] { color: var(--green); }
+
+.copy-helper {
+  position: fixed;
+  top: 0;
+  left: -9999px;
+  opacity: 0;
+}
+
 @media (max-width: 350px) {
   .card { padding-right: 14px; padding-left: 14px; }
   .downloads > li { column-gap: 8px; }

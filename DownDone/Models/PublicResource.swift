@@ -9,6 +9,8 @@ struct PublicResource: Decodable, Sendable {
     let modified: Date?
     let publicKey: String?
     let publicURL: String?
+    let md5: String?
+    let sha256: String?
     let embedded: PublicResourceEmbedded?
 
     var isDirectory: Bool { type == "dir" }
@@ -20,7 +22,9 @@ struct PublicResource: Decodable, Sendable {
             isDirectory: isDirectory,
             size: size,
             mimeType: mimeType,
-            modified: modified
+            modified: modified,
+            md5: md5,
+            sha256: sha256
         )
     }
 
@@ -33,6 +37,8 @@ struct PublicResource: Decodable, Sendable {
         case modified
         case publicKey = "public_key"
         case publicURL = "public_url"
+        case md5
+        case sha256
         case embedded = "_embedded"
     }
 
@@ -45,7 +51,9 @@ struct PublicResource: Decodable, Sendable {
         modified: Date?,
         publicKey: String?,
         publicURL: String?,
-        embedded: PublicResourceEmbedded?
+        embedded: PublicResourceEmbedded?,
+        md5: String? = nil,
+        sha256: String? = nil
     ) {
         self.name = name
         self.path = path
@@ -56,6 +64,8 @@ struct PublicResource: Decodable, Sendable {
         self.publicKey = publicKey
         self.publicURL = publicURL
         self.embedded = embedded
+        self.md5 = md5
+        self.sha256 = sha256
     }
 
     init(from decoder: Decoder) throws {
@@ -67,6 +77,14 @@ struct PublicResource: Decodable, Sendable {
         mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType)
         publicKey = try container.decodeIfPresent(String.self, forKey: .publicKey)
         publicURL = try container.decodeIfPresent(String.self, forKey: .publicURL)
+        md5 = try container.decodeIfPresent(String.self, forKey: .md5).flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        sha256 = try container.decodeIfPresent(String.self, forKey: .sha256).flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return trimmed.isEmpty ? nil : trimmed
+        }
         embedded = try container.decodeIfPresent(PublicResourceEmbedded.self, forKey: .embedded)
         modified = try container.decodeIfPresent(String.self, forKey: .modified)
             .flatMap(PublicDateParser.parse)
@@ -109,6 +127,28 @@ struct PublicLinkEntry: Identifiable, Hashable, Sendable {
     let size: Int64?
     let mimeType: String?
     let modified: Date?
+    let md5: String?
+    let sha256: String?
+
+    init(
+        name: String,
+        apiPath: String,
+        isDirectory: Bool,
+        size: Int64?,
+        mimeType: String?,
+        modified: Date?,
+        md5: String? = nil,
+        sha256: String? = nil
+    ) {
+        self.name = name
+        self.apiPath = apiPath
+        self.isDirectory = isDirectory
+        self.size = size
+        self.mimeType = mimeType
+        self.modified = modified
+        self.md5 = md5
+        self.sha256 = sha256
+    }
 
     var id: String { apiPath }
 

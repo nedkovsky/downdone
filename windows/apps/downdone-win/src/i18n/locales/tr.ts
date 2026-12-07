@@ -290,4 +290,16 @@ export const tr: TranslationDict = {
   closeBehaviorAsk: 'Her seferinde sor',
   closeBehaviorMinimize: 'Sistem tepsisine küçült',
   closeBehaviorQuit: 'Çıkış',
+  // Quick Notes
+  quickNotes: 'Hızlı Notlar',
+  quickNotesPlaceholder: 'Bu ağdaki cihazlar için bir not yazın…',
+  postNote: 'Paylaş',
+  quickNotesLimitReached: 'Not sınırına ulaşıldı. Yeni bir not paylaşmak için birini silin.',
+  quickNotesEmpty: 'Henüz paylaşılan not yok.',
+  quickNotesNoDevicesHint: 'Notların başka bir cihazda görünmesi için onu aynı ağa bağlayın.',
+  copy: 'Kopyala',
+  deleteNote: 'Notu sil',
+  justNow: 'Az önce',
+  showMore: 'Daha fazla göster',
+  showLess: 'Daha az göster',
 };

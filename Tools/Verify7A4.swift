@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Проверки этапа 7A.4: OAuth B-1 (сериализация загрузок по аккаунту +
@@ -407,6 +408,598 @@ struct Verify7A4 {
             check(recorder.snapshot().count == 1, "Для non-auth ошибки (404) retry не выполняется (providerCalls == 1)")
         } catch {
             check(false, "B-1.2f: неожиданная ошибка \(error)")
+        }
+
+        print("— B-1.2h. RcloneDownloadEngine: exit 0 with size mismatch or missing file is rejected and cleans orphan partials")
+        do {
+            let destDir = tempRoot.appendingPathComponent("engine-size-mismatch", isDirectory: true)
+            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let orphanPart = destDir.appendingPathComponent("truncated.bin.abcd1234.downdone.part")
+            try Data("orphan".utf8).write(to: orphanPart)
+
+            let mockScript = try writeExecutableScript(
+                """
+                #!/bin/sh
+                printf '0123456789' > "$3"
+                exit 0
+                """,
+                name: "mock-rclone-truncated.sh"
+            )
+
+            let engine = RcloneDownloadEngine { _ in
+                RcloneService(executableURL: mockScript)
+            }
+
+            let targetURL = destDir.appendingPathComponent("truncated.bin")
+            let job = DownloadJob(
+                accountID: "app:size-mismatch",
+                remoteName: "OD_Test",
+                providerID: .oneDrive,
+                engineID: .rclone,
+                sourcePath: "truncated.bin",
+                name: "truncated.bin",
+                isDirectory: false,
+                destinationURL: targetURL,
+                expectedSize: 100,
+                allowOverwrite: false
+            )
+
+            do {
+                try await engine.download(job: job, progress: { _ in })
+                check(false, "download() must reject size mismatch even when rclone exits 0")
+            } catch let error as DownloadEngineError {
+                if case .rcloneFailed(let message) = error {
+                    check(message.contains("100") && message.contains("10"), "Size mismatch error reports expected 100 and actual 10")
+                } else {
+                    check(false, "Expected DownloadEngineError.rcloneFailed, got \(error)")
+                }
+            }
+            check(!FileManager.default.fileExists(atPath: orphanPart.path), "Orphaned .downdone.part file was cleaned up")
+        } catch {
+            check(false, "B-1.2h: unexpected error \(error)")
+        }
+
+        print("— B-1.2i. RcloneDownloadEngine: folder pause throws pausedByUser, preserves files, and resumes")
+        do {
+            let destDir = tempRoot.appendingPathComponent("engine-folder-pause", isDirectory: true)
+            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let folderDest = destDir.appendingPathComponent("MyFolder", isDirectory: true)
+            let startedFlag = tempRoot.appendingPathComponent("folder-started.flag")
+            let stateFile = tempRoot.appendingPathComponent("folder-pause-count.txt")
+
+            let mockScript = try writeExecutableScript(
+                """
+                #!/bin/sh
+                COUNT=0
+                if [ -f "\(stateFile.path)" ]; then
+                    COUNT=$(cat "\(stateFile.path)")
+                fi
+                COUNT=$((COUNT + 1))
+                echo "$COUNT" > "\(stateFile.path)"
+                mkdir -p "$3"
+                if [ "$COUNT" -eq 1 ]; then
+                    printf 'completed-file' > "$3/first.txt"
+                    touch "\(startedFlag.path)"
+                    sleep 10
+                    exit 0
+                fi
+                printf 'remaining-file' > "$3/second.txt"
+                exit 0
+                """,
+                name: "mock-rclone-folder-pause.sh"
+            )
+
+            let engine = RcloneDownloadEngine { _ in
+                RcloneService(executableURL: mockScript)
+            }
+
+            let folderJob = DownloadJob(
+                accountID: "app:folder-pause",
+                remoteName: "OD_Test",
+                providerID: .oneDrive,
+                engineID: .rclone,
+                sourcePath: "MyFolder",
+                name: "MyFolder",
+                isDirectory: true,
+                destinationURL: folderDest,
+                expectedSize: nil,
+                allowOverwrite: false
+            )
+
+            let downloadTask = Task {
+                try await engine.download(job: folderJob, progress: { _ in })
+            }
+
+            let started = await waitUntil(timeout: 5) {
+                FileManager.default.fileExists(atPath: startedFlag.path)
+            }
+            check(started, "Folder mock rclone started and wrote first.txt")
+
+            await engine.pause(jobID: folderJob.id)
+
+            do {
+                try await downloadTask.value
+                check(false, "Paused folder download must throw DownloadEngineError.pausedByUser")
+            } catch DownloadEngineError.pausedByUser {
+                check(true, "Folder pause threw DownloadEngineError.pausedByUser")
+            } catch {
+                check(false, "Expected DownloadEngineError.pausedByUser, got \(error)")
+            }
+
+            check(
+                (try? String(contentsOf: folderDest.appendingPathComponent("first.txt"), encoding: .utf8)) == "completed-file",
+                "Already-copied file inside paused folder is preserved on disk"
+            )
+
+            try await engine.download(job: folderJob, progress: { _ in })
+            check(
+                (try? String(contentsOf: folderDest.appendingPathComponent("first.txt"), encoding: .utf8)) == "completed-file",
+                "First file remains intact after folder resume"
+            )
+            check(
+                (try? String(contentsOf: folderDest.appendingPathComponent("second.txt"), encoding: .utf8)) == "remaining-file",
+                "Remaining file copied after folder resume"
+            )
+        } catch {
+            check(false, "B-1.2i: unexpected error \(error)")
+        }
+
+        // =====================================================================
+        // B-1.2j/k/l/m: Single-file loopback rclone serve http + aria2c bridge
+        // =====================================================================
+        do {
+            let repoRootURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            let bundledRcloneFallback = repoRootURL.appendingPathComponent("dist/DownDone.app/Contents/Helpers/rclone")
+            let bundledAria2Fallback = repoRootURL.appendingPathComponent("dist/DownDone.app/Contents/Helpers/aria2c")
+
+            let rcloneURL = RcloneLocator.currentExecutableURL()
+                ?? RcloneLocator.candidates(customPath: nil).first.map { URL(fileURLWithPath: $0) }
+                ?? (FileManager.default.isExecutableFile(atPath: bundledRcloneFallback.path) ? bundledRcloneFallback : nil)
+            let aria2URL = Aria2Locator.currentExecutableURL()
+                ?? Aria2Locator.candidates(customPath: nil).first.map { URL(fileURLWithPath: $0) }
+                ?? (FileManager.default.isExecutableFile(atPath: bundledAria2Fallback.path) ? bundledAria2Fallback : nil)
+
+            guard let rcloneURL, let aria2URL else {
+                check(false, "B-1.2j..l: bundled or system rclone and aria2c must be available")
+                exit(1)
+            }
+
+            let serveRoot = tempRoot.appendingPathComponent("local-serve-root", isDirectory: true)
+            let bucketDir = serveRoot.appendingPathComponent("bucket", isDirectory: true)
+            try FileManager.default.createDirectory(at: bucketDir, withIntermediateDirectories: true)
+
+            let originalCwd = FileManager.default.currentDirectoryPath
+            _ = FileManager.default.changeCurrentDirectoryPath(serveRoot.path)
+            defer { _ = FileManager.default.changeCurrentDirectoryPath(originalCwd) }
+
+            let localConfigURL = tempRoot.appendingPathComponent("local-serve.conf")
+            try Data("[LocalServe]\ntype = local\n".utf8).write(to: localConfigURL)
+
+            let localConfigWrapper = try writeExecutableScript(
+                """
+                #!/bin/sh
+                exec "\(rcloneURL.path)" --config "\(localConfigURL.path)" "$@"
+                """,
+                name: "rclone-local-serve.sh"
+            )
+
+            func makeBytes(count: Int, seed: UInt8) -> Data {
+                var data = Data(count: count)
+                data.withUnsafeMutableBytes { rawBuffer in
+                    guard let ptr = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
+                    for i in 0..<count {
+                        ptr[i] = UInt8((i &* 131 &+ Int(seed)) % 251)
+                    }
+                }
+                return data
+            }
+
+            func sha256Hex(of fileURL: URL) -> String? {
+                guard let data = try? Data(contentsOf: fileURL) else { return nil }
+                return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            }
+
+            // B-1.2j: Single file download via rclone serve http + aria2c
+            print("— B-1.2j. RcloneDownloadEngine: single file via rclone serve http + aria2c (SHA-256 + cleanup)")
+            do {
+                let specialName = "bridge [1] #test?.bin"
+                let payloadJ = makeBytes(count: 1_500_000, seed: 17)
+                let expectedSHAJ = SHA256.hash(data: payloadJ).map { String(format: "%02x", $0) }.joined()
+                try payloadJ.write(to: bucketDir.appendingPathComponent(specialName))
+                try Data("do-not-serve".utf8).write(to: bucketDir.appendingPathComponent("sibling-secret.bin"))
+
+                let destDirJ = tempRoot.appendingPathComponent("bridge-dest-j", isDirectory: true)
+                try FileManager.default.createDirectory(at: destDirJ, withIntermediateDirectories: true)
+                let destURLJ = destDirJ.appendingPathComponent(specialName)
+
+                let engineJ = RcloneDownloadEngine(
+                    serviceProvider: { _ in RcloneService(executableURL: localConfigWrapper) },
+                    aria2Locator: { aria2URL },
+                    resumableSingleFileThreshold: 1
+                )
+                let jobJ = DownloadJob(
+                    accountID: "local:serve-j",
+                    remoteName: "LocalServe",
+                    providerID: .yandexDisk,
+                    engineID: .rclone,
+                    sourcePath: "bucket/\(specialName)",
+                    name: specialName,
+                    isDirectory: false,
+                    destinationURL: destURLJ,
+                    expectedSize: Int64(payloadJ.count),
+                    allowOverwrite: false
+                )
+
+                var snapshotsJ: [DownloadEngineProgress] = []
+                try await engineJ.download(job: jobJ) { snap in
+                    snapshotsJ.append(snap)
+                }
+
+                let stateJ = URL(fileURLWithPath: destURLJ.path + ".aria2")
+                let sidecarJ = destDirJ.appendingPathComponent(".\(specialName).downdone-rclone-http.json")
+                check(sha256Hex(of: destURLJ) == expectedSHAJ, "B-1.2j: SHA-256 matches source payload exactly")
+                check(
+                    snapshotsJ.contains(where: { $0.bytes > 0 && $0.totalBytes == Int64(payloadJ.count) }),
+                    "B-1.2j: progress snapshots reported downloaded bytes and expected total"
+                )
+                check(!FileManager.default.fileExists(atPath: stateJ.path), "B-1.2j: .aria2 control file cleaned up")
+                check(!FileManager.default.fileExists(atPath: sidecarJ.path), "B-1.2j: sidecar JSON cleaned up")
+            } catch {
+                check(false, "B-1.2j: unexpected error \(error)")
+            }
+
+            // B-1.2k: Pause/resume via rclone serve http + aria2c preserves partial + resumes
+            print("— B-1.2k. RcloneDownloadEngine: single file pause + resume preserves partial bytes and completes with exact SHA-256")
+            var savedAria2ControlData: Data?
+            var payloadK = Data()
+            var expectedSHAK = ""
+            do {
+                let fileNameK = "pause-resume.bin"
+                payloadK = makeBytes(count: 6 * 1024 * 1024, seed: 43)
+                expectedSHAK = SHA256.hash(data: payloadK).map { String(format: "%02x", $0) }.joined()
+                try payloadK.write(to: bucketDir.appendingPathComponent(fileNameK))
+
+                let destDirK = tempRoot.appendingPathComponent("bridge-dest-k", isDirectory: true)
+                try FileManager.default.createDirectory(at: destDirK, withIntermediateDirectories: true)
+                let destURLK = destDirK.appendingPathComponent(fileNameK)
+                let stateK = URL(fileURLWithPath: destURLK.path + ".aria2")
+                let sidecarK = destDirK.appendingPathComponent(".\(fileNameK).downdone-rclone-http.json")
+
+                let throttledRun1Wrapper = try writeExecutableScript(
+                    """
+                    #!/bin/sh
+                    exec "\(rcloneURL.path)" --config "\(localConfigURL.path)" --bwlimit 512k "$@"
+                    """,
+                    name: "rclone-local-bwlimit-512k.sh"
+                )
+                let throttledRun2Wrapper = try writeExecutableScript(
+                    """
+                    #!/bin/sh
+                    exec "\(rcloneURL.path)" --config "\(localConfigURL.path)" --bwlimit 2M "$@"
+                    """,
+                    name: "rclone-local-bwlimit-2m.sh"
+                )
+
+                let runCounter = InMemoryCounter()
+                let engineK = RcloneDownloadEngine(
+                    serviceProvider: { _ in
+                        let idx = runCounter.count
+                        runCounter.bump()
+                        let bin = idx == 0 ? throttledRun1Wrapper : throttledRun2Wrapper
+                        return RcloneService(executableURL: bin)
+                    },
+                    aria2Locator: { aria2URL },
+                    resumableSingleFileThreshold: 1
+                )
+                let jobK = DownloadJob(
+                    accountID: "local:serve-k",
+                    remoteName: "LocalServe",
+                    providerID: .yandexDisk,
+                    engineID: .rclone,
+                    sourcePath: "bucket/\(fileNameK)",
+                    name: fileNameK,
+                    isDirectory: false,
+                    destinationURL: destURLK,
+                    expectedSize: Int64(payloadK.count),
+                    allowOverwrite: false
+                )
+
+                var snapshots1: [DownloadEngineProgress] = []
+                let downloadTask1 = Task {
+                    try await engineK.download(job: jobK) { snap in
+                        snapshots1.append(snap)
+                    }
+                }
+
+                let reachedThreshold = await waitUntil(timeout: 20) {
+                    (snapshots1.last?.bytes ?? 0) >= 1_200_000
+                        && FileManager.default.fileExists(atPath: stateK.path)
+                }
+                check(reachedThreshold, "B-1.2k: download transferred >=1.2 MB and created .aria2 control file")
+
+                await engineK.pause(jobID: jobK.id)
+
+                do {
+                    try await downloadTask1.value
+                    check(false, "B-1.2k: paused download must throw DownloadEngineError.pausedByUser")
+                } catch DownloadEngineError.pausedByUser {
+                    check(true, "B-1.2k: pause threw DownloadEngineError.pausedByUser")
+                } catch {
+                    check(false, "B-1.2k: expected pausedByUser, got \(error)")
+                }
+
+                let pausedBytes = snapshots1.last?.bytes ?? 0
+                check(pausedBytes >= 1_200_000, "B-1.2k: recorded paused progress bytes=\(pausedBytes)")
+                check(FileManager.default.fileExists(atPath: destURLK.path), "B-1.2k: partial file preserved after pause")
+                check(FileManager.default.fileExists(atPath: stateK.path), "B-1.2k: .aria2 file preserved after pause")
+                check(
+                    (try? stateK.resourceValues(forKeys: [.isHiddenKey]).isHidden) == true,
+                    "B-1.2k: .aria2 file hidden from Finder (UF_HIDDEN)"
+                )
+                let sidecarAttrs = try? FileManager.default.attributesOfItem(atPath: sidecarK.path)
+                let sidecarMode = (sidecarAttrs?[.posixPermissions] as? NSNumber)?.intValue
+                check(sidecarMode == 0o600, "B-1.2k: sidecar JSON has 0600 permissions")
+
+                savedAria2ControlData = try? Data(contentsOf: stateK)
+
+                // Resume same job
+                var snapshots2: [DownloadEngineProgress] = []
+                try await engineK.download(job: jobK) { snap in
+                    snapshots2.append(snap)
+                }
+
+                let firstResumedBytes = snapshots2.first(where: { $0.bytes > 0 })?.bytes ?? 0
+                check(
+                    firstResumedBytes >= pausedBytes,
+                    "B-1.2k: resumed download picked up from existing bytes (first=\(firstResumedBytes) >= paused=\(pausedBytes))"
+                )
+                check(sha256Hex(of: destURLK) == expectedSHAK, "B-1.2k: SHA-256 after pause/resume matches source payload")
+                check(!FileManager.default.fileExists(atPath: stateK.path), "B-1.2k: .aria2 removed after completion")
+                check(!FileManager.default.fileExists(atPath: sidecarK.path), "B-1.2k: sidecar removed after completion")
+            } catch {
+                check(false, "B-1.2k: unexpected error \(error)")
+            }
+
+            // B-1.2l: Orphaned .aria2 with missing visible file is cleaned and downloaded cleanly without sparse corruption
+            print("— B-1.2l. RcloneDownloadEngine: orphaned .aria2 with missing destination is cleaned (no sparse zero-holes)")
+            do {
+                let fileNameL = "pause-resume.bin"
+                let destDirL = tempRoot.appendingPathComponent("bridge-dest-l", isDirectory: true)
+                try FileManager.default.createDirectory(at: destDirL, withIntermediateDirectories: true)
+                let destURLL = destDirL.appendingPathComponent(fileNameL)
+                let orphanStateL = URL(fileURLWithPath: destURLL.path + ".aria2")
+                let staleSidecarL = destDirL.appendingPathComponent(".\(fileNameL).downdone-rclone-http.json")
+
+                if let controlData = savedAria2ControlData, !controlData.isEmpty {
+                    try controlData.write(to: orphanStateL)
+                } else {
+                    try Data(repeating: 0xAA, count: 1024).write(to: orphanStateL)
+                }
+                try Data(#"{"identity":"stale"}"#.utf8).write(to: staleSidecarL)
+                check(!FileManager.default.fileExists(atPath: destURLL.path), "B-1.2l: visible destination file is absent before download")
+
+                let engineL = RcloneDownloadEngine(
+                    serviceProvider: { _ in RcloneService(executableURL: localConfigWrapper) },
+                    aria2Locator: { aria2URL },
+                    resumableSingleFileThreshold: 1
+                )
+                let jobL = DownloadJob(
+                    accountID: "local:serve-l",
+                    remoteName: "LocalServe",
+                    providerID: .yandexDisk,
+                    engineID: .rclone,
+                    sourcePath: "bucket/\(fileNameL)",
+                    name: fileNameL,
+                    isDirectory: false,
+                    destinationURL: destURLL,
+                    expectedSize: Int64(payloadK.count),
+                    allowOverwrite: false
+                )
+
+                try await engineL.download(job: jobL) { _ in }
+
+                check(sha256Hex(of: destURLL) == expectedSHAK, "B-1.2l: SHA-256 matches exact source (no sparse corruption from orphan .aria2)")
+                check(!FileManager.default.fileExists(atPath: orphanStateL.path), "B-1.2l: .aria2 cleaned up after completion")
+                check(!FileManager.default.fileExists(atPath: staleSidecarL.path), "B-1.2l: sidecar cleaned up after completion")
+
+                // Sidecar mismatch with existing partial + .aria2 and allowOverwrite: false must reject
+                let conflictDest = destDirL.appendingPathComponent("mismatch.bin")
+                let conflictState = URL(fileURLWithPath: conflictDest.path + ".aria2")
+                let conflictSidecar = destDirL.appendingPathComponent(".mismatch.bin.downdone-rclone-http.json")
+                try Data("partial-from-other".utf8).write(to: conflictDest)
+                try Data("state".utf8).write(to: conflictState)
+                try Data(#"{"identity":"different-source"}"#.utf8).write(to: conflictSidecar)
+
+                let conflictJob = DownloadJob(
+                    accountID: "local:serve-l",
+                    remoteName: "LocalServe",
+                    providerID: .yandexDisk,
+                    engineID: .rclone,
+                    sourcePath: "bucket/\(fileNameL)",
+                    name: "mismatch.bin",
+                    isDirectory: false,
+                    destinationURL: conflictDest,
+                    expectedSize: Int64(payloadK.count),
+                    allowOverwrite: false
+                )
+                do {
+                    try await engineL.download(job: conflictJob) { _ in }
+                    check(false, "B-1.2l: mismatched partial sidecar must fail when allowOverwrite=false")
+                } catch DownloadEngineError.rcloneFailed {
+                    check(true, "B-1.2l: mismatched partial sidecar rejected cleanly")
+                }
+                check(
+                    (try? String(contentsOf: conflictDest, encoding: .utf8)) == "partial-from-other",
+                    "B-1.2l: existing file untouched after mismatch rejection"
+                )
+            } catch {
+                check(false, "B-1.2l: unexpected error \(error)")
+            }
+
+            // B-1.2m: supportsSingleFileResume(for:) eligibility matrix
+            print("— B-1.2m. RcloneDownloadEngine.supportsSingleFileResume(for:) matrix")
+            do {
+                let dummyDest = tempRoot.appendingPathComponent("matrix-dest.bin")
+                func makeResumeCandidate(
+                    remoteName: String = "YD",
+                    sourcePath: String = "folder/movie.mkv",
+                    isDirectory: Bool = false,
+                    expectedSize: Int64? = 1024 * 1024
+                ) -> DownloadJob {
+                    DownloadJob(
+                        accountID: "app:matrix",
+                        remoteName: remoteName,
+                        providerID: .yandexDisk,
+                        engineID: .rclone,
+                        sourcePath: sourcePath,
+                        name: "movie.mkv",
+                        isDirectory: isDirectory,
+                        destinationURL: dummyDest,
+                        expectedSize: expectedSize,
+                        allowOverwrite: false
+                    )
+                }
+
+                check(
+                    RcloneDownloadEngine.supportsSingleFileResume(for: makeResumeCandidate(), aria2Available: true),
+                    "B-1.2m: remote single file >= 1 MiB -> true"
+                )
+                check(
+                    RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(remoteName: "YD:", sourcePath: "movie.mkv", expectedSize: 5 * 1024 * 1024),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: root-level remote single file >= 1 MiB -> true"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(isDirectory: true, expectedSize: 10 * 1024 * 1024),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: directory -> false"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(expectedSize: 1024 * 1024 - 1),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: file < 1 MiB -> false"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(expectedSize: nil),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: unknown size (nil) -> false"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(expectedSize: -1),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: negative size (-1) -> false"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(expectedSize: 0),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: zero size (0) -> false"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(remoteName: ""),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: empty remoteName -> false"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(remoteName: "   "),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: whitespace remoteName -> false"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(),
+                        aria2Available: false
+                    ),
+                    "B-1.2m: aria2Available=false -> false"
+                )
+                check(
+                    !RcloneDownloadEngine.supportsSingleFileResume(
+                        for: makeResumeCandidate(sourcePath: "../secret.bin"),
+                        aria2Available: true
+                    ),
+                    "B-1.2m: traversal sourcePath -> false"
+                )
+            }
+
+            // B-1.2n: 1-time auth retry on serve http early exit + loopback fallback to copyto
+            print("— B-1.2n. RcloneDownloadEngine: 401 on serve http startup triggers 1-time lease refresh and succeeds")
+            do {
+                let fileNameN = "bridge [1] #test?.bin"
+                let expectedSHAN = sha256Hex(of: bucketDir.appendingPathComponent(fileNameN))
+                let destDirN = tempRoot.appendingPathComponent("bridge-dest-n", isDirectory: true)
+                try FileManager.default.createDirectory(at: destDirN, withIntermediateDirectories: true)
+                let destURLN = destDirN.appendingPathComponent(fileNameN)
+                let countFileN = tempRoot.appendingPathComponent("serve-401-count.txt")
+
+                let serveAuthRetryWrapper = try writeExecutableScript(
+                    """
+                    #!/bin/sh
+                    COUNT=0
+                    if [ -f "\(countFileN.path)" ]; then
+                        COUNT=$(cat "\(countFileN.path)")
+                    fi
+                    COUNT=$((COUNT + 1))
+                    echo "$COUNT" > "\(countFileN.path)"
+                    if [ "$COUNT" -eq 1 ]; then
+                        echo "couldn't fetch token: 401 Unauthorized" >&2
+                        exit 1
+                    fi
+                    exec "\(rcloneURL.path)" --config "\(localConfigURL.path)" "$@"
+                    """,
+                    name: "rclone-serve-401-once.sh"
+                )
+
+                let recorderN = ProviderCallRecorder()
+                let engineN = RcloneDownloadEngine(
+                    leaseAwareServiceProvider: { accountID, failedVersion in
+                        let call = recorderN.record(accountID: accountID, failedVersion: failedVersion)
+                        return (RcloneService(executableURL: serveAuthRetryWrapper), UInt64(call))
+                    },
+                    aria2Locator: { aria2URL },
+                    resumableSingleFileThreshold: 1
+                )
+
+                let attrsN = try FileManager.default.attributesOfItem(
+                    atPath: bucketDir.appendingPathComponent(fileNameN).path
+                )
+                let sizeN = (attrsN[.size] as? NSNumber)?.int64Value ?? 0
+                let jobN = DownloadJob(
+                    accountID: "local:serve-401",
+                    remoteName: "LocalServe",
+                    providerID: .oneDrive,
+                    engineID: .rclone,
+                    sourcePath: "bucket/\(fileNameN)",
+                    name: fileNameN,
+                    isDirectory: false,
+                    destinationURL: destURLN,
+                    expectedSize: sizeN,
+                    allowOverwrite: false
+                )
+
+                try await engineN.download(job: jobN) { _ in }
+                let callsN = recorderN.snapshot()
+                check(callsN.map(\.failedVersion) == [nil, 1], "B-1.2n: serve http auth failure triggered 1-time refresh [nil, 1]")
+                check(sha256Hex(of: destURLN) == expectedSHAN, "B-1.2n: file downloaded with exact SHA-256 after serve http auth retry")
+            } catch {
+                check(false, "B-1.2n: unexpected error \(error)")
+            }
+        } catch {
+            check(false, "B-1.2j..n setup failed: \(error)")
         }
 
         // =====================================================================

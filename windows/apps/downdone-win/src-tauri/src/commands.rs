@@ -864,6 +864,20 @@ pub fn lan_get_state(state: Shared<'_>) -> downdone_core::lan::manager::LanSnaps
     state.lan_manager.snapshot()
 }
 #[tauri::command]
+pub fn lan_add_note(
+    state: Shared<'_>,
+    text: String,
+) -> Result<downdone_core::lan::notes::LanNote, CommandError> {
+    state
+        .lan_manager
+        .add_note(&text)
+        .map_err(|e| err("lan", e))
+}
+#[tauri::command]
+pub fn lan_delete_note(state: Shared<'_>, note_id: String) -> bool {
+    state.lan_manager.delete_note(&note_id)
+}
+#[tauri::command]
 pub async fn lan_set_receiving(state: Shared<'_>, enabled: bool) -> Result<(), CommandError> {
     state
         .lan_manager
@@ -1658,7 +1672,93 @@ pub async fn create_torrent_share(
 #[tauri::command]
 pub fn clear_torrent_metadata_cache(state: Shared<'_>) -> Result<u64, CommandError> {
     let cache_dir = state.app_support_dir.join("TorrentCache");
-    clear_metadata_cache(&cache_dir).map_err(|e| err("torrent", e))
+    let protected_ids = state.download_manager.protected_torrent_job_ids();
+    if protected_ids.is_empty() {
+        return clear_metadata_cache(&cache_dir).map_err(|e| err("torrent", e));
+    }
+    if !cache_dir.exists() {
+        return Ok(0);
+    }
+    let dir_meta = std::fs::symlink_metadata(&cache_dir).map_err(|e| err("torrent", e))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(CommandError::new(
+            "torrent",
+            "TorrentCache is not a real directory",
+        ));
+    }
+    let mut protected_hashes = HashSet::new();
+    let mut protected_paths = HashSet::new();
+    fn record_protected_path(
+        raw: &str,
+        protected_hashes: &mut HashSet<String>,
+        protected_paths: &mut HashSet<PathBuf>,
+    ) {
+        let p = PathBuf::from(raw);
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            protected_hashes.insert(name.to_ascii_lowercase());
+        }
+        protected_paths.insert(p);
+    }
+    for job in state.download_manager.jobs() {
+        if !protected_ids.contains(&job.persisted.id) {
+            continue;
+        }
+        if let Some(ref t) = job.persisted.torrent {
+            protected_hashes.insert(format!(
+                "{}.torrent",
+                t.metadata.info_hash.to_ascii_lowercase()
+            ));
+        } else if let Ok(parsed) = parse_magnet_uri(&job.persisted.source_path) {
+            protected_hashes.insert(format!(
+                "{}.torrent",
+                parsed.info_hash.to_ascii_lowercase()
+            ));
+        }
+        if let Some(ref path) = job.persisted.torrent_metadata_path {
+            record_protected_path(path, &mut protected_hashes, &mut protected_paths);
+        }
+        if let Some(path) = job.persisted.metadata.get("torrentFilePath") {
+            record_protected_path(path, &mut protected_hashes, &mut protected_paths);
+        }
+        if let Some(path) = job.persisted.metadata.get("torrent_file_path") {
+            record_protected_path(path, &mut protected_hashes, &mut protected_paths);
+        }
+    }
+    let mut freed_bytes: u64 = 0;
+    for entry in std::fs::read_dir(&cache_dir).map_err(|e| err("torrent", e))? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let is_torrent = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("torrent"));
+        if !is_torrent {
+            continue;
+        }
+        let file_name_lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if protected_hashes.contains(&file_name_lower) || protected_paths.contains(&path) {
+            continue;
+        }
+        let size = meta.len();
+        if std::fs::remove_file(&path).is_ok() {
+            freed_bytes = freed_bytes.saturating_add(size);
+        }
+    }
+    Ok(freed_bytes)
 }
 
 #[tauri::command]
@@ -1833,6 +1933,7 @@ pub fn p2p_begin_receive(
     });
 
     let receive_id = Uuid::new_v4().to_string();
+    let staging_dir = session.staging_dir().to_string_lossy().into_owned();
     state
         .p2p_receives
         .lock()
@@ -1853,6 +1954,7 @@ pub fn p2p_begin_receive(
     Ok(P2pReceiveStartedDto {
         receive_id,
         job_id: job_uuid.to_string(),
+        staging_dir,
     })
 }
 
@@ -2159,6 +2261,7 @@ pub fn p2p_begin_resume_receive(
     });
 
     let receive_id = Uuid::new_v4().to_string();
+    let staging_dir = session.staging_dir().to_string_lossy().into_owned();
     state
         .p2p_receives
         .lock()
@@ -2180,6 +2283,7 @@ pub fn p2p_begin_resume_receive(
     Ok(P2pReceiveStartedDto {
         receive_id,
         job_id: job_uuid.to_string(),
+        staging_dir,
     })
 }
 
@@ -2669,8 +2773,24 @@ pub fn hide_to_tray(app: AppHandle, state: Shared<'_>) -> Result<(), CommandErro
 }
 
 #[tauri::command]
-pub fn quit_app(app: AppHandle, state: Shared<'_>) -> Result<(), CommandError> {
+pub async fn quit_app(app: AppHandle, state: Shared<'_>) -> Result<(), CommandError> {
     state.force_quit.store(true, Ordering::SeqCst);
+    {
+        let mut receives = state
+            .p2p_receives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for active in receives.values_mut() {
+            active.session.keep_staging_on_drop(true);
+        }
+    }
+    if !state.download_manager.is_shutting_down() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1500),
+            state.download_manager.shutdown_for_termination(),
+        )
+        .await;
+    }
     state.shutdown();
     app.exit(0);
     Ok(())

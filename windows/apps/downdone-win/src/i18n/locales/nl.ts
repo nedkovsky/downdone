@@ -290,4 +290,16 @@ export const nl: TranslationDict = {
   closeBehaviorAsk: 'Elke keer vragen',
   closeBehaviorMinimize: 'Minimaliseren naar systeemvak',
   closeBehaviorQuit: 'Afsluiten',
+  // Quick Notes
+  quickNotes: 'Snelle notities',
+  quickNotesPlaceholder: 'Schrijf een notitie voor apparaten op dit netwerk…',
+  postNote: 'Plaatsen',
+  quickNotesLimitReached: 'Notitielimiet bereikt. Verwijder een notitie om een nieuwe te plaatsen.',
+  quickNotesEmpty: 'Nog geen gedeelde notities.',
+  quickNotesNoDevicesHint: 'Verbind een ander apparaat met hetzelfde netwerk om notities daarop beschikbaar te maken.',
+  copy: 'Kopiëren',
+  deleteNote: 'Notitie verwijderen',
+  justNow: 'Zojuist',
+  showMore: 'Meer weergeven',
+  showLess: 'Minder weergeven',
 };

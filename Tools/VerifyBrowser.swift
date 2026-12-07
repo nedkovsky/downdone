@@ -94,6 +94,83 @@ struct VerifyBrowser {
         let browserAria2WithTransient = job
         check(browserAria2WithTransient.transientSourceURL != nil, "transient URL остаётся в памяти текущего задания")
 
+        // Static browser-handoff URL policy & WebKit integrity checks
+        check(
+            BrowserSessionManager.isStaticPublicDirectURL(URL(string: "https://example.com/archive.zip")!),
+            "статический HTTPS URL без query/fragment разрешён для persistence"
+        )
+        check(
+            !BrowserSessionManager.isStaticPublicDirectURL(URL(string: "https://example.com/file.bin?token=secret")!),
+            "URL с query-параметрами не считается статическим"
+        )
+        check(
+            !BrowserSessionManager.isStaticPublicDirectURL(URL(string: "https://example.com/file.bin#part")!),
+            "URL с fragment не считается статическим"
+        )
+        check(
+            !BrowserSessionManager.isStaticPublicDirectURL(URL(string: "https://user:pass@example.com/file.bin")!),
+            "URL с user/password не считается статическим"
+        )
+
+        var staticBrowserAria2 = DownloadJob(
+            accountID: "browser",
+            remoteName: "",
+            providerID: .http,
+            engineID: .aria2,
+            resourceType: .file,
+            sourcePath: "https://example.com/archive.zip",
+            name: "archive.zip",
+            isDirectory: false,
+            destinationURL: root.appendingPathComponent("archive.zip"),
+            expectedSize: 1024,
+            allowOverwrite: false,
+            metadata: [
+                "browserDownload": "true",
+                "browserStaticDirectURL": "true",
+                "sourcePage": sourcePage.absoluteString
+            ]
+        )
+        staticBrowserAria2.status = .failed
+        check(staticBrowserAria2.isRetryable, "статический браузерный aria2 повторяется после перезапуска")
+
+        do {
+            try BrowserSessionManager.validateCompletedWebKitDownload(
+                actualSize: 0,
+                pendingSize: nil,
+                expectedSize: nil,
+                progressTotalUnitCount: 0
+            )
+            check(false, "WebKit отклоняет пустой 0-байтный файл без expectedSize")
+        } catch {
+            check(true, "WebKit отклоняет пустой 0-байтный файл при unknown size")
+        }
+
+        do {
+            try BrowserSessionManager.validateCompletedWebKitDownload(
+                actualSize: 512,
+                pendingSize: nil,
+                expectedSize: nil,
+                progressTotalUnitCount: 1024
+            )
+            check(false, "WebKit использует progress.totalUnitCount как fallback для проверки размера")
+        } catch let error as WebKitDownloadError {
+            check(error == .sizeMismatch(expected: 1024, actual: 512), "WebKit проверяет размер по progress.totalUnitCount")
+        } catch {
+            check(false, "WebKit fallback неожиданная ошибка: \(error)")
+        }
+
+        do {
+            try BrowserSessionManager.validateCompletedWebKitDownload(
+                actualSize: 512,
+                pendingSize: nil,
+                expectedSize: nil,
+                progressTotalUnitCount: -1
+            )
+            check(true, "WebKit принимает непустой файл с unknown size")
+        } catch {
+            check(false, "WebKit непустой unknown size упал: \(error)")
+        }
+
         // MARK: - WebKitDownloadEngine + DownloadManager
 
         let fake = FakeCoordinator()
