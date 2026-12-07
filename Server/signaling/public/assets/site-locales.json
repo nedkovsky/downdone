@@ -25,8 +25,8 @@
     "featureInternetTitle": "Передача файлов по ссылке",
     "featureLinkText": "Вставьте прямую или поддерживаемую публичную ссылку, откройте страницу во встроенном изолированном браузере и добавьте файлы в очередь.",
     "featureLinkTitle": "Скачивание по ссылке",
-    "featureLocalText": "Передавайте файлы между Mac и Windows с шифрованием, обменивайтесь с телефоном по QR-коду через Wi-Fi и *принимайте файлы по FTP* с камер и других устройств.",
-    "featureLocalTitle": "Обмен файлами в локальной сети",
+    "featureLocalText": "Передавайте файлы и *общие быстрые заметки* между Mac, Windows и телефоном по QR-коду через Wi-Fi, а также *принимайте файлы по FTP* с камер и других устройств.",
+    "featureLocalTitle": "Обмен файлами и заметками в локальной сети",
     "featureMediaText": "Выбирайте качество и формат, сохраняйте аудиодорожки, фотографии из публикаций или поддерживаемые плейлисты.",
     "featureMediaTitle": "Видео и аудио",
     "featureTorrentText": "Открывайте magnet-ссылки и файлы .torrent и выбирайте нужные файлы. Шифрование соединений с пирами и скрытие данных клиента включены по умолчанию.",
@@ -91,7 +91,10 @@
     "thirdParty": "Сторонние компоненты",
     "updates1": "DownDone автоматически проверяет наличие подписанных обновлений. Устанавливайте их в разделе *Настройки → Обновления*. Настройки и история загрузок сохраняются.",
     "updates2": "Интерфейс приложения доступен на 17 языках. Вы можете выбрать светлую, тёмную или системную тему.",
-    "updatesHeading": "Как работают обновления и выбор языка?"
+    "updatesHeading": "Как работают обновления и выбор языка?",
+    "notesHeading": "Как работают быстрые заметки в локальной сети?",
+    "notes1": "Откройте раздел *«Поделиться»* в DownDone, чтобы сохранять короткие общие заметки (до 5 заметок по 5 000 символов) — ссылки, фрагменты текста, коды Wi-Fi или команды — с копированием в один клик.",
+    "notes2": "Заметки сохраняются между сессиями, пока вы не удалите их вручную, и автоматически синхронизируются между Mac и Windows с DownDone в одной сети, а также с телефоном, подключённым через *«Подключить телефон (QR)»*."
   },
   "zh-Hans": {
     "activePreview": "进行中 *3项下载*",
@@ -119,8 +122,8 @@
     "featureInternetTitle": "通过链接分享文件",
     "featureLinkText": "粘贴直接链接或受支持的公开链接，在内置的隔离浏览器中打开页面，并将文件加入下载队列。",
     "featureLinkTitle": "通过链接下载",
-    "featureLocalText": "在 Mac 与 Windows 电脑间进行加密传输，通过 Wi-Fi 扫描二维码与手机交换文件，或从相机等设备 *通过 FTP 接收文件*。",
-    "featureLocalTitle": "在局域网内交换文件",
+    "featureLocalText": "在 Mac、Windows 电脑与扫码连接 Wi-Fi 的手机之间传输文件和*共享快捷便签*，或*通过 FTP 接收*来自相机和其他设备的文件。",
+    "featureLocalTitle": "在局域网中共享文件与便签",
     "featureMediaText": "选择画质和格式，提取音轨，保存图文帖中的图片，或下载受支持的播放列表。",
     "featureMediaTitle": "保存视频和音频",
     "featureTorrentText": "打开磁力链接和 .torrent 文件，选择所需文件。默认启用节点连接加密和客户端信息隐藏。",
@@ -185,7 +188,10 @@
     "thirdParty": "第三方声明",
     "updates1": "DownDone 会自动检查已签名的更新。可在 *设置 → 更新* 中安装，并保留设置和下载历史。",
     "updates2": "应用界面支持 17 种语言，可选择浅色、深色或跟随系统。",
-    "updatesHeading": "如何更新和切换语言？"
+    "updatesHeading": "如何更新和切换语言？",
+    "notesHeading": "局域网快捷便签如何使用？",
+    "notes1": "在 DownDone 中打开*共享*，即可保存简短的共享便签（最多 5 条，每条最多 5,000 个字符），如链接、文本片段、Wi-Fi 密码或命令，并支持一键复制。",
+    "notes2": "便签会跨会话保留直至手动删除，并在同一局域网中运行 DownDone 的 Mac 和 Windows 电脑之间自动同步，同时支持通过*连接手机（QR）*接入的手机浏览器。"
   },
   "zh-Hant": {
     "activePreview": "進行中 *3項下載*",
@@ -213,8 +219,8 @@
     "featureInternetTitle": "使用連結分享檔案",
     "featureLinkText": "貼上直接連結或支援的公開連結，在內建的隔離瀏覽器開啟網頁，並把檔案加入下載佇列。",
     "featureLinkTitle": "從連結下載",
-    "featureLocalText": "在 Mac 和 Windows 電腦間加密傳輸、透過 Wi-Fi 用 QR 碼與手機互傳，或從相機及其他裝置 *透過 FTP 接收檔案*。",
-    "featureLocalTitle": "在區域網路交換檔案",
+    "featureLocalText": "在 Mac、Windows 電腦與掃碼連線 Wi-Fi 的手機之間傳輸檔案和*共享快速便箋*，或*透過 FTP 接收*來自相機與其他裝置的檔案。",
+    "featureLocalTitle": "在區域網路中分享檔案與便箋",
     "featureMediaText": "選擇畫質及格式，儲存音軌或貼文中的相片，或下載支援的播放清單。",
     "featureMediaTitle": "儲存影片與音訊",
     "featureTorrentText": "開啟磁力連結或 .torrent 檔案，選擇需要的檔案。通訊端連線加密和用戶端資訊遮蔽預設開啟。",
@@ -279,7 +285,10 @@
     "thirdParty": "第三方聲明",
     "updates1": "DownDone 會自動檢查已簽署的更新。可透過 *設定 → 更新* 安裝，並保留設定和下載記錄。",
     "updates2": "應用程式介面支援 17 種語言，可選擇淺色、深色或跟隨系統外觀。",
-    "updatesHeading": "如何更新與切換語言？"
+    "updatesHeading": "如何更新與切換語言？",
+    "notesHeading": "區域網路快速便箋如何運作？",
+    "notes1": "在 DownDone 中開啟*分享*，即可保存簡短的共享便箋（最多 5 則，每則最多 5,000 個字元），例如連結、文字片段、Wi-Fi 密碼或指令，並支援一鍵複製。",
+    "notes2": "便箋會跨工作階段保留直到手動刪除，並在同一區域網路中執行 DownDone 的 Mac 與 Windows 電腦之間自動同步，也支援透過*連接手機（QR）*連線的手機瀏覽器。"
   },
   "es": {
     "activePreview": "Activos *3 descargas*",
@@ -307,8 +316,8 @@
     "featureInternetTitle": "Compartir archivos mediante un enlace",
     "featureLinkText": "Pega un enlace directo o público compatible, abre la página en el navegador aislado integrado y añade los archivos a la cola.",
     "featureLinkTitle": "Descargar desde un enlace",
-    "featureLocalText": "Transfiere archivos cifrados entre Mac y PC con Windows, intercambia archivos con un teléfono por Wi‑Fi mediante un código QR o *recibe archivos por FTP* desde cámaras y otros dispositivos.",
-    "featureLocalTitle": "Intercambiar archivos en la red local",
+    "featureLocalText": "Transfiere archivos y *notas rápidas compartidas* entre Mac, Windows y teléfonos por Wi-Fi con un código QR, o *recibe envíos por FTP* desde cámaras y otros dispositivos.",
+    "featureLocalTitle": "Comparte archivos y notas en tu red local",
     "featureMediaText": "Elige la calidad y el formato, guarda la pista de audio o las fotos de una publicación y descarga listas de reproducción compatibles.",
     "featureMediaTitle": "Guardar vídeo y audio",
     "featureTorrentText": "Abre enlaces magnet o archivos .torrent y elige los archivos que necesitas. El cifrado entre pares y el enmascaramiento del cliente están activados por defecto.",
@@ -373,7 +382,10 @@
     "thirdParty": "Avisos de terceros",
     "updates1": "DownDone comprueba automáticamente si hay actualizaciones firmadas. Puedes instalarlas desde *Ajustes → Actualizaciones*. Se conservan los ajustes y el historial de descargas.",
     "updates2": "La aplicación está disponible en 17 idiomas. Puedes usar el tema claro, el oscuro o el del sistema.",
-    "updatesHeading": "¿Cómo funcionan las actualizaciones y los idiomas?"
+    "updatesHeading": "¿Cómo funcionan las actualizaciones y los idiomas?",
+    "notesHeading": "¿Cómo funcionan las notas rápidas en red local?",
+    "notes1": "Abre *Compartir* en DownDone para guardar notas cortas compartidas (hasta 5 notas de 5000 caracteres cada una) — enlaces, fragmentos, claves Wi-Fi o comandos — con copia en un clic.",
+    "notes2": "Las notas se conservan entre sesiones hasta que las elimines manualmente y se sincronizan automáticamente entre Mac y PC con Windows en la misma red, así como en teléfonos conectados mediante *Conectar teléfono (QR)*."
   },
   "de": {
     "activePreview": "Aktiv *3 Downloads*",
@@ -401,8 +413,8 @@
     "featureInternetTitle": "Dateien per Link teilen",
     "featureLinkText": "Füge einen direkten oder unterstützten öffentlichen Link ein, öffne die Seite im integrierten isolierten Browser und lege die Dateien in die Warteschlange.",
     "featureLinkTitle": "Per Link herunterladen",
-    "featureLocalText": "Übertrage Dateien verschlüsselt zwischen Mac und Windows, tausche Dateien per QR-Code über WLAN mit einem Smartphone aus oder *empfange Uploads per FTP* von Kameras und anderen Geräten.",
-    "featureLocalTitle": "Dateien im lokalen Netzwerk austauschen",
+    "featureLocalText": "Übertrage Dateien und *gemeinsame Kurznotizen* zwischen Macs, Windows-PCs und Smartphones per WLAN und QR-Code oder *empfange FTP-Uploads* von Kameras und anderen Geräten.",
+    "featureLocalTitle": "Dateien und Notizen im lokalen Netzwerk teilen",
     "featureMediaText": "Wähle Qualität und Format, speichere eine Audiospur oder Fotos aus einem Beitrag oder lade eine unterstützte Playlist herunter.",
     "featureMediaTitle": "Video und Audio speichern",
     "featureTorrentText": "Öffne Magnet-Links oder .torrent-Dateien und wähle die gewünschten Dateien. Peer-Verschlüsselung und das Maskieren von Client-Informationen sind standardmäßig aktiv.",
@@ -467,7 +479,10 @@
     "thirdParty": "Hinweise zu Drittanbietern",
     "updates1": "DownDone sucht automatisch nach signierten Updates. Du kannst sie unter *Einstellungen → Updates* installieren. Einstellungen und Downloadverlauf bleiben erhalten.",
     "updates2": "Die App ist in 17 Sprachen verfügbar. Wähle ein helles oder dunkles Design oder das Systemdesign.",
-    "updatesHeading": "Wie funktionieren Updates und die Sprachauswahl?"
+    "updatesHeading": "Wie funktionieren Updates und die Sprachauswahl?",
+    "notesHeading": "Wie funktionieren Kurznotizen im lokalen Netzwerk?",
+    "notes1": "Öffne *Teilen* in DownDone, um kurze gemeinsame Notizen (bis zu 5 Notizen mit je 5.000 Zeichen) — Links, Textauszüge, WLAN-Codes oder Befehle — mit einem Klick zum Kopieren abzulegen.",
+    "notes2": "Notizen bleiben über Sitzungen hinweg gespeichert, bis du sie manuell löschst, und werden automatisch zwischen Macs und Windows-PCs mit DownDone im selben Netzwerk sowie per *Telefon verbinden (QR)* verbundenen Smartphones synchronisiert."
   },
   "fr": {
     "activePreview": "Actifs *3 téléchargements*",
@@ -495,8 +510,8 @@
     "featureInternetTitle": "Partager des fichiers par lien",
     "featureLinkText": "Collez un lien direct ou public compatible, ouvrez la page dans le navigateur isolé intégré et ajoutez les fichiers à la file d’attente.",
     "featureLinkTitle": "Télécharger depuis un lien",
-    "featureLocalText": "Transférez des fichiers chiffrés entre Mac et PC Windows, échangez avec un téléphone sur le Wi-Fi grâce à un code QR ou *recevez des fichiers par FTP* depuis un appareil photo ou un autre appareil.",
-    "featureLocalTitle": "Échanger des fichiers sur le réseau local",
+    "featureLocalText": "Transférez des fichiers et des *notes rapides partagées* entre Mac, PC Windows et téléphones en Wi-Fi par code QR, ou *recevez des envois FTP* depuis des appareils photo et d’autres appareils.",
+    "featureLocalTitle": "Partagez fichiers et notes sur votre réseau local",
     "featureMediaText": "Choisissez la qualité et le format, enregistrez une piste audio ou les photos d’une publication, ou téléchargez une liste de lecture compatible.",
     "featureMediaTitle": "Enregistrer des vidéos et de l’audio",
     "featureTorrentText": "Ouvrez un lien magnet ou un fichier .torrent et sélectionnez les fichiers souhaités. Le chiffrement entre pairs et le masquage du client sont activés par défaut.",
@@ -561,7 +576,10 @@
     "thirdParty": "Mentions relatives aux tiers",
     "updates1": "DownDone recherche automatiquement les mises à jour signées. Installez-les dans *Paramètres → Mises à jour*. Les réglages et l’historique des téléchargements sont conservés.",
     "updates2": "L’interface de l’application est disponible en 17 langues. Choisissez le thème clair, sombre ou celui du système.",
-    "updatesHeading": "Comment fonctionnent les mises à jour et le choix de la langue ?"
+    "updatesHeading": "Comment fonctionnent les mises à jour et le choix de la langue ?",
+    "notesHeading": "Comment fonctionnent les notes rapides en réseau local ?",
+    "notes1": "Ouvrez *Partager* dans DownDone pour conserver de courtes notes partagées (jusqu’à 5 notes de 5 000 caractères chacune) — liens, extraits, codes Wi-Fi ou commandes — copiables en un clic.",
+    "notes2": "Les notes sont conservées d’une session à l’autre jusqu’à suppression manuelle et synchronisées automatiquement entre les Mac et PC Windows exécutant DownDone sur le même réseau, ainsi que sur les téléphones connectés via *Connecter un téléphone (QR)*."
   },
   "ja": {
     "activePreview": "アクティブ *3件のダウンロード*",
@@ -589,8 +607,8 @@
     "featureInternetTitle": "リンクでファイルを共有",
     "featureLinkText": "直接リンクや対応する公開リンクを貼り付け、組み込みの分離されたブラウザーでページを開き、ファイルをキューに追加できます。",
     "featureLinkTitle": "リンクからダウンロード",
-    "featureLocalText": "Mac と Windows PC の間で暗号化転送し、同じ Wi-Fi 上のスマートフォンと QR コードでやり取りできます。カメラなどから *FTP でファイルを受け取る* こともできます。",
-    "featureLocalTitle": "ローカルネットワークでファイルを交換",
+    "featureLocalText": "Mac、Windows PC、QR コードで Wi-Fi 接続したスマートフォン間でファイルや*共有クイックメモ*をやり取りしたり、カメラなどから *FTP で受信*したりできます。",
+    "featureLocalTitle": "ローカルネットワークでファイルとメモを共有",
     "featureMediaText": "画質や形式を選択し、音声トラックや投稿の写真を保存したり、対応するプレイリストをダウンロードしたりできます。",
     "featureMediaTitle": "動画と音声を保存",
     "featureTorrentText": "マグネットリンクや .torrent ファイルを開き、必要なファイルだけ選べます。ピア通信の暗号化とクライアント情報のマスキングは初期設定で有効です。",
@@ -655,7 +673,10 @@
     "thirdParty": "サードパーティーに関する情報",
     "updates1": "DownDone は署名済みのアップデートを自動で確認します。*設定 → アップデート* からインストールでき、設定やダウンロード履歴は保持されます。",
     "updates2": "アプリは 17 言語に対応しています。ライト、ダーク、またはシステムに合わせた外観を選べます。",
-    "updatesHeading": "アップデートと言語の設定"
+    "updatesHeading": "アップデートと言語の設定",
+    "notesHeading": "ローカルネットワークのクイックメモの仕組みは？",
+    "notes1": "DownDone の*共有*を開くと、リンクやテキスト、Wi-Fi パスワード、コマンドなどの短い共有メモ（最大 5 件、各 5,000 文字）をワンクリックでコピーできる形で保存できます。",
+    "notes2": "メモは手動で削除するまでセッションをまたいで保持され、同じネットワーク上で DownDone を実行している Mac や Windows PC、さらに*スマートフォンを接続 (QR)*で接続したスマートフォンと自動同期されます。"
   },
   "ko": {
     "activePreview": "활성 *3 개 다운로드*",
@@ -683,8 +704,8 @@
     "featureInternetTitle": "링크로 파일 공유",
     "featureLinkText": "직접 링크나 지원되는 공개 링크를 붙여넣고 내장된 격리 브라우저에서 페이지를 열어 파일을 대기열에 추가하세요.",
     "featureLinkTitle": "링크에서 다운로드",
-    "featureLocalText": "Mac과 Windows PC 간에 암호화된 전송을 이용하고, QR 코드로 Wi-Fi에서 휴대폰과 파일을 교환하거나 카메라 등에서 *FTP로 파일을 받을 수 있습니다*.",
-    "featureLocalTitle": "로컬 네트워크에서 파일 교환",
+    "featureLocalText": "Mac, Windows PC 및 QR 코드로 Wi-Fi 연결한 스마트폰 간에 파일과 *공유 빠른 메모*를 주고받거나, 카메라 등에서 *FTP로 업로드 수신*할 수 있습니다.",
+    "featureLocalTitle": "로컬 네트워크에서 파일과 메모 공유",
     "featureMediaText": "품질과 형식을 선택하고, 오디오 트랙이나 게시물의 사진을 저장하거나 지원되는 재생목록을 다운로드하세요.",
     "featureMediaTitle": "동영상 및 오디오 저장",
     "featureTorrentText": "마그넷 링크나 .torrent 파일을 열고 필요한 파일을 선택하세요. 피어 연결 암호화와 클라이언트 정보 숨김은 기본으로 켜져 있습니다.",
@@ -749,7 +770,10 @@
     "thirdParty": "타사 고지 사항",
     "updates1": "DownDone은 서명된 업데이트를 자동으로 확인합니다. *설정 → 업데이트*에서 설치할 수 있으며 설정과 다운로드 기록은 유지됩니다.",
     "updates2": "앱은 17개 언어를 지원하며 시스템 테마를 따르거나 밝은 테마와 어두운 테마 중에서 선택할 수 있습니다.",
-    "updatesHeading": "업데이트와 언어는 어떻게 설정하나요?"
+    "updatesHeading": "업데이트와 언어는 어떻게 설정하나요?",
+    "notesHeading": "로컬 네트워크 빠른 메모는 어떻게 작동하나요?",
+    "notes1": "DownDone에서 *공유*를 열면 링크, 텍스트, Wi-Fi 비밀번호, 명령어 같은 짧은 공유 메모(최대 5개, 각 5,000자)를 원클릭 복사와 함께 저장할 수 있습니다.",
+    "notes2": "메모는 직접 삭제할 때까지 세션 간에 유지되며, 같은 네트워크에서 DownDone을 실행 중인 Mac·Windows PC와 *휴대폰 연결 (QR)*로 연결된 스마트폰에 자동으로 동기화됩니다."
   },
   "pt-BR": {
     "activePreview": "Ativos *3 downloads*",
@@ -777,8 +801,8 @@
     "featureInternetTitle": "Compartilhar arquivos por link",
     "featureLinkText": "Cole um link direto ou público compatível, abra a página no navegador isolado integrado e adicione os arquivos à fila.",
     "featureLinkTitle": "Baixar a partir de um link",
-    "featureLocalText": "Transfira arquivos criptografados entre Mac e Windows, troque arquivos com um celular por Wi-Fi usando um código QR ou *receba arquivos por FTP* de câmeras e outros dispositivos.",
-    "featureLocalTitle": "Trocar arquivos na rede local",
+    "featureLocalText": "Transfira arquivos e *notas rápidas compartilhadas* entre Macs, PCs com Windows e celulares pelo Wi-Fi com QR code, ou *receba envios via FTP* de câmeras e outros dispositivos.",
+    "featureLocalTitle": "Compartilhe arquivos e notas na rede local",
     "featureMediaText": "Escolha a qualidade e o formato, salve uma faixa de áudio ou fotos de uma publicação ou baixe uma lista de reprodução compatível.",
     "featureMediaTitle": "Salvar vídeo e áudio",
     "featureTorrentText": "Abra links magnet ou arquivos .torrent e selecione os arquivos desejados. A criptografia entre pares e o mascaramento do cliente ficam ativados por padrão.",
@@ -843,7 +867,10 @@
     "thirdParty": "Avisos de terceiros",
     "updates1": "O DownDone verifica automaticamente se há atualizações assinadas. Instale-as em *Ajustes → Atualizações*. As configurações e o histórico de downloads são mantidos.",
     "updates2": "A interface do aplicativo está disponível em 17 idiomas. Escolha o tema claro, escuro ou do sistema.",
-    "updatesHeading": "Como funcionam as atualizações e os idiomas?"
+    "updatesHeading": "Como funcionam as atualizações e os idiomas?",
+    "notesHeading": "Como funcionam as notas rápidas na rede local?",
+    "notes1": "Abra *Compartilhar* no DownDone para manter notas curtas compartilhadas (até 5 notas de 5.000 caracteres cada) — links, trechos, senhas de Wi-Fi ou comandos — com cópia em um clique.",
+    "notes2": "As notas ficam salvas entre sessões até você excluí-las manualmente e sincronizam automaticamente entre Macs e PCs com Windows na mesma rede, além de celulares conectados via *Conectar celular (QR)*."
   },
   "it": {
     "activePreview": "Attive *3 download*",
@@ -871,8 +898,8 @@
     "featureInternetTitle": "Condividi file con un link",
     "featureLinkText": "Incolla un link diretto o pubblico supportato, apri la pagina nel browser isolato integrato e aggiungi i file alla coda.",
     "featureLinkTitle": "Scarica da un link",
-    "featureLocalText": "Trasferisci file tra Mac e Windows con cifratura, scambiali con un telefono tramite Wi-Fi e codice QR oppure *ricevi file via FTP* da fotocamere e altri dispositivi.",
-    "featureLocalTitle": "Scambia file sulla rete locale",
+    "featureLocalText": "Trasferisci file e *note rapide condivise* tra Mac, PC Windows e telefoni via Wi-Fi con codice QR, oppure *ricevi caricamenti via FTP* da fotocamere e altri dispositivi.",
+    "featureLocalTitle": "Condividi file e note sulla rete locale",
     "featureMediaText": "Scegli qualità e formato, salva una traccia audio o le foto di un post oppure scarica una playlist supportata.",
     "featureMediaTitle": "Salva video e audio",
     "featureTorrentText": "Apri link magnet o file .torrent e seleziona i file che ti servono. La cifratura tra peer e il mascheramento del client sono attivi per impostazione predefinita.",
@@ -937,7 +964,10 @@
     "thirdParty": "Avvisi relativi a terze parti",
     "updates1": "DownDone cerca automaticamente aggiornamenti firmati. Puoi installarli da *Impostazioni → Aggiornamenti*. Le impostazioni e la cronologia dei download vengono conservate.",
     "updates2": "L’app è disponibile in 17 lingue. Puoi scegliere il tema chiaro, scuro o di sistema.",
-    "updatesHeading": "Come funzionano aggiornamenti e lingue?"
+    "updatesHeading": "Come funzionano aggiornamenti e lingue?",
+    "notesHeading": "Come funzionano le note rapide sulla rete locale?",
+    "notes1": "Apri *Condividi* in DownDone per conservare brevi note condivise (fino a 5 note da 5.000 caratteri ciascuna) — link, testi, codici Wi-Fi o comandi — copiabili con un clic.",
+    "notes2": "Le note restano salvate tra una sessione e l’altra finché non le elimini manualmente e si sincronizzano automaticamente tra Mac e PC Windows con DownDone sulla stessa rete, oltre che sui telefoni connessi tramite *Collega telefono (QR)*."
   },
   "tr": {
     "activePreview": "Aktif *3 indirme*",
@@ -965,8 +995,8 @@
     "featureInternetTitle": "Bağlantıyla dosya paylaşın",
     "featureLinkText": "Doğrudan veya desteklenen bir herkese açık bağlantıyı yapıştırın. Sayfayı yerleşik yalıtılmış tarayıcıda açıp dosyaları kuyruğa ekleyin.",
     "featureLinkTitle": "Bağlantıdan indir",
-    "featureLocalText": "Mac ile Windows arasında şifreli aktarım yapın, QR koduyla Wi-Fi üzerinden telefonla dosya alışverişi yapın veya kameralar ve diğer cihazlardan *FTP ile dosya alın*.",
-    "featureLocalTitle": "Yerel ağda dosya paylaşın",
+    "featureLocalText": "Mac, Windows bilgisayarlar ve QR kodla Wi-Fi üzerinden bağlı telefonlar arasında dosya ve *ortak hızlı notlar* aktarın ya da kamera ve diğer cihazlardan *FTP ile dosya alın*.",
+    "featureLocalTitle": "Yerel ağda dosya ve not paylaşın",
     "featureMediaText": "Kaliteyi ve biçimi seçin, ses parçasını veya gönderideki fotoğrafları kaydedin ya da desteklenen bir oynatma listesini indirin.",
     "featureMediaTitle": "Video ve ses kaydet",
     "featureTorrentText": "Magnet bağlantılarını veya .torrent dosyalarını açıp istediğiniz dosyaları seçin. Eşler arası şifreleme ve istemci bilgilerini maskeleme varsayılan olarak açıktır.",
@@ -1031,7 +1061,10 @@
     "thirdParty": "Üçüncü taraf bildirimleri",
     "updates1": "DownDone imzalı güncellemeleri otomatik olarak kontrol eder. Bunları *Ayarlar → Güncellemeler* bölümünden yükleyebilirsiniz. Ayarlar ve indirme geçmişi korunur.",
     "updates2": "Uygulama arayüzü 17 dilde sunulur. Açık, koyu veya sistem temasını kullanabilirsiniz.",
-    "updatesHeading": "Güncellemeler ve diller nasıl çalışır?"
+    "updatesHeading": "Güncellemeler ve diller nasıl çalışır?",
+    "notesHeading": "Yerel ağda hızlı notlar nasıl çalışır?",
+    "notes1": "DownDone’da *Paylaş* bölümünü açarak bağlantılar, metinler, Wi-Fi şifreleri veya komutlar için tek tıkla kopyalanabilen kısa ortak notlar (en fazla 5 not, her biri 5.000 karaktere kadar) saklayabilirsiniz.",
+    "notes2": "Notlar siz manuel olarak silene kadar oturumlar arasında korunur ve aynı ağda DownDone çalışan Mac ve Windows bilgisayarların yanı sıra *Telefon bağla (QR)* ile bağlı telefonlarla otomatik olarak eşitlenir."
   },
   "pl": {
     "activePreview": "Aktywne *3 pobrania*",
@@ -1059,8 +1092,8 @@
     "featureInternetTitle": "Udostępniaj pliki przez łącze",
     "featureLinkText": "Wklej bezpośrednie lub obsługiwane łącze publiczne, otwórz stronę we wbudowanej izolowanej przeglądarce i dodaj pliki do kolejki.",
     "featureLinkTitle": "Pobieraj z łącza",
-    "featureLocalText": "Przesyłaj pliki między Macami i komputerami z Windows z szyfrowaniem, wymieniaj je z telefonem przez Wi-Fi za pomocą kodu QR albo *odbieraj pliki przez FTP* z aparatów i innych urządzeń.",
-    "featureLocalTitle": "Wymieniaj pliki w sieci lokalnej",
+    "featureLocalText": "Przesyłaj pliki i *wspólne szybkie notatki* między komputerami Mac, Windows oraz telefonami przez Wi-Fi z kodem QR albo *odbieraj pliki przez FTP* z aparatów i innych urządzeń.",
+    "featureLocalTitle": "Udostępniaj pliki i notatki w sieci lokalnej",
     "featureMediaText": "Wybierz jakość i format, zapisz ścieżkę dźwiękową lub zdjęcia z posta albo pobierz obsługiwaną playlistę.",
     "featureMediaTitle": "Zapisuj wideo i dźwięk",
     "featureTorrentText": "Otwieraj łącza magnet i pliki .torrent oraz wybieraj potrzebne pliki. Szyfrowanie połączeń z peerami i maskowanie klienta są domyślnie włączone.",
@@ -1125,7 +1158,10 @@
     "thirdParty": "Informacje o elementach innych firm",
     "updates1": "DownDone automatycznie sprawdza dostępność podpisanych aktualizacji. Zainstalujesz je w *Ustawienia → Aktualizacje*, zachowując ustawienia i historię pobierania.",
     "updates2": "Interfejs aplikacji jest dostępny w 17 językach. Możesz wybrać motyw jasny, ciemny lub systemowy.",
-    "updatesHeading": "Jak działają aktualizacje i zmiana języka?"
+    "updatesHeading": "Jak działają aktualizacje i zmiana języka?",
+    "notesHeading": "Jak działają szybkie notatki w sieci lokalnej?",
+    "notes1": "Otwórz *Udostępnij* w DownDone, aby zapisywać krótkie wspólne notatki (do 5 notatek po 5000 znaków każda) — linki, fragmenty tekstu, hasła Wi-Fi lub polecenia — z kopiowaniem jednym kliknięciem.",
+    "notes2": "Notatki pozostają zapisane między sesjami do czasu ręcznego usunięcia i automatycznie synchronizują się między komputerami Mac i Windows z DownDone w tej samej sieci oraz telefonami połączonymi przez *Połącz telefon (QR)*."
   },
   "uk": {
     "activePreview": "Активні *3 завантаження*",
@@ -1153,8 +1189,8 @@
     "featureInternetTitle": "Обмін файлами за посиланням",
     "featureLinkText": "Вставте пряме або підтримуване публічне посилання, відкрийте сторінку у вбудованому ізольованому браузері та додайте файли до черги.",
     "featureLinkTitle": "Завантаження за посиланням",
-    "featureLocalText": "Передавайте файли між Mac і Windows із шифруванням, обмінюйтеся з телефоном через Wi-Fi за QR-кодом і *приймайте файли через FTP* із камер та інших пристроїв.",
-    "featureLocalTitle": "Обмін файлами в локальній мережі",
+    "featureLocalText": "Передавайте файли й *спільні швидкі нотатки* між Mac, Windows і телефоном через Wi-Fi за QR-кодом або *приймайте файли по FTP* з камер та інших пристроїв.",
+    "featureLocalTitle": "Обмін файлами й нотатками в локальній мережі",
     "featureMediaText": "Вибирайте якість і формат, зберігайте аудіодоріжки, фото з дописів або підтримувані списки відтворення.",
     "featureMediaTitle": "Відео й аудіо",
     "featureTorrentText": "Відкривайте magnet-посилання й файли .torrent і вибирайте потрібні файли. Шифрування з’єднань із пірами й приховування відомостей про клієнт увімкнені типово.",
@@ -1219,7 +1255,10 @@
     "thirdParty": "Сторонні компоненти",
     "updates1": "DownDone автоматично перевіряє наявність підписаних оновлень. Встановлюйте їх у розділі *Налаштування → Оновлення*. Налаштування й історія завантажень зберігаються.",
     "updates2": "Інтерфейс застосунку доступний 17 мовами. Можна вибрати світлу, темну або системну тему.",
-    "updatesHeading": "Як працюють оновлення та вибір мови?"
+    "updatesHeading": "Як працюють оновлення та вибір мови?",
+    "notesHeading": "Як працюють швидкі нотатки в локальній мережі?",
+    "notes1": "Відкрийте розділ *«Поділитися»* в DownDone, щоб зберігати короткі спільні нотатки (до 5 нотаток по 5 000 символів) — посилання, фрагменти тексту, паролі Wi-Fi чи команди — з копіюванням в один клік.",
+    "notes2": "Нотатки зберігаються між сесіями, доки ви не видалите їх вручну, й автоматично синхронізуються між Mac і Windows із DownDone в одній мережі, а також із телефонами, підключеними через *«Підключити телефон (QR)»*."
   },
   "nl": {
     "activePreview": "Actief *3 downloads*",
@@ -1247,8 +1286,8 @@
     "featureInternetTitle": "Bestanden delen met een link",
     "featureLinkText": "Plak een directe of ondersteunde openbare link, open de pagina in de ingebouwde geïsoleerde browser en voeg de bestanden toe aan de wachtrij.",
     "featureLinkTitle": "Downloaden via een link",
-    "featureLocalText": "Verstuur bestanden versleuteld tussen Mac en Windows, wissel via wifi bestanden uit met een telefoon met een QR-code of *ontvang bestanden via FTP* van camera’s en andere apparaten.",
-    "featureLocalTitle": "Bestanden uitwisselen op je lokale netwerk",
+    "featureLocalText": "Verstuur bestanden en *gedeelde snelle notities* tussen Macs, Windows-pc’s en telefoons via wifi met een QR-code, of *ontvang uploads via FTP* van camera’s en andere apparaten.",
+    "featureLocalTitle": "Deel bestanden en notities op je lokale netwerk",
     "featureMediaText": "Kies kwaliteit en indeling, bewaar een audiospoor of foto’s uit een bericht, of download een ondersteunde afspeellijst.",
     "featureMediaTitle": "Video en audio opslaan",
     "featureTorrentText": "Open magnetlinks of .torrent-bestanden en selecteer de gewenste bestanden. Peerversleuteling en het afschermen van clientgegevens staan standaard aan.",
@@ -1313,7 +1352,10 @@
     "thirdParty": "Informatie over derden",
     "updates1": "DownDone controleert automatisch op ondertekende updates. Installeer ze via *Instellingen → Updates*. Je instellingen en downloadgeschiedenis blijven behouden.",
     "updates2": "De app is beschikbaar in 17 talen. Je kunt het lichte, donkere of systeemthema gebruiken.",
-    "updatesHeading": "Hoe werken updates en talen?"
+    "updatesHeading": "Hoe werken updates en talen?",
+    "notesHeading": "Hoe werken snelle notities op een lokaal netwerk?",
+    "notes1": "Open *Delen* in DownDone om korte gedeelde notities te bewaren (tot 5 notities van elk 5.000 tekens) — links, tekstfragmenten, wificodes of commando’s — met kopiëren in één klik.",
+    "notes2": "Notities blijven tussen sessies bewaard totdat je ze handmatig verwijdert en worden automatisch gesynchroniseerd tussen Macs en Windows-pc’s met DownDone op hetzelfde netwerk, en telefoons verbonden via *Telefoon verbinden (QR)*."
   },
   "id": {
     "activePreview": "Aktif *3 unduhan*",
@@ -1341,8 +1383,8 @@
     "featureInternetTitle": "Bagikan berkas lewat tautan",
     "featureLinkText": "Tempel tautan langsung atau tautan publik yang didukung, buka halaman di peramban bawaan yang terisolasi, lalu tambahkan berkas ke antrean.",
     "featureLinkTitle": "Unduh dari tautan",
-    "featureLocalText": "Transfer berkas terenkripsi antara Mac dan Windows, bertukar berkas dengan ponsel lewat Wi-Fi menggunakan kode QR, atau *terima berkas lewat FTP* dari kamera dan perangkat lain.",
-    "featureLocalTitle": "Bertukar berkas di jaringan lokal",
+    "featureLocalText": "Kirim file dan *catatan cepat bersama* antar Mac, PC Windows, dan ponsel lewat Wi-Fi dengan kode QR, atau *terima unggahan via FTP* dari kamera dan perangkat lain.",
+    "featureLocalTitle": "Bagikan file dan catatan di jaringan lokal",
     "featureMediaText": "Pilih kualitas dan format, simpan trek audio atau foto dari kiriman, atau unduh daftar putar yang didukung.",
     "featureMediaTitle": "Simpan video dan audio",
     "featureTorrentText": "Buka tautan magnet atau berkas .torrent dan pilih berkas yang diperlukan. Enkripsi antarpengguna dan penyamaran informasi klien aktif secara bawaan.",
@@ -1407,7 +1449,10 @@
     "thirdParty": "Pemberitahuan pihak ketiga",
     "updates1": "DownDone otomatis memeriksa pembaruan bertanda tangan. Pasang melalui *Pengaturan → Pembaruan*. Pengaturan dan riwayat unduhan tetap tersimpan.",
     "updates2": "Antarmuka aplikasi tersedia dalam 17 bahasa. Anda dapat memilih tema terang, gelap, atau mengikuti sistem.",
-    "updatesHeading": "Bagaimana cara kerja pembaruan dan pengaturan bahasa?"
+    "updatesHeading": "Bagaimana cara kerja pembaruan dan pengaturan bahasa?",
+    "notesHeading": "Bagaimana cara kerja catatan cepat di jaringan lokal?",
+    "notes1": "Buka *Bagikan* di DownDone untuk menyimpan catatan bersama singkat (hingga 5 catatan, masing-masing 5.000 karakter) — tautan, teks, kode Wi-Fi, atau perintah — dengan salin sekali klik.",
+    "notes2": "Catatan tetap tersimpan antar sesi hingga Anda menghapusnya secara manual dan otomatis disinkronkan antar Mac dan PC Windows dengan DownDone di jaringan yang sama, serta ponsel yang terhubung lewat *Hubungkan ponsel (QR)*."
   },
   "vi": {
     "activePreview": "Đang hoạt động *3 lượt tải*",
@@ -1435,8 +1480,8 @@
     "featureInternetTitle": "Chia sẻ tệp bằng liên kết",
     "featureLinkText": "Dán liên kết trực tiếp hoặc liên kết công khai được hỗ trợ, mở trang trong trình duyệt tích hợp chạy cách ly và thêm tệp vào hàng đợi.",
     "featureLinkTitle": "Tải xuống từ liên kết",
-    "featureLocalText": "Truyền tệp có mã hóa giữa Mac và Windows, trao đổi tệp với điện thoại qua Wi-Fi bằng mã QR hoặc *nhận tệp qua FTP* từ máy ảnh và các thiết bị khác.",
-    "featureLocalTitle": "Trao đổi tệp trên mạng cục bộ",
+    "featureLocalText": "Truyền tệp và *ghi chú nhanh dùng chung* giữa máy Mac, PC Windows và điện thoại qua Wi-Fi bằng mã QR, hoặc *nhận tệp tải lên qua FTP* từ máy ảnh và thiết bị khác.",
+    "featureLocalTitle": "Chia sẻ tệp và ghi chú trong mạng nội bộ",
     "featureMediaText": "Chọn chất lượng và định dạng, lưu bản âm thanh hoặc ảnh trong bài đăng, hoặc tải danh sách phát được hỗ trợ.",
     "featureMediaTitle": "Lưu video và âm thanh",
     "featureTorrentText": "Mở liên kết magnet hoặc tệp .torrent và chọn những tệp bạn cần. Mã hóa giữa các peer và ẩn thông tin ứng dụng khách được bật mặc định.",
@@ -1501,6 +1546,9 @@
     "thirdParty": "Thông báo về bên thứ ba",
     "updates1": "DownDone tự động kiểm tra bản cập nhật đã ký. Hãy cài đặt trong *Cài Đặt → Cập Nhật*. Cài đặt và lịch sử tải xuống được giữ lại.",
     "updates2": "Giao diện ứng dụng có 17 ngôn ngữ. Bạn có thể chọn giao diện sáng, tối hoặc theo hệ thống.",
-    "updatesHeading": "Cập nhật và chọn ngôn ngữ như thế nào?"
+    "updatesHeading": "Cập nhật và chọn ngôn ngữ như thế nào?",
+    "notesHeading": "Ghi chú nhanh trong mạng nội bộ hoạt động thế nào?",
+    "notes1": "Mở mục *Chia sẻ* trong DownDone để lưu các ghi chú dùng chung ngắn (tối đa 5 ghi chú, mỗi ghi chú 5.000 ký tự) — liên kết, đoạn văn bản, mật khẩu Wi-Fi hoặc lệnh — với nút sao chép một chạm.",
+    "notes2": "Ghi chú được giữ lại qua các phiên cho đến khi bạn tự xóa và tự động đồng bộ giữa các máy Mac, PC Windows chạy DownDone trong cùng mạng, cũng như điện thoại kết nối qua *Kết nối điện thoại (QR)*."
   }
 }

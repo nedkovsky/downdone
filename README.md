@@ -38,8 +38,8 @@ A desktop app for downloads, cloud storage, and direct file sharing — availabl
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>💻 Exchange files on your local network</h3>
-      <p>Transfer files between Macs and Windows PCs with encryption, share with a phone over Wi-Fi using a QR code, or <a href="#receive-files-over-ftp">receive uploads over FTP</a> from cameras and other devices.</p>
+      <h3>💻 Share files &amp; notes on your local network</h3>
+      <p>Transfer files and <a href="#quick-notes">shared Quick Notes</a> between Macs and Windows PCs with encryption, share with a phone over Wi-Fi using a QR code, or <a href="#receive-files-over-ftp">receive uploads over FTP</a> from cameras and other devices.</p>
       <sub>macOS · Windows</sub>
     </td>
     <td width="50%" valign="top">
@@ -90,6 +90,14 @@ Install DownDone on your Mac or Windows PC and use Safari on iPhone or a modern 
 3. To send to the computer, select photos or files in the phone’s browser and accept the transfer in DownDone.
 
 To send a file over the internet, use **Create Link** in Share. The recipient can open the link in a compatible browser on a computer, phone, or tablet.
+
+### Quick Notes
+
+Share short text notes, links, commands, or codes across devices on your local network right inside **Share**:
+
+- Create up to **5 notes** (up to 5,000 characters each) with one-click copy.
+- Notes persist across sessions until you delete them manually and sync automatically across Macs and Windows PCs running DownDone on the same network over DownDone’s encrypted LAN channel.
+- Phones connected via **Connect phone (QR)** can also view, copy, add, and delete the same Quick Notes directly in the browser.
 
 ### Receive files over FTP
 
