@@ -293,7 +293,7 @@ export const id: TranslationDict = {
   // Quick Notes
   quickNotes: 'Catatan Cepat',
   quickNotesPlaceholder: 'Tulis catatan untuk perangkat di jaringan ini…',
-  postNote: 'Pasang',
+  postNote: 'Sematkan',
   quickNotesLimitReached: 'Batas catatan tercapai. Hapus satu catatan untuk memasang yang baru.',
   quickNotesEmpty: 'Belum ada catatan bersama.',
   quickNotesNoDevicesHint: 'Hubungkan perangkat lain ke jaringan yang sama agar catatan tersedia di perangkat tersebut.',

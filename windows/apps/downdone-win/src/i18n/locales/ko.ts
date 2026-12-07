@@ -293,7 +293,7 @@ export const ko: TranslationDict = {
   // Quick Notes
   quickNotes: '빠른 메모',
   quickNotesPlaceholder: '이 네트워크의 기기와 공유할 메모를 입력하세요…',
-  postNote: '게시',
+  postNote: '고정',
   quickNotesLimitReached: '메모 한도에 도달했습니다. 새 메모를 게시하려면 기존 메모를 삭제하세요.',
   quickNotesEmpty: '아직 공유된 메모가 없습니다.',
   quickNotesNoDevicesHint: '다른 기기를 같은 네트워크에 연결하면 해당 기기에서도 메모를 볼 수 있습니다.',

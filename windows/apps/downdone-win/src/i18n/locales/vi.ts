@@ -293,7 +293,7 @@ export const vi: TranslationDict = {
   // Quick Notes
   quickNotes: 'Ghi chú nhanh',
   quickNotesPlaceholder: 'Viết ghi chú cho các thiết bị trong mạng này…',
-  postNote: 'Đăng',
+  postNote: 'Ghim',
   quickNotesLimitReached: 'Đã đạt giới hạn ghi chú. Xóa một ghi chú để đăng ghi chú mới.',
   quickNotesEmpty: 'Chưa có ghi chú chia sẻ nào.',
   quickNotesNoDevicesHint: 'Kết nối thiết bị khác vào cùng mạng để ghi chú khả dụng trên thiết bị đó.',

@@ -232,7 +232,7 @@ export function ShareView({
   const transfers = lan?.transfers ?? [];
   const hasTransfers = transfers.length > 0 || createdTorrent ||
     (p2pSender && p2pSender.status !== 'idle') || (p2pReceiver && p2pReceiver.status !== 'idle');
-  const hasConnectedLanDevices = (lan?.peers.length ?? 0) > 0 || Boolean(mobile?.peerName);
+  const hasConnectedLanDevices = (lan?.peers.some((peer) => peer.supportsNotes) ?? false) || Boolean(mobile?.peerName);
 
   return (
     <main className={phoneRequestPending ? 'page share-page share-request-pending' : 'page share-page'}>

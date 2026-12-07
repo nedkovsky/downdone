@@ -291,7 +291,7 @@ export const en = {
   // Quick Notes
   quickNotes: 'Quick Notes',
   quickNotesPlaceholder: 'Write a note for devices on this network…',
-  postNote: 'Post',
+  postNote: 'Pin',
   quickNotesLimitReached: 'Note limit reached. Delete a note to post another.',
   quickNotesEmpty: 'No shared notes yet.',
   quickNotesNoDevicesHint: 'Connect another device to the same network to make notes available on it.',

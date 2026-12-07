@@ -293,7 +293,7 @@ export const ptBR: TranslationDict = {
   // Quick Notes
   quickNotes: 'Notas rápidas',
   quickNotesPlaceholder: 'Escreva uma nota para os dispositivos nesta rede…',
-  postNote: 'Publicar',
+  postNote: 'Fixar',
   quickNotesLimitReached: 'Limite de notas atingido. Exclua uma nota para publicar outra.',
   quickNotesEmpty: 'Ainda não há notas compartilhadas.',
   quickNotesNoDevicesHint: 'Conecte outro dispositivo à mesma rede para que as notas fiquem disponíveis nele.',

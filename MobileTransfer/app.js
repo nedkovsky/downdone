@@ -37,7 +37,7 @@
       cancelFailed: 'Could not cancel. Check your connection and try again.',
       notesHeading: 'Quick Notes',
       notePlaceholder: 'Write a note for devices on this network…',
-      postNote: 'Post',
+      postNote: 'Pin',
       noNotes: 'No shared notes yet.',
       copyNote: 'Copy',
       copiedNote: 'Copied',

@@ -293,7 +293,7 @@ export const fr: TranslationDict = {
   // Quick Notes
   quickNotes: 'Notes rapides',
   quickNotesPlaceholder: 'Écrire une note pour les appareils sur ce réseau…',
-  postNote: 'Publier',
+  postNote: 'Épingler',
   quickNotesLimitReached: 'Limite de notes atteinte. Supprimez une note pour en publier une autre.',
   quickNotesEmpty: 'Aucune note partagée pour le moment.',
   quickNotesNoDevicesHint: 'Connectez un autre appareil au même réseau pour que les notes y soient disponibles.',

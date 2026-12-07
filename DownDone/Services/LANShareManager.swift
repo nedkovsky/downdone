@@ -80,7 +80,7 @@ final class LANShareManager: ObservableObject {
     @Published private(set) var notes: [LANNote] = []
 
     var hasConnectedLANDevices: Bool {
-        !peers.isEmpty || mobile.peerName != nil
+        peers.contains(where: \.supportsNotes) || mobile.peerName != nil
     }
 
     var onAccepted: (@MainActor (UUID, LANOffer, URL) -> Void)?

@@ -1097,7 +1097,6 @@ svg.provider-icon { color: var(--muted); }
   display: flex;
   flex-direction: column;
   gap: 12px;
-  min-height: calc(100vh - 96px);
 }
 .share-notes-title {
   display: inline-flex;
@@ -1205,7 +1204,7 @@ svg.provider-icon { color: var(--muted); }
   cursor: pointer;
 }
 .share-notes-network-hint {
-  margin-top: auto;
+  margin-top: 2px;
   padding-top: 10px;
   border-top: 1px solid var(--line);
   display: flex;
@@ -1217,7 +1216,6 @@ svg.provider-icon { color: var(--muted); }
 .share-notes-network-hint svg { flex-shrink: 0; margin-top: 2px; }
 @media (max-width: 740px) {
   .page.share-page { grid-template-columns: minmax(0, 1fr); }
-  .share-notes-panel { min-height: 0; }
 }
 .share-request-pending { opacity: .82; }
 .share-drop-zone {

@@ -293,7 +293,7 @@ export const de: TranslationDict = {
   // Quick Notes
   quickNotes: 'Kurznotizen',
   quickNotesPlaceholder: 'Notiz für Geräte in diesem Netzwerk schreiben…',
-  postNote: 'Einstellen',
+  postNote: 'Anheften',
   quickNotesLimitReached: 'Notizlimit erreicht. Löschen Sie eine Notiz, um eine neue einzustellen.',
   quickNotesEmpty: 'Noch keine geteilten Notizen.',
   quickNotesNoDevicesHint: 'Verbinden Sie ein weiteres Gerät mit demselben Netzwerk, damit die Notizen dort verfügbar sind.',

@@ -293,7 +293,7 @@ export const zhHant: TranslationDict = {
   // Quick Notes
   quickNotes: '快速備忘',
   quickNotesPlaceholder: '為同一網路中的裝置寫一則備忘…',
-  postNote: '張貼',
+  postNote: '釘選',
   quickNotesLimitReached: '已達備忘數量上限。請先刪除一則再張貼新備忘。',
   quickNotesEmpty: '尚無共享備忘。',
   quickNotesNoDevicesHint: '將其他裝置連接至同一網路，即可在該裝置上存取這些備忘。',

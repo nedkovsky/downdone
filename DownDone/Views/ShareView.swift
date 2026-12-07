@@ -43,7 +43,6 @@ struct ShareView: View {
             let availableWidth = max(320, min(geo.size.width - outerPadding * 2, 1440))
             let notesWidth = max(248, floor((availableWidth - columnSpacing) / 3))
             let mainWidth = max(320, availableWidth - columnSpacing - notesWidth)
-            let minNotesHeight = max(400, geo.size.height - outerPadding * 2)
 
             ScrollViewReader { scroll in
                 ScrollView {
@@ -52,14 +51,14 @@ struct ShareView: View {
                             HStack(alignment: .top, spacing: columnSpacing) {
                                 shareMainColumn
                                     .frame(width: mainWidth, alignment: .leading)
-                                LANQuickNotesCard(minCardHeight: minNotesHeight)
+                                LANQuickNotesCard()
                                     .frame(width: notesWidth, alignment: .leading)
                             }
                             .frame(width: availableWidth, alignment: .leading)
                         } else {
                             VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
                                 shareMainColumn
-                                LANQuickNotesCard(minCardHeight: nil)
+                                LANQuickNotesCard()
                             }
                             .frame(maxWidth: 900, alignment: .leading)
                         }
@@ -1353,8 +1352,6 @@ private struct LANQuickNotesCard: View {
     @Environment(\.locale) private var locale
     @EnvironmentObject private var lanShareManager: LANShareManager
 
-    let minCardHeight: CGFloat?
-
     @State private var draft = ""
     @State private var noteError: String?
     @State private var copiedNoteID: String?
@@ -1413,10 +1410,6 @@ private struct LANQuickNotesCard: View {
                 }
             }
 
-            if minCardHeight != nil {
-                Spacer(minLength: 8)
-            }
-
             if !lanShareManager.hasConnectedLANDevices {
                 Divider()
                     .overlay(palette.line)
@@ -1434,7 +1427,7 @@ private struct LANQuickNotesCard: View {
             }
         }
         .padding(16)
-        .frame(maxWidth: .infinity, minHeight: minCardHeight, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(colorScheme == .dark ? Color(white: 0.135) : palette.card)
@@ -1493,7 +1486,7 @@ private struct LANQuickNotesCard: View {
                         .monospacedDigit()
                 }
                 Spacer(minLength: 6)
-                Button(L10n.t("Post"), action: postNote)
+                Button(L10n.t("Pin"), action: postNote)
                     .buttonStyle(.borderedProminent)
                     .disabled(!canPost)
                     .keyboardShortcut(.return, modifiers: .command)

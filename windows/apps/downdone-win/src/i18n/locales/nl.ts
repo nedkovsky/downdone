@@ -293,7 +293,7 @@ export const nl: TranslationDict = {
   // Quick Notes
   quickNotes: 'Snelle notities',
   quickNotesPlaceholder: 'Schrijf een notitie voor apparaten op dit netwerk…',
-  postNote: 'Plaatsen',
+  postNote: 'Vastzetten',
   quickNotesLimitReached: 'Notitielimiet bereikt. Verwijder een notitie om een nieuwe te plaatsen.',
   quickNotesEmpty: 'Nog geen gedeelde notities.',
   quickNotesNoDevicesHint: 'Verbind een ander apparaat met hetzelfde netwerk om notities daarop beschikbaar te maken.',

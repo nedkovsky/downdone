@@ -293,7 +293,7 @@ export const tr: TranslationDict = {
   // Quick Notes
   quickNotes: 'Hızlı Notlar',
   quickNotesPlaceholder: 'Bu ağdaki cihazlar için bir not yazın…',
-  postNote: 'Paylaş',
+  postNote: 'Sabitle',
   quickNotesLimitReached: 'Not sınırına ulaşıldı. Yeni bir not paylaşmak için birini silin.',
   quickNotesEmpty: 'Henüz paylaşılan not yok.',
   quickNotesNoDevicesHint: 'Notların başka bir cihazda görünmesi için onu aynı ağa bağlayın.',

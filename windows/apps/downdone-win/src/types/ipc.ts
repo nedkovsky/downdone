@@ -197,6 +197,7 @@ export interface LanPeerInfo {
   name: string;
   os: string;
   address: string;
+  supportsNotes?: boolean;
 }
 
 export interface LanIncomingRequestInfo {

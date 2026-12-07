@@ -293,7 +293,7 @@ export const ja: TranslationDict = {
   // Quick Notes
   quickNotes: 'クイックメモ',
   quickNotesPlaceholder: 'このネットワーク上のデバイス向けにメモを入力…',
-  postNote: '投稿',
+  postNote: '固定',
   quickNotesLimitReached: 'メモの上限に達しました。新しく投稿するには1件削除してください。',
   quickNotesEmpty: '共有メモはまだありません。',
   quickNotesNoDevicesHint: '別のデバイスを同じネットワークに接続すると、そのデバイスでもメモを利用できます。',
