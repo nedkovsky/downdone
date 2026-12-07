@@ -728,8 +728,13 @@ await runTest('6. index.html, share.html, and gate.html contain zero inline scri
       assert.match(m[1], /\bsrc\s*=\s*"\/assets\/[^"]+"/, `${filename} <script> must load from /assets/`);
       assert.equal(m[2].trim(), '', `${filename} <script> must have empty body (zero inline JS)`);
     }
-    // Must include noindex, nofollow meta, no-referrer, supported color schemes, and logo/favicon links
-    assert.match(html, /<meta\s+name="robots"\s+content="noindex,\s*nofollow/i);
+    // share.html & gate.html must stay noindex/nofollow; public landing index.html must be indexable with canonical URL
+    if (filename === 'index.html') {
+      assert.ok(!/<meta\s+name="robots"\s+content="[^"]*noindex/i.test(html), 'index.html must not block search indexing');
+      assert.match(html, /<link\s+rel="canonical"\s+href="https:\/\/dd\.denbych\.com\/"/i);
+    } else {
+      assert.match(html, /<meta\s+name="robots"\s+content="noindex,\s*nofollow/i);
+    }
     assert.match(html, /<meta\s+name="referrer"\s+content="no-referrer"/i);
     assert.match(html, /<meta\s+name="color-scheme"\s+content="dark(?: light)?"/i);
     assert.ok(html.includes('/assets/favicon.png'), `${filename} must reference /assets/favicon.png`);
