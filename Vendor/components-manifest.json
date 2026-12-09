@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": 1,
-  "publishedAt": "2026-12-07T00:00:00Z",
+  "revision": 2,
+  "publishedAt": "2026-12-09T19:59:55Z",
   "platforms": {
     "macos-arm64": {
       "rclone": {
@@ -13,10 +13,10 @@
         "sizeLimit": 100663296
       },
       "yt-dlp": {
-        "version": "2026.11.23",
-        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos",
-        "archiveSha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
-        "binarySha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+        "version": "2026.12.06",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos",
+        "archiveSha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417",
+        "binarySha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417",
         "archiveMember": null,
         "sizeLimit": 100663296
       },
@@ -63,10 +63,10 @@
         "sizeLimit": 100663296
       },
       "yt-dlp": {
-        "version": "2026.11.23",
-        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe",
-        "archiveSha256": "4bb558732a15f0bc79e54b180e74a5d5b6611dc33c4b39d36593488a67a29268",
-        "binarySha256": "4bb558732a15f0bc79e54b180e74a5d5b6611dc33c4b39d36593488a67a29268",
+        "version": "2026.12.06",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.exe",
+        "archiveSha256": "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5",
+        "binarySha256": "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5",
         "archiveMember": null,
         "sizeLimit": 100663296
       },
