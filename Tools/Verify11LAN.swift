@@ -22,6 +22,7 @@ struct Verify11LAN {
             ("deterministic P-256 handshake, SAS, AEAD tamper and replay rejection", verifyCrypto),
             ("single-file receipt, SHA-256 and no replacement over TCP", verifySingleFile),
             ("nested folder, hidden file and empty directory received over TCP", verifyFolder),
+            ("many small files are pipelined without losing acknowledgements", verifyManySmallFiles),
             ("empty selected folder is delivered over TCP", verifyEmptyFolder),
             ("recipient refusal before data or staging", verifyDeclined),
             ("sender refusal when the displayed SAS does not match", verifyMismatchedCode),
@@ -249,6 +250,34 @@ struct Verify11LAN {
         try expect(try children(final.appendingPathComponent("photos/empty/nested")).isEmpty,
                    "Empty nested directory not preserved")
         try expect(try children(fixture.destination) == ["bundle", final.lastPathComponent], "Staging remains after nested publication")
+    }
+
+    private static func verifyManySmallFiles() async throws {
+        let fixture = try FileFixture()
+        defer { fixture.clean() }
+        var expected: [(String, URL)] = []
+        for index in 0..<200 {
+            let relative = "dir\(index % 7)/file-\(index).bin"
+            let size = 128 + (index * 7_919) % 12_288
+            let url = try fixture.writeSource("many/\(relative)", data: sampleBytes(count: size))
+            expected.append((relative, url))
+        }
+        let folder = fixture.source.appendingPathComponent("many", isDirectory: true)
+        let prepared = try prepare([folder])
+        let fileCount = expected.count
+        let result = try await exchange(prepared) { offer, _ in
+            try expect(offer.fileCount == fileCount, "Wrong many-files offer")
+            return fixture.destination
+        }
+        // With pipelined file acknowledgements the receiver must keep draining
+        // acks while data is still being written.
+        try result.sender.get()
+        let final = try result.receiver.get()
+        for (relative, source) in expected {
+            try expect(try digest(final.appendingPathComponent(relative)) == digest(source),
+                       "SHA-256 mismatch for \(relative)")
+        }
+        try expect(try children(fixture.destination) == ["many"], "Staging remains after many-file transfer")
     }
 
     private static func verifyEmptyFolder() async throws {

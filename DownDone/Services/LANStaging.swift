@@ -9,6 +9,9 @@ final class LANStaging {
     private let stagingName: String
     private let stagingFD: Int32
     private let contentFD: Int32
+    private let syncer = LANFileSyncer()
+    private var cachedParentKey: String?
+    private var cachedParentFD: Int32 = -1
 
     init(destination: URL, totalBytes: UInt64) throws {
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -45,6 +48,7 @@ final class LANStaging {
     }
 
     deinit {
+        if cachedParentFD >= 0 { close(cachedParentFD) }
         close(contentFD)
         if Self.matches(stagingFD, at: destinationFD, name: stagingName) {
             Self.removeTree(parent: destinationFD, name: stagingName)
@@ -55,12 +59,42 @@ final class LANStaging {
 
     func createFile(_ entry: P2PFileEntry) throws -> Int32 {
         let components = try P2PPathPolicy.validateRelPath(entry.relPath)
-        let parent = try openOrCreateDirectory(components.dropLast())
+        let parent = try parentDescriptor(components.dropLast())
         defer { close(parent) }
         let fd = openat(parent, components[components.count - 1],
                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Self.ioError() }
         return fd
+    }
+
+    /// Hands the descriptor to the background syncer. Ownership of `fd` moves to
+    /// the syncer, which fsyncs and closes it.
+    func finishFile(_ fd: Int32) async {
+        await syncer.enqueue(fd)
+    }
+
+    /// Blocks until every received file is durably flushed. Called once, just
+    /// before the staging directory is published.
+    func finishPendingSyncs() async throws {
+        try await syncer.drain()
+    }
+
+    /// Most folder transfers create many files in the same directory. Keep the
+    /// last parent descriptor instead of reopening the whole path for each file.
+    private func parentDescriptor(_ components: ArraySlice<String>) throws -> Int32 {
+        let key = components.joined(separator: "/")
+        if key == cachedParentKey, cachedParentFD >= 0 {
+            let copy = dup(cachedParentFD)
+            guard copy >= 0 else { throw Self.ioError() }
+            return copy
+        }
+        let fd = try openOrCreateDirectory(components)
+        if cachedParentFD >= 0 { close(cachedParentFD) }
+        cachedParentKey = key
+        cachedParentFD = fd
+        let copy = dup(fd)
+        guard copy >= 0 else { throw Self.ioError() }
+        return copy
     }
 
     func createDirectory(_ path: String) throws {
@@ -171,5 +205,64 @@ final class LANStaging {
         }
         if matches(fd, at: parent, name: name) { unlinkat(parent, name, AT_REMOVEDIR) }
         closedir(stream)
+    }
+}
+
+/// Flushes received files off the network path. A small bounded pool overlaps
+/// fsync latency with receiving the next files; `drain()` is awaited once before
+/// the staging tree is published, so durability is still guaranteed.
+private actor LANFileSyncer {
+    private let maxActive = 2
+    private let maxQueued = 64
+    private var queued: [Int32] = []
+    private var active = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var failure: Error?
+
+    func enqueue(_ fd: Int32) async {
+        while queued.count >= maxQueued {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        queued.append(fd)
+        pump()
+    }
+
+    func drain() async throws {
+        while active > 0 || !queued.isEmpty {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        if let failure { throw failure }
+    }
+
+    private func pump() {
+        while active < maxActive, !queued.isEmpty {
+            let fd = queued.removeFirst()
+            active += 1
+            Task.detached(priority: .utility) { [weak self] in
+                let error = LANFileSyncer.fsyncAndClose(fd)
+                await self?.completed(error: error)
+            }
+        }
+    }
+
+    private func completed(error: Error?) {
+        active -= 1
+        if failure == nil, let error { failure = error }
+        pump()
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+
+    nonisolated private static func fsyncAndClose(_ fd: Int32) -> Error? {
+        var result: Int32
+        repeat { result = fsync(fd) } while result != 0 && errno == EINTR
+        let savedErrno = errno
+        close(fd)
+        guard result == 0 else {
+            errno = savedErrno
+            return LANStaging.ioError()
+        }
+        return nil
     }
 }

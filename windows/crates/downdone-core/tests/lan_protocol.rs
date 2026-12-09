@@ -258,3 +258,33 @@ async fn lan_notes_limits_persistence_and_encrypted_sync() {
     assert!(!state_a.notes().iter().any(|n| n.id == big.id));
     assert!(!final_b.notes().iter().any(|n| n.id == big.id));
 }
+
+#[tokio::test]
+async fn duplex_many_small_files_drain_acknowledgements() {
+    use downdone_core::lan::transfer::{build_manifest, receive_transfer, send_transfer};
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let folder = src.path().join("many");
+    std::fs::create_dir(&folder).unwrap();
+    let mut expected = Vec::new();
+    for i in 0..200 {
+        let relative = format!("dir{}/file-{i}.bin", i % 7);
+        let path = folder.join(&relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let data = vec![(i % 251) as u8; 128 + (i * 7_919) % 12_288];
+        std::fs::write(&path, &data).unwrap();
+        expected.push((relative, data));
+    }
+    let manifest = build_manifest(&[folder], "sender".into(), "Sender".into()).unwrap();
+    let (a, b) = tokio::io::duplex(1024 * 1024);
+    let target = dst.path().to_owned();
+    let (sent, received) = tokio::join!(
+        send_transfer(a, manifest, None, |_| async { true }, |_| {}),
+        receive_transfer(b, |_, _| async move { Some(target) }, |_| {})
+    );
+    sent.unwrap();
+    let root = received.unwrap();
+    for (relative, data) in expected {
+        assert_eq!(std::fs::read(root.join(relative)).unwrap(), data);
+    }
+}

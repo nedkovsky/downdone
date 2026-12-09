@@ -106,17 +106,67 @@ impl Channel {
         })
     }
     pub fn encrypt(&mut self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
-        if plaintext.is_empty() || self.send_seq == u64::MAX {
+        let mut half = SendHalf {
+            key: self.send_key,
+            dir: self.send_dir,
+            seq: self.send_seq,
+            transcript: self.transcript,
+        };
+        let out = half.encrypt(plaintext)?;
+        self.send_seq = half.seq;
+        Ok(out)
+    }
+
+    pub fn decrypt(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
+        let mut half = RecvHalf {
+            key: self.recv_key,
+            expected_dir: 3 - self.send_dir,
+            seq: self.recv_seq,
+            transcript: self.transcript,
+        };
+        let out = half.decrypt(payload)?;
+        self.recv_seq = half.seq;
+        Ok(out)
+    }
+
+    /// Splits the mutable channel state so a sender can read acknowledgements on
+    /// one task while it keeps writing data on another.
+    pub fn split(self) -> (SendHalf, RecvHalf) {
+        (
+            SendHalf {
+                key: self.send_key,
+                dir: self.send_dir,
+                seq: self.send_seq,
+                transcript: self.transcript,
+            },
+            RecvHalf {
+                key: self.recv_key,
+                expected_dir: 3 - self.send_dir,
+                seq: self.recv_seq,
+                transcript: self.transcript,
+            },
+        )
+    }
+}
+pub struct SendHalf {
+    key: [u8; 32],
+    dir: u8,
+    seq: u64,
+    transcript: [u8; 32],
+}
+impl SendHalf {
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        if plaintext.is_empty() || self.seq == u64::MAX {
             return Err(invalid());
         }
         let mut header = [0u8; 13];
         header[0] = 0x10;
-        header[1] = self.send_dir;
-        header[5..].copy_from_slice(&self.send_seq.to_be_bytes());
+        header[1] = self.dir;
+        header[5..].copy_from_slice(&self.seq.to_be_bytes());
         let mut aad = [0; 29];
         aad[..13].copy_from_slice(&header);
         aad[13..].copy_from_slice(&self.transcript[..16]);
-        let cipher = Aes256Gcm::new_from_slice(&self.send_key).map_err(|_| invalid())?;
+        let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| invalid())?;
         let encrypted = cipher
             .encrypt(
                 Nonce::from_slice(&header[1..]),
@@ -126,25 +176,34 @@ impl Channel {
                 },
             )
             .map_err(|_| invalid())?;
-        self.send_seq += 1;
+        self.seq += 1;
         let mut out = header.to_vec();
         out.extend(encrypted);
         Ok(out)
     }
+}
+
+pub struct RecvHalf {
+    key: [u8; 32],
+    expected_dir: u8,
+    seq: u64,
+    transcript: [u8; 32],
+}
+impl RecvHalf {
     pub fn decrypt(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
         if payload.len() < 30
             || payload[0] != 0x10
-            || payload[1] != 3 - self.send_dir
+            || payload[1] != self.expected_dir
             || payload[2..5] != [0, 0, 0]
-            || u64::from_be_bytes(payload[5..13].try_into().unwrap()) != self.recv_seq
-            || self.recv_seq == u64::MAX
+            || u64::from_be_bytes(payload[5..13].try_into().unwrap()) != self.seq
+            || self.seq == u64::MAX
         {
             return Err(invalid());
         }
         let mut aad = [0; 29];
         aad[..13].copy_from_slice(&payload[..13]);
         aad[13..].copy_from_slice(&self.transcript[..16]);
-        let cipher = Aes256Gcm::new_from_slice(&self.recv_key).map_err(|_| invalid())?;
+        let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| invalid())?;
         let plain = cipher
             .decrypt(
                 Nonce::from_slice(&payload[1..13]),
@@ -154,10 +213,11 @@ impl Channel {
                 },
             )
             .map_err(|_| invalid())?;
-        self.recv_seq += 1;
+        self.seq += 1;
         Ok(plain)
     }
 }
+
 pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     role: Role,

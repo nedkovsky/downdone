@@ -11,7 +11,17 @@ fn invalid() -> io::Error {
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
-    timeout(Duration::from_secs(30), async {
+    read_frame_with_timeout(r, Duration::from_secs(30)).await
+}
+
+/// Reads one frame with an explicit idle timeout. The sender's acknowledgement
+/// reader uses a long timeout because a single large file may take hours and
+/// produces no acknowledgements in between.
+pub async fn read_frame_with_timeout<R: AsyncRead + Unpin>(
+    r: &mut R,
+    idle: Duration,
+) -> io::Result<Vec<u8>> {
+    timeout(idle, async {
         let n = r.read_u32().await? as usize;
         if !(1..=MAX_FRAME).contains(&n) {
             return Err(invalid());

@@ -119,6 +119,20 @@ struct LANChannel: Sendable {
         try await connection.sendEncoded(bytes)
     }
 
+    /// Queues a batch without waiting for its completion; the connection keeps
+    /// at most 8 MiB in flight and applies socket backpressure.
+    func sendBatchQueued(_ plaintexts: [Data]) async throws {
+        var bytes = Data()
+        for plaintext in plaintexts {
+            bytes.append(try LANFrame.encode(keys.encrypt(plaintext)))
+        }
+        try await connection.sendEncodedQueued(bytes)
+    }
+
+    func flushQueuedSends() async throws {
+        try await connection.finishQueuedSends()
+    }
+
     func receive(timeout: Duration = .seconds(30)) async throws -> Data {
         try await keys.decrypt(connection.receive(timeout: timeout))
     }
@@ -132,13 +146,58 @@ struct LANChannel: Sendable {
 
 enum LANTransfer {
     static let chunkSize = 256 * 1024
-    // Bound queued data to 1 MiB while amortizing send completions over four wire frames.
+    // Four 256 KiB chunks per batch; batches are queued and the connection keeps
+    // up to 8 MiB in flight, so the socket stays full without unbounded memory.
     private static let chunksPerSend = 4
     static let approvalSeconds = 60
     private static let manifestBatchSize = 128
     private static let previewSize = 8
 
     typealias Progress = @Sendable (UInt64, UInt64) async -> Void
+
+    /// Expected per-file digests. The sender registers a digest just before it
+    /// sends FILE_COMPLETE; the concurrent acknowledgement reader compares the
+    /// receiver's reply against it.
+    final class LANAckRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var expected: [UInt32: Data] = [:]
+        private var verified: Set<UInt32> = []
+
+        func expect(fileID: UInt32, digest: Data) {
+            lock.lock()
+            expected[fileID] = digest
+            lock.unlock()
+        }
+
+        func accept(fileID: UInt32, digest: Data) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard expected[fileID] == digest, verified.insert(fileID).inserted else { return false }
+            return true
+        }
+
+        func isComplete(count: Int) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return expected.count == count && verified.count == count
+        }
+    }
+
+    private static func readAcknowledgements(
+        channel: LANChannel, registry: LANAckRegistry, fileCount: Int
+    ) async throws {
+        while true {
+            let message = try await channel.receive(timeout: .seconds(24 * 60 * 60))
+            if message == Data([LANMessage.delivered]) {
+                guard registry.isComplete(count: fileCount) else { throw LANError.protocolViolation }
+                return
+            }
+            guard let (fileID, digest) = parseDigestFrame(message),
+                  registry.accept(fileID: fileID, digest: digest) else {
+                throw LANError.protocolViolation
+            }
+        }
+    }
 
     static func send(
         over connection: LANConnection,
@@ -170,15 +229,33 @@ enum LANTransfer {
 
         var sent: UInt64 = 0
         await progress(0, manifest.totalSize)
-        for entry in manifest.files {
-            guard let snapshot = prepared.filesById[entry.id],
-                  snapshot.size == entry.size, snapshot.relPath == entry.relPath else {
-                throw LANError.protocolViolation
-            }
-            try await sendFile(snapshot, channel: channel, base: sent, total: manifest.totalSize, progress: progress)
-            sent += entry.size
+        // The receiver may acknowledge files while we are still sending the next
+        // one. Drain those acknowledgements concurrently so a full TCP receive
+        // buffer cannot stall the receiver and, in turn, the data stream.
+        let acknowledgements = LANAckRegistry()
+        let ackReader = Task {
+            try await readAcknowledgements(
+                channel: channel, registry: acknowledgements, fileCount: manifest.files.count
+            )
         }
-        try await channel.expect(LANMessage.delivered)
+        defer { ackReader.cancel() }
+        do {
+            for entry in manifest.files {
+                guard let snapshot = prepared.filesById[entry.id],
+                      snapshot.size == entry.size, snapshot.relPath == entry.relPath else {
+                    throw LANError.protocolViolation
+                }
+                try await sendFile(snapshot, channel: channel, base: sent, total: manifest.totalSize,
+                                   progress: progress, registry: acknowledgements)
+                sent += entry.size
+            }
+            try await channel.flushQueuedSends()
+            try await ackReader.value
+        } catch {
+            ackReader.cancel()
+            channel.close()
+            throw error
+        }
         // The receiver has published at this point. The closing receipt prevents an early TCP reset
         // from racing its successful delivery acknowledgement.
         try? await channel.send(Data([LANMessage.deliveryReceived]))
@@ -275,6 +352,9 @@ enum LANTransfer {
             received += entry.size
         }
         try Task.checkCancellation()
+        // Files are acknowledged as soon as their content hash matches; durability
+        // is enforced once, just before the staging tree becomes visible.
+        try await staging.finishPendingSyncs()
         let url = try staging.publish(manifest)
         // Once published the receive is complete even if the sender drops before reading the receipt.
         if (try? await channel.send(Data([LANMessage.delivered]))) != nil {
@@ -481,35 +561,42 @@ enum LANTransfer {
     }
 
     private static func sendFile(
-        _ snapshot: P2PFileSnapshot, channel: LANChannel, base: UInt64, total: UInt64, progress: Progress
+        _ snapshot: P2PFileSnapshot, channel: LANChannel, base: UInt64, total: UInt64, progress: Progress,
+        registry: LANAckRegistry
     ) async throws {
         let fd = try P2PFileManifestBuilder.openVerifiedReadDescriptor(for: snapshot, forbidParentSymlinks: true)
         defer { close(fd) }
         var hash = SHA256()
         var offset: UInt64 = 0
+        // Re-checking inode/ctime on every 256 KiB chunk costs two stat calls per
+        // chunk. A mutation is still detected before publication; check every
+        // 8 MiB instead of every chunk to cut syscall overhead.
+        let chunksPerSourceCheck = 32
+        var chunksSinceSourceCheck = 0
         while offset < snapshot.size {
             try Task.checkCancellation()
             var frames: [Data] = []
             for _ in 0..<chunksPerSend where offset < snapshot.size {
                 try Task.checkCancellation()
-                try verifySource(fd, snapshot: snapshot)
+                if chunksSinceSourceCheck == 0 {
+                    try verifySource(fd, snapshot: snapshot)
+                }
+                chunksSinceSourceCheck = (chunksSinceSourceCheck + 1) % chunksPerSourceCheck
                 let chunk = try readChunk(fd, maximum: Int(min(UInt64(chunkSize), snapshot.size - offset)),
                                           path: snapshot.relPath)
                 hash.update(data: chunk)
                 frames.append(P2PCrypto.encodeChunkInner(fileId: snapshot.fileId, offset: offset, payload: chunk))
                 offset += UInt64(chunk.count)
             }
-            try await channel.sendBatch(frames)
+            try await channel.sendBatchQueued(frames)
             await progress(base + offset, total)
         }
         try verifySource(fd, snapshot: snapshot)
         let digest = Data(hash.finalize())
         let completed = P2PFileCompletePayload(fileId: snapshot.fileId, totalBytes: snapshot.size,
                                               sha256: P2PCrypto.bytesToHex(digest))
+        registry.expect(fileID: snapshot.fileId, digest: digest)
         try await channel.send(P2PCrypto.encodeJsonInner(P2PWire.innerFileComplete, payload: completed))
-        guard try await channel.receive() == digestFrame(fileID: snapshot.fileId, digest: digest) else {
-            throw LANError.protocolViolation
-        }
     }
 
     private static func verifySource(_ fd: Int32, snapshot: P2PFileSnapshot) throws {
@@ -540,7 +627,8 @@ enum LANTransfer {
         base: UInt64, total: UInt64, progress: Progress
     ) async throws {
         let fd = try staging.createFile(entry)
-        defer { close(fd) }
+        var handedOff = false
+        defer { if !handedOff { close(fd) } }
         var hash = SHA256()
         var offset: UInt64 = 0
         while offset < entry.size {
@@ -558,8 +646,18 @@ enum LANTransfer {
         let digest = Data(hash.finalize())
         guard completed.fileId == entry.id, completed.totalBytes == entry.size,
               completed.sha256 == P2PCrypto.bytesToHex(digest) else { throw LANError.protocolViolation }
-        try LANStaging.sync(fd)
+        // Content is verified in memory; acknowledge right away so the sender can
+        // continue. The fsync is moved off the critical path and awaited once
+        // before the staging tree is published.
         try await channel.send(digestFrame(fileID: entry.id, digest: digest))
+        await staging.finishFile(fd)
+        handedOff = true
+    }
+
+    private static func parseDigestFrame(_ message: Data) -> (UInt32, Data)? {
+        guard message.count == 1 + 4 + 32, message.first == LANMessage.fileVerified else { return nil }
+        let fileID = P2PCrypto.readUInt32BE(message, offset: message.startIndex + 1)
+        return (fileID, Data(message[(message.startIndex + 5)...]))
     }
 
     private static func digestFrame(fileID: UInt32, digest: Data) -> Data {

@@ -1,15 +1,20 @@
 //! Authenticated LAN transfer state machines.
 use super::{
-    crypto::{handshake, Channel, Role},
+    crypto::{handshake, Channel, RecvHalf, Role, SendHalf},
     notes::{self, LanNotesPayload},
     staging::{validate_component, PathSet, Staging},
     wire::{self, FileComplete, ManifestEntry, Message, Offer},
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     future::Future,
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -172,6 +177,31 @@ async fn send<S: AsyncWrite + Unpin>(s: &mut S, c: &mut Channel, m: Message) -> 
 async fn recv<S: AsyncRead + Unpin>(s: &mut S, c: &mut Channel) -> io::Result<Message> {
     Message::decode(&c.decrypt(&wire::read_frame(s).await?)?)
 }
+/// Aborts a detached task when the transfer future is dropped or cancelled.
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+    fn take(&mut self) -> tokio::task::JoinHandle<T> {
+        self.0.take().expect("ack task already taken")
+    }
+}
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+async fn send_half<S: AsyncWrite + Unpin>(
+    s: &mut S,
+    c: &mut SendHalf,
+    m: Message,
+) -> io::Result<()> {
+    wire::write_frame(s, c.encrypt(&m.encode()?)?).await
+}
 
 fn sender_proof_message(channel: &Channel) -> Vec<u8> {
     [
@@ -201,7 +231,7 @@ pub async fn send_transfer<S, C, CF, P>(
     progress: P,
 ) -> io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: FnOnce(String) -> CF,
     CF: Future<Output = bool>,
     P: FnMut(Progress),
@@ -238,65 +268,123 @@ where
     for batch in manifest.files.chunks(128) {
         send(&mut stream, &mut c, Message::ManifestBatch(batch.to_vec())).await?;
     }
+    // Split send/receive so file acknowledgements are drained while the next
+    // files are already on the wire. The receiver never requires the sender to
+    // stop between files.
+    let (mut send_channel, recv_channel) = c.split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let expected: Arc<Mutex<VecDeque<(u32, [u8; 32])>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let reader_expected = Arc::clone(&expected);
+    let reader_finished = Arc::clone(&finished);
+    let mut ack_task = AbortOnDrop::new(tokio::spawn(async move {
+        let mut recv_channel = recv_channel;
+        loop {
+            let frame = wire::read_frame_with_timeout(
+                &mut reader,
+                Duration::from_secs(24 * 60 * 60),
+            )
+            .await?;
+            match Message::decode(&recv_channel.decrypt(&frame)?)? {
+                Message::FileVerified { file_id, sha256 } => {
+                    let front = {
+                        let mut queue = reader_expected.lock().map_err(|_| invalid())?;
+                        queue.pop_front()
+                    };
+                    match front {
+                        Some((id, digest)) if id == file_id && digest == sha256 => {}
+                        _ => return Err(invalid()),
+                    }
+                }
+                Message::Delivered => {
+                    let empty = reader_expected
+                        .lock()
+                        .map_err(|_| invalid())?
+                        .is_empty();
+                    if !empty || !reader_finished.load(Ordering::SeqCst) {
+                        return Err(invalid());
+                    }
+                    return Ok(());
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    }));
+
     let mut reporter = Reporter {
         callback: progress,
         last: None,
         bytes: 0,
         total: manifest.offer.total_bytes,
     };
-    for (entry, source) in manifest.files.iter().zip(&manifest.sources) {
-        let meta = std::fs::symlink_metadata(source)?;
-        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != entry.size {
-            return Err(invalid());
-        }
-        let mut file = std::fs::File::open(source)?;
-        let mut hash = Sha256::new();
-        let mut offset = 0;
-        while offset < entry.size {
-            let batch_start = offset;
-            let mut frames = Vec::new();
-            for _ in 0..4 {
-                if offset == entry.size {
-                    break;
-                }
-                let n = ((entry.size - offset) as usize).min(wire::MAX_CHUNK);
-                let mut bytes = vec![0; n];
-                file.read_exact(&mut bytes)?;
-                hash.update(&bytes);
-                let msg = Message::Chunk {
-                    file_id: entry.id,
-                    offset,
-                    bytes,
-                };
-                offset += n as u64;
-                frames.push(c.encrypt(&msg.encode()?)?);
+    let send_result: io::Result<()> = async {
+        for (entry, source) in manifest.files.iter().zip(&manifest.sources) {
+            let meta = std::fs::symlink_metadata(source)?;
+            if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != entry.size {
+                return Err(invalid());
             }
-            wire::send_batch(&mut stream, &frames).await?;
-            reporter.report(offset - batch_start, &entry.rel_path, false);
+            let mut file = std::fs::File::open(source)?;
+            let mut hash = Sha256::new();
+            let mut offset = 0;
+            while offset < entry.size {
+                let batch_start = offset;
+                let mut frames = Vec::new();
+                for _ in 0..4 {
+                    if offset == entry.size {
+                        break;
+                    }
+                    let n = ((entry.size - offset) as usize).min(wire::MAX_CHUNK);
+                    let mut bytes = vec![0; n];
+                    file.read_exact(&mut bytes)?;
+                    hash.update(&bytes);
+                    let msg = Message::Chunk {
+                        file_id: entry.id,
+                        offset,
+                        bytes,
+                    };
+                    offset += n as u64;
+                    frames.push(send_channel.encrypt(&msg.encode()?)?);
+                }
+                wire::send_batch(&mut writer, &frames).await?;
+                reporter.report(offset - batch_start, &entry.rel_path, false);
+            }
+            let digest: [u8; 32] = hash.finalize().into();
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            expected
+                .lock()
+                .map_err(|_| invalid())?
+                .push_back((entry.id, digest));
+            send_half(
+                &mut writer,
+                &mut send_channel,
+                Message::FileComplete(FileComplete {
+                    file_id: entry.id,
+                    total_bytes: entry.size,
+                    sha256: hex,
+                }),
+            )
+            .await?;
         }
-        let digest: [u8; 32] = hash.finalize().into();
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        send(
-            &mut stream,
-            &mut c,
-            Message::FileComplete(FileComplete {
-                file_id: entry.id,
-                total_bytes: entry.size,
-                sha256: hex,
-            }),
-        )
-        .await?;
-        match recv(&mut stream, &mut c).await? {
-            Message::FileVerified { file_id, sha256 }
-                if file_id == entry.id && sha256 == digest => {}
-            _ => return Err(invalid()),
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = send_result {
+        ack_task.take().abort();
+        return Err(error);
+    }
+    finished.store(true, Ordering::SeqCst);
+    match ack_task.take().await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(error) => {
+            return Err(io::Error::new(
+                ErrorKind::Other,
+                format!("ack reader failed: {error}"),
+            ))
         }
     }
-    match recv(&mut stream, &mut c).await? {
-        Message::Delivered => (),
-        _ => return Err(invalid()),
-    }
-    send(&mut stream, &mut c, Message::DeliveryReceived).await?;
+    send_half(&mut writer, &mut send_channel, Message::DeliveryReceived).await?;
     reporter.report(0, "", true);
     Ok(())
 }
@@ -469,6 +557,7 @@ where
         bytes: 0,
         total,
     };
+    let mut pending_syncs: VecDeque<tokio::task::JoinHandle<io::Result<()>>> = VecDeque::new();
     for entry in files {
         let mut file = staging.create_file(&entry.rel_path)?;
         let mut hash = Sha256::new();
@@ -499,8 +588,8 @@ where
                         return Err(invalid());
                     }
                     file.flush()?;
-                    file.sync_all()?;
-                    drop(file);
+                    // Acknowledge as soon as the content hash matches; the fsync
+                    // runs in the background and is awaited before publication.
                     send(
                         &mut stream,
                         &mut c,
@@ -510,11 +599,23 @@ where
                         },
                     )
                     .await?;
+                    if pending_syncs.len() >= 8 {
+                        if let Some(oldest) = pending_syncs.pop_front() {
+                            oldest
+                                .await
+                                .map_err(|_| io::Error::new(ErrorKind::Other, "fsync failed"))??;
+                        }
+                    }
+                    pending_syncs.push_back(tokio::task::spawn_blocking(move || file.sync_all()));
                     break;
                 }
                 _ => return Err(invalid()),
             }
         }
+    }
+    while let Some(sync) = pending_syncs.pop_front() {
+        sync.await
+            .map_err(|_| io::Error::new(ErrorKind::Other, "fsync failed"))??;
     }
     let published = staging.publish(&offer.share_name, offer.is_multi_file)?;
     send(&mut stream, &mut c, Message::Delivered).await?;

@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import Network
 
-enum LANError: LocalizedError, Equatable {
+enum LANError: LocalizedError, Equatable, Sendable {
     case invalidFrame
     case protocolViolation
     case codeMismatch
@@ -123,8 +123,11 @@ struct LANKeys: Sendable {
 }
 
 /// A connection has one reader and one writer. It bounds each receive before Network allocates its buffer.
-final class LANConnection: Sendable {
+final class LANConnection: @unchecked Sendable {
     private let connection: NWConnection
+    private let sendWindow = LANByteWindow(limit: 8 * 1024 * 1024)
+    private let failureLock = NSLock()
+    private var queuedFailure: LANError?
 
     init(_ connection: NWConnection) {
         self.connection = connection
@@ -150,6 +153,47 @@ final class LANConnection: Sendable {
                 })
             }
         }
+    }
+
+    /// Sends a complete frame batch without awaiting per-batch completion.
+    /// At most 8 MiB may be outstanding; when the socket is slower than the
+    /// reader, `acquire` suspends and the sender waits for completions.
+    func sendEncodedQueued(_ bytes: Data) async throws {
+        if let failure = queuedError() { throw failure }
+        await sendWindow.acquire(bytes.count)
+        if let failure = queuedError() {
+            await sendWindow.release(bytes.count)
+            throw failure
+        }
+        let watchdog = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(60))
+            guard let self, !Task.isCancelled else { return }
+            self.recordQueuedFailure(.timedOut)
+            self.close()
+        }
+        connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
+            watchdog.cancel()
+            guard let self else { return }
+            if error != nil { self.recordQueuedFailure(.disconnected) }
+            Task { await self.sendWindow.release(bytes.count) }
+        })
+    }
+
+    func finishQueuedSends() async throws {
+        await sendWindow.waitIdle()
+        if let failure = queuedError() { throw failure }
+    }
+
+    private func recordQueuedFailure(_ error: LANError) {
+        failureLock.lock()
+        if queuedFailure == nil { queuedFailure = error }
+        failureLock.unlock()
+    }
+
+    private func queuedError() -> LANError? {
+        failureLock.lock()
+        defer { failureLock.unlock() }
+        return queuedFailure
     }
 
     func receive(timeout: Duration = .seconds(30)) async throws -> Data {
@@ -193,6 +237,38 @@ final class LANConnection: Sendable {
             }
         } onCancel: {
             close()
+        }
+    }
+}
+
+/// Byte-bounded window for queued sends.
+private actor LANByteWindow {
+    private let limit: Int
+    private var used = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    func acquire(_ bytes: Int) async {
+        while used + bytes > limit {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        used += bytes
+    }
+
+    func release(_ bytes: Int) {
+        used = max(0, used - bytes)
+        while let waiter = waiters.first, used < limit {
+            waiters.removeFirst()
+            waiter.resume()
+        }
+    }
+
+    func waitIdle() async {
+        while used > 0 {
+            await withCheckedContinuation { waiters.append($0) }
         }
     }
 }
