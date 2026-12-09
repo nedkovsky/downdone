@@ -124,6 +124,13 @@ struct DependencyDescriptor: Sendable {
 /// Каталог встроенных компонентов DownDone с зафиксированными версиями
 /// и хешами поставки (Vendor/bundled-components.json).
 enum DependencyCatalog {
+    /// Хеш встроенного бинарника для текущей архитектуры. arm64-поставка
+    /// описана в Vendor/bundled-components.json, Intel-поставка — в
+    /// Vendor/bundled-components-x86_64.json.
+    private static func pin(arm64: String, x86_64: String) -> String {
+        MachOArchitecture.isIntel ? x86_64 : arm64
+    }
+
     /// rclone v1.76.0, официальная сборка osx-arm64
     /// (downloads.rclone.org, arm64; для Intel-сборок — см. Vendor).
     static var rclone: DependencyDescriptor {
@@ -132,7 +139,10 @@ enum DependencyCatalog {
             displayName: "rclone",
             executableName: "rclone",
             pinnedVersion: "1.76.0",
-            bundledSHA256: "da7c43d491e41966f4af7f5f4ac34f7dac2c8866e3675393ef0316ebc57ccd42",
+            bundledSHA256: pin(
+                arm64: "da7c43d491e41966f4af7f5f4ac34f7dac2c8866e3675393ef0316ebc57ccd42",
+                x86_64: "e14d626daf2abfb07b36855ceccb7d6b7899ba4ef209a21aaef00083e3c8e2a0"
+            ),
             bundledRelativePath: "Contents/Helpers/rclone",
             versionArguments: ["--version"],
             versionOutputNeedle: "rclone v",
@@ -149,7 +159,10 @@ enum DependencyCatalog {
             displayName: "aria2",
             executableName: "aria2c",
             pinnedVersion: "1.37.0",
-            bundledSHA256: "c378fbcdafec7c78e8d3e4d482accc9d745d6f000b736e71241a9f2dce2b01a8",
+            bundledSHA256: pin(
+                arm64: "c378fbcdafec7c78e8d3e4d482accc9d745d6f000b736e71241a9f2dce2b01a8",
+                x86_64: "0014d7c62b0c215094f87d99bb8223128a37f83f586d73a34f442c7901e1e97c"
+            ),
             bundledRelativePath: "Contents/Helpers/aria2c",
             versionArguments: ["--version"],
             versionOutputNeedle: "aria2 version",
@@ -183,7 +196,10 @@ enum DependencyCatalog {
             displayName: "FFmpeg",
             executableName: "ffmpeg",
             pinnedVersion: "8.0",
-            bundledSHA256: "ad34337a09dd6b7ab32b30251512795e7229bf1f32c8b0a96fef658d5531e6bf",
+            bundledSHA256: pin(
+                arm64: "ad34337a09dd6b7ab32b30251512795e7229bf1f32c8b0a96fef658d5531e6bf",
+                x86_64: "4e94f53803cad262fe628e8228f580b9aa92eec6bf9612273070f76892a6c5a8"
+            ),
             bundledRelativePath: "Contents/Helpers/ffmpeg",
             versionArguments: ["-version"],
             versionOutputNeedle: "ffmpeg version",
@@ -198,7 +214,10 @@ enum DependencyCatalog {
             displayName: "FFprobe",
             executableName: "ffprobe",
             pinnedVersion: "8.0",
-            bundledSHA256: "d79357b1aa188918b5466fcb5a08376d7343be09163d13987d712300f978027e",
+            bundledSHA256: pin(
+                arm64: "d79357b1aa188918b5466fcb5a08376d7343be09163d13987d712300f978027e",
+                x86_64: "82c209f0268b7edd20ebd802529ff7258d4f56968e56c1a01e5cec6634619025"
+            ),
             bundledRelativePath: "Contents/Helpers/ffprobe",
             versionArguments: ["-version"],
             versionOutputNeedle: "ffprobe version",
@@ -215,7 +234,10 @@ enum DependencyCatalog {
             displayName: "QuickJS",
             executableName: "qjs",
             pinnedVersion: "0.18.0",
-            bundledSHA256: "91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
+            bundledSHA256: pin(
+                arm64: "91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
+                x86_64: "fcbcb894a49abd30bf44d2ace2e5827604ccb63fad099df5bc934fa7011e72e5"
+            ),
             bundledRelativePath: "Contents/Helpers/qjs",
             versionArguments: ["--help"],
             versionOutputNeedle: "QuickJS",

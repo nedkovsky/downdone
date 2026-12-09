@@ -55,7 +55,12 @@ enum InstallError: LocalizedError {
 }
 
 @MainActor final class ComponentInstaller: ObservableObject {
-    nonisolated static let downloadableIDs: [DependencyComponentID] = [.rclone, .ytDlp, .ffmpeg, .ffprobe, .quickJS]
+    /// rclone и QuickJS для Intel собраны из исходников для macOS 15 (официальные
+    /// amd64-бинарники требуют macOS 26), поэтому в Intel-сборке они не
+    /// скачиваются и поставляются только внутри bundle.
+    nonisolated static var downloadableIDs: [DependencyComponentID] {
+        MachOArchitecture.isIntel ? [.ytDlp, .ffmpeg, .ffprobe] : [.rclone, .ytDlp, .ffmpeg, .ffprobe, .quickJS]
+    }
     nonisolated static func isDownloadable(_ id: DependencyComponentID) -> Bool {
         downloadableIDs.contains(id)
     }
@@ -72,6 +77,14 @@ enum InstallError: LocalizedError {
         let url: String; let archiveHash: String; let member: String?
     }
     private func release(_ id: DependencyComponentID) -> Release? {
+        if MachOArchitecture.isIntel {
+            switch id {
+            case .ytDlp: return Release(url: "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos", archiveHash: DependencyCatalog.ytDlpDescriptor.bundledSHA256, member: nil)
+            case .ffmpeg: return Release(url: "https://ffmpeg.martin-riedl.de/download/macos/amd64/1767299902_N-122320-g38e89fe502/ffmpeg.zip", archiveHash: "6f0736d424b7426f8cbb7bba5c5448d94c976c138c669593b1f40ba534ed192f", member: "ffmpeg")
+            case .ffprobe: return Release(url: "https://ffmpeg.martin-riedl.de/download/macos/amd64/1767299902_N-122320-g38e89fe502/ffprobe.zip", archiveHash: "46852ce00ae6f722ed30be269f310ea96c106a4246f2905d3147c5e02293081c", member: "ffprobe")
+            default: return nil
+            }
+        }
         switch id {
         case .rclone: return Release(url: "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-osx-arm64.zip", archiveHash: "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7", member: "rclone-v1.76.0-osx-arm64/rclone")
         case .ytDlp: return Release(url: "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos", archiveHash: DependencyCatalog.ytDlpDescriptor.bundledSHA256, member: nil)

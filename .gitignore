@@ -1,7 +1,9 @@
 # Xcode & build outputs
 build/
+build-intel/
 DerivedData/
 dist/
+dist-intel/
 /release-assets/
 *.xcuserstate
 xcuserdata/

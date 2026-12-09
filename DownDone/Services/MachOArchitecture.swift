@@ -96,6 +96,10 @@ enum MachOArchitecture {
         return normalized
     }
 
+    /// Текущий процессор — Intel (x86_64 без Rosetta-трансляции Apple Silicon
+    /// тоже сообщает x86_64, поэтому проверяем только строку архитектуры).
+    static var isIntel: Bool { hostArchitecture == "x86_64" }
+
     /// Совместимы ли архитектуры файла с текущим процессором.
     /// На Apple Silicon допускается x86_64 через Rosetta.
     static func isCompatible(withHost architectures: [String]) -> Bool {

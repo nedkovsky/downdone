@@ -54,7 +54,12 @@ struct ComponentsManifestUpdater: Sendable {
     static let signatureURL = URL(string: "https://github.com/nedkovsky/downdone/releases/download/components-manifest/components-manifest.json.sig")!
     static let publicKeyBase64 = "HGmaOWmur8eYfHwmWUHesLdf/6luBF92cTuHYpHCHV0="
     static let domainPrefix = Data("DownDone-Components-Manifest-v1\n".utf8)
-    static let platformKey = "macos-arm64"
+    /// Платформа в подписанном манифесте обновлений. Для Intel-сборок сервер
+    /// пока публикует только arm64-ветку: отсутствие ключа означает «обновлений
+    /// нет», а не повреждённый манифест.
+    static var platformKey: String {
+        MachOArchitecture.isIntel ? "macos-x86_64" : "macos-arm64"
+    }
     static let maxManifestBytes = 256 * 1_024
     static let maxSignatureBytes = 1_024
     static let maxComponentSizeLimit = 300 * 1_024 * 1_024
@@ -118,11 +123,10 @@ struct ComponentsManifestUpdater: Sendable {
         if manifest.revision < minimumRevision {
             throw ComponentsManifestError.rollbackDetected
         }
-        guard let platformEntries = manifest.platforms[platformKey] else {
-            throw ComponentsManifestError.invalidManifest
-        }
-        for (_, entry) in platformEntries {
-            try validateEntry(entry)
+        if let platformEntries = manifest.platforms[platformKey] {
+            for (_, entry) in platformEntries {
+                try validateEntry(entry)
+            }
         }
         return manifest
     }
