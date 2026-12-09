@@ -1183,7 +1183,7 @@ struct TorrentRuntimeConfiguration {
         lines.append(contentsOf: [
             "bt-seed-unverified=false",
             "file-allocation=none",
-            "auto-save-interval=1",
+            "auto-save-interval=60",
             "save-session=\(sessionPath)",
             "save-session-interval=1",
             "allow-overwrite=false",

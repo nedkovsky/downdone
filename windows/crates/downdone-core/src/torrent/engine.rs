@@ -761,7 +761,7 @@ impl TorrentDownloadEngine {
             "--allow-overwrite=false".to_string(),
             "--auto-file-renaming=false".to_string(),
             "--bt-remove-unselected-file=false".to_string(),
-            "--auto-save-interval=1".to_string(),
+            "--auto-save-interval=60".to_string(),
             "--save-session-interval=1".to_string(),
             format!("--save-session={}", session_path.display()),
         ]);

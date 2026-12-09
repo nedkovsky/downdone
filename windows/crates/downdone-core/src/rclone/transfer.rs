@@ -222,7 +222,7 @@ pub fn build_rclone_http_aria2_conf(
          split=8\n\
          min-split-size=1M\n\
          max-connection-per-server=8\n\
-         auto-save-interval=1\n\
+         auto-save-interval=60\n\
          file-allocation=none\n\
          allow-overwrite=true\n\
          auto-file-renaming=false\n\
@@ -242,7 +242,7 @@ pub fn build_rclone_http_aria2_args(conf_path: &Path) -> Vec<String> {
         format!("--conf-path={}", conf_path.display()),
         "--continue=true".to_string(),
         "--split=8".to_string(),
-        "--auto-save-interval=1".to_string(),
+        "--auto-save-interval=60".to_string(),
         "--file-allocation=none".to_string(),
         format!("--stop-with-process={}", std::process::id()),
     ]

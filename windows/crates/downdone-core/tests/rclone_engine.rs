@@ -81,14 +81,14 @@ fn logs_and_arguments() {
     assert!(conf.contains("no-proxy=127.0.0.1\n"));
     assert!(conf.contains("continue=true\n"));
     assert!(conf.contains("split=8\n"));
-    assert!(conf.contains("auto-save-interval=1\n"));
+    assert!(conf.contains("auto-save-interval=60\n"));
     assert!(conf.contains("file-allocation=none\n"));
 
     let aria2_args = build_rclone_http_aria2_args(Path::new("/tmp/aria2.conf"));
     assert!(aria2_args.contains(&"--conf-path=/tmp/aria2.conf".to_string()));
     assert!(aria2_args.contains(&"--continue=true".to_string()));
     assert!(aria2_args.contains(&"--split=8".to_string()));
-    assert!(aria2_args.contains(&"--auto-save-interval=1".to_string()));
+    assert!(aria2_args.contains(&"--auto-save-interval=60".to_string()));
     assert!(aria2_args.contains(&"--file-allocation=none".to_string()));
     assert!(!aria2_args.iter().any(|a| a.contains("http-passwd")));
 

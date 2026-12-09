@@ -538,7 +538,7 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
             "--timeout=60",
             "--auto-file-renaming=false",
             "--allow-overwrite=true",
-            "--auto-save-interval=1",
+            "--auto-save-interval=60",
             "--file-allocation=none",
             "--http-accept-gzip=false",
             info.finalURL.absoluteString
