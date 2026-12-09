@@ -146,7 +146,7 @@ final class LANConnection: @unchecked Sendable {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 self.connection.send(content: bytes, completion: .contentProcessed { error in
                     if let error {
-                        continuation.resume(throwing: error)
+                        continuation.resume(throwing: self.mapped(error))
                     } else {
                         continuation.resume()
                     }
@@ -209,9 +209,28 @@ final class LANConnection: @unchecked Sendable {
                 if let data, data.count == count {
                     continuation.resume(returning: data)
                 } else {
-                    continuation.resume(throwing: error.map { $0 as Error } ?? LANError.disconnected)
+                    continuation.resume(throwing: error.map { self.mapped($0) } ?? LANError.disconnected)
                 }
             }
+        }
+    }
+
+    /// Collapses low-level socket shutdown codes into the same user-facing
+    /// disconnect/timeout messages as the rest of the LAN protocol.
+    private func mapped(_ error: Error) -> Error {
+        guard let networkError = error as? NWError else { return error }
+        switch networkError {
+        case .posix(let code):
+            switch code {
+            case .ENODATA, .ECONNRESET, .ECONNABORTED, .ENOTCONN, .EPIPE:
+                return LANError.disconnected
+            case .ETIMEDOUT:
+                return LANError.timedOut
+            default:
+                return error
+            }
+        default:
+            return error
         }
     }
 
@@ -232,7 +251,8 @@ final class LANConnection: @unchecked Sendable {
                     return result
                 } catch {
                     close()
-                    throw error
+                    if Task.isCancelled { throw CancellationError() }
+                    throw mapped(error)
                 }
             }
         } onCancel: {

@@ -483,7 +483,8 @@ struct Verify11LAN {
         }
         let sawStaging = await progress.actionSucceeded
         try expect(sawStaging, "Partial receive never wrote to a 0700 staging root with a 0600 file")
-        _ = try failure(sent, "Sender completed after an interrupted receiver")
+        let senderError = try failure(sent, "Sender completed after an interrupted receiver")
+        try expect(senderError is LANError, "Sender surfaced a raw network error: \(senderError)")
         _ = try failure(received, "Receiver published after an interruption")
         try expect(try children(fixture.destination).isEmpty, "Interrupted transfer left a partial file or staging directory")
     }
