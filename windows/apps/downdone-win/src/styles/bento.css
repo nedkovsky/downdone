@@ -1229,7 +1229,32 @@ svg.provider-icon { color: var(--muted); }
   border-color: var(--accent);
   background: color-mix(in srgb, var(--card) 88%, var(--accent));
 }
-.share-drop-recipients-block { display: grid; gap: 8px; margin-bottom: 12px; }
+.share-drop-recipients-block {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--green) 32%, transparent);
+  background: color-mix(in srgb, var(--green) 9%, var(--card));
+}
+.share-drop-recipients-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+.share-drop-recipients-header .badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+.share-drop-recipients-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
 .share-drop-recipients-block .share-drop-hint { margin: 0; }
 .share-drop-recipients {
   display: flex;
@@ -1242,45 +1267,73 @@ svg.provider-icon { color: var(--muted); }
 }
 .share-drop-recipients > li { display: flex; }
 .share-drop-recipient {
-  width: 84px;
+  width: 88px;
   display: grid;
   justify-items: center;
   gap: 6px;
-  padding: 4px 0;
+  padding: 6px 4px;
   background: none;
   border-radius: 10px;
   color: var(--ink);
   animation: share-recipient-in .25s ease-out;
+  transition: background-color .12s ease-out;
 }
 .share-drop-recipient-avatar {
   position: relative;
   display: grid;
   place-items: center;
-  width: 52px;
-  height: 52px;
+  width: 54px;
+  height: 54px;
   border-radius: 50%;
-  background: var(--soft);
-  color: var(--muted);
-  transition: transform .12s ease-out, background-color .12s ease-out, box-shadow .12s ease-out, color .12s ease-out;
+  background: color-mix(in srgb, var(--green) 17%, var(--card));
+  border: 1.5px solid color-mix(in srgb, var(--green) 58%, transparent);
+  color: var(--green);
+  transition: transform .12s ease-out, background-color .12s ease-out, border-color .12s ease-out, box-shadow .12s ease-out, color .12s ease-out;
+}
+.share-drop-recipient-online {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--green);
+  border: 2px solid var(--card);
 }
 .share-drop-recipient-name {
-  max-width: 84px;
+  max-width: 82px;
   overflow: hidden;
   font-size: 12px;
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+button.share-drop-recipient:hover {
+  background: color-mix(in srgb, var(--green) 11%, transparent);
+}
 button.share-drop-recipient:hover .share-drop-recipient-avatar {
-  background: color-mix(in srgb, var(--soft) 82%, var(--accent));
+  background: color-mix(in srgb, var(--green) 26%, var(--card));
+  border-color: color-mix(in srgb, var(--green) 85%, transparent);
+  transform: scale(1.03);
+}
+.share-drop-recipient.is-hovered {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 .share-drop-recipient.is-hovered .share-drop-recipient-avatar {
   background: var(--accent);
+  border-color: var(--accent);
   color: white;
   transform: scale(1.08);
-  box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 35%, transparent);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 38%, transparent);
 }
+.share-drop-recipient.is-hovered .share-drop-recipient-online { background: var(--accent); }
 .share-drop-recipient.is-hovered .share-drop-recipient-name { color: var(--accent); font-weight: 600; }
-.share-drop-recipient.is-ghost { opacity: .35; }
+.share-drop-recipient.is-ghost { opacity: .38; }
+.share-drop-recipient.is-ghost .share-drop-recipient-avatar {
+  background: var(--soft);
+  border-color: var(--line);
+  color: var(--muted);
+}
 .share-drop-recipient.is-busy .share-drop-recipient-avatar > svg { opacity: .35; }
 .share-drop-recipient-spinner {
   position: absolute;

@@ -226,7 +226,18 @@ struct ShareView: View {
     }
 
     private var dropRecipientsRow: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(palette.green)
+                    .frame(width: 6, height: 6)
+                Text(L10n.t("Nearby Devices"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                P2PRouteBadge(route: .lan)
+            }
+            .frame(maxWidth: .infinity)
+
             CenteredWrapLayout(spacing: 10, rowSpacing: 10) {
                 ForEach(recipientSlots.slots) { slot in
                     let canSend = !selectedItems.isEmpty && !slot.isGhost && !isRecipientBusy(slot.id)
@@ -250,11 +261,21 @@ struct ShareView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+
             Text(L10n.t("Drop on a device to send, or anywhere else to add to the list"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
+        }
+        .padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .background(palette.green.opacity(colorScheme == .dark ? 0.09 : 0.07),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(palette.green.opacity(colorScheme == .dark ? 0.30 : 0.24), lineWidth: 1)
+                .allowsHitTesting(false)
         }
     }
 
@@ -1037,7 +1058,7 @@ private struct CenteredWrapLayout: Layout {
     }
 }
 
-/// AirDrop-style recipient: a round device icon with its name.
+/// AirDrop-style recipient: a round device icon with its name and LAN online state.
 private struct DropRecipientTile: View {
     let info: DropRecipientInfo
     let isHovered: Bool
@@ -1046,6 +1067,8 @@ private struct DropRecipientTile: View {
     let palette: BentoPalette
     /// Present when clicking sends the current list to this recipient.
     let onSend: (() -> Void)?
+
+    @State private var isPointerHovering = false
 
     var body: some View {
         Group {
@@ -1058,42 +1081,79 @@ private struct DropRecipientTile: View {
                     .help(isGhost ? L10n.t("Unavailable") : info.name)
             }
         }
-        .opacity(isGhost ? 0.35 : 1)
+        .onHover { isPointerHovering = $0 }
+        .opacity(isGhost ? 0.38 : 1)
         .animation(.easeOut(duration: 0.12), value: isHovered)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(info.name)
+        .accessibilityLabel("\(info.name), \(L10n.t("LAN"))")
         .accessibilityValue(isGhost ? L10n.t("Unavailable") : "")
         .accessibilityAddTraits(onSend != nil ? .isButton : [])
     }
 
     private var content: some View {
-        VStack(spacing: 6) {
-            ZStack {
-                Circle()
-                    .fill(isHovered ? Color.accentColor : palette.soft)
-                Image(systemName: info.kind == .phone ? "iphone" : "desktopcomputer")
-                    .font(.system(size: 22))
-                    .foregroundStyle(isHovered ? Color.white : Color.secondary)
-                    .opacity(isBusy ? 0.3 : 1)
-                if isBusy {
-                    ProgressView().controlSize(.small)
+        let pointerActive = isPointerHovering && onSend != nil && !isHovered && !isGhost
+        return VStack(spacing: 6) {
+            ZStack(alignment: .bottomTrailing) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            isHovered
+                                ? Color.accentColor
+                                : (isGhost
+                                    ? palette.soft
+                                    : palette.green.opacity(pointerActive ? 0.26 : 0.17))
+                        )
+                    Circle()
+                        .strokeBorder(
+                            isHovered
+                                ? Color.accentColor
+                                : (isGhost
+                                    ? palette.line
+                                    : palette.green.opacity(pointerActive ? 0.85 : 0.58)),
+                            lineWidth: isHovered ? 2 : 1.5
+                        )
+                    Image(systemName: info.kind == .phone ? "iphone" : "desktopcomputer")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(isHovered ? Color.white : (isGhost ? Color.secondary : palette.green))
+                        .opacity(isBusy ? 0.3 : 1)
+                    if isBusy {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .frame(width: 54, height: 54)
+
+                if !isGhost {
+                    Circle()
+                        .fill(isHovered ? Color.accentColor : palette.green)
+                        .frame(width: 12, height: 12)
+                        .overlay {
+                            Circle()
+                                .strokeBorder(palette.card, lineWidth: 2)
+                        }
+                        .offset(x: -1, y: -1)
+                        .accessibilityHidden(true)
                 }
             }
-            .frame(width: 52, height: 52)
             .overlay {
                 Circle()
-                    .strokeBorder(Color.accentColor.opacity(isHovered ? 0.35 : 0), lineWidth: 4)
+                    .strokeBorder(Color.accentColor.opacity(isHovered ? 0.38 : 0), lineWidth: 4)
                     .padding(-5)
             }
-            .scaleEffect(isHovered ? 1.08 : 1)
+            .scaleEffect(isHovered ? 1.08 : (pointerActive ? 1.03 : 1))
+
             Text(info.name)
-                .font(.caption.weight(isHovered ? .semibold : .regular))
+                .font(.caption.weight(isHovered ? .semibold : .medium))
                 .foregroundStyle(isHovered ? Color.accentColor : Color.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
-        .frame(width: 84)
-        .padding(.vertical, 4)
+        .frame(width: 88)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHovered ? Color.accentColor.opacity(0.10) : (pointerActive ? palette.green.opacity(0.10) : Color.clear))
+        )
         .contentShape(Rectangle())
     }
 }

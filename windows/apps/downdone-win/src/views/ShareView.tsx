@@ -380,6 +380,11 @@ export function ShareView({
       <section className={isZoneHighlighted ? 'share-drop-zone is-targeted' : 'share-drop-zone'} aria-label={t('shareSelectedFiles')}>
         {recipientSlots.length > 0 && (
           <div className="share-drop-recipients-block">
+            <div className="share-drop-recipients-header">
+              <span className="status-dot green" aria-hidden="true" />
+              <span className="share-drop-recipients-title">{t('nearbyDevices')}</span>
+              <span className="badge green-badge"><Wifi size={11} aria-hidden="true" /> LAN</span>
+            </div>
             <ul className="share-drop-recipients" ref={recipientsListRef} aria-label={t('nearbyDevices')}>
               {recipientSlots.map((slot) => {
                 const busy = isRecipientBusy(slot.info.id);
@@ -397,12 +402,13 @@ export function ShareView({
                   ? t('unavailable')
                   : canClickSend
                     ? t('sendToDevice', { name: slot.info.name })
-                    : slot.info.name;
+                    : `${slot.info.name} · LAN`;
                 const avatar = (
                   <>
                     <span className="share-drop-recipient-avatar">
                       <Icon size={22} aria-hidden="true" />
                       {busy && <span className="share-drop-recipient-spinner" aria-hidden="true" />}
+                      {!slot.isGhost && <span className="share-drop-recipient-online" aria-hidden="true" />}
                     </span>
                     <span className="share-drop-recipient-name">{slot.info.name}</span>
                   </>
