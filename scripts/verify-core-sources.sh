@@ -12,6 +12,7 @@ MODELS=(
     DownDone/Models/PublicResource.swift
     DownDone/Models/SidebarDestination.swift
     DownDone/Models/BentoNavigation.swift
+    DownDone/Models/CloseBehavior.swift
     DownDone/Models/MediaMetadata.swift
     DownDone/Models/TorrentMetadata.swift
     DownDone/Models/P2PShareModels.swift
@@ -84,6 +85,7 @@ SERVICES_CORE=(
     DownDone/Services/TorrentSessionStore.swift
     DownDone/Services/TorrentPorts.swift
     DownDone/Services/TorrentSettings.swift
+    DownDone/Services/TorrentAssociationManager.swift
     DownDone/Services/TorrentDownloadEngine.swift
     DownDone/Services/TorrentControlFile.swift
     DownDone/Services/TorrentCreator.swift

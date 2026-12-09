@@ -102,6 +102,9 @@ struct ContentView: View {
                     tray.onClosePromptRequested = { [weak model] in
                         model?.showingClosePrompt = true
                     }
+                    tray.onOpenURLs = { [weak model] urls in
+                        model?.handleIncomingURLs(urls)
+                    }
                 }
                 if hostWindow !== window {
                     DispatchQueue.main.async {
@@ -158,27 +161,8 @@ struct ContentView: View {
             appModel.lanShareManager.setSharingVisible(false)
         }
         .onOpenURL { url in
-            if let tray = AppTrayController.shared {
-                tray.showMainWindow()
-            } else {
-                NSApp.activate(ignoringOtherApps: true)
-                hostWindow?.deminiaturize(nil)
-                hostWindow?.makeKeyAndOrderFront(nil)
-            }
-            if P2PShareLink.isShareURL(url) {
-                appModel.openP2PShareLink(url)
-            } else if url.scheme == "downdone", url.host == "share-files",
-                      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-                      (1...100).contains(items.count) {
-                let urls = items.compactMap { item -> URL? in
-                    guard item.name == "file", let path = item.value, path.hasPrefix("/"),
-                          !path.utf8.contains(0) else { return nil }
-                    return URL(fileURLWithPath: path)
-                }
-                if urls.count == items.count { appModel.openShare(with: urls) }
-            } else if url.isFileURL, url.pathExtension.lowercased() == "torrent" {
-                appModel.openTorrentFile(url)
-            }
+            showMainWindowForIncomingURL()
+            appModel.handleIncomingURLs([url])
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             guard let provider = providers.first else { return false }
@@ -336,6 +320,16 @@ struct ContentView: View {
             return L10n.t("Your computer will stay awake while downloads are in progress. Click to disable.")
         }
         return L10n.t("Enable to prevent your computer from sleeping while downloads are in progress.")
+    }
+
+    private func showMainWindowForIncomingURL() {
+        if let tray = AppTrayController.shared {
+            tray.showMainWindow()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            hostWindow?.deminiaturize(nil)
+            hostWindow?.makeKeyAndOrderFront(nil)
+        }
     }
 
     private func toggleMiniMode(currentlyMini: Bool) {

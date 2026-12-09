@@ -80,6 +80,9 @@ final class AppModel: ObservableObject {
             if !showingLinkSheet {
                 linkSheetSeedText = nil
                 linkSheetSeedFileURL = nil
+                // Подсказки показываем только после закрытия листа и с
+                // небольшой задержкой, чтобы не столкнуться с анимацией.
+                if startupFinished { scheduleStartupPrompts() }
             }
         }
     }
@@ -104,7 +107,11 @@ final class AppModel: ObservableObject {
             linkSheetSeedText = LinkClipboardExtractor.url(from: pasteboard)?.absoluteString
         }
         linkSheetRevision = UUID()
-        showingLinkSheet = true
+        if showingComponentSetupPrompt || showingTorrentAssociationPrompt || showingClosePrompt {
+            presentLinkSheet()
+        } else {
+            showingLinkSheet = true
+        }
     }
 
     /// Тестовая точка подмены системного диалога. В обычном запуске nil —
@@ -145,7 +152,7 @@ final class AppModel: ObservableObject {
         linkSheetSeedText = nil
         linkSheetSeedFileURL = url
         linkSheetRevision = UUID()
-        showingLinkSheet = true
+        presentLinkSheet()
     }
 
     func openP2PShareLink(_ url: URL) {
@@ -153,7 +160,73 @@ final class AppModel: ObservableObject {
         linkSheetSeedFileURL = nil
         linkSheetSeedText = url.absoluteString
         linkSheetRevision = UUID()
-        showingLinkSheet = true
+        presentLinkSheet()
+    }
+
+    /// Последний обработанный URL: одно и то же событие может прийти и через
+    /// application(_:open:), и через SwiftUI onOpenURL.
+    private var lastIncomingURL: (url: URL, date: Date)?
+
+    /// Маршрутизация URL, открытых через Finder/LaunchServices или onOpenURL:
+    /// `.torrent`, одноразовые P2P-ссылки и списки файлов из `downdone://`.
+    func handleIncomingURLs(_ urls: [URL]) {
+        let now = Date()
+        let fresh = urls.filter { url in
+            guard let lastIncomingURL else { return true }
+            return lastIncomingURL.url != url || now.timeIntervalSince(lastIncomingURL.date) >= 1.5
+        }
+        guard !fresh.isEmpty else { return }
+        if let lastURL = fresh.last { lastIncomingURL = (lastURL, now) }
+        for url in fresh {
+            if P2PShareLink.isShareURL(url) {
+                openP2PShareLink(url)
+            } else if url.scheme == "downdone", url.host == "share-files",
+                      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                      (1...100).contains(items.count) {
+                let files = items.compactMap { item -> URL? in
+                    guard item.name == "file", let path = item.value, path.hasPrefix("/"),
+                          !path.utf8.contains(0) else { return nil }
+                    return URL(fileURLWithPath: path)
+                }
+                if files.count == items.count { openShare(with: files) }
+            } else if url.isFileURL, url.pathExtension.lowercased() == "torrent" {
+                openTorrentFile(url)
+            }
+        }
+    }
+
+    /// Окно загрузки по ссылке открывается поверх запуска приложения: SwiftUI
+    /// не показывает два листа одновременно, а окно из трея должно успеть
+    /// выйти вперёд. Поэтому закрываем стартовые подсказки и показываем лист
+    /// следующим тактом — после того как окно видимо и чужой лист исчез.
+    private func presentLinkSheet() {
+        if showingComponentSetupPrompt {
+            showingComponentSetupPrompt = false
+            hasEvaluatedComponentPrompt = false
+        }
+        if showingTorrentAssociationPrompt {
+            showingTorrentAssociationPrompt = false
+            hasEvaluatedTorrentPrompt = false
+        }
+        if showingClosePrompt {
+            showingClosePrompt = false
+        }
+        startupPromptsTask?.cancel()
+        presentLinkSheetTask?.cancel()
+        presentLinkSheetTask = Task { @MainActor [weak self] in
+            // Ждём завершения анимации закрытия листа (обычно < 400 мс) и
+            // убеждаемся, что на окне не осталось другого листа.
+            for _ in 0..<12 {
+                guard let self, !Task.isCancelled else { return }
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !self.showingComponentSetupPrompt,
+                      !self.showingTorrentAssociationPrompt,
+                      !self.showingClosePrompt else { continue }
+                self.showingLinkSheet = true
+                return
+            }
+            self?.showingLinkSheet = true
+        }
     }
 
     let registry: ProviderRegistry
@@ -168,6 +241,9 @@ final class AppModel: ObservableObject {
 
     private let browsers: BrowserStore
     private var hasStarted = false
+    private var startupFinished = false
+    private var startupPromptsTask: Task<Void, Never>?
+    private var presentLinkSheetTask: Task<Void, Never>?
     private var hasEvaluatedComponentPrompt = false
     private var hasEvaluatedTorrentPrompt = false
     private static let selectedConnectionKey = "selectedStorageConnectionID"
@@ -455,7 +531,11 @@ final class AppModel: ObservableObject {
         await refreshRemotes()
         finishInitialSelection()
         await loadSelectedBrowserIfNeeded()
-        evaluateStartupPrompts()
+        startupFinished = true
+        // Небольшая задержка: если приложение запущено открытием .torrent или
+        // ссылки, URL успевает прийти в onOpenURL и стартовые подсказки не
+        // перекрывают лист загрузки.
+        scheduleStartupPrompts()
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
             await self?.checkComponentUpdatesIfDue()
@@ -468,16 +548,48 @@ final class AppModel: ObservableObject {
         components.filter { !$0.isAvailable && ComponentInstaller.isDownloadable($0.id) }
     }
 
+    private func scheduleStartupPrompts(after delay: Duration = .milliseconds(500)) {
+        startupPromptsTask?.cancel()
+        startupPromptsTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.evaluateStartupPrompts()
+        }
+    }
+
     private func evaluateStartupPrompts() {
-        guard !hasEvaluatedComponentPrompt else { return }
+        guard !showingClosePrompt else { return }
+        // Приложение могло быть запущено двойным кликом по .torrent: пока открыт
+        // лист загрузки, подсказки откладываются до его закрытия.
+        guard !showingLinkSheet else { return }
+        guard !hasEvaluatedComponentPrompt else {
+            // Компоненты уже проверены; осталась подсказка об ассоциации.
+            evaluateTorrentAssociationPromptIfNeeded()
+            return
+        }
         hasEvaluatedComponentPrompt = true
 
         let dismissed = UserDefaults.standard.bool(forKey: Self.componentSetupPromptDismissedKey)
-        if !missingDownloadableComponents.isEmpty && !dismissed {
-            showingComponentSetupPrompt = true
+        guard !missingDownloadableComponents.isEmpty, !dismissed else {
+            evaluateTorrentAssociationPromptIfNeeded()
             return
         }
-        evaluateTorrentAssociationPromptIfNeeded()
+        // Прежде чем просить скачать компоненты, ещё раз проверяем отсутствующие:
+        // первая проверка могла споткнуться о временный сбой при холодном запуске.
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for status in self.missingDownloadableComponents {
+                await self.dependencyManager.validate(status.id, waitForCurrent: true)
+            }
+            self.syncPublishersFromDependencies()
+            if self.missingDownloadableComponents.isEmpty {
+                self.evaluateTorrentAssociationPromptIfNeeded()
+            } else if self.showingLinkSheet {
+                self.hasEvaluatedComponentPrompt = false
+            } else {
+                self.showingComponentSetupPrompt = true
+            }
+        }
     }
 
     func downloadMissingComponents() async {
@@ -510,7 +622,12 @@ final class AppModel: ObservableObject {
     }
 
     private func evaluateTorrentAssociationPromptIfNeeded() {
-        guard !hasEvaluatedTorrentPrompt else { return }
+        // Пока открыт другой лист, подсказки не показываем: SwiftUI не
+        // отображает два листа одновременно, и подсказка «перекрыла» бы лист.
+        guard !hasEvaluatedTorrentPrompt,
+              !showingLinkSheet,
+              !showingComponentSetupPrompt,
+              !showingClosePrompt else { return }
         hasEvaluatedTorrentPrompt = true
         guard !TorrentAssociationManager.shared.isDefaultTorrentHandler(),
               !TorrentAssociationManager.shared.isPromptDismissed else {

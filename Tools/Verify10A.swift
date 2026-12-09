@@ -78,6 +78,8 @@ struct Verify10A {
         model.torrentOpenPanel = { file }
         model.showingLinkSheet = false
         model.chooseTorrentFile()
+        // Лист открывается следующим тактом: окно должно успеть выйти вперёд.
+        try? await Task.sleep(for: .milliseconds(300))
         check(model.showingLinkSheet
                 && model.linkSheetSeedFileURL == file
                 && model.linkSheetSeedText == nil,
@@ -88,6 +90,7 @@ struct Verify10A {
         pasteboard.setString("magnet:?xt=urn:btih:1111111111111111111111111111111111111111", forType: .string)
         model.showingLinkSheet = false
         model.chooseTorrentFile()
+        try? await Task.sleep(for: .milliseconds(300))
         check(model.showingLinkSheet
                 && model.linkSheetSeedFileURL == file
                 && model.linkSheetSeedText == nil,

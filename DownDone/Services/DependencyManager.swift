@@ -276,7 +276,10 @@ final class DependencyManager: @unchecked Sendable {
     /// Проверяет все зарегистрированные компоненты последовательно.
     func validateAll() async {
         for id in componentIDs() {
-            await validate(id)
+            // Если другой вызов уже проверяет этот компонент, ждём его результат:
+            // иначе статус остаётся «ещё не проверен» и приложение ложно считает
+            // компонент отсутствующим.
+            await validate(id, waitForCurrent: true)
         }
     }
 
@@ -454,13 +457,28 @@ final class DependencyManager: @unchecked Sendable {
             )
         }
 
-        return await validateExecutable(
+        // Хэш уже подтверждён, поэтому сбой запуска считаем временным
+        // (первый запуск после установки, нагрузка системы, проверка Gatekeeper)
+        // и повторяем проверку, прежде чем объявить встроенный файл неисправным.
+        var result = await validateExecutable(
             url,
             descriptor: descriptor,
             source: .bundled,
             integrityVerified: true,
             additionalWarning: nil
         )
+        for _ in 0..<2 {
+            guard case .failure = result, !Task.isCancelled else { break }
+            try? await Task.sleep(for: .milliseconds(800))
+            result = await validateExecutable(
+                url,
+                descriptor: descriptor,
+                source: .bundled,
+                integrityVerified: true,
+                additionalWarning: nil
+            )
+        }
+        return result
     }
 
     private func validateExternal(

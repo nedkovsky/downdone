@@ -121,6 +121,23 @@ struct VerifyAppModel {
             check(firstBrowser.connection?.id != secondBrowser.connection?.id, "состояния браузеров не смешиваются")
         }
 
+        // Открытие .torrent из Finder/LaunchServices: лист загрузки должен
+        // открыться, даже если приложение только что запустилось или скрыто.
+        let torrent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("verify-open-\(UUID().uuidString).torrent")
+        FileManager.default.createFile(atPath: torrent.path, contents: Data(), attributes: nil)
+        model.handleIncomingURLs([torrent])
+        try? await Task.sleep(for: .milliseconds(400))
+        print("После .torrent: showingLinkSheet=\(model.showingLinkSheet), seed=\(model.linkSheetSeedFileURL?.lastPathComponent ?? "nil")")
+        check(model.showingLinkSheet, "открытие .torrent показывает лист загрузки")
+        check(model.linkSheetSeedFileURL == torrent, "лист загрузки получает открытый .torrent")
+        model.handleIncomingURLs([torrent])
+        try? await Task.sleep(for: .milliseconds(250))
+        check(model.linkSheetSeedFileURL == torrent, "повторное событие не теряет выбранный .torrent")
+        model.showingLinkSheet = false
+        try? await Task.sleep(for: .milliseconds(50))
+        try? FileManager.default.removeItem(at: torrent)
+
         print(failures == 0 ? "ИТОГ: все проверки пройдены" : "ИТОГ: ошибок — \(failures)")
         exit(failures == 0 ? 0 : 1)
     }

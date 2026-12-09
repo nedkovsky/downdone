@@ -135,6 +135,7 @@
 		BC00000000000000000000B9 /* P2PDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B9 /* P2PDownloadEngine.swift */; };
 		BC00000000000000000000BA /* ShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BA /* ShareView.swift */; };
 		BC00000000000000000000C3 /* BentoNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C3 /* BentoNavigation.swift */; };
+		BC00000000000000000E2001 /* CloseBehavior.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E2001 /* CloseBehavior.swift */; };
 		BC00000000000000000000C4 /* BentoTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C4 /* BentoTheme.swift */; };
 		BC00000000000000000000C5 /* BentoHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C5 /* BentoHomeView.swift */; };
 		BC00000000000000000000C6 /* AllStoragesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C6 /* AllStoragesView.swift */; };
@@ -303,6 +304,7 @@
 		FB00000000000000000000B9 /* P2PDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PDownloadEngine.swift; sourceTree = "<group>"; };
 		FB00000000000000000000BA /* ShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C3 /* BentoNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoNavigation.swift; sourceTree = "<group>"; };
+		FB00000000000000000E2001 /* CloseBehavior.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloseBehavior.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C4 /* BentoTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoTheme.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C5 /* BentoHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoHomeView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C6 /* AllStoragesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AllStoragesView.swift; sourceTree = "<group>"; };
@@ -463,6 +465,7 @@
 				FB0000000000000000000003 /* RemoteConnection.swift */,
 				FB0000000000000000000004 /* SidebarDestination.swift */,
 				FB00000000000000000000C3 /* BentoNavigation.swift */,
+				FB00000000000000000E2001 /* CloseBehavior.swift */,
 				FB0000000000000000000012 /* DownloadJob.swift */,
 				FB00000000000000000D0A01 /* DropRecipientSlots.swift */,
 				FB0000000000000000000017 /* Account.swift */,
@@ -932,6 +935,7 @@
 				BC00000000000000000D0004 /* LANShareManager.swift in Sources */,
 				BC00000000000000000000BA /* ShareView.swift in Sources */,
 				BC00000000000000000000C3 /* BentoNavigation.swift in Sources */,
+				BC00000000000000000E2001 /* CloseBehavior.swift in Sources */,
 				BC00000000000000000000C4 /* BentoTheme.swift in Sources */,
 				BC00000000000000000000C5 /* BentoHomeView.swift in Sources */,
 				BC00000000000000000000C6 /* AllStoragesView.swift in Sources */,

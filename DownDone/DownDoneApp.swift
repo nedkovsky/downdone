@@ -30,7 +30,6 @@ struct DownDoneApp: App {
         .defaultSize(width: 920, height: 600)
         .windowResizability(.contentMinSize)
         .windowStyle(.hiddenTitleBar)
-        .handlesExternalEvents(matching: ["*"])
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button(L10n.t("About DownDone")) {

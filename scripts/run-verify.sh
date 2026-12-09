@@ -25,6 +25,7 @@ APP_MODEL=(
     DownDone/ViewModels/PublicLinkViewModel.swift
     DownDone/ViewModels/MyDiskViewModel.swift
     DownDone/ViewModels/ConnectionsViewModel.swift
+    Tools/VerifyAppTrayStub.swift
 )
 
 finish=0
