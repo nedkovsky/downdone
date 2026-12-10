@@ -51,47 +51,54 @@ jobs:
           jobs_data = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs")
           jobs = jobs_data.get("jobs", [])
 
-          macos_jobs = [j for j in jobs if j.get("name") == "macos"]
+          macos_jobs = [j for j in jobs if j.get("name", "").startswith("macos")]
           other_failures = [
               j["name"]
               for j in jobs
-              if j.get("name") != "macos" and j.get("conclusion") == "failure"
+              if not j.get("name", "").startswith("macos")
+              and j.get("conclusion") in ("failure", "cancelled")
           ]
 
           if other_failures:
               print(f"Skipping retry: non-macOS jobs failed: {other_failures}")
               sys.exit(0)
 
-          if len(macos_jobs) != 1:
-              print(f"Skipping retry: expected 1 macos job, found {len(macos_jobs)}")
+          if not macos_jobs:
+              print("Skipping retry: no macOS jobs found")
               sys.exit(0)
 
-          macos = macos_jobs[0]
-          conclusion = macos.get("conclusion")
-          steps = macos.get("steps") or []
-          job_id = macos["id"]
+          queue_timeouts = []
+          for macos in macos_jobs:
+              conclusion = macos.get("conclusion")
+              steps = macos.get("steps") or []
+              job_id = macos["id"]
 
-          if conclusion not in ("cancelled", "failure") or len(steps) > 0:
-              print(
-                  f"Skipping retry: macos conclusion={conclusion!r}, executed_steps={len(steps)}"
+              if conclusion not in ("cancelled", "failure") or len(steps) > 0:
+                  print(
+                      f"Skipping retry: {macos['name']} conclusion={conclusion!r}, "
+                      f"executed_steps={len(steps)}"
+                  )
+                  sys.exit(0)
+
+              annotations = gh_json(f"repos/{repo}/check-runs/{job_id}/annotations")
+              messages = [a.get("message", "") for a in annotations]
+              runner_queue_error = any(
+                  "not acquired by Runner of type hosted" in msg
+                  or "capacity constraints" in msg
+                  for msg in messages
               )
-              sys.exit(0)
 
-          annotations = gh_json(f"repos/{repo}/check-runs/{job_id}/annotations")
-          messages = [a.get("message", "") for a in annotations]
-          runner_queue_error = any(
-              "not acquired by Runner of type hosted" in msg
-              or "capacity constraints" in msg
-              for msg in messages
-          )
-
-          if not runner_queue_error:
-              print(f"Skipping retry: no hosted-runner acquisition error in annotations: {messages}")
-              sys.exit(0)
+              if not runner_queue_error:
+                  print(
+                      f"Skipping retry: no hosted-runner acquisition error for "
+                      f"{macos['name']}: {messages}"
+                  )
+                  sys.exit(0)
+              queue_timeouts.append(f"{macos['name']} (job {job_id})")
 
           print(
               f"Detected macOS hosted runner queue timeout on attempt {attempt} "
-              f"(job {job_id}); scheduling rerun of failed jobs."
+              f"for {', '.join(queue_timeouts)}; scheduling rerun of failed jobs."
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write("should_retry=true\n")
