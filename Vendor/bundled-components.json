@@ -137,6 +137,16 @@
       "archiveURL": "https://github.com/krzyzanowskim/OpenSSL/releases/download/3.6.5000/OpenSSL.xcframework.zip",
       "archiveSHA256": "f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea",
       "archiveFramework": "OpenSSL.xcframework/macos-arm64_x86_64/OpenSSL.framework"
+    },
+    "openssl-legacy": {
+      "version": "4.1.1 (Homebrew openssl@4)",
+      "architecture": "arm64",
+      "source": "Homebrew openssl@4 4.1.1 ossl-modules/legacy.dylib; install_name_tool -change /opt/homebrew/Cellar/openssl@4/4.1.1/lib/libcrypto.4.dylib @rpath/libcrypto.4.dylib; codesign --force --sign -",
+      "binarySHA256": "a75fe37ecc73c6a76cd1d7b32c42e795d83aec8d316724f5c2c53fc725d41f20",
+      "binary": "Vendor/Modules/legacy.dylib",
+      "installPath": "DownDone.app/Contents/Frameworks/ossl-modules/legacy.dylib",
+      "license": "Apache-2.0 (Vendor/LICENSES/OpenSSL-Apache-2.0.txt)",
+      "purpose": "aria2 loads the OpenSSL legacy provider for BitTorrent RC4; the module must travel with the bundled libcrypto.4.dylib"
     }
   },
   "future": {

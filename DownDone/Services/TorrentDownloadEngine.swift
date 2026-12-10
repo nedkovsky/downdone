@@ -326,7 +326,7 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
                 executableURL: aria2URL,
                 arguments: arguments,
                 timeout: 7 * 24 * 60 * 60,
-                environment: ["NO_PROXY": "", "no_proxy": ""],
+                environment: Aria2RuntimeEnvironment.merging(["NO_PROXY": "", "no_proxy": ""]),
                 onOutput: nil
             )
         }

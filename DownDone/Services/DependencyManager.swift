@@ -529,7 +529,7 @@ final class DependencyManager: @unchecked Sendable {
                 executableURL: url,
                 arguments: expectedVersion == nil ? descriptor.versionArguments : ["--ignore-config", "--version"],
                 timeout: 15,
-                environment: nil,
+                environment: descriptor.id == .aria2 ? Aria2RuntimeEnvironment.values() : nil,
                 onOutput: nil
             )
         } catch {

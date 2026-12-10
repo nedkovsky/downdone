@@ -176,7 +176,8 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
             try await ProcessRunner.shared.run(
                 executableURL: aria2URL,
                 arguments: arguments,
-                timeout: 24 * 60 * 60
+                timeout: 24 * 60 * 60,
+                environment: Aria2RuntimeEnvironment.values()
             )
         }
         defer { processTask.cancel() }

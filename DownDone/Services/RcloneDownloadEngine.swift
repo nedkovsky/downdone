@@ -408,7 +408,8 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
                     let result = try await ProcessRunner.shared.run(
                         executableURL: aria2URL,
                         arguments: aria2Arguments,
-                        timeout: Self.downloadTimeout
+                        timeout: Self.downloadTimeout,
+                        environment: Aria2RuntimeEnvironment.values()
                     )
                     aria2Monitor.markFinished(result: result)
                     return result

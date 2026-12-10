@@ -269,7 +269,7 @@ final class TorrentShareSessionManager: ObservableObject {
                 executableURL: aria2URL,
                 arguments: arguments,
                 timeout: 30 * 24 * 60 * 60,
-                environment: nil,
+                environment: Aria2RuntimeEnvironment.values(),
                 onOutput: nil
             )
         }

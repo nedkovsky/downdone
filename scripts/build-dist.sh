@@ -42,6 +42,7 @@ APP_NAME="DownDone.app"
 MANIFEST="Vendor/bundled-components.json"
 VENDOR_BIN="Vendor/Binaries"
 VENDOR_DYLIBS="$VENDOR_BIN/dylibs"
+VENDOR_MODULES="Vendor/Modules"
 VENDOR_WEBRTC="Vendor/WebRTC"
 
 say() { printf '\n== %s\n' "$*"; }
@@ -104,6 +105,7 @@ YTDLP_SHA256=$(manifest_value components.yt-dlp binarySHA256)
 FFMPEG_SHA256=$(manifest_value components.ffmpeg binarySHA256)
 FFPROBE_SHA256=$(manifest_value components.ffprobe binarySHA256)
 QUICKJS_SHA256=$(manifest_value components.quickjs binarySHA256)
+LEGACY_SHA256=$(manifest_value components.openssl-legacy binarySHA256)
 LIBDC_SHA256=$(manifest_value components.libdatachannel binarySHA256)
 OPENSSL_PAYLOAD_SHA256=$(manifest_value components.openssl machoPayloadSHA256)
 RCLONE_VERSION=$(manifest_value components.rclone version)
@@ -164,6 +166,10 @@ for dylib in libssl.4.dylib libcrypto.4.dylib libssh2.1.dylib libcares.2.dylib l
     [[ "$actual" == "$pinned" ]] || die "SHA-256 $dylib не совпал с манифестом"
 done
 echo "  6 dylib для aria2c: SHA-256 OK"
+[[ -f "$VENDOR_MODULES/legacy.dylib" ]] || die "$VENDOR_MODULES/legacy.dylib отсутствует"
+actual_legacy=$(hash_of "$VENDOR_MODULES/legacy.dylib")
+[[ "$actual_legacy" == "$LEGACY_SHA256" ]] || die "SHA-256 legacy.dylib не совпал с манифестом"
+echo "  OpenSSL legacy provider: SHA-256 OK"
 
 fi
 say "3/7. Архитектура"
@@ -174,6 +180,7 @@ ytdlp_arch=$(lipo -info "$VENDOR_BIN/yt-dlp" 2>/dev/null)
 ffmpeg_arch=$(lipo -info "$VENDOR_BIN/ffmpeg" 2>/dev/null)
 ffprobe_arch=$(lipo -info "$VENDOR_BIN/ffprobe" 2>/dev/null)
 qjs_arch=$(lipo -info "$VENDOR_BIN/qjs" 2>/dev/null)
+legacy_arch=$(lipo -info "$VENDOR_MODULES/legacy.dylib" 2>/dev/null)
 fi
 libdc_arch=$(lipo -info "$VENDOR_WEBRTC/libdatachannel.a" 2>/dev/null)
 openssl_arch=$(lipo -info "$VENDOR_WEBRTC/OpenSSL.framework/Versions/A/OpenSSL" 2>/dev/null)
@@ -184,6 +191,7 @@ echo "  $ytdlp_arch"
 echo "  $ffmpeg_arch"
 echo "  $ffprobe_arch"
 echo "  $qjs_arch"
+echo "  $legacy_arch"
 fi
 echo "  $libdc_arch"
 echo "  $openssl_arch"
@@ -194,6 +202,7 @@ if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 [[ "$ffmpeg_arch" == *arm64* ]] || die "ffmpeg не содержит arm64 — обновите поставку Vendor/"
 [[ "$ffprobe_arch" == *arm64* ]] || die "ffprobe не содержит arm64 — обновите поставку Vendor/"
 [[ "$qjs_arch" == *arm64* ]] || die "qjs не содержит arm64 — обновите поставку Vendor/"
+[[ "$legacy_arch" == *arm64* ]] || die "openssl legacy provider не содержит arm64"
 fi
 [[ "$libdc_arch" == *arm64* ]] || die "libdatachannel.a не содержит arm64 — обновите поставку Vendor/WebRTC/"
 [[ "$openssl_arch" == *arm64* ]] || die "OpenSSL.framework не содержит arm64 — обновите поставку Vendor/WebRTC/"
@@ -242,6 +251,8 @@ install -m 0755 "$VENDOR_BIN/qjs" "$APP/Contents/Helpers/qjs"
 for dylib in libssl.4.dylib libcrypto.4.dylib libssh2.1.dylib libcares.2.dylib libsqlite3.dylib libintl.8.dylib; do
     install -m 0755 "$VENDOR_DYLIBS/$dylib" "$APP/Contents/Frameworks/$dylib"
 done
+mkdir -p "$APP/Contents/Frameworks/ossl-modules"
+install -m 0644 "$VENDOR_MODULES/legacy.dylib" "$APP/Contents/Frameworks/ossl-modules/legacy.dylib"
 fi
 if [[ ! -d "$APP/Contents/Frameworks/OpenSSL.framework" ]]; then
     cp -R "$VENDOR_WEBRTC/OpenSSL.framework" "$APP/Contents/Frameworks/OpenSSL.framework"
@@ -269,6 +280,9 @@ echo "  $APP/Contents/Resources/LICENSES/"
 say "6/7. Проверка bundle"
 [[ -x "$APP/Contents/MacOS/DownDone" ]] || die "Главный исполняемый файл DownDone не найден"
 [[ -f "$APP/Contents/Frameworks/OpenSSL.framework/Versions/A/OpenSSL" ]] || die "Встроенный OpenSSL.framework отсутствует в bundle"
+if [[ "$BUNDLE_COMPONENTS" == full ]]; then
+[[ -f "$APP/Contents/Frameworks/ossl-modules/legacy.dylib" ]] || die "OpenSSL legacy provider отсутствует в bundle"
+fi
 [[ -f "$APP/Contents/Resources/AppIcon.icns" ]] || die "Иконка приложения AppIcon.icns отсутствует в bundle"
 for license_file in \
     LICENSE-MIT \
@@ -304,7 +318,7 @@ bundled_qjs=$(hash_of "$APP/Contents/Helpers/qjs")
 echo "  Helpers: хеши совпали с манифестом"
 
 rclone_version=$("$APP/Contents/Helpers/rclone" --version | head -1)
-aria2_version=$("$APP/Contents/Helpers/aria2c" --version | head -1)
+aria2_version=$(OPENSSL_MODULES="$APP/Contents/Frameworks/ossl-modules" "$APP/Contents/Helpers/aria2c" --version | head -1)
 ytdlp_version=$("$APP/Contents/Helpers/yt-dlp" --version | head -1)
 ffmpeg_version=$("$APP/Contents/Helpers/ffmpeg" -version 2>/dev/null | head -1)
 ffprobe_version=$("$APP/Contents/Helpers/ffprobe" -version 2>/dev/null | head -1)
@@ -324,7 +338,7 @@ echo "  $qjs_version"
 
 # Запуск без Homebrew в PATH: доказательство автономности компонентов.
 scrubbed_rclone=$(env -i HOME="$HOME" PATH=/usr/bin:/bin "$APP/Contents/Helpers/rclone" --version | head -1)
-scrubbed_aria2=$(env -i HOME="$HOME" PATH=/usr/bin:/bin DYLD_LIBRARY_PATH= "$APP/Contents/Helpers/aria2c" --version | head -1)
+scrubbed_aria2=$(env -i HOME="$HOME" PATH=/usr/bin:/bin DYLD_LIBRARY_PATH= OPENSSL_MODULES="$APP/Contents/Frameworks/ossl-modules" "$APP/Contents/Helpers/aria2c" --version | head -1)
 scrubbed_ytdlp=$(env -i HOME="$HOME" PATH=/usr/bin:/bin "$APP/Contents/Helpers/yt-dlp" --version | head -1)
 scrubbed_ffmpeg=$(env -i HOME="$HOME" PATH=/usr/bin:/bin "$APP/Contents/Helpers/ffmpeg" -version 2>/dev/null | head -1)
 scrubbed_ffprobe=$(env -i HOME="$HOME" PATH=/usr/bin:/bin "$APP/Contents/Helpers/ffprobe" -version 2>/dev/null | head -1)
@@ -370,6 +384,10 @@ done
 fi
 codesign --verify "$APP/Contents/Frameworks/OpenSSL.framework" >/dev/null 2>&1 \
     || codesign -f -s - "$APP/Contents/Frameworks/OpenSSL.framework"
+if [[ -f "$APP/Contents/Frameworks/ossl-modules/legacy.dylib" ]]; then
+    codesign --verify "$APP/Contents/Frameworks/ossl-modules/legacy.dylib" >/dev/null 2>&1 \
+        || codesign -f -s - "$APP/Contents/Frameworks/ossl-modules/legacy.dylib"
+fi
 
 # SIGNING: контур для будущей полноценной подписи и notarization.
 #   1) codesign --force --options runtime --timestamp --sign "$IDENT" каждый
@@ -399,6 +417,10 @@ if [[ "$BUNDLE_COMPONENTS" == full ]]; then
 fi
     codesign --force --options runtime --timestamp \
         --sign "$CODESIGN_IDENTITY" "$APP/Contents/Frameworks/OpenSSL.framework"
+    if [[ -f "$APP/Contents/Frameworks/ossl-modules/legacy.dylib" ]]; then
+        codesign --force --options runtime --timestamp \
+            --sign "$CODESIGN_IDENTITY" "$APP/Contents/Frameworks/ossl-modules/legacy.dylib"
+    fi
     if [[ -d "$APP/Contents/Frameworks/Sparkle.framework" ]]; then
         codesign --force --deep --options runtime --timestamp \
             --sign "$CODESIGN_IDENTITY" "$APP/Contents/Frameworks/Sparkle.framework"

@@ -1,5 +1,22 @@
 import Foundation
 
+/// aria2 loads the OpenSSL legacy provider unconditionally for BitTorrent RC4.
+/// The provider module travels with the app; point aria2 at it when present.
+enum Aria2RuntimeEnvironment {
+    static func values() -> [String: String] {
+        let modules = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Frameworks/ossl-modules", isDirectory: true)
+        guard FileManager.default.fileExists(
+            atPath: modules.appendingPathComponent("legacy.dylib").path
+        ) else { return [:] }
+        return ["OPENSSL_MODULES": modules.path]
+    }
+
+    static func merging(_ base: [String: String]) -> [String: String] {
+        values().merging(base) { current, _ in current }
+    }
+}
+
 enum Aria2LocatorError: LocalizedError, Equatable {
     case notFound
     case invalidExecutable(String)
@@ -55,7 +72,8 @@ enum Aria2Locator {
             result = try await ProcessRunner.shared.run(
                 executableURL: url,
                 arguments: ["--version"],
-                timeout: 10
+                timeout: 10,
+                environment: Aria2RuntimeEnvironment.values()
             )
         } catch {
             throw Aria2LocatorError.versionFailed(error.localizedDescription)
