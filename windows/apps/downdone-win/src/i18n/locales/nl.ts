@@ -305,6 +305,8 @@ export const nl: TranslationDict = {
   copy: 'Kopiëren',
   deleteNote: 'Notitie verwijderen',
   justNow: 'Zojuist',
+  viewNote: 'Notitie bekijken',
+  openNoteLinkPrompt: 'Deze link openen in de standaardbrowser?\n\n{url}',
   showMore: 'Meer weergeven',
   showLess: 'Minder weergeven',
   // Component manifest updates

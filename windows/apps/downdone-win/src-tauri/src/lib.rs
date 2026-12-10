@@ -195,6 +195,19 @@ fn shutdown_app_for_termination(state: &Arc<state::AppState>) {
             });
         }
     }
+    {
+        let lan = state.lan_manager.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                tauri::async_runtime::block_on(lan.shutdown_and_wait());
+                let _ = tx.send(());
+            });
+            let _ = rx.recv();
+        } else {
+            tauri::async_runtime::block_on(lan.shutdown_and_wait());
+        }
+    }
     state.shutdown();
 }
 

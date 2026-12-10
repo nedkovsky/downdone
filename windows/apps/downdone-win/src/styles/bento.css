@@ -1170,6 +1170,57 @@ svg.provider-icon { color: var(--muted); }
   overflow-wrap: anywhere;
   user-select: text;
 }
+.share-note-link {
+  appearance: none;
+  display: inline;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  line-height: inherit;
+  white-space: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.share-note-dialog {
+  width: min(680px, calc(100vw - 32px));
+  max-height: 82vh;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 24px 70px rgb(0 0 0 / 38%);
+}
+.share-note-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.share-note-dialog-card {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  max-height: 82vh;
+  padding: 16px;
+}
+.share-note-dialog-heading,
+.share-note-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.share-note-dialog-text {
+  min-height: 0;
+  max-height: 62vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  user-select: text;
+}
 .share-note-text.is-clamped {
   display: -webkit-box;
   -webkit-line-clamp: 5;

@@ -343,11 +343,20 @@ final class LANShareManager: ObservableObject {
             guard let self else { return }
             do {
                 let archive = try await Self.makeZip(urls: urls, name: name)
-                try Task.checkCancellation()
-                await self.performOutgoing(
-                    id: id, operation: operation, urls: [archive.url],
-                    peer: currentPeer, identity: identity, cleanupURL: archive.directory
-                )
+                do {
+                    try Task.checkCancellation()
+                    await self.performOutgoing(
+                        id: id, operation: operation, urls: [archive.url],
+                        peer: currentPeer, identity: identity, cleanupURL: archive.directory
+                    )
+                } catch {
+                    // Cancellation between a finished ZIP and resume-record
+                    // registration still owns the temporary directory.
+                    if outgoingResumes[id.uuidString] == nil {
+                        Self.removeCleanup(archive.directory)
+                    }
+                    throw error
+                }
             } catch {
                 self.finish(id, deliveredURL: nil, error: error)
             }
@@ -438,7 +447,11 @@ final class LANShareManager: ObservableObject {
             discardOutgoingRecords(rowID: id)
             finish(id, deliveredURL: nil, error: nil)
         } catch {
-            if operation.peerSupportsResume, Self.isResumable(error) {
+            let registered = outgoingResumes[transferID] != nil
+            if !registered {
+                Self.removeCleanup(cleanupURL)
+            }
+            if registered, operation.peerSupportsResume, Self.isResumable(error) {
                 markInterrupted(id)
             } else {
                 discardOutgoingRecords(rowID: id)

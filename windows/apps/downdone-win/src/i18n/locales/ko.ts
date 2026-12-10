@@ -305,6 +305,8 @@ export const ko: TranslationDict = {
   copy: '복사',
   deleteNote: '메모 삭제',
   justNow: '방금 전',
+  viewNote: '메모 보기',
+  openNoteLinkPrompt: '이 링크를 기본 브라우저에서 열까요?\n\n{url}',
   showMore: '더 보기',
   showLess: '접기',
   // Component manifest updates

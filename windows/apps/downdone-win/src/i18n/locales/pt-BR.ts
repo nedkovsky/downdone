@@ -305,6 +305,8 @@ export const ptBR: TranslationDict = {
   copy: 'Copiar',
   deleteNote: 'Excluir nota',
   justNow: 'Agora mesmo',
+  viewNote: 'Ver nota',
+  openNoteLinkPrompt: 'Abrir este link no navegador padrão?\n\n{url}',
   showMore: 'Mostrar mais',
   showLess: 'Mostrar menos',
   // Component manifest updates

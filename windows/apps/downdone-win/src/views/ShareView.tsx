@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { ask } from '@tauri-apps/plugin-dialog';
 import { Check, Copy, File, FileDown, Folder, Link, Monitor, QrCode, Shield, Smartphone, StickyNote, Upload, Wifi, X } from 'lucide-react';
 import { api } from '../api/tauri';
 import { usePhonePairingCode } from '../components/PhonePairingCode';
@@ -7,6 +8,8 @@ import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatSpeed } from '../utils/format';
 import { updateDropRecipientSlots } from '../utils/dropRecipientSlots';
 import type { DropRecipientInfo, DropRecipientSlot } from '../utils/dropRecipientSlots';
+import { createAsyncActionGuard } from '../utils/asyncActionGuard';
+import { parseNoteLinks, requestOpenNoteLink } from '../utils/noteLinks';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
 import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpSettings, LanMobileSnapshot, LanNote, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
@@ -93,6 +96,7 @@ export function ShareView({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mobile, setMobile] = useState<LanMobileSnapshot | null>(null);
   const [mobileAction, setMobileAction] = useState<'start' | 'send' | 'stop' | null>(null);
+  const zipActionGuard = useRef(createAsyncActionGuard()).current;
   const mobileRevision = useRef(0);
   const pairingPanel = useRef<HTMLDivElement>(null);
 
@@ -149,6 +153,21 @@ export function ShareView({
 
   const run = (action: () => Promise<unknown>) => {
     void action().catch(onError);
+  };
+
+  const zipTransfer = lan?.transfers.find(
+    (transfer) => transfer.direction === 'outgoing' && transfer.phase === 'zip',
+  );
+  const zipPeerId = zipTransfer?.peerId ?? null;
+  const zipBusy = zipPeerId !== null;
+
+  const sendZipToPeer = (peerId: string, paths: string[]): boolean => {
+    if (!paths.length || zipBusy || zipActionGuard.pending) return false;
+    const snapshot = [...paths];
+    void zipActionGuard
+      .run(() => api.lanSendZip(peerId, snapshot))
+      .catch(onError);
+    return true;
   };
 
   const connectPhone = () => run(async () => {
@@ -213,10 +232,12 @@ export function ShareView({
   const layoutKey = recipientSlots.map((slot) => `${slot.isGhost ? '~' : ''}${slot.info.id}`).join('|');
   useSmoothReflow(recipientsListRef, layoutKey);
 
-  const isRecipientBusy = (id: string) => id === MOBILE_RECIPIENT_ID && mobileAction !== null;
+  const isRecipientBusy = (id: string) =>
+    (zipPeerId !== null && id === lanRecipientId(zipPeerId))
+    || (id === MOBILE_RECIPIENT_ID && mobileAction !== null);
 
   const sendPathsToRecipient = (id: string, paths: string[]): boolean => {
-    if (!paths.length) return false;
+    if (!paths.length || zipActionGuard.pending) return false;
     if (id === MOBILE_RECIPIENT_ID) {
       if (!mobile?.peerName || mobileAction !== null) return false;
       sendToPhonePaths(paths);
@@ -393,7 +414,7 @@ export function ShareView({
             <ul className="share-drop-recipients" ref={recipientsListRef} aria-label={t('nearbyDevices')}>
               {recipientSlots.map((slot) => {
                 const busy = isRecipientBusy(slot.info.id);
-                const live = !slot.isGhost && !busy;
+                const live = !slot.isGhost && !busy && !zipBusy;
                 const hovered = isDragOver && hoveredRecipientId === slot.info.id && live;
                 const canClickSend = stagedPaths.length > 0 && live;
                 const Icon = slot.info.kind === 'phone' ? Smartphone : Monitor;
@@ -525,14 +546,15 @@ export function ShareView({
                 <strong title={peer.name}>{peer.name}</strong>
                 <small className="share-device-status">{peer.os === 'macos' ? 'macOS' : 'Windows'} · LAN</small>
               </div>
-              {canZip && (
-                <button type="button" disabled={!stagedPaths.length} title="Send as ZIP"
-                  aria-label="Send as ZIP"
-                  onClick={() => run(() => api.lanSendZip(peer.id, stagedPaths))}>
-                  {t('send')} ZIP
+              {(canZip || zipPeerId === peer.id) && (
+                <button type="button" disabled={!canZip || zipBusy}
+                  title={zipPeerId === peer.id ? t('p2pStatusPreparing') : 'Send as ZIP'}
+                  aria-label={zipPeerId === peer.id ? t('p2pStatusPreparing') : 'Send as ZIP'}
+                  onClick={() => sendZipToPeer(peer.id, stagedPaths)}>
+                  {zipPeerId === peer.id ? t('p2pStatusPreparing') : `${t('send')} ZIP`}
                 </button>
               )}
-              <button type="button" className="primary" disabled={!stagedPaths.length}
+              <button type="button" className="primary" disabled={!stagedPaths.length || zipBusy}
                 onClick={() => run(() => api.lanSendPaths(peer.id, stagedPaths))}>
                 {t('send')}
               </button>
@@ -546,7 +568,7 @@ export function ShareView({
                 <small className="share-device-status">{t('phoneConnected')} · LAN</small>
               </div>
               <div className="share-row-actions">
-                <button type="button" className="primary" disabled={!stagedPaths.length || mobileAction !== null}
+                <button type="button" className="primary" disabled={!stagedPaths.length || mobileAction !== null || zipBusy}
                   onClick={sendToPhone}>{mobileAction === 'send' ? t('p2pStatusPreparing') : t('send')}</button>
                 <button type="button" disabled={mobileAction !== null} onClick={stopPhone}>{t('disconnectPhone')}</button>
               </div>
@@ -629,7 +651,7 @@ export function ShareView({
                   <button type="button" onClick={() => run(() => api.lanCancelTransfer(tr.id))}>{t('cancel')}</button>
                 )}
               </div>
-              {['transferring', 'interrupted'].includes(tr.status) && (
+              {['preparing', 'transferring', 'interrupted'].includes(tr.status) && (
                 tr.peerId === 'ftp' && !tr.totalBytes
                   ? <><progress /><small className="muted">{formatBytes(tr.bytesTransferred)}</small></>
                   : <progress max={tr.totalBytes || 1} value={tr.bytesTransferred} />
@@ -811,6 +833,29 @@ function formatNoteTime(createdAtMs: number, language: Language, justNowLabel: s
   }
 }
 
+function NoteText({ text, onOpenLink }: { text: string; onOpenLink: (url: string) => void }) {
+  return (
+    <>
+      {parseNoteLinks(text).map((part, index) =>
+        part.type === 'link' ? (
+          <button
+            key={index}
+            type="button"
+            role="link"
+            className="share-note-link"
+            title={part.url}
+            onClick={() => onOpenLink(part.url)}
+          >
+            {part.text}
+          </button>
+        ) : (
+          <span key={index}>{part.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
 function QuickNotesPanel({
   notes,
   hasConnectedDevices,
@@ -826,13 +871,22 @@ function QuickNotesPanel({
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [fullNote, setFullNote] = useState<LanNote | null>(null);
+  const noteDialogRef = useRef<HTMLDialogElement>(null);
+  const noteTriggerRef = useRef<HTMLElement | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    const dialog = noteDialogRef.current;
+    if (!dialog) return;
+    if (fullNote && !dialog.open) dialog.showModal();
+    if (!fullNote && dialog.open) dialog.close();
+  }, [fullNote]);
 
   const charCount = Array.from(draft).length;
   const limitReached = notes.length >= MAX_LAN_NOTES;
@@ -859,12 +913,7 @@ function QuickNotesPanel({
   const handleDelete = async (id: string) => {
     try {
       await api.lanDeleteNote(id);
-      setExpandedIds((prev) => {
-        if (!prev[id]) return prev;
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
+      if (fullNote?.id === id) setFullNote(null);
     } catch (e) {
       onError(e);
     }
@@ -877,6 +926,33 @@ function QuickNotesPanel({
       window.setTimeout(() => {
         setCopiedId((curr) => (curr === note.id ? null : curr));
       }, 2000);
+    } catch (e) {
+      onError(e);
+    }
+  };
+
+  const openNote = (note: LanNote, trigger: HTMLElement) => {
+    noteTriggerRef.current = trigger;
+    setFullNote(note);
+  };
+
+  const closeNote = () => {
+    setFullNote(null);
+    noteTriggerRef.current?.focus();
+  };
+
+  const openNoteLink = async (url: string) => {
+    try {
+      await requestOpenNoteLink(
+        url,
+        (target) => ask(t('openNoteLinkPrompt', { url: target }), {
+          title: t('openInBrowser'),
+          kind: 'info',
+          okLabel: t('openInBrowser'),
+          cancelLabel: t('cancel'),
+        }),
+        api.openUrl,
+      );
     } catch (e) {
       onError(e);
     }
@@ -921,14 +997,12 @@ function QuickNotesPanel({
       ) : (
         <ul className="share-notes-list">
           {notes.map((note) => {
-            const expanded = Boolean(expandedIds[note.id]);
-            const isLong = note.text.length > 220 || note.text.split('\n').length > 5;
             const isCopied = copiedId === note.id;
             return (
               <li className="share-note-card" key={note.id}>
                 <div className="share-note-top">
-                  <div className={expanded ? 'share-note-text' : 'share-note-text is-clamped'}>
-                    {note.text}
+                  <div className="share-note-text is-clamped">
+                    <NoteText text={note.text} onOpenLink={openNoteLink} />
                   </div>
                   <div className="share-note-actions">
                     <button
@@ -952,21 +1026,52 @@ function QuickNotesPanel({
                   <span className="share-note-meta">
                     {note.authorName} · {formatNoteTime(note.createdAtMs, language, t('justNow'), now)}
                   </span>
-                  {isLong && (
-                    <button
-                      type="button"
-                      className="share-note-toggle"
-                      onClick={() => setExpandedIds((prev) => ({ ...prev, [note.id]: !prev[note.id] }))}
-                    >
-                      {expanded ? t('showLess') : t('showMore')}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="share-note-toggle"
+                    onClick={(event) => openNote(note, event.currentTarget)}
+                  >
+                    {t('viewNote')}
+                  </button>
                 </div>
               </li>
             );
           })}
         </ul>
       )}
+
+      <dialog
+        ref={noteDialogRef}
+        className="share-note-dialog"
+        aria-labelledby="note-dialog-title"
+        onClose={closeNote}
+      >
+        {fullNote && (
+          <article className="share-note-dialog-card">
+            <div className="share-note-dialog-heading">
+              <h2 id="note-dialog-title">{t('viewNote')}</h2>
+              <button type="button" onClick={() => noteDialogRef.current?.close()}>
+                {t('close')}
+              </button>
+            </div>
+            <div className="share-note-dialog-text">
+              <NoteText text={fullNote.text} onOpenLink={openNoteLink} />
+            </div>
+            <div className="share-note-dialog-footer">
+              <span className="share-note-meta">
+                {fullNote.authorName} · {formatNoteTime(fullNote.createdAtMs, language, t('justNow'), now)}
+              </span>
+              <button
+                type="button"
+                className={copiedId === fullNote.id ? 'is-copied' : undefined}
+                onClick={() => void handleCopy(fullNote)}
+              >
+                {copiedId === fullNote.id ? t('copied') : t('copy')}
+              </button>
+            </div>
+          </article>
+        )}
+      </dialog>
 
       {!hasConnectedDevices && (
         <div className="share-notes-network-hint">

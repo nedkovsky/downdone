@@ -305,6 +305,8 @@ export const pl: TranslationDict = {
   copy: 'Kopiuj',
   deleteNote: 'Usuń notatkę',
   justNow: 'Przed chwilą',
+  viewNote: 'Pokaż notatkę',
+  openNoteLinkPrompt: 'Otworzyć ten link w domyślnej przeglądarce?\n\n{url}',
   showMore: 'Pokaż więcej',
   showLess: 'Pokaż mniej',
   // Component manifest updates

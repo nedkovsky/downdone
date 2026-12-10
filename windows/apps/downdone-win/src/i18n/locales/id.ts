@@ -305,6 +305,8 @@ export const id: TranslationDict = {
   copy: 'Salin',
   deleteNote: 'Hapus catatan',
   justNow: 'Baru saja',
+  viewNote: 'Lihat catatan',
+  openNoteLinkPrompt: 'Buka tautan ini di browser default?\n\n{url}',
   showMore: 'Tampilkan lebih banyak',
   showLess: 'Tampilkan lebih sedikit',
   // Component manifest updates

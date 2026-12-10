@@ -305,6 +305,8 @@ export const ja: TranslationDict = {
   copy: 'コピー',
   deleteNote: 'メモを削除',
   justNow: 'たった今',
+  viewNote: 'メモを表示',
+  openNoteLinkPrompt: 'このリンクを既定のブラウザで開きますか?\n\n{url}',
   showMore: 'もっと見る',
   showLess: '折りたたむ',
   // Component manifest updates

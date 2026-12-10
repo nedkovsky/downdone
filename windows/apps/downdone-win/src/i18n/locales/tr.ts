@@ -305,6 +305,8 @@ export const tr: TranslationDict = {
   copy: 'Kopyala',
   deleteNote: 'Notu sil',
   justNow: 'Az önce',
+  viewNote: 'Notu görüntüle',
+  openNoteLinkPrompt: 'Bu bağlantı varsayılan tarayıcıda açılsın mı?\n\n{url}',
   showMore: 'Daha fazla göster',
   showLess: 'Daha az göster',
   // Component manifest updates

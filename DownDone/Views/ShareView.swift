@@ -1738,6 +1738,58 @@ struct TrayPhoneShareView: View {
     }
 }
 
+private enum NoteLinkPresentation {
+    static func attributedText(_ text: String) -> AttributedString {
+        var attributed = AttributedString(text)
+        let pattern = #"(?i)(https?://|www\.)[^\s<>"'`]+"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return attributed
+        }
+        let source = text as NSString
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let candidate = trimmed(source.substring(with: match.range))
+            guard let url = normalized(candidate) else { continue }
+            let range = NSRange(location: match.range.location, length: (candidate as NSString).length)
+            guard let stringRange = Range(range, in: attributed) else { continue }
+            attributed[stringRange].link = url
+            attributed[stringRange].swiftUI.underlineStyle = .single
+            attributed[stringRange].swiftUI.foregroundColor = .accentColor
+        }
+        return attributed
+    }
+
+    static func safeURL(_ url: URL) -> URL? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return url
+    }
+
+    private static func normalized(_ value: String) -> URL? {
+        let candidate = value.lowercased().hasPrefix("www.") ? "https://\(value)" : value
+        guard let url = URL(string: candidate) else { return nil }
+        return safeURL(url)
+    }
+
+    private static func trimmed(_ value: String) -> String {
+        var result = value
+        while let last = result.last, ".,;:!?，。；：！？".contains(last) {
+            result.removeLast()
+        }
+        for (open, close) in [("(", ")"), ("[", "]"), ("{", "}")] {
+            while result.last == Character(close) {
+                let candidate = String(result.dropLast())
+                if candidate.filter({ $0 == Character(close) }).count
+                    < candidate.filter({ $0 == Character(open) }).count {
+                    break
+                }
+                result = candidate
+            }
+        }
+        return result
+    }
+}
+
 private struct LANQuickNotesCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
@@ -1746,7 +1798,7 @@ private struct LANQuickNotesCard: View {
     @State private var draft = ""
     @State private var noteError: String?
     @State private var copiedNoteID: String?
-    @State private var expandedNoteIDs: Set<String> = []
+    @State private var fullNote: LANNote?
 
     private var palette: BentoPalette { BentoPalette(colorScheme: colorScheme) }
     private var notesCount: Int { lanShareManager.notes.count }
@@ -1827,6 +1879,9 @@ private struct LANQuickNotesCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(palette.line)
         )
+        .sheet(item: $fullNote) { note in
+            fullNoteSheet(note)
+        }
     }
 
     private var composerSection: some View {
@@ -1886,18 +1941,19 @@ private struct LANQuickNotesCard: View {
     }
 
     private func noteRow(_ note: LANNote, now: Date) -> some View {
-        let isExpanded = expandedNoteIDs.contains(note.id)
-        let isLong = note.text.count > 220 || note.text.filter({ $0 == "\n" }).count >= 5
         let isCopied = copiedNoteID == note.id
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 8) {
-                Text(note.text)
+                Text(NoteLinkPresentation.attributedText(note.text))
                     .font(.callout)
                     .foregroundStyle(.primary)
-                    .lineLimit(isExpanded ? nil : 5)
+                    .lineLimit(5)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .environment(\.openURL, OpenURLAction { url in
+                        handleOpenLink(url)
+                    })
 
                 HStack(spacing: 6) {
                     Button(isCopied ? L10n.t("Copied") : L10n.t("Copy")) {
@@ -1908,7 +1964,7 @@ private struct LANQuickNotesCard: View {
                     .foregroundStyle(isCopied ? palette.green : .secondary)
 
                     Button {
-                        expandedNoteIDs.remove(note.id)
+                        if fullNote?.id == note.id { fullNote = nil }
                         lanShareManager.deleteNote(id: note.id)
                     } label: {
                         Image(systemName: "xmark")
@@ -1931,18 +1987,12 @@ private struct LANQuickNotesCard: View {
 
                 Spacer(minLength: 4)
 
-                if isLong {
-                    Button(isExpanded ? L10n.t("Show less") : L10n.t("Show more")) {
-                        if isExpanded {
-                            expandedNoteIDs.remove(note.id)
-                        } else {
-                            expandedNoteIDs.insert(note.id)
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(Color.accentColor)
+                Button(L10n.t("View note")) {
+                    fullNote = note
                 }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(Color.accentColor)
             }
         }
         .padding(11)
@@ -1951,6 +2001,60 @@ private struct LANQuickNotesCard: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(palette.line.opacity(0.6))
         )
+    }
+
+    private func fullNoteSheet(_ note: LANNote) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(L10n.t("View note"))
+                    .font(.headline)
+                Spacer()
+                Button(L10n.t("Close")) { fullNote = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+            ScrollView {
+                Text(NoteLinkPresentation.attributedText(note.text))
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .environment(\.openURL, OpenURLAction { url in
+                        handleOpenLink(url)
+                    })
+            }
+            Divider()
+            HStack {
+                Text("\(note.authorName) · \(relativeTimeString(for: note.createdAtMs, now: Date()))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button(copiedNoteID == note.id ? L10n.t("Copied") : L10n.t("Copy")) {
+                    copyNote(note)
+                }
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 520, idealWidth: 640, maxWidth: 760,
+               minHeight: 360, idealHeight: 520, maxHeight: 620)
+        .onExitCommand { fullNote = nil }
+    }
+
+    private func handleOpenLink(_ url: URL) -> OpenURLAction.Result {
+        guard let safe = NoteLinkPresentation.safeURL(url) else { return .discarded }
+        let alert = NSAlert()
+        alert.messageText = L10n.t("Open")
+        alert.informativeText = L10n.f(
+            "Open this link in your default browser?\n\n%@",
+            safe.absoluteString
+        )
+        alert.addButton(withTitle: L10n.t("Open"))
+        alert.addButton(withTitle: L10n.t("Cancel"))
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(safe)
+        }
+        return .handled
     }
 
     private func postNote() {

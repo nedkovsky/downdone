@@ -305,6 +305,8 @@ export const zhHant: TranslationDict = {
   copy: '複製',
   deleteNote: '刪除備忘',
   justNow: '剛剛',
+  viewNote: '檢視便箋',
+  openNoteLinkPrompt: '在預設瀏覽器中開啟此連結？\n\n{url}',
   showMore: '展開',
   showLess: '收起',
   // Component manifest updates

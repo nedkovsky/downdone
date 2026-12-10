@@ -303,6 +303,8 @@ export const en = {
   copy: 'Copy',
   deleteNote: 'Delete note',
   justNow: 'Just now',
+  viewNote: 'View note',
+  openNoteLinkPrompt: 'Open this link in your default browser?\n\n{url}',
   showMore: 'Show more',
   showLess: 'Show less',
   // Component manifest updates

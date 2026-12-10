@@ -305,6 +305,8 @@ export const uk: TranslationDict = {
   copy: 'Копіювати',
   deleteNote: 'Видалити нотатку',
   justNow: 'Щойно',
+  viewNote: 'Переглянути нотатку',
+  openNoteLinkPrompt: 'Відкрити це посилання в браузері за замовчуванням?\n\n{url}',
   showMore: 'Показати більше',
   showLess: 'Згорнути',
   // Component manifest updates

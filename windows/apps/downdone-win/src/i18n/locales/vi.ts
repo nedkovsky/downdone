@@ -305,6 +305,8 @@ export const vi: TranslationDict = {
   copy: 'Sao chép',
   deleteNote: 'Xóa ghi chú',
   justNow: 'Vừa xong',
+  viewNote: 'Xem ghi chú',
+  openNoteLinkPrompt: 'Mở liên kết này trong trình duyệt mặc định?\n\n{url}',
   showMore: 'Xem thêm',
   showLess: 'Thu gọn',
   // Component manifest updates

@@ -45,7 +45,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -863,8 +863,10 @@ pub fn clear_attention_downloads(state: Shared<'_>) {
 pub fn lan_get_state(state: Shared<'_>) -> downdone_core::lan::manager::LanSnapshot {
     state.lan_manager.snapshot()
 }
+// Async on purpose: note persistence spawns LAN sync tasks and therefore needs
+// a Tokio runtime context; sync commands may run outside the reactor.
 #[tauri::command]
-pub fn lan_add_note(
+pub async fn lan_add_note(
     state: Shared<'_>,
     text: String,
 ) -> Result<downdone_core::lan::notes::LanNote, CommandError> {
@@ -873,9 +875,13 @@ pub fn lan_add_note(
         .add_note(&text)
         .map_err(|e| err("lan", e))
 }
+// Same runtime requirement as lan_add_note: deletion also broadcasts notes.
 #[tauri::command]
-pub fn lan_delete_note(state: Shared<'_>, note_id: String) -> bool {
-    state.lan_manager.delete_note(&note_id)
+pub async fn lan_delete_note(
+    state: Shared<'_>,
+    note_id: String,
+) -> Result<bool, CommandError> {
+    Ok(state.lan_manager.delete_note(&note_id))
 }
 #[tauri::command]
 pub async fn lan_set_receiving(state: Shared<'_>, enabled: bool) -> Result<(), CommandError> {
@@ -898,9 +904,11 @@ pub async fn lan_set_browsing(
     enabled: bool,
     sharing: Option<bool>,
 ) -> Result<(), CommandError> {
-    if !sharing.unwrap_or(enabled) {
+    let sharing = sharing.unwrap_or(enabled);
+    if !sharing {
         state.mobile_transfer.stop_pairing();
     }
+    state.lan_manager.set_zip_preparation_allowed(sharing);
     state
         .lan_manager
         .set_browsing_enabled(enabled)
@@ -1023,15 +1031,47 @@ pub async fn lan_send_zip(
     paths: Vec<String>,
 ) -> Result<Uuid, CommandError> {
     let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
-    let archive = tokio::task::spawn_blocking(move || crate::lan_zip::create(&paths))
-        .await
-        .map_err(|e| err("zip", e))?
-        .map_err(|e| err("zip", e))?;
-    state
+    let preparation = state
         .lan_manager
-        .send_paths(&peer_id, vec![archive])
-        .await
-        .map_err(|e| err("lan", e))
+        .begin_outgoing_preparation(&peer_id)
+        .map_err(|e| err("lan", e))?;
+    let id = preparation.id();
+    tokio::task::spawn_blocking(move || {
+        let mut last_progress = None;
+        let result = crate::lan_zip::create_owned(
+            &paths,
+            || preparation.is_cancelled(),
+            |bytes, total, file| {
+                let now = Instant::now();
+                let publish = last_progress
+                    .is_none_or(|last: Instant| {
+                        now.duration_since(last) >= Duration::from_millis(100)
+                    })
+                    || bytes == 0
+                    || bytes >= total;
+                if publish {
+                    preparation.report(bytes, total, file);
+                    last_progress = Some(now);
+                }
+            },
+            crate::lan_zip::available_bytes,
+        );
+        match result {
+            Ok(crate::lan_zip::PreparedZip { path, directory }) => {
+                let _ = preparation.handoff(path, directory);
+            }
+            Err(error) => {
+                let cancelled = preparation.is_cancelled()
+                    || error.kind() == std::io::ErrorKind::Interrupted;
+                if cancelled {
+                    preparation.cancel();
+                } else {
+                    preparation.fail(&error.to_string());
+                }
+            }
+        }
+    });
+    Ok(id)
 }
 
 #[tauri::command]
@@ -2872,6 +2912,7 @@ pub async fn quit_app(app: AppHandle, state: Shared<'_>) -> Result<(), CommandEr
         )
         .await;
     }
+    state.lan_manager.shutdown_and_wait().await;
     state.shutdown();
     app.exit(0);
     Ok(())

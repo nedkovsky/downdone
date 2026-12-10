@@ -305,6 +305,8 @@ export const de: TranslationDict = {
   copy: 'Kopieren',
   deleteNote: 'Notiz löschen',
   justNow: 'Gerade eben',
+  viewNote: 'Notiz anzeigen',
+  openNoteLinkPrompt: 'Diesen Link im Standardbrowser öffnen?\n\n{url}',
   showMore: 'Mehr anzeigen',
   showLess: 'Weniger anzeigen',
   // Component manifest updates

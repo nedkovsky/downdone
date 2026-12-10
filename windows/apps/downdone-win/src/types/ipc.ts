@@ -228,6 +228,7 @@ export interface LanTransferInfo {
   currentFile: string;
   error: string | null;
   canResume: boolean;
+  phase?: string;
 }
 
 export interface LanReceivedInfo {

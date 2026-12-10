@@ -12,11 +12,14 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -93,6 +96,9 @@ pub struct LanTransferInfo {
     pub current_file: String,
     pub error: Option<String>,
     pub can_resume: bool,
+    /// Optional preparation phase, currently `"zip"` while an archive is built.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -181,6 +187,110 @@ struct OutgoingResumeRecord {
     address: SocketAddr,
     state: transfer::SendResumeState,
 }
+struct PreparationDone {
+    finished: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+impl PreparationDone {
+    fn new() -> Self {
+        Self {
+            finished: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+    fn signal(&self) {
+        self.finished.store(true, AtomicOrdering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    async fn wait(&self) {
+        if self.finished.load(AtomicOrdering::SeqCst) {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.finished.load(AtomicOrdering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+#[derive(Clone)]
+struct PreparationRecord {
+    cancel: Arc<AtomicBool>,
+    done: Arc<PreparationDone>,
+}
+/// Handle for a transfer row that is still collecting its outgoing artifact.
+pub struct LanPreparation {
+    manager: LanShareManager,
+    id: Uuid,
+    cancel: Arc<AtomicBool>,
+    done: Arc<PreparationDone>,
+}
+impl LanPreparation {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(AtomicOrdering::SeqCst)
+    }
+    pub fn report(&self, bytes_transferred: u64, total_bytes: u64, current_file: &str) {
+        self.manager.update(|s| {
+            if !s.preparations.contains_key(&self.id) {
+                return;
+            }
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == self.id) {
+                t.status = "preparing".into();
+                t.bytes_transferred = bytes_transferred;
+                t.total_bytes = total_bytes;
+                t.current_file = current_file.to_owned();
+            }
+        });
+    }
+    /// Marks the row cancelled after the worker has closed and removed its artifact.
+    pub fn cancel(self) {
+        self.manager.abort_preparation(self.id, None);
+    }
+    /// Marks the row failed after the worker has closed and removed its artifact.
+    pub fn fail(self, message: &str) {
+        self.manager
+            .abort_preparation(self.id, Some(message.to_owned()));
+    }
+    /// Atomically hands a finished artifact to the normal LAN send path.
+    pub fn handoff(self, archive: PathBuf, owned: tempfile::TempDir) -> Result<(), String> {
+        match self.manager.handoff_preparation(self.id, archive, owned) {
+            Ok(()) => Ok(()),
+            Err(PreparationHandoff::Cancelled) => {
+                self.manager.abort_preparation(self.id, None);
+                Err("ZIP preparation cancelled".into())
+            }
+            Err(PreparationHandoff::Failed(error)) => {
+                self.manager.abort_preparation(self.id, Some(error.clone()));
+                Err(error)
+            }
+        }
+    }
+}
+impl Drop for LanPreparation {
+    fn drop(&mut self) {
+        // A panic in the worker must not leave a permanently preparing row.
+        let unfinished = self
+            .manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .preparations
+            .contains_key(&self.id);
+        if unfinished {
+            self.manager
+                .abort_preparation(self.id, Some("ZIP preparation failed".into()));
+        }
+        self.done.signal();
+    }
+}
+enum PreparationHandoff {
+    Cancelled,
+    Failed(String),
+}
 /// Receiver-side state kept while a transfer waits for Continue. The sender's
 /// listening endpoint is resolved from live discovery when the transfer is
 /// resumed, never from the ephemeral port of the interrupted connection.
@@ -215,6 +325,12 @@ struct State {
     outgoing_resumes: HashMap<String, OutgoingResumeRecord>,
     incoming_resumes: HashMap<String, IncomingResumeRecord>,
     resume_operation_rows: HashMap<Uuid, Uuid>,
+    resume_gates: HashSet<Uuid>,
+    cancel_requested: HashSet<Uuid>,
+    preparations: HashMap<Uuid, PreparationRecord>,
+    owned_dirs: HashMap<Uuid, Vec<tempfile::TempDir>>,
+    send_done: HashMap<Uuid, Arc<PreparationDone>>,
+    zip_preparation_allowed: bool,
     approvals: HashMap<Uuid, oneshot::Sender<Option<PathBuf>>>,
     confirms: HashMap<Uuid, (String, oneshot::Sender<bool>)>,
     cancels: HashMap<Uuid, oneshot::Sender<()>>,
@@ -341,6 +457,12 @@ impl LanShareManager {
                     outgoing_resumes: HashMap::new(),
                     incoming_resumes: HashMap::new(),
                     resume_operation_rows: HashMap::new(),
+                    resume_gates: HashSet::new(),
+                    cancel_requested: HashSet::new(),
+                    preparations: HashMap::new(),
+                    owned_dirs: HashMap::new(),
+                    send_done: HashMap::new(),
+                    zip_preparation_allowed: false,
                     approvals: HashMap::new(),
                     confirms: HashMap::new(),
                     cancels: HashMap::new(),
@@ -866,6 +988,7 @@ impl LanShareManager {
                             current_file: String::new(),
                             error: None,
                             can_resume: false,
+                            phase: None,
                         });
                         true
                     });
@@ -911,29 +1034,189 @@ impl LanShareManager {
                 // A resume connection is synthetic; the real row is the
                 // interrupted transfer recorded by the resolver.
                 Ok(transfer::IncomingResult::File(path)) => {
-                    let row = manager.release_connection(id);
+                    let (row, done) = manager.release_connection(id);
                     manager.finish(row, Ok(Some(path)));
+                    manager.finish_connection_task(row, done);
                 }
                 Ok(transfer::IncomingResult::Sent) => {
-                    let row = manager.release_connection(id);
+                    let (row, done) = manager.release_connection(id);
                     manager.finish(row, Ok(None));
+                    manager.finish_connection_task(row, done);
                 }
                 Ok(transfer::IncomingResult::Interrupted(state)) => {
-                    let row = manager.release_connection(id);
+                    let (row, done) = manager.release_connection(id);
                     manager.mark_interrupted_incoming(row, state);
+                    manager.finish_connection_task(row, done);
                 }
                 Err(error) => {
-                    let row = manager.release_connection(id);
+                    let (row, done) = manager.release_connection(id);
                     manager.fail_connection(row, error);
+                    manager.finish_connection_task(row, done);
                 }
             }
         });
     }
+    /// Marks whether the Share workspace may start ZIP preparation. Leaving
+    /// the workspace atomically blocks late IPC starts and cancels any archive
+    /// already being built; ordinary LAN transfers are untouched.
+    pub fn set_zip_preparation_allowed(&self, allowed: bool) {
+        self.update(|s| {
+            s.zip_preparation_allowed = allowed;
+            if !allowed {
+                for record in s.preparations.values() {
+                    record.cancel.store(true, AtomicOrdering::SeqCst);
+                }
+            }
+        });
+    }
+
+    /// Reserves a visible outgoing row while an external worker builds the
+    /// artifact that will be sent. Only one ZIP preparation may run at a time.
+    pub fn begin_outgoing_preparation(&self, peer_id: &str) -> Result<LanPreparation, String> {
+        let id = Uuid::new_v4();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(PreparationDone::new());
+        self.update(|s| {
+            if s.stopped {
+                return Err("manager is shut down".to_owned());
+            }
+            if !s.zip_preparation_allowed {
+                return Err("Share workspace is not active".to_owned());
+            }
+            if !s.preparations.is_empty() {
+                return Err("another ZIP preparation is already running".to_owned());
+            }
+            if !s.outgoing.is_empty() {
+                return Err("outgoing transfer limit reached".to_owned());
+            }
+            let peer = s
+                .snapshot
+                .peers
+                .iter()
+                .find(|peer| same_identity(&peer.id, peer_id))
+                .cloned()
+                .ok_or_else(|| "peer not found".to_owned())?;
+            s.snapshot.transfers.push(LanTransferInfo {
+                id,
+                peer_id: peer.id,
+                direction: "outgoing".into(),
+                status: "preparing".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                error: None,
+                can_resume: false,
+                phase: Some("zip".into()),
+            });
+            s.preparations.insert(
+                id,
+                PreparationRecord {
+                    cancel: Arc::clone(&cancel),
+                    done: Arc::clone(&done),
+                },
+            );
+            Ok(())
+        })?;
+        Ok(LanPreparation {
+            manager: self.clone(),
+            id,
+            cancel,
+            done,
+        })
+    }
+
+    /// Signals every in-flight artifact preparation. Rows stay visible until the
+    /// worker has closed its handles, removed its temporary files, and aborted.
+    pub fn cancel_preparations(&self) -> usize {
+        self.update(|s| {
+            let mut cancelled = 0;
+            for record in s.preparations.values() {
+                if !record.cancel.swap(true, AtomicOrdering::SeqCst) {
+                    cancelled += 1;
+                }
+            }
+            cancelled
+        })
+    }
+
+    fn abort_preparation(&self, id: Uuid, error: Option<String>) {
+        self.update(|s| {
+            s.preparations.remove(&id);
+            s.owned_dirs.remove(&id);
+            s.outgoing.remove(&id);
+            s.cancels.remove(&id);
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                t.status = if error.is_some() {
+                    "failed".into()
+                } else {
+                    "cancelled".into()
+                };
+                t.error = error;
+                t.current_file.clear();
+                t.can_resume = false;
+                t.phase = None;
+            }
+        });
+    }
+
+    fn handoff_preparation(
+        &self,
+        id: Uuid,
+        archive: PathBuf,
+        owned: tempfile::TempDir,
+    ) -> Result<(), PreparationHandoff> {
+        let (cancel, cancelled) = oneshot::channel();
+        let send_done = Arc::new(PreparationDone::new());
+        let task_done = Arc::clone(&send_done);
+        let peer = self.update(|s| -> Result<LanPeerInfo, PreparationHandoff> {
+            let Some(record) = s.preparations.get(&id).cloned() else {
+                return Err(PreparationHandoff::Failed(
+                    "ZIP preparation is no longer available".into(),
+                ));
+            };
+            if s.stopped || record.cancel.load(AtomicOrdering::SeqCst) {
+                return Err(PreparationHandoff::Cancelled);
+            }
+            let peer_id = s
+                .snapshot
+                .transfers
+                .iter()
+                .find(|transfer| transfer.id == id)
+                .map(|transfer| transfer.peer_id.clone())
+                .ok_or_else(|| {
+                    PreparationHandoff::Failed("transfer row is no longer available".into())
+                })?;
+            let peer = s
+                .snapshot
+                .peers
+                .iter()
+                .find(|peer| same_identity(&peer.id, &peer_id))
+                .cloned()
+                .ok_or_else(|| PreparationHandoff::Failed("peer not found".into()))?;
+            s.preparations.remove(&id);
+            s.owned_dirs.entry(id).or_default().push(owned);
+            s.outgoing.insert(id, peer.id.clone());
+            s.cancels.insert(id, cancel);
+            s.send_done.insert(id, task_done);
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                t.status = "connecting".into();
+                t.error = None;
+                t.current_file.clear();
+                t.phase = None;
+            }
+            Ok(peer)
+        })?;
+        self.spawn_outgoing_send(id, peer, vec![archive], cancelled, Some(send_done));
+        Ok(())
+    }
+
     pub async fn send_paths(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<Uuid, String> {
         let id = Uuid::new_v4();
         let (cancel, cancelled) = oneshot::channel();
         let peer = self.update(|s| {
             if s.stopped
+                || !s.preparations.is_empty()
                 || !s.outgoing.is_empty()
                 || s.outgoing.values().any(|p| same_identity(p, peer_id))
             {
@@ -959,10 +1242,34 @@ impl LanShareManager {
                 current_file: String::new(),
                 error: None,
                 can_resume: false,
+                phase: None,
             });
             Ok(peer)
         })?;
+        self.spawn_outgoing_send(id, peer, paths, cancelled, None);
+        Ok(id)
+    }
+
+    fn spawn_outgoing_send(
+        &self,
+        id: Uuid,
+        peer: LanPeerInfo,
+        paths: Vec<PathBuf>,
+        cancelled: oneshot::Receiver<()>,
+        done: Option<Arc<PreparationDone>>,
+    ) {
+        let task_done = match done {
+            Some(done) => done,
+            None => {
+                let done = Arc::new(PreparationDone::new());
+                self.update(|s| {
+                    s.send_done.insert(id, Arc::clone(&done));
+                });
+                done
+            }
+        };
         let manager = self.clone();
+        let cleanup_done = Arc::clone(&task_done);
         tokio::spawn(async move {
             let transfer_id = id.to_string();
             let identity_id = manager.inner.identity.id.clone();
@@ -1029,7 +1336,11 @@ impl LanShareManager {
                 peer_supports_resume |= sent?;
                 Ok::<(), std::io::Error>(())
             };
-            let result = tokio::select! { r = work => r, _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
+            let result = tokio::select! {
+                biased;
+                _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")),
+                r = work => r
+            };
             match result {
                 Ok(()) => manager.finish(id, Ok(None)),
                 Err(error) => match (
@@ -1049,8 +1360,8 @@ impl LanShareManager {
                     _ => manager.finish(id, Err(error)),
                 },
             }
+            manager.complete_transfer_task(id, &cleanup_done);
         });
-        Ok(id)
     }
 
     fn mark_interrupted_outgoing(
@@ -1105,12 +1416,19 @@ impl LanShareManager {
     }
 
     /// Clears per-connection bookkeeping and returns the transfer row it served.
-    fn release_connection(&self, id: Uuid) -> Uuid {
+    fn release_connection(&self, id: Uuid) -> (Uuid, Option<Arc<PreparationDone>>) {
         self.update(|s| {
             s.incoming_ips.remove(&id);
             s.cancels.remove(&id);
-            s.resume_operation_rows.remove(&id).unwrap_or(id)
+            let row = s.resume_operation_rows.remove(&id).unwrap_or(id);
+            (row, s.send_done.get(&row).cloned())
         })
+    }
+
+    fn finish_connection_task(&self, row: Uuid, done: Option<Arc<PreparationDone>>) {
+        if let Some(done) = done {
+            self.complete_transfer_task(row, &done);
+        }
     }
 
     fn mark_interrupted_incoming(&self, row_id: Uuid, state: Box<transfer::ReceiveResumeState>) {
@@ -1144,6 +1462,7 @@ impl LanShareManager {
                     current_file: String::new(),
                     error: Some("connection lost".into()),
                     can_resume: true,
+                    phase: None,
                 });
             }
         });
@@ -1156,6 +1475,7 @@ impl LanShareManager {
         request: wire::ResumeRequest,
     ) -> Option<transfer::ResumeMatch> {
         let manager = self.clone();
+        let done = Arc::new(PreparationDone::new());
         let found = self.update(|s| -> Option<(Uuid, transfer::ResumeRole)> {
             if request.direction == "sender" {
                 let record = s.incoming_resumes.get(&request.transfer_id).cloned()?;
@@ -1165,10 +1485,15 @@ impl LanShareManager {
                     return None;
                 }
                 let row_id = record.row_id;
-                if s.resume_operation_rows.values().any(|r| *r == row_id) {
+                if s.resume_gates.contains(&row_id)
+                    || s.send_done.contains_key(&row_id)
+                    || s.resume_operation_rows.values().any(|r| *r == row_id)
+                {
                     return None;
                 }
+                s.resume_gates.insert(row_id);
                 s.resume_operation_rows.insert(id, row_id);
+                s.send_done.insert(row_id, Arc::clone(&done));
                 s.incoming_names
                     .insert(row_id, record.state.sender_name.clone());
                 if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
@@ -1185,10 +1510,15 @@ impl LanShareManager {
                     return None;
                 }
                 let row_id = record.row_id;
-                if s.resume_operation_rows.values().any(|r| *r == row_id) {
+                if s.resume_gates.contains(&row_id)
+                    || s.send_done.contains_key(&row_id)
+                    || s.resume_operation_rows.values().any(|r| *r == row_id)
+                {
                     return None;
                 }
+                s.resume_gates.insert(row_id);
                 s.resume_operation_rows.insert(id, row_id);
+                s.send_done.insert(row_id, Arc::clone(&done));
                 if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
                     t.status = "waitingForReceiver".into();
                     t.error = None;
@@ -1210,11 +1540,17 @@ impl LanShareManager {
     /// Continues an interrupted transfer from the side that still has state.
     pub fn resume_transfer(&self, row_id: Uuid) -> Result<(), String> {
         let (cancel, cancelled) = oneshot::channel();
+        let done = Arc::new(PreparationDone::new());
+        let task_done = Arc::clone(&done);
+        let cleanup_done = Arc::clone(&task_done);
         let plan = self.update(|s| -> Result<ResumePlan, String> {
             if s.stopped {
                 return Err("local sharing is stopped".into());
             }
-            if s.cancels.contains_key(&row_id) {
+            if s.cancels.contains_key(&row_id)
+                || s.resume_gates.contains(&row_id)
+                || s.send_done.contains_key(&row_id)
+            {
                 return Err("transfer already running".into());
             }
             if let Some(key) = s
@@ -1226,6 +1562,8 @@ impl LanShareManager {
                 let record = s.outgoing_resumes.get(&key).ok_or("nothing to resume")?;
                 let plan = ResumePlan::Send(record.address, Box::new(record.state.clone()));
                 s.cancels.insert(row_id, cancel);
+                s.send_done.insert(row_id, Arc::clone(&done));
+                s.resume_gates.insert(row_id);
                 if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
                     t.status = "connecting".into();
                     t.error = None;
@@ -1254,6 +1592,8 @@ impl LanShareManager {
                     .ok_or_else(|| "sender is not discoverable".to_owned())?;
                 let plan = ResumePlan::Receive(address, state);
                 s.cancels.insert(row_id, cancel);
+                s.send_done.insert(row_id, Arc::clone(&done));
+                s.resume_gates.insert(row_id);
                 if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
                     t.status = "connecting".into();
                     t.error = None;
@@ -1313,6 +1653,7 @@ impl LanShareManager {
                 Ok(ResumeOutcome::Interrupted) => {}
                 Err(error) => manager.resume_failed(row_id, error),
             }
+            manager.complete_transfer_task(row_id, &cleanup_done);
         });
         Ok(())
     }
@@ -1341,26 +1682,207 @@ impl LanShareManager {
     }
 
     /// Drops retained resume state and its staging directory.
+    /// Drops retained resume state and its staging directory, unless a local or
+    /// synthetic resume reader is active. In that case the reader is cancelled
+    /// and owns cleanup through its normal terminal path.
     pub fn forget_resume(&self, row_id: Uuid) {
-        self.update(|s| {
-            s.cancels.remove(&row_id);
-            s.outgoing_resumes.retain(|_, r| r.row_id != row_id);
-            let key = s
+        self.cancel_or_forget(row_id, true);
+    }
+
+    fn take_row_cleanup(s: &mut State, row_id: Uuid) -> (Vec<tempfile::TempDir>, Vec<PathBuf>) {
+        s.cancels.remove(&row_id);
+        s.resume_gates.remove(&row_id);
+        s.cancel_requested.remove(&row_id);
+        s.resume_operation_rows
+            .retain(|_, mapped| *mapped != row_id);
+        s.outgoing_resumes
+            .retain(|_, record| record.row_id != row_id);
+        let dirs = s.owned_dirs.remove(&row_id).unwrap_or_default();
+        let mut staging = Vec::new();
+        if let Some(key) = s
+            .incoming_resumes
+            .iter()
+            .find(|(_, record)| record.row_id == row_id)
+            .map(|(key, _)| key.clone())
+        {
+            if let Some(record) = s.incoming_resumes.remove(&key) {
+                staging.push(record.state.paths.0);
+            }
+        }
+        if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+            t.status = "cancelled".into();
+            t.error = None;
+            t.can_resume = false;
+            t.phase = None;
+        }
+        (dirs, staging)
+    }
+
+    /// Commits the terminal outcome of a send/resume task. A pending Cancel or
+    /// Forget is applied before the row gate is released; otherwise the row is
+    /// simply exposed for a later resume.
+    fn complete_transfer_task(&self, row_id: Uuid, done: &Arc<PreparationDone>) {
+        self.complete_transfer_task_with(row_id, done, || {});
+    }
+
+    fn complete_transfer_task_with(
+        &self,
+        row_id: Uuid,
+        done: &Arc<PreparationDone>,
+        between: impl FnOnce(),
+    ) {
+        enum Phase {
+            Released,
+            Cleanup {
+                dirs: Vec<tempfile::TempDir>,
+                staging: Vec<PathBuf>,
+            },
+        }
+        let phase = self.update(|s| {
+            let owns_row = s
+                .send_done
+                .get(&row_id)
+                .is_some_and(|current| Arc::ptr_eq(current, done));
+            if !owns_row {
+                return Phase::Released;
+            }
+            let interrupted = s
+                .snapshot
+                .transfers
+                .iter()
+                .any(|transfer| transfer.id == row_id && transfer.status == "interrupted");
+            let cleanup = interrupted && s.cancel_requested.remove(&row_id);
+            if !cleanup {
+                s.cancel_requested.remove(&row_id);
+                s.send_done.remove(&row_id);
+                s.resume_gates.remove(&row_id);
+                return Phase::Released;
+            }
+            let dirs = s.owned_dirs.remove(&row_id).unwrap_or_default();
+            let mut staging = Vec::new();
+            if let Some(key) = s
                 .incoming_resumes
                 .iter()
-                .find(|(_, r)| r.row_id == row_id)
-                .map(|(key, _)| key.clone());
-            if let Some(key) = key {
+                .find(|(_, record)| record.row_id == row_id)
+                .map(|(key, _)| key.clone())
+            {
                 if let Some(record) = s.incoming_resumes.remove(&key) {
-                    let _ = std::fs::remove_dir_all(&record.state.paths.0);
+                    staging.push(record.state.paths.0);
                 }
             }
-            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
-                t.status = "cancelled".into();
-                t.error = None;
-                t.can_resume = false;
-            }
+            s.cancels.remove(&row_id);
+            s.resume_operation_rows
+                .retain(|_, mapped| *mapped != row_id);
+            s.outgoing_resumes
+                .retain(|_, record| record.row_id != row_id);
+            Phase::Cleanup { dirs, staging }
         });
+        between();
+        match phase {
+            Phase::Released => {}
+            Phase::Cleanup { dirs, staging } => {
+                drop(dirs);
+                for path in staging {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+                self.update(|s| {
+                    if s.send_done
+                        .get(&row_id)
+                        .is_some_and(|current| Arc::ptr_eq(current, done))
+                    {
+                        s.send_done.remove(&row_id);
+                        s.resume_gates.remove(&row_id);
+                    }
+                    s.cancel_requested.remove(&row_id);
+                    if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+                        t.status = "cancelled".into();
+                        t.error = None;
+                        t.can_resume = false;
+                        t.phase = None;
+                    }
+                });
+            }
+        }
+        done.signal();
+    }
+
+    fn cancel_or_forget(&self, row_id: Uuid, forget: bool) {
+        enum Outcome {
+            None,
+            Active(Vec<oneshot::Sender<()>>),
+            Cleanup {
+                dirs: Vec<tempfile::TempDir>,
+                staging: Vec<PathBuf>,
+            },
+        }
+        let outcome = self.update(|s| {
+            if let Some(record) = s.preparations.get(&row_id) {
+                record.cancel.store(true, AtomicOrdering::SeqCst);
+                return Outcome::None;
+            }
+            let active = s.send_done.contains_key(&row_id)
+                || s.resume_gates.contains(&row_id)
+                || s.cancels.contains_key(&row_id)
+                || s.resume_operation_rows
+                    .values()
+                    .any(|mapped| *mapped == row_id);
+            if active {
+                let terminal = s
+                    .snapshot
+                    .transfers
+                    .iter()
+                    .find(|transfer| transfer.id == row_id)
+                    .is_some_and(|transfer| {
+                        matches!(
+                            transfer.status.as_str(),
+                            "completed" | "failed" | "declined" | "cancelled"
+                        )
+                    });
+                if !terminal {
+                    s.cancel_requested.insert(row_id);
+                }
+                let mut targets = Vec::new();
+                if let Some(tx) = s.cancels.remove(&row_id) {
+                    targets.push(tx);
+                }
+                let operations: Vec<Uuid> = s
+                    .resume_operation_rows
+                    .iter()
+                    .filter(|(_, mapped)| **mapped == row_id)
+                    .map(|(operation, _)| *operation)
+                    .collect();
+                for operation in operations {
+                    if let Some(tx) = s.cancels.remove(&operation) {
+                        targets.push(tx);
+                    }
+                }
+                return Outcome::Active(targets);
+            }
+            let interrupted = s
+                .snapshot
+                .transfers
+                .iter()
+                .any(|transfer| transfer.id == row_id && transfer.status == "interrupted");
+            if !forget && !interrupted {
+                return Outcome::None;
+            }
+            let (dirs, staging) = Self::take_row_cleanup(s, row_id);
+            Outcome::Cleanup { dirs, staging }
+        });
+        match outcome {
+            Outcome::None => {}
+            Outcome::Active(targets) => {
+                for tx in targets {
+                    let _ = tx.send(());
+                }
+            }
+            Outcome::Cleanup { dirs, staging } => {
+                drop(dirs);
+                for path in staging {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+        }
     }
     fn progress(&self, id: Uuid, p: transfer::Progress) {
         self.update(|s| {
@@ -1388,7 +1910,10 @@ impl LanShareManager {
             s.confirms.remove(&id);
             s.approvals.remove(&id);
             s.resume_operation_rows.remove(&id);
+            s.resume_gates.remove(&id);
             s.outgoing_resumes.retain(|_, r| r.row_id != id);
+            s.preparations.remove(&id);
+            let owned = s.owned_dirs.remove(&id).unwrap_or_default();
             if let Some(key) = s
                 .incoming_resumes
                 .iter()
@@ -1403,6 +1928,7 @@ impl LanShareManager {
             if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
                 t.sas = None;
                 t.can_resume = false;
+                t.phase = None;
                 match result {
                     Ok(_) => t.status = "completed".into(),
                     Err(e) => {
@@ -1416,6 +1942,7 @@ impl LanShareManager {
                     }
                 }
             }
+            drop(owned);
         });
     }
     pub fn confirm_outgoing(&self, id: Uuid, code: &str) -> Result<(), String> {
@@ -1438,40 +1965,7 @@ impl LanShareManager {
         })
     }
     pub fn cancel_transfer(&self, id: Uuid) {
-        let interrupted = self.update(|s| {
-            s.snapshot
-                .transfers
-                .iter()
-                .any(|t| t.id == id && t.status == "interrupted")
-        });
-        if interrupted {
-            self.forget_resume(id);
-            return;
-        }
-        // A remote peer's resume connection carries a synthetic connection id
-        // while the UI only knows the interrupted row. Cancel every operation
-        // mapped to this row, taking each completion sender exactly once.
-        let targets = self.update(|s| {
-            let mut targets = Vec::new();
-            if let Some(tx) = s.cancels.remove(&id) {
-                targets.push(tx);
-            }
-            let operations: Vec<Uuid> = s
-                .resume_operation_rows
-                .iter()
-                .filter(|(_, row)| **row == id)
-                .map(|(operation, _)| *operation)
-                .collect();
-            for operation in operations {
-                if let Some(tx) = s.cancels.remove(&operation) {
-                    targets.push(tx);
-                }
-            }
-            targets
-        });
-        for tx in targets {
-            let _ = tx.send(());
-        }
+        self.cancel_or_forget(id, false);
     }
     pub fn dismiss_last_received(&self, id: Uuid) {
         self.update(|s| {
@@ -1605,6 +2099,7 @@ impl LanShareManager {
                 current_file: name,
                 error: None,
                 can_resume: false,
+                phase: None,
             });
             state.cancels.insert(id, cancel);
             Ok((approval, cancellation))
@@ -1666,6 +2161,7 @@ impl LanShareManager {
                 current_file: name.into(),
                 error: None,
                 can_resume: false,
+                phase: None,
             });
             state.cancels.insert(id, cancel);
             Ok(cancellation)
@@ -1679,39 +2175,69 @@ impl LanShareManager {
             s.snapshot.incoming.retain(|r| r.id != id);
         });
     }
+    /// Signals shutdown without waiting. Async callers that own cleanup must use
+    /// [`LanShareManager::shutdown_and_wait`] before process exit.
     pub fn shutdown(&self) {
-        let (listener, browser, service_name, was_browsing, note_tasks) = self.update(|s| {
-            s.stopped = true;
-            let was_browsing = s.snapshot.browsing_enabled;
-            s.snapshot.receiving_enabled = false;
-            s.snapshot.browsing_enabled = false;
-            s.snapshot.peers.clear();
-            s.snapshot.incoming.clear();
-            s.peer_names.clear();
-            s.last_synced_notes_key.clear();
-            s.listen_port = None;
-            for (_, tx) in s.approvals.drain() {
-                let _ = tx.send(None);
-            }
-            for (_, (_, tx)) in s.confirms.drain() {
-                let _ = tx.send(false);
-            }
-            for (_, tx) in s.cancels.drain() {
-                let _ = tx.send(());
-            }
-            for (_, record) in s.incoming_resumes.drain() {
-                let _ = std::fs::remove_dir_all(&record.state.paths.0);
-            }
-            s.outgoing_resumes.clear();
-            let note_tasks: Vec<_> = s.notes_sync_tasks.drain().map(|(_, h)| h).collect();
-            (
-                s.listener.take(),
-                s.browser.take(),
-                s.service_name.take(),
-                was_browsing,
-                note_tasks,
-            )
-        });
+        self.begin_shutdown();
+    }
+
+    /// Signals every task, then waits until ZIP workers and resume readers have
+    /// closed their handles. Owned temporary directories are removed only after
+    /// that wait completes.
+    pub async fn shutdown_and_wait(&self) {
+        let pending = self.begin_shutdown();
+        for done in pending {
+            done.wait().await;
+        }
+        let owned: Vec<tempfile::TempDir> =
+            self.update(|s| s.owned_dirs.drain().flat_map(|(_, dirs)| dirs).collect());
+        drop(owned);
+    }
+
+    fn begin_shutdown(&self) -> Vec<Arc<PreparationDone>> {
+        let (listener, browser, service_name, was_browsing, note_tasks, pending) =
+            self.update(|s| {
+                s.stopped = true;
+                let pending: Vec<Arc<PreparationDone>> = s
+                    .preparations
+                    .values()
+                    .map(|record| {
+                        record.cancel.store(true, AtomicOrdering::SeqCst);
+                        Arc::clone(&record.done)
+                    })
+                    .chain(s.send_done.values().cloned())
+                    .collect();
+                let was_browsing = s.snapshot.browsing_enabled;
+                s.snapshot.receiving_enabled = false;
+                s.snapshot.browsing_enabled = false;
+                s.snapshot.peers.clear();
+                s.snapshot.incoming.clear();
+                s.peer_names.clear();
+                s.last_synced_notes_key.clear();
+                s.listen_port = None;
+                for (_, tx) in s.approvals.drain() {
+                    let _ = tx.send(None);
+                }
+                for (_, (_, tx)) in s.confirms.drain() {
+                    let _ = tx.send(false);
+                }
+                for (_, tx) in s.cancels.drain() {
+                    let _ = tx.send(());
+                }
+                for (_, record) in s.incoming_resumes.drain() {
+                    let _ = std::fs::remove_dir_all(&record.state.paths.0);
+                }
+                s.outgoing_resumes.clear();
+                let note_tasks: Vec<_> = s.notes_sync_tasks.drain().map(|(_, h)| h).collect();
+                (
+                    s.listener.take(),
+                    s.browser.take(),
+                    s.service_name.take(),
+                    was_browsing,
+                    note_tasks,
+                    pending,
+                )
+            });
         for task in note_tasks {
             task.abort();
         }
@@ -1730,6 +2256,7 @@ impl LanShareManager {
             }
             let _ = daemon.shutdown();
         }
+        pending
     }
 }
 fn best_address(addresses: &std::collections::HashSet<IpAddr>, port: u16) -> Option<SocketAddr> {
@@ -1789,6 +2316,7 @@ mod tests {
             .inner
             .allow_loopback
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        manager.set_zip_preparation_allowed(true);
         manager
     }
 
@@ -2318,6 +2846,7 @@ mod tests {
                 current_file: String::new(),
                 error: Some("connection lost".into()),
                 can_resume: true,
+                phase: None,
             });
             s.incoming_resumes.insert(
                 transfer_id.clone(),
@@ -2412,6 +2941,7 @@ mod tests {
                 current_file: String::new(),
                 error: Some("connection lost".into()),
                 can_resume: true,
+                phase: None,
             });
             s.outgoing_resumes.insert(
                 transfer_id.clone(),
@@ -2473,5 +3003,1044 @@ mod tests {
         client.abort();
         let _ = client.await;
         accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn zip_preparation_is_single_owner_and_blocks_normal_send() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let preparation = manager.begin_outgoing_preparation(&peer_id).unwrap();
+        let row = preparation.id();
+        let error = manager.begin_outgoing_preparation(&peer_id).err().unwrap();
+        assert!(error.contains("already running"), "{error}");
+        let source = tempfile::tempdir().unwrap();
+        let file = source.path().join("payload.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        assert!(manager.send_paths(&peer_id, vec![file]).await.is_err());
+        manager.cancel_transfer(row);
+        assert!(preparation.is_cancelled());
+        preparation.cancel();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"),
+            "preparation cancelled",
+        )
+        .await;
+        assert!(manager.inner.state.lock().unwrap().preparations.is_empty());
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_handoff_never_starts_send_and_removes_owned_temp() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let preparation = manager.begin_outgoing_preparation(&peer_id).unwrap();
+        let row = preparation.id();
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().to_owned();
+        let archive = root.join("payload.zip");
+        std::fs::write(&archive, vec![1u8; 4096]).unwrap();
+        manager.cancel_transfer(row);
+        assert!(preparation.handoff(archive.clone(), owned).is_err());
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"),
+            "cancelled handoff row",
+        )
+        .await;
+        assert!(!root.exists());
+        let state = manager.inner.state.lock().unwrap();
+        assert!(state.owned_dirs.is_empty());
+        assert!(state.outgoing.is_empty());
+        assert!(state.cancels.is_empty());
+        drop(state);
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn failed_send_removes_owned_handoff_archive() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        drop(listener);
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let preparation = manager.begin_outgoing_preparation(&peer_id).unwrap();
+        let row = preparation.id();
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().to_owned();
+        let archive = root.join("payload.zip");
+        std::fs::write(&archive, vec![2u8; 64 * 1024]).unwrap();
+        preparation.handoff(archive, owned).unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "failed"),
+            "failed zip send",
+        )
+        .await;
+        assert!(!root.exists());
+        assert!(manager.inner.state.lock().unwrap().owned_dirs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn successful_handoff_sends_archive_then_removes_owned_temp() {
+        let sender = test_manager();
+        let receiver = test_manager();
+        let (listener, address) = lan_listener().await;
+        receiver.update(|s| s.snapshot.receiving_enabled = true);
+        let accept_task = accept_connections(receiver.clone(), listener);
+        let peer_id = receiver.inner.identity.id.clone();
+        sender.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let destination = tempfile::tempdir().unwrap();
+        let preparation = sender.begin_outgoing_preparation(&peer_id).unwrap();
+        let row = preparation.id();
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().to_owned();
+        let archive = root.join("payload.zip");
+        let contents = vec![0x7a; 128 * 1024];
+        std::fs::write(&archive, &contents).unwrap();
+        preparation.handoff(archive, owned).unwrap();
+
+        let mut request_row = None;
+        wait_for(
+            || {
+                if let Some(request) = receiver.snapshot().incoming.first() {
+                    request_row = Some(request.id);
+                    true
+                } else {
+                    false
+                }
+            },
+            "zip incoming request",
+        )
+        .await;
+        receiver
+            .accept_incoming(
+                request_row.unwrap(),
+                destination.path().to_path_buf(),
+                false,
+            )
+            .unwrap();
+        wait_for(
+            || transfer_row(&sender, row).is_some_and(|t| t.status == "completed"),
+            "zip send completion",
+        )
+        .await;
+        assert!(!root.exists());
+        assert_eq!(
+            std::fs::read(destination.path().join("payload.zip")).unwrap(),
+            contents
+        );
+        assert!(sender.inner.state.lock().unwrap().owned_dirs.is_empty());
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_zip_send_keeps_owned_archive_until_cancel() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut channel = handshake(&mut stream, Role::Receiver).await.unwrap();
+            loop {
+                match recv_message(&mut stream, &mut channel).await.unwrap() {
+                    Message::Offer(_) => break,
+                    message => panic!("unexpected pre-offer message: {message:?}"),
+                }
+            }
+            loop {
+                match recv_message(&mut stream, &mut channel).await.unwrap() {
+                    Message::Ready => break,
+                    message => panic!("unexpected pre-ready message: {message:?}"),
+                }
+            }
+            send_message(&mut stream, &mut channel, Message::AcceptResume)
+                .await
+                .unwrap();
+            let _ = recv_message(&mut stream, &mut channel).await;
+        });
+        let preparation = manager.begin_outgoing_preparation(&peer_id).unwrap();
+        let row = preparation.id();
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().to_owned();
+        let archive = root.join("payload.zip");
+        std::fs::write(&archive, vec![3u8; 512 * 1024]).unwrap();
+        preparation.handoff(archive, owned).unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "interrupted"),
+            "interrupted zip send",
+        )
+        .await;
+        assert!(root.exists());
+        assert_eq!(manager.inner.state.lock().unwrap().owned_dirs.len(), 1);
+        manager.cancel_transfer(row);
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"),
+            "cancelled resumed zip",
+        )
+        .await;
+        assert!(!root.exists());
+        assert!(manager.inner.state.lock().unwrap().owned_dirs.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_preparations_signals_worker_without_touching_normal_transfers() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let preparation = manager.begin_outgoing_preparation(&peer_id).unwrap();
+        let row = preparation.id();
+        assert_eq!(manager.cancel_preparations(), 1);
+        assert!(preparation.is_cancelled());
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().to_owned();
+        drop(owned);
+        preparation.cancel();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"),
+            "cancelled by leaving share",
+        )
+        .await;
+        assert!(!root.exists());
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_active_resume_reader_before_removing_zip() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let chunk_read = Arc::new(tokio::sync::Notify::new());
+        let chunk_signal = Arc::clone(&chunk_read);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut channel = handshake(&mut stream, Role::Receiver).await.unwrap();
+            loop {
+                match recv_message(&mut stream, &mut channel).await.unwrap() {
+                    Message::Offer(_) => break,
+                    message => panic!("unexpected pre-offer message: {message:?}"),
+                }
+            }
+            loop {
+                match recv_message(&mut stream, &mut channel).await.unwrap() {
+                    Message::Ready => break,
+                    message => panic!("unexpected pre-ready message: {message:?}"),
+                }
+            }
+            send_message(&mut stream, &mut channel, Message::AcceptResume)
+                .await
+                .unwrap();
+            let _ = recv_message(&mut stream, &mut channel).await;
+            drop(stream);
+            drop(channel);
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut channel = handshake(&mut stream, Role::Receiver).await.unwrap();
+            match recv_message(&mut stream, &mut channel).await.unwrap() {
+                Message::ResumeRequest(request) => assert_eq!(request.direction, "sender"),
+                message => panic!("unexpected resume request: {message:?}"),
+            }
+            send_message(
+                &mut stream,
+                &mut channel,
+                Message::ResumeState(wire::ResumeState {
+                    accepted: true,
+                    completed_count: 0,
+                    completed_bytes: 0,
+                    reason: None,
+                }),
+            )
+            .await
+            .unwrap();
+            // Receiving one chunk proves the sender opened the retained ZIP.
+            let _ = recv_message(&mut stream, &mut channel).await;
+            chunk_signal.notify_one();
+            std::future::pending::<()>().await;
+        });
+        let preparation = manager.begin_outgoing_preparation(&peer_id).unwrap();
+        let row = preparation.id();
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().to_owned();
+        let archive = root.join("payload.zip");
+        std::fs::write(&archive, vec![5u8; 1024 * 1024]).unwrap();
+        preparation.handoff(archive, owned).unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "interrupted"),
+            "zip interruption before resume",
+        )
+        .await;
+        assert!(root.exists());
+        manager.resume_transfer(row).unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "transferring"),
+            "resumed zip reader",
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), chunk_read.notified())
+            .await
+            .unwrap();
+        manager.shutdown_and_wait().await;
+        assert!(!root.exists());
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"));
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_preparation_cleanup() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let preparation = manager.begin_outgoing_preparation(&peer_id).unwrap();
+        let row = preparation.id();
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().to_owned();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            while !preparation.is_cancelled() {
+                std::thread::yield_now();
+            }
+            drop(owned);
+            preparation.cancel();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        manager.shutdown_and_wait().await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        worker.join().unwrap();
+        assert!(!root.exists());
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"));
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_remote_resume_reader_before_removing_zip() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let receiver_id = Uuid::new_v4().to_string();
+        let sender_id = manager.inner.identity.id.clone();
+        let transfer_id = Uuid::new_v4().to_string();
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().to_owned();
+        let archive = root.join("payload.zip");
+        std::fs::write(&archive, vec![6u8; 1024 * 1024]).unwrap();
+        let manifest = build_manifest(
+            std::slice::from_ref(&archive),
+            sender_id.clone(),
+            "Sender".into(),
+        )
+        .unwrap();
+        let manifest_hash = manifest.hash();
+        let row = Uuid::new_v4();
+        let sender_id_for_request = sender_id.clone();
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: row,
+                peer_id: receiver_id.clone(),
+                direction: "outgoing".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: manifest.offer.total_bytes,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+                phase: None,
+            });
+            s.outgoing_resumes.insert(
+                transfer_id.clone(),
+                OutgoingResumeRecord {
+                    row_id: row,
+                    address,
+                    state: SendResumeState {
+                        transfer_id: transfer_id.clone(),
+                        manifest_hash: manifest_hash.clone(),
+                        peer_id: receiver_id.clone(),
+                        sender_id: sender_id.clone(),
+                        manifest,
+                    },
+                },
+            );
+            s.owned_dirs.insert(row, vec![owned]);
+        });
+        let accept_task = accept_connections(manager.clone(), listener);
+        let chunk_read = Arc::new(tokio::sync::Notify::new());
+        let chunk_signal = Arc::clone(&chunk_read);
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut channel = handshake(&mut stream, Role::Sender).await.unwrap();
+            send_message(
+                &mut stream,
+                &mut channel,
+                Message::ResumeRequest(ResumeRequest {
+                    direction: "receiver".into(),
+                    transfer_id,
+                    manifest_hash,
+                    sender_id: sender_id_for_request,
+                    completed_count: Some(0),
+                }),
+            )
+            .await
+            .unwrap();
+            match recv_message(&mut stream, &mut channel).await.unwrap() {
+                Message::ResumeState(state) => assert!(state.accepted),
+                message => panic!("unexpected resume answer: {message:?}"),
+            }
+            let _ = recv_message(&mut stream, &mut channel).await;
+            chunk_signal.notify_one();
+            std::future::pending::<()>().await;
+        });
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "transferring"),
+            "remote resumed zip reader",
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), chunk_read.notified())
+            .await
+            .unwrap();
+        manager.shutdown_and_wait().await;
+        assert!(!root.exists());
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"));
+        client.abort();
+        let _ = client.await;
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn leaving_share_rejects_late_zip_and_keeps_active_lan_send() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = handshake(&mut stream, Role::Receiver).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let source = tempfile::tempdir().unwrap();
+        let file = source.path().join("payload.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let row = manager.send_paths(&peer_id, vec![file]).await.unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "waitingForReceiver"),
+            "active LAN send",
+        )
+        .await;
+
+        manager.set_zip_preparation_allowed(false);
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "waitingForReceiver"));
+        assert!(manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .outgoing
+            .contains_key(&row));
+        manager.cancel_transfer(row);
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"),
+            "normal LAN cancel",
+        )
+        .await;
+
+        manager.set_zip_preparation_allowed(true);
+        let preparation = manager.begin_outgoing_preparation(&peer_id).unwrap();
+        let late_row = preparation.id();
+        manager.set_zip_preparation_allowed(false);
+        assert!(preparation.is_cancelled());
+        preparation.cancel();
+        wait_for(
+            || transfer_row(&manager, late_row).is_some_and(|t| t.status == "cancelled"),
+            "existing preparation cancelled on leave",
+        )
+        .await;
+        let error = manager.begin_outgoing_preparation(&peer_id).err().unwrap();
+        assert!(error.contains("workspace"), "{error}");
+        assert!(manager.inner.state.lock().unwrap().preparations.is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn cancel_and_forget_never_drop_owned_zip_while_resume_reader_is_active() {
+        let manager = test_manager();
+        let sender_id = Uuid::new_v4().to_string();
+        let transfer_id = Uuid::new_v4().to_string();
+        let destination = tempfile::tempdir().unwrap();
+        let remote_state = receive_resume_fixture(destination.path(), &sender_id, &transfer_id);
+        let manifest_hash = remote_state.manifest_hash.clone();
+        let staging_root = remote_state.paths.0.clone();
+        let row = Uuid::new_v4();
+        let owned = tempfile::tempdir().unwrap();
+        let owned_root = owned.path().to_owned();
+        let archive = owned_root.join("payload.zip");
+        std::fs::write(&archive, vec![4u8; 32 * 1024]).unwrap();
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: row,
+                peer_id: sender_id.clone(),
+                direction: "incoming".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+                phase: None,
+            });
+            s.incoming_resumes.insert(
+                transfer_id.clone(),
+                IncomingResumeRecord {
+                    row_id: row,
+                    state: remote_state,
+                },
+            );
+            s.owned_dirs.insert(row, vec![owned]);
+        });
+        let synthetic = Uuid::new_v4();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        manager.update(|s| {
+            s.cancels.insert(synthetic, cancel_tx);
+        });
+        let request = ResumeRequest {
+            direction: "sender".into(),
+            transfer_id,
+            manifest_hash,
+            sender_id: sender_id.clone(),
+            completed_count: None,
+        };
+        assert!(manager.resolve_resume(synthetic, request).is_some());
+        manager.cancel_transfer(row);
+        assert!(cancel_rx.await.is_ok());
+        manager.cancel_transfer(row);
+        manager.forget_resume(row);
+        assert!(owned_root.exists());
+        assert!(staging_root.exists());
+        assert!(manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .resume_gates
+            .contains(&row));
+
+        let (released_row, done) = manager.release_connection(synthetic);
+        assert!(manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .resume_gates
+            .contains(&row));
+        assert_eq!(
+            manager.resume_transfer(row).unwrap_err(),
+            "transfer already running"
+        );
+        manager.finish_connection_task(released_row, done);
+        manager.forget_resume(row);
+        assert!(!owned_root.exists());
+        assert!(!staging_root.exists());
+        assert!(!manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .resume_gates
+            .contains(&row));
+    }
+
+    #[tokio::test]
+    async fn deferred_cancel_after_interrupted_outcome_is_applied_before_gate_release() {
+        let manager = test_manager();
+        let sender_id = Uuid::new_v4().to_string();
+        let transfer_id = Uuid::new_v4().to_string();
+        let destination = tempfile::tempdir().unwrap();
+        let remote_state = receive_resume_fixture(destination.path(), &sender_id, &transfer_id);
+        let mark_state = remote_state.clone();
+        let manifest_hash = remote_state.manifest_hash.clone();
+        let staging_root = remote_state.paths.0.clone();
+        let row = Uuid::new_v4();
+        let owned = tempfile::tempdir().unwrap();
+        let owned_root = owned.path().to_owned();
+        std::fs::write(owned_root.join("payload.zip"), vec![4u8; 32 * 1024]).unwrap();
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: row,
+                peer_id: sender_id.clone(),
+                direction: "incoming".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+                phase: None,
+            });
+            s.incoming_resumes.insert(
+                transfer_id.clone(),
+                IncomingResumeRecord {
+                    row_id: row,
+                    state: remote_state,
+                },
+            );
+            s.owned_dirs.insert(row, vec![owned]);
+        });
+        let synthetic = Uuid::new_v4();
+        let request = ResumeRequest {
+            direction: "sender".into(),
+            transfer_id,
+            manifest_hash,
+            sender_id,
+            completed_count: None,
+        };
+        assert!(manager.resolve_resume(synthetic, request).is_some());
+        let (released_row, done) = manager.release_connection(synthetic);
+        manager.mark_interrupted_incoming(released_row, mark_state);
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "interrupted"));
+        manager.cancel_transfer(row);
+        manager.forget_resume(row);
+        assert!(owned_root.exists());
+        assert!(staging_root.exists());
+        assert!(manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .resume_gates
+            .contains(&row));
+        manager.finish_connection_task(released_row, done);
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"));
+        assert!(!owned_root.exists());
+        assert!(!staging_root.exists());
+        assert!(!manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .resume_gates
+            .contains(&row));
+    }
+
+    #[tokio::test]
+    async fn initial_send_done_blocks_resume_until_stale_completion_releases_it() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let source = tempfile::tempdir().unwrap();
+        let file = source.path().join("payload.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let manifest = build_manifest(
+            std::slice::from_ref(&file),
+            manager.inner.identity.id.clone(),
+            "Sender".into(),
+        )
+        .unwrap();
+        let manifest_hash = manifest.hash();
+        let transfer_id = Uuid::new_v4().to_string();
+        let row = Uuid::new_v4();
+        let old_done = Arc::new(PreparationDone::new());
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: row,
+                peer_id: peer_id.clone(),
+                direction: "outgoing".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: manifest.offer.total_bytes,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+                phase: None,
+            });
+            s.outgoing_resumes.insert(
+                transfer_id.clone(),
+                OutgoingResumeRecord {
+                    row_id: row,
+                    address,
+                    state: SendResumeState {
+                        transfer_id: transfer_id.clone(),
+                        manifest_hash: manifest_hash.clone(),
+                        peer_id: peer_id.clone(),
+                        sender_id: manager.inner.identity.id.clone(),
+                        manifest,
+                    },
+                },
+            );
+            s.send_done.insert(row, Arc::clone(&old_done));
+        });
+        assert_eq!(
+            manager.resume_transfer(row).unwrap_err(),
+            "transfer already running"
+        );
+        assert!(manager
+            .resolve_resume(
+                Uuid::new_v4(),
+                ResumeRequest {
+                    direction: "receiver".into(),
+                    transfer_id,
+                    manifest_hash,
+                    sender_id: manager.inner.identity.id.clone(),
+                    completed_count: Some(0),
+                },
+            )
+            .is_none());
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = handshake(&mut stream, Role::Receiver).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        manager.complete_transfer_task(row, &old_done);
+        assert!(!manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .send_done
+            .contains_key(&row));
+        manager.resume_transfer(row).unwrap();
+        assert!(manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .resume_gates
+            .contains(&row));
+        manager.complete_transfer_task(row, &old_done);
+        assert!(manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .resume_gates
+            .contains(&row));
+        manager.cancel_transfer(row);
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"),
+            "cancelled after stale completion",
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn cancel_during_no_cleanup_completion_is_cleaned_by_the_late_request() {
+        let manager = test_manager();
+        let sender_id = Uuid::new_v4().to_string();
+        let transfer_id = Uuid::new_v4().to_string();
+        let destination = tempfile::tempdir().unwrap();
+        let state = receive_resume_fixture(destination.path(), &sender_id, &transfer_id);
+        let staging_root = state.paths.0.clone();
+        let row = Uuid::new_v4();
+        let owned = tempfile::tempdir().unwrap();
+        let owned_root = owned.path().to_owned();
+        let done = Arc::new(PreparationDone::new());
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: row,
+                peer_id: sender_id,
+                direction: "incoming".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+                phase: None,
+            });
+            s.incoming_resumes
+                .insert(transfer_id, IncomingResumeRecord { row_id: row, state });
+            s.owned_dirs.insert(row, vec![owned]);
+            s.send_done.insert(row, Arc::clone(&done));
+        });
+        manager.complete_transfer_task_with(row, &done, || manager.cancel_transfer(row));
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"));
+        assert!(!owned_root.exists());
+        assert!(!staging_root.exists());
+        let state = manager.inner.state.lock().unwrap();
+        assert!(!state.send_done.contains_key(&row));
+        assert!(!state.resume_gates.contains(&row));
+        assert!(state.owned_dirs.is_empty());
+    }
+
+    #[test]
+    fn cancel_during_cleanup_completion_is_applied_before_gate_release() {
+        let manager = test_manager();
+        let sender_id = Uuid::new_v4().to_string();
+        let transfer_id = Uuid::new_v4().to_string();
+        let destination = tempfile::tempdir().unwrap();
+        let state = receive_resume_fixture(destination.path(), &sender_id, &transfer_id);
+        let staging_root = state.paths.0.clone();
+        let row = Uuid::new_v4();
+        let owned = tempfile::tempdir().unwrap();
+        let owned_root = owned.path().to_owned();
+        let done = Arc::new(PreparationDone::new());
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: row,
+                peer_id: sender_id,
+                direction: "incoming".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+                phase: None,
+            });
+            s.incoming_resumes
+                .insert(transfer_id, IncomingResumeRecord { row_id: row, state });
+            s.owned_dirs.insert(row, vec![owned]);
+            s.send_done.insert(row, Arc::clone(&done));
+            s.cancel_requested.insert(row);
+        });
+        manager.complete_transfer_task_with(row, &done, || manager.cancel_transfer(row));
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"));
+        assert!(!owned_root.exists());
+        assert!(!staging_root.exists());
+        let state = manager.inner.state.lock().unwrap();
+        assert!(!state.send_done.contains_key(&row));
+        assert!(!state.resume_gates.contains(&row));
+        assert!(state.owned_dirs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn crossed_resume_attempts_are_rejected_by_per_row_gate() {
+        let manager = test_manager();
+        let (listener, address) = lan_listener().await;
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let source = tempfile::tempdir().unwrap();
+        let file = source.path().join("payload.bin");
+        std::fs::write(&file, vec![8u8; 64 * 1024]).unwrap();
+        let manifest = build_manifest(
+            std::slice::from_ref(&file),
+            manager.inner.identity.id.clone(),
+            "Sender".into(),
+        )
+        .unwrap();
+        let manifest_hash = manifest.hash();
+        let transfer_id = Uuid::new_v4().to_string();
+        let local_row = Uuid::new_v4();
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: local_row,
+                peer_id: peer_id.clone(),
+                direction: "outgoing".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: manifest.offer.total_bytes,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+                phase: None,
+            });
+            s.outgoing_resumes.insert(
+                transfer_id.clone(),
+                OutgoingResumeRecord {
+                    row_id: local_row,
+                    address,
+                    state: SendResumeState {
+                        transfer_id: transfer_id.clone(),
+                        manifest_hash: manifest_hash.clone(),
+                        peer_id: peer_id.clone(),
+                        sender_id: manager.inner.identity.id.clone(),
+                        manifest,
+                    },
+                },
+            );
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = handshake(&mut stream, Role::Receiver).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        manager.resume_transfer(local_row).unwrap();
+        assert!(manager
+            .resolve_resume(
+                Uuid::new_v4(),
+                ResumeRequest {
+                    direction: "receiver".into(),
+                    transfer_id: transfer_id.clone(),
+                    manifest_hash: manifest_hash.clone(),
+                    sender_id: manager.inner.identity.id.clone(),
+                    completed_count: Some(0),
+                },
+            )
+            .is_none());
+        manager.cancel_transfer(local_row);
+        wait_for(
+            || transfer_row(&manager, local_row).is_some_and(|t| t.status == "cancelled"),
+            "local resume cancellation",
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+
+        let sender_id = Uuid::new_v4().to_string();
+        let remote_transfer_id = Uuid::new_v4().to_string();
+        let destination = tempfile::tempdir().unwrap();
+        let remote_state =
+            receive_resume_fixture(destination.path(), &sender_id, &remote_transfer_id);
+        let remote_row = Uuid::new_v4();
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: remote_row,
+                peer_id: sender_id.clone(),
+                direction: "incoming".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+                phase: None,
+            });
+            s.incoming_resumes.insert(
+                remote_transfer_id.clone(),
+                IncomingResumeRecord {
+                    row_id: remote_row,
+                    state: remote_state,
+                },
+            );
+        });
+        let synthetic = Uuid::new_v4();
+        let remote_hash = manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .incoming_resumes
+            .get(&remote_transfer_id)
+            .unwrap()
+            .state
+            .manifest_hash
+            .clone();
+        let request = ResumeRequest {
+            direction: "sender".into(),
+            transfer_id: remote_transfer_id,
+            manifest_hash: remote_hash,
+            sender_id: sender_id.clone(),
+            completed_count: None,
+        };
+        assert!(manager.resolve_resume(synthetic, request).is_some());
+        assert_eq!(
+            manager.resume_transfer(remote_row).unwrap_err(),
+            "transfer already running"
+        );
+        let (row, done) = manager.release_connection(synthetic);
+        manager.finish_connection_task(row, done);
+        assert!(manager.resume_transfer(remote_row).unwrap_err() != "transfer already running");
+        manager.forget_resume(remote_row);
+        assert!(manager.inner.state.lock().unwrap().resume_gates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn adding_a_note_with_a_live_peer_syncs_and_persists() {
+        use crate::lan::notes::LanNotesState;
+        let storage = tempfile::tempdir().unwrap();
+        let trust = storage.path().join("lan-trust.json");
+        let sender =
+            LanShareManager::with_storage(LanIdentity::new(Uuid::new_v4(), "Sender"), Some(trust))
+                .unwrap();
+        sender
+            .inner
+            .allow_loopback
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let receiver = test_manager();
+        let (listener, address) = lan_listener().await;
+        let accept_task = accept_connections(receiver.clone(), listener);
+        let receiver_id = receiver.inner.identity.id.clone();
+        sender.update(|s| {
+            s.snapshot.peers.push(LanPeerInfo {
+                id: receiver_id,
+                name: "Receiver".into(),
+                os: "windows".into(),
+                address,
+                supports_notes: true,
+                notes_revision: None,
+            });
+        });
+        let note = sender.add_note("fixture note").unwrap();
+        wait_for(
+            || receiver.notes().iter().any(|remote| remote.id == note.id),
+            "note sync with fixture peer",
+        )
+        .await;
+        let persisted = LanNotesState::load(Some(&storage.path().join("lan-notes.json")));
+        assert!(persisted.notes().iter().any(|saved| saved.id == note.id));
+        accept_task.abort();
+    }
+
+    #[test]
+    fn note_sync_without_a_runtime_context_panics_in_the_sync_caller() {
+        let manager = test_manager();
+        let peer_id = Uuid::new_v4().to_string();
+        let address = SocketAddr::from(([127, 0, 0, 1], 9));
+        manager.update(|s| {
+            s.snapshot.peers.push(LanPeerInfo {
+                id: peer_id,
+                name: "Peer".into(),
+                os: "windows".into(),
+                address,
+                supports_notes: true,
+                notes_revision: None,
+            });
+        });
+        let panic = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = manager.add_note("sync caller note");
+            }))
+        })
+        .join()
+        .unwrap()
+        .unwrap_err();
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            message.contains("reactor") || message.contains("runtime"),
+            "unexpected panic: {message}"
+        );
     }
 }

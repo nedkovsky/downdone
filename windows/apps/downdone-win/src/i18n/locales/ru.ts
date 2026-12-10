@@ -305,6 +305,8 @@ export const ru: TranslationDict = {
   copy: 'Копировать',
   deleteNote: 'Удалить заметку',
   justNow: 'Только что',
+  viewNote: 'Просмотреть заметку',
+  openNoteLinkPrompt: 'Открыть эту ссылку в браузере по умолчанию?\n\n{url}',
   showMore: 'Показать полностью',
   showLess: 'Свернуть',
   // Component manifest updates
