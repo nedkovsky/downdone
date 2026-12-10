@@ -216,9 +216,46 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  macos-intel:
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.build_only && github.sha || inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Check release versions and Xcode
+        run: |
+          python3 scripts/release_version.py --check-tag "$RELEASE_TAG"
+          xcodebuild -version
+      - name: Restore and verify pinned x86_64 vendor components
+        run: python3 scripts/fetch-macos-x86_64-vendor.py
+      - name: Check localization
+        run: python3 scripts/check-l10n.py
+      - name: Build macOS x86_64 application with bundled components
+        env:
+          RELEASE_SIGN: adhoc
+          BUNDLE_COMPONENTS: full
+        run: bash scripts/build-macos-intel.sh
+      - name: Install macOS disk image packaging tools
+        run: |
+          python3 -m venv build/dmg-tools
+          build/dmg-tools/bin/python -m pip install --only-binary=:all: --require-hashes -r scripts/dmg/requirements.txt
+      - name: Package Intel build
+        run: bash scripts/package-macos-intel-release.sh "$RELEASE_TAG" --build-only
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-x86_64
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     if: ${{ !inputs.build_only }}
-    needs: [windows, windows-updater-test, macos]
+    needs: [windows, windows-updater-test, macos, macos-intel]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -236,10 +273,15 @@ jobs:
         with:
           name: macos-arm64
           path: release-assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-x86_64
+          path: release-assets
       - name: Check complete release assets
         run: |
           test -f "release-assets/DownDone-${RELEASE_TAG#v}-arm64.zip"
-          for asset in DownDone-macOS-arm64.dmg appcast.xml DownDone-Windows-x64-setup.exe DownDone-Windows-x64-setup.exe.sig latest.json; do
+          test -f "release-assets/DownDone-${RELEASE_TAG#v}-x86_64.zip"
+          for asset in DownDone-macOS-arm64.dmg DownDone-macOS-x86_64.dmg appcast.xml DownDone-Windows-x64-setup.exe DownDone-Windows-x64-setup.exe.sig latest.json; do
             test -s "release-assets/$asset"
           done
       - name: Create checksums
