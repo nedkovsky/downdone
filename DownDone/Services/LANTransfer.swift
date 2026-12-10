@@ -42,10 +42,14 @@ struct LANOffer: Codable, Sendable {
     let directoryCount: Int
     var deviceKey: Data?
     var deviceProof: Data?
+    /// Stable identifier of this transfer, used to match resume state on both sides.
+    var transferID: String?
+    /// Advertised by builds that can continue an interrupted transfer.
+    var supportsResume: Bool?
 
     init(senderID: String, senderName: String, os: String, shareName: String,
          fileCount: Int, totalBytes: UInt64, preview: [String], isMultiFile: Bool,
-         directoryCount: Int = 0) {
+         directoryCount: Int = 0, transferID: String? = nil, supportsResume: Bool? = nil) {
         self.senderID = senderID
         self.senderName = senderName
         self.os = os
@@ -55,7 +59,73 @@ struct LANOffer: Codable, Sendable {
         self.preview = preview
         self.isMultiFile = isMultiFile
         self.directoryCount = directoryCount
+        self.transferID = transferID
+        self.supportsResume = supportsResume
     }
+}
+
+/// In-memory resume state kept by the receiver while a transfer is interrupted.
+struct LANReceiverResumeState: Sendable {
+    let transferID: String
+    let manifestHash: String
+    let peerID: String
+    let senderID: String
+    let manifest: P2PManifest
+    let directories: [String]
+    let staging: LANStaging
+    let destination: URL
+    var completedCount: Int
+    var completedBytes: UInt64
+}
+
+/// Result of matching a resume request against locally kept state.
+struct LANResumeSession: Sendable {
+    enum Role: Sendable {
+        case send(LANSenderResumeState)
+        case receive(LANReceiverResumeState)
+    }
+    let role: Role
+    let progress: @Sendable (UInt64, UInt64) async -> Void
+}
+
+/// In-memory resume state kept by the original sender.
+struct LANSenderResumeState: Sendable {
+    let transferID: String
+    let manifestHash: String
+    let peerID: String
+    let prepared: P2PPreparedShare
+    let identity: LANIdentity
+}
+
+/// Internal signal that the file loop stopped mid-transfer.
+struct LANInterruptedTransfer: Error {
+    let completedCount: Int
+    let completedBytes: UInt64
+    let underlying: Error
+}
+
+/// Thrown when an interrupted receive can be continued later.
+struct LANTransferInterrupted: Error {
+    let state: LANReceiverResumeState
+}
+
+/// Sent over a fresh connection to continue an interrupted transfer.
+struct LANResumeRequest: Codable, Sendable, Equatable {
+    /// "sender" — the initiator will send the remaining data;
+    /// "receiver" — the initiator asks the original sender to send it.
+    let direction: String
+    let transferID: String
+    let manifestHash: String
+    let senderID: String
+    /// Receiver-side progress when the initiator is the data receiver.
+    let completedCount: Int?
+}
+
+struct LANResumeStatePayload: Codable, Sendable, Equatable {
+    let accepted: Bool
+    let completedCount: Int
+    let completedBytes: UInt64
+    let reason: String?
 }
 
 enum LANMessage {
@@ -69,10 +139,14 @@ enum LANMessage {
     static let deliveryReceived: UInt8 = 0x37
     static let directoryBatch: UInt8 = 0x38
     static let notesSync: UInt8 = 0x39
+    static let acceptResume: UInt8 = 0x3A
+    static let resumeRequest: UInt8 = 0x3B
+    static let resumeState: UInt8 = 0x3C
 }
 
 enum LANIncomingResult: Sendable {
     case file(URL)
+    case sent
     case notesSynced
 }
 
@@ -199,13 +273,17 @@ enum LANTransfer {
         }
     }
 
+    @discardableResult
     static func send(
         over connection: LANConnection,
         prepared: P2PPreparedShare,
         identity: LANIdentity,
         confirmation: @escaping @Sendable (String) async throws -> Bool,
-        progress: @escaping Progress = { _, _ in }
-    ) async throws {
+        progress: @escaping Progress = { _, _ in },
+        transferID: String? = nil,
+        supportsResume: Bool = false,
+        onResumeSupport: (@Sendable (Bool) async -> Void)? = nil
+    ) async throws -> Bool {
         defer { connection.close() }
         let manifest = prepared.manifest
         try validateManifest(manifest, directories: prepared.directories)
@@ -213,7 +291,8 @@ enum LANTransfer {
             senderID: identity.id, senderName: identity.name, os: identity.os,
             shareName: manifest.shareName, fileCount: manifest.files.count, totalBytes: manifest.totalSize,
             preview: Array(manifest.files.prefix(previewSize).map(\.relPath)), isMultiFile: manifest.isMultiFile,
-            directoryCount: prepared.directories.count
+            directoryCount: prepared.directories.count,
+            transferID: transferID, supportsResume: supportsResume ? true : nil
         )
         try validateOffer(offer)
         let channel = try await LANChannel.open(connection, role: .sender)
@@ -222,25 +301,37 @@ enum LANTransfer {
             offer.deviceProof = try key.signature(for: channel.senderProofMessage)
         }
         try await channel.send(P2PCrypto.encodeJsonInner(LANMessage.offer, payload: offer))
-        try await confirmSending(channel, confirmation: confirmation)
+        let peerSupportsResume = try await confirmSending(channel, confirmation: confirmation)
+        await onResumeSupport?(peerSupportsResume)
 
         try await sendBatches(prepared.directories, type: LANMessage.directoryBatch, over: channel)
         try await sendBatches(manifest.files, type: LANMessage.manifestBatch, over: channel)
+        try await streamSend(over: channel, prepared: prepared, startIndex: 0, baseBytes: 0, progress: progress)
+        return peerSupportsResume
+    }
 
-        var sent: UInt64 = 0
-        await progress(0, manifest.totalSize)
-        // The receiver may acknowledge files while we are still sending the next
-        // one. Drain those acknowledgements concurrently so a full TCP receive
-        // buffer cannot stall the receiver and, in turn, the data stream.
+    /// Streams files from `startIndex` over an already negotiated channel. Used
+    /// both by a fresh transfer and by a resumed one.
+    static func streamSend(
+        over channel: LANChannel,
+        prepared: P2PPreparedShare,
+        startIndex: Int,
+        baseBytes: UInt64,
+        progress: @escaping Progress
+    ) async throws {
+        let manifest = prepared.manifest
+        let remaining = Array(manifest.files.dropFirst(startIndex))
+        var sent = baseBytes
+        await progress(baseBytes, manifest.totalSize)
         let acknowledgements = LANAckRegistry()
         let ackReader = Task {
             try await readAcknowledgements(
-                channel: channel, registry: acknowledgements, fileCount: manifest.files.count
+                channel: channel, registry: acknowledgements, fileCount: remaining.count
             )
         }
         defer { ackReader.cancel() }
         do {
-            for entry in manifest.files {
+            for entry in remaining {
                 guard let snapshot = prepared.filesById[entry.id],
                       snapshot.size == entry.size, snapshot.relPath == entry.relPath else {
                     throw LANError.protocolViolation
@@ -259,6 +350,87 @@ enum LANTransfer {
         // The receiver has published at this point. The closing receipt prevents an early TCP reset
         // from racing its successful delivery acknowledgement.
         try? await channel.send(Data([LANMessage.deliveryReceived]))
+    }
+
+    static func resumeSend(
+        over connection: LANConnection,
+        state: LANSenderResumeState,
+        progress: @escaping Progress
+    ) async throws {
+        defer { connection.close() }
+        let channel = try await LANChannel.open(connection, role: .sender)
+        let request = LANResumeRequest(
+            direction: "sender", transferID: state.transferID,
+            manifestHash: state.manifestHash, senderID: state.identity.id,
+            completedCount: nil
+        )
+        try await channel.send(P2PCrypto.encodeJsonInner(LANMessage.resumeRequest, payload: request))
+        let reply = try await P2PCrypto.decodeJsonInner(
+            channel.receive(timeout: .seconds(30)),
+            expectedType: LANMessage.resumeState, as: LANResumeStatePayload.self
+        )
+        guard reply.accepted,
+              (0...state.prepared.manifest.files.count).contains(reply.completedCount) else {
+            throw LANError.protocolViolation
+        }
+        let startIndex = reply.completedCount
+        let base = state.prepared.manifest.files.prefix(startIndex).reduce(UInt64(0)) { $0 + $1.size }
+        try await streamSend(over: channel, prepared: state.prepared, startIndex: startIndex,
+                             baseBytes: base, progress: progress)
+    }
+
+    static func resumeReceive(
+        over connection: LANConnection,
+        state: LANReceiverResumeState,
+        progress: @escaping Progress
+    ) async throws -> URL {
+        defer { connection.close() }
+        let channel = try await LANChannel.open(connection, role: .sender)
+        let request = LANResumeRequest(
+            direction: "receiver", transferID: state.transferID,
+            manifestHash: state.manifestHash, senderID: state.senderID,
+            completedCount: state.completedCount
+        )
+        try await channel.send(P2PCrypto.encodeJsonInner(LANMessage.resumeRequest, payload: request))
+        let reply = try await P2PCrypto.decodeJsonInner(
+            channel.receive(timeout: .seconds(30)),
+            expectedType: LANMessage.resumeState, as: LANResumeStatePayload.self
+        )
+        guard reply.accepted, reply.completedCount == state.completedCount else {
+            throw LANError.protocolViolation
+        }
+        return try await continueReceive(
+            over: channel, state: state, startIndex: state.completedCount,
+            baseBytes: state.completedBytes, progress: progress
+        )
+    }
+
+    private static func continueReceive(
+        over channel: LANChannel,
+        state: LANReceiverResumeState,
+        startIndex: Int,
+        baseBytes: UInt64,
+        progress: @escaping Progress
+    ) async throws -> URL {
+        if startIndex < state.manifest.files.count {
+            try state.staging.removeFile(state.manifest.files[startIndex])
+        }
+        do {
+            return try await streamReceive(
+                over: channel, staging: state.staging, manifest: state.manifest,
+                startIndex: startIndex, baseBytes: baseBytes, progress: progress
+            )
+        } catch let interrupted as LANInterruptedTransfer {
+            if interrupted.underlying is CancellationError { throw interrupted.underlying }
+            throw LANTransferInterrupted(state: LANReceiverResumeState(
+                transferID: state.transferID, manifestHash: state.manifestHash,
+                peerID: state.peerID, senderID: state.senderID,
+                manifest: state.manifest, directories: state.directories,
+                staging: state.staging, destination: state.destination,
+                completedCount: interrupted.completedCount,
+                completedBytes: interrupted.completedBytes
+            ))
+        }
     }
 
     static func syncNotes(
@@ -294,12 +466,58 @@ enum LANTransfer {
         over connection: LANConnection,
         approval: @escaping @Sendable (LANOffer, String) async throws -> URL?,
         progress: @escaping Progress = { _, _ in },
-        onNotesSync: @escaping @Sendable (LANNotesPayload) async throws -> LANNotesPayload
+        onNotesSync: @escaping @Sendable (LANNotesPayload) async throws -> LANNotesPayload,
+        resume: (@Sendable (LANResumeRequest) async -> LANResumeSession?)? = nil
     ) async throws -> LANIncomingResult {
         defer { connection.close() }
         let channel = try await LANChannel.open(connection, role: .receiver)
         let firstFrame = try await channel.receive(timeout: .seconds(15))
         guard let messageType = firstFrame.first else { throw LANError.protocolViolation }
+        if messageType == LANMessage.resumeRequest {
+            guard let resume else { throw LANError.protocolViolation }
+            let request = try P2PCrypto.decodeJsonInner(
+                firstFrame, expectedType: LANMessage.resumeRequest, as: LANResumeRequest.self
+            )
+            guard let session = await resume(request) else {
+                let reason = L10n.t("The local connection was closed.")
+                try? await channel.send(P2PCrypto.encodeJsonInner(
+                    LANMessage.resumeState,
+                    payload: LANResumeStatePayload(accepted: false, completedCount: 0,
+                                                   completedBytes: 0, reason: reason)
+                ))
+                throw LANError.protocolViolation
+            }
+            switch session.role {
+            case .send(let state):
+                guard request.direction == "receiver",
+                      let count = request.completedCount,
+                      (0...state.prepared.manifest.files.count).contains(count) else {
+                    throw LANError.protocolViolation
+                }
+                let base = state.prepared.manifest.files.prefix(count).reduce(UInt64(0)) { $0 + $1.size }
+                try await channel.send(P2PCrypto.encodeJsonInner(
+                    LANMessage.resumeState,
+                    payload: LANResumeStatePayload(accepted: true, completedCount: count,
+                                                   completedBytes: base, reason: nil)
+                ))
+                try await streamSend(over: channel, prepared: state.prepared, startIndex: count,
+                                     baseBytes: base, progress: session.progress)
+                return .sent
+            case .receive(let state):
+                guard request.direction == "sender" else { throw LANError.protocolViolation }
+                try await channel.send(P2PCrypto.encodeJsonInner(
+                    LANMessage.resumeState,
+                    payload: LANResumeStatePayload(accepted: true,
+                                                   completedCount: state.completedCount,
+                                                   completedBytes: state.completedBytes, reason: nil)
+                ))
+                let url = try await continueReceive(
+                    over: channel, state: state, startIndex: state.completedCount,
+                    baseBytes: state.completedBytes, progress: session.progress
+                )
+                return .file(url)
+            }
+        }
         if messageType == LANMessage.notesSync {
             guard firstFrame.count <= LANNotesPolicy.maxSyncPayloadBytes else { throw LANError.invalidFrame }
             let remote = try P2PCrypto.decodeJsonInner(
@@ -337,19 +555,63 @@ enum LANTransfer {
         let destination = try await approveReceiving(channel, offer: offer, approval: approval)
         try Task.checkCancellation()
         let staging = try LANStaging(destination: destination, totalBytes: offer.totalBytes)
-        try await channel.send(Data([LANMessage.accept]))
+        try await channel.send(Data([offer.supportsResume == true ? LANMessage.acceptResume : LANMessage.accept]))
 
         let (manifest, directories) = try await receiveManifest(channel, offer: offer)
         for path in directories {
             try Task.checkCancellation()
             try staging.createDirectory(path)
         }
-        var received: UInt64 = 0
-        await progress(0, manifest.totalSize)
-        for entry in manifest.files {
-            try await receiveFile(entry, staging: staging, channel: channel, base: received,
-                                  total: manifest.totalSize, progress: progress)
-            received += entry.size
+        do {
+            return try await streamReceive(
+                over: channel, staging: staging, manifest: manifest,
+                startIndex: 0, baseBytes: 0, progress: progress
+            )
+        } catch let interrupted as LANInterruptedTransfer {
+            if interrupted.underlying is CancellationError { throw interrupted.underlying }
+            guard offer.supportsResume == true, let transferID = offer.transferID else {
+                throw interrupted.underlying
+            }
+            // Make the completed prefix durable before keeping it for a resume.
+            try? await staging.finishPendingSyncs()
+            throw LANTransferInterrupted(state: LANReceiverResumeState(
+                transferID: transferID,
+                manifestHash: manifestHash(manifest),
+                peerID: offer.senderID,
+                senderID: offer.senderID,
+                manifest: manifest,
+                directories: directories,
+                staging: staging,
+                destination: destination,
+                completedCount: interrupted.completedCount,
+                completedBytes: interrupted.completedBytes
+            ))
+        }
+    }
+
+    /// Receives files from `startIndex` into an existing staging directory and
+    /// publishes the tree when everything is verified.
+    static func streamReceive(
+        over channel: LANChannel,
+        staging: LANStaging,
+        manifest: P2PManifest,
+        startIndex: Int,
+        baseBytes: UInt64,
+        progress: @escaping Progress
+    ) async throws -> URL {
+        var received = baseBytes
+        var completed = startIndex
+        await progress(received, manifest.totalSize)
+        do {
+            for entry in manifest.files.dropFirst(startIndex) {
+                try Task.checkCancellation()
+                try await receiveFile(entry, staging: staging, channel: channel, base: received,
+                                      total: manifest.totalSize, progress: progress)
+                received += entry.size
+                completed += 1
+            }
+        } catch {
+            throw LANInterruptedTransfer(completedCount: completed, completedBytes: received, underlying: error)
         }
         try Task.checkCancellation()
         // Files are acknowledged as soon as their content hash matches; durability
@@ -363,22 +625,31 @@ enum LANTransfer {
         return url
     }
 
+    @discardableResult
     private static func confirmSending(
         _ channel: LANChannel,
         confirmation: @escaping @Sendable (String) async throws -> Bool
-    ) async throws {
-        try await withThrowingTaskGroup(of: Void.self) { group in
+    ) async throws -> Bool {
+        try await withThrowingTaskGroup(of: Bool.self) { group in
             group.addTask {
                 guard try await confirmation(channel.code) else { throw LANError.codeMismatch }
                 try await channel.send(Data([LANMessage.ready]))
+                return false
             }
             group.addTask {
                 let message = try await channel.receive(timeout: .seconds(approvalSeconds + 5))
                 if message == Data([LANMessage.decline]) { throw LANError.declined }
-                guard message == Data([LANMessage.accept]) else { throw LANError.protocolViolation }
+                guard message == Data([LANMessage.accept]) || message == Data([LANMessage.acceptResume]) else {
+                    throw LANError.protocolViolation
+                }
+                return message == Data([LANMessage.acceptResume])
             }
             do {
-                for _ in 0..<2 { _ = try await group.next() }
+                var supportsResume = false
+                for _ in 0..<2 {
+                    if let value = try await group.next() { supportsResume = value }
+                }
+                return supportsResume
             } catch {
                 group.cancelAll()
                 channel.close()
@@ -437,10 +708,29 @@ enum LANTransfer {
             throw LANError.protocolViolation
         }
         try validateComponent(P2PPathPolicy.validateShareName(offer.shareName))
+        if let transferID = offer.transferID {
+            guard UUID(uuidString: transferID) != nil else { throw LANError.protocolViolation }
+        }
         for path in offer.preview {
             for component in try P2PPathPolicy.validateRelPath(path) { try validateComponent(component) }
         }
         guard offer.isMultiFile || offer.preview == [offer.shareName] else { throw LANError.protocolViolation }
+    }
+
+    static func manifestHash(_ manifest: P2PManifest) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data(manifest.shareName.utf8))
+        hasher.update(data: Data("\u{0}".utf8))
+        hasher.update(data: Data(String(manifest.totalSize).utf8))
+        for file in manifest.files {
+            hasher.update(data: Data("\u{0}".utf8))
+            hasher.update(data: Data(String(file.id).utf8))
+            hasher.update(data: Data("\u{0}".utf8))
+            hasher.update(data: Data(file.relPath.utf8))
+            hasher.update(data: Data("\u{0}".utf8))
+            hasher.update(data: Data(String(file.size).utf8))
+        }
+        return P2PCrypto.bytesToHex(Data(hasher.finalize()))
     }
 
     static func singleFileManifest(name: String, size: UInt64) throws -> P2PManifest {

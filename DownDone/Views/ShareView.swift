@@ -684,7 +684,9 @@ struct ShareView: View {
     // MARK: - Sessions list
 
     private var lanShareTransfers: [LANTransferItem] {
-        lanShareManager.transfers.filter { !$0.isIncoming || $0.isFTP }
+        lanShareManager.transfers.filter {
+            !$0.isIncoming || $0.isFTP || $0.state == .interrupted || lanShareManager.isResumeTransfer($0.id)
+        }
     }
 
     private var sessionsSection: some View {
@@ -708,6 +710,7 @@ struct ShareView: View {
                     LANShareTransferCard(
                         transfer: transfer,
                         onCancel: { lanShareManager.cancel(transfer.id) },
+                        onResume: { lanShareManager.resume(transfer.id) },
                         onRemove: { lanShareManager.remove(transfer.id) }
                     )
                     .id(transfer.id)
@@ -1162,7 +1165,7 @@ private extension LANTransferItem {
     var isActiveLANShare: Bool {
         switch state {
         case .preparing, .waiting, .transferring: true
-        case .completed, .declined, .cancelled, .failed: false
+        case .completed, .declined, .cancelled, .failed, .interrupted: false
         }
     }
 
@@ -1175,6 +1178,7 @@ private extension LANTransferItem {
         case .declined: L10n.t("Declined")
         case .cancelled: L10n.t("Cancelled")
         case .failed: L10n.t("Failed")
+        case .interrupted: L10n.t("Interrupted")
         }
     }
 }
@@ -1182,6 +1186,7 @@ private extension LANTransferItem {
 private struct LANShareTransferCard: View {
     let transfer: LANTransferItem
     let onCancel: () -> Void
+    let onResume: () -> Void
     let onRemove: () -> Void
 
     var body: some View {
@@ -1228,6 +1233,12 @@ private struct LANShareTransferCard: View {
 
             if transfer.state == .transferring || transfer.state == .completed {
                 progressRow
+            }
+
+            if transfer.state == .interrupted {
+                Button(L10n.t("Continue")) { onResume() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
             }
 
             if let error = transfer.error {

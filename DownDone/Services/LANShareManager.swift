@@ -36,7 +36,7 @@ struct LANIncomingRequest: Identifiable, Sendable {
 
 struct LANTransferItem: Identifiable, Sendable {
     enum State: Sendable {
-        case preparing, waiting, transferring, completed, declined, cancelled, failed
+        case preparing, waiting, transferring, completed, declined, cancelled, failed, interrupted
     }
 
     let id: UUID
@@ -91,7 +91,7 @@ final class LANShareManager: ObservableObject {
         transfers.filter {
             switch $0.state {
             case .preparing, .waiting, .transferring: true
-            case .completed, .declined, .cancelled, .failed: false
+            case .completed, .declined, .cancelled, .failed, .interrupted: false
             }
         }.count
     }
@@ -117,6 +117,10 @@ final class LANShareManager: ObservableObject {
     private var listenerError: String?
     private var actionError: String?
     private var operations: [UUID: Operation] = [:]
+    private var outgoingResumes: [String: OutgoingResumeRecord] = [:]
+    private var incomingResumes: [String: IncomingResumeRecord] = [:]
+    private var resumeOperationRows: [UUID: UUID] = [:]
+    private var resumeRowSamples: [UUID: (instant: ContinuousClock.Instant, bytes: UInt64)] = [:]
     private var incomingConnectionAttempts = AttemptLimiter<Data>(limit: 24)
     private var addressAttempts = AttemptLimiter<Data>(limit: 4)
     private var deviceAttempts = AttemptLimiter<String>(limit: 4)
@@ -127,12 +131,25 @@ final class LANShareManager: ObservableObject {
     private lazy var mobileServer = MobileShareServer(owner: self)
     private lazy var ftpServer = FTPShareServer(owner: self)
 
+    private struct OutgoingResumeRecord {
+        let rowID: UUID
+        let state: LANSenderResumeState
+        let peer: LANPeer
+    }
+
+    private struct IncomingResumeRecord {
+        let rowID: UUID
+        let state: LANReceiverResumeState
+        let peer: LANPeer?
+    }
+
     @MainActor private final class Operation {
         let isIncoming: Bool
         let address: Data?
         let isMobile: Bool
         var peerID: String?
         var accepted = false
+        var peerSupportsResume = false
         var isTransferring = false
         var connection: LANConnection?
         var task: Task<Void, Never>?
@@ -317,6 +334,7 @@ final class LANShareManager: ObservableObject {
         ))
         let identity = LANIdentity(id: deviceID, name: deviceName, os: "macos", signingKey: signingKey)
         let progressThrottle = LANProgressThrottle()
+        let transferID = id.uuidString
 
         operation.task = Task { [weak self] in
             guard let self else { return }
@@ -335,9 +353,20 @@ final class LANShareManager: ObservableObject {
                     $0.name = prepared.manifest.shareName
                     $0.totalBytes = prepared.manifest.totalSize
                 }
+                self.outgoingResumes[transferID] = OutgoingResumeRecord(
+                    rowID: id,
+                    state: LANSenderResumeState(
+                        transferID: transferID,
+                        manifestHash: LANTransfer.manifestHash(prepared.manifest),
+                        peerID: currentPeer.id,
+                        prepared: prepared,
+                        identity: identity
+                    ),
+                    peer: currentPeer
+                )
                 self.armTimeout(id, after: Self.connectionTimeout)
                 let socket = try await self.connect(to: currentPeer.endpoint, operation: operation)
-                try await LANTransfer.send(
+                let peerSupportsResume = try await LANTransfer.send(
                     over: socket, prepared: prepared, identity: identity,
                     confirmation: { [weak self] _ in
                         guard let self else { throw CancellationError() }
@@ -350,12 +379,52 @@ final class LANShareManager: ObservableObject {
                         if await progressThrottle.shouldReport(bytes: bytes, total: total) {
                             await self?.recordProgress(id, bytes: bytes, total: total)
                         }
+                    },
+                    transferID: transferID,
+                    supportsResume: true,
+                    onResumeSupport: { [weak self] supported in
+                        await self?.markResumeSupport(id, supported: supported)
                     }
                 )
+                operation.peerSupportsResume = peerSupportsResume
+                self.outgoingResumes.removeValue(forKey: transferID)
                 self.finish(id, deliveredURL: nil, error: nil)
             } catch {
-                self.finish(id, deliveredURL: nil, error: error)
+                if operation.peerSupportsResume, Self.isResumable(error) {
+                    self.markInterrupted(id)
+                } else {
+                    self.outgoingResumes.removeValue(forKey: transferID)
+                    self.finish(id, deliveredURL: nil, error: error)
+                }
             }
+        }
+    }
+
+    private func markResumeSupport(_ id: UUID, supported: Bool) {
+        operations[id]?.peerSupportsResume = supported
+    }
+
+    private nonisolated static func isResumable(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        guard let lan = error as? LANError else { return false }
+        switch lan {
+        case .disconnected, .timedOut: return true
+        default: return false
+        }
+    }
+
+    private func markInterrupted(_ id: UUID) {
+        guard let operation = operations.removeValue(forKey: id) else { return }
+        operation.timeout?.cancel()
+        operation.connection?.close()
+        resumePendingDecisions(id, operation: operation, error: LANError.disconnected)
+        updateSleepAssertion()
+        updateTransfer(id) {
+            $0.state = .interrupted
+            $0.code = nil
+            $0.requiresCodeConfirmation = false
+            $0.bytesPerSecond = 0
+            $0.error = nil
         }
     }
 
@@ -431,7 +500,111 @@ final class LANShareManager: ObservableObject {
 
     func remove(_ id: UUID) {
         guard operations[id] == nil else { return }
+        outgoingResumes = outgoingResumes.filter { $0.value.rowID != id }
+        incomingResumes = incomingResumes.filter { $0.value.rowID != id }
+        resumeRowSamples.removeValue(forKey: id)
         transfers.removeAll { $0.id == id }
+    }
+
+    func isResumeTransfer(_ id: UUID) -> Bool {
+        outgoingResumes.values.contains { $0.rowID == id } ||
+            incomingResumes.values.contains { $0.rowID == id }
+    }
+
+    func resume(_ id: UUID) {
+        if let record = outgoingResumes.values.first(where: { $0.rowID == id }) {
+            resumeOutgoing(record)
+        } else if let record = incomingResumes.values.first(where: { $0.rowID == id }) {
+            resumeIncoming(record)
+        }
+    }
+
+    private func resumeOutgoing(_ record: OutgoingResumeRecord) {
+        guard !stopped, operations[record.rowID] == nil else { return }
+        let peer = peers.first { $0.id == record.state.peerID } ?? record.peer
+        let operation = Operation(isIncoming: false, peerID: record.state.peerID)
+        operation.peerSupportsResume = true
+        operations[record.rowID] = operation
+        setActionError(nil)
+        updateTransfer(record.rowID) {
+            $0.state = .waiting
+            $0.error = nil
+            $0.bytesPerSecond = 0
+        }
+        let progressThrottle = LANProgressThrottle()
+        operation.task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                self.armTimeout(record.rowID, after: Self.connectionTimeout)
+                let socket = try await self.connect(to: peer.endpoint, operation: operation)
+                try await LANTransfer.resumeSend(
+                    over: socket, state: record.state,
+                    progress: { [weak self] bytes, total in
+                        if await progressThrottle.shouldReport(bytes: bytes, total: total) {
+                            await self?.recordProgress(record.rowID, bytes: bytes, total: total)
+                        }
+                    }
+                )
+                self.outgoingResumes.removeValue(forKey: record.state.transferID)
+                self.finish(record.rowID, deliveredURL: nil, error: nil)
+            } catch {
+                if Self.isResumable(error) {
+                    self.markInterrupted(record.rowID)
+                } else {
+                    self.outgoingResumes.removeValue(forKey: record.state.transferID)
+                    self.finish(record.rowID, deliveredURL: nil, error: error)
+                }
+            }
+        }
+    }
+
+    private func resumeIncoming(_ record: IncomingResumeRecord) {
+        guard !stopped, operations[record.rowID] == nil else { return }
+        guard let peer = peers.first(where: { $0.id == record.state.senderID }) ?? record.peer else {
+            setActionError(L10n.t("Local network discovery is unavailable."))
+            return
+        }
+        let operation = Operation(isIncoming: true, peerID: record.state.senderID)
+        operation.peerSupportsResume = true
+        operations[record.rowID] = operation
+        setActionError(nil)
+        updateTransfer(record.rowID) {
+            $0.state = .waiting
+            $0.error = nil
+            $0.bytesPerSecond = 0
+        }
+        let progressThrottle = LANProgressThrottle()
+        operation.task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                self.armTimeout(record.rowID, after: Self.connectionTimeout)
+                let socket = try await self.connect(to: peer.endpoint, operation: operation)
+                let delivered = try await LANTransfer.resumeReceive(
+                    over: socket, state: record.state,
+                    progress: { [weak self] bytes, total in
+                        if await progressThrottle.shouldReport(bytes: bytes, total: total) {
+                            await self?.recordProgress(record.rowID, bytes: bytes, total: total)
+                        }
+                    }
+                )
+                self.completeResumeOperation(record.rowID, rowID: record.rowID,
+                                             deliveredURL: delivered, sent: false)
+            } catch let interrupted as LANTransferInterrupted {
+                self.incomingResumes.removeValue(forKey: record.state.transferID)
+                self.incomingResumes[interrupted.state.transferID] = IncomingResumeRecord(
+                    rowID: record.rowID, state: interrupted.state,
+                    peer: self.peers.first { $0.id == interrupted.state.senderID } ?? record.peer
+                )
+                self.markInterrupted(record.rowID)
+            } catch {
+                if Self.isResumable(error) {
+                    self.markInterrupted(record.rowID)
+                } else {
+                    self.incomingResumes.removeValue(forKey: record.state.transferID)
+                    self.finish(record.rowID, deliveredURL: nil, error: error)
+                }
+            }
+        }
     }
 
     func startMobileSharing(fromTray: Bool = false) {
@@ -936,7 +1109,7 @@ final class LANShareManager: ObservableObject {
     }
 
     private func beginReceiving(_ rawConnection: NWConnection) {
-        guard receivingEnabled, !stopped,
+        guard (receivingEnabled || !outgoingResumes.isEmpty || !incomingResumes.isEmpty), !stopped,
               let address = Self.sourceAddress(rawConnection.endpoint),
               operations.values.filter(\.isIncoming).count < 8,
               operations.values.filter({ $0.isIncoming && $0.address == address }).count < 2,
@@ -968,18 +1141,169 @@ final class LANShareManager: ObservableObject {
                     onNotesSync: { [weak self] remote in
                         guard let self else { throw CancellationError() }
                         return await self.handleIncomingNotesSync(remote)
+                    },
+                    resume: { [weak self] request in
+                        guard let self else { return nil }
+                        return await self.resolveResume(request, operationID: id)
                     }
                 )
+                let rowID = self.resumeOperationRows.removeValue(forKey: id)
                 switch result {
                 case .file(let delivered):
-                    self.finish(id, deliveredURL: delivered, error: nil)
+                    if let rowID {
+                        self.completeResumeOperation(id, rowID: rowID, deliveredURL: delivered, sent: false)
+                    } else {
+                        self.finish(id, deliveredURL: delivered, error: nil)
+                    }
+                case .sent:
+                    if let rowID {
+                        self.completeResumeOperation(id, rowID: rowID, deliveredURL: nil, sent: true)
+                    } else {
+                        self.finish(id, deliveredURL: nil, error: nil)
+                    }
                 case .notesSynced:
                     self.finishNotesSync(id)
                 }
+            } catch let interrupted as LANTransferInterrupted {
+                let rowID = self.resumeOperationRows.removeValue(forKey: id) ?? id
+                if rowID != id { self.finishResumeOperation(id) }
+                self.handleIncomingInterrupted(rowID, state: interrupted.state)
             } catch {
-                self.finish(id, deliveredURL: nil, error: error)
+                if let rowID = self.resumeOperationRows.removeValue(forKey: id) {
+                    self.finishResumeOperation(id)
+                    self.failResumeRow(rowID, error: error)
+                } else {
+                    self.finish(id, deliveredURL: nil, error: error)
+                }
             }
         }
+    }
+
+    private func resolveResume(_ request: LANResumeRequest, operationID: UUID) async -> LANResumeSession? {
+        if request.direction == "sender" {
+            guard let record = incomingResumes[request.transferID],
+                  operations[record.rowID] == nil,
+                  record.state.manifestHash == request.manifestHash,
+                  record.state.senderID == request.senderID else { return nil }
+            resumeOperationRows[operationID] = record.rowID
+            beginResumeStreaming(operationID)
+            let rowID = record.rowID
+            return LANResumeSession(role: .receive(record.state), progress: { [weak self] bytes, total in
+                await self?.recordResumeRowProgress(rowID, bytes: bytes, total: total)
+            })
+        }
+        if request.direction == "receiver" {
+            guard let record = outgoingResumes[request.transferID],
+                  operations[record.rowID] == nil,
+                  record.state.manifestHash == request.manifestHash,
+                  record.state.identity.id == request.senderID else { return nil }
+            resumeOperationRows[operationID] = record.rowID
+            beginResumeStreaming(operationID)
+            let rowID = record.rowID
+            return LANResumeSession(role: .send(record.state), progress: { [weak self] bytes, total in
+                await self?.recordResumeRowProgress(rowID, bytes: bytes, total: total)
+            })
+        }
+        return nil
+    }
+
+    private func handleIncomingInterrupted(_ rowID: UUID, state: LANReceiverResumeState) {
+        let peer = peers.first { $0.id == state.senderID }
+        incomingResumes[state.transferID] = IncomingResumeRecord(rowID: rowID, state: state, peer: peer)
+        if operations[rowID] != nil {
+            markInterrupted(rowID)
+        } else {
+            updateTransfer(rowID) {
+                $0.state = .interrupted
+                $0.code = nil
+                $0.requiresCodeConfirmation = false
+                $0.bytesPerSecond = 0
+                $0.error = nil
+            }
+        }
+        onFinished?(rowID, .failure(LANError.disconnected))
+    }
+
+    private func recordResumeRowProgress(_ rowID: UUID, bytes: UInt64, total: UInt64) {
+        let now = clock.now
+        var speed = 0.0
+        if let previous = resumeRowSamples[rowID] {
+            let components = previous.instant.duration(to: now).components
+            let elapsed = Double(components.seconds) + Double(components.attoseconds) / 1e18
+            guard elapsed > 0, elapsed >= 0.15 || bytes == total else { return }
+            speed = Double(bytes - min(bytes, previous.bytes)) / elapsed
+            resumeRowSamples[rowID] = (now, bytes)
+        } else {
+            resumeRowSamples[rowID] = (now, bytes)
+        }
+        updateTransfer(rowID) {
+            $0.state = .transferring
+            $0.code = nil
+            $0.requiresCodeConfirmation = false
+            $0.bytes = bytes
+            $0.totalBytes = total
+            $0.bytesPerSecond = speed
+        }
+        if let item = transfers.first(where: { $0.id == rowID }), item.isIncoming {
+            onProgress?(rowID, DownloadEngineProgress(
+                bytes: Int64(clamping: bytes), totalBytes: Int64(clamping: total),
+                speed: speed, p2pRoute: .lan
+            ))
+        }
+    }
+
+    private func beginResumeStreaming(_ operationID: UUID) {
+        guard let operation = operations[operationID] else { return }
+        operation.timeout?.cancel()
+        operation.isTransferring = true
+        updateSleepAssertion()
+    }
+
+    private func failResumeRow(_ rowID: UUID, error: Error) {
+        resumeRowSamples.removeValue(forKey: rowID)
+        if Self.isResumable(error) {
+            updateTransfer(rowID) {
+                $0.state = .interrupted
+                $0.bytesPerSecond = 0
+                $0.error = nil
+            }
+        } else {
+            outgoingResumes = outgoingResumes.filter { $0.value.rowID != rowID }
+            incomingResumes = incomingResumes.filter { $0.value.rowID != rowID }
+            updateTransfer(rowID) {
+                $0.state = .failed
+                $0.bytesPerSecond = 0
+                $0.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func completeResumeOperation(_ operationID: UUID, rowID: UUID, deliveredURL: URL?, sent: Bool) {
+        resumeRowSamples.removeValue(forKey: rowID)
+        finishResumeOperation(operationID)
+        if sent {
+            outgoingResumes = outgoingResumes.filter { $0.value.rowID != rowID }
+        } else {
+            incomingResumes = incomingResumes.filter { $0.value.rowID != rowID }
+        }
+        updateTransfer(rowID) {
+            $0.state = .completed
+            $0.bytes = $0.totalBytes
+            $0.bytesPerSecond = 0
+            $0.error = nil
+            $0.deliveredURL = deliveredURL
+        }
+        if let deliveredURL, let item = transfers.first(where: { $0.id == rowID }) {
+            completedIncoming = item
+        }
+    }
+
+    private func finishResumeOperation(_ id: UUID) {
+        guard let operation = operations.removeValue(forKey: id) else { return }
+        operation.timeout?.cancel()
+        operation.connection?.close()
+        resumePendingDecisions(id, operation: operation, error: LANError.disconnected)
+        updateSleepAssertion()
     }
 
     private func handleIncomingNotesSync(_ remote: LANNotesPayload) -> LANNotesPayload {

@@ -3,7 +3,7 @@ import Foundation
 
 /// Staging is a private directory on the destination volume. Every peer-supplied component is
 /// opened relative to a directory descriptor, with symlinks and overwrites disabled.
-final class LANStaging {
+final class LANStaging: @unchecked Sendable {
     private let destination: URL
     private let destinationFD: Int32
     private let stagingName: String
@@ -55,6 +55,16 @@ final class LANStaging {
         }
         close(stagingFD)
         close(destinationFD)
+    }
+
+    /// Removes a partially received file so a resumed transfer can recreate it.
+    func removeFile(_ entry: P2PFileEntry) throws {
+        let components = try P2PPathPolicy.validateRelPath(entry.relPath)
+        let parent = try openOrCreateDirectory(components.dropLast())
+        defer { close(parent) }
+        guard unlinkat(parent, components[components.count - 1], 0) == 0 || errno == ENOENT else {
+            throw Self.ioError()
+        }
     }
 
     func createFile(_ entry: P2PFileEntry) throws -> Int32 {

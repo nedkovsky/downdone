@@ -23,6 +23,7 @@ struct Verify11LAN {
             ("single-file receipt, SHA-256 and no replacement over TCP", verifySingleFile),
             ("nested folder, hidden file and empty directory received over TCP", verifyFolder),
             ("many small files are pipelined without losing acknowledgements", verifyManySmallFiles),
+            ("interrupted transfer resumes from completed files on either side", verifyResume),
             ("empty selected folder is delivered over TCP", verifyEmptyFolder),
             ("recipient refusal before data or staging", verifyDeclined),
             ("sender refusal when the displayed SAS does not match", verifyMismatchedCode),
@@ -280,6 +281,117 @@ struct Verify11LAN {
         try expect(try children(fixture.destination) == ["many"], "Staging remains after many-file transfer")
     }
 
+    private static func verifyResume() async throws {
+        func makeState(_ fixture: FileFixture, prepared: P2PPreparedShare,
+                       transferID: String, completedCount: Int) throws -> LANReceiverResumeState {
+            let staging = try LANStaging(destination: fixture.destination,
+                                         totalBytes: prepared.manifest.totalSize)
+            for entry in prepared.manifest.files.prefix(completedCount) {
+                guard let snapshot = prepared.filesById[entry.id] else { throw TestFailure("missing snapshot") }
+                let fd = try staging.createFile(entry)
+                try LANStaging.write(Data(contentsOf: snapshot.localURL), to: fd)
+                close(fd)
+            }
+            let partial = prepared.manifest.files[completedCount]
+            let partialFD = try staging.createFile(partial)
+            try LANStaging.write(Data([0xAB, 0xCD]), to: partialFD)
+            close(partialFD)
+            let bytes = prepared.manifest.files.prefix(completedCount).reduce(UInt64(0)) { $0 + $1.size }
+            return LANReceiverResumeState(
+                transferID: transferID,
+                manifestHash: LANTransfer.manifestHash(prepared.manifest),
+                peerID: identity.id,
+                senderID: identity.id,
+                manifest: prepared.manifest,
+                directories: prepared.directories,
+                staging: staging,
+                destination: fixture.destination,
+                completedCount: completedCount,
+                completedBytes: bytes
+            )
+        }
+
+        func makePrepared(_ fixture: FileFixture) throws -> P2PPreparedShare {
+            for index in 0..<3 {
+                _ = try fixture.writeSource("resume/file-\(index).bin",
+                                            data: sampleBytes(count: 180_000 + index * 1_000))
+            }
+            return try prepare([fixture.source.appendingPathComponent("resume", isDirectory: true)])
+        }
+
+        // Sender-initiated resume.
+        do {
+            let fixture = try FileFixture()
+            defer { fixture.clean() }
+            let prepared = try makePrepared(fixture)
+            let transferID = UUID().uuidString
+            let state = try makeState(fixture, prepared: prepared, transferID: transferID, completedCount: 1)
+            let senderState = LANSenderResumeState(
+                transferID: transferID,
+                manifestHash: LANTransfer.manifestHash(prepared.manifest),
+                peerID: identity.id, prepared: prepared, identity: identity
+            )
+            let (sent, received) = try await withLoopback { sender, receiver in
+                async let sentResult = outcome {
+                    try await LANTransfer.resumeSend(over: sender, state: senderState, progress: { _, _ in })
+                }
+                async let receivedResult = outcome {
+                    try await LANTransfer.receiveIncoming(
+                        over: receiver,
+                        approval: { _, _ in nil },
+                        progress: { _, _ in },
+                        onNotesSync: { _ in throw TestFailure("unexpected notes") },
+                        resume: { _ in LANResumeSession(role: .receive(state), progress: { _, _ in }) }
+                    )
+                }
+                return await (sentResult, receivedResult)
+            }
+            try sent.get()
+            guard case .file(let url) = try received.get() else { throw TestFailure("resume did not deliver") }
+            for file in prepared.manifest.files {
+                let delivered = url.appendingPathComponent(file.relPath)
+                let source = prepared.filesById[file.id]!.localURL
+                try expect(try digest(delivered) == digest(source), "resumed file mismatch: \(file.relPath)")
+            }
+        }
+
+        // Receiver-initiated resume.
+        do {
+            let fixture = try FileFixture()
+            defer { fixture.clean() }
+            let prepared = try makePrepared(fixture)
+            let transferID = UUID().uuidString
+            let state = try makeState(fixture, prepared: prepared, transferID: transferID, completedCount: 1)
+            let senderState = LANSenderResumeState(
+                transferID: transferID,
+                manifestHash: LANTransfer.manifestHash(prepared.manifest),
+                peerID: identity.id, prepared: prepared, identity: identity
+            )
+            let (received, sent) = try await withLoopback { receiver, sender in
+                async let receivedResult = outcome {
+                    try await LANTransfer.resumeReceive(over: receiver, state: state, progress: { _, _ in })
+                }
+                async let sentResult = outcome {
+                    try await LANTransfer.receiveIncoming(
+                        over: sender,
+                        approval: { _, _ in nil },
+                        progress: { _, _ in },
+                        onNotesSync: { _ in throw TestFailure("unexpected notes") },
+                        resume: { _ in LANResumeSession(role: .send(senderState), progress: { _, _ in }) }
+                    )
+                }
+                return await (receivedResult, sentResult)
+            }
+            let url = try received.get()
+            guard case .sent = try sent.get() else { throw TestFailure("sender did not report sent") }
+            for file in prepared.manifest.files {
+                let delivered = url.appendingPathComponent(file.relPath)
+                let source = prepared.filesById[file.id]!.localURL
+                try expect(try digest(delivered) == digest(source), "reverse resumed file mismatch: \(file.relPath)")
+            }
+        }
+    }
+
     private static func verifyEmptyFolder() async throws {
         let fixture = try FileFixture()
         defer { fixture.clean() }
@@ -460,7 +572,7 @@ struct Verify11LAN {
 
         let (sent, received) = try await withLoopback { sender, receiver in
             async let senderResult = outcome {
-                try await LANTransfer.send(over: sender, prepared: prepared, identity: identity, confirmation: { _ in true }, progress: { bytes, total in
+                _ = try await LANTransfer.send(over: sender, prepared: prepared, identity: identity, confirmation: { _ in true }, progress: { bytes, total in
                     guard bytes > 0, bytes < total else { return }
                     // Hold the sender after the first chunk until the receiver interrupts the session.
                     for await _ in chunkGate {}
@@ -541,7 +653,7 @@ struct Verify11LAN {
     ) async throws -> TransferResult {
         try await withLoopback { sender, receiver in
             async let senderResult = outcome {
-                try await LANTransfer.send(over: sender, prepared: prepared, identity: identity, confirmation: confirm, progress: senderProgress)
+                _ = try await LANTransfer.send(over: sender, prepared: prepared, identity: identity, confirmation: confirm, progress: senderProgress)
             }
             async let receiverResult = outcome {
                 try await LANTransfer.receive(over: receiver, approval: approval, progress: receiverProgress)
