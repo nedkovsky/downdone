@@ -67,19 +67,25 @@ jobs:
               print("Skipping retry: no macOS jobs found")
               sys.exit(0)
 
+          # A retry attempt only reruns the failed macOS jobs, so jobs that
+          # already succeeded keep their result and must be ignored here.
+          unresolved = [
+              j for j in macos_jobs if j.get("conclusion") in ("cancelled", "failure")
+          ]
+          if not unresolved:
+              print("Skipping retry: all macOS jobs succeeded")
+              sys.exit(0)
+
+          ran_any_step = [
+              j["name"] for j in unresolved if len(j.get("steps") or []) > 0
+          ]
+          if ran_any_step:
+              print(f"Skipping retry: macOS jobs failed while building: {ran_any_step}")
+              sys.exit(0)
+
           queue_timeouts = []
-          for macos in macos_jobs:
-              conclusion = macos.get("conclusion")
-              steps = macos.get("steps") or []
+          for macos in unresolved:
               job_id = macos["id"]
-
-              if conclusion not in ("cancelled", "failure") or len(steps) > 0:
-                  print(
-                      f"Skipping retry: {macos['name']} conclusion={conclusion!r}, "
-                      f"executed_steps={len(steps)}"
-                  )
-                  sys.exit(0)
-
               annotations = gh_json(f"repos/{repo}/check-runs/{job_id}/annotations")
               messages = [a.get("message", "") for a in annotations]
               runner_queue_error = any(
