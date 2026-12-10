@@ -24,6 +24,7 @@ struct Verify11LAN {
             ("nested folder, hidden file and empty directory received over TCP", verifyFolder),
             ("many small files are pipelined without losing acknowledgements", verifyManySmallFiles),
             ("interrupted transfer resumes from completed files on either side", verifyResume),
+            ("loopback throughput is not capped by the LAN stack", verifyLoopbackThroughput),
             ("empty selected folder is delivered over TCP", verifyEmptyFolder),
             ("recipient refusal before data or staging", verifyDeclined),
             ("sender refusal when the displayed SAS does not match", verifyMismatchedCode),
@@ -390,6 +391,26 @@ struct Verify11LAN {
                 try expect(try digest(delivered) == digest(source), "reverse resumed file mismatch: \(file.relPath)")
             }
         }
+    }
+
+    private static func verifyLoopbackThroughput() async throws {
+        let fixture = try FileFixture()
+        defer { fixture.clean() }
+        let bytes = 64 * 1024 * 1024
+        _ = try fixture.writeSource("throughput.bin", data: Data(repeating: 0x5A, count: bytes))
+        let file = fixture.source.appendingPathComponent("throughput.bin")
+        let prepared = try prepare([file])
+        let clock = ContinuousClock()
+        let start = clock.now
+        let result = try await exchange(prepared) { _, _ in fixture.destination }
+        let elapsed = start.duration(to: clock.now)
+        try result.sender.get()
+        try result.receiver.get()
+        let components = elapsed.components
+        let seconds = Double(components.seconds) + Double(components.attoseconds) / 1e18
+        let mib = Double(bytes) / (1024 * 1024) / max(seconds, 0.001)
+        print(String(format: "Loopback throughput: %.1f MiB/s", mib))
+        try expect(mib > 10, "Loopback LAN throughput is unexpectedly low: \(mib) MiB/s")
     }
 
     private static func verifyEmptyFolder() async throws {
