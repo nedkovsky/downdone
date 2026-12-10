@@ -175,12 +175,14 @@ fn attempt_limit<K: std::hash::Hash + Eq>(
     true
 }
 /// Sender-side state kept while a transfer waits for Continue.
+#[derive(Clone)]
 struct OutgoingResumeRecord {
     row_id: Uuid,
     address: SocketAddr,
     state: transfer::SendResumeState,
 }
 /// Receiver-side state kept while a transfer waits for Continue.
+#[derive(Clone)]
 struct IncomingResumeRecord {
     row_id: Uuid,
     address: SocketAddr,
@@ -901,7 +903,7 @@ impl LanShareManager {
                 }
                 Err(error) => {
                     let row = manager.release_connection(id);
-                    manager.finish(row, Err(error));
+                    manager.fail_connection(row, error);
                 }
             }
         });
@@ -1052,6 +1054,28 @@ impl LanShareManager {
         });
     }
 
+    /// A dropped resume keeps its retained state; anything else fails the row.
+    fn fail_connection(&self, row: Uuid, error: io::Error) {
+        let message = error.to_string();
+        let retained = self.update(|s| {
+            let known = s.outgoing_resumes.values().any(|r| r.row_id == row)
+                || s.incoming_resumes.values().any(|r| r.row_id == row);
+            if known && is_resumable(&error) {
+                if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row) {
+                    t.status = "interrupted".into();
+                    t.error = Some(message.clone());
+                    t.can_resume = true;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if !retained {
+            self.finish(row, Err(error));
+        }
+    }
+
     /// Clears per-connection bookkeeping and returns the transfer row it served.
     fn release_connection(&self, id: Uuid) -> Uuid {
         self.update(|s| {
@@ -1118,15 +1142,16 @@ impl LanShareManager {
         let manager = self.clone();
         let found = self.update(|s| -> Option<(Uuid, transfer::ResumeRole)> {
             if request.direction == "sender" {
-                let record = s.incoming_resumes.remove(&request.transfer_id)?;
+                let record = s.incoming_resumes.get(&request.transfer_id).cloned()?;
                 if record.state.manifest_hash != request.manifest_hash
                     || !same_identity(&record.state.sender_id, &request.sender_id)
                 {
-                    s.incoming_resumes
-                        .insert(request.transfer_id.clone(), record);
                     return None;
                 }
                 let row_id = record.row_id;
+                if s.resume_operation_rows.values().any(|r| *r == row_id) {
+                    return None;
+                }
                 s.resume_operation_rows.insert(id, row_id);
                 s.incoming_names.insert(row_id, record.state.sender_name.clone());
                 if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
@@ -1136,15 +1161,16 @@ impl LanShareManager {
                 }
                 Some((row_id, transfer::ResumeRole::Receive(record.state)))
             } else if request.direction == "receiver" {
-                let record = s.outgoing_resumes.remove(&request.transfer_id)?;
+                let record = s.outgoing_resumes.get(&request.transfer_id).cloned()?;
                 if record.state.manifest_hash != request.manifest_hash
                     || !same_identity(&record.state.sender_id, &request.sender_id)
                 {
-                    s.outgoing_resumes
-                        .insert(request.transfer_id.clone(), record);
                     return None;
                 }
                 let row_id = record.row_id;
+                if s.resume_operation_rows.values().any(|r| *r == row_id) {
+                    return None;
+                }
                 s.resume_operation_rows.insert(id, row_id);
                 if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
                     t.status = "waitingForReceiver".into();
