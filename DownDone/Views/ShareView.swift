@@ -54,14 +54,14 @@ struct ShareView: View {
                             HStack(alignment: .top, spacing: columnSpacing) {
                                 shareMainColumn
                                     .frame(width: mainWidth, alignment: .leading)
-                                LANQuickNotesCard()
+                                notesColumn
                                     .frame(width: notesWidth, alignment: .leading)
                             }
                             .frame(width: availableWidth, alignment: .leading)
                         } else {
                             VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
                                 shareMainColumn
-                                LANQuickNotesCard()
+                                notesColumn
                             }
                             .frame(maxWidth: 900, alignment: .leading)
                         }
@@ -84,6 +84,19 @@ struct ShareView: View {
         .onChange(of: appModel.pendingShareURLs) { _, newValue in
             guard !newValue.isEmpty else { return }
             addPendingShareURLs()
+        }
+    }
+
+    private var hasSessions: Bool {
+        !shareManager.sessions.isEmpty || !torrentShareManager.sessions.isEmpty || !lanShareTransfers.isEmpty
+    }
+
+    private var notesColumn: some View {
+        VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
+            LANQuickNotesCard()
+            if hasSessions {
+                sessionsSection
+            }
         }
     }
 
@@ -117,10 +130,6 @@ struct ShareView: View {
                 }
                 .padding(12)
                 .background(cardBackground)
-            }
-
-            if !shareManager.sessions.isEmpty || !torrentShareManager.sessions.isEmpty || !lanShareTransfers.isEmpty {
-                sessionsSection
             }
 
             shareFooter
@@ -270,13 +279,6 @@ struct ShareView: View {
         }
         .padding(.vertical, 12)
         .padding(.horizontal, 12)
-        .background(palette.green.opacity(colorScheme == .dark ? 0.09 : 0.07),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.green.opacity(colorScheme == .dark ? 0.30 : 0.24), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
     }
 
     private var connectedRecipients: [DropRecipientInfo] {
@@ -395,6 +397,20 @@ struct ShareView: View {
                 Label(L10n.t("Add"), systemImage: "plus")
             }
             .buttonStyle(.bordered)
+            if canSendAsZip, !lanShareManager.peers.isEmpty {
+                Menu {
+                    ForEach(lanShareManager.peers) { peer in
+                        Button(peer.name) {
+                            lanShareManager.sendAsZip(selectedItems.map(\.url), to: peer)
+                        }
+                    }
+                } label: {
+                    Label(L10n.t("Send as ZIP"), systemImage: "archivebox")
+                }
+                .buttonStyle(.bordered)
+                .fixedSize()
+                .help(L10n.t("Send as ZIP"))
+            }
             Button(L10n.t("Clear")) { selectedItems.removeAll() }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
@@ -433,11 +449,13 @@ struct ShareView: View {
                             lanShareManager.sendAsZip(selectedItems.map(\.url), to: peer)
                         }
                         .buttonStyle(.bordered)
+                        .fixedSize()
                         .help(L10n.t("Send as ZIP"))
                         .disabled(selectedItems.isEmpty)
                     }
                     Button(L10n.t("Send")) { lanShareManager.send(selectedItems.map(\.url), to: peer) }
                         .buttonStyle(.borderedProminent)
+                        .fixedSize()
                         .help(L10n.f("Send to %@", peer.name))
                         .disabled(selectedItems.isEmpty)
                 }
@@ -467,7 +485,10 @@ struct ShareView: View {
                 }
             }
             Spacer(minLength: 4)
-            HStack(spacing: 6, content: actions)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6, content: actions)
+                VStack(alignment: .trailing, spacing: 6, content: actions)
+            }
         }
         .padding(10)
         .background(palette.soft.opacity(0.65), in: RoundedRectangle(cornerRadius: 9))
