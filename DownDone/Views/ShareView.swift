@@ -289,6 +289,10 @@ struct ShareView: View {
         return recipients
     }
 
+    private var canSendAsZip: Bool {
+        selectedItems.count > 1 || (selectedItems.count == 1 && selectedItems[0].isDirectory)
+    }
+
     private static func recipientID(for peer: LANPeer) -> String { "lan:" + peer.id }
 
     private func isRecipientBusy(_ id: String) -> Bool {
@@ -424,6 +428,14 @@ struct ShareView: View {
             ForEach(lanShareManager.peers) { peer in
                 deviceRow(peer.name, detail: peer.os == "macos" ? "macOS · LAN" : "Windows · LAN",
                           icon: "desktopcomputer") {
+                    if canSendAsZip {
+                        Button(L10n.t("Send as ZIP")) {
+                            lanShareManager.sendAsZip(selectedItems.map(\.url), to: peer)
+                        }
+                        .buttonStyle(.bordered)
+                        .help(L10n.t("Send as ZIP"))
+                        .disabled(selectedItems.isEmpty)
+                    }
                     Button(L10n.t("Send")) { lanShareManager.send(selectedItems.map(\.url), to: peer) }
                         .buttonStyle(.borderedProminent)
                         .help(L10n.f("Send to %@", peer.name))

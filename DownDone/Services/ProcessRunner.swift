@@ -68,6 +68,7 @@ final class ProcessRunner: @unchecked Sendable {
         standardInput: FileHandle? = nil,
         outputLimit: Int? = nil,
         terminateProcessTree: Bool = false,
+        currentDirectoryURL: URL? = nil,
         onProcessStarted: ProcessStartedHandler? = nil,
         onOutput: ProcessOutputHandler? = nil
     ) async throws -> ProcessResult {
@@ -81,6 +82,7 @@ final class ProcessRunner: @unchecked Sendable {
             standardInput: standardInput,
             outputLimit: outputLimit,
             terminateProcessTree: terminateProcessTree,
+            currentDirectoryURL: currentDirectoryURL,
             onProcessStarted: onProcessStarted,
             onOutput: onOutput
         )
@@ -126,6 +128,7 @@ private final class ProcessExecution: @unchecked Sendable {
         standardInput: FileHandle?,
         outputLimit: Int?,
         terminateProcessTree: Bool,
+        currentDirectoryURL: URL?,
         onProcessStarted: ProcessStartedHandler?,
         onOutput: ProcessOutputHandler?
     ) {
@@ -136,6 +139,7 @@ private final class ProcessExecution: @unchecked Sendable {
         self.onOutput = onOutput
         process.executableURL = executableURL
         process.arguments = arguments
+        process.currentDirectoryURL = currentDirectoryURL
         if let environment {
             process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, override in
                 override

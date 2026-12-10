@@ -135,6 +135,7 @@ final class LANShareManager: ObservableObject {
         let rowID: UUID
         let state: LANSenderResumeState
         let peer: LANPeer
+        let cleanupURL: URL?
     }
 
     private struct IncomingResumeRecord {
@@ -317,6 +318,43 @@ final class LANShareManager: ObservableObject {
     }
 
     func send(_ urls: [URL], to peer: LANPeer) {
+        beginOutgoing(urls: urls, to: peer, cleanupURL: nil)
+    }
+
+    /// Builds a ZIP in a private temp directory and sends it as a single file.
+    func sendAsZip(_ urls: [URL], to peer: LANPeer) {
+        guard !urls.isEmpty, !stopped,
+              let currentPeer = peers.first(where: { $0.id == peer.id }) else { return }
+        guard operations.values.filter({ !$0.isIncoming }).count < 2,
+              !operations.values.contains(where: { !$0.isIncoming && $0.peerID == peer.id }) else {
+            setActionError(L10n.t("Too many local transfers are active."))
+            return
+        }
+        setActionError(nil)
+        let id = UUID()
+        let operation = Operation(isIncoming: false, peerID: peer.id)
+        operations[id] = operation
+        let name = Self.zipName(for: urls)
+        insertTransfer(LANTransferItem(
+            id: id, name: name, peerName: currentPeer.name, isIncoming: false, state: .preparing
+        ))
+        let identity = LANIdentity(id: deviceID, name: deviceName, os: "macos", signingKey: signingKey)
+        operation.task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let archive = try await Self.makeZip(urls: urls, name: name)
+                try Task.checkCancellation()
+                await self.performOutgoing(
+                    id: id, operation: operation, urls: [archive.url],
+                    peer: currentPeer, identity: identity, cleanupURL: archive.directory
+                )
+            } catch {
+                self.finish(id, deliveredURL: nil, error: error)
+            }
+        }
+    }
+
+    private func beginOutgoing(urls: [URL], to peer: LANPeer, cleanupURL: URL?) {
         guard !stopped, !urls.isEmpty, let currentPeer = peers.first(where: { $0.id == peer.id }) else { return }
         guard operations.values.filter({ !$0.isIncoming }).count < 2,
               !operations.values.contains(where: { !$0.isIncoming && $0.peerID == peer.id }) else {
@@ -324,7 +362,6 @@ final class LANShareManager: ObservableObject {
             return
         }
         setActionError(nil)
-
         let id = UUID()
         let operation = Operation(isIncoming: false, peerID: peer.id)
         operations[id] = operation
@@ -333,71 +370,92 @@ final class LANShareManager: ObservableObject {
             id: id, name: initialName, peerName: currentPeer.name, isIncoming: false, state: .preparing
         ))
         let identity = LANIdentity(id: deviceID, name: deviceName, os: "macos", signingKey: signingKey)
-        let progressThrottle = LANProgressThrottle()
-        let transferID = id.uuidString
-
         operation.task = Task { [weak self] in
             guard let self else { return }
-            let preparation = Task.detached(priority: .userInitiated) {
-                try Task.checkCancellation()
-                return try P2PFileManifestBuilder.buildForLAN(from: urls)
+            await self.performOutgoing(
+                id: id, operation: operation, urls: urls,
+                peer: currentPeer, identity: identity, cleanupURL: cleanupURL
+            )
+        }
+    }
+
+    private func performOutgoing(
+        id: UUID, operation: Operation, urls: [URL], peer: LANPeer,
+        identity: LANIdentity, cleanupURL: URL?
+    ) async {
+        let progressThrottle = LANProgressThrottle()
+        let transferID = id.uuidString
+        let preparation = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try P2PFileManifestBuilder.buildForLAN(from: urls)
+        }
+        do {
+            let prepared = try await withTaskCancellationHandler {
+                try await preparation.value
+            } onCancel: {
+                preparation.cancel()
             }
-            do {
-                let prepared = try await withTaskCancellationHandler {
-                    try await preparation.value
-                } onCancel: {
-                    preparation.cancel()
-                }
-                try Task.checkCancellation()
-                self.updateTransfer(id) {
-                    $0.name = prepared.manifest.shareName
-                    $0.totalBytes = prepared.manifest.totalSize
-                }
-                self.outgoingResumes[transferID] = OutgoingResumeRecord(
-                    rowID: id,
-                    state: LANSenderResumeState(
-                        transferID: transferID,
-                        manifestHash: LANTransfer.manifestHash(prepared.manifest),
-                        peerID: currentPeer.id,
-                        prepared: prepared,
-                        identity: identity
-                    ),
-                    peer: currentPeer
-                )
-                self.armTimeout(id, after: Self.connectionTimeout)
-                let socket = try await self.connect(to: currentPeer.endpoint, operation: operation)
-                let peerSupportsResume = try await LANTransfer.send(
-                    over: socket, prepared: prepared, identity: identity,
-                    confirmation: { [weak self] _ in
-                        guard let self else { throw CancellationError() }
-                        try Task.checkCancellation()
-                        await self.updateTransfer(id) { $0.state = .waiting }
-                        await self.armTimeout(id, after: Self.peerDecisionTimeout)
-                        return true
-                    },
-                    progress: { [weak self] bytes, total in
-                        if await progressThrottle.shouldReport(bytes: bytes, total: total) {
-                            await self?.recordProgress(id, bytes: bytes, total: total)
-                        }
-                    },
+            try Task.checkCancellation()
+            updateTransfer(id) {
+                $0.name = prepared.manifest.shareName
+                $0.totalBytes = prepared.manifest.totalSize
+            }
+            outgoingResumes[transferID] = OutgoingResumeRecord(
+                rowID: id,
+                state: LANSenderResumeState(
                     transferID: transferID,
-                    supportsResume: true,
-                    onResumeSupport: { [weak self] supported in
-                        await self?.markResumeSupport(id, supported: supported)
+                    manifestHash: LANTransfer.manifestHash(prepared.manifest),
+                    peerID: peer.id,
+                    prepared: prepared,
+                    identity: identity
+                ),
+                peer: peer,
+                cleanupURL: cleanupURL
+            )
+            armTimeout(id, after: Self.connectionTimeout)
+            let socket = try await connect(to: peer.endpoint, operation: operation)
+            let peerSupportsResume = try await LANTransfer.send(
+                over: socket, prepared: prepared, identity: identity,
+                confirmation: { [weak self] _ in
+                    guard let self else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    await self.updateTransfer(id) { $0.state = .waiting }
+                    await self.armTimeout(id, after: Self.peerDecisionTimeout)
+                    return true
+                },
+                progress: { [weak self] bytes, total in
+                    if await progressThrottle.shouldReport(bytes: bytes, total: total) {
+                        await self?.recordProgress(id, bytes: bytes, total: total)
                     }
-                )
-                operation.peerSupportsResume = peerSupportsResume
-                self.outgoingResumes.removeValue(forKey: transferID)
-                self.finish(id, deliveredURL: nil, error: nil)
-            } catch {
-                if operation.peerSupportsResume, Self.isResumable(error) {
-                    self.markInterrupted(id)
-                } else {
-                    self.outgoingResumes.removeValue(forKey: transferID)
-                    self.finish(id, deliveredURL: nil, error: error)
+                },
+                transferID: transferID,
+                supportsResume: true,
+                onResumeSupport: { [weak self] supported in
+                    await self?.markResumeSupport(id, supported: supported)
                 }
+            )
+            operation.peerSupportsResume = peerSupportsResume
+            discardOutgoingRecords(rowID: id)
+            finish(id, deliveredURL: nil, error: nil)
+        } catch {
+            if operation.peerSupportsResume, Self.isResumable(error) {
+                markInterrupted(id)
+            } else {
+                discardOutgoingRecords(rowID: id)
+                finish(id, deliveredURL: nil, error: error)
             }
         }
+    }
+
+    private static func removeCleanup(_ url: URL?) {
+        guard let url else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func discardOutgoingRecords(rowID: UUID) {
+        let matches = outgoingResumes.filter { $0.value.rowID == rowID }
+        for record in matches.values { Self.removeCleanup(record.cleanupURL) }
+        outgoingResumes = outgoingResumes.filter { $0.value.rowID != rowID }
     }
 
     private func markResumeSupport(_ id: UUID, supported: Bool) {
@@ -426,6 +484,102 @@ final class LANShareManager: ObservableObject {
             $0.bytesPerSecond = 0
             $0.error = nil
         }
+    }
+
+    private static func zipName(for urls: [URL]) -> String {
+        let base = urls.count == 1 ? urls[0].lastPathComponent : L10n.t("Local transfer")
+        let name = base.lowercased().hasSuffix(".zip") ? base : base + ".zip"
+        return (try? P2PPathPolicy.validateShareName(name)) ?? "Local transfer.zip"
+    }
+
+    private static func makeZip(urls: [URL], name: String) async throws -> (url: URL, directory: URL) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DownDone-zip-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            let archive = directory.appendingPathComponent(name, isDirectory: false)
+
+            guard let ancestor = commonAncestor(of: urls) else {
+                throw P2PShareError.ioError(L10n.t("Could not prepare the ZIP archive."))
+            }
+            let ancestorPrefix = ancestor.path.hasSuffix("/") ? ancestor.path : ancestor.path + "/"
+            var relatives: [String] = []
+            for url in urls {
+                let path = url.standardizedFileURL.path
+                guard path.hasPrefix(ancestorPrefix) else {
+                    throw P2PShareError.ioError(L10n.t("Could not prepare the ZIP archive."))
+                }
+                let relative = String(path.dropFirst(ancestorPrefix.count))
+                guard !relative.isEmpty, !relative.split(separator: "/").contains("..") else {
+                    throw P2PShareError.ioError(L10n.t("Could not prepare the ZIP archive."))
+                }
+                relatives.append(relative)
+            }
+
+            let total = totalSize(of: urls)
+            if let capacity = try? directory.resourceValues(
+                forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+            ).volumeAvailableCapacityForImportantUsage,
+               total > UInt64(capacity) {
+                throw P2PShareError.ioError(L10n.t("There is not enough free space for this transfer."))
+            }
+
+            let result = try await ProcessRunner.shared.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/zip"),
+                arguments: ["-r", "-0", "-y", "-q", archive.path] + relatives,
+                timeout: 24 * 60 * 60,
+                environment: nil,
+                outputLimit: 64 * 1_024,
+                terminateProcessTree: true,
+                currentDirectoryURL: ancestor
+            )
+            guard result.exitCode == 0, !result.timedOut,
+                  let size = try? archive.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size > 0 else {
+                throw P2PShareError.ioError(L10n.t("Could not prepare the ZIP archive."))
+            }
+            return (archive, directory)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    private static func commonAncestor(of urls: [URL]) -> URL? {
+        let directories = urls.map { $0.deletingLastPathComponent().standardizedFileURL.pathComponents }
+        guard var prefix = directories.first else { return nil }
+        for components in directories.dropFirst() {
+            var count = 0
+            while count < prefix.count, count < components.count, prefix[count] == components[count] {
+                count += 1
+            }
+            prefix = Array(prefix.prefix(count))
+        }
+        guard !prefix.isEmpty else { return nil }
+        return URL(fileURLWithPath: NSString.path(withComponents: prefix), isDirectory: true)
+    }
+
+    private static func totalSize(of urls: [URL]) -> UInt64 {
+        var total: UInt64 = 0
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            if values?.isDirectory == true {
+                let enumerator = FileManager.default.enumerator(
+                    at: url, includingPropertiesForKeys: keys, options: [.skipsPackageDescendants]
+                )
+                while let child = enumerator?.nextObject() as? URL {
+                    let childValues = try? child.resourceValues(forKeys: Set(keys))
+                    if childValues?.isRegularFile == true {
+                        total += UInt64(max(0, childValues?.fileSize ?? 0))
+                    }
+                }
+            } else {
+                total += UInt64(max(0, values?.fileSize ?? 0))
+            }
+        }
+        return total
     }
 
     func confirm(_ id: UUID, code: String) -> Bool {
@@ -500,7 +654,7 @@ final class LANShareManager: ObservableObject {
 
     func remove(_ id: UUID) {
         guard operations[id] == nil else { return }
-        outgoingResumes = outgoingResumes.filter { $0.value.rowID != id }
+        discardOutgoingRecords(rowID: id)
         incomingResumes = incomingResumes.filter { $0.value.rowID != id }
         resumeRowSamples.removeValue(forKey: id)
         transfers.removeAll { $0.id == id }
@@ -545,13 +699,13 @@ final class LANShareManager: ObservableObject {
                         }
                     }
                 )
-                self.outgoingResumes.removeValue(forKey: record.state.transferID)
+                self.discardOutgoingRecords(rowID: record.rowID)
                 self.finish(record.rowID, deliveredURL: nil, error: nil)
             } catch {
                 if Self.isResumable(error) {
                     self.markInterrupted(record.rowID)
                 } else {
-                    self.outgoingResumes.removeValue(forKey: record.state.transferID)
+                    self.discardOutgoingRecords(rowID: record.rowID)
                     self.finish(record.rowID, deliveredURL: nil, error: error)
                 }
             }
@@ -1268,7 +1422,7 @@ final class LANShareManager: ObservableObject {
                 $0.error = nil
             }
         } else {
-            outgoingResumes = outgoingResumes.filter { $0.value.rowID != rowID }
+            discardOutgoingRecords(rowID: rowID)
             incomingResumes = incomingResumes.filter { $0.value.rowID != rowID }
             updateTransfer(rowID) {
                 $0.state = .failed
@@ -1282,7 +1436,7 @@ final class LANShareManager: ObservableObject {
         resumeRowSamples.removeValue(forKey: rowID)
         finishResumeOperation(operationID)
         if sent {
-            outgoingResumes = outgoingResumes.filter { $0.value.rowID != rowID }
+            discardOutgoingRecords(rowID: rowID)
         } else {
             incomingResumes = incomingResumes.filter { $0.value.rowID != rowID }
         }
