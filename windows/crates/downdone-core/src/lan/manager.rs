@@ -885,20 +885,24 @@ impl LanShareManager {
                         s.cancels.remove(&id);
                     });
                 }
-                Ok(transfer::IncomingResult::File(path)) => manager.finish(id, Ok(Some(path))),
+                // A resume connection is synthetic; the real row is the
+                // interrupted transfer recorded by the resolver.
+                Ok(transfer::IncomingResult::File(path)) => {
+                    let row = manager.release_connection(id);
+                    manager.finish(row, Ok(Some(path)));
+                }
                 Ok(transfer::IncomingResult::Sent) => {
-                    let row = manager
-                        .update(|s| s.resume_operation_rows.remove(&id))
-                        .unwrap_or(id);
+                    let row = manager.release_connection(id);
                     manager.finish(row, Ok(None));
                 }
                 Ok(transfer::IncomingResult::Interrupted(state)) => {
-                    let row = manager
-                        .update(|s| s.resume_operation_rows.remove(&id))
-                        .unwrap_or(id);
+                    let row = manager.release_connection(id);
                     manager.mark_interrupted_incoming(row, addr, state);
                 }
-                Err(error) => manager.finish(id, Err(error)),
+                Err(error) => {
+                    let row = manager.release_connection(id);
+                    manager.finish(row, Err(error));
+                }
             }
         });
     }
@@ -1048,6 +1052,15 @@ impl LanShareManager {
         });
     }
 
+    /// Clears per-connection bookkeeping and returns the transfer row it served.
+    fn release_connection(&self, id: Uuid) -> Uuid {
+        self.update(|s| {
+            s.incoming_ips.remove(&id);
+            s.cancels.remove(&id);
+            s.resume_operation_rows.remove(&id).unwrap_or(id)
+        })
+    }
+
     fn mark_interrupted_incoming(
         &self,
         row_id: Uuid,
@@ -1061,6 +1074,7 @@ impl LanShareManager {
         let completed_bytes = state.completed_bytes;
         self.update(|s| {
             s.cancels.remove(&row_id);
+            s.incoming_ips.remove(&row_id);
             s.outgoing.remove(&row_id);
             s.resume_operation_rows.remove(&row_id);
             s.incoming_names
