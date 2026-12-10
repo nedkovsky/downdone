@@ -181,11 +181,12 @@ struct OutgoingResumeRecord {
     address: SocketAddr,
     state: transfer::SendResumeState,
 }
-/// Receiver-side state kept while a transfer waits for Continue.
+/// Receiver-side state kept while a transfer waits for Continue. The sender's
+/// listening endpoint is resolved from live discovery when the transfer is
+/// resumed, never from the ephemeral port of the interrupted connection.
 #[derive(Clone)]
 struct IncomingResumeRecord {
     row_id: Uuid,
-    address: SocketAddr,
     state: Box<transfer::ReceiveResumeState>,
 }
 /// Work selected by [`LanShareManager::resume_transfer`].
@@ -279,6 +280,9 @@ struct Inner {
     state: Mutex<State>,
     events: watch::Sender<LanSnapshot>,
     control: tokio::sync::Mutex<()>,
+    /// Deterministic loopback tests enable this on their manager only.
+    #[cfg(test)]
+    allow_loopback: std::sync::atomic::AtomicBool,
 }
 #[derive(Clone)]
 pub struct LanShareManager {
@@ -322,6 +326,8 @@ impl LanShareManager {
                 daemon,
                 events,
                 control: tokio::sync::Mutex::new(()),
+                #[cfg(test)]
+                allow_loopback: std::sync::atomic::AtomicBool::new(false),
                 state: Mutex::new(State {
                     snapshot,
                     notes,
@@ -360,6 +366,18 @@ impl LanShareManager {
         let r = f(&mut s);
         self.inner.events.send_replace(s.snapshot.clone());
         r
+    }
+    fn same_subnet(&self, ip: IpAddr) -> io::Result<bool> {
+        #[cfg(test)]
+        if self
+            .inner
+            .allow_loopback
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && ip.is_loopback()
+        {
+            return Ok(true);
+        }
+        network::same_subnet(ip)
     }
     pub fn snapshot(&self) -> LanSnapshot {
         self.inner.state.lock().unwrap().snapshot.clone()
@@ -451,7 +469,10 @@ impl LanShareManager {
     pub fn add_note(&self, text: &str) -> Result<LanNote, String> {
         let (device_id, device_name) = {
             let s = self.inner.state.lock().unwrap();
-            (self.inner.identity.id.clone(), s.snapshot.device_name.clone())
+            (
+                self.inner.identity.id.clone(),
+                s.snapshot.device_name.clone(),
+            )
         };
         let note = self.update(|s| {
             let note = s.notes.add(text, &device_id, &device_name)?;
@@ -564,7 +585,7 @@ impl LanShareManager {
             let peer_rev = peer.notes_revision.clone();
             let handle = tokio::spawn(async move {
                 let work = async {
-                    if !network::same_subnet(peer.address.ip()).unwrap_or(false) {
+                    if !manager.same_subnet(peer.address.ip()).unwrap_or(false) {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "peer is not on the local subnet",
@@ -765,7 +786,7 @@ impl LanShareManager {
         }
     }
     fn incoming_connection(&self, stream: TcpStream, addr: SocketAddr) {
-        if !network::same_subnet(addr.ip()).unwrap_or(false) || stream.set_nodelay(true).is_err() {
+        if !self.same_subnet(addr.ip()).unwrap_or(false) || stream.set_nodelay(true).is_err() {
             return;
         }
         let id = Uuid::new_v4();
@@ -899,7 +920,7 @@ impl LanShareManager {
                 }
                 Ok(transfer::IncomingResult::Interrupted(state)) => {
                     let row = manager.release_connection(id);
-                    manager.mark_interrupted_incoming(row, addr, state);
+                    manager.mark_interrupted_incoming(row, state);
                 }
                 Err(error) => {
                     let row = manager.release_connection(id);
@@ -963,7 +984,7 @@ impl LanShareManager {
                         t.status = "connecting".into();
                     }
                 });
-                if !network::same_subnet(peer.address.ip())? {
+                if !manager.same_subnet(peer.address.ip())? {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "peer is not on the local subnet",
@@ -981,7 +1002,7 @@ impl LanShareManager {
                 stream.set_nodelay(true)?;
                 let confirm_manager = manager.clone();
                 let progress_manager = manager.clone();
-                peer_supports_resume = transfer::send_transfer_resumable(
+                let sent = transfer::send_transfer_resumable(
                     stream,
                     manifest,
                     manager
@@ -999,15 +1020,22 @@ impl LanShareManager {
                     },
                     move |p| progress_manager.progress(id, p),
                     Some(transfer_id.as_str()),
-                    |_| {},
+                    // Remember the receiver's answer as soon as it arrives: a
+                    // drop while streaming must still be resumable even though
+                    // the call itself ends with an error.
+                    |supported| peer_supports_resume = supported,
                 )
-                .await?;
+                .await;
+                peer_supports_resume |= sent?;
                 Ok::<(), std::io::Error>(())
             };
             let result = tokio::select! { r = work => r, _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
             match result {
                 Ok(()) => manager.finish(id, Ok(None)),
-                Err(error) => match (peer_supports_resume && is_resumable(&error), manifest_state.take()) {
+                Err(error) => match (
+                    peer_supports_resume && is_resumable(&error),
+                    manifest_state.take(),
+                ) {
                     (true, Some(manifest)) => {
                         let state = transfer::SendResumeState {
                             transfer_id,
@@ -1085,12 +1113,7 @@ impl LanShareManager {
         })
     }
 
-    fn mark_interrupted_incoming(
-        &self,
-        row_id: Uuid,
-        address: SocketAddr,
-        state: Box<transfer::ReceiveResumeState>,
-    ) {
+    fn mark_interrupted_incoming(&self, row_id: Uuid, state: Box<transfer::ReceiveResumeState>) {
         let transfer_id = state.transfer_id.clone();
         let sender_id = state.sender_id.clone();
         let sender_name = state.sender_name.clone();
@@ -1101,16 +1124,9 @@ impl LanShareManager {
             s.incoming_ips.remove(&row_id);
             s.outgoing.remove(&row_id);
             s.resume_operation_rows.remove(&row_id);
-            s.incoming_names
-                .insert(row_id, sender_name.clone());
-            s.incoming_resumes.insert(
-                transfer_id,
-                IncomingResumeRecord {
-                    row_id,
-                    address,
-                    state,
-                },
-            );
+            s.incoming_names.insert(row_id, sender_name.clone());
+            s.incoming_resumes
+                .insert(transfer_id, IncomingResumeRecord { row_id, state });
             if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
                 t.status = "interrupted".into();
                 t.sas = None;
@@ -1153,7 +1169,8 @@ impl LanShareManager {
                     return None;
                 }
                 s.resume_operation_rows.insert(id, row_id);
-                s.incoming_names.insert(row_id, record.state.sender_name.clone());
+                s.incoming_names
+                    .insert(row_id, record.state.sender_name.clone());
                 if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
                     t.status = "waitingForSender".into();
                     t.error = None;
@@ -1223,7 +1240,19 @@ impl LanShareManager {
                 .map(|(key, _)| key.clone())
             {
                 let record = s.incoming_resumes.get(&key).ok_or("nothing to resume")?;
-                let plan = ResumePlan::Receive(record.address, record.state.clone());
+                let state = record.state.clone();
+                // The accepted connection's source port is ephemeral. Continue
+                // against the sender's current mDNS listening endpoint and give
+                // up when discovery cannot provide one.
+                let address = s
+                    .snapshot
+                    .peers
+                    .iter()
+                    .find(|peer| same_identity(&peer.id, &state.sender_id))
+                    .map(|peer| peer.address)
+                    .filter(|address| self.same_subnet(address.ip()).unwrap_or(false))
+                    .ok_or_else(|| "sender is not discoverable".to_owned())?;
+                let plan = ResumePlan::Receive(address, state);
                 s.cancels.insert(row_id, cancel);
                 if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
                     t.status = "connecting".into();
@@ -1271,7 +1300,7 @@ impl LanShareManager {
                                 Ok(ResumeOutcome::Done(Some(path)))
                             }
                             transfer::Received::Interrupted(state) => {
-                                manager.mark_interrupted_incoming(row_id, address, state);
+                                manager.mark_interrupted_incoming(row_id, state);
                                 Ok(ResumeOutcome::Interrupted)
                             }
                         }
@@ -1419,11 +1448,30 @@ impl LanShareManager {
             self.forget_resume(id);
             return;
         }
-        self.update(|s| {
+        // A remote peer's resume connection carries a synthetic connection id
+        // while the UI only knows the interrupted row. Cancel every operation
+        // mapped to this row, taking each completion sender exactly once.
+        let targets = self.update(|s| {
+            let mut targets = Vec::new();
             if let Some(tx) = s.cancels.remove(&id) {
-                let _ = tx.send(());
+                targets.push(tx);
             }
+            let operations: Vec<Uuid> = s
+                .resume_operation_rows
+                .iter()
+                .filter(|(_, row)| **row == id)
+                .map(|(operation, _)| *operation)
+                .collect();
+            for operation in operations {
+                if let Some(tx) = s.cancels.remove(&operation) {
+                    targets.push(tx);
+                }
+            }
+            targets
         });
+        for tx in targets {
+            let _ = tx.send(());
+        }
     }
     pub fn dismiss_last_received(&self, id: Uuid) {
         self.update(|s| {
@@ -1575,18 +1623,33 @@ impl LanShareManager {
     pub fn finish_received_file(&self, id: Uuid, result: io::Result<PathBuf>) {
         self.finish(id, result.map(Some));
     }
-    pub(super) fn begin_ftp_upload(&self, id: Uuid, name: &str) -> io::Result<oneshot::Receiver<()>> {
+    pub(super) fn begin_ftp_upload(
+        &self,
+        id: Uuid,
+        name: &str,
+    ) -> io::Result<oneshot::Receiver<()>> {
         let (cancel, cancellation) = oneshot::channel();
         self.update(|state| {
             if state.stopped {
-                return Err(io::Error::new(std::io::ErrorKind::Interrupted, "DownDone closed"));
+                return Err(io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "DownDone closed",
+                ));
             }
             let transfers = &mut state.snapshot.transfers;
             let terminal_ftp = |transfer: &LanTransferInfo| {
                 transfer.peer_id == "ftp"
-                    && matches!(transfer.status.as_str(), "completed" | "cancelled" | "failed")
+                    && matches!(
+                        transfer.status.as_str(),
+                        "completed" | "cancelled" | "failed"
+                    )
             };
-            if transfers.iter().filter(|transfer| terminal_ftp(transfer)).count() >= 48 {
+            if transfers
+                .iter()
+                .filter(|transfer| terminal_ftp(transfer))
+                .count()
+                >= 48
+            {
                 if let Some(oldest) = transfers.iter().position(terminal_ftp) {
                     transfers.remove(oldest);
                 }
@@ -1707,6 +1770,127 @@ fn best_address(addresses: &std::collections::HashSet<IpAddr>, port: u16) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lan::{
+        crypto::{handshake, Channel, Role},
+        staging::Staging,
+        transfer::{
+            self, build_manifest, ReceiveResumeState, ResumeMatch, ResumeRole, SendResumeState,
+        },
+        wire::{FileComplete, Message, ResumeRequest},
+    };
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncRead, AsyncWrite};
+
+    fn test_manager() -> LanShareManager {
+        let manager =
+            LanShareManager::with_storage(LanIdentity::new(Uuid::new_v4(), "Test PC"), None)
+                .unwrap();
+        manager
+            .inner
+            .allow_loopback
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        manager
+    }
+
+    async fn lan_listener() -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("loopback listener bind");
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    fn accept_connections(manager: LanShareManager, listener: TcpListener) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok((stream, address)) = listener.accept().await {
+                manager.incoming_connection(stream, address);
+            }
+        })
+    }
+
+    fn transfer_row(manager: &LanShareManager, row: Uuid) -> Option<LanTransferInfo> {
+        manager
+            .snapshot()
+            .transfers
+            .into_iter()
+            .find(|transfer| transfer.id == row)
+    }
+
+    async fn wait_for(mut condition: impl FnMut() -> bool, what: &str) {
+        for _ in 0..2_500 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    async fn send_message<S: AsyncWrite + Unpin>(
+        stream: &mut S,
+        channel: &mut Channel,
+        message: Message,
+    ) -> io::Result<()> {
+        wire::write_frame(stream, channel.encrypt(&message.encode()?)?).await
+    }
+
+    async fn recv_message<S: AsyncRead + Unpin>(
+        stream: &mut S,
+        channel: &mut Channel,
+    ) -> io::Result<Message> {
+        Message::decode(&channel.decrypt(&wire::read_frame(stream).await?)?)
+    }
+
+    fn discovered_peer(id: &str, address: SocketAddr) -> LanPeerInfo {
+        LanPeerInfo {
+            id: id.to_owned(),
+            name: "Peer".into(),
+            os: "windows".into(),
+            address,
+            supports_notes: false,
+            notes_revision: None,
+        }
+    }
+
+    fn receive_resume_fixture(
+        destination: &Path,
+        sender_id: &str,
+        transfer_id: &str,
+    ) -> Box<ReceiveResumeState> {
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().join("shared");
+        std::fs::create_dir(&folder).unwrap();
+        let first = vec![0x11; 1024];
+        let second = vec![0x22; 2048];
+        std::fs::write(folder.join("a.bin"), &first).unwrap();
+        std::fs::write(folder.join("b.bin"), &second).unwrap();
+        let manifest = build_manifest(
+            std::slice::from_ref(&folder),
+            sender_id.into(),
+            "Sender".into(),
+        )
+        .unwrap();
+        let staging = Staging::new(destination).unwrap();
+        {
+            use std::io::Write;
+            let mut file = staging.create_file(&manifest.files[0].rel_path).unwrap();
+            file.write_all(&first).unwrap();
+            file.sync_all().unwrap();
+        }
+        Box::new(ReceiveResumeState {
+            transfer_id: transfer_id.into(),
+            manifest_hash: manifest.hash(),
+            sender_id: sender_id.into(),
+            sender_name: "Sender".into(),
+            offer: manifest.offer.clone(),
+            directories: manifest.directories.clone(),
+            files: manifest.files.clone(),
+            paths: staging.into_paths(),
+            completed_count: 1,
+            completed_bytes: first.len() as u64,
+        })
+    }
+
     #[test]
     fn rate_limit_expires_and_caps_keys() {
         let mut m = HashMap::new();
@@ -1754,5 +1938,540 @@ mod tests {
         assert!(manager.inner.state.lock().unwrap().stopped);
         assert!(!manager.snapshot().receiving_enabled);
         assert!(!manager.snapshot().browsing_enabled);
+    }
+
+    #[tokio::test]
+    async fn outgoing_drop_after_accept_resume_retains_sender_state() {
+        let (listener, address) = lan_listener().await;
+        let manager = test_manager();
+        let peer_id = Uuid::new_v4().to_string();
+        manager.update(|s| {
+            s.snapshot.peers.push(discovered_peer(&peer_id, address));
+        });
+        let source = tempfile::tempdir().unwrap();
+        let file = source.path().join("payload.bin");
+        std::fs::write(&file, vec![0x41; 512 * 1024]).unwrap();
+        let observed = Arc::new(Mutex::new(None::<String>));
+        let observed_by_server = Arc::clone(&observed);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut channel = handshake(&mut stream, Role::Receiver).await.unwrap();
+            let offer = loop {
+                match recv_message(&mut stream, &mut channel).await.unwrap() {
+                    Message::Offer(offer) => break offer,
+                    message => panic!("unexpected pre-offer message: {message:?}"),
+                }
+            };
+            assert_eq!(offer.supports_resume, Some(true));
+            *observed_by_server.lock().unwrap() = offer.transfer_id.clone();
+            loop {
+                match recv_message(&mut stream, &mut channel).await.unwrap() {
+                    Message::Ready => break,
+                    message => panic!("unexpected pre-ready message: {message:?}"),
+                }
+            }
+            send_message(&mut stream, &mut channel, Message::AcceptResume)
+                .await
+                .unwrap();
+            // Receive one manifest frame, then drop the connection mid-transfer.
+            let _ = recv_message(&mut stream, &mut channel).await;
+        });
+        let row = manager.send_paths(&peer_id, vec![file]).await.unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "interrupted"),
+            "interrupted sender row",
+        )
+        .await;
+        let transfer_id = {
+            let state = manager.inner.state.lock().unwrap();
+            assert_eq!(state.outgoing_resumes.len(), 1);
+            let (key, record) = state.outgoing_resumes.iter().next().unwrap();
+            assert_eq!(record.row_id, row);
+            assert_eq!(&record.state.transfer_id, key);
+            assert!(state.cancels.is_empty());
+            key.clone()
+        };
+        assert_eq!(transfer_id, row.to_string());
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some(transfer_id.as_str())
+        );
+        let info = transfer_row(&manager, row).unwrap();
+        assert_eq!(info.status, "interrupted");
+        assert!(info.can_resume);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn receiver_resume_uses_discovery_and_survives_repeated_interruption() {
+        let (receiver_listener, receiver_address) = lan_listener().await;
+        let manager = test_manager();
+        manager.update(|s| s.snapshot.receiving_enabled = true);
+        let accept_task = accept_connections(manager.clone(), receiver_listener);
+        let sender_id = Uuid::new_v4().to_string();
+        let transfer_id = Uuid::new_v4().to_string();
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().join("shared");
+        std::fs::create_dir(&folder).unwrap();
+        let first_data = vec![0x11; 2_048];
+        let second_data = vec![0x22; 4 * 1024 * 1024];
+        std::fs::write(folder.join("a.bin"), &first_data).unwrap();
+        std::fs::write(folder.join("b.bin"), &second_data).unwrap();
+        let manifest = build_manifest(
+            std::slice::from_ref(&folder),
+            sender_id.clone(),
+            "Sender".into(),
+        )
+        .unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        let first_entry = manifest.files[0].clone();
+        let first_digest: [u8; 32] = {
+            let mut hasher = Sha256::new();
+            hasher.update(&first_data);
+            hasher.finalize().into()
+        };
+        let first_hex = first_digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let destination = tempfile::tempdir().unwrap();
+        let initial_offer = {
+            let mut offer = manifest.offer.clone();
+            offer.transfer_id = Some(transfer_id.clone());
+            offer.supports_resume = Some(true);
+            offer
+        };
+        let initial_manifest = manifest.clone();
+        let offered_first_data = first_data.clone();
+        let sender = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(receiver_address).await.unwrap();
+            let mut channel = handshake(&mut stream, Role::Sender).await.unwrap();
+            send_message(&mut stream, &mut channel, Message::Offer(initial_offer))
+                .await
+                .unwrap();
+            send_message(&mut stream, &mut channel, Message::Ready)
+                .await
+                .unwrap();
+            match recv_message(&mut stream, &mut channel).await.unwrap() {
+                Message::AcceptResume => {}
+                message => panic!("unexpected transfer answer: {message:?}"),
+            }
+            for directories in initial_manifest.directories.chunks(128) {
+                if !directories.is_empty() {
+                    send_message(
+                        &mut stream,
+                        &mut channel,
+                        Message::DirectoryBatch(directories.to_vec()),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            for files in initial_manifest.files.chunks(128) {
+                send_message(
+                    &mut stream,
+                    &mut channel,
+                    Message::ManifestBatch(files.to_vec()),
+                )
+                .await
+                .unwrap();
+            }
+            send_message(
+                &mut stream,
+                &mut channel,
+                Message::Chunk {
+                    file_id: first_entry.id,
+                    offset: 0,
+                    bytes: offered_first_data.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            send_message(
+                &mut stream,
+                &mut channel,
+                Message::FileComplete(FileComplete {
+                    file_id: first_entry.id,
+                    total_bytes: first_entry.size,
+                    sha256: first_hex,
+                }),
+            )
+            .await
+            .unwrap();
+            match recv_message(&mut stream, &mut channel).await.unwrap() {
+                Message::FileVerified { file_id, sha256 } => {
+                    assert_eq!(file_id, first_entry.id);
+                    assert_eq!(sha256, first_digest);
+                }
+                message => panic!("unexpected file answer: {message:?}"),
+            }
+            // Dropping the stream leaves the second file unfinished.
+        });
+
+        let mut request_row = None;
+        wait_for(
+            || {
+                if let Some(request) = manager
+                    .snapshot()
+                    .incoming
+                    .iter()
+                    .find(|request| request.offer.sender_id == sender_id)
+                {
+                    request_row = Some(request.id);
+                    true
+                } else {
+                    false
+                }
+            },
+            "incoming resumable offer",
+        )
+        .await;
+        let row = request_row.unwrap();
+        manager
+            .accept_incoming(row, destination.path().to_path_buf(), false)
+            .unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "interrupted"),
+            "first interruption",
+        )
+        .await;
+        sender.await.unwrap();
+        let (staging_root, staging_files) = {
+            let state = manager.inner.state.lock().unwrap();
+            assert_eq!(state.incoming_resumes.len(), 1);
+            let record = state.incoming_resumes.values().next().unwrap();
+            assert_eq!(record.row_id, row);
+            assert_eq!(record.state.sender_id, sender_id);
+            assert_eq!(record.state.completed_count, 1);
+            assert_eq!(record.state.completed_bytes, first_entry.size);
+            assert!(record.state.paths.0.is_dir());
+            (
+                record.state.paths.0.clone(),
+                record.state.paths.1.join(&first_entry.rel_path),
+            )
+        };
+        assert_eq!(std::fs::read(staging_files).unwrap(), first_data);
+
+        // Without discovery the receiver must refuse to resume rather than dial
+        // the interrupted connection's ephemeral source port.
+        let error = manager.resume_transfer(row).unwrap_err();
+        assert!(error.contains("discover"), "unexpected error: {error}");
+        {
+            let state = manager.inner.state.lock().unwrap();
+            assert_eq!(state.incoming_resumes.len(), 1);
+            assert!(state.cancels.is_empty());
+        }
+        assert!(transfer_row(&manager, row).is_some_and(|t| t.status == "interrupted"));
+
+        // The first Continue targets the listening endpoint from discovery,
+        // not the dead ephemeral source port of the interrupted connection.
+        // The UUID case must not matter when matching the sender identity.
+        let (first_listener, first_address) = lan_listener().await;
+        manager.update(|s| {
+            s.snapshot
+                .peers
+                .retain(|peer| !same_identity(&peer.id, &sender_id));
+            s.snapshot
+                .peers
+                .push(discovered_peer(&sender_id.to_uppercase(), first_address));
+        });
+        let first_manifest = manifest.clone();
+        let first_transfer = transfer_id.clone();
+        let first_sender_id = sender_id.clone();
+        let receiver_id = manager.inner.identity.id.clone();
+        let first_server = tokio::spawn(async move {
+            let (stream, _) = first_listener.accept().await.unwrap();
+            transfer::receive_incoming(
+                stream,
+                |_, _| async { None },
+                |_| {},
+                |_| unreachable!(),
+                move |request| {
+                    assert_eq!(request.direction, "receiver");
+                    Some(ResumeMatch {
+                        role: ResumeRole::Send(SendResumeState {
+                            transfer_id: first_transfer,
+                            manifest_hash: first_manifest.hash(),
+                            peer_id: receiver_id,
+                            sender_id: first_sender_id,
+                            manifest: first_manifest,
+                        }),
+                        progress: Box::new(|_| {}),
+                    })
+                },
+            )
+            .await
+        });
+        manager.resume_transfer(row).unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "transferring"),
+            "first resume streaming",
+        )
+        .await;
+        first_server.abort();
+        let _ = first_server.await;
+
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "interrupted"),
+            "second interruption",
+        )
+        .await;
+        {
+            let state = manager.inner.state.lock().unwrap();
+            let record = state
+                .incoming_resumes
+                .values()
+                .next()
+                .expect("state retained after repeated drop");
+            assert_eq!(record.row_id, row);
+            assert_eq!(record.state.completed_count, 1);
+            assert_eq!(record.state.completed_bytes, first_entry.size);
+            assert!(record.state.paths.0.is_dir());
+        }
+
+        // The endpoint moved between attempts; the next Continue resolves it again.
+        let (second_listener, second_address) = lan_listener().await;
+        manager.update(|s| {
+            s.snapshot
+                .peers
+                .retain(|peer| !same_identity(&peer.id, &sender_id));
+            s.snapshot
+                .peers
+                .push(discovered_peer(&sender_id, second_address));
+        });
+        let second_manifest = manifest.clone();
+        let second_transfer = transfer_id.clone();
+        let second_sender_id = sender_id.clone();
+        let second_receiver_id = manager.inner.identity.id.clone();
+        let second_server = tokio::spawn(async move {
+            let (stream, _) = second_listener.accept().await.unwrap();
+            transfer::receive_incoming(
+                stream,
+                |_, _| async { None },
+                |_| {},
+                |_| unreachable!(),
+                move |request| {
+                    assert_eq!(request.direction, "receiver");
+                    Some(ResumeMatch {
+                        role: ResumeRole::Send(SendResumeState {
+                            transfer_id: second_transfer,
+                            manifest_hash: second_manifest.hash(),
+                            peer_id: second_receiver_id,
+                            sender_id: second_sender_id,
+                            manifest: second_manifest,
+                        }),
+                        progress: Box::new(|_| {}),
+                    })
+                },
+            )
+            .await
+        });
+        manager.resume_transfer(row).unwrap();
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "completed"),
+            "resumed completion",
+        )
+        .await;
+        second_server.await.unwrap().unwrap();
+
+        assert_eq!(
+            std::fs::read(destination.path().join("shared/a.bin")).unwrap(),
+            first_data
+        );
+        assert_eq!(
+            std::fs::read(destination.path().join("shared/b.bin")).unwrap(),
+            second_data
+        );
+        assert!(!staging_root.exists());
+        assert!(manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .incoming_resumes
+            .is_empty());
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_remote_receive_resume_cleans_staging() {
+        let (listener, address) = lan_listener().await;
+        let manager = test_manager();
+        let sender_id = Uuid::new_v4().to_string();
+        let transfer_id = Uuid::new_v4().to_string();
+        let destination = tempfile::tempdir().unwrap();
+        let state = receive_resume_fixture(destination.path(), &sender_id, &transfer_id);
+        let staging_root = state.paths.0.clone();
+        let manifest_hash = state.manifest_hash.clone();
+        let completed_bytes = state.completed_bytes;
+        let total_bytes = state.offer.total_bytes;
+        let row = Uuid::new_v4();
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: row,
+                peer_id: sender_id.clone(),
+                direction: "incoming".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: completed_bytes,
+                total_bytes,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+            });
+            s.incoming_resumes.insert(
+                transfer_id.clone(),
+                IncomingResumeRecord { row_id: row, state },
+            );
+        });
+        let accept_task = accept_connections(manager.clone(), listener);
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut channel = handshake(&mut stream, Role::Sender).await.unwrap();
+            send_message(
+                &mut stream,
+                &mut channel,
+                Message::ResumeRequest(ResumeRequest {
+                    direction: "sender".into(),
+                    transfer_id,
+                    manifest_hash,
+                    sender_id,
+                    completed_count: None,
+                }),
+            )
+            .await
+            .unwrap();
+            match recv_message(&mut stream, &mut channel).await.unwrap() {
+                Message::ResumeState(state) => assert!(state.accepted),
+                message => panic!("unexpected resume answer: {message:?}"),
+            }
+            std::future::pending::<()>().await;
+        });
+        wait_for(
+            || {
+                manager
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .resume_operation_rows
+                    .values()
+                    .any(|mapped| *mapped == row)
+            },
+            "remote receive resume operation",
+        )
+        .await;
+        manager.cancel_transfer(row);
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"),
+            "cancelled remote receive resume",
+        )
+        .await;
+        wait_for(|| !staging_root.exists(), "staging cleanup").await;
+        {
+            let state = manager.inner.state.lock().unwrap();
+            assert!(state.incoming_resumes.is_empty());
+            assert!(state.cancels.is_empty());
+            assert!(state.resume_operation_rows.is_empty());
+        }
+        // A second cancel must not double-own or panic on the consumed sender.
+        manager.cancel_transfer(row);
+        client.abort();
+        let _ = client.await;
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_remote_send_resume_stops_the_sender_task() {
+        let (listener, address) = lan_listener().await;
+        let manager = test_manager();
+        let receiver_id = Uuid::new_v4().to_string();
+        let sender_id = manager.inner.identity.id.clone();
+        let transfer_id = Uuid::new_v4().to_string();
+        let source = tempfile::tempdir().unwrap();
+        let file = source.path().join("payload.bin");
+        std::fs::write(&file, vec![0x33; 16 * 1024 * 1024]).unwrap();
+        let manifest = build_manifest(
+            std::slice::from_ref(&file),
+            sender_id.clone(),
+            "Sender".into(),
+        )
+        .unwrap();
+        let manifest_hash = manifest.hash();
+        let total_bytes = manifest.offer.total_bytes;
+        let row = Uuid::new_v4();
+        manager.update(|s| {
+            s.snapshot.transfers.push(LanTransferInfo {
+                id: row,
+                peer_id: receiver_id.clone(),
+                direction: "outgoing".into(),
+                status: "interrupted".into(),
+                sas: None,
+                bytes_transferred: 0,
+                total_bytes,
+                current_file: String::new(),
+                error: Some("connection lost".into()),
+                can_resume: true,
+            });
+            s.outgoing_resumes.insert(
+                transfer_id.clone(),
+                OutgoingResumeRecord {
+                    row_id: row,
+                    address,
+                    state: SendResumeState {
+                        transfer_id: transfer_id.clone(),
+                        manifest_hash: manifest_hash.clone(),
+                        peer_id: receiver_id.clone(),
+                        sender_id: sender_id.clone(),
+                        manifest,
+                    },
+                },
+            );
+        });
+        let accept_task = accept_connections(manager.clone(), listener);
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut channel = handshake(&mut stream, Role::Sender).await.unwrap();
+            send_message(
+                &mut stream,
+                &mut channel,
+                Message::ResumeRequest(ResumeRequest {
+                    direction: "receiver".into(),
+                    transfer_id,
+                    manifest_hash,
+                    sender_id,
+                    completed_count: Some(0),
+                }),
+            )
+            .await
+            .unwrap();
+            match recv_message(&mut stream, &mut channel).await.unwrap() {
+                Message::ResumeState(state) => assert!(state.accepted),
+                message => panic!("unexpected resume answer: {message:?}"),
+            }
+            // Stop reading so the sender task is still running when cancelled.
+            std::future::pending::<()>().await;
+        });
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "transferring"),
+            "remote send resume streaming",
+        )
+        .await;
+        manager.cancel_transfer(row);
+        wait_for(
+            || transfer_row(&manager, row).is_some_and(|t| t.status == "cancelled"),
+            "cancelled remote send resume",
+        )
+        .await;
+        {
+            let state = manager.inner.state.lock().unwrap();
+            assert!(state.outgoing_resumes.is_empty());
+            assert!(state.cancels.is_empty());
+            assert!(state.resume_operation_rows.is_empty());
+        }
+        manager.cancel_transfer(row);
+        client.abort();
+        let _ = client.await;
+        accept_task.abort();
     }
 }
