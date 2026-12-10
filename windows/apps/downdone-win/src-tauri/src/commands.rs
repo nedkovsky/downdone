@@ -1039,6 +1039,17 @@ pub fn lan_cancel_transfer(state: Shared<'_>, transfer_id: Uuid) {
     state.lan_manager.cancel_transfer(transfer_id);
 }
 #[tauri::command]
+pub fn lan_resume_transfer(state: Shared<'_>, transfer_id: Uuid) -> Result<(), CommandError> {
+    state
+        .lan_manager
+        .resume_transfer(transfer_id)
+        .map_err(|e| err("lan", e))
+}
+#[tauri::command]
+pub fn lan_forget_resume(state: Shared<'_>, transfer_id: Uuid) {
+    state.lan_manager.forget_resume(transfer_id);
+}
+#[tauri::command]
 pub fn lan_accept_incoming(
     state: Shared<'_>,
     request_id: Uuid,

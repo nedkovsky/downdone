@@ -229,6 +229,8 @@ export const id: TranslationDict = {
   p2pStatusCompleted: 'Transfer selesai',
   p2pStatusCancelled: 'Berbagi dihentikan',
   p2pStatusFailed: 'Transfer gagal',
+  lanInterrupted: 'Terhenti',
+  lanContinue: 'Lanjutkan',
   p2pResuming: 'Melanjutkan transfer sebelumnya…',
   p2pResumeAvailable: 'Transfer yang dapat dilanjutkan ditemukan (berlaku 6 jam)',
   torrentShareHint: 'Pilih file atau folder untuk membuat file .torrent dan langsung mulai seeding melalui BitTorrent.',

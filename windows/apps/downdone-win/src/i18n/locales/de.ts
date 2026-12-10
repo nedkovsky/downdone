@@ -229,6 +229,8 @@ export const de: TranslationDict = {
   p2pStatusCompleted: 'Transfer abgeschlossen',
   p2pStatusCancelled: 'Freigabe gestoppt',
   p2pStatusFailed: 'Übertragung fehlgeschlagen',
+  lanInterrupted: 'Unterbrochen',
+  lanContinue: 'Fortsetzen',
   p2pResuming: 'Vorherige Übertragung wird fortgesetzt…',
   p2pResumeAvailable: 'Fortsetzbare Übertragung gefunden (6 Stunden gültig)',
   torrentShareHint: 'Wähle eine Datei oder einen Ordner, um eine .torrent-Datei zu erstellen und sie sofort über BitTorrent zu seeden.',

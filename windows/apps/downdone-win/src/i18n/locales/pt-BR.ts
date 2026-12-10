@@ -229,6 +229,8 @@ export const ptBR: TranslationDict = {
   p2pStatusCompleted: 'Transferência concluída',
   p2pStatusCancelled: 'Compartilhamento interrompido',
   p2pStatusFailed: 'Falha na transferência',
+  lanInterrupted: 'Interrompido',
+  lanContinue: 'Continuar',
   p2pResuming: 'Retomando transferência anterior…',
   p2pResumeAvailable: 'Transferência retomável encontrada (válida por 6 horas)',
   torrentShareHint: 'Selecione um arquivo ou pasta para criar um arquivo .torrent e começar a semeá-lo imediatamente via BitTorrent.',

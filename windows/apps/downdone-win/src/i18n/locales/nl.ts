@@ -229,6 +229,8 @@ export const nl: TranslationDict = {
   p2pStatusCompleted: 'Overdracht voltooid',
   p2pStatusCancelled: 'Delen gestopt',
   p2pStatusFailed: 'Overdracht mislukt',
+  lanInterrupted: 'Onderbroken',
+  lanContinue: 'Doorgaan',
   p2pResuming: 'Vorige overdracht hervatten…',
   p2pResumeAvailable: 'Hervatbare overdracht gevonden (6 uur geldig)',
   torrentShareHint: 'Selecteer een bestand of map om een .torrent-bestand te maken en direct te seeden via BitTorrent.',

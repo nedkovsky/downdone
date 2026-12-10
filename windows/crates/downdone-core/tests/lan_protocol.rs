@@ -243,7 +243,8 @@ async fn lan_notes_limits_persistence_and_encrypted_sync() {
                 let mut guard = b_ref.lock().unwrap();
                 guard.merge(&remote);
                 guard.payload()
-            }
+            },
+            |_| None,
         )
     );
     let remote_for_a = remote_for_a.unwrap();
@@ -287,4 +288,176 @@ async fn duplex_many_small_files_drain_acknowledgements() {
     for (relative, data) in expected {
         assert_eq!(std::fs::read(root.join(relative)).unwrap(), data);
     }
+}
+
+#[test]
+fn resume_manifest_hash_matches_macos() {
+    use downdone_core::lan::transfer::manifest_hash;
+    use downdone_core::lan::wire::ManifestEntry;
+    // Reference values produced by LANTransfer.manifestHash on macOS.
+    assert_eq!(
+        manifest_hash(
+            "report.pdf",
+            1_234_567,
+            &[ManifestEntry { id: 0, rel_path: "report.pdf".into(), size: 1_234_567 }]
+        ),
+        "62e8ded3390443ae889802616019912c9eaa9a56b7ae586286e2d6188e627585"
+    );
+    assert_eq!(
+        manifest_hash(
+            "Shared files",
+            3000,
+            &[
+                ManifestEntry { id: 0, rel_path: "a.bin".into(), size: 1000 },
+                ManifestEntry { id: 1, rel_path: "sub/b.bin".into(), size: 2000 },
+            ]
+        ),
+        "3f61f06e6f9b5f6004acb6ebde8ec3340ae7283fc6076c15cfc8f0884c80c727"
+    );
+    assert_eq!(
+        manifest_hash("Empty", 0, &[]),
+        "152dbcacad0ffefe45132781dcdedf2cd0be28e9dbc8e53f077cfb930cb66f4e"
+    );
+}
+
+
+#[tokio::test]
+async fn resume_receives_only_the_missing_files() {
+    use downdone_core::lan::{
+        staging::Staging,
+        transfer::{
+            build_manifest, receive_incoming, resume_receive, resume_send, IncomingResult,
+            ReceiveResumeState, Received, ResumeMatch, ResumeRole, SendResumeState,
+        },
+        wire::ResumeRequest,
+    };
+
+    let src = tempfile::tempdir().unwrap();
+    let folder = src.path().join("shared");
+    std::fs::create_dir(&folder).unwrap();
+    let first = vec![7u8; 1000];
+    let second = vec![9u8; 2000];
+    std::fs::write(folder.join("a.bin"), &first).unwrap();
+    std::fs::write(folder.join("b.bin"), &second).unwrap();
+    let manifest = build_manifest(&[folder.clone()], "sender".into(), "Sender".into()).unwrap();
+    assert_eq!(manifest.files.len(), 2);
+    let hash = manifest.hash();
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+
+    let prepare = |dst: &std::path::Path| {
+        let staging = Staging::new(dst).unwrap();
+        {
+            let mut file = staging.create_file("a.bin").unwrap();
+            std::io::Write::write_all(&mut file, &first).unwrap();
+            file.sync_all().unwrap();
+        }
+        Box::new(ReceiveResumeState {
+            transfer_id: transfer_id.clone(),
+            manifest_hash: hash.clone(),
+            sender_id: "sender".into(),
+            sender_name: "Sender".into(),
+            offer: manifest.offer.clone(),
+            directories: manifest.directories.clone(),
+            files: manifest.files.clone(),
+            paths: staging.into_paths(),
+            completed_count: 1,
+            completed_bytes: 1000,
+        })
+    };
+    let send_state = |manifest_hash: String| SendResumeState {
+        transfer_id: transfer_id.clone(),
+        manifest_hash,
+        peer_id: "sender".into(),
+        sender_id: "sender".into(),
+        manifest: manifest.clone(),
+    };
+
+    // A resend of the retained file would fail once its source disappears.
+    std::fs::remove_file(folder.join("a.bin")).unwrap();
+
+    // Sender-initiated resume over a fresh connection.
+    let dst = tempfile::tempdir().unwrap();
+    let state = prepare(dst.path());
+    let expected_hash = hash.clone();
+    let (a, b) = tokio::io::duplex(1024 * 1024);
+    let (sent, received) = tokio::join!(
+        resume_send(a, send_state(hash.clone()), |_| {}),
+        receive_incoming(
+            b,
+            |_, _| async { None },
+            |_| {},
+            |_| unreachable!(),
+            move |request: ResumeRequest| {
+                assert_eq!(request.direction, "sender");
+                assert_eq!(request.manifest_hash, expected_hash);
+                Some(ResumeMatch {
+                    role: ResumeRole::Receive(state),
+                    progress: Box::new(|_| {}),
+                })
+            },
+        )
+    );
+    sent.unwrap();
+    let IncomingResult::File(path) = received.unwrap() else {
+        panic!("expected a completed transfer");
+    };
+    assert_eq!(std::fs::read(path.join("a.bin")).unwrap(), first);
+    assert_eq!(std::fs::read(path.join("b.bin")).unwrap(), second);
+
+    // Receiver-initiated resume served by the original sender.
+    let dst = tempfile::tempdir().unwrap();
+    let state = prepare(dst.path());
+    let (a, b) = tokio::io::duplex(1024 * 1024);
+    let (received, served) = tokio::join!(
+        resume_receive(b, *state, |_| {}),
+        receive_incoming(
+            a,
+            |_, _| async { None },
+            |_| {},
+            |_| unreachable!(),
+            move |request: ResumeRequest| {
+                assert_eq!(request.direction, "receiver");
+                assert_eq!(request.completed_count, Some(1));
+                Some(ResumeMatch {
+                    role: ResumeRole::Send(send_state(hash.clone())),
+                    progress: Box::new(|_| {}),
+                })
+            },
+        )
+    );
+    assert!(matches!(served.unwrap(), IncomingResult::Sent));
+    let Received::Complete(path) = received.unwrap() else {
+        panic!("expected a completed transfer");
+    };
+    assert_eq!(std::fs::read(path.join("b.bin")).unwrap(), second);
+}
+
+#[tokio::test]
+async fn resume_without_state_is_refused() {
+    use downdone_core::lan::transfer::{build_manifest, receive_incoming, resume_send, SendResumeState};
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("one.bin");
+    std::fs::write(&file, b"payload").unwrap();
+    let manifest = build_manifest(std::slice::from_ref(&file), "sender".into(), "Sender".into())
+        .unwrap();
+    let state = SendResumeState {
+        transfer_id: uuid::Uuid::new_v4().to_string(),
+        manifest_hash: manifest.hash(),
+        peer_id: "sender".into(),
+        sender_id: "sender".into(),
+        manifest,
+    };
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (sent, served) = tokio::join!(
+        resume_send(a, state, |_| {}),
+        receive_incoming(
+            b,
+            |_, _| async { None },
+            |_| {},
+            |_| unreachable!(),
+            |_| None,
+        )
+    );
+    assert!(sent.is_err());
+    assert!(served.is_err());
 }

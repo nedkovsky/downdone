@@ -229,6 +229,8 @@ export const vi: TranslationDict = {
   p2pStatusCompleted: 'Truyền hoàn tất',
   p2pStatusCancelled: 'Đã dừng chia sẻ',
   p2pStatusFailed: 'Truyền thất bại',
+  lanInterrupted: 'Bị gián đoạn',
+  lanContinue: 'Tiếp tục',
   p2pResuming: 'Đang tiếp tục lượt truyền trước…',
   p2pResumeAvailable: 'Tìm thấy lượt truyền có thể tiếp tục (hiệu lực 6 giờ)',
   torrentShareHint: 'Chọn một tệp hoặc thư mục để tạo tệp .torrent và bắt đầu chia sẻ ngay lập tức qua BitTorrent.',

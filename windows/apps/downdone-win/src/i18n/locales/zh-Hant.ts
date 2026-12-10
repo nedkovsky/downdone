@@ -229,6 +229,8 @@ export const zhHant: TranslationDict = {
   p2pStatusCompleted: '傳輸已完成',
   p2pStatusCancelled: '已停止分享',
   p2pStatusFailed: '傳輸失敗',
+  lanInterrupted: '已中斷',
+  lanContinue: '繼續',
   p2pResuming: '正在續傳先前的傳輸…',
   p2pResumeAvailable: '找到可續傳的傳輸（6 小時內有效）',
   torrentShareHint: '選擇檔案或資料夾以建立 .torrent 檔案並立即透過 BitTorrent 開始做種。',

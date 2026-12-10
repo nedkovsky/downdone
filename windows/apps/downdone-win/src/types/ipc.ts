@@ -227,6 +227,7 @@ export interface LanTransferInfo {
   totalBytes: number;
   currentFile: string;
   error: string | null;
+  canResume: boolean;
 }
 
 export interface LanReceivedInfo {

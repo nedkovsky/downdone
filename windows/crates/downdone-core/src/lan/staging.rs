@@ -145,6 +145,11 @@ impl Staging {
         Ok(Self { root, files, destination })
     }
 
+    /// Absolute path inside the staging tree for a relative entry.
+    pub fn file_path(&self, path: &str) -> io::Result<PathBuf> {
+        validate_path(path)?;
+        Ok(self.files.join(path))
+    }
     pub fn create_dir(&self, path: &str) -> io::Result<()> {
         validate_path(path)?;
         std::fs::create_dir_all(self.files.join(path))

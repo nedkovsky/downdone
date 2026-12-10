@@ -86,6 +86,9 @@ impl Offer {
                 return Err(invalid());
             }
         }
+        if self.supports_resume == Some(true) && self.transfer_id.is_none() {
+            return Err(invalid());
+        }
         if self.file_count > 50_000
             || self.directory_count > 50_000
             || self.total_bytes > i64::MAX as u64

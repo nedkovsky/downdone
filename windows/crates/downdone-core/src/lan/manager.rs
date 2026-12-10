@@ -3,7 +3,7 @@ use super::{
     network,
     notes::{LanNote, LanNotesPayload, LanNotesState},
     transfer,
-    wire::Offer,
+    wire::{self, Offer},
 };
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use ring::{
@@ -92,6 +92,7 @@ pub struct LanTransferInfo {
     pub total_bytes: u64,
     pub current_file: String,
     pub error: Option<String>,
+    pub can_resume: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +125,16 @@ fn identity_key(id: &str) -> String {
 }
 fn same_identity(a: &str, b: &str) -> bool {
     identity_key(a) == identity_key(b)
+}
+/// A dropped connection can be continued; protocol or permission failures cannot.
+fn is_resumable(error: &io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::NotFound
+    )
 }
 #[derive(Default)]
 struct RateLimits {
@@ -163,6 +174,31 @@ fn attempt_limit<K: std::hash::Hash + Eq>(
     times.push_back(now);
     true
 }
+/// Sender-side state kept while a transfer waits for Continue.
+struct OutgoingResumeRecord {
+    row_id: Uuid,
+    address: SocketAddr,
+    state: transfer::SendResumeState,
+}
+/// Receiver-side state kept while a transfer waits for Continue.
+struct IncomingResumeRecord {
+    row_id: Uuid,
+    address: SocketAddr,
+    state: Box<transfer::ReceiveResumeState>,
+}
+/// Work selected by [`LanShareManager::resume_transfer`].
+enum ResumePlan {
+    Send(SocketAddr, Box<transfer::SendResumeState>),
+    Receive(SocketAddr, Box<transfer::ReceiveResumeState>),
+}
+enum ResumeKind {
+    Send(transfer::SendResumeState),
+    Receive(transfer::ReceiveResumeState),
+}
+enum ResumeOutcome {
+    Done(Option<PathBuf>),
+    Interrupted,
+}
 struct State {
     snapshot: LanSnapshot,
     notes: LanNotesState,
@@ -173,6 +209,9 @@ struct State {
     incoming_names: HashMap<Uuid, String>,
     incoming_ips: HashMap<Uuid, IpAddr>,
     outgoing: HashMap<Uuid, String>,
+    outgoing_resumes: HashMap<String, OutgoingResumeRecord>,
+    incoming_resumes: HashMap<String, IncomingResumeRecord>,
+    resume_operation_rows: HashMap<Uuid, Uuid>,
     approvals: HashMap<Uuid, oneshot::Sender<Option<PathBuf>>>,
     confirms: HashMap<Uuid, (String, oneshot::Sender<bool>)>,
     cancels: HashMap<Uuid, oneshot::Sender<()>>,
@@ -291,6 +330,9 @@ impl LanShareManager {
                     incoming_names: HashMap::new(),
                     incoming_ips: HashMap::new(),
                     outgoing: HashMap::new(),
+                    outgoing_resumes: HashMap::new(),
+                    incoming_resumes: HashMap::new(),
+                    resume_operation_rows: HashMap::new(),
                     approvals: HashMap::new(),
                     confirms: HashMap::new(),
                     cancels: HashMap::new(),
@@ -800,6 +842,7 @@ impl LanShareManager {
                             total_bytes: offer.total_bytes,
                             current_file: String::new(),
                             error: None,
+                            can_resume: false,
                         });
                         true
                     });
@@ -826,6 +869,10 @@ impl LanShareManager {
                     }
                     reply
                 },
+                {
+                    let resume_manager = manager.clone();
+                    move |request| resume_manager.resolve_resume(id, request)
+                },
             );
             let result = tokio::select! {
                 r = incoming => r,
@@ -839,6 +886,18 @@ impl LanShareManager {
                     });
                 }
                 Ok(transfer::IncomingResult::File(path)) => manager.finish(id, Ok(Some(path))),
+                Ok(transfer::IncomingResult::Sent) => {
+                    let row = manager
+                        .update(|s| s.resume_operation_rows.remove(&id))
+                        .unwrap_or(id);
+                    manager.finish(row, Ok(None));
+                }
+                Ok(transfer::IncomingResult::Interrupted(state)) => {
+                    let row = manager
+                        .update(|s| s.resume_operation_rows.remove(&id))
+                        .unwrap_or(id);
+                    manager.mark_interrupted_incoming(row, addr, state);
+                }
                 Err(error) => manager.finish(id, Err(error)),
             }
         });
@@ -872,13 +931,18 @@ impl LanShareManager {
                 total_bytes: 0,
                 current_file: String::new(),
                 error: None,
+                can_resume: false,
             });
             Ok(peer)
         })?;
         let manager = self.clone();
         tokio::spawn(async move {
+            let transfer_id = id.to_string();
+            let identity_id = manager.inner.identity.id.clone();
+            let address = peer.address;
+            let mut manifest_state: Option<transfer::Manifest> = None;
+            let mut peer_supports_resume = false;
             let work = async {
-                let identity_id = manager.inner.identity.id.clone();
                 let device_name = manager.snapshot().device_name;
                 let mut manifest = tokio::task::spawn_blocking(move || {
                     transfer::build_manifest(&paths, identity_id, device_name)
@@ -886,6 +950,7 @@ impl LanShareManager {
                 .await
                 .map_err(std::io::Error::other)??;
                 manifest.offer.os = manager.inner.identity.os.clone();
+                manifest_state = Some(manifest.clone());
                 manager.update(|s| {
                     if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
                         t.total_bytes = manifest.offer.total_bytes;
@@ -910,7 +975,7 @@ impl LanShareManager {
                 stream.set_nodelay(true)?;
                 let confirm_manager = manager.clone();
                 let progress_manager = manager.clone();
-                transfer::send_transfer(
+                peer_supports_resume = transfer::send_transfer_resumable(
                     stream,
                     manifest,
                     manager
@@ -927,13 +992,306 @@ impl LanShareManager {
                         true
                     },
                     move |p| progress_manager.progress(id, p),
+                    Some(transfer_id.as_str()),
+                    |_| {},
                 )
-                .await
+                .await?;
+                Ok::<(), std::io::Error>(())
             };
-            let result = tokio::select! { r = work => r.map(|()| None), _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
-            manager.finish(id, result);
+            let result = tokio::select! { r = work => r, _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
+            match result {
+                Ok(()) => manager.finish(id, Ok(None)),
+                Err(error) => match (peer_supports_resume && is_resumable(&error), manifest_state.take()) {
+                    (true, Some(manifest)) => {
+                        let state = transfer::SendResumeState {
+                            transfer_id,
+                            manifest_hash: manifest.hash(),
+                            peer_id: peer.id.clone(),
+                            sender_id: manager.inner.identity.id.clone(),
+                            manifest,
+                        };
+                        manager.mark_interrupted_outgoing(id, address, state);
+                    }
+                    _ => manager.finish(id, Err(error)),
+                },
+            }
         });
         Ok(id)
+    }
+
+    fn mark_interrupted_outgoing(
+        &self,
+        id: Uuid,
+        address: SocketAddr,
+        state: transfer::SendResumeState,
+    ) {
+        let transfer_id = state.transfer_id.clone();
+        self.update(|s| {
+            s.outgoing.remove(&id);
+            s.cancels.remove(&id);
+            s.confirms.remove(&id);
+            s.approvals.remove(&id);
+            s.outgoing_resumes.insert(
+                transfer_id,
+                OutgoingResumeRecord {
+                    row_id: id,
+                    address,
+                    state,
+                },
+            );
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
+                t.status = "interrupted".into();
+                t.sas = None;
+                t.error = Some("connection lost".into());
+                t.can_resume = true;
+            }
+        });
+    }
+
+    fn mark_interrupted_incoming(
+        &self,
+        row_id: Uuid,
+        address: SocketAddr,
+        state: Box<transfer::ReceiveResumeState>,
+    ) {
+        let transfer_id = state.transfer_id.clone();
+        let sender_id = state.sender_id.clone();
+        let sender_name = state.sender_name.clone();
+        let total_bytes = state.offer.total_bytes;
+        let completed_bytes = state.completed_bytes;
+        self.update(|s| {
+            s.cancels.remove(&row_id);
+            s.outgoing.remove(&row_id);
+            s.resume_operation_rows.remove(&row_id);
+            s.incoming_names
+                .insert(row_id, sender_name.clone());
+            s.incoming_resumes.insert(
+                transfer_id,
+                IncomingResumeRecord {
+                    row_id,
+                    address,
+                    state,
+                },
+            );
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+                t.status = "interrupted".into();
+                t.sas = None;
+                t.error = Some("connection lost".into());
+                t.can_resume = true;
+            } else {
+                s.snapshot.transfers.push(LanTransferInfo {
+                    id: row_id,
+                    peer_id: sender_id,
+                    direction: "incoming".into(),
+                    status: "interrupted".into(),
+                    sas: None,
+                    bytes_transferred: completed_bytes,
+                    total_bytes,
+                    current_file: String::new(),
+                    error: Some("connection lost".into()),
+                    can_resume: true,
+                });
+            }
+        });
+    }
+    /// Matches a resume request against locally kept state. Consumes the record:
+    /// either the transfer completes or a fresh state is stored on failure.
+    fn resolve_resume(
+        &self,
+        id: Uuid,
+        request: wire::ResumeRequest,
+    ) -> Option<transfer::ResumeMatch> {
+        let manager = self.clone();
+        let found = self.update(|s| -> Option<(Uuid, transfer::ResumeRole)> {
+            if request.direction == "sender" {
+                let record = s.incoming_resumes.remove(&request.transfer_id)?;
+                if record.state.manifest_hash != request.manifest_hash
+                    || !same_identity(&record.state.sender_id, &request.sender_id)
+                {
+                    s.incoming_resumes
+                        .insert(request.transfer_id.clone(), record);
+                    return None;
+                }
+                let row_id = record.row_id;
+                s.resume_operation_rows.insert(id, row_id);
+                s.incoming_names.insert(row_id, record.state.sender_name.clone());
+                if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+                    t.status = "waitingForSender".into();
+                    t.error = None;
+                    t.can_resume = false;
+                }
+                Some((row_id, transfer::ResumeRole::Receive(record.state)))
+            } else if request.direction == "receiver" {
+                let record = s.outgoing_resumes.remove(&request.transfer_id)?;
+                if record.state.manifest_hash != request.manifest_hash
+                    || !same_identity(&record.state.sender_id, &request.sender_id)
+                {
+                    s.outgoing_resumes
+                        .insert(request.transfer_id.clone(), record);
+                    return None;
+                }
+                let row_id = record.row_id;
+                s.resume_operation_rows.insert(id, row_id);
+                if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+                    t.status = "waitingForReceiver".into();
+                    t.error = None;
+                    t.can_resume = false;
+                }
+                Some((row_id, transfer::ResumeRole::Send(record.state)))
+            } else {
+                None
+            }
+        })?;
+        let (row_id, role) = found;
+        let progress_manager = manager.clone();
+        Some(transfer::ResumeMatch {
+            role,
+            progress: Box::new(move |p| progress_manager.progress(row_id, p)),
+        })
+    }
+
+    /// Continues an interrupted transfer from the side that still has state.
+    pub fn resume_transfer(&self, row_id: Uuid) -> Result<(), String> {
+        let (cancel, cancelled) = oneshot::channel();
+        let plan = self.update(|s| -> Result<ResumePlan, String> {
+            if s.stopped {
+                return Err("local sharing is stopped".into());
+            }
+            if s.cancels.contains_key(&row_id) {
+                return Err("transfer already running".into());
+            }
+            if let Some(key) = s
+                .outgoing_resumes
+                .iter()
+                .find(|(_, r)| r.row_id == row_id)
+                .map(|(key, _)| key.clone())
+            {
+                let record = s.outgoing_resumes.get(&key).ok_or("nothing to resume")?;
+                let plan = ResumePlan::Send(record.address, Box::new(record.state.clone()));
+                s.cancels.insert(row_id, cancel);
+                if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+                    t.status = "connecting".into();
+                    t.error = None;
+                    t.can_resume = false;
+                }
+                return Ok(plan);
+            }
+            if let Some(key) = s
+                .incoming_resumes
+                .iter()
+                .find(|(_, r)| r.row_id == row_id)
+                .map(|(key, _)| key.clone())
+            {
+                let record = s.incoming_resumes.get(&key).ok_or("nothing to resume")?;
+                let plan = ResumePlan::Receive(record.address, record.state.clone());
+                s.cancels.insert(row_id, cancel);
+                if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+                    t.status = "connecting".into();
+                    t.error = None;
+                    t.can_resume = false;
+                }
+                return Ok(plan);
+            }
+            Err("nothing to resume".into())
+        })?;
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let work = async {
+                let (address, plan) = match plan {
+                    ResumePlan::Send(address, state) => (address, ResumeKind::Send(*state)),
+                    ResumePlan::Receive(address, state) => (address, ResumeKind::Receive(*state)),
+                };
+                let stream =
+                    tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(address))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "connection timed out",
+                            )
+                        })??;
+                stream.set_nodelay(true)?;
+                match plan {
+                    ResumeKind::Send(state) => {
+                        let progress_manager = manager.clone();
+                        transfer::resume_send(stream, state, move |p| {
+                            progress_manager.progress(row_id, p)
+                        })
+                        .await?;
+                        Ok(ResumeOutcome::Done(None))
+                    }
+                    ResumeKind::Receive(state) => {
+                        let progress_manager = manager.clone();
+                        let received = transfer::resume_receive(stream, state, move |p| {
+                            progress_manager.progress(row_id, p)
+                        })
+                        .await?;
+                        match received {
+                            transfer::Received::Complete(path) => {
+                                Ok(ResumeOutcome::Done(Some(path)))
+                            }
+                            transfer::Received::Interrupted(state) => {
+                                manager.mark_interrupted_incoming(row_id, address, state);
+                                Ok(ResumeOutcome::Interrupted)
+                            }
+                        }
+                    }
+                }
+            };
+            let result = tokio::select! { r = work => r, _ = cancelled => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")) };
+            match result {
+                Ok(ResumeOutcome::Done(path)) => manager.finish(row_id, Ok(path)),
+                Ok(ResumeOutcome::Interrupted) => {}
+                Err(error) => manager.resume_failed(row_id, error),
+            }
+        });
+        Ok(())
+    }
+
+    fn resume_failed(&self, row_id: Uuid, error: io::Error) {
+        let message = error.to_string();
+        let keep = is_resumable(&error);
+        let retained = self.update(|s| {
+            let known = s.outgoing_resumes.values().any(|r| r.row_id == row_id)
+                || s.incoming_resumes.values().any(|r| r.row_id == row_id);
+            if keep && known {
+                s.cancels.remove(&row_id);
+                if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+                    t.status = "interrupted".into();
+                    t.error = Some(message.clone());
+                    t.can_resume = true;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if !retained {
+            self.finish(row_id, Err(error));
+        }
+    }
+
+    /// Drops retained resume state and its staging directory.
+    pub fn forget_resume(&self, row_id: Uuid) {
+        self.update(|s| {
+            s.cancels.remove(&row_id);
+            s.outgoing_resumes.retain(|_, r| r.row_id != row_id);
+            let key = s
+                .incoming_resumes
+                .iter()
+                .find(|(_, r)| r.row_id == row_id)
+                .map(|(key, _)| key.clone());
+            if let Some(key) = key {
+                if let Some(record) = s.incoming_resumes.remove(&key) {
+                    let _ = std::fs::remove_dir_all(&record.state.paths.0);
+                }
+            }
+            if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == row_id) {
+                t.status = "cancelled".into();
+                t.error = None;
+                t.can_resume = false;
+            }
+        });
     }
     fn progress(&self, id: Uuid, p: transfer::Progress) {
         self.update(|s| {
@@ -960,9 +1318,22 @@ impl LanShareManager {
             s.cancels.remove(&id);
             s.confirms.remove(&id);
             s.approvals.remove(&id);
+            s.resume_operation_rows.remove(&id);
+            s.outgoing_resumes.retain(|_, r| r.row_id != id);
+            if let Some(key) = s
+                .incoming_resumes
+                .iter()
+                .find(|(_, r)| r.row_id == id)
+                .map(|(key, _)| key.clone())
+            {
+                if let Some(record) = s.incoming_resumes.remove(&key) {
+                    let _ = std::fs::remove_dir_all(&record.state.paths.0);
+                }
+            }
             s.snapshot.incoming.retain(|r| r.id != id);
             if let Some(t) = s.snapshot.transfers.iter_mut().find(|t| t.id == id) {
                 t.sas = None;
+                t.can_resume = false;
                 match result {
                     Ok(_) => t.status = "completed".into(),
                     Err(e) => {
@@ -998,6 +1369,16 @@ impl LanShareManager {
         })
     }
     pub fn cancel_transfer(&self, id: Uuid) {
+        let interrupted = self.update(|s| {
+            s.snapshot
+                .transfers
+                .iter()
+                .any(|t| t.id == id && t.status == "interrupted")
+        });
+        if interrupted {
+            self.forget_resume(id);
+            return;
+        }
         self.update(|s| {
             if let Some(tx) = s.cancels.remove(&id) {
                 let _ = tx.send(());
@@ -1135,6 +1516,7 @@ impl LanShareManager {
                 total_bytes: size,
                 current_file: name,
                 error: None,
+                can_resume: false,
             });
             state.cancels.insert(id, cancel);
             Ok((approval, cancellation))
@@ -1180,6 +1562,7 @@ impl LanShareManager {
                 total_bytes: 0,
                 current_file: name.into(),
                 error: None,
+                can_resume: false,
             });
             state.cancels.insert(id, cancel);
             Ok(cancellation)
@@ -1213,6 +1596,10 @@ impl LanShareManager {
             for (_, tx) in s.cancels.drain() {
                 let _ = tx.send(());
             }
+            for (_, record) in s.incoming_resumes.drain() {
+                let _ = std::fs::remove_dir_all(&record.state.paths.0);
+            }
+            s.outgoing_resumes.clear();
             let note_tasks: Vec<_> = s.notes_sync_tasks.drain().map(|(_, h)| h).collect();
             (
                 s.listener.take(),

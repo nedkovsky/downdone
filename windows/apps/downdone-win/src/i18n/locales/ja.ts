@@ -229,6 +229,8 @@ export const ja: TranslationDict = {
   p2pStatusCompleted: '転送が完了しました',
   p2pStatusCancelled: '共有を停止しました',
   p2pStatusFailed: '転送に失敗しました',
+  lanInterrupted: '中断されました',
+  lanContinue: '続行',
   p2pResuming: '前回の転送を再開中…',
   p2pResumeAvailable: '再開可能な転送が見つかりました（6 時間有効）',
   torrentShareHint: 'ファイルまたはフォルダを選択して .torrent ファイルを作成し、BitTorrent ですぐにシードを開始します。',

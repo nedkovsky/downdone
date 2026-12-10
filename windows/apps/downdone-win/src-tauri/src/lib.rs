@@ -404,6 +404,8 @@ pub fn run() {
             commands::lan_send_paths,
             commands::lan_send_zip,
             commands::lan_cancel_transfer,
+            commands::lan_resume_transfer,
+            commands::lan_forget_resume,
             commands::lan_accept_incoming,
             commands::lan_dismiss_last_received,
             commands::lan_forget_trusted_senders,

@@ -227,6 +227,8 @@ export const en = {
   p2pStatusCompleted: 'Transfer completed',
   p2pStatusCancelled: 'Sharing stopped',
   p2pStatusFailed: 'Transfer failed',
+  lanInterrupted: 'Interrupted',
+  lanContinue: 'Continue',
   p2pResuming: 'Resuming previous transfer…',
   p2pResumeAvailable: 'Resumable transfer found (valid for 6 hours)',
   torrentShareHint: 'Select a file or folder to create a .torrent file and start seeding it immediately via BitTorrent.',

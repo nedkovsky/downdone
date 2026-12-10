@@ -229,6 +229,8 @@ export const ru: TranslationDict = {
   p2pStatusCompleted: 'Передача завершена',
   p2pStatusCancelled: 'Раздача остановлена',
   p2pStatusFailed: 'Ошибка передачи',
+  lanInterrupted: 'Прервано',
+  lanContinue: 'Продолжить',
   p2pResuming: 'Возобновление предыдущей передачи…',
   p2pResumeAvailable: 'Найдена незавершённая передача (действует 6 часов)',
   torrentShareHint: 'Выберите файл или папку, чтобы создать .torrent-файл и сразу начать раздачу через BitTorrent.',

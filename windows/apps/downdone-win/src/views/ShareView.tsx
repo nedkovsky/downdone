@@ -322,6 +322,9 @@ export function ShareView({
       case 'failed': return t('p2pStatusFailed');
       case 'cancelled': return t('p2pStatusCancelled');
       case 'declined': return t('decline');
+      case 'interrupted': return t('lanInterrupted');
+      case 'waitingForReceiver':
+      case 'waitingForSender': return t('p2pStatusWaiting');
       default: return status;
     }
   };
@@ -618,11 +621,15 @@ export function ShareView({
                   </small>
                 </div>
                 <span className="badge green-badge">LAN</span>
+                {tr.status === 'interrupted' && tr.canResume && (
+                  <button type="button" className="primary"
+                    onClick={() => run(() => api.lanResumeTransfer(tr.id))}>{t('lanContinue')}</button>
+                )}
                 {!['completed', 'failed', 'cancelled', 'declined'].includes(tr.status) && (
                   <button type="button" onClick={() => run(() => api.lanCancelTransfer(tr.id))}>{t('cancel')}</button>
                 )}
               </div>
-              {tr.status === 'transferring' && (
+              {['transferring', 'interrupted'].includes(tr.status) && (
                 tr.peerId === 'ftp' && !tr.totalBytes
                   ? <><progress /><small className="muted">{formatBytes(tr.bytesTransferred)}</small></>
                   : <progress max={tr.totalBytes || 1} value={tr.bytesTransferred} />

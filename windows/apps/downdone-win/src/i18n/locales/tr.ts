@@ -229,6 +229,8 @@ export const tr: TranslationDict = {
   p2pStatusCompleted: 'Aktarım tamamlandı',
   p2pStatusCancelled: 'Paylaşım durduruldu',
   p2pStatusFailed: 'Aktarım başarısız',
+  lanInterrupted: 'Kesildi',
+  lanContinue: 'Devam et',
   p2pResuming: 'Önceki aktarım sürdürülüyor…',
   p2pResumeAvailable: 'Devam ettirilebilir aktarım bulundu (6 saat geçerli)',
   torrentShareHint: 'Bir .torrent dosyası oluşturup BitTorrent üzerinden hemen paylaşmaya başlamak için dosya veya klasör seçin.',

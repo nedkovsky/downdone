@@ -229,6 +229,8 @@ export const uk: TranslationDict = {
   p2pStatusCompleted: 'Передачу завершено',
   p2pStatusCancelled: 'Роздачу зупинено',
   p2pStatusFailed: 'Помилка передачі',
+  lanInterrupted: 'Перервано',
+  lanContinue: 'Продовжити',
   p2pResuming: 'Відновлення попередньої передачі…',
   p2pResumeAvailable: 'Знайдено передачу, яку можна відновити (діє 6 годин)',
   torrentShareHint: 'Оберіть файл або папку, щоб створити файл .torrent і одразу почати роздачу через BitTorrent.',

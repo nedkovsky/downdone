@@ -229,6 +229,8 @@ export const it: TranslationDict = {
   p2pStatusCompleted: 'Trasferimento completato',
   p2pStatusCancelled: 'Condivisione interrotta',
   p2pStatusFailed: 'Trasferimento non riuscito',
+  lanInterrupted: 'Interrotto',
+  lanContinue: 'Continua',
   p2pResuming: 'Ripresa del trasferimento precedente…',
   p2pResumeAvailable: 'Trovato trasferimento riprendibile (valido per 6 ore)',
   torrentShareHint: 'Seleziona un file o una cartella per creare un file .torrent e iniziare subito il seeding tramite BitTorrent.',

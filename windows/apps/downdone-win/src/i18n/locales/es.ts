@@ -229,6 +229,8 @@ export const es: TranslationDict = {
   p2pStatusCompleted: 'Transferencia completada',
   p2pStatusCancelled: 'Compartición detenida',
   p2pStatusFailed: 'Error en la transferencia',
+  lanInterrupted: 'Interrumpido',
+  lanContinue: 'Continuar',
   p2pResuming: 'Reanudando transferencia anterior…',
   p2pResumeAvailable: 'Se encontró una transferencia reanudable (válida durante 6 horas)',
   torrentShareHint: 'Selecciona un archivo o carpeta para crear un archivo .torrent y empezar a compartirlo inmediatamente por BitTorrent.',

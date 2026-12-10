@@ -48,6 +48,8 @@ export const api = {
   lanSendPaths: (peerId: string, paths: string[]) => invoke<string>('lan_send_paths', { peerId, paths }),
   lanSendZip: (peerId: string, paths: string[]) => invoke<string>('lan_send_zip', { peerId, paths }),
   lanCancelTransfer: (transferId: string) => invoke<void>('lan_cancel_transfer', { transferId }),
+  lanResumeTransfer: (transferId: string) => invoke<void>('lan_resume_transfer', { transferId }),
+  lanForgetResume: (transferId: string) => invoke<void>('lan_forget_resume', { transferId }),
   lanAcceptIncoming: (requestId: string, destinationDir: string | null = null, remember = false) =>
     invoke<void>('lan_accept_incoming', { requestId, destinationDir, remember }),
   lanDismissLastReceived: (transferId: string) => invoke<void>('lan_dismiss_last_received', { transferId }),

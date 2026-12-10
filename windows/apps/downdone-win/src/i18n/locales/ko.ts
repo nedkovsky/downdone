@@ -229,6 +229,8 @@ export const ko: TranslationDict = {
   p2pStatusCompleted: '전송 완료',
   p2pStatusCancelled: '공유 중지됨',
   p2pStatusFailed: '전송 실패',
+  lanInterrupted: '중단됨',
+  lanContinue: '계속',
   p2pResuming: '이전 전송 재개 중…',
   p2pResumeAvailable: '재개 가능한 전송을 찾았습니다 (6시간 유효)',
   torrentShareHint: '파일이나 폴더를 선택해 .torrent 파일을 만들고 BitTorrent로 즉시 시딩을 시작하세요.',
