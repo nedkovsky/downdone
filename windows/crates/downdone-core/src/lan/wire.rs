@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{timeout, Duration};
+use uuid::Uuid;
 
 pub const MAX_FRAME: usize = 1_048_576;
 pub const MAX_CHUNK: usize = 262_144;
@@ -69,6 +70,10 @@ pub struct Offer {
     pub preview: Vec<String>,
     pub is_multi_file: bool,
     pub directory_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "transferID")]
+    pub transfer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_resume: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +81,11 @@ pub struct Offer {
 }
 impl Offer {
     pub fn validate(&self) -> io::Result<()> {
+        if let Some(id) = &self.transfer_id {
+            if Uuid::parse_str(id).is_err() {
+                return Err(invalid());
+            }
+        }
         if self.file_count > 50_000
             || self.directory_count > 50_000
             || self.total_bytes > i64::MAX as u64
@@ -105,12 +115,36 @@ pub struct FileComplete {
     pub total_bytes: u64,
     pub sha256: String,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeRequest {
+    pub direction: String,
+    #[serde(rename = "transferID")]
+    pub transfer_id: String,
+    pub manifest_hash: String,
+    #[serde(rename = "senderID")]
+    pub sender_id: String,
+    pub completed_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeState {
+    pub accepted: bool,
+    pub completed_count: usize,
+    pub completed_bytes: u64,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Offer(Offer),
     Ready,
     Accept,
+    AcceptResume,
     Decline,
+    ResumeRequest(ResumeRequest),
+    ResumeState(ResumeState),
     DirectoryBatch(Vec<String>),
     ManifestBatch(Vec<ManifestEntry>),
     Chunk {
@@ -137,7 +171,16 @@ impl Message {
             }
             Self::Ready => out.push(0x31),
             Self::Accept => out.push(0x32),
+            Self::AcceptResume => out.push(0x3A),
             Self::Decline => out.push(0x33),
+            Self::ResumeRequest(v) => {
+                out.push(0x3B);
+                out.extend(serde_json::to_vec(v)?);
+            }
+            Self::ResumeState(v) => {
+                out.push(0x3C);
+                out.extend(serde_json::to_vec(v)?);
+            }
             Self::DirectoryBatch(v) => {
                 if v.is_empty() || v.len() > 128 {
                     return Err(invalid());
@@ -194,7 +237,10 @@ impl Message {
             0x30 => Self::Offer(serde_json::from_slice(body)?),
             0x31 if body.is_empty() => Self::Ready,
             0x32 if body.is_empty() => Self::Accept,
+            0x3A if body.is_empty() => Self::AcceptResume,
             0x33 if body.is_empty() => Self::Decline,
+            0x3B => Self::ResumeRequest(serde_json::from_slice(body)?),
+            0x3C => Self::ResumeState(serde_json::from_slice(body)?),
             0x38 => {
                 let v: Vec<String> = serde_json::from_slice(body)?;
                 if v.is_empty() || v.len() > 128 {

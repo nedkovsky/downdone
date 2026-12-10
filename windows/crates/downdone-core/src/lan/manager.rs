@@ -1110,6 +1110,8 @@ impl LanShareManager {
                         preview: vec![name.clone()],
                         is_multi_file: false,
                         directory_count: 0,
+                        transfer_id: None,
+                        supports_resume: None,
                         device_key: None,
                         device_proof: None,
                     },

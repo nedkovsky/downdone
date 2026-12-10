@@ -77,6 +77,8 @@ pub fn build_manifest(
             preview: vec![],
             is_multi_file: multi,
             directory_count: 0,
+            transfer_id: None,
+            supports_resume: None,
             device_key: None,
             device_proof: None,
         },
