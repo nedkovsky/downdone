@@ -231,6 +231,10 @@ jobs:
         run: |
           python3 scripts/release_version.py --check-tag "$RELEASE_TAG"
           xcodebuild -version
+      # libdatachannel headers are architecture independent; the x86_64
+      # libraries themselves come from the pinned vendor archive below.
+      - name: Restore libdatachannel headers for the Intel build
+        run: python3 scripts/fetch-macos-webrtc.py
       - name: Restore and verify pinned x86_64 vendor components
         run: python3 scripts/fetch-macos-x86_64-vendor.py
       - name: Check localization
