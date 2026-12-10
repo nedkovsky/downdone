@@ -37,9 +37,18 @@ enum DownloadFormatter {
         return String(format: "%.1f %@", locale: L10n.locale, amount, units[unitIndex])
     }
 
+    /// Network speeds use decimal bits per second (Kbit/s, Mbit/s, Gbit/s),
+    /// while file sizes and progress stay binary (KiB, MiB, GiB).
     static func speed(_ bytesPerSecond: Double?) -> String? {
         guard let bytesPerSecond, bytesPerSecond > 0, bytesPerSecond.isFinite else { return nil }
-        return bytes(Int64(bytesPerSecond)).map { "\($0)/s" }
+        let bits = bytesPerSecond * 8
+        if bits < 1_000_000 {
+            return String(format: "%.0f Kbit/s", locale: L10n.locale, bits / 1_000)
+        }
+        if bits < 1_000_000_000 {
+            return String(format: "%.1f Mbit/s", locale: L10n.locale, bits / 1_000_000)
+        }
+        return String(format: "%.2f Gbit/s", locale: L10n.locale, bits / 1_000_000_000)
     }
 
     static func eta(_ seconds: TimeInterval?) -> String? {
