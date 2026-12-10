@@ -127,6 +127,24 @@ impl Staging {
             destination: destination.to_owned(),
         })
     }
+    /// Hands the private staging tree to a resume record without deleting it.
+    pub fn into_paths(self) -> (PathBuf, PathBuf, PathBuf) {
+        let value = (self.root.clone(), self.files.clone(), self.destination.clone());
+        std::mem::forget(self);
+        value
+    }
+
+    /// Reopens a retained staging tree for a resumed transfer.
+    pub fn adopt(root: PathBuf, files: PathBuf, destination: PathBuf) -> io::Result<Self> {
+        for path in [&root, &files, &destination] {
+            let meta = std::fs::symlink_metadata(path)?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(invalid());
+            }
+        }
+        Ok(Self { root, files, destination })
+    }
+
     pub fn create_dir(&self, path: &str) -> io::Result<()> {
         validate_path(path)?;
         std::fs::create_dir_all(self.files.join(path))
