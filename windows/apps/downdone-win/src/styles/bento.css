@@ -1093,6 +1093,12 @@ svg.provider-icon { color: var(--muted); }
   gap: 14px;
   min-width: 0;
 }
+.share-side-column {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  min-width: 0;
+}
 .share-notes-panel {
   display: flex;
   flex-direction: column;
@@ -1235,8 +1241,6 @@ svg.provider-icon { color: var(--muted); }
   margin-bottom: 12px;
   padding: 12px;
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--green) 32%, transparent);
-  background: color-mix(in srgb, var(--green) 9%, var(--card));
 }
 .share-drop-recipients-header {
   display: flex;

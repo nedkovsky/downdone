@@ -1,4 +1,5 @@
 pub mod commands;
+mod lan_zip;
 pub mod dto;
 pub mod installer;
 mod mobile_transfer;
@@ -401,6 +402,7 @@ pub fn run() {
             commands::share_file_details,
             commands::lan_pick_folder,
             commands::lan_send_paths,
+            commands::lan_send_zip,
             commands::lan_cancel_transfer,
             commands::lan_accept_incoming,
             commands::lan_dismiss_last_received,

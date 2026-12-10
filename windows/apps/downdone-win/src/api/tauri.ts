@@ -46,6 +46,7 @@ export const api = {
   lanPickFolder: () => invoke<string | null>('lan_pick_folder'),
   shareFileDetails: (paths: string[]) => invoke<(ShareFileDetails | null)[]>('share_file_details', { paths }),
   lanSendPaths: (peerId: string, paths: string[]) => invoke<string>('lan_send_paths', { peerId, paths }),
+  lanSendZip: (peerId: string, paths: string[]) => invoke<string>('lan_send_zip', { peerId, paths }),
   lanCancelTransfer: (transferId: string) => invoke<void>('lan_cancel_transfer', { transferId }),
   lanAcceptIncoming: (requestId: string, destinationDir: string | null = null, remember = false) =>
     invoke<void>('lan_accept_incoming', { requestId, destinationDir, remember }),

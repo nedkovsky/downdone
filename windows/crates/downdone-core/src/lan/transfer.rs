@@ -1,6 +1,6 @@
 //! Authenticated LAN transfer state machines.
 use super::{
-    crypto::{handshake, Channel, RecvHalf, Role, SendHalf},
+    crypto::{handshake, Channel, Role, SendHalf},
     notes::{self, LanNotesPayload},
     staging::{validate_component, PathSet, Staging},
     wire::{self, FileComplete, ManifestEntry, Message, Offer},

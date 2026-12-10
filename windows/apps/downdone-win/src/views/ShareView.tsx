@@ -371,6 +371,8 @@ export function ShareView({
   const hasTransfers = transfers.length > 0 || createdTorrent ||
     (p2pSender && p2pSender.status !== 'idle') || (p2pReceiver && p2pReceiver.status !== 'idle');
   const hasConnectedLanDevices = (lan?.peers.some((peer) => peer.supportsNotes) ?? false) || Boolean(mobile?.peerName);
+  const canZip = stagedPaths.length > 1
+    || (stagedPaths.length === 1 && fileDetails[0]?.isDirectory === true);
 
   const isZoneHighlighted = isDragOver && hoveredRecipientId === null;
 
@@ -520,6 +522,13 @@ export function ShareView({
                 <strong title={peer.name}>{peer.name}</strong>
                 <small className="share-device-status">{peer.os === 'macos' ? 'macOS' : 'Windows'} · LAN</small>
               </div>
+              {canZip && (
+                <button type="button" disabled={!stagedPaths.length} title="Send as ZIP"
+                  aria-label="Send as ZIP"
+                  onClick={() => run(() => api.lanSendZip(peer.id, stagedPaths))}>
+                  {t('send')} ZIP
+                </button>
+              )}
               <button type="button" className="primary" disabled={!stagedPaths.length}
                 onClick={() => run(() => api.lanSendPaths(peer.id, stagedPaths))}>
                 {t('send')}
@@ -580,6 +589,19 @@ export function ShareView({
         )}
       </section>
 
+      <details className="share-info">
+        <summary><Shield size={15} aria-hidden="true" /> P2P · {t('shareTrust')}</summary>
+        <p>{t('keepOpenNotice')}</p>
+      </details>
+      </div>
+
+      <div className="share-side-column">
+        <QuickNotesPanel
+          notes={lan?.notes ?? []}
+          hasConnectedDevices={hasConnectedLanDevices}
+          language={language}
+          onError={onError}
+        />
       {hasTransfers && (
         <section className="bento-card share-panel" aria-label={t('transfers')}>
           <div className="share-section-heading"><h2>{t('transfers')}</h2></div>
@@ -761,18 +783,7 @@ export function ShareView({
         </section>
       )}
 
-      <details className="share-info">
-        <summary><Shield size={15} aria-hidden="true" /> P2P · {t('shareTrust')}</summary>
-        <p>{t('keepOpenNotice')}</p>
-      </details>
       </div>
-
-      <QuickNotesPanel
-        notes={lan?.notes ?? []}
-        hasConnectedDevices={hasConnectedLanDevices}
-        language={language}
-        onError={onError}
-      />
     </main>
   );
 }

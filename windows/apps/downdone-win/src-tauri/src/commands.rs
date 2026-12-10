@@ -1017,6 +1017,24 @@ pub async fn lan_send_paths(
         .map_err(|e| err("lan", e))
 }
 #[tauri::command]
+pub async fn lan_send_zip(
+    state: Shared<'_>,
+    peer_id: String,
+    paths: Vec<String>,
+) -> Result<Uuid, CommandError> {
+    let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+    let archive = tokio::task::spawn_blocking(move || crate::lan_zip::create(&paths))
+        .await
+        .map_err(|e| err("zip", e))?
+        .map_err(|e| err("zip", e))?;
+    state
+        .lan_manager
+        .send_paths(&peer_id, vec![archive])
+        .await
+        .map_err(|e| err("lan", e))
+}
+
+#[tauri::command]
 pub fn lan_cancel_transfer(state: Shared<'_>, transfer_id: Uuid) {
     state.lan_manager.cancel_transfer(transfer_id);
 }
