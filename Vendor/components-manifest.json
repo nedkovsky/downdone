@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "revision": 2,
-  "publishedAt": "2026-12-09T19:59:55Z",
+  "revision": 3,
+  "publishedAt": "2026-12-11T22:55:08Z",
   "platforms": {
     "macos-arm64": {
       "rclone": {
-        "version": "1.76.0",
-        "url": "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-osx-arm64.zip",
-        "archiveSha256": "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7",
-        "binarySha256": "da7c43d491e41966f4af7f5f4ac34f7dac2c8866e3675393ef0316ebc57ccd42",
-        "archiveMember": "rclone-v1.76.0-osx-arm64/rclone",
+        "version": "1.76.1",
+        "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-osx-arm64.zip",
+        "archiveSha256": "f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292",
+        "binarySha256": "51a57a38e5f45fab1ab3e0b90f97674b3d66180719bc89018ace9b99d78761f5",
+        "archiveMember": "rclone-v1.76.1-osx-arm64/rclone",
         "sizeLimit": 100663296
       },
       "yt-dlp": {
@@ -47,10 +47,10 @@
     },
     "windows-x64": {
       "rclone": {
-        "version": "1.76.0",
-        "url": "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-windows-amd64.zip",
-        "archiveSha256": "8b4fd2737ade4e70c057ef4a49deb7cffe94b0fb9d7587c189d149823f21a1dc",
-        "binarySha256": null,
+        "version": "1.76.1",
+        "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip",
+        "archiveSha256": "dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8",
+        "binarySha256": "a85e45ea173c71fba29698c784a2af6173a3baafc522e67b409c3de6c4ad80c7",
         "archiveMember": "rclone.exe",
         "sizeLimit": 100663296
       },
