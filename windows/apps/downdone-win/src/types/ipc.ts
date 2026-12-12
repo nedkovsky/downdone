@@ -181,6 +181,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export interface EnqueueItem {
+  relativePath?: string[];
   remotePath: string;
   name: string;
   isDirectory: boolean;
@@ -564,4 +565,17 @@ export interface P2pPauseReceiveForResumeParams {
 
 export function isComponentUsable(c: ComponentStatusDto): boolean {
   return c.state === 'ready' || c.state === 'warning';
+}
+
+export interface LocalDisk {
+  id: string;
+  mount: string;
+  label: string;
+  availableBytes: number | null;
+}
+
+export interface LocalDirectoryEntry {
+  name: string;
+  directory: boolean;
+  bytes: number | null;
 }

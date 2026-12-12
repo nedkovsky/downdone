@@ -1,6 +1,9 @@
 import type { TranslationDict } from './en.ts';
 
 export const uk: TranslationDict = {
+  localDisks: "Локальні диски",
+  refreshDisks: "Оновити",
+  availableDiskSpace: "Вільно {size}",
   back: 'Назад',
   noSleep: 'Не присипляти ПК',
   settings: 'Налаштування',

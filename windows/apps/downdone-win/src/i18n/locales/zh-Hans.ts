@@ -1,6 +1,9 @@
 import type { TranslationDict } from './en.ts';
 
 export const zhHans: TranslationDict = {
+  localDisks: "本地磁盘",
+  refreshDisks: "刷新",
+  availableDiskSpace: "可用空间 {size}",
   back: '返回',
   noSleep: '保持电脑唤醒',
   settings: '设置',

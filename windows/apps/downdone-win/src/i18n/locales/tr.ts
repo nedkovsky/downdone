@@ -1,6 +1,9 @@
 import type { TranslationDict } from './en.ts';
 
 export const tr: TranslationDict = {
+  localDisks: "Yerel diskler",
+  refreshDisks: "Yenile",
+  availableDiskSpace: "{size} boş",
   back: 'Geri',
   noSleep: 'PC’yi uyanık tut',
   settings: 'Ayarlar',

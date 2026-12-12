@@ -385,6 +385,8 @@ struct ContentView: View {
             BentoHomeView(isMini: isMini)
         case .storages:
             AllStoragesView(isCompact: isMini)
+        case .localFiles:
+            LocalFilesView()
         case .storage(let id):
             if let connection = appModel.storageConnection(forID: id) {
                 StorageBrowserView(

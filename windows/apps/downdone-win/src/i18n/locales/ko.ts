@@ -1,6 +1,9 @@
 import type { TranslationDict } from './en.ts';
 
 export const ko: TranslationDict = {
+  localDisks: "로컬 디스크",
+  refreshDisks: "새로 고침",
+  availableDiskSpace: "사용 가능 공간 {size}",
   back: '뒤로',
   noSleep: 'PC 절전 방지',
   settings: '설정',

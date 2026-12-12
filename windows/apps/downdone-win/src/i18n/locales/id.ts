@@ -1,6 +1,9 @@
 import type { TranslationDict } from './en.ts';
 
 export const id: TranslationDict = {
+  localDisks: "Disk lokal",
+  refreshDisks: "Muat ulang",
+  availableDiskSpace: "{size} tersedia",
   back: 'Kembali',
   noSleep: 'Jaga PC tetap aktif',
   settings: 'Pengaturan',

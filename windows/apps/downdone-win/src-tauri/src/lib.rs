@@ -1,5 +1,6 @@
 pub mod commands;
 mod lan_zip;
+mod local_disks;
 pub mod dto;
 pub mod installer;
 mod mobile_transfer;
@@ -433,6 +434,10 @@ pub fn run() {
             commands::pick_torrent_file,
             commands::pick_cookies_file,
             commands::reveal_in_explorer,
+            local_disks::list_local_disks,
+            local_disks::list_local_folder,
+            local_disks::local_free_space,
+            local_disks::open_local_item,
             commands::check_paths_exist,
             commands::download_component,
             commands::download_missing_components,

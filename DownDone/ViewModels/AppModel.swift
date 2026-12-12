@@ -498,7 +498,7 @@ final class AppModel: ObservableObject {
 
     private func syncSelection(for route: AppRoute) {
         switch route {
-        case .home, .storages:
+        case .home, .storages, .localFiles:
             break
         case .storage(let id):
             selection = .storage(id)

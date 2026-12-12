@@ -1,4 +1,7 @@
 export const en = {
+  localDisks: "Local disks",
+  refreshDisks: "Refresh",
+  availableDiskSpace: "{size} free",
   back: 'Back',
   noSleep: 'Keep PC awake',
   settings: 'Settings',

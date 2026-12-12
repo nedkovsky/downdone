@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
+  LocalDisk,
+  LocalDirectoryEntry,
   AccountDto,
   AppSettings,
   BrowserDownloadStartedDto,
@@ -37,6 +39,10 @@ import type {
 } from '../types/ipc';
 
 export const api = {
+  listLocalDisks: () => invoke<LocalDisk[]>('list_local_disks'),
+  listLocalFolder: (id: string, parts: string[]) => invoke<LocalDirectoryEntry[]>('list_local_folder', { id, parts }),
+  openLocalItem: (id: string, parts: string[]) => invoke<void>('open_local_item', { id, parts }),
+  localFreeSpace: (path: string) => invoke<number>('local_free_space', { path }),
   lanGetState: () => invoke<LanSnapshot>('lan_get_state'),
   lanAddNote: (text: string) => invoke<LanNote>('lan_add_note', { text }),
   lanDeleteNote: (noteId: string) => invoke<boolean>('lan_delete_note', { noteId }),

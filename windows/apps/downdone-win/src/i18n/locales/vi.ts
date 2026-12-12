@@ -1,6 +1,9 @@
 import type { TranslationDict } from './en.ts';
 
 export const vi: TranslationDict = {
+  localDisks: "Ổ đĩa cục bộ",
+  refreshDisks: "Làm mới",
+  availableDiskSpace: "Còn trống {size}",
   back: 'Quay lại',
   noSleep: 'Giữ PC hoạt động',
   settings: 'Cài đặt',

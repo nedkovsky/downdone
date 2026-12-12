@@ -139,6 +139,7 @@
 		BC00000000000000000000C4 /* BentoTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C4 /* BentoTheme.swift */; };
 		BC00000000000000000000C5 /* BentoHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C5 /* BentoHomeView.swift */; };
 		BC00000000000000000000C6 /* AllStoragesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C6 /* AllStoragesView.swift */; };
+		BC00000000000000000D1053 /* LocalFilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1053 /* LocalFilesView.swift */; };
 		BC00000000000000000000C7 /* AppUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C7 /* AppUpdater.swift */; };
 		BC00000000000000000000C9 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C9 /* Localization.swift */; };
 		BC00000000000000000000C8 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000021 /* Sparkle */; };
@@ -152,6 +153,7 @@
 		BC00000000000000000D1022 /* MobileTransferFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1022 /* MobileTransferFiles.swift */; };
 		BC00000000000000000D1021 /* MobileShareServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1021 /* MobileShareServer.swift */; };
 		BC00000000000000000D1028 /* FTPShareServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1028 /* FTPShareServer.swift */; };
+		BC00000000000000000D1052 /* LocalStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1052 /* LocalStorage.swift */; };
 		BC00000000000000000D1020 /* MobileHTTP.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D1020 /* MobileHTTP.swift */; };
 		BC00000000000000000D0003 /* LANTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0003 /* LANTransfer.swift */; };
 		BC00000000000000000D0020 /* LANNotesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000D0020 /* LANNotesStore.swift */; };
@@ -308,6 +310,7 @@
 		FB00000000000000000000C4 /* BentoTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoTheme.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C5 /* BentoHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoHomeView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C6 /* AllStoragesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AllStoragesView.swift; sourceTree = "<group>"; };
+		FB00000000000000000D1053 /* LocalFilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFilesView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C7 /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C9 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
 		FB00000000000000000000BD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -320,6 +323,7 @@
 		FB00000000000000000D1022 /* MobileTransferFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileTransferFiles.swift; sourceTree = "<group>"; };
 		FB00000000000000000D1021 /* MobileShareServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileShareServer.swift; sourceTree = "<group>"; };
 		FB00000000000000000D1028 /* FTPShareServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FTPShareServer.swift; sourceTree = "<group>"; };
+		FB00000000000000000D1052 /* LocalStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalStorage.swift; sourceTree = "<group>"; };
 		FB00000000000000000D1020 /* MobileHTTP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileHTTP.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0003 /* LANTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANTransfer.swift; sourceTree = "<group>"; };
 		FB00000000000000000D0020 /* LANNotesStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANNotesStore.swift; sourceTree = "<group>"; };
@@ -567,6 +571,7 @@
 				FB00000000000000000D1022 /* MobileTransferFiles.swift */,
 				FB00000000000000000D1021 /* MobileShareServer.swift */,
 				FB00000000000000000D1028 /* FTPShareServer.swift */,
+				FB00000000000000000D1052 /* LocalStorage.swift */,
 				FB00000000000000000D1020 /* MobileHTTP.swift */,
 				FB00000000000000000D0003 /* LANTransfer.swift */,
 				FB00000000000000000D0020 /* LANNotesStore.swift */,
@@ -616,6 +621,7 @@
 				FB00000000000000000000C4 /* BentoTheme.swift */,
 				FB00000000000000000000C5 /* BentoHomeView.swift */,
 				FB00000000000000000000C6 /* AllStoragesView.swift */,
+				FB00000000000000000D1053 /* LocalFilesView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -928,6 +934,7 @@
 				BC00000000000000000D1022 /* MobileTransferFiles.swift in Sources */,
 				BC00000000000000000D1021 /* MobileShareServer.swift in Sources */,
 				BC00000000000000000D1028 /* FTPShareServer.swift in Sources */,
+				BC00000000000000000D1052 /* LocalStorage.swift in Sources */,
 				BC00000000000000000D1020 /* MobileHTTP.swift in Sources */,
 				BC00000000000000000D0003 /* LANTransfer.swift in Sources */,
 				BC00000000000000000D0020 /* LANNotesStore.swift in Sources */,
@@ -939,6 +946,7 @@
 				BC00000000000000000000C4 /* BentoTheme.swift in Sources */,
 				BC00000000000000000000C5 /* BentoHomeView.swift in Sources */,
 				BC00000000000000000000C6 /* AllStoragesView.swift in Sources */,
+				BC00000000000000000D1053 /* LocalFilesView.swift in Sources */,
 				BC00000000000000000000C7 /* AppUpdater.swift in Sources */,
 				BC00000000000000000000C9 /* Localization.swift in Sources */,
 			);

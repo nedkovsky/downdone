@@ -50,6 +50,7 @@ SERVICES_CORE=(
     DownDone/Services/YandexLinkResolver.swift
     DownDone/Services/StorageBrowserAdapter.swift
     DownDone/Services/DownloadHistoryStore.swift
+    DownDone/Services/LocalStorage.swift
     DownDone/Services/RcloneRuntimeSession.swift
     DownDone/Services/DownloadEngine.swift
     DownDone/Services/ICloudFolder.swift

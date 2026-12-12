@@ -1,6 +1,9 @@
 import type { TranslationDict } from './en.ts';
 
 export const de: TranslationDict = {
+  localDisks: "Lokale Laufwerke",
+  refreshDisks: "Aktualisieren",
+  availableDiskSpace: "{size} frei",
   back: 'Zurück',
   noSleep: 'PC wach halten',
   settings: 'Einstellungen',

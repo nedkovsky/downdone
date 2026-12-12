@@ -28,6 +28,13 @@ struct AllStoragesView: View {
             VStack(alignment: .leading, spacing: 16) {
                 headerSection
 
+                Button {
+                    appModel.navigate(to: .localFiles)
+                } label: {
+                    Label(L10n.t("Local files"), systemImage: "internaldrive")
+                }
+                .buttonStyle(.bordered)
+
                 if orderedConnections.isEmpty {
                     VStack(spacing: 12) {
                         BentoIconChip(systemImage: "externaldrive", palette: palette, size: 46, iconSize: 18)

@@ -1,6 +1,9 @@
 import type { TranslationDict } from './en.ts';
 
 export const ja: TranslationDict = {
+  localDisks: "ローカルディスク",
+  refreshDisks: "更新",
+  availableDiskSpace: "空き容量 {size}",
   back: '戻る',
   noSleep: 'PC をスリープさせない',
   settings: '設定',
