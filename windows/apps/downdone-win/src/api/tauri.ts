@@ -19,6 +19,7 @@ import type {
   EnqueueTorrentRequest,
   LanMobileSnapshot,
   LanFtpSettings,
+  LanFtpPhotoPreview,
   LanNote,
   LanSnapshot,
   ShareFileDetails,
@@ -61,6 +62,9 @@ export const api = {
   lanMobileStart: () => invoke<LanMobileSnapshot>('lan_mobile_start'),
   lanMobileStop: () => invoke<void>('lan_mobile_stop'),
   lanMobileSend: (paths: string[]) => invoke<void>('lan_mobile_send', { paths }),
+  onLanFtpPhoto: (callback: () => void) =>
+    listen<void>('lan:ftp-photo', () => callback()),
+  lanFtpLatestPhoto: () => invoke<LanFtpPhotoPreview | null>('lan_ftp_latest_photo'),
   lanFtpGetState: () => invoke<LanFtpSettings | null>('lan_ftp_get_state'),
   lanFtpStart: (destination: string) => invoke<LanFtpSettings>('lan_ftp_start', { destination }),
   lanFtpSetPassword: (password: string) => invoke<LanFtpSettings | null>('lan_ftp_set_password', { password }),

@@ -750,6 +750,8 @@ private struct HistoryDownloadCard: View {
                     .help(job.destinationExists ? L10n.t("Show in Finder") : L10n.t("File no longer exists at this path"))
                 }
 
+                sourceButton
+
                 if downloads.canRedownload(job) {
                     Button {
                         if downloads.redownload(jobID: job.id) != nil {
@@ -786,6 +788,30 @@ private struct HistoryDownloadCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08))
         )
+    }
+
+    @ViewBuilder
+    private var sourceButton: some View {
+        if let source = job.historySource {
+            switch source {
+            case .storageFolder(let path):
+                if let connection = appModel.sourceStorage(for: job) {
+                    Button {
+                        appModel.openSourceFolder(path, in: connection)
+                    } label: {
+                        Label(L10n.t("Open Source"), systemImage: "folder")
+                    }
+                    .controlSize(.small)
+                }
+            case .website(let url):
+                Button {
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label(L10n.t("Open Source"), systemImage: "arrow.up.right.square")
+                }
+                .controlSize(.small)
+            }
+        }
     }
 
     private var subtitle: String {

@@ -86,6 +86,7 @@ async fn receiver_authenticates_uploads_and_preserves_completed_files() {
         downloads: downloads.clone(),
         configuration: Mutex::new(Configuration::new(
             FtpSettings {
+                session_id: Uuid::new_v4(),
                 host: Ipv4Addr::LOCALHOST,
                 port: address.port(),
                 username: USERNAME,
@@ -95,7 +96,9 @@ async fn receiver_authenticates_uploads_and_preserves_completed_files() {
             &stop,
         )),
         stop: stop.clone(),
+        photo: Arc::default(),
     });
+    let photos = server.photo.clone();
     let task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         server.session(socket, Ipv4Addr::LOCALHOST).await.unwrap();
@@ -113,28 +116,46 @@ async fn receiver_authenticates_uploads_and_preserves_completed_files() {
     send(&mut control, "PORT 127,0,0,2,10,1", "501").await;
     send(&mut control, "PORT 127,0,0,1,0,21", "501").await;
 
+    let mut jpeg = Vec::new();
+    JpegEncoder::new(&mut jpeg)
+        .encode_image(&DynamicImage::new_rgb8(1600, 1200))
+        .unwrap();
     let mut data = passive(&mut control).await;
     send(&mut control, "STOR /sample.jpg", "150").await;
-    data.write_all(b"passive image").await.unwrap();
+    data.write_all(&jpeg).await.unwrap();
+    assert!(photos.queue.lock().unwrap().latest.is_none());
     data.shutdown().await.unwrap();
     expect(&mut control, "226").await;
+    let first_photo = wait_for_preview(&photos).await.unwrap();
+    assert_eq!(first_photo.name, "sample.jpg");
+    let encoded = first_photo
+        .data_url
+        .strip_prefix("data:image/jpeg;base64,")
+        .unwrap();
+    let preview = image::load_from_memory_with_format(
+        &STANDARD.decode(encoded).unwrap(),
+        image::ImageFormat::Jpeg,
+    )
+    .unwrap();
+    assert_eq!((preview.width(), preview.height()), (1280, 960));
 
     let active = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = active.local_addr().unwrap().port();
     send(&mut control, &format!("EPRT |1|127.0.0.1|{port}|"), "200").await;
     send(&mut control, "STOR sample.jpg", "150").await;
     let (mut data, _) = active.accept().await.unwrap();
-    data.write_all(b"active image").await.unwrap();
+    data.write_all(&jpeg).await.unwrap();
     data.shutdown().await.unwrap();
     expect(&mut control, "226").await;
-
     assert_eq!(
-        std::fs::read(destination.join("sample.jpg")).unwrap(),
-        b"passive image"
+        wait_for_preview(&photos).await.unwrap().name,
+        "sample (1).jpg"
     );
+
+    assert_eq!(std::fs::read(destination.join("sample.jpg")).unwrap(), jpeg);
     assert_eq!(
         std::fs::read(destination.join("sample (1).jpg")).unwrap(),
-        b"active image"
+        jpeg
     );
     assert_eq!(
         downloads
@@ -153,8 +174,43 @@ async fn receiver_authenticates_uploads_and_preserves_completed_files() {
     expect(&mut control, "426").await;
     assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 2);
     assert_eq!(downloads.jobs().len(), 2);
+    assert_eq!(
+        wait_for_preview(&photos).await.unwrap().name,
+        "sample (1).jpg"
+    );
+
+    for (name, bytes) in [
+        ("corrupt.JPG", &jpeg[..jpeg.len() - 2]),
+        ("photo.raw", jpeg.as_slice()),
+    ] {
+        let mut data = passive(&mut control).await;
+        send(&mut control, &format!("STOR {name}"), "150").await;
+        data.write_all(bytes).await.unwrap();
+        data.shutdown().await.unwrap();
+        expect(&mut control, "226").await;
+        assert_eq!(
+            wait_for_preview(&photos).await.unwrap().name,
+            "sample (1).jpg"
+        );
+    }
     send(&mut control, "QUIT", "221").await;
     task.await.unwrap();
+}
+
+async fn wait_for_preview(preview: &PhotoPreview) -> Option<FtpPhotoPreview> {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            {
+                let queue = preview.queue.lock().unwrap();
+                if !queue.working {
+                    return queue.latest.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
 }
 
 #[test]
@@ -202,6 +258,7 @@ async fn folder_and_password_updates_preserve_current_uploads() {
     let server = Arc::new(Server {
         configuration: Mutex::new(Configuration::new(
             FtpSettings {
+                session_id: Uuid::new_v4(),
                 host: Ipv4Addr::LOCALHOST,
                 port: address.port(),
                 username: USERNAME,
@@ -213,6 +270,7 @@ async fn folder_and_password_updates_preserve_current_uploads() {
         stop,
         lan: lan.clone(),
         downloads,
+        photo: Arc::default(),
     });
     let sessions = server.clone();
     let task = tokio::spawn(async move {

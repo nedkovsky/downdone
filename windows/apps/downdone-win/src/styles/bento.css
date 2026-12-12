@@ -1468,6 +1468,9 @@ button.share-drop-recipient:hover .share-drop-recipient-avatar {
 .share-ftp-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .share-ftp-password, .share-ftp-password > label { display: grid; gap: 7px; }
 .share-ftp-password input { width: min(100%, 320px); }
+.share-ftp-photo { display: grid; gap: 6px; margin: 0; }
+.share-ftp-photo img { max-width: 100%; max-height: 360px; object-fit: contain; border-radius: 8px; }
+.share-ftp-photo figcaption { overflow-wrap: anywhere; }
 .share-internet-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .share-internet-actions > button { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 39px; }
 .share-internet-actions > button > svg { flex-shrink: 0; }

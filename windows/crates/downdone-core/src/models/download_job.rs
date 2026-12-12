@@ -1,3 +1,11 @@
+use crate::{
+    http::{
+        is_onedrive_public_url, normalize_yandex_public_url, parse_dropbox_url,
+        parse_google_drive_url, validate_public_url,
+    },
+    media::{classify_media_url, MediaPlatform},
+};
+
 use super::account::{
     default_provider, serialize_date, serialize_optional_date, serialize_version_four, version_one,
 };
@@ -508,6 +516,65 @@ impl DownloadJob {
         job
     }
 
+    pub fn history_source_folder(&self) -> Option<String> {
+        let job = &self.persisted;
+        if job.status != DownloadStatus::Completed
+            || !matches!(
+                job.engine_id,
+                DownloadEngineKind::Rclone | DownloadEngineKind::IcloudDrive
+            )
+        {
+            return None;
+        }
+        if job.source_path.starts_with('/') || job.source_path == job.local_path {
+            return None;
+        }
+        let path = job.source_path.trim_end_matches('/');
+        let parts: Vec<_> = path.split('/').collect();
+        if parts.iter().any(|part| matches!(*part, "" | "." | "..")) || path.contains(['\\', '\0'])
+        {
+            return None;
+        }
+        if job.is_directory {
+            Some(path.to_owned())
+        } else {
+            Some(parts[..parts.len() - 1].join("/"))
+        }
+    }
+
+    pub fn history_source_url(&self) -> Option<Url> {
+        let job = &self.persisted;
+        if job.status != DownloadStatus::Completed {
+            return None;
+        }
+        match job.engine_id {
+            DownloadEngineKind::Rclone
+            | DownloadEngineKind::IcloudDrive
+            | DownloadEngineKind::Torrent
+            | DownloadEngineKind::P2pShare
+            | DownloadEngineKind::LanShare => None,
+            DownloadEngineKind::Webkit => {
+                history_website_url(job.metadata.get("sourcePage")?, None)
+            }
+            DownloadEngineKind::Aria2
+                if job
+                    .metadata
+                    .get("browserDownload")
+                    .is_some_and(|v| v == "true") =>
+            {
+                history_website_url(job.metadata.get("sourcePage")?, None)
+            }
+            DownloadEngineKind::Aria2 => history_website_url(&job.source_path, None),
+            DownloadEngineKind::PublicHttp | DownloadEngineKind::CloudPublic => {
+                let raw = job.public_key.as_deref().unwrap_or(&job.source_path);
+                let url = validate_public_url(raw).ok()?;
+                normalize_yandex_public_url(&url)
+                    .or_else(|| history_website_url(raw, Some(DownloadEngineKind::CloudPublic)))
+            }
+            DownloadEngineKind::Ytdlp => history_website_url(&job.source_path, Some(job.engine_id)),
+        }
+    }
+
     pub fn source_spec(&self) -> String {
         let remote = self
             .persisted
@@ -551,5 +618,114 @@ impl DownloadJob {
         }
         self.speed = None;
         self.eta = None;
+    }
+}
+
+/// Only retain parameters needed to identify supported public pages.
+pub fn history_website_url(raw: &str, engine: Option<DownloadEngineKind>) -> Option<Url> {
+    let mut url = validate_public_url(raw).ok()?;
+    let allowed: &[&str] = match engine {
+        Some(DownloadEngineKind::CloudPublic) => {
+            if parse_google_drive_url(&url).is_some() {
+                &["id", "resourcekey"]
+            } else if parse_dropbox_url(&url).is_some() {
+                url.set_host(Some("www.dropbox.com")).ok()?;
+                &["rlkey"]
+            } else if is_onedrive_public_url(&url) {
+                &["id", "cid", "resid", "authkey"]
+            } else {
+                return None;
+            }
+        }
+        Some(DownloadEngineKind::Ytdlp) => match classify_media_url(raw)?.platform {
+            MediaPlatform::Youtube | MediaPlatform::YoutubeShorts => &["v", "list"],
+            MediaPlatform::Facebook => &["v", "story_fbid", "id"],
+            MediaPlatform::Vimeo => &["h"],
+            MediaPlatform::Vk => &["z"],
+            _ => &[],
+        },
+        _ => {
+            // A generic direct URL with a query could be signed. Avoid offering it as a page.
+            return (url.query().is_none() && !raw.contains('#')).then_some(url);
+        }
+    };
+    let pairs: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| allowed.contains(&key.to_ascii_lowercase().as_str()))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.set_query(None);
+    if !pairs.is_empty() {
+        url.query_pairs_mut().extend_pairs(pairs);
+    }
+    Some(url)
+}
+
+#[cfg(test)]
+mod history_source_tests {
+    use super::*;
+
+    #[test]
+    fn cloud_history_navigates_to_the_relative_source_folder() {
+        let mut job = DownloadJob::new_http(
+            "https://example.com/photo.jpg",
+            "photo.jpg",
+            "/tmp/photo.jpg",
+            None,
+        );
+        job.persisted.engine_id = DownloadEngineKind::Rclone;
+        job.persisted.source_path = "shoot/retouch/photo.jpg".into();
+        assert_eq!(job.history_source_folder(), None);
+
+        job.persisted.status = DownloadStatus::Completed;
+        assert_eq!(
+            job.history_source_folder().as_deref(),
+            Some("shoot/retouch")
+        );
+        job.persisted.is_directory = true;
+        job.persisted.source_path = "shoot/retouch".into();
+        assert_eq!(
+            job.history_source_folder().as_deref(),
+            Some("shoot/retouch")
+        );
+        job.persisted.source_path = job.persisted.local_path.clone();
+        assert_eq!(job.history_source_folder(), None);
+    }
+
+    #[test]
+    fn completed_history_uses_only_a_safe_original_source() {
+        let mut job = DownloadJob::new_http(
+            "https://example.com/photo.jpg?signature=temporary",
+            "photo.jpg",
+            "/tmp/photo.jpg",
+            None,
+        );
+        job.persisted.status = DownloadStatus::Completed;
+        assert_eq!(job.history_source_url(), None);
+
+        job.persisted.engine_id = DownloadEngineKind::Webkit;
+        job.persisted
+            .metadata
+            .insert("sourcePage".into(), "https://example.com/gallery".into());
+        assert_eq!(
+            job.history_source_url().unwrap().as_str(),
+            "https://example.com/gallery"
+        );
+        job.persisted.engine_id = DownloadEngineKind::P2pShare;
+        assert_eq!(job.history_source_url(), None);
+
+        let mut public = DownloadJob::new_cloud_public(
+            "googleDrive",
+            "Google Drive",
+            "https://drive.google.com/open?id=clip&resourcekey=shared&token=secret#secret",
+            "photo.jpg",
+            "/tmp/photo.jpg",
+            None,
+        );
+        public.persisted.status = DownloadStatus::Completed;
+        assert_eq!(
+            public.history_source_url().unwrap().as_str(),
+            "https://drive.google.com/open?id=clip&resourcekey=shared"
+        );
     }
 }

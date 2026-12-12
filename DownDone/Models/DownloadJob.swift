@@ -72,6 +72,49 @@ enum DownloadStage: String, Codable, Sendable, Equatable {
     }
 }
 
+enum DownloadHistorySource: Equatable {
+    case storageFolder(String)
+    case website(URL)
+
+    static func websiteURL(_ raw: String, engine: DownloadEngineKind? = nil) -> URL? {
+        guard var parts = URLComponents(string: raw),
+              let url = parts.url, HTTPURLPolicy.isPotentiallyAllowed(url) else { return nil }
+
+        // Keep only the parameters that identify a page or grant public sharing access.
+        // Generic download URLs with a query could be temporary signed links.
+        let allowedQuery: Set<String>
+        switch engine {
+        case .cloudPublic:
+            if GoogleDrivePublicResolver.parse(url) != nil {
+                allowedQuery = ["id", "resourcekey"]
+            } else if DropboxPublicResolver.parse(url) != .unknown {
+                parts.host = "www.dropbox.com"
+                allowedQuery = ["rlkey"]
+            } else if OneDrivePublicResolver().canResolve(url) {
+                allowedQuery = ["id", "cid", "resid", "authkey"]
+            } else {
+                return nil
+            }
+        case .ytdlp:
+            guard let platform = MediaPlatform.detect(from: url) else { return nil }
+            switch platform {
+            case .youtube, .youtubeShorts: allowedQuery = ["v", "list"]
+            case .facebook: allowedQuery = ["v", "story_fbid", "id"]
+            case .vimeo: allowedQuery = ["h"]
+            case .vk: allowedQuery = ["z"]
+            default: allowedQuery = []
+            }
+        default:
+            guard parts.percentEncodedQuery == nil, parts.fragment == nil else { return nil }
+            return url
+        }
+        let query = (parts.queryItems ?? []).filter { allowedQuery.contains($0.name.lowercased()) }
+        parts.queryItems = query.isEmpty ? nil : query
+        parts.fragment = nil
+        return parts.url
+    }
+}
+
 /// Одно задание загрузки. Хранит параметры команды rclone и отображаемое состояние.
 struct DownloadJob: Identifiable, Equatable, Sendable {
     let id: UUID
@@ -176,6 +219,34 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             transientSourceURL: request.transientSourceURL,
             torrent: request.torrent
         )
+    }
+
+    var historySource: DownloadHistorySource? {
+        guard status == .completed else { return nil }
+        switch engineID {
+        case .rclone, .iCloudDrive:
+            guard !sourcePath.hasPrefix("/"), sourcePath != destinationURL.path else { return nil }
+            let path = sourcePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let components = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard !path.isEmpty, !path.contains("\0"),
+                  components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+            return .storageFolder(isDirectory ? path : components.dropLast().joined(separator: "/"))
+        case .publicHTTP:
+            guard let canonical = try? PublicURLPolicy.normalizePublicLink(publicKey ?? sourcePath),
+                  let url = URL(string: canonical) else { return nil }
+            return .website(url)
+        case .aria2:
+            let original = metadata["browserDownload"] == "true" ? metadata["sourcePage"] : sourcePath
+            return original.flatMap { DownloadHistorySource.websiteURL($0) }.map(DownloadHistorySource.website)
+        case .webkit:
+            return metadata["sourcePage"].flatMap { DownloadHistorySource.websiteURL($0) }
+                .map(DownloadHistorySource.website)
+        case .cloudPublic, .ytdlp:
+            return DownloadHistorySource.websiteURL(sourcePath, engine: engineID)
+                .map(DownloadHistorySource.website)
+        case .torrent, .p2pShare, .lanShare:
+            return nil
+        }
     }
 
     /// Аргумент источника в синтаксисе rclone: `YD:путь` или локальный путь для тестов.

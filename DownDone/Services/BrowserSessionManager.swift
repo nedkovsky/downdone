@@ -302,9 +302,12 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
     private func pendingMetadata(_ pending: PendingWebKitDownload) -> [String: String] {
         var metadata: [String: String] = [
             "browserDownload": "true",
-            "domain": pending.domain,
-            "sourcePage": pending.sourcePage?.absoluteString ?? addressText
+            "domain": pending.domain
         ]
+        if let page = pending.sourcePage, page != pending.directURL,
+           let safePage = DownloadHistorySource.websiteURL(page.absoluteString) {
+            metadata["sourcePage"] = safePage.absoluteString
+        }
         if let contentType = pending.contentType {
             metadata["contentType"] = contentType
         }
@@ -859,7 +862,7 @@ extension BrowserSessionManager: WKDownloadDelegate {
             download: download,
             suggestedName: safeName,
             directURL: directURL,
-            sourcePage: session?.sourcePage,
+            sourcePage: webView?.backForwardList.currentItem?.url ?? session?.sourcePage,
             domain: domain,
             contentType: response.mimeType,
             size: expectedSize,

@@ -437,6 +437,20 @@ final class AppModel: ObservableObject {
         navigate(to: .storage(connection.id))
     }
 
+    func sourceStorage(for job: DownloadJob) -> StorageConnection? {
+        storageConnections.first {
+            $0.configurationIdentifier == job.accountID
+                && (job.engineID == .iCloudDrive
+                    ? $0.type == .localFolder
+                    : $0.remoteName == job.remoteName)
+        }
+    }
+
+    func openSourceFolder(_ path: String, in connection: StorageConnection) {
+        browser(for: connection).prepareNavigation(to: path)
+        openStorage(connection)
+    }
+
     func recordStorageVisit(_ id: UUID) {
         recentStorageIDs.removeAll { $0 == id }
         recentStorageIDs.insert(id, at: 0)

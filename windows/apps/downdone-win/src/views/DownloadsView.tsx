@@ -14,12 +14,14 @@ export function DownloadsView({
   language,
   run,
   confirmHistory,
+  openSourceFolder,
 }: {
   jobs: DownloadJobDto[];
   mode: 'active' | 'completed';
   language: Language;
   run: (action: () => Promise<unknown>) => void;
   confirmHistory: () => void;
+  openSourceFolder: (accountId: string, path: string) => void;
 }) {
   const t = createTranslator(language);
   const [filter, setFilter] = useState<'all' | 'active' | 'completed' | 'attention'>(mode);
@@ -97,6 +99,7 @@ export function DownloadsView({
               ? Math.max(0, Math.min(100, (j.downloadedBytes / j.totalBytes) * 100))
               : 0;
           const providerText = j.providerLabel || j.accountDisplayName;
+          const source = j.source;
 
           return (
             <article className="download-detail" key={j.id}>
@@ -170,6 +173,17 @@ export function DownloadsView({
                 {j.canRedownload && (
                   <button onClick={() => run(() => api.redownload(j.id))}>
                     {t('redownload')}
+                  </button>
+                )}
+                {source && mode === 'completed' && (
+                  <button onClick={() => {
+                    if (source.kind === 'website') {
+                      run(() => api.openUrl(source.url));
+                    } else {
+                      openSourceFolder(j.accountId, source.path);
+                    }
+                  }}>
+                    {t('openDownloadSource')}
                   </button>
                 )}
                 {j.destinationExists && (

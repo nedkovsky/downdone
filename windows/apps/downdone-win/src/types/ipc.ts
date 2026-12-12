@@ -60,10 +60,14 @@ export interface TorrentPrivacyModes {
   anonymousMode: boolean;
 }
 
+export type DownloadSource =
+  | { kind: 'storageFolder'; path: string }
+  | { kind: 'website'; url: string };
+
 export interface DownloadJobDto {
   id: string;
   name: string;
-  remotePath: string;
+  source?: DownloadSource | null;
   accountId: string;
   accountDisplayName: string;
   engineKind: string;
@@ -270,7 +274,14 @@ export interface LanMobileSnapshot {
   error: string | null;
 }
 
+export interface LanFtpPhotoPreview {
+  sessionId: string;
+  name: string;
+  dataUrl: string;
+}
+
 export interface LanFtpSettings {
+  sessionId: string;
   host: string;
   port: number;
   username: string;

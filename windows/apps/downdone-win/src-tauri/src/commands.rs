@@ -24,7 +24,7 @@ use downdone_core::{
     models::{
         account::AccountSource,
         download_job::{
-            DownloadEngineKind, DownloadJob, DownloadStatus, LinkResourceType,
+            history_website_url, DownloadEngineKind, DownloadJob, DownloadStatus, LinkResourceType,
             TorrentFileEntry as JobTorrentFileEntry, TorrentJobInfo,
             TorrentMetadata as JobTorrentMetadata, TorrentOutputPlan, TorrentSourceKind,
         },
@@ -146,7 +146,15 @@ pub(crate) fn job_dto_with_accounts(
     DownloadJobDto {
         id: p.id.to_string(),
         name: p.name.clone(),
-        remote_path: p.source_path.clone(),
+        source: j
+            .history_source_folder()
+            .filter(|_| account_names.contains_key(&p.account_id))
+            .map(|path| DownloadSourceDto::StorageFolder { path })
+            .or_else(|| {
+                j.history_source_url().map(|url| DownloadSourceDto::Website {
+                    url: url.to_string(),
+                })
+            }),
         account_id: p.account_id.clone(),
         account_display_name: display,
         engine_kind: serde_json::to_value(p.engine_id)
@@ -943,12 +951,20 @@ pub fn lan_ftp_get_state(state: Shared<'_>) -> Option<downdone_core::lan::ftp::F
     state.ftp_receiver.snapshot()
 }
 #[tauri::command]
+pub fn lan_ftp_latest_photo(state: Shared<'_>) -> Option<downdone_core::lan::ftp::FtpPhotoPreview> {
+    state.ftp_receiver.latest_photo()
+}
+
+#[tauri::command]
 pub async fn lan_ftp_start(
     state: Shared<'_>,
     destination: PathBuf,
+    app: AppHandle,
 ) -> Result<downdone_core::lan::ftp::FtpSettings, CommandError> {
-    state.ftp_receiver.start(&destination, state.lan_manager.clone(), state.download_manager.clone())
-        .map_err(|error| err("lan", error))
+    state.ftp_receiver.start(
+        &destination, state.lan_manager.clone(), state.download_manager.clone(),
+        move || { let _ = app.emit("lan:ftp-photo", ()); },
+    ).map_err(|error| err("lan", error))
 }
 #[tauri::command]
 pub async fn lan_ftp_set_password(
@@ -2643,6 +2659,11 @@ pub async fn open_browser_download(
 
                 let job_id = Uuid::new_v4();
                 let dl_url_str = dl_url.as_str().to_string();
+                let source_page = webview
+                    .url()
+                    .ok()
+                    .filter(|page| page != &dl_url)
+                    .and_then(|page| history_website_url(page.as_str(), None));
                 let final_path_str = final_path.to_string_lossy().into_owned();
                 state_for_dl.download_manager.update_external_job(job_id, |j| {
                     j.persisted.name = final_file_name.clone();
@@ -2663,6 +2684,11 @@ pub async fn open_browser_download(
                     j.persisted
                         .metadata
                         .insert("browserDownload".into(), "true".into());
+                    if let Some(page) = source_page {
+                        j.persisted
+                            .metadata
+                            .insert("sourcePage".into(), page.to_string());
+                    }
                     j.stage = Some("downloading".into());
                 });
 

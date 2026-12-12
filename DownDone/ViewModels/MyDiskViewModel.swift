@@ -132,6 +132,11 @@ final class StorageBrowserViewModel: ObservableObject {
         lastErrorWasCredentialUnavailable = false
     }
 
+    func prepareNavigation(to path: String) {
+        invalidateLoadedState()
+        currentPath = path
+    }
+
     func load() async {
         await load(path: currentPath)
     }

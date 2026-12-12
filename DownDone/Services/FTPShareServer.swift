@@ -1,11 +1,14 @@
 import Darwin
 import Foundation
+import ImageIO
 import Network
+import UniformTypeIdentifiers
 
 struct FTPShareState: Equatable {
     var starting = false
     var settings: Settings?
     var error: String?
+    var latestPhoto: FTPPhotoPreview?
 
     struct Settings: Equatable, Sendable {
         let host: String
@@ -13,6 +16,51 @@ struct FTPShareState: Equatable {
         let username: String
         var password: String
         var destination: URL
+    }
+}
+
+struct FTPPhotoPreview: Equatable, Sendable {
+    let id: UUID
+    let name: String
+    let image: CGImage
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+
+    static func isJPEGName(_ url: URL) -> Bool {
+        ["jpg", "jpeg"].contains(url.pathExtension.lowercased())
+    }
+}
+
+private actor FTPPhotoPreviewLoader {
+    private let fileLimit = 64 * 1024 * 1024
+    private let pixelLimit = 70_000_000
+
+    func load(id: UUID, url: URL) -> FTPPhotoPreview? {
+        // The delivered file may have been moved or replaced by a local process.
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              (1...Int64(fileLimit)).contains(info.st_size),
+              let data = try? file.read(upToCount: fileLimit + 1),
+              data.count == Int(info.st_size), data.suffix(2).elementsEqual([0xff, 0xd9]),
+              let source = CGImageSourceCreateWithData(data as CFData, [
+                  kCGImageSourceShouldCache: false
+              ] as CFDictionary),
+              let type = CGImageSourceGetType(source), type as String == UTType.jpeg.identifier,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0,
+              width <= pixelLimit / height,
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 1280
+              ] as CFDictionary) else { return nil }
+        return FTPPhotoPreview(id: id, name: url.lastPathComponent, image: thumbnail)
     }
 }
 
@@ -35,6 +83,9 @@ final class FTPShareServer {
     private var sessions: [UUID: FTPClientSession] = [:]
     private var attempts = LANShareManager.AttemptLimiter<Data>()
     private let clock = ContinuousClock()
+    private let previewLoader = FTPPhotoPreviewLoader()
+    private var pendingPhotos: [(id: UUID, url: URL)] = []
+    private var previewTask: Task<Void, Never>?
     private var state = FTPShareState() {
         didSet { owner?.updateFTPState(state) }
     }
@@ -143,6 +194,9 @@ final class FTPShareServer {
         listener?.cancel()
         listener = nil
         for session in sessions.values { session.task?.cancel() }
+        previewTask?.cancel()
+        previewTask = nil
+        pendingPhotos.removeAll()
         state = .init(error: error)
     }
 
@@ -174,12 +228,38 @@ final class FTPShareServer {
                     self?.owner?.progressIncomingReceive(transferID, bytes: bytes, total: total)
                 },
                 finish: { [weak self] transferID, result in
-                    self?.owner?.finishIncomingReceive(transferID, result: result)
+                    guard let self else { return }
+                    self.owner?.finishIncomingReceive(transferID, result: result)
+                    if case .success(let url) = result, FTPPhotoPreview.isJPEGName(url) {
+                        self.queueLatestPhoto(transferID, url: url, generation: generation)
+                    }
                 }
             )
             client.task = nil
             self?.sessions.removeValue(forKey: id)
         }
+    }
+
+    private func queueLatestPhoto(_ id: UUID, url: URL, generation: UUID) {
+        guard self.generation == generation else { return }
+        // Keep the camera moving during a burst. Older frames can be skipped
+        // when thumbnail generation cannot keep up with incoming transfers.
+        if pendingPhotos.count == 4 { pendingPhotos.removeFirst() }
+        pendingPhotos.append((id, url))
+        guard previewTask == nil else { return }
+        previewTask = Task { [weak self] in
+            await self?.loadQueuedPhotos(generation: generation)
+        }
+    }
+
+    private func loadQueuedPhotos(generation: UUID) async {
+        while self.generation == generation, !pendingPhotos.isEmpty {
+            let candidate = pendingPhotos.removeFirst()
+            let thumbnail = await previewLoader.load(id: candidate.id, url: candidate.url)
+            guard self.generation == generation else { return }
+            if let thumbnail { state.latestPhoto = thumbnail }
+        }
+        previewTask = nil
     }
 }
 

@@ -13,6 +13,7 @@ dunce = "1"
 futures-util = "0.3"
 hkdf = "0.12"
 if-addrs = "0.13"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 mdns-sd = "0.13"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "getrandom"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

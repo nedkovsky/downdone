@@ -76,11 +76,18 @@ pub struct DirectoryListingDto {
     pub items: Vec<StorageItemDto>,
 }
 #[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DownloadSourceDto {
+    StorageFolder { path: String },
+    Website { url: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadJobDto {
     pub id: String,
     pub name: String,
-    pub remote_path: String,
+    pub source: Option<DownloadSourceDto>,
     pub account_id: String,
     pub account_display_name: String,
     pub engine_kind: String,

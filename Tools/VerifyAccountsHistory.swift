@@ -404,10 +404,31 @@ struct VerifyAccountsHistory {
                 loaded.first { $0.id == completedJob.id }?.resourceType == .file,
                 "история сохраняет тип ресурса"
             )
+            check(loaded.first { $0.id == completedJob.id }?.historySource == .storageFolder(""),
+                  "completed history can reopen the source storage root")
+            check(loaded.first { $0.id == failedJob.id }?.historySource == nil,
+                  "failed history has no source action")
         } catch {
             print("FAIL: история загрузок: \(error.localizedDescription)")
             failures += 1
         }
+
+        var uploadShapedJob = DownloadJob(
+            accountID: "app:test", remoteName: "YD_Test", sourcePath: completedJob.destinationURL.path,
+            name: "file.bin", isDirectory: false, destinationURL: completedJob.destinationURL,
+            expectedSize: nil, allowOverwrite: false
+        )
+        uploadShapedJob.status = .completed
+        check(uploadShapedJob.historySource == nil, "a local upload path is not a cloud navigation target")
+        check(DownloadHistorySource.websiteURL("https://example.com/file?signature=temporary") == nil,
+              "signed direct URLs cannot open from history")
+        check(DownloadHistorySource.websiteURL("https://user:secret@example.com/file") == nil,
+              "embedded credentials cannot open from history")
+        check(DownloadHistorySource.websiteURL("https://www.youtube.com/watch?v=clip&token=secret", engine: .ytdlp)?
+            .absoluteString == "https://www.youtube.com/watch?v=clip", "media source retains only page parameters")
+        check(DownloadHistorySource.websiteURL("https://drive.google.com/open?id=clip&resourcekey=shared&token=secret",
+                                               engine: .cloudPublic)?.absoluteString
+            == "https://drive.google.com/open?id=clip&resourcekey=shared", "cloud source retains public share parameters")
 
         // Старый JSON без providerID/engineID/schemaVersion должен читаться
         // с безопасными значениями по умолчанию.
