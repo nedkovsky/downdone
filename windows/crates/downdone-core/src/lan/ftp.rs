@@ -8,11 +8,17 @@ use crate::{
     models::download_job::{DownloadEngineKind, DownloadStatus, LinkResourceType},
     platform::SecretStore,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{
+    codecs::jpeg::{JpegDecoder, JpegEncoder},
+    DynamicImage, ImageDecoder,
+};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
-    io::{self, ErrorKind},
+    fs,
+    io::{self, Cursor, ErrorKind, Read},
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -41,11 +47,82 @@ const PASSWORD_ID: Uuid = Uuid::from_u128(0x3cb02668_a215_48b3_a5c1_945ed86c1ef3
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FtpSettings {
+    session_id: Uuid,
     host: Ipv4Addr,
     port: u16,
     username: &'static str,
     password: String,
     destination: PathBuf,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FtpPhotoPreview {
+    session_id: Uuid,
+    name: String,
+    data_url: String,
+}
+
+#[derive(Default)]
+struct PhotoPreview {
+    queue: Mutex<PhotoQueue>,
+    on_change: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct PhotoQueue {
+    latest: Option<FtpPhotoPreview>,
+    pending: VecDeque<PathBuf>,
+    working: bool,
+}
+
+impl PhotoPreview {
+    fn enqueue(self: &Arc<Self>, stop: &CancellationToken, session_id: Uuid, path: PathBuf) {
+        let Some(ext) = path.extension().and_then(|part| part.to_str()) else {
+            return;
+        };
+        if !ext.eq_ignore_ascii_case("jpg") && !ext.eq_ignore_ascii_case("jpeg") {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        // Bound the backlog during camera bursts. Previews never delay FTP acknowledgements.
+        if queue.pending.len() == 4 {
+            queue.pending.pop_front();
+        }
+        queue.pending.push_back(path);
+        if !queue.working {
+            queue.working = true;
+            let previews = Arc::clone(self);
+            let stop = stop.clone();
+            tokio::task::spawn_blocking(move || previews.load_queued(stop, session_id));
+        }
+    }
+
+    fn load_queued(&self, stop: CancellationToken, session_id: Uuid) {
+        loop {
+            let path = {
+                let mut queue = self.queue.lock().unwrap();
+                if stop.is_cancelled() {
+                    queue.pending.clear();
+                }
+                match queue.pending.pop_front() {
+                    Some(path) => path,
+                    None => {
+                        queue.working = false;
+                        return;
+                    }
+                }
+            };
+            if let Some(photo) = photo_thumbnail(session_id, &path) {
+                if !stop.is_cancelled() {
+                    self.queue.lock().unwrap().latest = Some(photo);
+                    if let Some(notify) = &self.on_change {
+                        notify();
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct FtpReceiver {
@@ -63,6 +140,7 @@ struct Server {
     stop: CancellationToken,
     lan: LanShareManager,
     downloads: Arc<DownloadManager>,
+    photo: Arc<PhotoPreview>,
 }
 
 struct Configuration {
@@ -96,6 +174,15 @@ impl FtpReceiver {
             .as_ref()
             .filter(|running| !running.task.is_finished())
             .map(|running| running.server.snapshot())
+    }
+
+    pub fn latest_photo(&self) -> Option<FtpPhotoPreview> {
+        self.running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|running| !running.task.is_finished())
+            .and_then(|running| running.server.photo.queue.lock().unwrap().latest.clone())
     }
 
     pub fn set_password(&self, password: String) -> io::Result<Option<FtpSettings>> {
@@ -149,6 +236,7 @@ impl FtpReceiver {
         destination: &Path,
         lan: LanShareManager,
         downloads: Arc<DownloadManager>,
+        on_photo_change: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<FtpSettings> {
         let mut running = self.running.lock().unwrap();
         if let Some(current) = running.as_ref().filter(|entry| !entry.task.is_finished()) {
@@ -160,6 +248,7 @@ impl FtpReceiver {
         listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(listener)?;
         let settings = FtpSettings {
+            session_id: Uuid::new_v4(),
             host: subnet.address,
             port: PORT,
             username: USERNAME,
@@ -172,6 +261,10 @@ impl FtpReceiver {
             stop: stop.clone(),
             lan,
             downloads,
+            photo: Arc::new(PhotoPreview {
+                on_change: Some(Box::new(on_photo_change)),
+                ..PhotoPreview::default()
+            }),
         });
         let task = tokio::spawn(server.clone().run(listener, subnet));
         *running = Some(Running { server, task });
@@ -397,12 +490,15 @@ impl Server {
         socket: TcpStream,
         session: &CancellationToken,
     ) -> &'static str {
-        let destination = {
+        let (destination, session_id) = {
             let configuration = self.configuration.lock().unwrap();
             if session.is_cancelled() {
                 return "530 Reconnect to log in";
             }
-            configuration.settings.destination.clone()
+            (
+                configuration.settings.destination.clone(),
+                configuration.settings.session_id,
+            )
         };
         let id = Uuid::new_v4();
         let Ok(cancel) = self.lan.begin_ftp_upload(id, name) else {
@@ -441,8 +537,12 @@ impl Server {
             }
             Err(_) => "451 Could not save upload",
         };
+        let photo_path = result.as_ref().ok().map(|(path, _)| path.clone());
         self.lan
             .finish_received_file(id, result.map(|(path, _)| path));
+        if let Some(path) = photo_path {
+            self.photo.enqueue(&self.stop, session_id, path);
+        }
         reply
     }
 
@@ -501,6 +601,47 @@ impl Server {
         self.lan.received_file_progress(id, bytes, bytes, name);
         Ok((path, bytes))
     }
+}
+
+fn photo_thumbnail(session_id: Uuid, path: &Path) -> Option<FtpPhotoPreview> {
+    const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_PIXELS: u64 = 70_000_000;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != metadata.len() || !bytes.ends_with(&[0xff, 0xd9]) {
+        return None;
+    }
+    let mut decoder = JpegDecoder::new(Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return None;
+    }
+    let orientation = decoder.orientation().ok()?;
+    let image = DynamicImage::from_decoder(decoder).ok()?;
+    let mut thumbnail = image.thumbnail(1280, 1280);
+    thumbnail.apply_orientation(orientation);
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 85)
+        .encode_image(&thumbnail)
+        .ok()?;
+    Some(FtpPhotoPreview {
+        session_id,
+        name: path.file_name()?.to_string_lossy().into_owned(),
+        data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
+    })
 }
 
 enum DataEndpoint {

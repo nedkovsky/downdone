@@ -562,7 +562,7 @@ private struct QueuedDownloadRow: View {
     }
 
     private var subtitle: String {
-        var parts = [job.isUpload ? L10n.t("Waiting to upload") : L10n.t("Waiting to start")]
+        var parts = [job.status == .waitingForDrive ? job.driveWaitTitle : (job.isUpload ? L10n.t("Waiting to upload") : L10n.t("Waiting to start"))]
         if let size = DownloadFormatter.bytes(job.expectedSize) {
             parts.append(size)
         }
@@ -769,6 +769,8 @@ private struct HistoryDownloadCard: View {
                     .controlSize(.small)
                 }
 
+                sourceButton
+
                 if downloads.canRedownload(job) {
                     Button {
                         if downloads.redownload(jobID: job.id) != nil {
@@ -805,6 +807,30 @@ private struct HistoryDownloadCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08))
         )
+    }
+
+    @ViewBuilder
+    private var sourceButton: some View {
+        if let source = job.historySource {
+            switch source {
+            case .storageFolder(let path):
+                if let connection = appModel.sourceStorage(for: job) {
+                    Button {
+                        appModel.openSourceFolder(path, in: connection)
+                    } label: {
+                        Label(L10n.t("Open Source"), systemImage: "folder")
+                    }
+                    .controlSize(.small)
+                }
+            case .website(let url):
+                Button {
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label(L10n.t("Open Source"), systemImage: "arrow.up.right.square")
+                }
+                .controlSize(.small)
+            }
+        }
     }
 
     private var subtitle: String {
@@ -849,7 +875,7 @@ private struct HistoryDownloadCard: View {
         case .completed: .green
         case .failed: .red
         case .cancelled: .secondary
-        case .paused: .orange
+        case .paused, .waitingForDrive: .orange
         case .interrupted: .orange
         case .queued, .preparing, .downloading: .blue
         }
@@ -885,8 +911,8 @@ struct DownloadBottomBar: View {
                                 Text(L10n.t("Uploaded"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                            } else if job.status == .queued {
-                                Text(job.displayStatusTitle)
+                            } else if job.status == .queued || job.status == .waitingForDrive {
+                                Text(job.status == .waitingForDrive ? job.status.title : job.displayStatusTitle)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else if job.status == .paused {
@@ -905,8 +931,8 @@ struct DownloadBottomBar: View {
                             }
                         }
 
-                        if job.status == .queued {
-                            Text(job.isUpload ? L10n.t("Waiting to upload") : L10n.t("Waiting to start"))
+                        if job.status == .queued || job.status == .waitingForDrive {
+                            Text(job.status == .waitingForDrive ? job.driveWaitTitle : (job.isUpload ? L10n.t("Waiting to upload") : L10n.t("Waiting to start")))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else if job.status == .paused {

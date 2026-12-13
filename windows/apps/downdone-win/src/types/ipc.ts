@@ -61,10 +61,14 @@ export interface TorrentPrivacyModes {
   anonymousMode: boolean;
 }
 
+export type DownloadSource =
+  | { kind: 'storageFolder'; path: string }
+  | { kind: 'website'; url: string };
+
 export interface DownloadJobDto {
   id: string;
   name: string;
-  remotePath: string;
+  source?: DownloadSource | null;
   accountId: string;
   accountDisplayName: string;
   engineKind: string;
@@ -73,6 +77,7 @@ export interface DownloadJobDto {
   uploadNeedsReconnect: boolean;
   isDirectory: boolean;
   destinationPath: string;
+  destinationVolumeLabel?: string | null;
   status: string;
   downloadedBytes: number;
   totalBytes: number | null;
@@ -181,6 +186,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export interface EnqueueItem {
+  relativePath?: string[];
   remotePath: string;
   name: string;
   isDirectory: boolean;
@@ -285,7 +291,14 @@ export interface LanMobileSnapshot {
   error: string | null;
 }
 
+export interface LanFtpPhotoPreview {
+  sessionId: string;
+  name: string;
+  dataUrl: string;
+}
+
 export interface LanFtpSettings {
+  sessionId: string;
   host: string;
   port: number;
   username: string;
@@ -568,4 +581,17 @@ export interface P2pPauseReceiveForResumeParams {
 
 export function isComponentUsable(c: ComponentStatusDto): boolean {
   return c.state === 'ready' || c.state === 'warning';
+}
+
+export interface LocalDisk {
+  id: string;
+  mount: string;
+  label: string;
+  availableBytes: number | null;
+}
+
+export interface LocalDirectoryEntry {
+  name: string;
+  directory: boolean;
+  bytes: number | null;
 }

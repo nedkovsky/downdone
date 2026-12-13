@@ -1,6 +1,10 @@
 import type { TranslationDict } from './en.ts';
 
 export const vi: TranslationDict = {
+  waitingForDisk: "Đang chờ ổ đĩa",
+  localDisks: "Ổ đĩa cục bộ",
+  refreshDisks: "Làm mới",
+  availableDiskSpace: "Còn trống {size}",
   back: 'Quay lại',
   noSleep: 'Giữ PC hoạt động',
   settings: 'Cài đặt',
@@ -74,6 +78,13 @@ export const vi: TranslationDict = {
   attention: 'Cần chú ý',
   retry: 'Thử lại',
   redownload: 'Tải lại',
+  cloudPlanTitle: "Kế hoạch tải xuống",
+  cloudPlanFiles: "Tệp · {count}",
+  cloudPlanSize: "Kích thước đã chọn",
+  cloudPlanSpace: "Dung lượng trống",
+  cloudPlanCapacityError: "Không đủ dung lượng hoặc chưa biết kích thước.",
+  cloudPlanError: "Không thể lập kế hoạch tải xuống đầy đủ.",
+  openDownloadSource: 'Mở nguồn',
   revealInExplorer: 'Hiển thị trong Explorer',
   remove: 'Xóa',
   clearAttention: 'Xóa cảnh báo',
@@ -183,6 +194,7 @@ export const vi: TranslationDict = {
   nearbyDevices: 'Thiết bị lân cận',
   noNearbyDevices: 'Không tìm thấy thiết bị lân cận nào',
   connectPhoneQr: 'Kết nối điện thoại (QR)',
+  ftpLatestPhoto: 'Ảnh mới nhất',
   startFtp: "Bật FTP",
   stopFtp: "Tắt FTP",
   ftpServerAddress: "Địa chỉ máy chủ",

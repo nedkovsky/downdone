@@ -6,7 +6,7 @@ import { formatBytes, formatEta, formatSpeed } from '../utils/format';
 import type { DownloadJobDto, Language } from '../types/ipc';
 
 const isActiveJob = (j: DownloadJobDto) =>
-  ['queued', 'preparing', 'downloading', 'paused'].includes(j.status) || j.isSeeding;
+  ['queued', 'preparing', 'downloading', 'paused', 'waitingForDisk'].includes(j.status) || j.isSeeding;
 
 export function DownloadsView({
   jobs,
@@ -15,6 +15,7 @@ export function DownloadsView({
   run,
   confirmHistory,
   onSettings,
+  openSourceFolder,
 }: {
   jobs: DownloadJobDto[];
   mode: 'active' | 'completed';
@@ -22,6 +23,7 @@ export function DownloadsView({
   run: (action: () => Promise<unknown>) => void;
   confirmHistory: () => void;
   onSettings: () => void;
+  openSourceFolder: (accountId: string, path: string) => void;
 }) {
   const t = createTranslator(language);
   const [filter, setFilter] = useState<'all' | 'active' | 'completed' | 'attention'>(mode);
@@ -51,6 +53,8 @@ export function DownloadsView({
       }
     }
     switch (j.status) {
+      case 'waitingForDisk':
+        return [t('waitingForDisk'), j.destinationVolumeLabel].filter(Boolean).join(' · ');
       case 'queued':
         return t('statusQueued');
       case 'preparing':
@@ -120,6 +124,7 @@ export function DownloadsView({
               ? Math.max(0, Math.min(100, (j.downloadedBytes / j.totalBytes) * 100))
               : 0;
           const providerText = j.providerLabel || j.accountDisplayName;
+          const source = j.source;
 
           return (
             <article className="download-detail" key={j.id}>
@@ -200,6 +205,17 @@ export function DownloadsView({
                 {j.uploadNeedsReconnect && (
                   <button className="primary" onClick={onSettings}>
                     {t('reconnect')}
+                  </button>
+                )}
+                {source && mode === 'completed' && (
+                  <button onClick={() => {
+                    if (source.kind === 'website') {
+                      run(() => api.openUrl(source.url));
+                    } else {
+                      openSourceFolder(j.accountId, source.path);
+                    }
+                  }}>
+                    {t('openDownloadSource')}
                   </button>
                 )}
                 {!j.isUpload && j.destinationExists && (

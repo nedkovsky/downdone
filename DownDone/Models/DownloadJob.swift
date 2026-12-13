@@ -12,6 +12,7 @@ enum JobDirection: String, Sendable, CaseIterable, Codable {
 
 enum DownloadStatus: String, Sendable, CaseIterable, Codable {
     case queued
+    case waitingForDrive
     case preparing
     case downloading
     case paused
@@ -23,6 +24,7 @@ enum DownloadStatus: String, Sendable, CaseIterable, Codable {
     var title: String {
         switch self {
         case .queued: L10n.t("Queued")
+        case .waitingForDrive: L10n.t("Waiting for external drive")
         case .preparing: L10n.t("Preparing")
         case .downloading: L10n.t("Downloading")
         case .paused: L10n.t("Paused")
@@ -82,6 +84,49 @@ enum DownloadStage: String, Codable, Sendable, Equatable {
     }
 }
 
+enum DownloadHistorySource: Equatable {
+    case storageFolder(String)
+    case website(URL)
+
+    static func websiteURL(_ raw: String, engine: DownloadEngineKind? = nil) -> URL? {
+        guard var parts = URLComponents(string: raw),
+              let url = parts.url, HTTPURLPolicy.isPotentiallyAllowed(url) else { return nil }
+
+        // Keep only the parameters that identify a page or grant public sharing access.
+        // Generic download URLs with a query could be temporary signed links.
+        let allowedQuery: Set<String>
+        switch engine {
+        case .cloudPublic:
+            if GoogleDrivePublicResolver.parse(url) != nil {
+                allowedQuery = ["id", "resourcekey"]
+            } else if DropboxPublicResolver.parse(url) != .unknown {
+                parts.host = "www.dropbox.com"
+                allowedQuery = ["rlkey"]
+            } else if OneDrivePublicResolver().canResolve(url) {
+                allowedQuery = ["id", "cid", "resid", "authkey"]
+            } else {
+                return nil
+            }
+        case .ytdlp:
+            guard let platform = MediaPlatform.detect(from: url) else { return nil }
+            switch platform {
+            case .youtube, .youtubeShorts: allowedQuery = ["v", "list"]
+            case .facebook: allowedQuery = ["v", "story_fbid", "id"]
+            case .vimeo: allowedQuery = ["h"]
+            case .vk: allowedQuery = ["z"]
+            default: allowedQuery = []
+            }
+        default:
+            guard parts.percentEncodedQuery == nil, parts.fragment == nil else { return nil }
+            return url
+        }
+        let query = (parts.queryItems ?? []).filter { allowedQuery.contains($0.name.lowercased()) }
+        parts.queryItems = query.isEmpty ? nil : query
+        parts.fragment = nil
+        return parts.url
+    }
+}
+
 /// Одно задание загрузки. Хранит параметры команды rclone и отображаемое состояние.
 struct DownloadJob: Identifiable, Equatable, Sendable {
     let id: UUID
@@ -99,6 +144,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     var name: String
     var isDirectory: Bool
     var destinationURL: URL
+    var externalDestination: ExternalDownloadDestination?
     let expectedSize: Int64?
     let addedAt: Date
     var allowOverwrite: Bool
@@ -149,7 +195,8 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         transientSourceURL: URL? = nil,
         torrent: TorrentJobInfo? = nil,
         direction: JobDirection = .download,
-        destinationRemotePath: String = ""
+        destinationRemotePath: String = "",
+        externalDestination: ExternalDownloadDestination? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -164,6 +211,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         self.name = name
         self.isDirectory = isDirectory
         self.destinationURL = destinationURL
+        self.externalDestination = externalDestination
         self.expectedSize = expectedSize
         self.allowOverwrite = allowOverwrite
         self.metadata = metadata
@@ -194,8 +242,37 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             transientSourceURL: request.transientSourceURL,
             torrent: request.torrent,
             direction: request.direction,
-            destinationRemotePath: request.destinationRemotePath
+            destinationRemotePath: request.destinationRemotePath,
+            externalDestination: request.externalDestination
         )
+    }
+
+    var historySource: DownloadHistorySource? {
+        guard status == .completed else { return nil }
+        switch engineID {
+        case .rclone, .iCloudDrive:
+            guard !sourcePath.hasPrefix("/"), sourcePath != destinationURL.path else { return nil }
+            let path = sourcePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let components = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard !path.isEmpty, !path.contains("\0"),
+                  components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+            return .storageFolder(isDirectory ? path : components.dropLast().joined(separator: "/"))
+        case .publicHTTP:
+            guard let canonical = try? PublicURLPolicy.normalizePublicLink(publicKey ?? sourcePath),
+                  let url = URL(string: canonical) else { return nil }
+            return .website(url)
+        case .aria2:
+            let original = metadata["browserDownload"] == "true" ? metadata["sourcePage"] : sourcePath
+            return original.flatMap { DownloadHistorySource.websiteURL($0) }.map(DownloadHistorySource.website)
+        case .webkit:
+            return metadata["sourcePage"].flatMap { DownloadHistorySource.websiteURL($0) }
+                .map(DownloadHistorySource.website)
+        case .cloudPublic, .ytdlp:
+            return DownloadHistorySource.websiteURL(sourcePath, engine: engineID)
+                .map(DownloadHistorySource.website)
+        case .torrent, .p2pShare, .lanShare:
+            return nil
+        }
     }
 
     /// Аргумент источника в синтаксисе rclone: `YD:путь` или локальный путь для тестов.
@@ -256,6 +333,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         guard isUpload else { return status.title }
         switch status {
         case .queued: return L10n.t("Queued upload")
+        case .waitingForDrive: return status.title
         case .preparing: return L10n.t("Preparing upload")
         case .downloading: return L10n.t("Uploading")
         case .paused: return L10n.t("Upload paused")
@@ -317,7 +395,8 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             transientSourceURL: url,
             torrent: torrent,
             direction: direction,
-            destinationRemotePath: destinationRemotePath
+            destinationRemotePath: destinationRemotePath,
+            externalDestination: externalDestination
         )
     }
 
@@ -325,6 +404,11 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
 
     /// Медиа- или торрент-загрузка: отображаемое состояние этапа вместо
     /// общего «Скачивание».
+    var driveWaitTitle: String {
+        guard let name = externalDestination?.volumeName, !name.isEmpty else { return status.title }
+        return L10n.f("Waiting for %@", name)
+    }
+
     var activeStageTitle: String? {
         guard status.isActive else { return nil }
         guard engineID == .ytdlp || engineID == .torrent || engineID == .p2pShare else { return nil }
@@ -336,7 +420,13 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     }
 
     var destinationExists: Bool {
-        FileManager.default.fileExists(atPath: destinationURL.path)
+        if let externalDestination {
+            guard let disk = externalDestination.connectedDisk(in: LocalStorage.mountedDisks()),
+                  externalDestination.target(on: disk, isDirectory: isDirectory).path == destinationURL.path else {
+                return false
+            }
+        }
+        return FileManager.default.fileExists(atPath: destinationURL.path)
     }
 
     var historyDate: Date {
@@ -373,6 +463,7 @@ struct DownloadRequest: Equatable, Sendable {
     let isDirectory: Bool
     let expectedSize: Int64?
     let destinationURL: URL
+    var externalDestination: ExternalDownloadDestination?
     let allowOverwrite: Bool
     let metadata: [String: String]
     let transientSourceURL: URL?
@@ -407,7 +498,8 @@ struct DownloadRequest: Equatable, Sendable {
         torrentSourceJobID: UUID? = nil,
         torrentNetworkOverrides: TorrentNetworkOverrides? = nil,
         direction: JobDirection = .download,
-        destinationRemotePath: String = ""
+        destinationRemotePath: String = "",
+        externalDestination: ExternalDownloadDestination? = nil
     ) {
         self.accountID = accountID
         self.remoteName = remoteName
@@ -422,6 +514,7 @@ struct DownloadRequest: Equatable, Sendable {
         self.isDirectory = isDirectory
         self.expectedSize = expectedSize
         self.destinationURL = destinationURL
+        self.externalDestination = externalDestination
         self.allowOverwrite = allowOverwrite
         self.metadata = metadata
         self.transientSourceURL = transientSourceURL
@@ -568,7 +661,8 @@ struct DownloadRequest: Equatable, Sendable {
             torrent: job.torrent,
             torrentSourceJobID: torrentSourceJobID,
             direction: job.direction,
-            destinationRemotePath: job.destinationRemotePath
+            destinationRemotePath: job.destinationRemotePath,
+            externalDestination: job.externalDestination
         )
     }
 

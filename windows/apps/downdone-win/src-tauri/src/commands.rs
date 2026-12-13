@@ -31,7 +31,7 @@ use downdone_core::{
     models::{
         account::AccountSource,
         download_job::{
-            DownloadEngineKind, DownloadJob, DownloadStatus, LinkResourceType,
+            history_website_url, DownloadEngineKind, DownloadJob, DownloadStatus, LinkResourceType,
             TorrentFileEntry as JobTorrentFileEntry, TorrentJobInfo,
             TorrentMetadata as JobTorrentMetadata, TorrentOutputPlan, TorrentSourceKind,
         },
@@ -159,7 +159,15 @@ pub(crate) fn job_dto_with_accounts(
     DownloadJobDto {
         id: p.id.to_string(),
         name: p.name.clone(),
-        remote_path: p.source_path.clone(),
+        source: j
+            .history_source_folder()
+            .filter(|_| account_names.contains_key(&p.account_id))
+            .map(|path| DownloadSourceDto::StorageFolder { path })
+            .or_else(|| {
+                j.history_source_url().map(|url| DownloadSourceDto::Website {
+                    url: url.to_string(),
+                })
+            }),
         account_id: p.account_id.clone(),
         account_display_name: display,
         engine_kind: serde_json::to_value(p.engine_id)
@@ -176,6 +184,7 @@ pub(crate) fn job_dto_with_accounts(
         upload_needs_reconnect: j.upload_needs_reconnect(),
         is_directory: p.is_directory,
         destination_path: j.display_destination(),
+        destination_volume_label: p.metadata.get("destinationVolumeLabel").cloned(),
         status: serde_json::to_value(p.status)
             .unwrap()
             .as_str()
@@ -199,6 +208,7 @@ pub(crate) fn job_dto_with_accounts(
         can_cancel: matches!(
             p.status,
             DownloadStatus::Queued
+                | DownloadStatus::WaitingForDisk
                 | DownloadStatus::Preparing
                 | DownloadStatus::Downloading
                 | DownloadStatus::Paused
@@ -279,6 +289,16 @@ pub async fn pick_folder(
     initial_dir: Option<String>,
 ) -> Result<Option<String>, CommandError> {
     pick(app, initial_dir, true).await
+}
+#[tauri::command]
+pub async fn pick_download_folder(
+    app: AppHandle,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, CommandError> {
+    use downdone_core::downloads::volume::{DestinationVolumes, SystemVolumes};
+    let Some(path) = pick(app, initial_dir, true).await? else { return Ok(None) };
+    let pinned = SystemVolumes.bind(Path::new(&path)).map_err(|e| err("path", e))?;
+    Ok(Some(pinned.map(|target| target.path.to_string_lossy().into_owned()).unwrap_or(path)))
 }
 #[tauri::command]
 pub async fn pick_executable(
@@ -736,6 +756,7 @@ pub struct EnqueueItem {
     pub name: String,
     pub is_directory: bool,
     pub size_bytes: Option<i64>,
+    pub relative_path: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -769,6 +790,14 @@ pub fn enqueue_rclone_downloads(
         .into_iter()
         .find(|a| a.id == request.account_id)
         .ok_or_else(|| CommandError::new("account", "Account not found"))?;
+    let destination_dir = PathBuf::from(&request.destination_dir);
+    let planned = request.items.iter().any(|item| item.relative_path.is_some());
+    let mut folders = HashSet::new();
+    let mut planned_paths = HashSet::new();
+    let mut required = 0u64;
+    if planned && (!destination_dir.is_dir() || !destination_dir.is_absolute()) {
+        return Err(CommandError::new("path", "Destination folder is unavailable"));
+    }
     let mut requests = Vec::new();
     for item in request.items {
         let name = Path::new(&item.name);
@@ -780,6 +809,33 @@ pub fn enqueue_rclone_downloads(
         {
             return Err(CommandError::new("path", "Invalid item name"));
         }
+        let destination = if planned {
+            let components = item.relative_path.as_ref()
+                .filter(|parts| parts.last() == Some(&item.name))
+                .ok_or_else(|| CommandError::new("path", "Invalid cloud download plan target"))?;
+            let target = planned_cloud_destination(&destination_dir, components, item.is_directory)?;
+            let target_key = target.to_string_lossy().to_lowercase();
+            let relative_source = components.join("/");
+            let source_matches = item.remote_path == relative_source || item.remote_path
+                .strip_suffix(&relative_source).is_some_and(|prefix| prefix.ends_with('/'));
+            if !planned_paths.insert(target_key) || !source_matches {
+                return Err(CommandError::new("path", "Invalid cloud download plan target"));
+            }
+            if item.is_directory {
+                folders.insert(target);
+                continue;
+            }
+            let size = item.size_bytes.and_then(|size| u64::try_from(size).ok())
+                .ok_or_else(|| CommandError::new("path", "Cloud file size is unknown"))?;
+            required = required.checked_add(size)
+                .ok_or_else(|| CommandError::new("path", "Cloud download size is too large"))?;
+            if let Some(parent) = target.parent() {
+                folders.insert(parent.to_owned());
+            }
+            target
+        } else {
+            destination_dir.join(name)
+        };
         let engine_id = if a.source == AccountSource::LocalFolder {
             if item.remote_path.rsplit('/').next() != Some(item.name.as_str()) {
                 return Err(CommandError::new("path", "Invalid iCloud Drive item name"));
@@ -803,10 +859,7 @@ pub fn enqueue_rclone_downloads(
                 LinkResourceType::File
             },
             source_path: item.remote_path,
-            local_path: PathBuf::from(&request.destination_dir)
-                .join(&item.name)
-                .to_string_lossy()
-                .into_owned(),
+            local_path: destination.to_string_lossy().into_owned(),
             name: item.name,
             expected_size: item.size_bytes,
             allow_overwrite: request.allow_overwrite,
@@ -814,6 +867,16 @@ pub fn enqueue_rclone_downloads(
             torrent: None,
             transient_source_url: None,
         });
+    }
+    if planned {
+        let available = downdone_core::local_disks::available_bytes(&destination_dir)
+            .map_err(|e| err("path", e))?;
+        if required > available {
+            return Err(CommandError::new("path", "Insufficient destination space"));
+        }
+        for folder in folders {
+            std::fs::create_dir_all(folder).map_err(|e| err("path", e))?;
+        }
     }
     Ok(state
         .download_manager
@@ -958,6 +1021,35 @@ pub async fn enqueue_uploads(
         .map(|id| id.to_string())
         .collect())
 }
+
+fn planned_cloud_destination(
+    root: &Path,
+    components: &[String],
+    directory: bool,
+) -> Result<PathBuf, CommandError> {
+    downdone_core::torrent::path_policy::validate_relative_path(components)
+        .map_err(|e| err("path", e))?;
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| err("path", e))?;
+    let mut target = root.to_owned();
+    for (index, component) in components.iter().enumerate() {
+        target.push(component);
+        match std::fs::symlink_metadata(&target) {
+            Ok(info) => {
+                let expects_directory = index + 1 < components.len() || directory;
+                let canonical = std::fs::canonicalize(&target).map_err(|e| err("path", e))?;
+                if info.is_dir() != expects_directory
+                    || info.file_type().is_symlink()
+                    || !canonical.starts_with(&canonical_root)
+                {
+                    return Err(CommandError::new("path", "Cloud download plan target conflicts"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err("path", e)),
+        }
+    }
+    Ok(target)
+}
 #[tauri::command]
 pub async fn pause_download(state: Shared<'_>, job_id: String) -> Result<(), CommandError> {
     state.download_manager.pause(id(&job_id)?).await;
@@ -1101,12 +1193,20 @@ pub fn lan_ftp_get_state(state: Shared<'_>) -> Option<downdone_core::lan::ftp::F
     state.ftp_receiver.snapshot()
 }
 #[tauri::command]
+pub fn lan_ftp_latest_photo(state: Shared<'_>) -> Option<downdone_core::lan::ftp::FtpPhotoPreview> {
+    state.ftp_receiver.latest_photo()
+}
+
+#[tauri::command]
 pub async fn lan_ftp_start(
     state: Shared<'_>,
     destination: PathBuf,
+    app: AppHandle,
 ) -> Result<downdone_core::lan::ftp::FtpSettings, CommandError> {
-    state.ftp_receiver.start(&destination, state.lan_manager.clone(), state.download_manager.clone())
-        .map_err(|error| err("lan", error))
+    state.ftp_receiver.start(
+        &destination, state.lan_manager.clone(), state.download_manager.clone(),
+        move || { let _ = app.emit("lan:ftp-photo", ()); },
+    ).map_err(|error| err("lan", error))
 }
 #[tauri::command]
 pub async fn lan_ftp_set_password(
@@ -2801,6 +2901,11 @@ pub async fn open_browser_download(
 
                 let job_id = Uuid::new_v4();
                 let dl_url_str = dl_url.as_str().to_string();
+                let source_page = webview
+                    .url()
+                    .ok()
+                    .filter(|page| page != &dl_url)
+                    .and_then(|page| history_website_url(page.as_str(), None));
                 let final_path_str = final_path.to_string_lossy().into_owned();
                 state_for_dl.download_manager.update_external_job(job_id, |j| {
                     j.persisted.name = final_file_name.clone();
@@ -2821,6 +2926,11 @@ pub async fn open_browser_download(
                     j.persisted
                         .metadata
                         .insert("browserDownload".into(), "true".into());
+                    if let Some(page) = source_page {
+                        j.persisted
+                            .metadata
+                            .insert("sourcePage".into(), page.to_string());
+                    }
                     j.stage = Some("downloading".into());
                 });
 

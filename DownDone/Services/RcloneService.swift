@@ -184,47 +184,40 @@ struct RcloneService: Sendable, Equatable {
         timeout: TimeInterval,
         environment: [String: String]? = nil,
         tokenSyncInterval: TimeInterval? = 15,
+        standardOutput: FileHandle? = nil,
+        outputLimit: Int? = nil,
         onOutput: ProcessOutputHandler? = nil
     ) async throws -> ProcessResult {
-        switch configMode {
-        case .standard:
+        @Sendable func run(configURL: URL?) async throws -> ProcessResult {
+            let configuredArguments = configURL.map { arguments + ["--config", $0.path] } ?? arguments
             return try await runner.run(
                 executableURL: executableURL,
-                arguments: arguments,
+                arguments: configuredArguments,
                 timeout: timeout,
                 environment: environment,
+                standardOutput: standardOutput,
+                outputLimit: outputLimit,
                 onOutput: onOutput
             )
+        }
 
+        switch configMode {
+        case .standard:
+            return try await run(configURL: nil)
         case .temporary(let remoteName, let token):
             return try await SecureRcloneConfig.withConfig(
                 remoteName: remoteName,
                 userToken: token
             ) { configURL in
-                let argumentsWithConfig = arguments + ["--config", configURL.path]
-                return try await runner.run(
-                    executableURL: executableURL,
-                    arguments: argumentsWithConfig,
-                    timeout: timeout,
-                    environment: environment,
-                    onOutput: onOutput
-                )
+                try await run(configURL: configURL)
             }
-
         case .remote(let config, let tokenSynchronizer):
             return try await SecureRcloneConfig.withRemoteConfig(
                 config,
                 tokenSynchronizer: tokenSynchronizer,
                 tokenSyncInterval: tokenSyncInterval
             ) { configURL in
-                let argumentsWithConfig = arguments + ["--config", configURL.path]
-                return try await runner.run(
-                    executableURL: executableURL,
-                    arguments: argumentsWithConfig,
-                    timeout: timeout,
-                    environment: environment,
-                    onOutput: onOutput
-                )
+                try await run(configURL: configURL)
             }
         }
     }

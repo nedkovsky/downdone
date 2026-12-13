@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import Network
@@ -272,6 +273,9 @@ final class DownloadManager: ObservableObject {
     private let sleepPreventer = SleepPreventer()
     private let networkMonitor = NetworkConnectivityMonitor()
     private let networkRetryDebounceSeconds: TimeInterval
+    private let mountedDisks: () -> [LocalDisk]
+    private var diskMonitoring: AnyCancellable?
+    private var disconnectedJobs: Set<UUID> = []
     private var runningTasks: [UUID: Task<Void, Never>] = [:]
     private var lanCancellations: [UUID: @MainActor () async -> Void] = [:]
     private var cancellationRequested: Set<UUID> = []
@@ -307,11 +311,13 @@ final class DownloadManager: ObservableObject {
         maxConcurrentTorrentDownloads: Int? = nil,
         leaseAwareServiceProvider: LeaseAwareServiceProvider? = nil,
         networkRetryDebounceSeconds: TimeInterval = 2.0,
+        mountedDisks: @escaping () -> [LocalDisk] = LocalStorage.mountedDisks,
         serviceProvider: @escaping ServiceProvider
     ) {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.historyStore = historyStore
         self.torrentStore = torrentStore
+        self.mountedDisks = mountedDisks
         self.networkRetryDebounceSeconds = max(0, networkRetryDebounceSeconds)
         self.preventSleepDuringDownloads = (UserDefaults.standard.object(forKey: Self.preventSleepDefaultsKey) as? Bool) ?? true
         self.maxConcurrentTorrentDownloads = TorrentSettings.clampConcurrency(
@@ -351,8 +357,13 @@ final class DownloadManager: ObservableObject {
         initialJobs.reserveCapacity(loadedEntries.count)
         for entry in loadedEntries {
             var job = entry.job
-            if entry.wasUnfinishedAtLaunch,
-               Self.isRecoverableAtLaunch(job, torrentStore: torrentStore, engines: engines) {
+            if entry.wasUnfinishedAtLaunch, job.externalDestination != nil {
+                job.status = .waitingForDrive
+                job.completedAt = nil
+                job.errorMessage = nil
+                promotedAnyUnfinished = true
+            } else if entry.wasUnfinishedAtLaunch,
+                      Self.isRecoverableAtLaunch(job, torrentStore: torrentStore, engines: engines) {
                 job.status = .paused
                 job.completedAt = nil
                 job.errorMessage = nil
@@ -373,6 +384,18 @@ final class DownloadManager: ObservableObject {
         self.jobs = initialJobs
         if promotedAnyUnfinished {
             persistHistory(force: true)
+        }
+
+        let center = NSWorkspace.shared.notificationCenter
+        diskMonitoring = Publishers.Merge3(
+            center.publisher(for: NSWorkspace.didMountNotification),
+            center.publisher(for: NSWorkspace.didUnmountNotification),
+            center.publisher(for: NSWorkspace.didRenameVolumeNotification)
+        ).sink { [weak self] _ in
+            Task { @MainActor in self?.refreshMountedDisks() }
+        }
+        if initialJobs.contains(where: { $0.status == .waitingForDrive }) {
+            Task { [weak self] in self?.startNextIfNeeded() }
         }
 
         networkMonitor.start(
@@ -396,7 +419,7 @@ final class DownloadManager: ObservableObject {
     }
 
     var queuedJobs: [DownloadJob] {
-        jobs.filter { $0.status == .queued }
+        jobs.filter { $0.status == .queued || $0.status == .waitingForDrive }
     }
 
     var pausedJobs: [DownloadJob] {
@@ -488,7 +511,7 @@ final class DownloadManager: ObservableObject {
 
     func hasUnfinishedJobs(accountID: String) -> Bool {
         jobs.contains {
-            $0.accountID == accountID && ($0.status == .queued || $0.status.isActive)
+            $0.accountID == accountID && ($0.status == .queued || $0.status == .waitingForDrive || $0.status.isActive)
         }
     }
 
@@ -499,8 +522,13 @@ final class DownloadManager: ObservableObject {
         guard !requests.isEmpty else { return [] }
         var resultingIDs: [UUID] = []
         var newJobs: [DownloadJob] = []
+        let disks = mountedDisks()
 
-        for request in requests {
+        for original in requests {
+            var request = original
+            if request.externalDestination == nil {
+                request.externalDestination = Self.captureExternalDestination(request.destinationURL, disks: disks)
+            }
             if let existingPaused = jobs.first(where: { matchesPausedJob($0, request: request) }) {
                 if existingPaused.engineID == .p2pShare,
                    let freshURL = request.transientSourceURL,
@@ -546,6 +574,7 @@ final class DownloadManager: ObservableObject {
     func canPause(_ job: DownloadJob) -> Bool {
         guard job.status.isActive,
               !job.isUpload,
+              !(job.engineID == .rclone && job.externalDestination != nil && !job.isDirectory),
               engines[job.engineID] is any PausableDownloadEngine else {
             return false
         }
@@ -680,15 +709,15 @@ final class DownloadManager: ObservableObject {
         guard let job = jobs.first(where: { $0.id == jobID }) else { return }
 
         switch job.status {
-        case .queued:
+        case .queued, .waitingForDrive:
             resumedFromPauseJobIDs.remove(jobID)
-            if let engine = engines[job.engineID] {
-                await engine.cancelQueued(job: job)
-            }
             updateJob(jobID) { job in
                 job.status = .cancelled
                 job.completedAt = Date()
                 job.errorMessage = cancelledBeforeStartMessage(for: jobID)
+            }
+            if let engine = engines[job.engineID] {
+                await engine.cancelQueued(job: job)
             }
             persistHistory(force: true)
             startNextIfNeeded()
@@ -737,7 +766,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func matchesPausedJob(_ existing: DownloadJob, request: DownloadRequest) -> Bool {
-        guard existing.status == .paused else { return false }
+        guard existing.status == .paused, existing.externalDestination == request.externalDestination else { return false }
         guard existing.destinationURL.standardizedFileURL.path == request.destinationURL.standardizedFileURL.path,
               existing.sourcePath == request.sourcePath,
               existing.engineID == request.engineID,
@@ -765,6 +794,9 @@ final class DownloadManager: ObservableObject {
     /// Возвращает true, если задание можно повторить (включая `.p2pShare`
     /// с активным 6-часовым состоянием возобновления после перезапуска).
     func canRetry(_ job: DownloadJob) -> Bool {
+        if let binding = job.externalDestination, Self.externalPreflight(binding) != nil {
+            return false
+        }
         if job.engineID == .p2pShare {
             guard job.status.isProblem else { return false }
             if job.transientSourceURL != nil { return true }
@@ -854,7 +886,7 @@ final class DownloadManager: ObservableObject {
                 return retry(jobID: jobID) != nil
             }
             return false
-        case .preparing, .downloading, .queued:
+        case .preparing, .downloading, .queued, .waitingForDrive:
             return true
         case .completed:
             return false
@@ -890,7 +922,7 @@ final class DownloadManager: ObservableObject {
             current.seedRatio = nil
             current.torrentPrivacy = nil
             current.p2pRoute = nil
-            if current.engineID != .p2pShare && !current.isUpload {
+            if current.engineID != .p2pShare && !current.isUpload && (current.externalDestination == nil || current.engineID != .rclone) {
                 current.allowOverwrite = true
             }
             if current.engineID == .torrent {
@@ -1115,8 +1147,77 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    private func startNextIfNeeded() {
+    private static func captureExternalDestination(_ url: URL, disks: [LocalDisk]) -> ExternalDownloadDestination? {
+        // Resolve aliases in the parent, while keeping the requested filename.
+        let target = url.deletingLastPathComponent().resolvingSymlinksInPath()
+            .appendingPathComponent(url.lastPathComponent)
+        return ExternalDownloadDestination.capture(target: target, disks: disks)
+            ?? ExternalDownloadDestination.capture(target: url, disks: disks)
+    }
+
+    private static func externalPreflight(_ binding: ExternalDownloadDestination) -> ExternalDestinationError? {
+        guard binding.uuid != nil else { return .unidentified }
+        guard !binding.components.isEmpty, binding.components.allSatisfy(ExternalDownloadDestination.validComponent) else {
+            return .invalidPath
+        }
+        return nil
+    }
+
+    func refreshMountedDisks() {
         guard !isShuttingDown else { return }
+        let disks = mountedDisks()
+        for job in activeJobs {
+            guard let binding = job.externalDestination else { continue }
+            let current = binding.connectedDisk(in: disks)?.url
+            let runningRoot = runningVolumeRoots[job.id]
+            if current?.path != runningRoot?.path || current == nil {
+                disconnectedJobs.insert(job.id)
+                runningTasks[job.id]?.cancel()
+            }
+        }
+        startNextIfNeeded(disks: disks)
+    }
+
+    private var runningVolumeRoots: [UUID: URL] = [:]
+
+    private func startNextIfNeeded(disks suppliedDisks: [LocalDisk]? = nil) {
+        guard !isShuttingDown else { return }
+        let candidates = queuedJobs
+        let disks = suppliedDisks ?? (candidates.isEmpty ? [] : mountedDisks())
+        var changed = false
+        var roots: [UUID: URL] = [:]
+        for candidate in candidates {
+            let binding = candidate.externalDestination
+                ?? Self.captureExternalDestination(candidate.destinationURL, disks: disks)
+            guard let binding else { continue }
+            if let issue = Self.externalPreflight(binding) {
+                updateJob(candidate.id) {
+                    $0.externalDestination = binding
+                    $0.status = .failed
+                    $0.completedAt = Date()
+                    $0.errorMessage = issue.localizedDescription
+                }
+                changed = true
+            } else if let disk = binding.connectedDisk(in: disks) {
+                roots[candidate.id] = disk.url
+                let target = binding.target(on: disk, isDirectory: candidate.isDirectory)
+                if candidate.status != .queued || candidate.destinationURL != target || candidate.externalDestination == nil {
+                    updateJob(candidate.id) {
+                        $0.externalDestination = binding
+                        $0.destinationURL = target
+                        $0.status = .queued
+                    }
+                    changed = true
+                }
+            } else if candidate.status != .waitingForDrive {
+                updateJob(candidate.id) {
+                    $0.externalDestination = binding
+                    $0.status = .waitingForDrive
+                }
+                changed = true
+            }
+        }
+        if changed { persistHistory(force: true) }
         // Слоты разделены по категориям: обычные загрузки не ждут торрент
         // и наоборот. Приостановленный торрент слот не занимает.
         // Загрузки .rclone одного аккаунта сериализуются (B-1), чтобы
@@ -1149,6 +1250,7 @@ final class DownloadManager: ObservableObject {
                     activeRcloneAccounts.insert(candidate.accountID)
                 }
             }
+            runningVolumeRoots[candidate.id] = roots[candidate.id]
             launchJob(candidate.id)
         }
 
@@ -1198,6 +1300,7 @@ final class DownloadManager: ObservableObject {
 
         if Task.isCancelled || cancellationRequested.contains(jobID) {
             if isShuttingDown { return }
+            if finishWaitingForDrive(job) { return }
             finishJob(jobID, status: .cancelled, errorMessage: cancelledMessage(for: jobID))
             return
         }
@@ -1209,6 +1312,16 @@ final class DownloadManager: ObservableObject {
                 errorMessage: DownloadEngineError.unsupportedEngine.localizedDescription
             )
             return
+        }
+
+        if let binding = job.externalDestination {
+            // Recheck after taking a slot and after any earlier asynchronous work.
+            // File-writing rclone/iCloud variants validate the opened root again.
+            guard let disk = binding.connectedDisk(in: mountedDisks()),
+                  disk.url.path == runningVolumeRoots[jobID]?.path else {
+                finishJob(jobID, status: .waitingForDrive)
+                return
+            }
         }
 
         let progressCallback: @MainActor @Sendable (DownloadEngineProgress) -> Void = { [weak self] snapshot in
@@ -1244,12 +1357,14 @@ final class DownloadManager: ObservableObject {
             }
         } catch is CancellationError {
             if isShuttingDown { return }
+            if finishWaitingForDrive(job) { return }
             if job.engineID == .p2pShare {
                 await engine.cancelQueued(job: job)
             }
             finishJob(jobID, status: .cancelled, errorMessage: cancelledMessage(for: jobID))
         } catch {
             if isShuttingDown { return }
+            if finishWaitingForDrive(job) { return }
             let wasCancelledByUser = cancellationRequested.contains(jobID)
             let message = error.localizedDescription
             if job.isUpload,
@@ -1288,6 +1403,15 @@ final class DownloadManager: ObservableObject {
 
     private func isUploadJob(_ jobID: UUID) -> Bool {
         jobs.first(where: { $0.id == jobID })?.isUpload ?? false
+    }
+
+    private func finishWaitingForDrive(_ job: DownloadJob) -> Bool {
+        guard let binding = job.externalDestination, !cancellationRequested.contains(job.id) else { return false }
+        let removed = disconnectedJobs.contains(job.id)
+        guard removed || binding.connectedDisk(in: mountedDisks())?.url.path != runningVolumeRoots[job.id]?.path
+            else { return false }
+        finishJob(job.id, status: .waitingForDrive)
+        return true
     }
 
     private func applyProgress(_ snapshot: DownloadEngineProgress, to jobID: UUID) {
@@ -1384,9 +1508,7 @@ final class DownloadManager: ObservableObject {
     private func finishJob(_ jobID: UUID, status: DownloadStatus, errorMessage: String? = nil) {
         updateJob(jobID) { job in
             job.status = status
-            if status != .paused {
-                job.completedAt = Date()
-            }
+            job.completedAt = status.isTerminal ? Date() : nil
             job.speed = nil
             job.eta = nil
             job.uploadSpeed = nil
@@ -1418,7 +1540,7 @@ final class DownloadManager: ObservableObject {
             case .interrupted:
                 job.errorMessage = errorMessage ?? interruptedMessage(for: jobID)
 
-            case .paused:
+            case .paused, .waitingForDrive:
                 job.errorMessage = nil
 
             case .queued, .preparing, .downloading:
@@ -1427,6 +1549,8 @@ final class DownloadManager: ObservableObject {
         }
 
         runningTasks.removeValue(forKey: jobID)
+        runningVolumeRoots.removeValue(forKey: jobID)
+        disconnectedJobs.remove(jobID)
         cancellationRequested.remove(jobID)
         resumedFromPauseJobIDs.remove(jobID)
         speedSamples.removeValue(forKey: jobID)

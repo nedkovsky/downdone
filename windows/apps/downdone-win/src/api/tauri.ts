@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
+  LocalDisk,
+  LocalDirectoryEntry,
   AccountDto,
   AppSettings,
   BrowserDownloadStartedDto,
@@ -20,6 +22,7 @@ import type {
   EnqueueUploadRequest,
   LanMobileSnapshot,
   LanFtpSettings,
+  LanFtpPhotoPreview,
   LanNote,
   LanSnapshot,
   ShareFileDetails,
@@ -37,6 +40,10 @@ import type {
 } from '../types/ipc';
 
 export const api = {
+  listLocalDisks: () => invoke<LocalDisk[]>('list_local_disks'),
+  listLocalFolder: (id: string, parts: string[]) => invoke<LocalDirectoryEntry[]>('list_local_folder', { id, parts }),
+  openLocalItem: (id: string, parts: string[]) => invoke<void>('open_local_item', { id, parts }),
+  localFreeSpace: (path: string) => invoke<number>('local_free_space', { path }),
   lanGetState: () => invoke<LanSnapshot>('lan_get_state'),
   lanAddNote: (text: string) => invoke<LanNote>('lan_add_note', { text }),
   lanDeleteNote: (noteId: string) => invoke<boolean>('lan_delete_note', { noteId }),
@@ -62,6 +69,9 @@ export const api = {
   lanMobileStart: () => invoke<LanMobileSnapshot>('lan_mobile_start'),
   lanMobileStop: () => invoke<void>('lan_mobile_stop'),
   lanMobileSend: (paths: string[]) => invoke<void>('lan_mobile_send', { paths }),
+  onLanFtpPhoto: (callback: () => void) =>
+    listen<void>('lan:ftp-photo', () => callback()),
+  lanFtpLatestPhoto: () => invoke<LanFtpPhotoPreview | null>('lan_ftp_latest_photo'),
   lanFtpGetState: () => invoke<LanFtpSettings | null>('lan_ftp_get_state'),
   lanFtpStart: (destination: string) => invoke<LanFtpSettings>('lan_ftp_start', { destination }),
   lanFtpSetPassword: (password: string) => invoke<LanFtpSettings | null>('lan_ftp_set_password', { password }),
@@ -75,6 +85,7 @@ export const api = {
   getNoSleep: () => invoke<boolean>('get_no_sleep'),
   toggleNoSleep: () => invoke<boolean>('toggle_no_sleep'),
 
+  pickDownloadFolder: (initialDir: string | null = null) => invoke<string | null>('pick_download_folder', { initialDir }),
   pickFolder: (initialDir: string | null = null) => invoke<string | null>('pick_folder', { initialDir }),
   pickExecutable: (initialDir: string | null = null) => invoke<string | null>('pick_executable', { initialDir }),
   pickTorrentFile: () => invoke<string | null>('pick_torrent_file'),

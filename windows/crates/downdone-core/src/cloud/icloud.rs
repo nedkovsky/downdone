@@ -55,7 +55,7 @@ fn resolve(root: &Path, relative: &str) -> io::Result<PathBuf> {
 }
 
 fn ensure_direct_path(path: &Path) -> io::Result<()> {
-    if dunce::canonicalize(path)? == path {
+    if crate::downloads::volume::canonical_destination(path)? == path {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -250,9 +250,11 @@ impl FolderCopy {
         let root = checked_root(folder)?;
         let source = resolve(&root, relative)?;
         let name = output.file_name().ok_or(ErrorKind::InvalidInput)?;
-        let parent = dunce::canonicalize(output.parent().ok_or(ErrorKind::InvalidInput)?)?;
+        let selected_parent = output.parent().ok_or(ErrorKind::InvalidInput)?;
+        let parent = crate::downloads::volume::canonical_destination(selected_parent)?;
         let target = parent.join(name);
-        let existing_target = dunce::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let existing_target = dunce::canonicalize(&target)
+            .unwrap_or(dunce::canonicalize(&parent)?.join(name));
         if relative.is_empty()
             || existing_target.starts_with(&root)
             || root.starts_with(&existing_target)

@@ -65,7 +65,7 @@ type Route =
         | 'settings'
         | 'share';
     }
-  | { name: 'storage'; accountId: string };
+  | { name: 'storage'; accountId: string; initialPath?: string };
 
 type AppModal =
   | null
@@ -766,7 +766,9 @@ export default function App() {
 
       {route.name === 'storage' && (
         <StorageBrowserView
+          key={JSON.stringify([route.accountId, route.initialPath])}
           accountId={route.accountId}
+          initialPath={route.initialPath}
           accounts={accounts}
           settings={settings}
           jobs={jobs}
@@ -789,6 +791,7 @@ export default function App() {
           run={run}
           confirmHistory={() => setModal({ kind: 'history' })}
           onSettings={() => go({ name: 'settings' })}
+          openSourceFolder={(accountId, initialPath) => go({ name: 'storage', accountId, initialPath })}
         />
       )}
 

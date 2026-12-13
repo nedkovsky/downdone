@@ -163,7 +163,7 @@ export function LinkDownloadModal({
 
   const pickDestination = async () => {
     try {
-      const picked = await api.pickFolder(destinationDir || settings.defaultDownloadDir);
+      const picked = await api.pickDownloadFolder(destinationDir || settings.defaultDownloadDir);
       if (picked) setDestinationDir(picked);
     } catch (err) {
       setError(errorMessage(err));
@@ -206,7 +206,7 @@ export function LinkDownloadModal({
   const ensureDestinationDir = async (): Promise<string | null> => {
     const existing = (destinationDir || settings.defaultDownloadDir || '').trim();
     if (existing) return existing;
-    const picked = await api.pickFolder(null);
+    const picked = await api.pickDownloadFolder(null);
     if (picked) setDestinationDir(picked);
     return picked;
   };

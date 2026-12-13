@@ -903,6 +903,8 @@ private struct BentoActiveDownloadRow: View {
             return L10n.t("Paused")
         case .queued:
             return L10n.t("Queued")
+        case .waitingForDrive:
+            return job.driveWaitTitle
         case .preparing:
             return job.activeStageTitle ?? L10n.t("Preparing…")
         case .downloading:

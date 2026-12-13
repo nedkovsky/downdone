@@ -1,6 +1,10 @@
 import type { TranslationDict } from './en.ts';
 
 export const fr: TranslationDict = {
+  waitingForDisk: "En attente du disque",
+  localDisks: "Disques locaux",
+  refreshDisks: "Actualiser",
+  availableDiskSpace: "{size} disponibles",
   back: 'Retour',
   noSleep: 'Garder le PC éveillé',
   settings: 'Réglages',
@@ -74,6 +78,13 @@ export const fr: TranslationDict = {
   attention: 'Attention',
   retry: 'Réessayer',
   redownload: 'Retélécharger',
+  cloudPlanTitle: "Plan de téléchargement",
+  cloudPlanFiles: "Fichiers · {count}",
+  cloudPlanSize: "Taille de la sélection",
+  cloudPlanSpace: "Espace disponible",
+  cloudPlanCapacityError: "Espace insuffisant ou taille inconnue.",
+  cloudPlanError: "Impossible de préparer un plan de téléchargement complet.",
+  openDownloadSource: 'Ouvrir la source',
   revealInExplorer: "Afficher dans l'Explorateur",
   remove: 'Supprimer',
   clearAttention: 'Effacer les alertes',
@@ -183,6 +194,7 @@ export const fr: TranslationDict = {
   nearbyDevices: 'Appareils à proximité',
   noNearbyDevices: 'Aucun appareil trouvé à proximité',
   connectPhoneQr: 'Connecter un téléphone (QR)',
+  ftpLatestPhoto: 'Dernière photo',
   startFtp: "Démarrer FTP",
   stopFtp: "Arrêter FTP",
   ftpServerAddress: "Adresse du serveur",

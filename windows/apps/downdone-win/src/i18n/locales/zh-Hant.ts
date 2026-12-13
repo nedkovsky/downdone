@@ -1,6 +1,10 @@
 import type { TranslationDict } from './en.ts';
 
 export const zhHant: TranslationDict = {
+  waitingForDisk: "等待磁碟連接",
+  localDisks: "本機磁碟",
+  refreshDisks: "重新整理",
+  availableDiskSpace: "可用空間 {size}",
   back: '返回',
   noSleep: '讓電腦保持喚醒',
   settings: '設定',
@@ -74,6 +78,13 @@ export const zhHant: TranslationDict = {
   attention: '需注意',
   retry: '重試',
   redownload: '重新下載',
+  cloudPlanTitle: "下載計畫",
+  cloudPlanFiles: "檔案數 · {count}",
+  cloudPlanSize: "所選大小",
+  cloudPlanSpace: "可用空間",
+  cloudPlanCapacityError: "空間不足或大小未知。",
+  cloudPlanError: "無法準備完整的下載計畫。",
+  openDownloadSource: '打開來源',
   revealInExplorer: '在檔案總管中顯示',
   remove: '移除',
   clearAttention: '清除異常項目',
@@ -183,6 +194,7 @@ export const zhHant: TranslationDict = {
   nearbyDevices: '附近的裝置',
   noNearbyDevices: '找不到附近裝置',
   connectPhoneQr: '連接手機（QR）',
+  ftpLatestPhoto: '最新照片',
   startFtp: "啟動 FTP",
   stopFtp: "停止 FTP",
   ftpServerAddress: "伺服器位址",

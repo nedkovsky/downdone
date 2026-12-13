@@ -21,6 +21,7 @@ enum AppThemePreference: String, CaseIterable, Identifiable, Sendable {
 enum AppRoute: Hashable, Sendable {
     case home
     case storages
+    case localFiles
     case storage(UUID)
     case activeDownloads
     case completedDownloads
@@ -32,6 +33,7 @@ enum AppRoute: Hashable, Sendable {
         switch self {
         case .home: "DownDone"
         case .storages: L10n.t("Storages")
+        case .localFiles: L10n.t("Local files")
         case .storage: L10n.t("Storage")
         case .activeDownloads: L10n.t("Active Downloads")
         case .completedDownloads: L10n.t("Completed")

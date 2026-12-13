@@ -132,6 +132,21 @@ final class StorageBrowserViewModel: ObservableObject {
         lastErrorWasCredentialUnavailable = false
     }
 
+    func scanDownloadPlan(_ roots: [StorageItem]) async throws -> CloudDownloadPlan {
+        guard let connection, roots.allSatisfy({ $0.connectionID == connection.id }),
+              let adapter = registry.browserAdapter(for: connection.providerID) else {
+            throw CloudPlanError.unavailable
+        }
+        return try await CloudDownloadPlan.scan(roots) { path in
+            try await adapter.list(connection: connection, path: path)
+        }
+    }
+
+    func prepareNavigation(to path: String) {
+        invalidateLoadedState()
+        currentPath = path
+    }
+
     func load() async {
         await load(path: currentPath)
     }
@@ -212,5 +227,89 @@ final class StorageBrowserViewModel: ObservableObject {
             errorMessage = error.localizedDescription
             isLoading = false
         }
+    }
+}
+
+struct CloudDownloadPlan {
+    struct Entry: Identifiable {
+        let item: StorageItem
+        let components: [String]
+        let isLeaf: Bool
+
+        var id: String { components.joined(separator: "/") }
+    }
+
+    let entries: [Entry]
+
+    @MainActor
+    static func scan(
+        _ roots: [StorageItem],
+        list: (String) async throws -> [StorageItem]
+    ) async throws -> Self {
+        var pending = roots.reversed().map { ($0, [String]()) }
+        var entries: [Entry] = []
+        var seen = Set<String>()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(90))
+        while let (item, parent) = pending.popLast() {
+            try Task.checkCancellation()
+            let path = parent + [item.name]
+            let foldedPath = path.joined(separator: "/").precomposedStringWithCanonicalMapping.lowercased()
+            guard entries.count + pending.count < 5_000,
+                  path.count <= 32, ContinuousClock.now < deadline,
+                  Self.isValidName(item.name), seen.insert(foldedPath).inserted else {
+                throw CloudPlanError.unavailable
+            }
+            let children = item.isDirectory ? try await list(item.path) : []
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline,
+                  children.count + entries.count + pending.count < 5_000,
+                  children.allSatisfy({
+                      $0.path == RcloneService.joinedRemotePath(parent: item.path, child: $0.name)
+                  }) else { throw CloudPlanError.unavailable }
+            entries.append(Entry(item: item, components: path, isLeaf: children.isEmpty))
+            pending.append(contentsOf: children.reversed().map { ($0, path) })
+        }
+        try Task.checkCancellation()
+        return Self(entries: entries)
+    }
+
+    static func isValidName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".."
+            && !name.contains("/") && !name.contains("\0")
+    }
+
+    func selected(excluding excluded: Set<String>) -> [Entry] {
+        entries.filter { $0.isLeaf && !Self.isExcluded($0, by: excluded) }
+    }
+
+    static func isExcluded(_ entry: Entry, by excluded: Set<String>, parentOnly: Bool = false) -> Bool {
+        let components = parentOnly ? entry.components.dropLast() : entry.components[...]
+        return components.indices.contains { index in
+            excluded.contains(entry.components.prefix(index + 1).joined(separator: "/"))
+        }
+    }
+
+    static func hasCapacity(required: Int64?, available: Int64?) -> Bool {
+        guard let required, let available else { return false }
+        return required <= available
+    }
+
+    static func requiredBytes(for entries: [Entry]) -> Int64? {
+        var total: Int64 = 0
+        for entry in entries where !entry.item.isDirectory {
+            guard let size = entry.item.size, size >= 0 else { return nil }
+            let result = total.addingReportingOverflow(size)
+            guard !result.overflow else { return nil }
+            total = result.partialValue
+        }
+        return total
+    }
+}
+
+enum CloudPlanError: LocalizedError {
+    case unavailable
+
+    var errorDescription: String? {
+        L10n.t("Could not prepare a complete download plan.")
     }
 }

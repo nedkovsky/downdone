@@ -621,6 +621,19 @@ struct ShareView: View {
                 HStack(spacing: 8) { ftpSettingsButtons }.fixedSize()
                 VStack(alignment: .leading, spacing: 8) { ftpSettingsButtons }
             }
+            if let photo = ftp.latestPhoto {
+                Text(L10n.t("Latest photo"))
+                    .font(.subheadline.weight(.semibold))
+                Image(decorative: photo.image, scale: 1)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 360)
+                    .accessibilityHidden(true)
+                Text(photo.name)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
             if editingFTPPassword { ftpPasswordEditor(running: running) }
             if let error = ftpSettingsError ?? ftp.error {
                 Label(error, systemImage: "exclamationmark.triangle")

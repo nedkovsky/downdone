@@ -315,6 +315,36 @@ struct VerifyAccountsHistory {
 
         // MARK: - Download history
 
+        let planConnection = UUID()
+        func planItem(_ path: String, size: Int64? = nil, folder: Bool = false) -> StorageItem {
+            let components = path.split(separator: "/")
+            return StorageItem(
+                id: path, name: String(components.last ?? ""), path: path,
+                parentPath: components.dropLast().joined(separator: "/"), type: folder ? .folder : .file,
+                size: size, modified: nil, providerID: .yandexDisk,
+                connectionID: planConnection, accountID: "test", remoteName: "Test"
+            )
+        }
+        do {
+            let plan = try await CloudDownloadPlan.scan([planItem("shoot", folder: true)]) { path in
+                switch path {
+                case "shoot": [planItem("shoot/final", folder: true), planItem("shoot/clip.mov", size: 40)]
+                case "shoot/final": [planItem("shoot/final/cut.mov", size: 8)]
+                default: throw CloudPlanError.unavailable
+                }
+            }
+            let selected = plan.selected(excluding: ["shoot/final"])
+            check(selected.map(\.id) == ["shoot/clip.mov"], "plan excludes the whole unchecked subtree")
+            let bytes = CloudDownloadPlan.requiredBytes(for: selected)
+            check(bytes == 40 && CloudDownloadPlan.hasCapacity(required: bytes, available: 40),
+                  "plan counts the selected bytes against the destination")
+            check(!CloudDownloadPlan.hasCapacity(required: bytes, available: 39)
+                  && !CloudDownloadPlan.hasCapacity(required: nil, available: 100),
+                  "plan blocks insufficient and unknown sizes")
+        } catch {
+            check(false, "cloud plan should scan a nested listing: \(error)")
+        }
+
         let historyURL = testRoot.appendingPathComponent("download-history.json")
         let historyStore = DownloadHistoryStore(fileURL: historyURL)
         let now = Date()
@@ -404,10 +434,31 @@ struct VerifyAccountsHistory {
                 loaded.first { $0.id == completedJob.id }?.resourceType == .file,
                 "история сохраняет тип ресурса"
             )
+            check(loaded.first { $0.id == completedJob.id }?.historySource == .storageFolder(""),
+                  "completed history can reopen the source storage root")
+            check(loaded.first { $0.id == failedJob.id }?.historySource == nil,
+                  "failed history has no source action")
         } catch {
             print("FAIL: история загрузок: \(error.localizedDescription)")
             failures += 1
         }
+
+        var uploadShapedJob = DownloadJob(
+            accountID: "app:test", remoteName: "YD_Test", sourcePath: completedJob.destinationURL.path,
+            name: "file.bin", isDirectory: false, destinationURL: completedJob.destinationURL,
+            expectedSize: nil, allowOverwrite: false
+        )
+        uploadShapedJob.status = .completed
+        check(uploadShapedJob.historySource == nil, "a local upload path is not a cloud navigation target")
+        check(DownloadHistorySource.websiteURL("https://example.com/file?signature=temporary") == nil,
+              "signed direct URLs cannot open from history")
+        check(DownloadHistorySource.websiteURL("https://user:secret@example.com/file") == nil,
+              "embedded credentials cannot open from history")
+        check(DownloadHistorySource.websiteURL("https://www.youtube.com/watch?v=clip&token=secret", engine: .ytdlp)?
+            .absoluteString == "https://www.youtube.com/watch?v=clip", "media source retains only page parameters")
+        check(DownloadHistorySource.websiteURL("https://drive.google.com/open?id=clip&resourcekey=shared&token=secret",
+                                               engine: .cloudPublic)?.absoluteString
+            == "https://drive.google.com/open?id=clip&resourcekey=shared", "cloud source retains public share parameters")
 
         // Старый JSON без providerID/engineID/schemaVersion должен читаться
         // с безопасными значениями по умолчанию.

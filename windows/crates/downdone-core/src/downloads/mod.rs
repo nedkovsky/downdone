@@ -6,3 +6,5 @@ pub use manager::*;
 pub use upload::*;
 pub mod rclone;
 pub use rclone::*;
+
+pub mod volume;

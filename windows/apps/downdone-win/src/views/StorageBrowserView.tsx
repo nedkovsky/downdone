@@ -1,11 +1,19 @@
-import { ProviderIcon } from '../components/ProviderIcon';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ask, open } from '@tauri-apps/plugin-dialog';
+import { ProviderIcon } from '../components/ProviderIcon';
 import { api } from '../api/tauri';
 import { errorMessage } from '../components/RenameAccountModal';
 import { createTranslator, resolveLanguage } from '../i18n/translations';
-import { formatBytes, formatRelativeDate } from '../utils/format';
 import type { AccountDto, AppSettings, DownloadJobDto, StorageItemDto } from '../types/ipc';
+import {
+  type CloudPlanEntry,
+  cloudPlanBytes,
+  cloudPlanFits,
+  excludedFromCloudPlan,
+  scanCloudDownloadPlan,
+  selectedCloudPlanEntries,
+} from '../utils/cloudDownloadPlan';
+import { formatBytes, formatRelativeDate } from '../utils/format';
 
 function localItemName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
@@ -18,8 +26,19 @@ function remoteDisplayPath(account: AccountDto, path: string): string {
   return path ? `${account.displayName}/${path}` : account.displayName;
 }
 
+interface PlanRequest {
+  roots: StorageItemDto[];
+  destination: string;
+}
+
+function destinationPath(directory: string, parts: string[]): string {
+  const separator = directory.includes('\\') ? '\\' : '/';
+  return [directory.replace(/[\\/]+$/, ''), ...parts].join(separator);
+}
+
 export function StorageBrowserView({
   accountId,
+  initialPath = '',
   accounts,
   settings,
   jobs,
@@ -29,6 +48,7 @@ export function StorageBrowserView({
   onToast,
 }: {
   accountId: string;
+  initialPath?: string;
   accounts: AccountDto[];
   settings: AppSettings;
   jobs: DownloadJobDto[];
@@ -39,7 +59,7 @@ export function StorageBrowserView({
 }) {
   const t = createTranslator(settings.language);
   const ru = resolveLanguage(settings.language) === 'ru';
-  const [path, setPath] = useState('');
+  const [path, setPath] = useState(initialPath);
   const [items, setItems] = useState<StorageItemDto[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [filter, setFilter] = useState('');
@@ -48,6 +68,7 @@ export function StorageBrowserView({
   const [remaining, setRemaining] = useState(0);
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [planRequest, setPlanRequest] = useState<PlanRequest | null>(null);
   const loadSequence = useRef(0);
   const seenUploads = useRef<Set<string>>(new Set());
   const previousAccount = useRef(accountId);
@@ -90,9 +111,9 @@ export function StorageBrowserView({
   }, [remaining]);
 
   useEffect(() => {
-    setPath('');
+    setPath(initialPath);
     setSelected([]);
-  }, [accountId]);
+  }, [accountId, initialPath]);
 
   // Refresh the visible directory when an upload for this account completes.
   useEffect(() => {
@@ -123,35 +144,46 @@ export function StorageBrowserView({
   const toggle = (id: string) =>
     setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
 
+  async function queue(
+    destination: string,
+    candidates: { item: StorageItemDto; parts: string[] }[],
+    planned: boolean,
+  ) {
+    const paths = candidates.map(({ parts }) => destinationPath(destination, parts));
+    const exists = await api.checkPathsExist(paths);
+    const conflict = (index: number) => exists[index] && (!planned || !candidates[index].item.isDirectory);
+    let choice: 'cancel' | 'skip' | 'replace' | 'none' = settings.overwriteBehavior === 'ask'
+      ? 'none' : settings.overwriteBehavior;
+    if (exists.some((_, index) => conflict(index)) && settings.overwriteBehavior === 'ask') {
+      choice = await onConflict(paths.filter((_, index) => conflict(index)));
+    }
+    if (choice === 'cancel') return false;
+    const included = candidates.filter((_, index) => choice !== 'skip' || !conflict(index));
+    if (!included.length) return true;
+    await api.enqueueRcloneDownloads({
+      accountId,
+      destinationDir: destination,
+      allowOverwrite: choice === 'replace',
+      items: included.map(({ item: { remotePath, name, isDirectory, sizeBytes }, parts }) => ({
+        remotePath, name, isDirectory, sizeBytes, relativePath: planned ? parts : undefined,
+      })),
+    });
+    setSelected([]);
+    onToast(ru ? 'Загрузка добавлена' : 'Download enqueued');
+    return true;
+  }
+
   async function download() {
+    const chosen = items.filter((item) => selected.includes(item.id));
     setBusy(true);
     try {
-      const chosen = items.filter((i) => selected.includes(i.id));
-      const dir = await api.pickFolder(settings.defaultDownloadDir);
-      if (!dir) return;
-      const sep = dir.includes('\\') ? '\\' : '/';
-      const paths = chosen.map((i) => `${dir.replace(/[\\/]+$/, '')}${sep}${i.name}`);
-      const exists = await api.checkPathsExist(paths);
-      let choice: 'cancel' | 'skip' | 'replace' | 'none' =
-        settings.overwriteBehavior === 'ask' ? 'none' : settings.overwriteBehavior;
-      if (exists.some(Boolean) && settings.overwriteBehavior === 'ask')
-        choice = await onConflict(paths.filter((_, i) => exists[i]));
-      if (choice === 'cancel') return;
-      const picked = chosen.filter((_, i) => choice !== 'skip' || !exists[i]);
-      if (!picked.length) return;
-      await api.enqueueRcloneDownloads({
-        accountId,
-        destinationDir: dir,
-        items: picked.map(({ remotePath, name, isDirectory, sizeBytes }) => ({
-          remotePath,
-          name,
-          isDirectory,
-          sizeBytes,
-        })),
-        allowOverwrite: choice === 'replace',
-      });
-      setSelected([]);
-      onToast(ru ? 'Загрузка добавлена' : 'Download enqueued');
+      const destination = await api.pickDownloadFolder(settings.defaultDownloadDir);
+      if (!destination) return;
+      if (chosen.some((item) => item.isDirectory)) {
+        setPlanRequest({ roots: chosen, destination });
+      } else {
+        await queue(destination, chosen.map((item) => ({ item, parts: [item.name] })), false);
+      }
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -272,6 +304,7 @@ export function StorageBrowserView({
 
   const parts = path.split('/').filter(Boolean);
   const destination = account ? remoteDisplayPath(account, path) : '';
+  const allShownSelected = shown.length > 0 && shown.every((item) => selected.includes(item.id));
 
   return (
     <main className="page">
@@ -303,7 +336,7 @@ export function StorageBrowserView({
           </button>
           <button
             className="primary"
-            disabled={!selected.length || busy}
+            disabled={!selected.length || busy || loading}
             onClick={() => void download()}
           >
             {t('download')} ({selected.length})
@@ -363,7 +396,7 @@ export function StorageBrowserView({
                     <input
                       type="checkbox"
                       aria-label={ru ? 'Выбрать все' : 'Select all'}
-                      checked={shown.length > 0 && shown.every((i) => selected.includes(i.id))}
+                      checked={allShownSelected}
                       onChange={(e) =>
                         setSelected((s) =>
                           e.target.checked
@@ -408,6 +441,103 @@ export function StorageBrowserView({
           </div>
         )}
       </section>
+      {planRequest && <CloudPlanDialog
+        accountId={accountId}
+        request={planRequest}
+        language={settings.language}
+        onClose={() => setPlanRequest(null)}
+        onConfirm={(entries) => queue(planRequest.destination, entries, true)}
+      />}
     </main>
+  );
+}
+
+function CloudPlanDialog({ accountId, request, language, onClose, onConfirm }: {
+  accountId: string;
+  request: PlanRequest;
+  language: AppSettings['language'];
+  onClose: () => void;
+  onConfirm: (entries: CloudPlanEntry[]) => Promise<boolean>;
+}) {
+  const t = createTranslator(language);
+  const [entries, setEntries] = useState<CloudPlanEntry[] | null>(null);
+  const [excluded, setExcluded] = useState(new Set<string>());
+  const [free, setFree] = useState<number | null>(null);
+  const [failure, setFailure] = useState('');
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const listing = (path: string) => api.listDirectory(accountId, path).then((result) => result.items);
+    Promise.all([
+      scanCloudDownloadPlan(request.roots, listing, signal),
+      api.localFreeSpace(request.destination).catch(() => null),
+    ]).then(([plan, available]) => {
+      if (signal.aborted) return;
+      setFree(available);
+      setEntries(plan);
+    }).catch((error: unknown) => {
+      if (signal.aborted) return;
+      setFailure(error instanceof Error && (error.message === 'invalid-plan' || error.name === 'TimeoutError')
+        ? t('cloudPlanError') : errorMessage(error));
+    });
+    return () => controller.abort();
+  }, [accountId, language, request]);
+
+  const selection = entries ? selectedCloudPlanEntries(entries, excluded) : [];
+  const size = cloudPlanBytes(selection);
+  const fileCount = selection.filter(({ item }) => !item.isDirectory).length;
+  const canDownload = selection.length > 0 && cloudPlanFits(size, free);
+  async function confirm() {
+    setSaving(true);
+    setFailure('');
+    try {
+      if (await onConfirm(selection)) onClose();
+    } catch (error) {
+      setFailure(errorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="modal-backdrop" onKeyDown={(event) => {
+      if (event.key === 'Escape' && !saving) onClose();
+    }}>
+      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="cloud-plan-title">
+        <h2 id="cloud-plan-title">{t('cloudPlanTitle')}</h2>
+        <p className="path">{request.destination}</p>
+        {failure && <p className="error-text" role="alert">{failure}</p>}
+        {entries ? <>
+          <p>{t('cloudPlanFiles', { count: fileCount })}</p>
+          <p>{t('cloudPlanSize')}{' '}{size === null ? '—' : formatBytes(size)}</p>
+          <p>{t('cloudPlanSpace')}{' '}{free === null ? '—' : formatBytes(free)}</p>
+          {!canDownload && selection.length > 0 && <p role="status">{t('cloudPlanCapacityError')}</p>}
+          <ul className="conflict-list">
+            {entries.map((entry) => {
+              const parentExcluded = excludedFromCloudPlan(entry, excluded, true);
+              return <li key={entry.relativePath} style={{ paddingInlineStart: (entry.parts.length - 1) * 13 }}>
+                <label className="inline-check">
+                  <input type="checkbox" checked={!parentExcluded && !excluded.has(entry.relativePath)}
+                    disabled={saving || parentExcluded} onChange={(event) => {
+                      const checked = event.target.checked;
+                      setExcluded((current) => {
+                        const next = new Set(current);
+                        if (checked) next.delete(entry.relativePath);
+                        else next.add(entry.relativePath);
+                        return next;
+                      });
+                    }} />
+                  {' '}{entry.item.isDirectory ? '📁' : '📄'} {entry.item.name}
+                </label>
+              </li>;
+            })}
+          </ul>
+        </> : !failure && <p role="status">{t('checking')}</p>}
+        <div className="modal-actions">
+          <button autoFocus disabled={saving} onClick={onClose}>{t('cancel')}</button>
+          <button className="primary" disabled={!canDownload || saving} onClick={() => void confirm()}>{t('download')}</button>
+        </div>
+      </section>
+    </div>
   );
 }

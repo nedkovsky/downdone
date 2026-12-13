@@ -11,7 +11,7 @@ import type { DropRecipientInfo, DropRecipientSlot } from '../utils/dropRecipien
 import { createAsyncActionGuard } from '../utils/asyncActionGuard';
 import { parseNoteLinks, requestOpenNoteLink } from '../utils/noteLinks';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
-import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpSettings, LanMobileSnapshot, LanNote, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
+import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpPhotoPreview, LanFtpSettings, LanMobileSnapshot, LanNote, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
 
 const MOBILE_RECIPIENT_ID = 'mobile';
@@ -1086,6 +1086,7 @@ function QuickNotesPanel({
 function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'language' | 'onError'>) {
   const t = createTranslator(language);
   const [settings, setSettings] = useState<LanFtpSettings | null>(null);
+  const [latestPhoto, setLatestPhoto] = useState<LanFtpPhotoPreview | null>(null);
   const [busy, setBusy] = useState(true);
   const [passwordDraft, setPasswordDraft] = useState<string | null>(null);
   const validPassword = passwordDraft !== null && /^[!-~]{6,64}$/.test(passwordDraft);
@@ -1102,6 +1103,32 @@ function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'languag
     return () => { active = false; };
   }, [onError]);
 
+  useEffect(() => {
+    if (!settings?.sessionId) return;
+    let cancelled = false;
+    let revision = 0;
+    let unsubscribe: (() => void) | undefined;
+    const refresh = async () => {
+      const request = ++revision;
+      const photo = await api.lanFtpLatestPhoto();
+      if (!cancelled && request === revision) setLatestPhoto(photo);
+    };
+    void api.onLanFtpPhoto(() => {
+      void refresh().catch(() => {});
+    }).then((dispose) => {
+      if (cancelled) {
+        dispose();
+        return;
+      }
+      unsubscribe = dispose;
+      return refresh();
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [settings?.sessionId]);
+
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -1117,6 +1144,7 @@ function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'languag
     if (settings) {
       await api.lanFtpStop();
       setSettings(null);
+      setLatestPhoto(null);
     } else {
       const destination = await api.pickFolder();
       if (destination) setSettings(await api.lanFtpStart(destination));
@@ -1161,6 +1189,13 @@ function FtpReceiveControls({ language, onError }: Pick<ShareViewProps, 'languag
         {settings && <button type="button" disabled={busy}
           onClick={() => void changeFolder()}>{t('ftpChangeFolder')}</button>}
       </div>
+      {latestPhoto && settings?.sessionId === latestPhoto.sessionId && (
+        <figure className="share-ftp-photo">
+          <strong>{t('ftpLatestPhoto')}</strong>
+          <img src={latestPhoto.dataUrl} alt="" />
+          <figcaption className="muted">{latestPhoto.name}</figcaption>
+        </figure>
+      )}
       {passwordDraft !== null && (
         <form className="share-ftp-password" onSubmit={(event) => {
           event.preventDefault();

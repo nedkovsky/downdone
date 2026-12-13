@@ -1,6 +1,10 @@
 import type { TranslationDict } from './en.ts';
 
 export const nl: TranslationDict = {
+  waitingForDisk: "Wachten op schijf",
+  localDisks: "Lokale schijven",
+  refreshDisks: "Vernieuwen",
+  availableDiskSpace: "{size} vrij",
   back: 'Terug',
   noSleep: 'Pc wakker houden',
   settings: 'Instellingen',
@@ -74,6 +78,13 @@ export const nl: TranslationDict = {
   attention: 'Aandacht',
   retry: 'Opnieuw proberen',
   redownload: 'Opnieuw downloaden',
+  cloudPlanTitle: "Downloadplan",
+  cloudPlanFiles: "Bestanden · {count}",
+  cloudPlanSize: "Geselecteerde grootte",
+  cloudPlanSpace: "Beschikbare ruimte",
+  cloudPlanCapacityError: "Onvoldoende ruimte of onbekende grootte.",
+  cloudPlanError: "Er kon geen volledig downloadplan worden opgesteld.",
+  openDownloadSource: 'Bron openen',
   revealInExplorer: 'Tonen in Verkenner',
   remove: 'Verwijderen',
   clearAttention: 'Meldingen wissen',
@@ -183,6 +194,7 @@ export const nl: TranslationDict = {
   nearbyDevices: 'Apparaten in de buurt',
   noNearbyDevices: 'Geen apparaten in de buurt gevonden',
   connectPhoneQr: 'Telefoon verbinden (QR)',
+  ftpLatestPhoto: 'Laatste foto',
   startFtp: "FTP starten",
   stopFtp: "FTP stoppen",
   ftpServerAddress: "Serveradres",

@@ -200,7 +200,7 @@ export function BentoHomeView({
   const active = useMemo(
     () =>
       jobs.filter(
-        (j) => ['queued', 'preparing', 'downloading', 'paused'].includes(j.status) || j.isSeeding,
+        (j) => ['queued', 'preparing', 'downloading', 'paused', 'waitingForDisk'].includes(j.status) || j.isSeeding,
       ),
     [jobs],
   );
@@ -308,6 +308,7 @@ export function BentoHomeView({
     if (j.isSeeding) {
       return j.torrentPeers != null ? `${t('peers')}: ${j.torrentPeers}` : t('seeding');
     }
+    if (j.status === 'waitingForDisk') return [t('waitingForDisk'), j.destinationVolumeLabel].filter(Boolean).join(' · ');
     if (j.status === 'paused') return j.isUpload ? t('statusUploadPaused') : t('paused');
     if (j.status === 'queued') return j.isUpload ? t('statusUploadQueued') : t('queued');
     if (j.status === 'preparing')

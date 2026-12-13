@@ -1,6 +1,10 @@
 import type { TranslationDict } from './en.ts';
 
 export const tr: TranslationDict = {
+  waitingForDisk: "Disk bekleniyor",
+  localDisks: "Yerel diskler",
+  refreshDisks: "Yenile",
+  availableDiskSpace: "{size} boş",
   back: 'Geri',
   noSleep: 'PC’yi uyanık tut',
   settings: 'Ayarlar',
@@ -74,6 +78,13 @@ export const tr: TranslationDict = {
   attention: 'Dikkat',
   retry: 'Yeniden dene',
   redownload: 'Tekrar indir',
+  cloudPlanTitle: "İndirme planı",
+  cloudPlanFiles: "Dosyalar · {count}",
+  cloudPlanSize: "Seçilen boyut",
+  cloudPlanSpace: "Kullanılabilir alan",
+  cloudPlanCapacityError: "Yetersiz alan veya bilinmeyen boyut.",
+  cloudPlanError: "Eksiksiz bir indirme planı hazırlanamadı.",
+  openDownloadSource: 'Kaynağı aç',
   revealInExplorer: 'Gezginde Göster',
   remove: 'Kaldır',
   clearAttention: 'Uyarıları Temizle',
@@ -183,6 +194,7 @@ export const tr: TranslationDict = {
   nearbyDevices: 'Yakındaki cihazlar',
   noNearbyDevices: 'Yakında cihaz bulunamadı',
   connectPhoneQr: 'Telefonu bağla (QR)',
+  ftpLatestPhoto: 'Son fotoğraf',
   startFtp: "FTP’yi başlat",
   stopFtp: "FTP’yi durdur",
   ftpServerAddress: "Sunucu adresi",
