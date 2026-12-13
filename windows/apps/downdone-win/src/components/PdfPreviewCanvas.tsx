@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, ZoomIn, ZoomOut } from 'lucide-react';
-import { resolveLanguage } from '../i18n/translations';
+import { createTranslator } from '../i18n/translations';
 import type { Language } from '../types/ipc';
 import { base64ToUint8Array } from '../utils/preview';
 
@@ -28,7 +28,7 @@ export function PdfPreviewCanvas({
   language: Language;
   onDownloadOriginal?: () => void;
 }) {
-  const ru = resolveLanguage(language) === 'ru';
+  const t = createTranslator(language);
   const [doc, setDoc] = useState<PdfDocumentHandle | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [numPages, setNumPages] = useState(1);
@@ -88,17 +88,9 @@ export function PdfPreviewCanvas({
             : '';
         if (name === 'PasswordException') {
           setPasswordLocked(true);
-          setPdfError(
-            ru
-              ? 'Этот PDF-документ защищён паролем.'
-              : 'This PDF document is password-protected.',
-          );
+          setPdfError(t('pdfPasswordProtected'));
         } else {
-          setPdfError(
-            ru
-              ? 'Не удалось открыть PDF-документ. Файл может быть повреждён.'
-              : 'Could not open the PDF document. It may be corrupted.',
-          );
+          setPdfError(t('pdfCorrupted'));
         }
       }
     }
@@ -111,7 +103,7 @@ export function PdfPreviewCanvas({
         void loadedDoc.destroy().catch(() => {});
       }
     };
-  }, [dataBase64, ru]);
+  }, [dataBase64, t]);
 
   const renderPage = useCallback(async () => {
     if (!doc || !canvasRef.current) return;
@@ -146,14 +138,10 @@ export function PdfPreviewCanvas({
           ? String((err as { name: unknown }).name)
           : '';
       if (name !== 'RenderingCancelledException') {
-        setPdfError(
-          ru
-            ? 'Ошибка отображения страницы PDF.'
-            : 'Could not render PDF page.',
-        );
+        setPdfError(t('pdfRenderError'));
       }
     }
-  }, [doc, pageNumber, ru, scale]);
+  }, [doc, pageNumber, scale, t]);
 
   useEffect(() => {
     void renderPage();
@@ -172,7 +160,7 @@ export function PdfPreviewCanvas({
     return (
       <div className="preview-status-card" role="status">
         <span className="preview-spinner" aria-hidden="true" />
-        <p>{ru ? 'Открытие PDF…' : 'Opening PDF…'}</p>
+        <p>{t('openingPdf')}</p>
       </div>
     );
   }
@@ -183,7 +171,7 @@ export function PdfPreviewCanvas({
         <p className={passwordLocked ? '' : 'error-text'}>{pdfError}</p>
         {onDownloadOriginal && (
           <button type="button" className="primary" onClick={onDownloadOriginal}>
-            {ru ? 'Скачать оригинал' : 'Download Original'}
+            {t('downloadOriginal')}
           </button>
         )}
       </div>
@@ -208,20 +196,20 @@ export function PdfPreviewCanvas({
             type="button"
             disabled={pageNumber <= 1}
             onClick={() => setPageNumber((p) => Math.max(1, p - 1))}
-            title={ru ? 'Предыдущая страница' : 'Previous page'}
-            aria-label={ru ? 'Предыдущая страница' : 'Previous page'}
+            title={t('previousPage')}
+            aria-label={t('previousPage')}
           >
             <ChevronUp size={15} />
           </button>
           <span className="preview-pdf-page-label">
-            {ru ? `Стр. ${pageNumber} / ${numPages}` : `Page ${pageNumber} / ${numPages}`}
+            {t('pdfPageOf', { page: pageNumber, total: numPages })}
           </span>
           <button
             type="button"
             disabled={pageNumber >= numPages}
             onClick={() => setPageNumber((p) => Math.min(numPages, p + 1))}
-            title={ru ? 'Следующая страница' : 'Next page'}
-            aria-label={ru ? 'Следующая страница' : 'Next page'}
+            title={t('nextPage')}
+            aria-label={t('nextPage')}
           >
             <ChevronDown size={15} />
           </button>
@@ -232,8 +220,8 @@ export function PdfPreviewCanvas({
             type="button"
             disabled={effectiveScale <= 0.35}
             onClick={() => setScale(Math.max(0.3, Number((effectiveScale * 0.85).toFixed(2))))}
-            title={ru ? 'Уменьшить' : 'Zoom out'}
-            aria-label={ru ? 'Уменьшить' : 'Zoom out'}
+            title={t('zoomOut')}
+            aria-label={t('zoomOut')}
           >
             <ZoomOut size={15} />
           </button>
@@ -241,18 +229,14 @@ export function PdfPreviewCanvas({
             type="button"
             onClick={() => setScale((curr) => (curr === null ? 1.0 : null))}
           >
-            {scale === null
-              ? ru
-                ? 'По ширине'
-                : 'Fit'
-              : `${Math.round(effectiveScale * 100)}%`}
+            {scale === null ? t('fit') : `${Math.round(effectiveScale * 100)}%`}
           </button>
           <button
             type="button"
             disabled={effectiveScale >= 4.0}
             onClick={() => setScale(Math.min(4.0, Number((effectiveScale * 1.2).toFixed(2))))}
-            title={ru ? 'Увеличить' : 'Zoom in'}
-            aria-label={ru ? 'Увеличить' : 'Zoom in'}
+            title={t('zoomIn')}
+            aria-label={t('zoomIn')}
           >
             <ZoomIn size={15} />
           </button>

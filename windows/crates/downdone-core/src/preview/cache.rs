@@ -6,8 +6,8 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
-use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,7 +130,7 @@ impl PreviewCache {
         version_id: &str,
         variant: PreviewCacheVariant,
     ) -> Option<PreviewCachedPayload> {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure_loaded(&self.root_dir, &mut guard);
 
         let key = Self::cache_key(provider_id, account_id, path, version_id, variant);
@@ -190,7 +190,7 @@ impl PreviewCache {
             return;
         }
 
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure_loaded(&self.root_dir, &mut guard);
 
         let key = Self::cache_key(provider_id, account_id, path, version_id, variant);
@@ -229,7 +229,7 @@ impl PreviewCache {
     }
 
     pub async fn stats(&self) -> PreviewCacheStats {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure_loaded(&self.root_dir, &mut guard);
         if prune_missing_files(&self.root_dir, &mut guard.index) {
             persist_index(&self.root_dir, &guard.index);
@@ -247,8 +247,8 @@ impl PreviewCache {
         }
     }
 
-    pub async fn clear_account(&self, account_id: &str) -> u64 {
-        let mut guard = self.state.lock().await;
+    pub fn clear_account_sync(&self, account_id: &str) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure_loaded(&self.root_dir, &mut guard);
         let acc_hash = Self::account_hash(account_id);
         let keys: Vec<String> = guard
@@ -269,8 +269,12 @@ impl PreviewCache {
         freed
     }
 
+    pub async fn clear_account(&self, account_id: &str) -> u64 {
+        self.clear_account_sync(account_id)
+    }
+
     pub async fn clear_all(&self) -> u64 {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure_loaded(&self.root_dir, &mut guard);
         let freed = guard
             .index

@@ -13,7 +13,7 @@ import {
 import { api } from '../api/tauri';
 import { PdfPreviewCanvas } from './PdfPreviewCanvas';
 import { errorMessage } from './RenameAccountModal';
-import { resolveLanguage } from '../i18n/translations';
+import { createTranslator } from '../i18n/translations';
 import type { Language, PreviewOpenDto, PreviewTargetDto } from '../types/ipc';
 import { formatBytes } from '../utils/format';
 import { computeActualPixelZoom, getNextPreviewIndex, isPdfFileName } from '../utils/preview';
@@ -38,11 +38,7 @@ export function CloudPreviewModal({
   onClose: () => void;
   onDownloadOriginal?: (item: PreviewModalItem) => void;
 }) {
-  const ru = resolveLanguage(language) === 'ru';
-  const labelDownloadOriginal = ru ? 'Скачать оригинал' : 'Download Original';
-  const labelLoadingPreview = ru ? 'Загрузка предпросмотра…' : 'Loading preview…';
-  const labelLoadPreview = ru ? 'Загрузить предпросмотр' : 'Load Preview';
-  const labelClose = ru ? 'Закрыть' : 'Close';
+  const t = createTranslator(language);
   const [index, setIndex] = useState(
     Math.min(Math.max(0, initialIndex), Math.max(0, items.length - 1)),
   );
@@ -230,8 +226,8 @@ export function CloudPreviewModal({
             type="button"
             disabled={index <= 0}
             onClick={goPrevious}
-            title={ru ? 'Предыдущий файл' : 'Previous'}
-            aria-label={ru ? 'Предыдущий файл' : 'Previous'}
+            title={t('previewPreviousFile')}
+            aria-label={t('previewPreviousFile')}
           >
             <ChevronLeft size={16} />
           </button>
@@ -239,8 +235,8 @@ export function CloudPreviewModal({
             type="button"
             disabled={index + 1 >= items.length}
             onClick={goNext}
-            title={ru ? 'Следующий файл' : 'Next'}
-            aria-label={ru ? 'Следующий файл' : 'Next'}
+            title={t('previewNextFile')}
+            aria-label={t('previewNextFile')}
           >
             <ChevronRight size={16} />
           </button>
@@ -251,24 +247,24 @@ export function CloudPreviewModal({
                 type="button"
                 disabled={zoom <= 1.01}
                 onClick={() => adjustZoom(0.8)}
-                title={ru ? 'Уменьшить' : 'Zoom out'}
-                aria-label={ru ? 'Уменьшить' : 'Zoom out'}
+                title={t('zoomOut')}
+                aria-label={t('zoomOut')}
               >
                 <ZoomOut size={16} />
               </button>
               <button
                 type="button"
                 onClick={toggleDoubleClickZoom}
-                title={ru ? 'Масштаб 100% / Вписать' : '100% / Fit'}
+                title={t('toggleZoom')}
               >
-                {zoom > 1.05 ? (ru ? 'Вписать' : 'Fit') : '100%'}
+                {zoom > 1.05 ? t('fit') : '100%'}
               </button>
               <button
                 type="button"
                 disabled={zoom >= 9.95}
                 onClick={() => adjustZoom(1.25)}
-                title={ru ? 'Увеличить' : 'Zoom in'}
-                aria-label={ru ? 'Увеличить' : 'Zoom in'}
+                title={t('zoomIn')}
+                aria-label={t('zoomIn')}
               >
                 <ZoomIn size={16} />
               </button>
@@ -278,8 +274,8 @@ export function CloudPreviewModal({
           <button
             type="button"
             onClick={() => void toggleFullscreen()}
-            title={isFullscreen ? (ru ? 'Выйти из полноэкранного режима' : 'Exit fullscreen') : (ru ? 'На весь экран' : 'Fullscreen')}
-            aria-label={ru ? 'На весь экран' : 'Fullscreen'}
+            title={isFullscreen ? t('exitFullScreen') : t('enterFullScreen')}
+            aria-label={isFullscreen ? t('exitFullScreen') : t('enterFullScreen')}
           >
             {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
           </button>
@@ -290,15 +286,15 @@ export function CloudPreviewModal({
               className="primary"
               onClick={() => onDownloadOriginal(currentItem)}
             >
-              <Download size={15} /> {labelDownloadOriginal}
+              <Download size={15} /> {t('downloadOriginal')}
             </button>
           )}
 
           <button
             type="button"
             onClick={closeModal}
-            title={labelClose}
-            aria-label={labelClose}
+            title={t('close')}
+            aria-label={t('close')}
           >
             <X size={16} />
           </button>
@@ -338,7 +334,7 @@ export function CloudPreviewModal({
         {loading && (
           <div className="preview-status-card" role="status">
             <span className="preview-spinner" aria-hidden="true" />
-            <p>{labelLoadingPreview}</p>
+            <p>{t('loadingPreview')}</p>
           </div>
         )}
 
@@ -351,11 +347,11 @@ export function CloudPreviewModal({
                 className="primary"
                 onClick={() => void loadItem(currentItem, index, false)}
               >
-                <RotateCw size={15} /> {ru ? 'Повторить' : 'Retry'}
+                <RotateCw size={15} /> {t('retry')}
               </button>
               {onDownloadOriginal && (
                 <button type="button" onClick={() => onDownloadOriginal(currentItem)}>
-                  {labelDownloadOriginal}
+                  {t('downloadOriginal')}
                 </button>
               )}
             </div>
@@ -367,12 +363,12 @@ export function CloudPreviewModal({
             <strong>{currentItem.name}</strong>
             <p className="muted">
               {result.isEvictedPlaceholder
-                ? (ru
-                    ? `Файл iCloud Drive (${result.size != null ? formatBytes(result.size) : '—'}) хранится только в облаке. Скачать для просмотра?`
-                    : `This iCloud Drive file (${result.size != null ? formatBytes(result.size) : '—'}) is stored only in the cloud. Download it to preview?`)
-                : (ru
-                    ? `Для предпросмотра требуется загрузить ${result.size != null ? formatBytes(result.size) : '—'}. Загрузить?`
-                    : `Previewing this file requires downloading ${result.size != null ? formatBytes(result.size) : '—'}. Load preview anyway?`)}
+                ? t('previewEvictedConfirm', {
+                    size: result.size != null ? formatBytes(result.size) : '—',
+                  })
+                : t('previewLargeConfirm', {
+                    size: result.size != null ? formatBytes(result.size) : '—',
+                  })}
             </p>
             <div className="preview-status-actions">
               <button
@@ -380,11 +376,11 @@ export function CloudPreviewModal({
                 className="primary"
                 onClick={() => void loadItem(currentItem, index, true)}
               >
-                {labelLoadPreview}
+                {t('loadPreview')}
               </button>
               {onDownloadOriginal && (
                 <button type="button" onClick={() => onDownloadOriginal(currentItem)}>
-                  {labelDownloadOriginal}
+                  {t('downloadOriginal')}
                 </button>
               )}
             </div>

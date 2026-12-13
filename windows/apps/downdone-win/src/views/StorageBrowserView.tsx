@@ -421,8 +421,8 @@ export function StorageBrowserView({
           </button>
           <button
             disabled={!activePreviewCandidate || loading}
-            title={ru ? 'Предпросмотр' : 'Preview'}
-            aria-label={ru ? 'Предпросмотр' : 'Preview'}
+            title={t('preview')}
+            aria-label={t('preview')}
             onClick={() => activePreviewCandidate && openPreviewForItem(activePreviewCandidate)}
           >
             <Eye size={15} />
@@ -557,7 +557,7 @@ export function StorageBrowserView({
               role="menuitem"
               onClick={() => openPreviewForItem(contextMenu.item)}
             >
-              <Eye size={14} /> {ru ? 'Предпросмотр' : 'Preview'}
+              <Eye size={14} /> {t('preview')}
             </button>
           )}
           {contextMenu.item.isDirectory && (
@@ -569,7 +569,7 @@ export function StorageBrowserView({
                 setContextMenu(null);
               }}
             >
-              {ru ? 'Открыть' : 'Open'}
+              {t('openItem')}
             </button>
           )}
           <button

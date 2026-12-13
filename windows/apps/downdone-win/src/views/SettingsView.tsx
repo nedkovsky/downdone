@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { ChevronRight, Cloud, Cookie, Download, Globe, Network, Package, Paintbrush, Shield } from 'lucide-react';
+import { ChevronRight, Cloud, Cookie, Download, Eye, Globe, Network, Package, Paintbrush, Shield } from 'lucide-react';
 import { AppUpdatesSection } from '../updates/AppUpdatesSection';
 import type { AppUpdater } from '../updates/useAppUpdater';
 import { AppFooter } from '../components/AppFooter';
@@ -18,6 +18,7 @@ import type {
   ComponentStatusDto,
   ComponentUpdateOfferDto,
   LanSnapshot,
+  PreviewCacheStatsDto,
   TorrentAssociationStatusDto,
   TorrentSettings,
   YtdlpUpdateInfoDto,
@@ -111,6 +112,8 @@ export function SettingsView({
   const [registeringAssoc, setRegisteringAssoc] = useState(false);
   const [checkingYtdlp, setCheckingYtdlp] = useState(false);
   const [ytdlpUpdateInfo, setYtdlpUpdateInfo] = useState<YtdlpUpdateInfoDto | null>(null);
+  const [previewCacheStats, setPreviewCacheStats] = useState<PreviewCacheStatsDto | null>(null);
+  const [clearingPreviewCache, setClearingPreviewCache] = useState(false);
 
   useEffect(() => {
     setDeviceNameInput(settings.lanDeviceName ?? lan?.deviceName ?? '');
@@ -128,6 +131,12 @@ export function SettingsView({
       .getTorrentAssociationStatus()
       .then((status) => {
         if (active) setTorrentAssoc(status);
+      })
+      .catch(() => {});
+    void api
+      .previewCacheStats()
+      .then((stats) => {
+        if (active) setPreviewCacheStats(stats);
       })
       .catch(() => {});
     return () => {
@@ -171,6 +180,20 @@ export function SettingsView({
       onLanError(e);
     } finally {
       setClearingCache(false);
+    }
+  };
+
+  const handleClearPreviewCache = async () => {
+    setClearingPreviewCache(true);
+    try {
+      const freed = await api.previewCacheClear();
+      const updated = await api.previewCacheStats();
+      setPreviewCacheStats(updated);
+      onToast(`${t('previewCacheCleared')} (${formatBytes(freed)})`);
+    } catch (e) {
+      onLanError(e);
+    } finally {
+      setClearingPreviewCache(false);
     }
   };
 
@@ -360,6 +383,27 @@ export function SettingsView({
             <input type="checkbox" checked={settings.preventSleep} onChange={(e) => patch({ preventSleep: e.target.checked })} />
             <span>{text('Prevent sleep during downloads', 'Не переходить в сон при загрузках')}</span>
           </label>
+        </section>
+
+        <section className="settings-card" aria-labelledby="preview-cache-heading">
+          <div className="settings-card-header">
+            <h3 id="preview-cache-heading"><Eye size={18} aria-hidden="true" />{t('previewCache')}</h3>
+            <div className="settings-actions">
+              <button
+                type="button"
+                disabled={clearingPreviewCache || (previewCacheStats?.totalBytes ?? 0) === 0}
+                onClick={() => void handleClearPreviewCache()}
+              >
+                {t('clearPreviewCache')}
+              </button>
+            </div>
+          </div>
+          <p className="settings-help">
+            {t('previewCacheUsage', {
+              used: formatBytes(previewCacheStats?.totalBytes ?? 0),
+              limit: formatBytes(previewCacheStats?.maxBytes ?? 500 * 1024 * 1024),
+            })}
+          </p>
         </section>
 
         <section className="settings-card" aria-labelledby="components-heading">

@@ -292,21 +292,25 @@ final class RemoteFileReader: @unchecked Sendable {
             throw PreviewError.offlineOrUnavailable(L10n.t("Selected item is not a regular file."))
         }
 
+        var freshURL = URL(fileURLWithPath: url.path)
+        freshURL.removeAllCachedResourceValues()
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
             .isSymbolicLinkKey,
             .fileSizeKey,
             .contentModificationDateKey,
-            .generationIdentifierKey,
             .ubiquitousItemDownloadingStatusKey
         ]
-        let values = try url.resourceValues(forKeys: keys)
+        let values = try freshURL.resourceValues(forKeys: keys)
         guard values.isSymbolicLink != true, values.isRegularFile == true else {
             throw PreviewError.offlineOrUnavailable(L10n.t("Selected item is not a regular file."))
         }
 
-        let size = values.fileSize.map(Int64.init) ?? knownSize
-        let modified = values.contentModificationDate ?? knownModified
+        let size = Int64(lst.st_size)
+        let modSec = Int64(lst.st_mtimespec.tv_sec)
+        let modNsec = Int64(lst.st_mtimespec.tv_nsec)
+        let modified = values.contentModificationDate
+            ?? Date(timeIntervalSince1970: TimeInterval(modSec) + TimeInterval(modNsec) / 1_000_000_000)
         let isEvicted: Bool
         if isICloud, let status = values.ubiquitousItemDownloadingStatus {
             isEvicted = (status == .notDownloaded)
@@ -314,20 +318,10 @@ final class RemoteFileReader: @unchecked Sendable {
             isEvicted = false
         }
 
-        var versionParts: [String] = []
-        if let mod = modified {
-            versionParts.append("m=\(Int64(mod.timeIntervalSince1970 * 1000))")
-        }
-        if let size {
-            versionParts.append("s=\(size)")
-        }
-        if let gen = values.generationIdentifier {
-            versionParts.append("g=\(String(describing: gen).prefix(32))")
-        }
-        let versionID = versionParts.isEmpty ? "local" : versionParts.joined(separator: ";")
+        let versionID = "m=\(modSec).\(modNsec);s=\(size);i=\(lst.st_ino)"
 
         return RemoteFileMetadata(
-            size: size,
+            size: size > 0 || knownSize == nil ? size : knownSize,
             supportsRange: true,
             versionID: versionID,
             supportsProviderThumbnail: false,

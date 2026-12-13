@@ -709,6 +709,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_service_version_invalidation_50_photos_offline_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(PreviewCache::with_default_limit(dir.path().join("cache")));
+        let reader = Arc::new(RemoteFileReader::new(None));
+        let service = PreviewService::new(reader, Arc::clone(&cache));
+
+        // 50 local photos + version invalidation check
+        for i in 1..=50u32 {
+            let path = dir.path().join(format!("p-{i}.jpg"));
+            let jpeg = make_jpeg_with_orientation(90 + i, 80, 1);
+            std::fs::write(&path, &jpeg).unwrap();
+            if i == 1 || i == 50 {
+                let req = PreviewOpenRequest {
+                    id: format!("p-{i}"),
+                    name: format!("p-{i}.jpg"),
+                    format: PreviewFormat::Jpeg,
+                    target: RemoteFileTarget::Local {
+                        path,
+                        account_id: "acc-ssd".into(),
+                        known_size: Some(jpeg.len() as u64),
+                        known_modified: None,
+                    },
+                    force_download: false,
+                };
+                let PreviewOpenOutcome::Loaded(loaded) = service.open(req).await.unwrap() else {
+                    panic!("expected loaded");
+                };
+                assert_eq!(loaded.original_width, Some(90 + i));
+            }
+        }
+
+        // Modify file -> version changes -> cache misses and decodes new dimensions
+        let p1 = dir.path().join("p-1.jpg");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let new_jpeg = make_jpeg_with_orientation(250, 80, 1);
+        std::fs::write(&p1, &new_jpeg).unwrap();
+        let PreviewOpenOutcome::Loaded(updated) = service
+            .open(PreviewOpenRequest {
+                id: "p-1".into(),
+                name: "p-1.jpg".into(),
+                format: PreviewFormat::Jpeg,
+                target: RemoteFileTarget::Local {
+                    path: p1,
+                    account_id: "acc-ssd".into(),
+                    known_size: Some(new_jpeg.len() as u64),
+                    known_modified: None,
+                },
+                force_download: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected updated");
+        };
+        assert_eq!(updated.original_width, Some(250));
+        assert_ne!(updated.source_tier, PreviewSourceTier::Cache);
+
+        // Missing/offline file error
+        let missing = dir.path().join("offline.jpg");
+        assert!(matches!(
+            service
+                .open(PreviewOpenRequest {
+                    id: "off".into(),
+                    name: "offline.jpg".into(),
+                    format: PreviewFormat::Jpeg,
+                    target: RemoteFileTarget::Local {
+                        path: missing,
+                        account_id: "acc-ssd".into(),
+                        known_size: None,
+                        known_modified: None,
+                    },
+                    force_download: false,
+                })
+                .await,
+            Err(PreviewError::OfflineOrUnavailable(_))
+        ));
+
+        // 2 GB large file confirmation gate with zero auto-download
+        let huge_pdf = dir.path().join("huge.pdf");
+        let f = std::fs::File::create(&huge_pdf).unwrap();
+        f.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        let outcome = service
+            .open(PreviewOpenRequest {
+                id: "huge-pdf".into(),
+                name: "huge.pdf".into(),
+                format: PreviewFormat::Pdf,
+                target: RemoteFileTarget::Local {
+                    path: huge_pdf,
+                    account_id: "acc-ssd".into(),
+                    known_size: Some(2 * 1024 * 1024 * 1024),
+                    known_modified: None,
+                },
+                force_download: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            PreviewOpenOutcome::NeedsConfirmation {
+                size: Some(s),
+                ..
+            } if s == 2 * 1024 * 1024 * 1024
+        ));
+
+        // Account cleanup & cancel_all
+        service.cancel_all().await;
+        assert!(cache.clear_account_sync("acc-ssd") > 0);
+        assert_eq!(cache.stats().await.total_bytes, 0);
+    }
+
+    #[tokio::test]
     async fn preview_service_gates_large_files_and_caches_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let img_path = dir.path().join("test.jpg");

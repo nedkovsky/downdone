@@ -17,7 +17,8 @@ struct VerifyCloudPreview {
             try await testPDFPreviewProviderMultiPageAndSecurity()
             try await testRawEmbeddedThumbnailGifAndTiff()
             try await testPreviewServiceLargeFileGateAndRapidSwitch()
-            print("VSE PROVERKI CLOUD PREVIEW 4.3 PROYDENY")
+            try await testAcceptanceScenarios50PhotosVersionChangeCancelOfflineAndHistoryIsolation()
+            print("VSE PROVERKI CLOUD PREVIEW 4.4 PROYDENY")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -417,6 +418,117 @@ struct VerifyCloudPreview {
             try expect(false, "Expected item-5 loaded, got \(service.state)")
         }
         print("OK: PreviewService 2 GB confirmation gate & rapid switch")
+    }
+
+    @MainActor
+    static func testAcceptanceScenarios50PhotosVersionChangeCancelOfflineAndHistoryIsolation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dd-accept-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = PreviewCache(rootURL: dir.appendingPathComponent("cache", isDirectory: true))
+        let historyStore = DownloadHistoryStore(fileURL: dir.appendingPathComponent("download-history.json"))
+        let service = PreviewService(reader: RemoteFileReader(), cache: cache)
+
+        // 1 & 2. 50 photos on local/SSD directory + arrow navigation
+        let photoDir = dir.appendingPathComponent("ssd", isDirectory: true)
+        try FileManager.default.createDirectory(at: photoDir, withIntermediateDirectories: true)
+        var items: [PreviewableItem] = []
+        for i in 1...50 {
+            let entryURL = photoDir.appendingPathComponent("img-\(i).jpg")
+            try makeSolidJPEG(width: 90 + i, height: 70).write(to: entryURL)
+            let entry = LocalFileEntry(url: entryURL, name: "img-\(i).jpg", isDirectory: false, size: nil)
+            if let mapped = PreviewableItem.fromLocalEntry(entry) {
+                items.append(mapped)
+            }
+        }
+        try expect(items.count == 50, "50 previewable items prepared")
+        // Verify folders & unsupported files are skipped
+        try expect(PreviewableItem.fromLocalEntry(LocalFileEntry(url: photoDir, name: "folder", isDirectory: true, size: nil)) == nil, "Folder skipped")
+        try expect(PreviewableItem.fromLocalEntry(LocalFileEntry(url: photoDir.appendingPathComponent("archive.zip"), name: "archive.zip", isDirectory: false, size: 100)) == nil, "ZIP skipped")
+
+        service.open(item: items[0], in: items)
+        try await Task.sleep(for: .milliseconds(250))
+        service.next()
+        try expect(service.currentIndex == 1, "Next arrow advances index")
+        service.previous()
+        try expect(service.currentIndex == 0, "Previous arrow rewinds index")
+        for _ in 0..<49 { service.next() }
+        try expect(service.currentIndex == 49, "Arrow navigation reaches 50th photo")
+
+        // 7. Reopening same item hits PreviewCache cleanly (bytesTransferred == 0)
+        service.selectIndex(0)
+        try await Task.sleep(for: .milliseconds(200))
+        if case .loaded(let cachedDoc) = service.state {
+            try expect(cachedDoc.sourceTier == .cache && cachedDoc.bytesTransferred == 0, "Reopen served from PreviewCache")
+        } else {
+            try expect(false, "Expected cache hit on reopen")
+        }
+
+        // 8. Cloud version change invalidates cached preview
+        let targetFile = photoDir.appendingPathComponent("versioned.jpg")
+        try makeSolidJPEG(width: 111, height: 90).write(to: targetFile)
+        let verItem1 = PreviewableItem.fromLocalEntry(LocalFileEntry(url: targetFile, name: "versioned.jpg", isDirectory: false, size: nil))!
+        service.open(item: verItem1, in: [verItem1])
+        try await Task.sleep(for: .milliseconds(250))
+        if case .loaded(let v1Doc) = service.state {
+            try expect(v1Doc.originalWidth == 111, "Version 1 loaded")
+        } else {
+            try expect(false, "Expected v1Doc loaded")
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        try makeSolidJPEG(width: 222, height: 90).write(to: targetFile)
+        service.open(item: verItem1, in: [verItem1])
+        try await Task.sleep(for: .milliseconds(250))
+        if case .loaded(let v2Doc) = service.state {
+            try expect(v2Doc.originalWidth == 222 && v2Doc.sourceTier != .cache, "Updated version re-fetches instead of stale cache (width=\(String(describing: v2Doc.originalWidth)), tier=\(v2Doc.sourceTier))")
+        } else {
+            try expect(false, "Expected v2Doc loaded")
+        }
+
+        // 9. Closing viewer during load cancels cleanly
+        service.selectIndex(0)
+        service.close()
+        try expect(!service.isPresented && service.state == .idle, "Close resets state cleanly")
+
+        // 10. Offline / unavailable file surfaces clean error
+        let missingURL = photoDir.appendingPathComponent("missing.jpg")
+        let missingItem = PreviewableItem(
+            id: "missing",
+            name: "missing.jpg",
+            path: missingURL.path,
+            size: nil,
+            modified: nil,
+            mimeType: "image/jpeg",
+            format: .jpeg,
+            target: .local(url: missingURL),
+            storageItem: nil,
+            localURL: missingURL
+        )
+        service.open(item: missingItem, in: [missingItem])
+        try await Task.sleep(for: .milliseconds(150))
+        if case .failed = service.state {
+            // expected
+        } else {
+            try expect(false, "Offline/missing item must fail cleanly")
+        }
+
+        // 14 & 15. Cache clear empties disk cache & DownloadHistoryStore stays empty
+        let beforeClear = await cache.stats()
+        try expect(beforeClear.totalBytes > 0, "Cache holds preview entries")
+        _ = await cache.clearAll()
+        let afterClear = await cache.stats()
+        try expect(afterClear.totalBytes == 0, "Cache clear empties disk usage")
+        try expect(historyStore.loadWithLaunchStatus().isEmpty, "No preview records exist in DownloadHistoryStore")
+
+        // 16. Download Original triggers callback
+        var downloadedID: String?
+        service.open(item: items[0], in: items) { chosen in
+            downloadedID = chosen.id
+        }
+        service.downloadCurrentOriginal()
+        try expect(downloadedID == items[0].id, "Download Original delegates to standard queue")
+        print("OK: Acceptance 50-photo, version invalidation, cancel, offline, cache clear, history isolation")
     }
 }
 

@@ -42,3 +42,29 @@ test('double-click toggle computes 100% pixel zoom vs fit', () => {
   assert.ok(actual > 3.5);
   assert.equal(computeActualPixelZoom(actual, 4000, 3000, 1000, 800), 1.0);
 });
+
+test('50-photo queue preserves sort/filter order and skips folders/unsupported files', () => {
+  const entries = [
+    { name: 'FolderA', isDir: true },
+    { name: 'readme.md', isDir: false },
+    ...Array.from({ length: 50 }, (_, idx) => ({
+      name: `photo-${String(idx + 1).padStart(2, '0')}.jpg`,
+      isDir: false,
+    })),
+    { name: 'movie.mkv', isDir: false },
+  ];
+  const queue = buildPreviewQueue(
+    entries,
+    (x) => x.isDir,
+    (x) => x.name,
+  );
+  assert.equal(queue.length, 50);
+  assert.equal(queue[0].name, 'photo-01.jpg');
+  assert.equal(queue[49].name, 'photo-50.jpg');
+
+  let index = 0;
+  for (let step = 0; step < 49; step += 1) {
+    index = getNextPreviewIndex(index, 1, queue.length);
+  }
+  assert.equal(index, 49);
+});

@@ -1242,6 +1242,7 @@ impl AppState {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        self.preview_cache.clear_account_sync(id);
         self.refresh_account_name_cache();
         Ok(())
     }

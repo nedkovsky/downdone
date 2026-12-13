@@ -3,7 +3,7 @@ import { ChevronRight, Eye, File, Folder, HardDrive, RefreshCw } from 'lucide-re
 import { api } from '../api/tauri';
 import { CloudPreviewModal, type PreviewModalItem } from '../components/CloudPreviewModal';
 import { errorMessage } from '../components/RenameAccountModal';
-import { createTranslator, resolveLanguage } from '../i18n/translations';
+import { createTranslator } from '../i18n/translations';
 import type { Language, LocalDisk, LocalDirectoryEntry } from '../types/ipc';
 import { formatBytes } from '../utils/format';
 import { buildPreviewQueue, isPreviewableName } from '../utils/preview';
@@ -15,7 +15,6 @@ interface Location {
 
 export function LocalDisksView({ language }: { language: Language }) {
   const t = createTranslator(language);
-  const ru = resolveLanguage(language) === 'ru';
   const [location, setLocation] = useState<Location | null>(null);
   const [disks, setDisks] = useState<LocalDisk[]>([]);
   const [entries, setEntries] = useState<LocalDirectoryEntry[]>([]);
@@ -118,8 +117,8 @@ export function LocalDisksView({ language }: { language: Language }) {
         {location && (
           <button
             disabled={!selectedPreviewEntry}
-            title={ru ? 'Предпросмотр' : 'Preview'}
-            aria-label={ru ? 'Предпросмотр' : 'Preview'}
+            title={t('preview')}
+            aria-label={t('preview')}
             onClick={() => selectedPreviewEntry && openPreviewForEntry(selectedPreviewEntry)}
           >
             <Eye size={16} />
@@ -176,7 +175,7 @@ export function LocalDisksView({ language }: { language: Language }) {
               role="menuitem"
               onClick={() => openPreviewForEntry(contextMenu.entry)}
             >
-              <Eye size={14} /> {ru ? 'Предпросмотр' : 'Preview'}
+              <Eye size={14} /> {t('preview')}
             </button>
           )}
           <button
@@ -190,7 +189,7 @@ export function LocalDisksView({ language }: { language: Language }) {
               else void api.openLocalItem(location.disk.id, parts).catch((e) => setError(errorMessage(e)));
             }}
           >
-            {ru ? 'Открыть' : 'Open'}
+            {t('openItem')}
           </button>
         </div>
       )}

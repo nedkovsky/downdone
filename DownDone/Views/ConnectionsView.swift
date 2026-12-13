@@ -19,6 +19,8 @@ struct ConnectionsView: View {
     @State private var renameDraft = ""
     @State private var deviceNameDraft = ""
     @State private var showingActiveTransfersUpdateConfirm = false
+    @State private var previewCacheStats: PreviewCacheStats?
+    @State private var isClearingPreviewCache = false
 
     var body: some View {
         ScrollView {
@@ -29,6 +31,7 @@ struct ConnectionsView: View {
                 localNetworkCard
                 TorrentSettingsSection(isCompact: isCompact)
                 ComponentsSection()
+                previewCacheCard
                 accountsCard
                 privacyCard
                 if let migrationWarning = accountManager.keychainMigrationWarning {
@@ -61,6 +64,7 @@ struct ConnectionsView: View {
             Text(L10n.t("There are active downloads or shares. Restarting the app will stop them."))
         }
         .task {
+            previewCacheStats = await PreviewCache.shared.stats()
             await viewModel.checkAll(accounts: checkableAccounts(accountManager.accounts), using: accountManager)
         }
         .onChange(of: accountManager.accounts) { _, accounts in
@@ -460,6 +464,48 @@ struct ConnectionsView: View {
     }
 
     // MARK: - Accounts
+
+    private var previewCacheCard: some View {
+        let usedBytes = previewCacheStats?.totalBytes ?? 0
+        let maxBytes = previewCacheStats?.maxBytes ?? PreviewConstants.maxDiskCacheBytes
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(L10n.t("Preview Cache"), systemImage: "eye")
+                        .font(.headline)
+                    Text(
+                        L10n.f(
+                            "%@ of %@ used",
+                            FileSizeFormatter.string(for: usedBytes),
+                            FileSizeFormatter.string(for: maxBytes)
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                }
+                Spacer(minLength: 12)
+                Button {
+                    guard !isClearingPreviewCache else { return }
+                    isClearingPreviewCache = true
+                    Task {
+                        _ = await PreviewCache.shared.clearAll()
+                        previewCacheStats = await PreviewCache.shared.stats()
+                        isClearingPreviewCache = false
+                    }
+                } label: {
+                    Text(L10n.t("Clear Preview Cache"))
+                }
+                .controlSize(.small)
+                .disabled(isClearingPreviewCache || usedBytes == 0)
+            }
+            Text(L10n.t("Stores scaled images and PDF documents for faster reopening. Cleared automatically by LRU limit and never includes download history or credentials."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .cardStyle()
+    }
 
     private var accountsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
