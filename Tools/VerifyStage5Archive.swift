@@ -1,4 +1,6 @@
 import CoreGraphics
+import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import Network
@@ -16,7 +18,8 @@ struct VerifyStage5Archive {
             try await testStage54ExtractionAndSecurity()
             try await testStage55QueueExternalDriveAndRecovery()
             try await testStage56InArchivePreviewAndCache()
-            print("VSE PROVERKI STAGE 5.6 PROYDENY")
+            try await testStage57Sparse30GiBZIP64Benchmark()
+            print("VSE PROVERKI STAGE 5.7 PROYDENY")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -1418,6 +1421,291 @@ struct VerifyStage5Archive {
 
         print("OK: Stage 5.6 in-archive image/PDF preview, cache hit/version invalidation, size confirmation gate & cache clear")
     }
+
+    private static func currentMaxRssBytes() -> UInt64 {
+        var ru = rusage()
+        if getrusage(RUSAGE_SELF, &ru) == 0 {
+            return UInt64(max(0, ru.ru_maxrss))
+        }
+        return 0
+    }
+
+    private static func buildLocalFileRecord(name: String, payload: Data, method: UInt16) throws -> (record: Data, crc: UInt32, compSize: UInt64, uncompSize: UInt64) {
+        let nb = Data(name.utf8)
+        let crc = ArchiveEncodingHelper.crc32Checksum(payload)
+        let compressed = method == 8 ? try rawDeflateCompress(payload) : payload
+        var rec = Data()
+        appendLE32(&rec, 0x0403_4B50)
+        appendLE16(&rec, 45)
+        appendLE16(&rec, 0x0800)
+        appendLE16(&rec, method)
+        appendLE16(&rec, 0)
+        appendLE16(&rec, 0x5421)
+        appendLE32(&rec, crc)
+        appendLE32(&rec, UInt32(compressed.count))
+        appendLE32(&rec, UInt32(payload.count))
+        appendLE16(&rec, UInt16(nb.count))
+        appendLE16(&rec, 0)
+        rec.append(nb)
+        rec.append(compressed)
+        return (rec, crc, UInt64(compressed.count), UInt64(payload.count))
+    }
+
+    static func testStage57Sparse30GiBZIP64Benchmark() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("downdone-s57-bench-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let total30GiB: UInt64 = 30 * 1024 * 1024 * 1024
+        let midOffset: UInt64 = 15 * 1024 * 1024 * 1024
+        let endOffset: UInt64 = 29 * 1024 * 1024 * 1024
+
+        // Deterministic incompressible-ish 20 MiB payloads (PRNG) -> ~40 MiB compressed across 2 non-contiguous >4 GiB entries
+        func makePRNGData(size: Int, seed: UInt64) -> Data {
+            var state = seed
+            var buf = [UInt8](repeating: 0, count: size)
+            var i = 0
+            while i < size {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                let v = state >> 32
+                buf[i] = UInt8(v & 0xFF)
+                if i + 1 < size { buf[i + 1] = UInt8((v >> 8) & 0xFF) }
+                if i + 2 < size { buf[i + 2] = UInt8((v >> 16) & 0xFF) }
+                if i + 3 < size { buf[i + 3] = UInt8((v >> 24) & 0xFF) }
+                i += 4
+            }
+            return Data(buf)
+        }
+
+        let unusedPayload = Data(repeating: 0x11, count: 64 * 1024)
+        let midPayload = makePRNGData(size: 20 * 1024 * 1024, seed: 0xA5A5_1122_3344_5566)
+        let endPayload = makePRNGData(size: 20 * 1024 * 1024, seed: 0xDEAD_BEEF_9988_7766)
+
+        let midSha = SHA256.hash(data: midPayload).map { String(format: "%02x", $0) }.joined()
+        let endSha = SHA256.hash(data: endPayload).map { String(format: "%02x", $0) }.joined()
+
+        let rec0 = try buildLocalFileRecord(name: "start/unused.bin", payload: unusedPayload, method: 0)
+        let rec1 = try buildLocalFileRecord(name: "media/clip-mid-20mb.bin", payload: midPayload, method: 0)
+        let rec2 = try buildLocalFileRecord(name: "archive/clip-end-20mb.bin", payload: endPayload, method: 8)
+
+        let cdSpecs: [(String, UInt64, UInt16, UInt32, UInt64, UInt64)] = [
+            ("start/unused.bin", 0, 0, rec0.crc, rec0.compSize, rec0.uncompSize),
+            ("media/clip-mid-20mb.bin", midOffset, 0, rec1.crc, rec1.compSize, rec1.uncompSize),
+            ("archive/clip-end-20mb.bin", endOffset, 8, rec2.crc, rec2.compSize, rec2.uncompSize)
+        ]
+
+        var cd = Data()
+        for (name, off, method, crc, compLen, uncompLen) in cdSpecs {
+            let nb = Data(name.utf8)
+            var extra = Data()
+            let need64 = off > UInt64(UInt32.max)
+            if need64 {
+                appendLE16(&extra, 0x0001)
+                appendLE16(&extra, 8)
+                appendLE64(&extra, off)
+            }
+            appendLE32(&cd, 0x0201_4B50)
+            appendLE16(&cd, 0x032D)
+            appendLE16(&cd, 45)
+            appendLE16(&cd, 0x0800)
+            appendLE16(&cd, method)
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0x5421)
+            appendLE32(&cd, crc)
+            appendLE32(&cd, UInt32(compLen))
+            appendLE32(&cd, UInt32(uncompLen))
+            appendLE16(&cd, UInt16(nb.count))
+            appendLE16(&cd, UInt16(extra.count))
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0)
+            appendLE32(&cd, 0)
+            appendLE32(&cd, need64 ? UInt32.max : UInt32(off))
+            cd.append(nb)
+            cd.append(extra)
+        }
+
+        let cdSize = UInt64(cd.count)
+        let cdOffset = total30GiB - (cdSize + 56 + 20 + 22)
+        let z64EocdOffset = cdOffset + cdSize
+
+        var tail = cd
+        appendLE32(&tail, 0x0606_4B50)
+        appendLE64(&tail, 44)
+        appendLE16(&tail, 45)
+        appendLE16(&tail, 45)
+        appendLE32(&tail, 0)
+        appendLE32(&tail, 0)
+        appendLE64(&tail, UInt64(cdSpecs.count))
+        appendLE64(&tail, UInt64(cdSpecs.count))
+        appendLE64(&tail, cdSize)
+        appendLE64(&tail, cdOffset)
+
+        appendLE32(&tail, 0x0706_4B50)
+        appendLE32(&tail, 0)
+        appendLE64(&tail, z64EocdOffset)
+        appendLE32(&tail, 1)
+
+        appendLE32(&tail, 0x0605_4B50)
+        appendLE16(&tail, 0)
+        appendLE16(&tail, 0)
+        appendLE16(&tail, UInt16.max)
+        appendLE16(&tail, UInt16.max)
+        appendLE32(&tail, UInt32.max)
+        appendLE32(&tail, UInt32.max)
+        appendLE16(&tail, 0)
+
+        let tailData = tail
+        let tailStart = total30GiB - UInt64(tailData.count)
+        let r0 = rec0.record
+        let r1 = rec1.record
+        let r2 = rec2.record
+
+        let benchState = ControlledServerState(payload: Data())
+
+        let listener = try NWListener(using: .tcp, on: .any)
+        let queue = DispatchQueue(label: "verify-s57-sparse30gb")
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let once = OnceFlag()
+            listener.stateUpdateHandler = { lState in
+                guard !once.markIfFirst() else { return }
+                if case .ready = lState, let p = listener.port?.rawValue {
+                    continuation.resume(returning: p)
+                } else if case .failed(let error) = lState {
+                    continuation.resume(throwing: error)
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: queue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                    let req = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                    let firstLine = req.components(separatedBy: "\r\n").first ?? ""
+                    benchState.recordRequest(firstLine)
+                    if firstLine.hasPrefix("HEAD ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(total30GiB)\r\nAccept-Ranges: bytes\r\nETag: \"sparse-30gb-v1\"\r\nConnection: close\r\n\r\n"
+                        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                        return
+                    }
+                    if let rangeLine = req.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range:") }) {
+                        let spec = rangeLine.split(separator: ":", maxSplits: 1)[1]
+                            .trimmingCharacters(in: .whitespaces)
+                            .replacingOccurrences(of: "bytes=", with: "")
+                        let parts = spec.split(separator: "-")
+                        if parts.count == 2,
+                           let start = UInt64(parts[0]),
+                           let rawEnd = UInt64(parts[1]),
+                           start < total30GiB {
+                            let end = min(rawEnd, total30GiB - 1)
+                            let len = Int(end - start + 1)
+                            var slice = Data(count: len)
+                            var mapped = false
+                            slice.withUnsafeMutableBytes { outBuf in
+                                guard let dst = outBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                                let regions: [(UInt64, Data)] = [
+                                    (0, r0),
+                                    (midOffset, r1),
+                                    (endOffset, r2),
+                                    (tailStart, tailData)
+                                ]
+                                for (rStart, rData) in regions {
+                                    let rEnd = rStart + UInt64(rData.count)
+                                    let oStart = max(start, rStart)
+                                    let oEnd = min(end + 1, rEnd)
+                                    if oStart < oEnd {
+                                        mapped = true
+                                        let copyLen = Int(oEnd - oStart)
+                                        let srcIdx = Int(oStart - rStart)
+                                        let dstIdx = Int(oStart - start)
+                                        rData.withUnsafeBytes { srcRaw in
+                                            let src = srcRaw.bindMemory(to: UInt8.self).baseAddress!
+                                            dst.advanced(by: dstIdx).update(from: src.advanced(by: srcIdx), count: copyLen)
+                                        }
+                                    }
+                                }
+                            }
+                            if !mapped && len > 8 {
+                                benchState.markUnmappedLargeRead()
+                            }
+                            let header = "HTTP/1.1 206 Partial Content\r\nContent-Length: \(len)\r\nContent-Range: bytes \(start)-\(end)/\(total30GiB)\r\nETag: \"sparse-30gb-v1\"\r\nConnection: close\r\n\r\n"
+                            var out = Data(header.utf8)
+                            out.append(slice)
+                            benchState.addBytesSent(Int64(len))
+                            conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                            return
+                        }
+                    }
+                    let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+
+        let target = RemoteFileTarget.http(
+            url: URL(string: "http://127.0.0.1:\(port)/sparse-30gb.zip")!,
+            accountID: "bench-30gb",
+            allowLoopbackForTesting: true
+        )
+        let reader = RemoteFileReader()
+        let cache = ArchiveIndexCache(rootURL: tempRoot.appendingPathComponent("idx-cache", isDirectory: true))
+        let zipReader = ZIPArchiveReader(reader: reader)
+
+        // Phase 1: Open 30 GiB ZIP64 catalog
+        let opened = try await zipReader.openIndex(target: target, archiveName: "sparse-30gb.zip", encoding: .auto, cache: cache)
+        let openWire = benchState.totalBytesSent
+        let openReqs = benchState.requestCount
+        try expect(opened.index.isZip64 && opened.index.fileSize == total30GiB, "Opened 30 GiB ZIP64")
+        try expect(openWire < 256 * 1024, "Open 30 GiB transferred < 256 KiB (actual=\(openWire))")
+
+        // Phase 2: Extract 2 non-contiguous ~20 MiB entries (~40 MiB total, both >4 GiB)
+        let eMid = opened.index.entries.first(where: { $0.path == "media/clip-mid-20mb.bin" })!
+        let eEnd = opened.index.entries.first(where: { $0.path == "archive/clip-end-20mb.bin" })!
+        try expect(eMid.localHeaderOffset >= midOffset && eEnd.localHeaderOffset >= endOffset, "Both selected entries past 4 GiB offset")
+
+        let outDir = tempRoot.appendingPathComponent("extracted", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let engine = ArchiveExtractionEngine(reader: reader)
+        let batch = try await engine.extract(
+            index: opened.index,
+            entries: [eMid, eEnd],
+            target: target,
+            destinationRoot: outDir,
+            allowOverwrite: true,
+            indexCache: cache
+        )
+        let totalWireAfterExtract = benchState.totalBytesSent
+        let totalReqsAfterExtract = benchState.requestCount
+        let badUnmapped = benchState.didTouchUnmappedLarge
+        let extractWire = totalWireAfterExtract - openWire
+        let extractReqs = totalReqsAfterExtract - openReqs
+
+        try expect(!badUnmapped, "Server never received large read in unmapped 30 GiB gaps")
+        try expect(batch.extractedFiles.count == 2, "Extracted both selected entries")
+        let extractedMidData = try Data(contentsOf: outDir.appendingPathComponent("media/clip-mid-20mb.bin"))
+        let extractedEndData = try Data(contentsOf: outDir.appendingPathComponent("archive/clip-end-20mb.bin"))
+        let gotMidSha = SHA256.hash(data: extractedMidData).map { String(format: "%02x", $0) }.joined()
+        let gotEndSha = SHA256.hash(data: extractedEndData).map { String(format: "%02x", $0) }.joined()
+        try expect(gotMidSha == midSha && gotEndSha == endSha, "SHA-256 matches for both ~20 MiB >4 GiB entries")
+        try expect(extractWire < 45 * 1024 * 1024, "Extraction wire traffic strictly ~40 MiB (actual=\(extractWire))")
+
+        // Verify zero leftover temp files (.part)
+        let leftoverParts = (try? FileManager.default.subpathsOfDirectory(atPath: tempRoot.path))?.filter { $0.contains(".downdone.part") } ?? []
+        try expect(leftoverParts.isEmpty, "Zero 30 GiB or .part temp files left")
+
+        // Phase 3: Cache reopen must transfer 0 range body bytes
+        let reopen = try await zipReader.openIndex(target: target, archiveName: "sparse-30gb.zip", encoding: .auto, cache: cache)
+        let reopenWire = benchState.totalBytesSent - totalWireAfterExtract
+        let reopenReqs = benchState.requestCount - totalReqsAfterExtract
+        try expect(reopen.loadedFromCache && reopenWire == 0, "Cache reopen transferred 0 range bytes")
+
+        let peakRss = currentMaxRssBytes()
+        try expect(peakRss < 1024 * 1024 * 1024, "Peak RSS bounded well below 30 GiB (rss=\(peakRss))")
+        let cacheStats = await cache.stats()
+        print("STAGE57_MACOS_BENCHMARK: openWire=\(openWire)B openReqs=\(openReqs) extractWire=\(extractWire)B extractReqs=\(extractReqs) reopenWire=\(reopenWire)B reopenReqs=\(reopenReqs) peakRss=\(peakRss)B cacheBytes=\(cacheStats.totalBytes)B midComp=\(rec1.compSize)B endComp=\(rec2.compSize)B")
+        print("OK: Stage 5.7 30 GiB sparse ZIP64 non-contiguous ~40 MiB (>4 GiB) extraction + SHA-256 + bounded RSS")
+    }
 }
 
 private final class OnceFlag: @unchecked Sendable {
@@ -1438,9 +1726,21 @@ private final class ControlledServerState: @unchecked Sendable {
     private var _etag = "\"strong-v1\""
     private var _bytesSent: Int64 = 0
     private var _requests: [String] = []
+    private var _unmappedLarge = false
 
     init(payload: Data) {
         self.payload = payload
+    }
+
+    func markUnmappedLargeRead() {
+        lock.lock()
+        _unmappedLarge = true
+        lock.unlock()
+    }
+
+    var didTouchUnmappedLarge: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _unmappedLarge
     }
 
     var currentETag: String {

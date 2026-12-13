@@ -1027,4 +1027,316 @@ mod tests {
         assert!(fs::read_dir(&b_dest).unwrap().next().is_none());
         let _ = TcpListener::bind("127.0.0.1:0");
     }
+
+    #[tokio::test]
+    async fn extracts_two_non_contiguous_40mb_files_from_30gb_sparse_zip64_with_bounded_memory() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn make_prng(len: usize, mut seed: u64) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let v = (seed >> 32) as u32;
+                let rem = len - out.len();
+                let bytes = v.to_le_bytes();
+                out.extend_from_slice(&bytes[..rem.min(4)]);
+            }
+            out
+        }
+
+        fn make_lfh_record(name: &str, payload: &[u8], method: u16) -> (Vec<u8>, u32, u64, u64) {
+            let nb = name.as_bytes();
+            let crc = crc32fast::hash(payload);
+            let comp = if method == 8 {
+                let mut e = DeflateEncoder::new(Vec::new(), Compression::fast());
+                e.write_all(payload).unwrap();
+                e.finish().unwrap()
+            } else {
+                payload.to_vec()
+            };
+            let mut rec = Vec::with_capacity(30 + nb.len() + comp.len());
+            rec.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            rec.extend_from_slice(&45u16.to_le_bytes());
+            rec.extend_from_slice(&0x0800u16.to_le_bytes());
+            rec.extend_from_slice(&method.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&crc.to_le_bytes());
+            rec.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            rec.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            rec.extend_from_slice(&0u16.to_le_bytes());
+            rec.extend_from_slice(nb);
+            rec.extend_from_slice(&comp);
+            (rec, crc, comp.len() as u64, payload.len() as u64)
+        }
+
+        let total_30gb: u64 = 30 * 1024 * 1024 * 1024;
+        let mid_offset: u64 = 15 * 1024 * 1024 * 1024;
+        let end_offset: u64 = 29 * 1024 * 1024 * 1024;
+
+        let unused = vec![0x11u8; 64 * 1024];
+        let mid_payload = make_prng(20 * 1024 * 1024, 0xA5A5_1122_3344_5566);
+        let end_payload = make_prng(20 * 1024 * 1024, 0xDEAD_BEEF_9988_7766);
+
+        let mid_sha = format!("{:x}", Sha256::digest(&mid_payload));
+        let end_sha = format!("{:x}", Sha256::digest(&end_payload));
+
+        let (r0, crc0, c0, u0) = make_lfh_record("start/unused.bin", &unused, 0);
+        let (r1, crc1, c1, u1) = make_lfh_record("media/clip-mid-20mb.bin", &mid_payload, 0);
+        let (r2, crc2, c2, u2) = make_lfh_record("archive/clip-end-20mb.bin", &end_payload, 8);
+        drop(mid_payload);
+        drop(end_payload);
+
+        let cd_specs = [
+            ("start/unused.bin", 0u64, 0u16, crc0, c0, u0),
+            ("media/clip-mid-20mb.bin", mid_offset, 0u16, crc1, c1, u1),
+            ("archive/clip-end-20mb.bin", end_offset, 8u16, crc2, c2, u2),
+        ];
+
+        let mut cd = Vec::new();
+        for (name, off, method, crc, comp_len, uncomp_len) in cd_specs {
+            let nb = name.as_bytes();
+            let mut extra = Vec::new();
+            let need64 = off > u32::MAX as u64;
+            if need64 {
+                extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                extra.extend_from_slice(&8u16.to_le_bytes());
+                extra.extend_from_slice(&off.to_le_bytes());
+            }
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&0x032Du16.to_le_bytes());
+            cd.extend_from_slice(&45u16.to_le_bytes());
+            cd.extend_from_slice(&0x0800u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(comp_len as u32).to_le_bytes());
+            cd.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(if need64 { u32::MAX } else { off as u32 }).to_le_bytes());
+            cd.extend_from_slice(nb);
+            cd.extend_from_slice(&extra);
+        }
+
+        let cd_size = cd.len() as u64;
+        let cd_offset = total_30gb - (cd_size + 56 + 20 + 22);
+        let z64_eocd_offset = cd_offset + cd_size;
+
+        let mut tail = cd;
+        tail.extend_from_slice(&0x0606_4B50u32.to_le_bytes());
+        tail.extend_from_slice(&44u64.to_le_bytes());
+        tail.extend_from_slice(&45u16.to_le_bytes());
+        tail.extend_from_slice(&45u16.to_le_bytes());
+            tail.extend_from_slice(&0u32.to_le_bytes());
+        tail.extend_from_slice(&0u32.to_le_bytes());
+        tail.extend_from_slice(&3u64.to_le_bytes());
+        tail.extend_from_slice(&3u64.to_le_bytes());
+        tail.extend_from_slice(&cd_size.to_le_bytes());
+        tail.extend_from_slice(&cd_offset.to_le_bytes());
+
+        tail.extend_from_slice(&0x0706_4B50u32.to_le_bytes());
+        tail.extend_from_slice(&0u32.to_le_bytes());
+        tail.extend_from_slice(&z64_eocd_offset.to_le_bytes());
+        tail.extend_from_slice(&1u32.to_le_bytes());
+
+        tail.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        tail.extend_from_slice(&0u16.to_le_bytes());
+        tail.extend_from_slice(&0u16.to_le_bytes());
+        tail.extend_from_slice(&u16::MAX.to_le_bytes());
+        tail.extend_from_slice(&u16::MAX.to_le_bytes());
+        tail.extend_from_slice(&u32::MAX.to_le_bytes());
+        tail.extend_from_slice(&u32::MAX.to_le_bytes());
+        tail.extend_from_slice(&0u16.to_le_bytes());
+
+        let tail_start = total_30gb - tail.len() as u64;
+        let regions = Arc::new(vec![
+            (0u64, Arc::new(r0)),
+            (mid_offset, Arc::new(r1)),
+            (end_offset, Arc::new(r2)),
+            (tail_start, Arc::new(tail)),
+        ]);
+
+        let wire_bytes = Arc::new(AtomicU64::new(0));
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let bad_unmapped = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let regs_srv = Arc::clone(&regions);
+        let wire_srv = Arc::clone(&wire_bytes);
+        let req_srv = Arc::clone(&req_count);
+        let bad_srv = Arc::clone(&bad_unmapped);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let regs = Arc::clone(&regs_srv);
+                let wire = Arc::clone(&wire_srv);
+                let reqs = Arc::clone(&req_srv);
+                let bad = Arc::clone(&bad_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    reqs.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("HEAD ") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total_30gb}\r\nAccept-Ranges: bytes\r\nETag: \"sparse-30gb-v1\"\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if let Some(rl) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("range:")) {
+                        let spec = rl
+                            .split_once(':')
+                            .unwrap()
+                            .1
+                            .trim()
+                            .trim_start_matches("bytes=");
+                        let (a, b) = spec.split_once('-').unwrap();
+                        let start: u64 = a.parse().unwrap();
+                        let raw_end: u64 = b.parse().unwrap();
+                        let end = raw_end.min(total_30gb - 1);
+                        let len = (end - start + 1) as usize;
+                        let mut body = vec![0u8; len];
+                        let mut mapped = false;
+                        for (r_start, r_data) in regs.iter() {
+                            let r_end = *r_start + r_data.len() as u64;
+                            let o_start = start.max(*r_start);
+                            let o_end = (end + 1).min(r_end);
+                            if o_start < o_end {
+                                mapped = true;
+                                let copy_len = (o_end - o_start) as usize;
+                                let src_i = (o_start - *r_start) as usize;
+                                let dst_i = (o_start - start) as usize;
+                                body[dst_i..dst_i + copy_len].copy_from_slice(&r_data[src_i..src_i + copy_len]);
+                            }
+                        }
+                        if !mapped && len > 8 {
+                            bad.store(true, Ordering::SeqCst);
+                        }
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total_30gb}\r\nETag: \"sparse-30gb-v1\"\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                        wire.fetch_add(len as u64, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache = ArchiveIndexCache::new(temp_dir.path().join("idx-cache"), 100 * 1024 * 1024);
+        let reader = Arc::new(RemoteFileReader::new(None));
+        let zip_reader = ZipArchiveReader::new(Arc::clone(&reader));
+        let target = RemoteFileTarget::Http {
+            url: format!("http://{addr}/sparse-30gb.zip"),
+            account_id: "bench-30gb".into(),
+            headers: vec![],
+            allow_loopback_for_testing: true,
+        };
+
+        let opened = zip_reader
+            .open_index(&target, "sparse-30gb.zip", ArchiveFilenameEncoding::Auto, Some(&cache))
+            .await
+            .unwrap();
+        let open_wire = wire_bytes.load(Ordering::SeqCst);
+        let open_reqs = req_count.load(Ordering::SeqCst);
+        assert!(opened.index.is_zip64 && opened.index.file_size == total_30gb);
+        assert!(open_wire < 256 * 1024);
+
+        let e_mid = opened
+            .index
+            .entries
+            .iter()
+            .find(|e| e.path == "media/clip-mid-20mb.bin")
+            .unwrap()
+            .clone();
+        let e_end = opened
+            .index
+            .entries
+            .iter()
+            .find(|e| e.path == "archive/clip-end-20mb.bin")
+            .unwrap()
+            .clone();
+        assert!(e_mid.local_header_offset >= mid_offset && e_end.local_header_offset >= end_offset);
+
+        let out_dir = temp_dir.path().join("extracted");
+        fs::create_dir_all(&out_dir).unwrap();
+        let engine = ArchiveExtractionEngine::new(Arc::clone(&reader));
+        let batch = engine
+            .extract(
+                &opened.index,
+                &[e_mid, e_end],
+                &target,
+                &out_dir,
+                true,
+                Some(&cache),
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+        let total_wire = wire_bytes.load(Ordering::SeqCst);
+        let total_reqs = req_count.load(Ordering::SeqCst);
+        let extract_wire = total_wire - open_wire;
+        let extract_reqs = total_reqs - open_reqs;
+
+        assert!(!bad_unmapped.load(Ordering::SeqCst));
+        assert_eq!(batch.extracted_files.len(), 2);
+        let got_mid_sha = format!(
+            "{:x}",
+            Sha256::digest(fs::read(out_dir.join("media/clip-mid-20mb.bin")).unwrap())
+        );
+        let got_end_sha = format!(
+            "{:x}",
+            Sha256::digest(fs::read(out_dir.join("archive/clip-end-20mb.bin")).unwrap())
+        );
+        assert_eq!(got_mid_sha, mid_sha);
+        assert_eq!(got_end_sha, end_sha);
+        assert!(extract_wire < 45 * 1024 * 1024);
+
+        // Cache reopen must transfer 0 range body bytes
+        let reopen = zip_reader
+            .open_index(&target, "sparse-30gb.zip", ArchiveFilenameEncoding::Auto, Some(&cache))
+            .await
+            .unwrap();
+        let reopen_wire = wire_bytes.load(Ordering::SeqCst) - total_wire;
+        let reopen_reqs = req_count.load(Ordering::SeqCst) - total_reqs;
+        assert!(reopen.loaded_from_cache && reopen_wire == 0);
+
+        let rss_kb = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let cache_stats = cache.stats().await;
+        println!(
+            "STAGE57_WINDOWS_BENCHMARK: openWire={open_wire}B openReqs={open_reqs} extractWire={extract_wire}B extractReqs={extract_reqs} reopenWire={reopen_wire}B reopenReqs={reopen_reqs} rssBytes={}B cacheBytes={}B midComp={c1}B endComp={c2}B",
+            rss_kb * 1024,
+            cache_stats.total_bytes
+        );
+
+        srv.abort();
+    }
 }

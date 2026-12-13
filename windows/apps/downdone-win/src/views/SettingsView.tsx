@@ -212,7 +212,7 @@ export function SettingsView({
       const freed = await api.archiveCacheClear();
       const updated = await api.archiveCacheStats();
       setArchiveCacheStats(updated);
-      onToast(`${ru ? 'Кеш каталогов архивов очищен' : 'Archive catalog cache cleared'} (${formatBytes(freed)})`);
+      onToast(`${t('archiveCacheCleared')} (${formatBytes(freed)})`);
     } catch (e) {
       onLanError(e);
     } finally {
@@ -433,7 +433,7 @@ export function SettingsView({
           <div className="settings-card-header">
             <h3 id="archive-cache-heading">
               <Archive size={18} aria-hidden="true" />
-              {ru ? 'Кеш каталогов архивов' : 'Archive Catalog Cache'}
+              {t('archiveCatalogCache')}
             </h3>
             <div className="settings-actions">
               <button
@@ -441,14 +441,16 @@ export function SettingsView({
                 disabled={clearingArchiveCache || (archiveCacheStats?.totalBytes ?? 0) === 0}
                 onClick={() => void handleClearArchiveCache()}
               >
-                {ru ? 'Очистить кеш архивов' : 'Clear Archive Cache'}
+                {t('clearArchiveCache')}
               </button>
             </div>
           </div>
           <p className="settings-help">
-            {ru
-              ? `Используется ${formatBytes(archiveCacheStats?.totalBytes ?? 0)} из ${formatBytes(archiveCacheStats?.maxBytes ?? 100 * 1024 * 1024)} (${archiveCacheStats?.itemCount ?? 0} архивов)`
-              : `Using ${formatBytes(archiveCacheStats?.totalBytes ?? 0)} of ${formatBytes(archiveCacheStats?.maxBytes ?? 100 * 1024 * 1024)} (${archiveCacheStats?.itemCount ?? 0} archives)`}
+            {t('archiveCacheUsage', {
+              used: formatBytes(archiveCacheStats?.totalBytes ?? 0),
+              limit: formatBytes(archiveCacheStats?.maxBytes ?? 100 * 1024 * 1024),
+              count: archiveCacheStats?.itemCount ?? 0,
+            })}
           </p>
         </section>
 

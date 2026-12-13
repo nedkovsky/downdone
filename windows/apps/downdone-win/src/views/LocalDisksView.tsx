@@ -324,7 +324,7 @@ export function LocalDisksView({ language }: { language: Language }) {
                 setOpenedArchive(entry);
               }}
             >
-              <Archive size={14} /> {ru ? 'Открыть архив' : 'Open archive'}
+              <Archive size={14} /> {t('openArchive')}
             </button>
           )}
           {!contextMenu.entry.directory && isPreviewableName(contextMenu.entry.name) && (

@@ -153,7 +153,7 @@ export function DownloadsView({
                 <span>{Math.round(pct)}%</span>
                 {j.archiveTotalFiles != null && j.archiveTotalFiles > 0 && (
                   <span>
-                    {(j.archiveExtractedFiles ?? 0)} / {j.archiveTotalFiles} {language === 'ru' ? 'файлов' : 'files'}
+                    {(j.archiveExtractedFiles ?? 0)} / {j.archiveTotalFiles} {t('archiveFilesUnit')}
                     {j.archiveUncompressedTotal != null &&
                       ` (${formatBytes(j.archiveUncompressedWritten ?? 0)} / ${formatBytes(j.archiveUncompressedTotal)})`}
                   </span>
@@ -188,9 +188,9 @@ export function DownloadsView({
               {j.archiveEntryPaths && j.archiveEntryPaths.length > 0 && (
                 <details className="archive-job-files">
                   <summary>
-                    {language === 'ru'
-                      ? `Выбранные файлы (${j.archiveTotalFiles ?? j.archiveEntryPaths.length})`
-                      : `Selected files (${j.archiveTotalFiles ?? j.archiveEntryPaths.length})`}
+                    {t('selectedFilesCount', {
+                      count: j.archiveTotalFiles ?? j.archiveEntryPaths.length,
+                    })}
                   </summary>
                   <ul>
                     {j.archiveEntryPaths.slice(0, 50).map((entryPath, idx) => (
@@ -201,7 +201,9 @@ export function DownloadsView({
                     {(j.archiveTotalFiles ?? j.archiveEntryPaths.length) > 50 && (
                       <li>
                         <small className="muted">
-                          ...{((j.archiveTotalFiles ?? j.archiveEntryPaths.length) - 50)} more
+                          {t('andMoreItems', {
+                            count: (j.archiveTotalFiles ?? j.archiveEntryPaths.length) - 50,
+                          })}
                         </small>
                       </li>
                     )}

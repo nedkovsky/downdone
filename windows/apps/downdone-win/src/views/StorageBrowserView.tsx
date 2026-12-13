@@ -455,7 +455,7 @@ export function StorageBrowserView({
           archivePath: archiveItem.remotePath,
           archiveParentPath: parentPath,
         });
-        onToast(ru ? 'Распаковка добавлена в очередь' : 'Archive extraction enqueued');
+        onToast(t('archiveExtractionEnqueued'));
       } catch (e) {
         setError(errorMessage(e));
       }
@@ -703,7 +703,7 @@ export function StorageBrowserView({
                 setOpenedArchive(target);
               }}
             >
-              <Archive size={14} /> {ru ? 'Открыть архив' : 'Open archive'}
+              <Archive size={14} /> {t('openArchive')}
             </button>
           )}
           {!contextMenu.item.isDirectory && isPreviewableName(contextMenu.item.name) && (
@@ -737,7 +737,7 @@ export function StorageBrowserView({
             }}
           >
             {isZipArchiveName(contextMenu.item.name, contextMenu.item.isDirectory)
-              ? (ru ? 'Скачать архив целиком' : 'Download entire archive')
+              ? t('downloadEntireArchive')
               : t('download')}
           </button>
         </div>

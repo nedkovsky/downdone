@@ -305,7 +305,7 @@ export function ArchiveBrowserView({
           {session && (
             <>
               <select
-                aria-label={ru ? 'Кодировка' : 'Encoding'}
+                aria-label={t('archiveEncoding')}
                 value={encoding}
                 onChange={(e) => {
                   const nextEnc = e.target.value;
@@ -332,17 +332,17 @@ export function ArchiveBrowserView({
             </>
           )}
           <button onClick={onDownloadEntireArchive}>
-            <Download size={14} /> {ru ? 'Скачать архив целиком' : 'Download entire archive'}
+            <Download size={14} /> {t('downloadEntireArchive')}
           </button>
         </div>
       </div>
 
       {loading ? (
         <div className="archive-state-panel">
-          <p>{ru ? `Чтение каталога архива «${archiveName}»…` : `Reading archive catalog "${archiveName}"…`}</p>
+          <p>{t('readingArchiveCatalog', { name: archiveName })}</p>
           {knownSize != null && (
             <small className="muted">
-              {ru ? `Размер: ${formatBytes(knownSize)}` : `Size: ${formatBytes(knownSize)}`}
+              {t('archiveColSize')}: {formatBytes(knownSize)}
             </small>
           )}
           <div className="toolbar">
@@ -362,14 +362,14 @@ export function ArchiveBrowserView({
                 onDownloadEntireArchive();
               }}
             >
-              {ru ? 'Скачать архив целиком' : 'Download entire archive'}
+              {t('downloadEntireArchive')}
             </button>
           </div>
         </div>
       ) : unsupported ? (
         <div className="archive-state-panel" role="alert">
           <Archive size={28} />
-          <h3>{ru ? 'Выборочное чтение архива недоступно' : 'Selective archive reading unavailable'}</h3>
+          <h3>{t('selectiveArchiveUnavailable')}</h3>
           <p>
             {unsupported.size != null
               ? ru
@@ -389,7 +389,7 @@ export function ArchiveBrowserView({
                 onDownloadEntireArchive();
               }}
             >
-              {ru ? 'Скачать целиком' : 'Download entire archive'}
+              {t('downloadEntireArchive')}
             </button>
           </div>
         </div>
@@ -407,7 +407,7 @@ export function ArchiveBrowserView({
                 onDownloadEntireArchive();
               }}
             >
-              {ru ? 'Скачать архив целиком' : 'Download entire archive'}
+              {t('downloadEntireArchive')}
             </button>
           </div>
         </div>
@@ -417,7 +417,7 @@ export function ArchiveBrowserView({
             <div className="archive-search-input-wrap">
               <Search size={14} />
               <input
-                placeholder={ru ? 'Поиск по всему каталогу архива' : 'Search archive catalog'}
+                placeholder={t('searchArchiveCatalog')}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
@@ -435,10 +435,10 @@ export function ArchiveBrowserView({
               disabled={!sortedEntries.length}
               onClick={() => setSelectedIds(sortedEntries.map((e) => e.id))}
             >
-              {ru ? 'Выбрать всё' : 'Select All'}
+              {t('selectAll')}
             </button>
             <button disabled={!selectedIds.length} onClick={() => setSelectedIds([])}>
-              {ru ? 'Снять выделение' : 'Clear'}
+              {t('clearSelection')}
             </button>
             {onPreviewArchiveEntry && (
               <button
@@ -461,7 +461,7 @@ export function ArchiveBrowserView({
                     <th>
                       <input
                         type="checkbox"
-                        aria-label={ru ? 'Выбрать все' : 'Select all'}
+                        aria-label={t('selectAll')}
                         checked={allVisibleSelected}
                         onChange={(e) =>
                           setSelectedIds(
@@ -472,31 +472,31 @@ export function ArchiveBrowserView({
                     </th>
                     <th>
                       <button className="text-button sort-header" onClick={() => handleSortHeader('name')}>
-                        {ru ? 'Имя' : 'Name'}{' '}
+                        {t('archiveColName')}{' '}
                         {sortField === 'name' && (sortAsc ? <ArrowUp size={12} /> : <ArrowDown size={12} />)}
                       </button>
                     </th>
                     <th>
                       <button className="text-button sort-header" onClick={() => handleSortHeader('type')}>
-                        {ru ? 'Тип' : 'Type'}{' '}
+                        {t('archiveColType')}{' '}
                         {sortField === 'type' && (sortAsc ? <ArrowUp size={12} /> : <ArrowDown size={12} />)}
                       </button>
                     </th>
                     <th>
                       <button className="text-button sort-header" onClick={() => handleSortHeader('size')}>
-                        {ru ? 'Размер' : 'Size'}{' '}
+                        {t('archiveColSize')}{' '}
                         {sortField === 'size' && (sortAsc ? <ArrowUp size={12} /> : <ArrowDown size={12} />)}
                       </button>
                     </th>
                     <th>
                       <button className="text-button sort-header" onClick={() => handleSortHeader('compressedSize')}>
-                        {ru ? 'В архиве' : 'In archive'}{' '}
+                        {t('archiveColPacked')}{' '}
                         {sortField === 'compressedSize' && (sortAsc ? <ArrowUp size={12} /> : <ArrowDown size={12} />)}
                       </button>
                     </th>
                     <th>
                       <button className="text-button sort-header" onClick={() => handleSortHeader('modified')}>
-                        {ru ? 'Изменён' : 'Modified'}{' '}
+                        {t('archiveColModified')}{' '}
                         {sortField === 'modified' && (sortAsc ? <ArrowUp size={12} /> : <ArrowDown size={12} />)}
                       </button>
                     </th>
@@ -578,7 +578,7 @@ export function ArchiveBrowserView({
                   ? `Для скачивания ${formatBytes(summary.compressedBytes)} · После распаковки ${formatBytes(summary.uncompressedBytes)}`
                   : `To download ${formatBytes(summary.compressedBytes)} · After extraction ${formatBytes(summary.uncompressedBytes)}`}
                 {session.isZip64 ? ' · ZIP64' : ''}
-                {session.loadedFromCache ? (ru ? ' · Из кеша' : ' · Cached') : ''}
+                {session.loadedFromCache ? ` · ${t('archiveCachedBadge')}` : ''}
               </small>
             </div>
             <div className="archive-footer-actions">
@@ -586,14 +586,14 @@ export function ArchiveBrowserView({
                 disabled={!session.totalFileCount && !sortedEntries.length}
                 onClick={() => onExtractSelection(session.sessionId, [])}
               >
-                {ru ? 'Скачать всё содержимое' : 'Extract all'}
+                {t('extractAll')}
               </button>
               <button
                 className="primary"
                 disabled={!selectedIds.length}
                 onClick={() => onExtractSelection(session.sessionId, selectedIds)}
               >
-                {ru ? 'Скачать выбранное' : 'Extract selected'} ({summary.selectedFileCount})
+                {t('extractSelected')} ({summary.selectedFileCount})
               </button>
             </div>
           </div>
@@ -631,7 +631,7 @@ export function ArchiveBrowserView({
                   onExtractSelection(session.sessionId, [id]);
                 }}
               >
-                {ru ? 'Скачать папку' : 'Extract folder'}
+                {t('extractFolder')}
               </button>
             </>
           ) : (
@@ -659,7 +659,7 @@ export function ArchiveBrowserView({
                   onExtractSelection(session.sessionId, targets);
                 }}
               >
-                {ru ? 'Скачать выбранное' : 'Extract selected'}
+                {t('extractSelected')}
               </button>
             </>
           )}
@@ -671,7 +671,7 @@ export function ArchiveBrowserView({
               onExtractSelection(session.sessionId, []);
             }}
           >
-            {ru ? 'Скачать всё содержимое' : 'Extract all'}
+            {t('extractAll')}
           </button>
           <button
             type="button"
@@ -681,7 +681,7 @@ export function ArchiveBrowserView({
               onDownloadEntireArchive();
             }}
           >
-            {ru ? 'Скачать архив целиком' : 'Download entire archive'}
+            {t('downloadEntireArchive')}
           </button>
         </div>
       )}
