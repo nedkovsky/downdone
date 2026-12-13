@@ -36,6 +36,21 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(windows)]
+fn forward_secondary_launch(app: &tauri::AppHandle, argv: Vec<String>, cwd: String) {
+    show_main_window(app);
+    let Some(target) = state::detect_open_target_from_args_in_dir(
+        argv.iter().skip(1),
+        std::path::Path::new(&cwd),
+    ) else {
+        return;
+    };
+    if let Some(inbox) = app.try_state::<Arc<state::OpenTargetInbox>>() {
+        inbox.push(target);
+        let _ = app.emit("app:open-target", ());
+    }
+}
+
 const TRAY_ICON_SIZE: u32 = 64;
 const TRAY_ICON_ALPHA: &[u8] = include_bytes!("../icons/tray-alpha-64.bin");
 
@@ -212,12 +227,25 @@ fn shutdown_app_for_termination(state: &Arc<state::AppState>) {
 }
 
 pub fn run() {
-    let app = tauri::Builder::default()
+    let open_targets = Arc::new(state::OpenTargetInbox::with_startup_args(
+        std::env::args().skip(1),
+    ));
+    let builder = tauri::Builder::default().manage(Arc::clone(&open_targets));
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(
+        |app, argv, cwd| forward_secondary_launch(app, argv, cwd),
+    ));
+    let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         .setup(|app| {
-            let state = Arc::new(state::AppState::new()?);
+            let open_targets = app
+                .state::<Arc<state::OpenTargetInbox>>()
+                .inner()
+                .clone();
+            let state = Arc::new(state::AppState::new_with_open_targets(open_targets)?);
             let deps_for_aria2 = state.dependencies.clone();
             downdone_core::downloads::set_default_aria2_resolver(Arc::new(move || {
                 deps_for_aria2.sync_candidate_path("aria2")
@@ -453,8 +481,10 @@ pub fn run() {
             commands::rename_account,
             commands::delete_account,
             commands::list_directory,
+            commands::upload_authorization_state,
             commands::list_downloads,
             commands::enqueue_rclone_downloads,
+            commands::enqueue_uploads,
             commands::pause_download,
             commands::resume_download,
             commands::pause_all_downloads,
@@ -556,6 +586,7 @@ mod tests {
             error_message: None,
             backoff_remaining_seconds: None,
             needs_reconnect: false,
+            upload_authorization: "available".into(),
         };
         let job = DownloadJobDto {
             id: "job".into(),
@@ -564,6 +595,9 @@ mod tests {
             account_id: "account".into(),
             account_display_name: "Drive".into(),
             engine_kind: "rclone".into(),
+            direction: "download".into(),
+            is_upload: false,
+            upload_needs_reconnect: false,
             is_directory: false,
             destination_path: "/tmp/file".into(),
             status: "queued".into(),

@@ -20,6 +20,8 @@ pub enum RcloneError {
     NoYandexRemotes,
     #[error("cancelled")]
     Cancelled,
+    #[error("upload permission denied")]
+    UploadPermissionDenied,
     #[error("destination exists: {}", .0.display())]
     DestinationExists(PathBuf),
     #[error("missing parent directory: {}", .0.display())]

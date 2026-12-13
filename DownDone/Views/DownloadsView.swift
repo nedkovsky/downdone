@@ -269,12 +269,12 @@ private struct ActiveDownloadCard: View {
                         .font(.headline)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(job.destinationDirectory.path)
+                    Text(job.displayDestination)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(job.destinationDirectory.path)
+                        .help(job.displayDestination)
                 }
 
                 Spacer(minLength: 12)
@@ -295,7 +295,7 @@ private struct ActiveDownloadCard: View {
                         : (job.activeStageTitle == nil
                             ? (job.status == .preparing ? .orange : .blue)
                             : .blue),
-                    text: job.activeStageTitle ?? job.status.title
+                    text: job.activeStageTitle ?? job.activityTitle
                 )
 
                 if isSeeding {
@@ -412,7 +412,7 @@ private struct PausedDownloadCard: View {
                         .font(.headline)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(job.destinationDirectory.path)
+                    Text(job.displayDestination)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -562,7 +562,7 @@ private struct QueuedDownloadRow: View {
     }
 
     private var subtitle: String {
-        var parts = [L10n.t("Waiting to start")]
+        var parts = [job.isUpload ? L10n.t("Waiting to upload") : L10n.t("Waiting to start")]
         if let size = DownloadFormatter.bytes(job.expectedSize) {
             parts.append(size)
         }
@@ -573,6 +573,7 @@ private struct QueuedDownloadRow: View {
 // MARK: - Attention / completed
 
 private struct AttentionDownloadCard: View {
+    @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var accountManager: AccountManager
     @EnvironmentObject private var downloads: DownloadManager
     let job: DownloadJob
@@ -615,16 +616,27 @@ private struct AttentionDownloadCard: View {
                         .font(.body.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(job.status == .failed ? L10n.t("Download failed") : L10n.t("Download cancelled"))
+                    Text(
+                        job.status == .failed
+                            ? (job.isUpload ? L10n.t("Upload failed") : L10n.t("Download failed"))
+                            : (job.isUpload ? L10n.t("Upload cancelled") : L10n.t("Download cancelled"))
+                    )
                         .font(.caption)
                         .foregroundStyle(job.status == .failed ? Color.red : Color.secondary)
                 }
 
                 Spacer(minLength: 12)
 
-                if job.engineID != .lanShare, job.destinationExists {
+                if !job.isUpload, job.engineID != .lanShare, job.destinationExists {
                     Button(L10n.t("Show in Finder")) {
                         NSWorkspace.shared.activateFileViewerSelecting([job.destinationURL])
+                    }
+                    .controlSize(.small)
+                }
+
+                if job.uploadNeedsReconnect {
+                    Button(L10n.t("Reconnect")) {
+                        appModel.navigate(to: .settings)
                     }
                     .controlSize(.small)
                 }
@@ -670,7 +682,7 @@ private struct AttentionDownloadCard: View {
                 PreflightBackoffNotice(state: activeBackoff, compact: true, referenceDate: now)
             }
 
-            Text(job.destinationURL.path)
+            Text(job.displayDestination)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
@@ -710,8 +722,8 @@ private struct HistoryDownloadCard: View {
                         Circle()
                             .fill(color(for: job.status))
                             .frame(width: 8, height: 8)
-                            .help(job.status.title)
-                            .accessibilityLabel(job.status.title)
+                            .help(job.displayStatusTitle)
+                            .accessibilityLabel(job.displayStatusTitle)
                     }
 
                     Text(subtitle)
@@ -725,7 +737,7 @@ private struct HistoryDownloadCard: View {
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(job.destinationURL.path)
+                        .help(job.displayDestination)
                 }
             }
 
@@ -739,7 +751,7 @@ private struct HistoryDownloadCard: View {
             }
 
             HStack(spacing: 8) {
-                if job.engineID != .lanShare || job.status == .completed {
+                if !job.isUpload, (job.engineID != .lanShare || job.status == .completed) {
                     Button {
                         openInFinder(job.destinationURL, isDirectory: job.isDirectory)
                     } label: {
@@ -748,6 +760,13 @@ private struct HistoryDownloadCard: View {
                     .controlSize(.small)
                     .disabled(!job.destinationExists)
                     .help(job.destinationExists ? L10n.t("Show in Finder") : L10n.t("File no longer exists at this path"))
+                }
+
+                if job.uploadNeedsReconnect {
+                    Button(L10n.t("Reconnect")) {
+                        appModel.navigate(to: .settings)
+                    }
+                    .controlSize(.small)
                 }
 
                 if downloads.canRedownload(job) {
@@ -771,7 +790,7 @@ private struct HistoryDownloadCard: View {
                         Label(L10n.t("Retry"), systemImage: "arrow.clockwise")
                     }
                     .controlSize(.small)
-                    .help(L10n.t("Retry download"))
+                    .help(job.isUpload ? L10n.t("Retry upload") : L10n.t("Retry download"))
                 }
 
                 Spacer(minLength: 0)
@@ -808,6 +827,7 @@ private struct HistoryDownloadCard: View {
     }
 
     private var displayPath: String {
+        if job.isUpload { return job.displayDestination }
         let path = job.destinationURL.path
         let home = NSHomeDirectory()
         if path.hasPrefix(home + "/") {
@@ -861,12 +881,16 @@ struct DownloadBottomBar: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
-                            if job.status == .queued {
-                                Text(L10n.t("Queued"))
+                            if job.status == .completed && job.isUpload {
+                                Text(L10n.t("Uploaded"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if job.status == .queued {
+                                Text(job.displayStatusTitle)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else if job.status == .paused {
-                                Text(L10n.t("Paused"))
+                                Text(job.displayStatusTitle)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else if job.stage == .seeding {
@@ -882,7 +906,7 @@ struct DownloadBottomBar: View {
                         }
 
                         if job.status == .queued {
-                            Text(L10n.t("Waiting to start"))
+                            Text(job.isUpload ? L10n.t("Waiting to upload") : L10n.t("Waiting to start"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else if job.status == .paused {

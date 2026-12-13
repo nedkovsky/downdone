@@ -1,8 +1,10 @@
 use super::engine::*;
 use crate::{
     cloud::coordinator::Clock,
+    downloads::upload::{UPLOAD_PERMISSION_DENIED_MARKER, UPLOAD_PERMISSION_DENIED_MESSAGE},
     models::download_job::{
-        DownloadEngineKind as Kind, DownloadJob, DownloadStatus as Status, PersistedDownloadJob,
+        DownloadEngineKind as Kind, DownloadJob, DownloadStatus as Status, JobDirection,
+        PersistedDownloadJob,
     },
     platform::SleepProtecting,
     stores::{DownloadHistoryStore, StoreError},
@@ -100,6 +102,13 @@ fn terminal(s: Status) -> bool {
         Status::Completed | Status::Failed | Status::Cancelled | Status::Interrupted
     )
 }
+fn cancelled_before_start_message(job: &DownloadJob) -> &'static str {
+    if job.persisted.direction == JobDirection::Upload {
+        "Upload cancelled before starting."
+    } else {
+        "Download cancelled before starting."
+    }
+}
 fn clear_live(j: &mut DownloadJob) {
     j.speed = None;
     j.eta = None;
@@ -116,13 +125,20 @@ fn prepare_job_for_requeue(j: &mut DownloadJob) {
     j.persisted.status = Status::Queued;
     j.persisted.completed_at = None;
     j.persisted.error_message = None;
+    j.persisted.metadata.remove("uploadNeedsReconnect");
+    if j.persisted.direction == JobDirection::Upload {
+        j.persisted.bytes_downloaded = 0;
+    }
     clear_live(j);
     if j.persisted.engine_id == Kind::Torrent {
         j.persisted
             .metadata
             .insert("torrentResume".into(), "true".into());
     }
-    if j.persisted.engine_id == Kind::Rclone && j.persisted.is_directory {
+    if j.persisted.engine_id == Kind::Rclone
+        && j.persisted.is_directory
+        && j.persisted.direction != JobDirection::Upload
+    {
         j.persisted
             .metadata
             .insert("rcloneResume".into(), "true".into());
@@ -139,6 +155,8 @@ fn matches_request(j: &DownloadJob, r: &DownloadRequest) -> bool {
     p.local_path == r.local_path
         && p.source_path == r.source_path
         && p.engine_id == r.engine_id
+        && p.direction == r.direction
+        && p.destination_remote_path == r.destination_remote_path
         && p.provider_id == r.provider_id
         && p.account_id == r.account_id
         && p.remote_name == r.remote_name
@@ -159,11 +177,28 @@ async fn wait_done(wait: Option<watch::Receiver<bool>>) {
     }
 }
 
+fn same_transfer_identity(a: &DownloadJob, b: &DownloadJob) -> bool {
+    if a.persisted.direction != b.persisted.direction {
+        return false;
+    }
+    if a.persisted.local_path != b.persisted.local_path {
+        return false;
+    }
+    if a.persisted.direction != JobDirection::Upload {
+        return true;
+    }
+    a.persisted.account_id == b.persisted.account_id
+        && a.persisted.remote_name == b.persisted.remote_name
+        && a.persisted.destination_remote_path == b.persisted.destination_remote_path
+}
 fn is_resumable_at_launch(
     job: &DownloadJob,
     engines: &HashMap<Kind, Arc<dyn DownloadEngine>>,
 ) -> bool {
     let p = &job.persisted;
+    if p.direction == JobDirection::Upload {
+        return false;
+    }
     if p.metadata
         .get("browserDownload")
         .is_some_and(|v| v == "true")
@@ -597,6 +632,11 @@ impl DownloadManager {
                     j.persisted.status,
                     Status::Queued | Status::Preparing | Status::Downloading
                 ) && j.persisted.engine_id == job.persisted.engine_id
+                    && j.persisted.direction == job.persisted.direction
+                    && j.persisted.destination_remote_path
+                        == job.persisted.destination_remote_path
+                    && j.persisted.account_id == job.persisted.account_id
+                    && j.persisted.remote_name == job.persisted.remote_name
                     && j.persisted.source_path == job.persisted.source_path
                     && j.persisted.local_path == job.persisted.local_path
             }) {
@@ -605,6 +645,11 @@ impl DownloadManager {
             if let Some(i) = s.jobs.iter().position(|j| {
                 j.persisted.status == Status::Paused
                     && j.persisted.engine_id == job.persisted.engine_id
+                    && j.persisted.direction == job.persisted.direction
+                    && j.persisted.destination_remote_path
+                        == job.persisted.destination_remote_path
+                    && j.persisted.account_id == job.persisted.account_id
+                    && j.persisted.remote_name == job.persisted.remote_name
                     && j.persisted.source_path == job.persisted.source_path
                     && j.persisted.local_path == job.persisted.local_path
             }) {
@@ -622,8 +667,11 @@ impl DownloadManager {
                 job.persisted.started_at = None;
                 job.persisted.completed_at = None;
                 job.persisted.error_message = None;
-                job.persisted.schema_version = 4;
-                if job.persisted.total_bytes.is_none() && !job.persisted.is_directory {
+                job.persisted.schema_version = 5;
+                if job.persisted.total_bytes.is_none()
+                    && (!job.persisted.is_directory
+                        || job.persisted.direction == JobDirection::Upload)
+                {
                     job.persisted.total_bytes = job.persisted.expected_size;
                 }
                 clear_live(&mut job);
@@ -891,6 +939,8 @@ impl DownloadManager {
                 public_key: r.public_key,
                 provider_id: r.provider_id,
                 engine_id: r.engine_id,
+                direction: r.direction,
+                destination_remote_path: r.destination_remote_path,
                 is_directory: r.is_directory,
                 resource_type: r.resource_type,
                 source_path: r.source_path,
@@ -904,7 +954,7 @@ impl DownloadManager {
                 started_at: None,
                 completed_at: None,
                 bytes_downloaded: 0,
-                total_bytes: if r.is_directory {
+                total_bytes: if r.is_directory && r.direction != JobDirection::Upload {
                     None
                 } else {
                     r.expected_size
@@ -916,7 +966,7 @@ impl DownloadManager {
                 torrent_metadata_path: None,
                 provider_label: None,
                 media_thumbnail_url: None,
-                schema_version: 4,
+                schema_version: 5,
             };
             let mut j = DownloadJob::from(p);
             j.transient_source_url = r.transient_source_url;
@@ -1179,8 +1229,17 @@ impl DownloadManager {
                     Status::Cancelled
                 }
                 DownloadExecutionOutcome::Failed(ref e) => {
-                    j.persisted.error_message = Some(e.clone());
-                    failed_err = Some(e.clone());
+                    if e == UPLOAD_PERMISSION_DENIED_MARKER {
+                        j.persisted
+                            .metadata
+                            .insert("uploadNeedsReconnect".into(), "true".into());
+                        j.persisted.error_message =
+                            Some(UPLOAD_PERMISSION_DENIED_MESSAGE.into());
+                        failed_err = Some(UPLOAD_PERMISSION_DENIED_MESSAGE.into());
+                    } else {
+                        j.persisted.error_message = Some(e.clone());
+                        failed_err = Some(e.clone());
+                    }
                     Status::Failed
                 }
             };
@@ -1241,10 +1300,14 @@ impl DownloadManager {
             s.network_retry_attempts.insert(id, attempts + 1);
             let job = &mut s.jobs[i];
             prepare_job_for_requeue(job);
-            if job.persisted.engine_id != Kind::P2pShare {
+            if job.persisted.engine_id != Kind::P2pShare
+                && job.persisted.direction != JobDirection::Upload
+            {
                 job.persisted.allow_overwrite = true;
             }
-            s.resumed.insert(id);
+            if job.persisted.direction != JobDirection::Upload {
+                s.resumed.insert(id);
+            }
             retried.push(id);
         }
         if !retried.is_empty() {
@@ -1259,7 +1322,7 @@ impl DownloadManager {
 
     pub fn can_pause(&self, j: &DownloadJob) -> bool {
         let p = &j.persisted;
-        if !active(p.status) {
+        if !active(p.status) || p.direction == JobDirection::Upload {
             return false;
         }
         let engine_supports = self
@@ -1371,7 +1434,7 @@ impl DownloadManager {
                 j.persisted.status = Status::Cancelled;
                 j.persisted.completed_at = Some(self.inner.clock.now());
                 if status == Status::Queued {
-                    j.persisted.error_message = Some("Download cancelled before starting.".into());
+                    j.persisted.error_message = Some(cancelled_before_start_message(j).into());
                 }
                 clear_live(j);
                 self.update(&mut s, true);
@@ -1407,7 +1470,7 @@ impl DownloadManager {
                     job.persisted.status = Status::Cancelled;
                     job.persisted.completed_at = Some(now);
                     job.persisted.error_message =
-                        Some("Download cancelled before starting.".into());
+                        Some(cancelled_before_start_message(job).into());
                     clear_live(job);
                 } else if active(job.persisted.status) && !running_ids.contains(&job.persisted.id) {
                     job.persisted.status = Status::Cancelled;
@@ -1459,10 +1522,14 @@ impl DownloadManager {
         s.network_retry_attempts.remove(&id);
         let job = &mut s.jobs[i];
         prepare_job_for_requeue(job);
-        if job.persisted.engine_id != Kind::P2pShare {
+        if job.persisted.engine_id != Kind::P2pShare
+            && job.persisted.direction != JobDirection::Upload
+        {
             job.persisted.allow_overwrite = true;
         }
-        s.resumed.insert(id);
+        if job.persisted.direction != JobDirection::Upload {
+            s.resumed.insert(id);
+        }
         self.update(&mut s, true);
         drop(s);
         self.start_next_if_needed();
@@ -1471,6 +1538,7 @@ impl DownloadManager {
     pub fn can_redownload(&self, j: &DownloadJob) -> bool {
         let p = &j.persisted;
         p.status == Status::Completed
+            && !j.is_upload()
             && !matches!(p.engine_id, Kind::P2pShare | Kind::LanShare)
             && (p.engine_id != Kind::Torrent
                 || self
@@ -1518,14 +1586,14 @@ impl DownloadManager {
             else {
                 return;
             };
-            let path = j.persisted.local_path.clone();
-            let added = j.persisted.added_at;
+            let target = j.clone();
             let prune = matches!(j.persisted.status, Status::Failed | Status::Cancelled);
+            let added = j.persisted.added_at;
             let pred = |j: &DownloadJob| {
                 j.persisted.id == id
                     || (prune
                         && matches!(j.persisted.status, Status::Failed | Status::Cancelled)
-                        && j.persisted.local_path == path
+                        && same_transfer_identity(&target, j)
                         && j.persisted.added_at <= added)
             };
             let removed: Vec<DownloadJob> = s.jobs.iter().filter(|j| pred(j)).cloned().collect();

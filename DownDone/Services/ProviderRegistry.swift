@@ -60,7 +60,7 @@ final class ProviderRegistry {
             displayName: "iCloud Drive",
             systemImage: "icloud",
             kind: .cloudStorage,
-            capabilities: [.accountConnection, .browseFiles, .singleFileDownload, .folderDownload, .metadata]
+            capabilities: [.accountConnection, .browseFiles, .singleFileDownload, .folderDownload, .upload, .metadata]
         )
     }
 

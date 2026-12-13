@@ -27,7 +27,7 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
   <link rel="stylesheet" href="/assets/site-theme.css">
-  <link rel="stylesheet" href="/assets/landing.css">
+  <link rel="stylesheet" href="/assets/landing.css?v=device-sharing-spacing">
   <script src="/assets/site-theme.js"></script>
 </head>
 <body>
@@ -45,8 +45,14 @@
       </section>
       <section class="card download-card" aria-labelledby="download-title">
         <h2 id="download-title" data-l10n="getApp">Get DownDone</h2>
-        <a class="button button-primary" href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-arm64.dmg"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg><span data-l10n="downloadMac">Download for macOS</span></a>
-        <p class="download-note">macOS 15+ · Apple Silicon · DMG</p>
+        <details class="download-picker" id="mac-download">
+          <summary class="button button-primary"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg><span data-l10n="downloadMac">Download for macOS</span></summary>
+          <div class="download-options">
+            <a href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-arm64.dmg"><strong>Apple Silicon</strong><small>M1+ · arm64 · DMG</small></a>
+            <a href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-x86_64.dmg"><strong>Intel</strong><small>x86_64 · DMG</small></a>
+          </div>
+        </details>
+        <p class="download-note">macOS 15+ · Apple Silicon / Intel · DMG</p>
         <a class="button button-primary" href="https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-Windows-x64-setup.exe"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#download"></use></svg><span data-l10n="downloadWindows">Download for Windows</span></a>
         <p class="download-note">Windows 10+ · x64 · EXE</p>
         <p class="windows-note" data-l10n="componentsNote">Lightweight installers — download engines install on demand in <strong>Settings → Components</strong>.</p>
@@ -98,6 +104,50 @@
 <article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#devices"></use></svg><h3 data-l10n="featureLocalTitle">Share files and notes on your local network</h3><p data-l10n="featureLocalText">Transfer files and <a href="#quick-notes">shared Quick Notes</a> between Macs, Windows PCs, and phones over Wi-Fi with a QR code, or <a href="#ftp">receive uploads over FTP</a> from cameras and other devices.</p></article>
 <article class="card feature"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#share"></use></svg><h3 data-l10n="featureInternetTitle">Share with any device that has a compatible browser</h3><p data-l10n="featureInternetText">Send a one-time link so the recipient can download on a computer, phone, or tablet without installing DownDone. Keep the sending app open during the transfer.</p></article>
 </div></section>
+    <section class="card device-sharing" id="device-sharing" aria-labelledby="devices-title">
+      <div class="device-sharing-header">
+        <div>
+          <h2 id="devices-title" data-l10n="transferHeading">Share across your devices.</h2>
+          <p data-l10n="transferIntro">Mac and Windows connect directly. On iPhone and Android, open your browser.</p>
+        </div>
+        <span class="device-sharing-badge"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#share"></use></svg><span data-l10n="transferDirect">No cloud uploads</span></span>
+      </div>
+      <div class="device-orbit">
+        <svg class="device-connections" viewBox="0 0 720 440" preserveAspectRatio="none" aria-hidden="true">
+          <circle class="device-orbit-ring" cx="360" cy="220" r="160"/>
+          <path class="device-local-line" d="M360 220 145 110M360 220 575 110M360 220 145 330M360 220 575 330"/>
+          <path class="device-internet-line" d="M198 76C250 5 470 5 522 76"/>
+        </svg>
+        <div class="device-internet-label"><span data-l10n="transferInternet">Over the internet</span><span aria-hidden="true">·</span><span>macOS ↔ Windows</span></div>
+        <div class="device-node device-mac">
+          <svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg?v=device-sharing#laptop"></use></svg>
+          <div><h3>macOS</h3><p data-l10n="transferDesktop">DownDone app</p></div>
+        </div>
+        <div class="device-node device-windows">
+          <svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#auto"></use></svg>
+          <div><h3>Windows</h3><p data-l10n="transferDesktop">DownDone app</p></div>
+        </div>
+        <div class="device-hub">
+          <svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg?v=device-sharing#wifi"></use></svg>
+          <h3 data-l10n="transferLocal">Same Wi-Fi</h3>
+          <span class="device-offline" data-l10n="transferOffline">No internet needed</span>
+          <p data-l10n="transferLocalRoute">Computer ↔ computer or phone</p>
+        </div>
+        <div class="device-node device-iphone">
+          <svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg?v=device-sharing#phone"></use></svg>
+          <div><h3>iPhone</h3><p data-l10n="transferBrowser">Web browser</p><span data-l10n="transferScan">Connect by QR code</span></div>
+        </div>
+        <div class="device-node device-android">
+          <svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg?v=device-sharing#phone"></use></svg>
+          <div><h3>Android</h3><p data-l10n="transferBrowser">Web browser</p><span data-l10n="transferScan">Connect by QR code</span></div>
+        </div>
+        <p class="device-phone-limit" data-l10n="transferPhoneLimit">Phone-to-phone transfers are not supported.</p>
+      </div>
+      <div class="device-sharing-footer">
+        <div class="device-internet-summary"><svg class="icon" aria-hidden="true"><use href="/assets/site-icons.svg#link"></use></svg><div><h3 data-l10n="transferInternetRoute">Computer → computer or phone</h3><p data-l10n="transferInternetHint">Over the internet: send a one-time link. Keep the sending app open.</p></div></div>
+        <a href="#phone-transfer" data-l10n="phoneHeading">How do I exchange files with an iPhone or Android phone?</a>
+      </div>
+    </section>
     <section class="card clouds" aria-labelledby="clouds-title"><h2 id="clouds-title" data-l10n="cloudsHeading">Your cloud storage. One window.</h2><div class="provider-list"><span><img src="/assets/provider-google-drive.png" width="24" height="24" alt="">Google Drive™</span><span><img src="/assets/provider-dropbox.png" width="24" height="24" alt="">Dropbox</span><span><img src="/assets/provider-cloud.svg" width="24" height="24" alt="">OneDrive</span><span><img src="/assets/provider-yandex-disk.png" width="24" height="24" alt="">Yandex Disk</span></div><p data-l10n="cloudsNote">Google Drive requires your own OAuth client. Connect Dropbox and OneDrive through your browser, and Yandex Disk with an OAuth token. The Yandex Disk integration uses Yandex technology.</p></section>
 
     <section class="faq" aria-label="File sharing and security" data-l10n-aria-label="faqAria">
@@ -162,7 +212,9 @@
       </label>
     </footer>
   </main>
-  <script src="/assets/site-language.js" defer></script>
+  <script src="/assets/site-language.js?v=device-sharing" defer></script>
   <script src="/assets/site-share.js" defer></script>
+  <script src="/assets/site-download.js" defer></script>
+  <script src="/assets/site-navigation.js" defer></script>
 </body>
 </html>

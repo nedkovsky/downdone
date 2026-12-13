@@ -63,7 +63,7 @@
     let translation;
     if (locale !== 'en') {
       try {
-        catalog ??= fetch('/assets/site-locales.json').then(response => {
+        catalog ??= fetch('/assets/site-locales.json?v=device-sharing').then(response => {
           if (!response.ok) throw new Error('Language catalog unavailable');
           return response.json();
         });

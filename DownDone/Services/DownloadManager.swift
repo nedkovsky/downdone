@@ -426,10 +426,9 @@ final class DownloadManager: ObservableObject {
         let enumerated = Array(jobs.enumerated())
         return enumerated.compactMap { index, job in
             guard job.status == .failed || job.status == .cancelled else { return nil }
-            let targetPath = job.destinationURL.standardizedFileURL.path
             let isSuperseded = enumerated.contains { otherIndex, other in
                 guard other.id != job.id else { return false }
-                guard other.destinationURL.standardizedFileURL.path == targetPath else { return false }
+                guard Self.sameTransferIdentity(job, other) else { return false }
                 if other.addedAt != job.addedAt {
                     return other.addedAt > job.addedAt
                 }
@@ -437,6 +436,20 @@ final class DownloadManager: ObservableObject {
             }
             return isSuperseded ? nil : job
         }
+    }
+
+    /// A download's identity is its local destination. An upload additionally
+    /// includes direction, account, and remote destination, so uploading the
+    /// same local folder to two clouds/folders keeps two distinct cards and
+    /// never hides or removes the other's failure.
+    private static func sameTransferIdentity(_ lhs: DownloadJob, _ rhs: DownloadJob) -> Bool {
+        guard lhs.isUpload == rhs.isUpload else { return false }
+        guard lhs.destinationURL.standardizedFileURL.path
+            == rhs.destinationURL.standardizedFileURL.path else { return false }
+        guard lhs.isUpload else { return true }
+        return lhs.accountID == rhs.accountID
+            && lhs.remoteName == rhs.remoteName
+            && lhs.destinationRemotePath == rhs.destinationRemotePath
     }
 
     var currentJob: DownloadJob? {
@@ -532,6 +545,7 @@ final class DownloadManager: ObservableObject {
     /// без потери прогресса на текущем этапе.
     func canPause(_ job: DownloadJob) -> Bool {
         guard job.status.isActive,
+              !job.isUpload,
               engines[job.engineID] is any PausableDownloadEngine else {
             return false
         }
@@ -649,6 +663,7 @@ final class DownloadManager: ObservableObject {
             if job.engineID == .torrent {
                 job.metadata["torrentResume"] = "true"
             }
+            job.metadata.removeValue(forKey: "uploadNeedsReconnect")
         }
     }
 
@@ -673,7 +688,7 @@ final class DownloadManager: ObservableObject {
             updateJob(jobID) { job in
                 job.status = .cancelled
                 job.completedAt = Date()
-                job.errorMessage = L10n.t("Download cancelled before starting.")
+                job.errorMessage = cancelledBeforeStartMessage(for: jobID)
             }
             persistHistory(force: true)
             startNextIfNeeded()
@@ -691,7 +706,7 @@ final class DownloadManager: ObservableObject {
             }
 
             if let current = jobs.first(where: { $0.id == jobID }), current.status.isActive {
-                finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
+                finishJob(jobID, status: .cancelled, errorMessage: cancelledMessage(for: jobID))
             }
 
         case .paused:
@@ -702,7 +717,7 @@ final class DownloadManager: ObservableObject {
             updateJob(jobID) { job in
                 job.status = .cancelled
                 job.completedAt = Date()
-                job.errorMessage = L10n.t("Download cancelled.")
+                job.errorMessage = cancelledMessage(for: jobID)
                 job.stage = nil
                 job.speed = nil
                 job.eta = nil
@@ -726,6 +741,8 @@ final class DownloadManager: ObservableObject {
         guard existing.destinationURL.standardizedFileURL.path == request.destinationURL.standardizedFileURL.path,
               existing.sourcePath == request.sourcePath,
               existing.engineID == request.engineID,
+              existing.direction == request.direction,
+              existing.destinationRemotePath == request.destinationRemotePath,
               existing.providerID == request.providerID,
               existing.accountID == request.accountID,
               existing.remoteName == request.remoteName,
@@ -765,7 +782,10 @@ final class DownloadManager: ObservableObject {
     /// Возвращает true, если завершённое задание можно скачать повторно.
     /// Одноразовые P2P-ссылки сгорают после завершения передачи.
     func canRedownload(_ job: DownloadJob) -> Bool {
-        guard job.status == .completed, job.engineID != .p2pShare, job.engineID != .lanShare else {
+        guard job.status == .completed,
+              !job.isUpload,
+              job.engineID != .p2pShare,
+              job.engineID != .lanShare else {
             return false
         }
         if job.engineID == .torrent {
@@ -870,12 +890,13 @@ final class DownloadManager: ObservableObject {
             current.seedRatio = nil
             current.torrentPrivacy = nil
             current.p2pRoute = nil
-            if current.engineID != .p2pShare {
+            if current.engineID != .p2pShare && !current.isUpload {
                 current.allowOverwrite = true
             }
             if current.engineID == .torrent {
                 current.metadata["torrentResume"] = "true"
             }
+            current.metadata.removeValue(forKey: "uploadNeedsReconnect")
         }
         persistHistory(force: true)
         startNextIfNeeded()
@@ -911,10 +932,9 @@ final class DownloadManager: ObservableObject {
         // более старые перекрытые .failed/.cancelled записи с тем же путём,
         // чтобы они не «воскресали» после удаления.
         if target.status == .failed || target.status == .cancelled {
-            let targetPath = target.destinationURL.standardizedFileURL.path
             for (otherIndex, other) in jobs.enumerated() where other.id != target.id {
                 guard other.status == .failed || other.status == .cancelled else { continue }
-                guard other.destinationURL.standardizedFileURL.path == targetPath else { continue }
+                guard Self.sameTransferIdentity(target, other) else { continue }
                 let isOlder = (other.addedAt != target.addedAt) ? (other.addedAt < target.addedAt) : (otherIndex < index)
                 if isOlder {
                     idsToRemove.insert(other.id)
@@ -1178,7 +1198,7 @@ final class DownloadManager: ObservableObject {
 
         if Task.isCancelled || cancellationRequested.contains(jobID) {
             if isShuttingDown { return }
-            finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
+            finishJob(jobID, status: .cancelled, errorMessage: cancelledMessage(for: jobID))
             return
         }
 
@@ -1202,7 +1222,7 @@ final class DownloadManager: ObservableObject {
         } catch TorrentEngineError.pausedByUser {
             if isShuttingDown { return }
             if cancellationRequested.contains(jobID) || Task.isCancelled {
-                finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
+                finishJob(jobID, status: .cancelled, errorMessage: cancelledMessage(for: jobID))
             } else {
                 finishJob(jobID, status: .paused)
             }
@@ -1210,7 +1230,7 @@ final class DownloadManager: ObservableObject {
             if isShuttingDown { return }
             if cancellationRequested.contains(jobID) || Task.isCancelled {
                 await engine.cancelQueued(job: job)
-                finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
+                finishJob(jobID, status: .cancelled, errorMessage: cancelledMessage(for: jobID))
             } else {
                 finishJob(jobID, status: .paused)
             }
@@ -1218,7 +1238,7 @@ final class DownloadManager: ObservableObject {
             if isShuttingDown { return }
             if cancellationRequested.contains(jobID) || Task.isCancelled {
                 await engine.cancelQueued(job: job)
-                finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
+                finishJob(jobID, status: .cancelled, errorMessage: cancelledMessage(for: jobID))
             } else {
                 finishJob(jobID, status: .paused)
             }
@@ -1227,15 +1247,47 @@ final class DownloadManager: ObservableObject {
             if job.engineID == .p2pShare {
                 await engine.cancelQueued(job: job)
             }
-            finishJob(jobID, status: .cancelled, errorMessage: L10n.t("Download cancelled."))
+            finishJob(jobID, status: .cancelled, errorMessage: cancelledMessage(for: jobID))
         } catch {
             if isShuttingDown { return }
             let wasCancelledByUser = cancellationRequested.contains(jobID)
-            finishJob(jobID, status: .failed, errorMessage: error.localizedDescription)
+            let message = error.localizedDescription
+            if job.isUpload,
+               let engineError = error as? DownloadEngineError,
+               case .uploadPermissionDenied = engineError {
+                updateJob(jobID) { current in
+                    current.metadata["uploadNeedsReconnect"] = "true"
+                }
+            }
+            finishJob(jobID, status: .failed, errorMessage: message)
             if !wasCancelledByUser {
                 scheduleNetworkRetryIfEligible(jobID: jobID, error: error, startedAt: job.startedAt)
             }
         }
+    }
+
+    private func cancelledMessage(for jobID: UUID) -> String {
+        isUploadJob(jobID) ? L10n.t("Upload cancelled.") : L10n.t("Download cancelled.")
+    }
+
+    private func cancelledBeforeStartMessage(for jobID: UUID) -> String {
+        isUploadJob(jobID)
+            ? L10n.t("Upload cancelled before starting.")
+            : L10n.t("Download cancelled before starting.")
+    }
+
+    private func unknownErrorMessage(for jobID: UUID) -> String {
+        isUploadJob(jobID) ? L10n.t("Unknown upload error.") : L10n.t("Unknown download error.")
+    }
+
+    private func interruptedMessage(for jobID: UUID) -> String {
+        isUploadJob(jobID)
+            ? L10n.t("Upload was interrupted.")
+            : L10n.t("Download was interrupted.")
+    }
+
+    private func isUploadJob(_ jobID: UUID) -> Bool {
+        jobs.first(where: { $0.id == jobID })?.isUpload ?? false
     }
 
     private func applyProgress(_ snapshot: DownloadEngineProgress, to jobID: UUID) {
@@ -1358,13 +1410,13 @@ final class DownloadManager: ObservableObject {
                 job.eta = 0
 
             case .failed:
-                job.errorMessage = errorMessage ?? L10n.t("Unknown download error.")
+                job.errorMessage = errorMessage ?? unknownErrorMessage(for: jobID)
 
             case .cancelled:
-                job.errorMessage = errorMessage ?? L10n.t("Download cancelled.")
+                job.errorMessage = errorMessage ?? cancelledMessage(for: jobID)
 
             case .interrupted:
-                job.errorMessage = errorMessage ?? L10n.t("Download was interrupted.")
+                job.errorMessage = errorMessage ?? interruptedMessage(for: jobID)
 
             case .paused:
                 job.errorMessage = nil
@@ -1515,7 +1567,7 @@ final class DownloadManager: ObservableObject {
                 return true
             case .rcloneFailed(let message):
                 return indicatesTransientNetworkFailure(message)
-            case .unsupportedEngine, .missingPublicKey, .pausedByUser:
+            case .unsupportedEngine, .missingPublicKey, .pausedByUser, .uploadPermissionDenied:
                 return false
             }
         }
@@ -1655,6 +1707,10 @@ final class DownloadManager: ObservableObject {
             "forbidden",
             "access denied",
             "permission denied",
+            "insufficient",
+            "write access",
+            "uploading is not allowed",
+            "reconnect",
             "invalid_grant",
             "token expired",
             "invalid refresh",

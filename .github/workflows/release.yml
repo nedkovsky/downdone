@@ -68,13 +68,49 @@ jobs:
           $configPath = Join-Path $env:RUNNER_TEMP 'tauri-unsigned.json'
           '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -LiteralPath $configPath -Encoding utf8
           npm run tauri -- build --bundles nsis --ci --config $configPath
-      - name: Check Windows startup
+      - name: Check Windows startup and single instance
         run: |
-          $app = Start-Process windows/target/release/downdone-win.exe -PassThru
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win32Window {
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+            [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+          }
+          "@
+          $exe = (Resolve-Path windows/target/release/downdone-win.exe).Path
+          $app = Start-Process $exe -PassThru
+          $second = $null
           try {
             Start-Sleep -Seconds 5
             if ($app.HasExited) { throw "DownDone exited at startup: $($app.ExitCode)" }
+            $app.Refresh()
+            $hwnd = $app.MainWindowHandle
+            if ($hwnd -eq [IntPtr]::Zero) { throw "DownDone has no main window handle" }
+            [Win32Window]::ShowWindow($hwnd, 6) | Out-Null
+            Start-Sleep -Seconds 1
+            if (-not [Win32Window]::IsIconic($hwnd)) { throw "DownDone did not minimize for the smoke test" }
+            $second = Start-Process $exe -PassThru
+            if (-not $second.WaitForExit(10000)) { throw "Second DownDone instance stayed alive" }
+            if ($second.ExitCode -ne 0) { throw "Second DownDone instance failed: $($second.ExitCode)" }
+            Start-Sleep -Seconds 1
+            $app.Refresh()
+            if ($app.HasExited) { throw "Primary DownDone exited after second launch" }
+            if ([Win32Window]::IsIconic($hwnd)) { throw "Primary DownDone stayed minimized after second launch" }
+            if (-not [Win32Window]::IsWindowVisible($hwnd)) { throw "Primary DownDone stayed hidden after second launch" }
+            $count = @(Get-Process -Name downdone-win -ErrorAction SilentlyContinue).Count
+            if ($count -ne 1) { throw "Expected one DownDone process, found $count" }
+            [Win32Window]::ShowWindow($hwnd, 0) | Out-Null
+            Start-Sleep -Seconds 1
+            if ([Win32Window]::IsWindowVisible($hwnd)) { throw "DownDone did not hide for the smoke test" }
+            $second = Start-Process $exe -PassThru
+            if (-not $second.WaitForExit(10000)) { throw "Second DownDone instance stayed alive while primary was hidden" }
+            Start-Sleep -Seconds 1
+            $app.Refresh()
+            if (-not [Win32Window]::IsWindowVisible($hwnd)) { throw "Primary DownDone stayed hidden after second launch" }
           } finally {
+            if ($second -and !$second.HasExited) { Stop-Process -Id $second.Id -Force }
             if (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

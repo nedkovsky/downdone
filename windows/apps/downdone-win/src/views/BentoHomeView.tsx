@@ -52,6 +52,7 @@ export interface BentoHomeViewProps {
 
 function JobEngineIcon({ job, size = 15 }: { job: DownloadJobDto; size?: number }) {
   if (job.isSeeding) return <ArrowUpFromLine size={size} />;
+  if (job.isUpload) return <ArrowUpFromLine size={size} />;
   switch (job.engineKind) {
     case 'torrent':
       return <FileDown size={size} />;
@@ -307,13 +308,18 @@ export function BentoHomeView({
     if (j.isSeeding) {
       return j.torrentPeers != null ? `${t('peers')}: ${j.torrentPeers}` : t('seeding');
     }
-    if (j.status === 'paused') return t('paused');
-    if (j.status === 'queued') return t('queued');
-    if (j.status === 'preparing') return t('preparing');
+    if (j.status === 'paused') return j.isUpload ? t('statusUploadPaused') : t('paused');
+    if (j.status === 'queued') return j.isUpload ? t('statusUploadQueued') : t('queued');
+    if (j.status === 'preparing')
+      return j.isUpload ? t('statusUploadPreparing') : t('preparing');
     const parts: string[] = [];
     if (j.speedBytesPerSec && j.speedBytesPerSec > 0) parts.push(formatSpeed(j.speedBytesPerSec));
     if (j.etaSeconds != null && j.etaSeconds > 0) parts.push(formatEta(j.etaSeconds));
-    return parts.length > 0 ? parts.join(' · ') : t('downloading');
+    return parts.length > 0
+      ? parts.join(' · ')
+      : j.isUpload
+        ? t('statusUploading')
+        : t('downloading');
   };
 
   const activeCard = (
@@ -332,7 +338,9 @@ export function BentoHomeView({
         ) : hasDownloading ? (
           <span className="live-status">
             <span className="status-dot green" />
-            {t('downloading')}
+            {active.some((j) => j.isUpload && j.status === 'downloading')
+              ? t('statusUploading')
+              : t('downloading')}
           </span>
         ) : allPaused ? (
           <span className="live-status">
@@ -619,7 +627,7 @@ export function BentoHomeView({
             <div className="completed-list">
               {completed.slice(0, 20).map((job) => {
                 const isDone = job.status === 'completed' || job.status === 'finished';
-                const canReveal = isDone && job.destinationExists;
+                const canReveal = isDone && !job.isUpload && job.destinationExists;
                 return (
                   <div className="completed-row" key={job.id}>
                     <button
@@ -652,14 +660,22 @@ export function BentoHomeView({
                         <strong title={job.name}>{job.name}</strong>
                         <small>
                           {[
-                            formatBytes(job.totalBytes ?? (job.downloadedBytes > 0 ? job.downloadedBytes : null)),
+                            isDone && job.isUpload
+                              ? t('statusUploaded')
+                              : formatBytes(job.totalBytes ?? (job.downloadedBytes > 0 ? job.downloadedBytes : null)),
                             isDone
                               ? formatRelativeDate(job.finishedAt ?? job.createdAt, language)
-                              : job.status === 'failed'
-                                ? t('statusFailed')
-                                : job.status === 'cancelled'
-                                  ? t('statusCancelled')
-                                  : t('statusInterrupted'),
+                              : job.isUpload && job.status === 'failed'
+                                ? t('statusUploadFailed')
+                                : job.isUpload && job.status === 'cancelled'
+                                  ? t('statusUploadCancelled')
+                                  : job.isUpload && job.status === 'interrupted'
+                                    ? t('statusUploadInterrupted')
+                                    : job.status === 'failed'
+                                      ? t('statusFailed')
+                                      : job.status === 'cancelled'
+                                        ? t('statusCancelled')
+                                        : t('statusInterrupted'),
                           ]
                             .filter(Boolean)
                             .join(' · ')}

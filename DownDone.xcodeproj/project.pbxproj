@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		BC00000000000000000003A1 /* ICloudFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000003A1 /* ICloudFolder.swift */; };
+		BC00000000000000000003B1 /* UploadPathPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000003B1 /* UploadPathPolicy.swift */; };
 		DD0000000000000000000101 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD0000000000000000000103 /* ShareViewController.swift */; };
 		DD0000000000000000000102 /* DownDoneShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = DD0000000000000000000106 /* DownDoneShare.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		BC0000000000000000000001 /* DownDoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000001 /* DownDoneApp.swift */; };
@@ -166,6 +167,7 @@
 
 /* Begin PBXFileReference section */
 		FB00000000000000000003A1 /* ICloudFolder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ICloudFolder.swift; sourceTree = "<group>"; };
+		FB00000000000000000003B1 /* UploadPathPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadPathPolicy.swift; sourceTree = "<group>"; };
 		DD0000000000000000000103 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		DD0000000000000000000104 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		DD0000000000000000000105 /* ShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
@@ -524,6 +526,7 @@
 				FB0000000000000000000043 /* MachOArchitecture.swift */,
 				FB000000000000000000005B /* CloudProviderProfiles.swift */,
 				FB00000000000000000003A1 /* ICloudFolder.swift */,
+				FB00000000000000000003B1 /* UploadPathPolicy.swift */,
 				FB000000000000000000005C /* CloudOAuthService.swift */,
 				FB000000000000000000005D /* RcloneRemoteConfig.swift */,
 				FB0000000000000000000060 /* CloudCredentialCoordinator.swift */,
@@ -876,6 +879,7 @@
 				BC000000000000000000004A /* DependencyLocating.swift in Sources */,
 				BC000000000000000000005B /* CloudProviderProfiles.swift in Sources */,
 				BC00000000000000000003A1 /* ICloudFolder.swift in Sources */,
+				BC00000000000000000003B1 /* UploadPathPolicy.swift in Sources */,
 				BC000000000000000000005C /* CloudOAuthService.swift in Sources */,
 				BC000000000000000000005D /* RcloneRemoteConfig.swift in Sources */,
 				BC000000000000000000005E /* AddCloudAccountViewModel.swift in Sources */,

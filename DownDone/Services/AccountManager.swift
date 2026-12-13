@@ -282,6 +282,44 @@ final class AccountManager: ObservableObject {
         return (clientID, clientSecret)
     }
 
+    /// Whether the saved authorization for this account can write to the
+    /// cloud. Derived from stored options, so a token connected with an old
+    /// read-only scope still reports `requiresReconnect` after an app update.
+    func uploadAuthorizationState(for account: Account) async -> CloudUploadAuthorizationState {
+        if account.source == .localFolder || account.source == .rcloneConfig {
+            return .available
+        }
+        guard let appID = account.appAccountID else { return .unknown }
+        guard CloudProviderProfile.all.contains(where: { $0.providerID == account.providerID })
+                || account.providerID == .yandexDisk else {
+            return .unsupported
+        }
+        if account.providerID == .yandexDisk {
+            return .available
+        }
+
+        let credentials: CloudAccountCredentials?
+        if let cached = await cloudCredentials.currentCredentials(appAccountID: appID) {
+            credentials = cached
+        } else {
+            let store = credentialStore
+            let serialized = await Task.detached(priority: .userInitiated) {
+                try? store.readToken(for: appID)
+            }.value
+            credentials = serialized.flatMap { try? CloudAccountCredentials.deserialize(from: $0) }
+        }
+        guard let credentials else { return .requiresReconnect }
+        return CloudUploadCapability.state(
+            providerID: account.providerID,
+            options: credentials.options
+        )
+    }
+
+    func uploadAuthorizationState(forAccountID id: String) async -> CloudUploadAuthorizationState {
+        guard let account = account(forID: id) else { return .unsupported }
+        return await uploadAuthorizationState(for: account)
+    }
+
     /// Возвращает активное состояние exponential backoff для аккаунта (nil, если окно истекло).
     func preflightBackoff(for account: Account, now: Date = Date()) -> CloudPreflightBackoffState? {
         guard let appID = account.appAccountID,

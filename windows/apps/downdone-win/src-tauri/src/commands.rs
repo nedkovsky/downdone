@@ -12,7 +12,14 @@ use downdone_core::{
         providers::{CloudAccountCredentials, CloudProviderKind},
     },
     dependencies::{ComponentStatus, DependencyComponentSource, DependencyValidationState},
-    downloads::DownloadRequest,
+    downloads::{
+        upload::{
+            destination_remote_path, local_item_size, local_source_is_directory,
+            upload_destination_spec, validate_item_name, validate_local_source,
+            validate_remote_name, validate_remote_path, CloudUploadAuthorizationState,
+        },
+        DownloadRequest,
+    },
     http::{
         extract_clipboard_url, resolve_link, safe_local_name, validate_public_url,
         ResolvedLinkKind, SafeHttpProxy,
@@ -66,6 +73,11 @@ fn account_dto(state: &AppState, a: Account) -> AccountDto {
         .get(&a.id)
         .cloned()
         .unwrap_or_default();
+    let upload_authorization = state
+        .account_manager
+        .upload_authorization_state(&a)
+        .as_str()
+        .to_string();
     AccountDto {
         id: a.id,
         display_name: a.display_name,
@@ -86,6 +98,7 @@ fn account_dto(state: &AppState, a: Account) -> AccountDto {
         error_message: status.error_message,
         backoff_remaining_seconds: status.backoff_remaining_seconds,
         needs_reconnect: status.needs_reconnect,
+        upload_authorization,
     }
 }
 fn component_dto(state: &AppState, c: ComponentStatus) -> ComponentStatusDto {
@@ -154,8 +167,15 @@ pub(crate) fn job_dto_with_accounts(
             .as_str()
             .unwrap_or_default()
             .into(),
+        direction: serde_json::to_value(p.direction)
+            .unwrap()
+            .as_str()
+            .unwrap_or_default()
+            .into(),
+        is_upload: j.is_upload(),
+        upload_needs_reconnect: j.upload_needs_reconnect(),
         is_directory: p.is_directory,
-        destination_path: p.local_path.clone(),
+        destination_path: j.display_destination(),
         status: serde_json::to_value(p.status)
             .unwrap()
             .as_str()
@@ -171,7 +191,7 @@ pub(crate) fn job_dto_with_accounts(
             .map(|e| downdone_core::cloud::oauth::redact_secrets(e)),
         created_at: p.added_at.to_rfc3339(),
         finished_at: p.completed_at.map(|v| v.to_rfc3339()),
-        destination_exists: Path::new(&p.local_path).exists(),
+        destination_exists: !j.is_upload() && Path::new(&p.local_path).exists(),
         can_retry: state.download_manager.can_retry(j),
         can_redownload: state.download_manager.can_redownload(j),
         can_pause: state.download_manager.can_pause(j),
@@ -774,6 +794,8 @@ pub fn enqueue_rclone_downloads(
             public_key: None,
             provider_id: a.provider_id.clone(),
             engine_id,
+            direction: downdone_core::models::download_job::JobDirection::Download,
+            destination_remote_path: String::new(),
             is_directory: item.is_directory,
             resource_type: if item.is_directory {
                 LinkResourceType::Folder
@@ -793,6 +815,142 @@ pub fn enqueue_rclone_downloads(
             transient_source_url: None,
         });
     }
+    Ok(state
+        .download_manager
+        .enqueue(requests)
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect())
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadItem {
+    pub local_path: String,
+    #[serde(default)]
+    pub allow_overwrite: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueUploadRequest {
+    pub account_id: String,
+    pub remote_parent_path: String,
+    pub items: Vec<UploadItem>,
+}
+#[tauri::command]
+pub fn upload_authorization_state(
+    state: Shared<'_>,
+    account_id: String,
+) -> Result<String, CommandError> {
+    let account = state
+        .accounts()?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| CommandError::new("account", "Account not found"))?;
+    Ok(state
+        .account_manager
+        .upload_authorization_state(&account)
+        .as_str()
+        .into())
+}
+#[tauri::command]
+pub async fn enqueue_uploads(
+    state: Shared<'_>,
+    request: EnqueueUploadRequest,
+) -> Result<Vec<String>, CommandError> {
+    let account = state
+        .accounts()?
+        .into_iter()
+        .find(|a| a.id == request.account_id)
+        .ok_or_else(|| CommandError::new("account", "Account not found"))?;
+    let authorization = state.account_manager.upload_authorization_state(&account);
+    match authorization {
+        CloudUploadAuthorizationState::RequiresReconnect => {
+            return Err(CommandError::new(
+                "upload_permission",
+                "Uploading is not allowed for this account. Reconnect it and grant write access.",
+            ))
+        }
+        CloudUploadAuthorizationState::Unsupported => {
+            return Err(CommandError::new(
+                "upload_unsupported",
+                "Upload is not available for this account. Reconnect it with write access.",
+            ))
+        }
+        CloudUploadAuthorizationState::Available | CloudUploadAuthorizationState::Unknown => {}
+    }
+    let parent = validate_remote_path(&request.remote_parent_path)
+        .map_err(|e| err("path", e))?;
+    let local_folder = account.source == AccountSource::LocalFolder;
+    if !local_folder {
+        validate_remote_name(&account.remote_name).map_err(|e| err("path", e))?;
+        upload_destination_spec(&account.remote_name, &parent).map_err(|e| err("path", e))?;
+    }
+    let account_id = account.id.clone();
+    let remote_name = account.remote_name.clone();
+    let provider_id = account.provider_id.clone();
+    let scan_parent = parent.clone();
+    let items = request.items;
+    // Stat and validate selected sources on the blocking pool. Directory sizes
+    // are intentionally not pre-scanned: rclone reports actual progress, and a
+    // large recursive walk must not stall the Tauri command thread.
+    let validated = tokio::task::spawn_blocking(move || {
+        let mut validated = Vec::with_capacity(items.len());
+        for item in items {
+            let source = PathBuf::from(&item.local_path);
+            let is_directory = local_source_is_directory(&source).map_err(|e| err("path", e))?;
+            validate_local_source(&source, is_directory).map_err(|e| err("path", e))?;
+            let name = source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| CommandError::new("path", "Invalid file or folder name for upload"))?;
+            let name = validate_item_name(name).map_err(|e| err("path", e))?;
+            let destination =
+                destination_remote_path(&scan_parent, &name).map_err(|e| err("path", e))?;
+            let size = if is_directory {
+                None
+            } else {
+                local_item_size(&source, false)
+            };
+            validated.push((
+                item.local_path,
+                name,
+                is_directory,
+                destination,
+                size,
+                item.allow_overwrite,
+            ));
+        }
+        Ok::<_, CommandError>(validated)
+    })
+    .await
+    .map_err(|e| CommandError::new("upload", e.to_string()))??;
+    if validated.is_empty() {
+        return Err(CommandError::new("path", "No files selected for upload."));
+    }
+    let engine_id = if local_folder {
+        DownloadEngineKind::IcloudDrive
+    } else {
+        DownloadEngineKind::Rclone
+    };
+    let requests = validated
+        .into_iter()
+        .map(
+            |(local_path, name, is_directory, destination, size, allow_overwrite)| {
+                DownloadRequest::new_upload(
+                    account_id.clone(),
+                    remote_name.clone(),
+                    provider_id.clone(),
+                    engine_id,
+                    local_path,
+                    destination,
+                    name,
+                    is_directory,
+                    size,
+                    allow_overwrite,
+                )
+            },
+        )
+        .collect();
     Ok(state
         .download_manager
         .enqueue(requests)

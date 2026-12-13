@@ -4,6 +4,10 @@ use super::engine::{
 use crate::{
     cloud::{coordinator::CloudCredentialCoordinator, runtime_session::RcloneRuntimeSession},
     dependencies::DownloadedComponentStore,
+    downloads::upload::{
+        local_item_size, upload_destination_spec, validate_local_source,
+        UPLOAD_PERMISSION_DENIED_MARKER,
+    },
     models::download_job::{DownloadEngineKind, DownloadJob, DownloadStatus},
     platform::ProcessRunning,
     rclone::{
@@ -11,8 +15,9 @@ use crate::{
         transfer::{
             cleanup_orphaned_partials, cleanup_rclone_http_partial_files,
             execute_rclone_http_aria2_transfer, execute_rclone_transfer_with_control,
-            prepare_rclone_http_for_termination, split_remote_source, RcloneDownloadSpec,
-            RcloneTransferOutcome, RCLONE_HTTP_MIN_RESUME_BYTES,
+            execute_rclone_upload_with_control, prepare_rclone_http_for_termination,
+            split_remote_source, RcloneDownloadSpec, RcloneTransferOutcome, RcloneUploadSpec,
+            RCLONE_HTTP_MIN_RESUME_BYTES,
         },
     },
 };
@@ -97,6 +102,9 @@ pub fn resolve_aria2_for_rclone(
 }
 
 pub fn is_resumable_rclone_job(job: &DownloadJob, aria2_available: bool) -> bool {
+    if job.is_upload() {
+        return false;
+    }
     if job.persisted.is_directory {
         return true;
     }
@@ -119,6 +127,9 @@ pub async fn prepare_rclone_session_for_termination(session: &RcloneRuntimeSessi
 
 pub fn cleanup_rclone_job_partials(session: &RcloneRuntimeSession, job: &DownloadJob) {
     remove_paused_folder_job(&session.current_session_name, job.persisted.id);
+    if job.is_upload() {
+        return;
+    }
     if !matches!(job.persisted.status, DownloadStatus::Completed) && !job.persisted.is_directory {
         let dest = PathBuf::from(&job.persisted.local_path);
         cleanup_orphaned_partials(&dest, false);
@@ -138,6 +149,75 @@ impl RcloneDownloadEngine {
     fn resolve_aria2_path(&self) -> Option<PathBuf> {
         resolve_aria2_for_rclone(&self.rclone_path, &self.session)
     }
+
+    async fn execute_upload(
+        &self,
+        job: &DownloadJob,
+        service: &RcloneService<'_>,
+        control: JobControl,
+        on_progress: ProgressSink,
+    ) -> DownloadExecutionOutcome {
+        let source = PathBuf::from(&job.persisted.local_path);
+        let is_directory = job.persisted.is_directory;
+        if let Err(error) = validate_local_source(&source, is_directory) {
+            return DownloadExecutionOutcome::Failed(error.to_string());
+        }
+        let destination = match upload_destination_spec(
+            &job.persisted.remote_name,
+            &job.persisted.destination_remote_path,
+        ) {
+            Ok(value) => value,
+            Err(error) => return DownloadExecutionOutcome::Failed(error.to_string()),
+        };
+        let total = job
+            .persisted
+            .expected_size
+            .filter(|size| *size > 0)
+            .or_else(|| {
+                if is_directory {
+                    None
+                } else {
+                    local_item_size(&source, false)
+                }
+            });
+        on_progress(DownloadEngineProgress {
+            bytes_downloaded: 0,
+            total_bytes: total,
+            indeterminate: false,
+            ..Default::default()
+        });
+        let fallback_total = total;
+        let callback = Arc::new(move |snapshot: crate::rclone::error::RcloneStatsSnapshot| {
+            on_progress(DownloadEngineProgress {
+                bytes_downloaded: snapshot.bytes,
+                total_bytes: snapshot.total_bytes.or(fallback_total),
+                speed: snapshot.speed,
+                eta: snapshot.eta,
+                indeterminate: false,
+                ..Default::default()
+            });
+        });
+        let spec = RcloneUploadSpec {
+            local_source: source,
+            destination_spec: destination,
+            is_directory,
+            allow_overwrite: job.persisted.allow_overwrite,
+            expected_size: total.and_then(|value| u64::try_from(value).ok()),
+        };
+        match execute_rclone_upload_with_control(service, &spec, &control, callback).await {
+            Ok(RcloneTransferOutcome::Completed) => DownloadExecutionOutcome::Completed,
+            Ok(RcloneTransferOutcome::Paused | RcloneTransferOutcome::Terminating) => {
+                DownloadExecutionOutcome::Paused
+            }
+            Err(crate::rclone::error::RcloneError::Cancelled) => {
+                DownloadExecutionOutcome::Cancelled
+            }
+            Err(crate::rclone::error::RcloneError::UploadPermissionDenied) => {
+                DownloadExecutionOutcome::Failed(UPLOAD_PERMISSION_DENIED_MARKER.into())
+            }
+            Err(error) => DownloadExecutionOutcome::Failed(error.to_string()),
+        }
+    }
 }
 
 #[async_trait]
@@ -147,6 +227,9 @@ impl DownloadEngine for RcloneDownloadEngine {
     }
 
     fn supports_pause(&self, job: &DownloadJob) -> bool {
+        if job.is_upload() {
+            return false;
+        }
         if job.persisted.is_directory {
             return true;
         }
@@ -159,6 +242,9 @@ impl DownloadEngine for RcloneDownloadEngine {
 
     async fn cancel_queued(&self, job: &DownloadJob) {
         remove_paused_folder_job(&self.session.current_session_name, job.persisted.id);
+        if job.is_upload() {
+            return;
+        }
         let dest = PathBuf::from(&job.persisted.local_path);
         if !job.persisted.is_directory {
             cleanup_orphaned_partials(&dest, false);
@@ -168,6 +254,9 @@ impl DownloadEngine for RcloneDownloadEngine {
 
     fn cleanup_removed_job(&self, job: &DownloadJob) {
         remove_paused_folder_job(&self.session.current_session_name, job.persisted.id);
+        if job.is_upload() {
+            return;
+        }
         if !matches!(job.persisted.status, DownloadStatus::Completed) && !job.persisted.is_directory
         {
             let dest = PathBuf::from(&job.persisted.local_path);
@@ -214,6 +303,9 @@ impl DownloadEngine for RcloneDownloadEngine {
             self.coordinator.as_deref(),
             self.mode.clone(),
         );
+        if job.is_upload() {
+            return self.execute_upload(job, &service, control, on_progress).await;
+        }
         let expected_size = job
             .persisted
             .expected_size

@@ -88,6 +88,12 @@ run_tool verify-downloads \
     Tools/VerifyDownloads.swift \
     "${ALL_CORE[@]}"
 
+# 3а. Загрузка в облако: направление, локальный backend rclone, конфликты,
+#     отмена/ошибки, история, политика повтора и права доступа.
+run_tool verify-uploads \
+    Tools/VerifyUploads.swift \
+    "${ALL_CORE[@]}"
+
 # 4. Аккаунты, Keychain, временные конфиги, история
 run_tool verify-accounts-history \
     Tools/VerifyAccountsHistory.swift \

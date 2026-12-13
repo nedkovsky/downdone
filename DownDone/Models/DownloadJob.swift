@@ -1,5 +1,15 @@
 import Foundation
 
+/// Direction of a transfer job. Older persisted jobs have no field and are
+/// always treated as downloads. Upload jobs never run through the download
+/// copy path, even if they share an engine kind with downloads.
+enum JobDirection: String, Sendable, CaseIterable, Codable {
+    case download
+    case upload
+
+    var isUpload: Bool { self == .upload }
+}
+
 enum DownloadStatus: String, Sendable, CaseIterable, Codable {
     case queued
     case preparing
@@ -81,6 +91,10 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     let providerID: ProviderID
     let engineID: DownloadEngineKind
     let resourceType: LinkResourceType
+    /// Download (default) or upload. Persisted for every job.
+    let direction: JobDirection
+    /// Upload jobs only: destination path inside the remote (no `remote:` prefix).
+    let destinationRemotePath: String
     let sourcePath: String
     var name: String
     var isDirectory: Bool
@@ -133,7 +147,9 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         addedAt: Date = Date(),
         metadata: [String: String] = [:],
         transientSourceURL: URL? = nil,
-        torrent: TorrentJobInfo? = nil
+        torrent: TorrentJobInfo? = nil,
+        direction: JobDirection = .download,
+        destinationRemotePath: String = ""
     ) {
         self.id = id
         self.accountID = accountID
@@ -142,6 +158,8 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         self.providerID = providerID
         self.engineID = engineID ?? DownloadRequest.defaultEngine(providerID: providerID, publicKey: publicKey)
         self.resourceType = resourceType ?? (isDirectory ? .folder : .file)
+        self.direction = direction
+        self.destinationRemotePath = destinationRemotePath
         self.sourcePath = sourcePath
         self.name = name
         self.isDirectory = isDirectory
@@ -174,7 +192,9 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             allowOverwrite: request.allowOverwrite,
             metadata: request.metadata,
             transientSourceURL: request.transientSourceURL,
-            torrent: request.torrent
+            torrent: request.torrent,
+            direction: request.direction,
+            destinationRemotePath: request.destinationRemotePath
         )
     }
 
@@ -186,6 +206,64 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         let normalizedRemote = remote.hasSuffix(":") ? String(remote.dropLast()) : remote
         let path = sourcePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return path.isEmpty ? "\(normalizedRemote):" : "\(normalizedRemote):\(path)"
+    }
+
+    /// Upload jobs only. The local item being copied is stored in
+    /// `destinationURL`; `destinationRemotePath` names the cloud destination.
+    var isUpload: Bool { direction == .upload }
+
+    /// Set when a provider rejected an upload for missing write permission.
+    /// UI can offer a direct reconnect action without affecting downloads.
+    var uploadNeedsReconnect: Bool {
+        isUpload && metadata["uploadNeedsReconnect"] == "true"
+    }
+
+    var localUploadSourceURL: URL { destinationURL }
+
+    /// rclone destination spec for an upload (`REMOTE:path`). Tests may use an
+    /// on-the-fly backend spec with an empty remote name.
+    var uploadDestinationSpec: String {
+        let remote = remoteName.trimmingCharacters(in: .whitespaces)
+        let path = destinationRemotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !remote.isEmpty else { return destinationRemotePath }
+        let normalizedRemote = remote.hasSuffix(":") ? String(remote.dropLast()) : remote
+        return path.isEmpty ? "\(normalizedRemote):" : "\(normalizedRemote):\(path)"
+    }
+
+    /// Human-readable destination for UI. Uploads show the remote path,
+    /// downloads keep showing the local path.
+    var displayDestination: String {
+        if isUpload {
+            return uploadDestinationSpec
+        }
+        return destinationURL.path
+    }
+
+    var activityTitle: String {
+        switch status {
+        case .preparing, .queued:
+            return isUpload ? L10n.t("Preparing") : status.title
+        case .downloading:
+            return isUpload ? L10n.t("Uploading") : status.title
+        default:
+            return displayStatusTitle
+        }
+    }
+
+    /// Direction is visible even for terminal statuses: a completed upload
+    /// must not read as a plain "Completed" download in history.
+    var displayStatusTitle: String {
+        guard isUpload else { return status.title }
+        switch status {
+        case .queued: return L10n.t("Queued upload")
+        case .preparing: return L10n.t("Preparing upload")
+        case .downloading: return L10n.t("Uploading")
+        case .paused: return L10n.t("Upload paused")
+        case .completed: return L10n.t("Uploaded")
+        case .failed: return L10n.t("Upload failed")
+        case .cancelled: return L10n.t("Upload cancelled")
+        case .interrupted: return L10n.t("Upload interrupted")
+        }
     }
 
     /// Прогресс 0...1. nil означает, что rclone ещё не сообщил общий объём.
@@ -237,7 +315,9 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             addedAt: addedAt,
             metadata: metadata,
             transientSourceURL: url,
-            torrent: torrent
+            torrent: torrent,
+            direction: direction,
+            destinationRemotePath: destinationRemotePath
         )
     }
 
@@ -284,6 +364,10 @@ struct DownloadRequest: Equatable, Sendable {
     let providerID: ProviderID
     let engineID: DownloadEngineKind
     let resourceType: LinkResourceType
+    /// Download (default) or upload. Never inferred from engine kind.
+    let direction: JobDirection
+    /// Upload jobs only: destination path inside the remote.
+    let destinationRemotePath: String
     let sourcePath: String
     let name: String
     let isDirectory: Bool
@@ -321,7 +405,9 @@ struct DownloadRequest: Equatable, Sendable {
         torrent: TorrentJobInfo? = nil,
         torrentData: Data? = nil,
         torrentSourceJobID: UUID? = nil,
-        torrentNetworkOverrides: TorrentNetworkOverrides? = nil
+        torrentNetworkOverrides: TorrentNetworkOverrides? = nil,
+        direction: JobDirection = .download,
+        destinationRemotePath: String = ""
     ) {
         self.accountID = accountID
         self.remoteName = remoteName
@@ -329,6 +415,8 @@ struct DownloadRequest: Equatable, Sendable {
         self.providerID = providerID
         self.engineID = engineID ?? Self.defaultEngine(providerID: providerID, publicKey: publicKey)
         self.resourceType = resourceType ?? (isDirectory ? .folder : .file)
+        self.direction = direction
+        self.destinationRemotePath = destinationRemotePath
         self.sourcePath = sourcePath
         self.name = name
         self.isDirectory = isDirectory
@@ -421,6 +509,37 @@ struct DownloadRequest: Equatable, Sendable {
         )
     }
 
+    /// Upload request: copies a local file or folder into the current remote
+    /// directory. The original local item is never moved or deleted.
+    init(
+        uploadSourceURL: URL,
+        accountID: String,
+        remoteName: String,
+        providerID: ProviderID,
+        engineID: DownloadEngineKind,
+        destinationRemotePath: String,
+        name: String,
+        isDirectory: Bool,
+        expectedSize: Int64?,
+        allowOverwrite: Bool
+    ) {
+        self.init(
+            accountID: accountID,
+            remoteName: remoteName,
+            providerID: providerID,
+            engineID: engineID,
+            resourceType: isDirectory ? .folder : .file,
+            sourcePath: uploadSourceURL.path,
+            name: name,
+            isDirectory: isDirectory,
+            expectedSize: expectedSize,
+            destinationURL: uploadSourceURL,
+            allowOverwrite: allowOverwrite,
+            direction: .upload,
+            destinationRemotePath: destinationRemotePath
+        )
+    }
+
     /// Повторная загрузка в тот же путь. Пользователь уже явно запросил повтор.
     init(job: DownloadJob, torrentSourceJobID: UUID? = nil) {
         var metadata = job.metadata
@@ -441,11 +560,15 @@ struct DownloadRequest: Equatable, Sendable {
             isDirectory: job.isDirectory,
             expectedSize: job.expectedSize,
             destinationURL: job.destinationURL,
-            allowOverwrite: job.engineID == .p2pShare ? job.allowOverwrite : true,
+            allowOverwrite: job.isUpload
+                ? job.allowOverwrite
+                : (job.engineID == .p2pShare ? job.allowOverwrite : true),
             metadata: metadata,
             transientSourceURL: job.transientSourceURL,
             torrent: job.torrent,
-            torrentSourceJobID: torrentSourceJobID
+            torrentSourceJobID: torrentSourceJobID,
+            direction: job.direction,
+            destinationRemotePath: job.destinationRemotePath
         )
     }
 

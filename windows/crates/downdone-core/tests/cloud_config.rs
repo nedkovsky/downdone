@@ -27,7 +27,7 @@ fn profiles_and_blob() {
         ("google-drive", "drive", "GD")
     );
     assert!(google.requires_client_credentials);
-    assert_eq!(google.default_options["scope"], "drive.readonly");
+    assert_eq!(google.default_options["scope"], "drive");
     let dropbox = CloudProviderKind::Dropbox.profile();
     assert!(!dropbox.requires_client_credentials && dropbox.default_options.is_empty());
     let one = CloudProviderKind::Onedrive.profile();
@@ -35,7 +35,7 @@ fn profiles_and_blob() {
     assert_eq!(one.default_options["drive_type"], "personal");
     assert_eq!(
         one.default_options["access_scopes"],
-        "Files.Read Files.Read.All Sites.Read.All offline_access"
+        "Files.ReadWrite Files.ReadWrite.All Sites.Read.All offline_access"
     );
     let options = BTreeMap::from([("z".into(), "2".into()), ("a".into(), "1".into())]);
     let blob = encode_authorize_blob(&options).unwrap();

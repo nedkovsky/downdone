@@ -67,6 +67,9 @@ enum DownloadEngineError: LocalizedError, Equatable {
     case missingPublicKey
     case rcloneTimedOut
     case rcloneFailed(String)
+    /// Stable, non-localized permission failure for uploads. The manager keys
+    /// reconnect UI off this case instead of matching English error text.
+    case uploadPermissionDenied
     case pausedByUser
 
     var errorDescription: String? {
@@ -81,6 +84,8 @@ enum DownloadEngineError: LocalizedError, Equatable {
             message.isEmpty
                 ? L10n.t("rclone exited with an error.")
                 : message
+        case .uploadPermissionDenied:
+            L10n.t("Uploading is not allowed for this account. Reconnect it and grant write access.")
         case .pausedByUser:
             L10n.t("Download paused.")
         }

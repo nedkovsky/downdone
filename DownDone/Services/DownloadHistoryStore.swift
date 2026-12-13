@@ -22,6 +22,11 @@ struct PersistedDownloadJob: Codable, Sendable {
     let providerID: ProviderID
     let engineID: DownloadEngineKind
     let resourceType: LinkResourceType
+    /// Upload direction is persisted explicitly. Jobs written before this
+    /// field decode as downloads, so old history never becomes uploads.
+    let direction: JobDirection
+    /// Remote destination path for upload jobs. Empty for downloads.
+    let destinationRemotePath: String
     let sourcePath: String
     let name: String
     let isDirectory: Bool
@@ -42,10 +47,11 @@ struct PersistedDownloadJob: Codable, Sendable {
     /// Версия записи. Старые файлы без поля считаются версией 1.
     let schemaVersion: Int
 
-    static let currentSchemaVersion = 4
+    static let currentSchemaVersion = 5
 
     private enum CodingKeys: String, CodingKey {
         case id, accountID, remoteName, publicKey, providerID, engineID, resourceType
+        case direction, destinationRemotePath
         case sourcePath, name, isDirectory, localPath
         case expectedSize, allowOverwrite, metadata, status, addedAt, startedAt, completedAt
         case bytesDownloaded, totalBytes, errorMessage, torrent, schemaVersion
@@ -59,6 +65,8 @@ struct PersistedDownloadJob: Codable, Sendable {
         self.providerID = job.providerID
         self.engineID = job.engineID
         self.resourceType = job.resourceType
+        self.direction = job.direction
+        self.destinationRemotePath = job.destinationRemotePath
         self.sourcePath = job.sourcePath
         self.name = job.name
         self.isDirectory = job.isDirectory
@@ -95,6 +103,8 @@ struct PersistedDownloadJob: Codable, Sendable {
         isDirectory = try container.decodeIfPresent(Bool.self, forKey: .isDirectory) ?? false
         resourceType = try container.decodeIfPresent(LinkResourceType.self, forKey: .resourceType)
             ?? (isDirectory ? .folder : .file)
+        direction = try container.decodeIfPresent(JobDirection.self, forKey: .direction) ?? .download
+        destinationRemotePath = try container.decodeIfPresent(String.self, forKey: .destinationRemotePath) ?? ""
         sourcePath = try container.decodeIfPresent(String.self, forKey: .sourcePath) ?? ""
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
         localPath = try container.decode(String.self, forKey: .localPath)
@@ -135,7 +145,9 @@ extension DownloadJob {
             allowOverwrite: persisted.allowOverwrite,
             addedAt: persisted.addedAt,
             metadata: persisted.metadata,
-            torrent: persisted.torrent
+            torrent: persisted.torrent,
+            direction: persisted.direction,
+            destinationRemotePath: persisted.destinationRemotePath
         )
 
         self.status = persisted.status.isUnfinishedAtLaunch ? .interrupted : persisted.status

@@ -179,6 +179,70 @@ pub fn build_download_args(
     args
 }
 
+/// Upload specification. Sources are always local paths; destinations are
+/// validated `REMOTE:path` specs. No option in this builder can sync, move, or
+/// delete data.
+#[derive(Debug, Clone)]
+pub struct RcloneUploadSpec {
+    pub local_source: PathBuf,
+    pub destination_spec: String,
+    pub is_directory: bool,
+    pub allow_overwrite: bool,
+    pub expected_size: Option<u64>,
+}
+
+/// Upload arguments. `copyto`/`copy` copy the local item into the remote
+/// destination. `--ignore-existing` protects conflicts unless replacement was
+/// explicitly confirmed, including races with files that appear meanwhile.
+pub fn build_upload_args(
+    local_source: &Path,
+    destination_spec: &str,
+    is_directory: bool,
+    allow_overwrite: bool,
+    config_path: Option<&Path>,
+    rc_addr: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        if is_directory { "copy" } else { "copyto" }.to_string(),
+        local_source.to_string_lossy().into_owned(),
+        destination_spec.to_string(),
+    ];
+    if is_directory {
+        args.push("--create-empty-src-dirs".into());
+    }
+    if !allow_overwrite {
+        args.push("--ignore-existing".into());
+    }
+    args.extend(
+        [
+            "--transfers",
+            "4",
+            "--checkers",
+            "8",
+            "--retries",
+            "3",
+            "--retries-sleep",
+            "5s",
+            "--low-level-retries",
+            "20",
+            "--stats",
+            "1s",
+            "--stats-one-line=false",
+            "--use-json-log",
+            "-v",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    if let Some(p) = config_path {
+        args.extend(["--config".into(), p.to_string_lossy().into_owned()]);
+    }
+    if let Some(addr) = rc_addr {
+        args.extend(["--rc".into(), "--rc-addr".into(), addr.into()]);
+    }
+    args
+}
+
 pub fn build_serve_http_args(
     serve_root: &str,
     addr: &str,
@@ -645,6 +709,122 @@ pub async fn execute_rclone_transfer_with_control(
         cleanup_orphaned_partials(&spec.dest_path, spec.is_directory);
     }
     result
+}
+
+pub async fn execute_rclone_upload_with_control(
+    service: &RcloneService<'_>,
+    spec: &RcloneUploadSpec,
+    control: &JobControl,
+    progress: ProgressCallback,
+) -> Result<RcloneTransferOutcome, RcloneError> {
+    if control.is_cancelled() {
+        return Err(RcloneError::Cancelled);
+    }
+    if control.is_terminating() {
+        return Ok(RcloneTransferOutcome::Terminating);
+    }
+    if spec.local_source.as_os_str().is_empty() || spec.destination_spec.trim().is_empty() {
+        return Err(RcloneError::InvalidOutput(
+            "upload source or destination is empty".into(),
+        ));
+    }
+    if spec.is_directory {
+        let metadata = fs::symlink_metadata(&spec.local_source)
+            .map_err(|_| RcloneError::InvalidOutput("upload source is unavailable".into()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(RcloneError::InvalidOutput(
+                "upload source is not a regular directory".into(),
+            ));
+        }
+    } else {
+        let metadata = fs::symlink_metadata(&spec.local_source)
+            .map_err(|_| RcloneError::InvalidOutput("upload source is unavailable".into()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(RcloneError::InvalidOutput(
+                "upload source is not a regular file".into(),
+            ));
+        }
+    }
+
+    let result = service
+        .run_configured(|config| {
+            let progress = progress.clone();
+            async move {
+                if control.is_cancelled() {
+                    return Err(RcloneError::Cancelled);
+                }
+                if control.is_terminating() {
+                    return Ok(RcloneTransferOutcome::Terminating);
+                }
+                let endpoint = RcloneRCEndpoint::allocate()
+                    .map_err(|e| RcloneError::LaunchFailed(e.to_string()))?;
+                let client = RcloneRCClient::new(endpoint.clone());
+                let callback = progress.clone();
+                let poller = Poller(tokio::spawn(async move {
+                    loop {
+                        if let Some(stats) = client.fetch_stats().await {
+                            callback(stats);
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }));
+                let buffer = Arc::new(Mutex::new(JsonLogLineBuffer::new()));
+                let shared = buffer.clone();
+                let cb = progress.clone();
+                let handler: ProcessOutputHandler = Arc::new(move |stream, bytes| {
+                    if stream == ProcessStream::Stderr {
+                        let stats = shared.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+                        for s in stats {
+                            cb(s);
+                        }
+                    }
+                });
+                let args = build_upload_args(
+                    &spec.local_source,
+                    &spec.destination_spec,
+                    spec.is_directory,
+                    spec.allow_overwrite,
+                    config.as_deref(),
+                    Some(&endpoint.addr()),
+                );
+                let env = endpoint.env_vars();
+                let branch = tokio::select! {
+                    biased;
+                    _ = control.cancelled() => None,
+                    _ = control.terminated() => Some(Ok(RcloneTransferOutcome::Terminating)),
+                    res = run_process(
+                        service.runner,
+                        service.rclone_path,
+                        &args,
+                        86400,
+                        Some(&env),
+                        Some(handler),
+                    ) => Some(res.map(|_| RcloneTransferOutcome::Completed)),
+                };
+                drop(poller);
+                let stats = buffer.lock().unwrap_or_else(|e| e.into_inner()).flush();
+                for s in stats {
+                    progress(s);
+                }
+                match branch {
+                    None => Err(RcloneError::Cancelled),
+                    Some(result) => result,
+                }
+            }
+        })
+        .await;
+
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            let text = error.to_string();
+            if crate::downloads::upload::is_upload_permission_message(&text) {
+                Err(RcloneError::UploadPermissionDenied)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 pub async fn execute_rclone_http_aria2_transfer(

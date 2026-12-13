@@ -20,6 +20,7 @@ import { StorageBrowserView } from './views/StorageBrowserView';
 import { DownloadsView } from './views/DownloadsView';
 import { ShareView } from './views/ShareView';
 import { SettingsView } from './views/SettingsView';
+import { createOpenTargetPump } from './utils/openTargetPump';
 import { createTranslator, resolveLanguage } from './i18n/translations';
 import { P2pReceiverSession, P2pSenderSession } from './p2p/session';
 import type { P2pSessionSnapshot } from './p2p/session';
@@ -33,6 +34,7 @@ import type {
   ComponentUpdateOfferDto,
   DownloadJobDto,
   LanSnapshot,
+  PendingOpenTargetDto,
 } from './types/ipc';
 
 const defaults: AppSettings = {
@@ -99,10 +101,31 @@ export default function App() {
   const [showClosePrompt, setShowClosePrompt] = useState(false);
   const [rememberCloseChoice, setRememberCloseChoice] = useState(false);
   const assocCheckedRef = useRef(false);
+  const modalRef = useRef<AppModal>(modal);
+  modalRef.current = modal;
+  const applyingTargetRef = useRef(false);
+  const listenerReadyRef = useRef(false);
+  const openTargetPumpRef = useRef<(() => Promise<void>) | null>(null);
+  if (!openTargetPumpRef.current) {
+    openTargetPumpRef.current = createOpenTargetPump(
+      () => api.takePendingOpenTarget(),
+      (target: PendingOpenTargetDto) => {
+        if (target.kind === 'torrentFile') {
+          applyingTargetRef.current = true;
+          setModal({ kind: 'torrent', torrentPath: target.value });
+        } else if (target.kind === 'p2pShare' || target.kind === 'link') {
+          applyingTargetRef.current = true;
+          setModal({ kind: 'link', initialUrl: target.value });
+        }
+      },
+      () => modalRef.current === null && !applyingTargetRef.current,
+    );
+  }
   const languageRef = useRef(settings.language);
   languageRef.current = settings.language;
   const [conflict, setConflict] = useState<{
     paths: string[];
+    description?: string;
     resolve: (v: 'cancel' | 'skip' | 'replace') => void;
   } | null>(null);
 
@@ -386,24 +409,45 @@ export default function App() {
     void api.updateTrayLabels(translate('trayOpen'), translate('connectPhoneQr'), translate('trayQuit')).catch(() => {});
   }, [settingsLoaded, settings.language]);
 
-  // CLI startup open-target routing (.torrent file or downdone:// P2P link)
+  // CLI startup open-target routing (.torrent file, magnet or downdone:// P2P link)
   useEffect(() => {
     let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const pump = () => {
+      void openTargetPumpRef.current?.();
+    };
+    // Subscribe before the first take so a second-instance target queued during
+    // frontend startup is not lost. The pump takes at most one target.
     void api
-      .takePendingOpenTarget()
-      .then((target) => {
-        if (disposed || !target) return;
-        if (target.kind === 'torrentFile') {
-          setModal({ kind: 'torrent', torrentPath: target.value });
-        } else if (target.kind === 'p2pShare') {
-          setModal({ kind: 'link', initialUrl: target.value });
+      .onOpenTarget(pump)
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
         }
+        unlisten = fn;
+        listenerReadyRef.current = true;
+        pump();
       })
-      .catch(() => {});
+      .catch(() => {
+        listenerReadyRef.current = true;
+        pump();
+      });
     return () => {
       disposed = true;
+      listenerReadyRef.current = false;
+      unlisten?.();
     };
   }, []);
+
+  // Continue draining only when no modal is open; closing a modal retriggers
+  // this effect and the backend queue still owns the remaining targets.
+  useEffect(() => {
+    if (modal === null) {
+      applyingTargetRef.current = false;
+      if (listenerReadyRef.current) void openTargetPumpRef.current?.();
+    }
+  }, [modal]);
 
   // Startup .torrent default-app prompt (non-intrusive, once per session)
   useEffect(() => {
@@ -725,11 +769,14 @@ export default function App() {
           accountId={route.accountId}
           accounts={accounts}
           settings={settings}
+          jobs={jobs}
           onAccount={(accountId) =>
             setHistory((h) => [...h.slice(0, -1), { name: 'storage', accountId }])
           }
           onSettings={() => go({ name: 'settings' })}
-          onConflict={(paths) => new Promise((resolve) => setConflict({ paths, resolve }))}
+          onConflict={(paths, description) =>
+            new Promise((resolve) => setConflict({ paths, description, resolve }))
+          }
           onToast={setToast}
         />
       )}
@@ -741,6 +788,7 @@ export default function App() {
           language={settings.language}
           run={run}
           confirmHistory={() => setModal({ kind: 'history' })}
+          onSettings={() => go({ name: 'settings' })}
         />
       )}
 
@@ -961,6 +1009,7 @@ export default function App() {
       {conflict && (
         <ConflictModal
           paths={conflict.paths}
+          description={conflict.description}
           language={settings.language}
           onChoose={(choice) => {
             conflict.resolve(choice);

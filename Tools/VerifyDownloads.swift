@@ -141,7 +141,36 @@ struct VerifyDownloads {
             print("FAIL: rclone не найден")
             exit(1)
         }
-        let service = RcloneService(executableURL: URL(fileURLWithPath: executablePath))
+
+        // Deterministic offline backend: a private wrapper supplies a temporary
+        // config with an alias remote named YD rooted in a TEMP directory. The
+        // user's real rclone.conf is never read or modified. No cloud traffic.
+        func shellQuote(_ value: String) -> String {
+            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+
+        let rcloneFixtureRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yd-download-rclone-\(UUID().uuidString)", isDirectory: true)
+        let remoteRoot = rcloneFixtureRoot.appendingPathComponent("remote", isDirectory: true)
+        let configURL = rcloneFixtureRoot.appendingPathComponent("rclone-test.conf")
+        let wrapperURL = rcloneFixtureRoot.appendingPathComponent("rclone-test-wrapper.sh")
+        do {
+            try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: true)
+            try Data("[YD]\ntype = alias\nremote = \(remoteRoot.path)\n".utf8).write(to: configURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+            let wrapper = """
+            #!/bin/sh
+            exec \(shellQuote(executablePath)) --config \(shellQuote(configURL.path)) --bwlimit 1M --local-no-clone "$@"
+            """
+            try Data(wrapper.utf8).write(to: wrapperURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapperURL.path)
+        } catch {
+            print("FAIL: подготовка локального rclone backend: \(error)")
+            exit(1)
+        }
+        defer { try? FileManager.default.removeItem(at: rcloneFixtureRoot) }
+
+        let service = RcloneService(executableURL: wrapperURL)
         let historyURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("yd-download-history-\(UUID().uuidString).json")
         let manager = DownloadManager(
@@ -251,17 +280,45 @@ struct VerifyDownloads {
             "явная замена обновила файл"
         )
 
-        // MARK: - Real Yandex Disk downloads, queue and progress
+        // MARK: - Local rclone backend downloads, queue and progress
 
-        let remoteRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("yd-download-remote-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: true)
+        func writeFixtureFile(at url: URL, size: Int64, seed: UInt8) throws {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            let chunkSize = 1 << 20
+            var remaining = size
+            var chunk = Data()
+            while remaining > 0 {
+                let count = Int(min(Int64(chunkSize), remaining))
+                chunk = Data(repeating: seed, count: count)
+                try handle.write(contentsOf: chunk)
+                remaining -= Int64(count)
+            }
+        }
 
         let remoteFiles: [(name: String, path: String, size: Int64)] = [
-            ("IMG_5087.heic", "Загрузки/for egor/IMG_5087.heic", 2709831),
-            ("IMG_5088.heic", "Загрузки/for egor/IMG_5088.heic", 2578967),
-            ("IMG_5089.heic", "Загрузки/for egor/IMG_5089.heic", 2567620)
+            ("IMG_5087.heic", "Загрузки/for egor/IMG_5087.heic", 1_572_864),
+            ("IMG_5088.heic", "Загрузки/for egor/IMG_5088.heic", 1_048_576),
+            ("IMG_5089.heic", "Загрузки/for egor/IMG_5089.heic", 786_432)
         ]
+
+        do {
+            for (index, file) in remoteFiles.enumerated() {
+                try writeFixtureFile(
+                    at: remoteRoot.appendingPathComponent(file.path),
+                    size: file.size,
+                    seed: UInt8(0x40 + index)
+                )
+            }
+        } catch {
+            print("FAIL: подготовка файлов локального remote: \(error)")
+            failures += 1
+        }
 
         let remoteRequests = remoteFiles.map { file in
             DownloadRequest(
@@ -335,13 +392,25 @@ struct VerifyDownloads {
         let queuedSource = fixtureRoot.appendingPathComponent("queued.txt")
         try? Data("queued content".utf8).write(to: queuedSource)
 
+        let longSize: Int64 = 16 * 1024 * 1024
+        do {
+            try writeFixtureFile(
+                at: remoteRoot.appendingPathComponent("Загрузки/master_tseh_2026_4K.mov"),
+                size: longSize,
+                seed: 0x7A
+            )
+        } catch {
+            print("FAIL: подготовка файла для отмены: \(error)")
+            failures += 1
+        }
+
         let longRequest = DownloadRequest(
             accountID: "test",
             remoteName: "YD",
             sourcePath: "Загрузки/master_tseh_2026_4K.mov",
             name: "master_tseh_2026_4K.mov",
             isDirectory: false,
-            expectedSize: 20952675801,
+            expectedSize: longSize,
             destinationURL: cancelRoot.appendingPathComponent("master_tseh_2026_4K.mov"),
             allowOverwrite: true
         )

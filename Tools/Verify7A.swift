@@ -41,7 +41,7 @@ struct Verify7A {
             driveType: nil
         )
         check(googleOptions["type"] == "drive", "Google: backend drive")
-        check(googleOptions["scope"] == "drive.readonly", "Google: минимальный scope drive.readonly")
+        check(googleOptions["scope"] == "drive", "Google: write-capable scope drive")
         check(googleOptions["client_id"] == "test-client-id", "Google: собственный client_id попадает в блоб")
         check(googleOptions["client_secret"] == "test-client-secret", "Google: client_secret попадает в блоб")
 
@@ -55,8 +55,8 @@ struct Verify7A {
             clientID: nil, clientSecret: nil, driveType: "business"
         )
         check(oneOptions["drive_type"] == "business", "OneDrive: выбор личного/рабочего диска")
-        check(oneOptions["access_scopes"] == "Files.Read Files.Read.All Sites.Read.All offline_access",
-              "OneDrive: read-only scopes из документации rclone")
+        check(oneOptions["access_scopes"] == "Files.ReadWrite Files.ReadWrite.All Sites.Read.All offline_access",
+              "OneDrive: write-capable scopes из документации rclone")
 
         do {
             let blob = try CloudProviderProfile.googleDrive.authorizeBlob(
@@ -65,10 +65,47 @@ struct Verify7A {
             check(!blob.contains("=") && !blob.isEmpty, "Base64-блоб без паддинга (декодер rclone)")
             let decoded = Data(base64Encoded: blob + String(repeating: "=", count: (4 - blob.count % 4) % 4))
             let json = decoded.flatMap { String(data: $0, encoding: .utf8) }
-            check(json?.contains("drive.readonly") == true, "Блоб декодируется в JSON опций")
+            check(json?.contains("\"scope\":\"drive\"") == true, "Блоб декодируется в JSON опций с write scope")
         } catch {
             check(false, "Не удалось собрать блоб Google Drive")
         }
+
+        print("— Upload authorization state")
+        check(
+            CloudUploadCapability.state(providerID: .googleDrive, options: ["scope": "drive"]) == .available,
+            "Google: сохранённый scope drive разрешает загрузку"
+        )
+        check(
+            CloudUploadCapability.state(providerID: .googleDrive, options: ["scope": "drive.readonly"]) == .requiresReconnect,
+            "Google: старый drive.readonly требует переподключения"
+        )
+        check(
+            CloudUploadCapability.state(providerID: .googleDrive, options: [:]) == .unknown,
+            "Google: отсутствие сохранённого scope не блокирует попытку"
+        )
+        check(
+            CloudUploadCapability.state(
+                providerID: .oneDrive,
+                options: ["access_scopes": "Files.ReadWrite Files.ReadWrite.All offline_access"]
+            ) == .available,
+            "OneDrive: write scopes разрешают загрузку"
+        )
+        check(
+            CloudUploadCapability.state(providerID: .oneDrive, options: ["access_scopes": "Files.Read"]) == .requiresReconnect,
+            "OneDrive: старые read scopes требуют переподключения"
+        )
+        check(
+            CloudUploadCapability.state(providerID: .dropbox, options: [:]) == .available,
+            "Dropbox: встроенный клиент всегда разрешает загрузку"
+        )
+        check(
+            CloudUploadCapability.state(providerID: .iCloudDrive, options: [:]) == .available,
+            "iCloud Drive: локальная папка разрешает загрузку"
+        )
+        check(
+            CloudUploadCapability.state(providerID: .http, options: [:]) == .unsupported,
+            "Неподдерживаемый провайдер не предлагает загрузку"
+        )
 
         // --- 3. Временный конфиг -----------------------------------------------
 
@@ -317,10 +354,32 @@ struct Verify7A {
             displayName: "Microsoft",
             credentials: CloudAccountCredentials(
                 tokenJSON: "{\"access_token\":\"o\",\"refresh_token\":\"or\"}",
-                options: ["drive_type": "personal"]
+                options: [
+                    "drive_type": "personal",
+                    "access_scopes": "Files.Read Files.Read.All Sites.Read.All offline_access"
+                ]
             )
         )
         check(odAccount?.remoteName.hasPrefix("OD_") == true, "OneDrive: префикс OD_")
+
+        if let gdAccount {
+            check(
+                await manager.uploadAuthorizationState(for: gdAccount) == .requiresReconnect,
+                "Сохранённый read-only Google-токен требует переподключения"
+            )
+        }
+        if let dbxAccount {
+            check(
+                await manager.uploadAuthorizationState(for: dbxAccount) == .available,
+                "Dropbox-аккаунт разрешает загрузку"
+            )
+        }
+        if let odAccount {
+            check(
+                await manager.uploadAuthorizationState(for: odAccount) == .requiresReconnect,
+                "Сохранённые read-only OneDrive scopes требуют переподключения"
+            )
+        }
 
         // Google без client_id отклоняется.
         do {
@@ -390,12 +449,21 @@ struct Verify7A {
                 odAccount,
                 credentials: CloudAccountCredentials(
                     tokenJSON: "{\"access_token\":\"fresh\",\"refresh_token\":\"fresh-r\"}",
-                    options: ["drive_type": "personal"]
+                    options: [
+                        "drive_type": "personal",
+                        "access_scopes": "Files.ReadWrite Files.ReadWrite.All Sites.Read.All offline_access"
+                    ]
                 )
             )
             let refreshed = (try? secretStore.readToken(for: odAccount.appAccountID!)) ?? ""
             check(refreshed.contains("fresh-r"), "Переподключение заменяет секреты в Keychain")
             check(manager.account(forID: odAccount.id) != nil, "Идентификатор подключения сохранён")
+            if let reconnected = manager.account(forID: odAccount.id) {
+                check(
+                    await manager.uploadAuthorizationState(for: reconnected) == .available,
+                    "Переподключение с write scopes разрешает загрузку"
+                )
+            }
         }
 
         // Перезагрузка менеджера: аккаунты восстанавливаются из accounts.json.

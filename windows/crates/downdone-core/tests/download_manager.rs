@@ -201,6 +201,8 @@ fn request(kind: Kind, name: &str) -> DownloadRequest {
         public_key: None,
         provider_id: String::new(),
         engine_id: kind,
+        direction: downdone_core::models::download_job::JobDirection::Download,
+        destination_remote_path: String::new(),
         is_directory: false,
         resource_type: LinkResourceType::File,
         source_path: name.into(),
@@ -1004,6 +1006,8 @@ fn launch_recovery_pauses_resumable_and_interrupts_nonresumable() {
             public_key: None,
             provider_id: String::new(),
             engine_id: kind,
+            direction: downdone_core::models::download_job::JobDirection::Download,
+            destination_remote_path: String::new(),
             is_directory: false,
             resource_type: LinkResourceType::File,
             source_path: format!("src-{:?}", kind),
@@ -1345,4 +1349,264 @@ async fn transient_network_errors_classify_and_auto_resume_up_to_max_attempts() 
     let cleaned = f.normal.cleaned_jobs.lock().unwrap();
     assert!(cleaned.contains(&id));
     assert!(cleaned.contains(&perm_id));
+}
+
+fn upload_request(
+    source: &str,
+    account: &str,
+    remote: &str,
+    destination: &str,
+    allow_overwrite: bool,
+) -> DownloadRequest {
+    DownloadRequest {
+        account_id: account.into(),
+        remote_name: remote.into(),
+        public_key: None,
+        provider_id: "yandex-disk".into(),
+        engine_id: Kind::Rclone,
+        direction: downdone_core::models::download_job::JobDirection::Upload,
+        destination_remote_path: destination.into(),
+        is_directory: false,
+        resource_type: LinkResourceType::File,
+        source_path: source.into(),
+        name: source.rsplit('/').next().unwrap_or(source).into(),
+        local_path: source.into(),
+        expected_size: Some(1000),
+        allow_overwrite,
+        metadata: BTreeMap::new(),
+        torrent: None,
+        transient_source_url: None,
+    }
+}
+
+#[tokio::test]
+async fn upload_direction_identity_retry_and_cancel_are_safe() {
+    let f = Fixture::new(2);
+    let source = "C:/local/source.bin";
+    let first = f.manager.enqueue(vec![upload_request(
+        source,
+        "account",
+        "YD",
+        "cloud-one/source.bin",
+        false,
+    )])[0];
+    let second = f.manager.enqueue(vec![upload_request(
+        source,
+        "account",
+        "YD",
+        "cloud-two/source.bin",
+        false,
+    )])[0];
+    assert_ne!(first, second);
+    tick().await;
+    assert_eq!(status(&f.manager, first), Status::Preparing);
+    assert_eq!(status(&f.manager, second), Status::Queued);
+
+    let job = f
+        .manager
+        .jobs()
+        .into_iter()
+        .find(|j| j.persisted.id == first)
+        .unwrap();
+    assert!(job.is_upload());
+    assert!(!f.manager.can_pause(&job));
+    assert_eq!(job.display_destination(), "YD:cloud-one/source.bin");
+
+    f.rclone.fail.store(true, Ordering::SeqCst);
+    *f.rclone.fail_message.lock().unwrap() = "transfer failed".into();
+    f.rclone.done.notify_one();
+    tick().await;
+    assert_eq!(status(&f.manager, first), Status::Failed);
+    f.manager.remove_job(first);
+    assert!(f
+        .manager
+        .jobs()
+        .iter()
+        .any(|j| j.persisted.id == second));
+    f.manager.cancel(second).await;
+
+    // Retry keeps upload conflicts protected instead of enabling overwrite.
+    let r = Fixture::new(1);
+    r.rclone.fail.store(true, Ordering::SeqCst);
+    *r.rclone.fail_message.lock().unwrap() = "transfer failed".into();
+    let failed = r.manager.enqueue(vec![upload_request(
+        source,
+        "account",
+        "YD",
+        "cloud-retry/source.bin",
+        false,
+    )])[0];
+    tick().await;
+    r.rclone.done.notify_one();
+    tick().await;
+    let retried = r.manager.retry(failed).unwrap();
+    let retried_job = r
+        .manager
+        .jobs()
+        .into_iter()
+        .find(|j| j.persisted.id == retried)
+        .unwrap();
+    assert!(!retried_job.persisted.allow_overwrite);
+    assert_eq!(retried_job.persisted.bytes_downloaded, 0);
+
+    // Cancelling a queued upload keeps the upload-specific message.
+    let queued = r.manager.enqueue(vec![upload_request(
+        source,
+        "account",
+        "YD",
+        "cloud-three/source.bin",
+        false,
+    )])[0];
+    r.manager.cancel(queued).await;
+    let cancelled = r
+        .manager
+        .jobs()
+        .into_iter()
+        .find(|j| j.persisted.id == queued)
+        .unwrap();
+    assert_eq!(cancelled.persisted.status, Status::Cancelled);
+    assert_eq!(
+        cancelled.persisted.error_message.as_deref(),
+        Some("Upload cancelled before starting.")
+    );
+}
+
+#[tokio::test]
+async fn upload_permission_failure_marks_reconnect_without_retry_overwrite() {
+    let f = Fixture::new(1);
+    f.rclone.fail.store(true, Ordering::SeqCst);
+    *f.rclone.fail_message.lock().unwrap() =
+        downdone_core::downloads::upload::UPLOAD_PERMISSION_DENIED_MARKER.into();
+    let id = f.manager.enqueue(vec![upload_request(
+        "C:/local/source.bin",
+        "account",
+        "YD",
+        "cloud/source.bin",
+        false,
+    )])[0];
+    tick().await;
+    f.rclone.done.notify_one();
+    tick().await;
+    let job = f.manager.jobs().into_iter().find(|j| j.persisted.id == id).unwrap();
+    assert_eq!(job.persisted.status, Status::Failed);
+    assert!(job.upload_needs_reconnect());
+    assert!(job
+        .persisted
+        .error_message
+        .as_deref()
+        .is_some_and(|m| m.contains("Reconnect")));
+    assert!(!f.manager.can_redownload(&job));
+    let retried = f.manager.retry(id).unwrap();
+    let retried = f.manager.jobs().into_iter().find(|j| j.persisted.id == retried).unwrap();
+    assert!(!retried.persisted.allow_overwrite);
+    assert!(!retried.upload_needs_reconnect());
+}
+
+#[test]
+fn upload_persistence_is_backward_compatible_and_roundtrips_direction() {
+    use downdone_core::models::download_job::{DownloadStatus, JobDirection, PersistedDownloadJob};
+
+    let legacy = r#"{
+        "id":"00000000-0000-0000-0000-000000000001",
+        "localPath":"/tmp/old.bin",
+        "status":"completed",
+        "sourcePath":"remote/old.bin",
+        "name":"old.bin"
+    }"#;
+    let old: PersistedDownloadJob = serde_json::from_str(legacy).unwrap();
+    assert_eq!(old.direction, JobDirection::Download);
+    assert!(old.destination_remote_path.is_empty());
+
+    let mut job = DownloadJob::from(old);
+    job.persisted.direction = JobDirection::Upload;
+    job.persisted.remote_name = "YD".into();
+    job.persisted.destination_remote_path = "folder/old.bin".into();
+    job.persisted.status = DownloadStatus::Completed;
+    let json = serde_json::to_string(&job.persisted).unwrap();
+    assert!(json.contains("\"direction\":\"upload\""));
+    assert!(json.contains("\"destinationRemotePath\":\"folder/old.bin\""));
+    let restored: PersistedDownloadJob = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.direction, JobDirection::Upload);
+    assert_eq!(restored.destination_remote_path, "folder/old.bin");
+}
+
+#[tokio::test]
+async fn rclone_upload_cancels_running_process_without_touching_source() {
+    use downdone_core::{
+        cloud::runtime_session::RcloneRuntimeSession, downloads::RcloneDownloadEngine,
+        rclone::service::RcloneConfigMode,
+    };
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.bin");
+    std::fs::write(&source, b"source bytes").unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    struct BlockingRunner {
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+    #[async_trait]
+    impl downdone_core::platform::ProcessRunning for BlockingRunner {
+        async fn run(
+            &self,
+            _: &std::path::Path,
+            args: &[String],
+            _: std::time::Duration,
+            _: Option<&HashMap<String, String>>,
+            _: Option<downdone_core::platform::ProcessOutputHandler>,
+        ) -> Result<
+            downdone_core::platform::ProcessResult,
+            downdone_core::platform::PlatformError,
+        > {
+            self.calls.lock().unwrap().push(args.to_vec());
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+    let engine = Arc::new(RcloneDownloadEngine {
+        rclone_path: "rclone".into(),
+        runner: Arc::new(BlockingRunner {
+            calls: calls.clone(),
+        }),
+        session: Arc::new(RcloneRuntimeSession::new(dir.path()).unwrap()),
+        coordinator: None,
+        mode: RcloneConfigMode::Standard,
+    });
+    let mut engines: HashMap<Kind, Arc<dyn DownloadEngine>> = HashMap::new();
+    engines.insert(Kind::Rclone, engine);
+    let manager = DownloadManager::new(
+        DownloadHistoryStore::new(dir.path().join("store")),
+        Arc::new(Sleep::default()),
+        engines,
+        Arc::new(ManualClock(Mutex::new(Utc::now()))),
+        DownloadManagerConfig::default(),
+    )
+    .unwrap();
+    let request = upload_request(
+        &source.to_string_lossy(),
+        "account",
+        "YD",
+        "folder/source.bin",
+        false,
+    );
+    let id = manager.enqueue(vec![request])[0];
+    for _ in 0..40 {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!manager.can_pause(&manager.jobs()[0]));
+    manager.cancel(id).await;
+    assert_eq!(status(&manager, id), Status::Cancelled);
+    assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls[0][..3],
+        [
+            "copyto",
+            source.to_string_lossy().as_ref(),
+            "YD:folder/source.bin"
+        ]
+    );
 }

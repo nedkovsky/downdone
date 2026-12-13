@@ -21,7 +21,7 @@ export function PrivacyNotice({ language = 'system', provider }: { language?: La
 
   return <section className="privacy-notice">
     {provider ? <>
-      <p>{text('Browse and download cloud files on this device. Files and credentials go to the provider, not to DownDone’s server.', 'Просмотр и скачивание облачных файлов выполняются на этом устройстве. Файлы и учётные данные передаются провайдеру, а не серверу DownDone.')}</p>
+      <p>{text('Browse, download, and upload cloud files on this device. Files and credentials go to the provider, not to DownDone’s server.', 'Просмотр, скачивание и загрузка облачных файлов выполняются на этом устройстве. Файлы и учётные данные передаются провайдеру, а не серверу DownDone.')}</p>
       {provider !== 'google-drive' && <p>{text('Authorization uses rclone’s OAuth client. Review the requested permissions on the provider’s website.', 'Для авторизации используется OAuth-клиент rclone. Проверьте запрашиваемые разрешения на сайте провайдера.')}</p>}
       {provider === 'google-drive' && <>
         <p>{text('Use your own Desktop OAuth client. Google’s Personal mode is limited to the project creator; public clients may require verification. Publishing a project does not replace verification.', 'Используйте собственный OAuth-клиент типа Desktop. Режим Personal у Google доступен только создателю проекта; публичным клиентам может требоваться проверка. Публикация проекта не заменяет проверку.')}</p>

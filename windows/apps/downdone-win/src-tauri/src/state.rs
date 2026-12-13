@@ -44,7 +44,7 @@ use downdone_core::{
     torrent::{TorrentDownloadEngine, TorrentRuntimeConfig},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -609,14 +609,43 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    detect_open_target_from_args_in(args, None)
+}
+
+pub fn detect_open_target_from_args_in_dir<I, S>(
+    args: I,
+    cwd: &std::path::Path,
+) -> Option<PendingOpenTargetDto>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    detect_open_target_from_args_in(args, Some(cwd))
+}
+
+fn detect_open_target_from_args_in<I, S>(
+    args: I,
+    cwd: Option<&std::path::Path>,
+) -> Option<PendingOpenTargetDto>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     for raw in args {
         let trimmed = raw.as_ref().trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.to_ascii_lowercase().starts_with("downdone://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("downdone://") {
             return Some(PendingOpenTargetDto {
                 kind: "p2pShare".into(),
+                value: trimmed.to_string(),
+            });
+        }
+        if lower.starts_with("magnet:") {
+            return Some(PendingOpenTargetDto {
+                kind: "link".into(),
                 value: trimmed.to_string(),
             });
         }
@@ -625,17 +654,61 @@ where
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("torrent"));
-        if is_torrent_ext
-            && std::fs::symlink_metadata(path)
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        if !is_torrent_ext {
+            continue;
+        }
+        let resolved = if path.is_absolute() {
+            path.to_owned()
+        } else if let Some(cwd) = cwd {
+            cwd.join(path)
+        } else {
+            path.to_owned()
+        };
+        if std::fs::symlink_metadata(&resolved)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
         {
             return Some(PendingOpenTargetDto {
                 kind: "torrentFile".into(),
-                value: trimmed.to_string(),
+                value: resolved.to_string_lossy().into_owned(),
             });
         }
     }
     None
+}
+
+#[derive(Default)]
+pub struct OpenTargetInbox {
+    queue: Mutex<VecDeque<PendingOpenTargetDto>>,
+}
+
+impl OpenTargetInbox {
+    pub fn with_startup_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut queue = VecDeque::new();
+        if let Some(target) = detect_open_target_from_args(args) {
+            queue.push_back(target);
+        }
+        Self {
+            queue: Mutex::new(queue),
+        }
+    }
+
+    pub fn push(&self, target: PendingOpenTargetDto) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(target);
+    }
+
+    fn take(&self) -> Option<PendingOpenTargetDto> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
 }
 
 pub struct AppState {
@@ -665,7 +738,7 @@ pub struct AppState {
     pub p2p_receives: Mutex<HashMap<String, ActiveP2pReceive>>,
     pub p2p_receive_offsets: Mutex<HashMap<String, HashMap<u32, u64>>>,
     pub p2p_resume_store: P2pResumeStore,
-    pub pending_open_target: Mutex<Option<PendingOpenTargetDto>>,
+    pub open_targets: Arc<OpenTargetInbox>,
     pub system_remotes: Arc<RwLock<Vec<RemoteConnection>>>,
     pub cached_account_names: RwLock<HashMap<String, String>>,
     pub account_statuses: RwLock<HashMap<String, AccountUiStatus>>,
@@ -684,6 +757,10 @@ type PlatformServices = (
 );
 impl AppState {
     pub fn new() -> Result<Self, CommandError> {
+        Self::new_with_open_targets(Arc::new(OpenTargetInbox::default()))
+    }
+
+    pub fn new_with_open_targets(open_targets: Arc<OpenTargetInbox>) -> Result<Self, CommandError> {
         #[cfg(windows)]
         let (paths, secrets, locator, runner, sleep): PlatformServices = {
             use downdone_platform_win::*;
@@ -707,6 +784,10 @@ impl AppState {
             )
         };
         Self::with_platform(paths, secrets, locator, runner, sleep)
+            .map(|mut state| {
+                state.open_targets = open_targets;
+                state
+            })
     }
     pub fn with_platform(
         paths: Arc<dyn ApplicationPathsProvider>,
@@ -890,7 +971,7 @@ impl AppState {
         if let Err(e) = p2p_resume_store.prune_expired() {
             tracing::warn!("Could not prune expired P2P resume checkpoints: {e}");
         }
-        let pending_open_target = detect_open_target_from_args(std::env::args().skip(1));
+
         let mobile_transfer = crate::mobile_transfer::MobileTransfer::new(
             lan_manager.clone(),
             download_manager.clone(),
@@ -924,7 +1005,7 @@ impl AppState {
             p2p_receives: Mutex::new(HashMap::new()),
             p2p_receive_offsets: Mutex::new(HashMap::new()),
             p2p_resume_store,
-            pending_open_target: Mutex::new(pending_open_target),
+            open_targets: Arc::new(OpenTargetInbox::default()),
             system_remotes,
             cached_account_names: RwLock::new(HashMap::new()),
             account_statuses: RwLock::new(HashMap::new()),
@@ -946,10 +1027,7 @@ impl AppState {
     }
 
     pub fn take_pending_open_target(&self) -> Option<PendingOpenTargetDto> {
-        self.pending_open_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        self.open_targets.take()
     }
 
     pub fn shutdown(&self) {
@@ -1461,5 +1539,56 @@ mod tests {
             detect_open_target_from_args(["/nonexistent/path/missing.torrent"]),
             None
         );
+    }
+
+    #[test]
+    fn resolves_secondary_relative_torrent_against_supplied_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let torrent_path = dir.path().join("relative.torrent");
+        std::fs::write(&torrent_path, b"d4:infod4:name1:ae").unwrap();
+        let detected =
+            detect_open_target_from_args_in_dir(["downDone.exe", "relative.torrent"], dir.path());
+        assert_eq!(
+            detected.as_ref().map(|target| target.kind.as_str()),
+            Some("torrentFile")
+        );
+        assert_eq!(
+            detected.map(|target| target.value),
+            Some(torrent_path.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn detects_magnet_as_link_target() {
+        assert_eq!(
+            detect_open_target_from_args(["magnet:?xt=urn:btih:abc"]),
+            Some(PendingOpenTargetDto {
+                kind: "link".into(),
+                value: "magnet:?xt=urn:btih:abc".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn open_target_inbox_preserves_startup_and_secondary_targets_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let torrent_path = dir.path().join("startup.torrent");
+        std::fs::write(&torrent_path, b"d4:infod4:name1:ae").unwrap();
+        let startup = torrent_path.to_string_lossy().into_owned();
+        let inbox = OpenTargetInbox::with_startup_args([startup.as_str()]);
+        let secondary = PendingOpenTargetDto {
+            kind: "p2pShare".into(),
+            value: "downdone://s/secondary#secret".into(),
+        };
+        inbox.push(secondary.clone());
+        assert_eq!(
+            inbox.take(),
+            Some(PendingOpenTargetDto {
+                kind: "torrentFile".into(),
+                value: startup,
+            })
+        );
+        assert_eq!(inbox.take(), Some(secondary));
+        assert_eq!(inbox.take(), None);
     }
 }

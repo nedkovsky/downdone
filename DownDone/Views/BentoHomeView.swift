@@ -855,6 +855,9 @@ private struct BentoActiveDownloadRow: View {
         if isSeeding {
             return "arrow.up.doc"
         }
+        if job.isUpload {
+            return job.isDirectory ? "arrow.up.folder" : "arrow.up.doc"
+        }
         return switch job.engineID {
         case .torrent: "arrow.down.doc"
         case .ytdlp: "play.rectangle"
@@ -913,9 +916,11 @@ private struct BentoActiveDownloadRow: View {
             if let eta = DownloadFormatter.eta(job.eta), let progress = job.progress, progress < 1 {
                 parts.append(eta)
             }
-            return parts.isEmpty ? L10n.t("Downloading…") : parts.joined(separator: " · ")
+            return parts.isEmpty
+                ? (job.isUpload ? L10n.t("Uploading…") : L10n.t("Downloading…"))
+                : parts.joined(separator: " · ")
         default:
-            return job.status.title
+            return job.displayStatusTitle
         }
     }
 }
@@ -957,6 +962,7 @@ private struct BentoProgressBar: View {
 // MARK: - Recent Completed Row
 
 private struct BentoRecentRow: View {
+    @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var downloads: DownloadManager
     let job: DownloadJob
     let palette: BentoPalette
@@ -971,7 +977,7 @@ private struct BentoRecentRow: View {
         if let message = job.errorMessage, !message.isEmpty {
             return message
         }
-        return job.status.title
+        return job.displayStatusTitle
     }
 
     var body: some View {
@@ -981,7 +987,7 @@ private struct BentoRecentRow: View {
                 .frame(height: 1)
 
             HStack(spacing: 10) {
-                if job.status == .completed {
+                if job.status == .completed && !job.isUpload {
                     Button {
                         if FileManager.default.fileExists(atPath: job.destinationURL.path) {
                             NSWorkspace.shared.activateFileViewerSelecting([job.destinationURL])
@@ -996,17 +1002,30 @@ private struct BentoRecentRow: View {
                         .help(problemHelpText)
                 }
 
+                if job.uploadNeedsReconnect {
+                    BentoRoundButton(
+                        systemImage: "person.crop.circle.badge.exclamationmark",
+                        help: L10n.t("Reconnect"),
+                        palette: palette,
+                        size: 24,
+                        iconSize: 10
+                    ) {
+                        appModel.navigate(to: .settings)
+                    }
+                    .accessibilityLabel(L10n.t("Reconnect"))
+                }
+
                 if canRetry {
                     BentoRoundButton(
                         systemImage: "arrow.clockwise",
-                        help: L10n.t("Retry download"),
+                        help: job.isUpload ? L10n.t("Retry upload") : L10n.t("Retry download"),
                         palette: palette,
                         size: 24,
                         iconSize: 10
                     ) {
                         downloads.retry(jobID: job.id)
                     }
-                    .accessibilityLabel(L10n.t("Retry download"))
+                    .accessibilityLabel(job.isUpload ? L10n.t("Retry upload") : L10n.t("Retry download"))
                 }
             }
             .padding(.vertical, 10)
@@ -1065,8 +1084,11 @@ private struct BentoRecentRow: View {
             parts.append(size)
         }
         if job.status != .completed {
-            parts.append(job.status.title)
+            parts.append(job.displayStatusTitle)
         } else {
+            if job.isUpload {
+                parts.append(L10n.t("Uploaded"))
+            }
             parts.append(relativeDate(job.historyDate))
         }
         return parts.joined(separator: " · ")

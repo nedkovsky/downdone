@@ -576,6 +576,8 @@ fn rclone_engine_pause_eligibility_and_http_sidecar_preparation() {
             public_key: None,
             provider_id: "yandex-disk".into(),
             engine_id: DownloadEngineKind::Rclone,
+            direction: downdone_core::models::download_job::JobDirection::Download,
+            destination_remote_path: String::new(),
             is_directory: is_dir,
             resource_type: if is_dir {
                 LinkResourceType::Folder
@@ -748,6 +750,8 @@ async fn rclone_folder_pause_and_resume_preserves_directory() {
         public_key: None,
         provider_id: "yandex-disk".into(),
         engine_id: DownloadEngineKind::Rclone,
+        direction: downdone_core::models::download_job::JobDirection::Download,
+        destination_remote_path: String::new(),
         is_directory: true,
         resource_type: LinkResourceType::Folder,
         source_path: "MyFolder".into(),
@@ -776,4 +780,258 @@ async fn rclone_folder_pause_and_resume_preserves_directory() {
     }
     assert_eq!(manager.jobs()[0].persisted.status, DownloadStatus::Completed);
     assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn upload_arguments_copy_only_and_protect_conflicts() {
+    let source = Path::new("/tmp/local source folder");
+    let args = build_upload_args(source, "YD:parent/name", false, false, None, None);
+    assert_eq!(
+        &args[..3],
+        ["copyto", "/tmp/local source folder", "YD:parent/name"]
+    );
+    assert!(args.contains(&"--ignore-existing".to_string()));
+    assert!(!args.iter().any(|a| matches!(
+        a.as_str(),
+        "sync" | "move" | "delete" | "deletefile" | "--partial-suffix"
+    )));
+
+    let replace = build_upload_args(source, "YD:parent/name", false, true, None, None);
+    assert!(!replace.contains(&"--ignore-existing".to_string()));
+
+    let folder = build_upload_args(source, "YD:parent/folder", true, false, None, None);
+    assert_eq!(&folder[..3], ["copy", "/tmp/local source folder", "YD:parent/folder"]);
+    assert!(folder.contains(&"--create-empty-src-dirs".to_string()));
+    assert!(folder.contains(&"--ignore-existing".to_string()));
+}
+
+fn upload_job(
+    source: &Path,
+    destination: &str,
+    is_directory: bool,
+) -> downdone_core::models::download_job::DownloadJob {
+    use downdone_core::models::download_job::{
+        DownloadJob, JobDirection, LinkResourceType, PersistedDownloadJob,
+    };
+    DownloadJob::from(PersistedDownloadJob {
+        id: Uuid::new_v4(),
+        account_id: "acc".into(),
+        remote_name: "YD".into(),
+        public_key: None,
+        provider_id: "yandex-disk".into(),
+        engine_id: downdone_core::models::download_job::DownloadEngineKind::Rclone,
+        direction: JobDirection::Upload,
+        destination_remote_path: destination.into(),
+        is_directory,
+        resource_type: if is_directory {
+            LinkResourceType::Folder
+        } else {
+            LinkResourceType::File
+        },
+        source_path: source.to_string_lossy().into_owned(),
+        name: source.file_name().unwrap().to_string_lossy().into_owned(),
+        local_path: source.to_string_lossy().into_owned(),
+        expected_size: None,
+        allow_overwrite: false,
+        metadata: BTreeMap::new(),
+        added_at: Utc::now(),
+        status: downdone_core::models::download_job::DownloadStatus::Downloading,
+        started_at: None,
+        completed_at: None,
+        bytes_downloaded: 0,
+        total_bytes: None,
+        error_message: None,
+        torrent: None,
+        media_options_json: None,
+        selected_torrent_files: None,
+        torrent_metadata_path: None,
+        provider_label: None,
+        media_thumbnail_url: None,
+        schema_version: 5,
+    })
+}
+
+#[tokio::test]
+async fn fake_runner_upload_progress_failure_and_permission() {
+    use downdone_core::{
+        downloads::{DownloadEngine, DownloadExecutionOutcome, JobControl, RcloneDownloadEngine},
+        rclone::service::RcloneConfigMode,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source file.txt");
+    std::fs::write(&source, b"local bytes").unwrap();
+    let runner = Arc::new(TestRunner::default());
+    let mut success = step(0, "", "");
+    success.progress = true;
+    runner.steps.lock().unwrap().push_back(success);
+    let engine = RcloneDownloadEngine {
+        rclone_path: "rclone".into(),
+        runner: runner.clone(),
+        session: Arc::new(RcloneRuntimeSession::new(root.path()).unwrap()),
+        coordinator: None,
+        mode: RcloneConfigMode::Standard,
+    };
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let sink = progress.clone();
+    let outcome = engine
+        .execute(
+            &upload_job(&source, "parent/source file.txt", false),
+            JobControl::default(),
+            Arc::new(move |p| sink.lock().unwrap().push(p)),
+        )
+        .await;
+    assert_eq!(outcome, DownloadExecutionOutcome::Completed);
+    assert_eq!(std::fs::read(&source).unwrap(), b"local bytes");
+    let snapshots = progress.lock().unwrap();
+    assert!(snapshots.iter().any(|p| p.bytes_downloaded == 17));
+    assert!(snapshots.iter().any(|p| p.total_bytes == Some(30)));
+    drop(snapshots);
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(
+        calls[0].0[..3],
+        [
+            "copyto",
+            source.to_string_lossy().as_ref(),
+            "YD:parent/source file.txt"
+        ]
+    );
+    assert!(calls[0].0.contains(&"--ignore-existing".to_string()));
+    drop(calls);
+
+    let runner = Arc::new(TestRunner::default());
+    runner
+        .steps
+        .lock()
+        .unwrap()
+        .push_back(step(1, "", "transfer failed"));
+    let engine = RcloneDownloadEngine {
+        rclone_path: "rclone".into(),
+        runner: runner.clone(),
+        session: Arc::new(RcloneRuntimeSession::new(root.path()).unwrap()),
+        coordinator: None,
+        mode: RcloneConfigMode::Standard,
+    };
+    let outcome = engine
+        .execute(
+            &upload_job(&source, "parent/source file.txt", false),
+            JobControl::default(),
+            Arc::new(|_| {}),
+        )
+        .await;
+    assert!(
+        matches!(outcome, DownloadExecutionOutcome::Failed(ref m) if m.contains("transfer failed"))
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), b"local bytes");
+
+    let runner = Arc::new(TestRunner::default());
+    runner
+        .steps
+        .lock()
+        .unwrap()
+        .push_back(step(1, "", "403 Forbidden: insufficient permissions"));
+    let engine = RcloneDownloadEngine {
+        rclone_path: "rclone".into(),
+        runner: runner.clone(),
+        session: Arc::new(RcloneRuntimeSession::new(root.path()).unwrap()),
+        coordinator: None,
+        mode: RcloneConfigMode::Standard,
+    };
+    let outcome = engine
+        .execute(
+            &upload_job(&source, "parent/source file.txt", false),
+            JobControl::default(),
+            Arc::new(|_| {}),
+        )
+        .await;
+    assert!(matches!(
+        outcome,
+        DownloadExecutionOutcome::Failed(ref m)
+            if m == downdone_core::downloads::upload::UPLOAD_PERMISSION_DENIED_MARKER
+    ));
+
+    // Malformed persisted destinations are rejected before any process starts.
+    let runner = Arc::new(TestRunner::default());
+    let engine = RcloneDownloadEngine {
+        rclone_path: "rclone".into(),
+        runner: runner.clone(),
+        session: Arc::new(RcloneRuntimeSession::new(root.path()).unwrap()),
+        coordinator: None,
+        mode: RcloneConfigMode::Standard,
+    };
+    let outcome = engine
+        .execute(
+            &upload_job(&source, "../escape.txt", false),
+            JobControl::default(),
+            Arc::new(|_| {}),
+        )
+        .await;
+    assert!(matches!(outcome, DownloadExecutionOutcome::Failed(ref m) if m.contains("invalid")));
+    assert!(runner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn actual_rclone_local_backend_upload_preserves_tree_and_conflicts() {
+    use std::process::Command;
+
+    if Command::new("rclone").arg("version").output().is_err() {
+        eprintln!("rclone not available; skipping local-backend integration test");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source folder");
+    let target = root.path().join("target");
+    std::fs::create_dir_all(source.join("empty dir")).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(source.join("visible.txt"), b"visible").unwrap();
+    std::fs::write(source.join(".hidden"), b"hidden").unwrap();
+    std::fs::write(source.join("юникод с пробелами.txt"), b"unicode").unwrap();
+    let config = root.path().join("rclone.conf");
+    std::fs::write(&config, "[dest]\ntype = local\n").unwrap();
+
+    let run = |allow_overwrite: bool| {
+        let destination = format!("dest:{}", target.join("uploaded folder").display());
+        let args = build_upload_args(
+            &source,
+            &destination,
+            true,
+            allow_overwrite,
+            Some(&config),
+            None,
+        );
+        let output = Command::new("rclone").args(&args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "rclone failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(false);
+    let uploaded = target.join("uploaded folder");
+    assert_eq!(std::fs::read(uploaded.join("visible.txt")).unwrap(), b"visible");
+    assert_eq!(std::fs::read(uploaded.join(".hidden")).unwrap(), b"hidden");
+    assert_eq!(
+        std::fs::read(uploaded.join("юникод с пробелами.txt")).unwrap(),
+        b"unicode"
+    );
+    assert!(uploaded.join("empty dir").is_dir());
+
+    // Conflict without replacement keeps the remote file and still copies new files.
+    std::fs::write(source.join("visible.txt"), b"changed").unwrap();
+    std::fs::write(source.join("new.txt"), b"new").unwrap();
+    run(false);
+    assert_eq!(
+        std::fs::read(uploaded.join("visible.txt")).unwrap(),
+        b"visible"
+    );
+    assert_eq!(std::fs::read(uploaded.join("new.txt")).unwrap(), b"new");
+    assert_eq!(std::fs::read(source.join("visible.txt")).unwrap(), b"changed");
+
+    // Explicit replacement changes only the confirmed item; source stays intact.
+    run(true);
+    assert_eq!(
+        std::fs::read(uploaded.join("visible.txt")).unwrap(),
+        b"changed"
+    );
+    assert_eq!(std::fs::read(source.join("visible.txt")).unwrap(), b"changed");
 }

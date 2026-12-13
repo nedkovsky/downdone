@@ -17,6 +17,7 @@ import type {
   EnqueueMediaRequest,
   EnqueueRcloneRequest,
   EnqueueTorrentRequest,
+  EnqueueUploadRequest,
   LanMobileSnapshot,
   LanFtpSettings,
   LanNote,
@@ -114,6 +115,10 @@ export const api = {
   deleteAccount: (accountId: string) => invoke<void>('delete_account', { accountId }),
   listDirectory: (accountId: string, remotePath: string) =>
     invoke<DirectoryListingDto>('list_directory', { accountId, remotePath }),
+  uploadAuthorizationState: (accountId: string) =>
+    invoke<string>('upload_authorization_state', { accountId }),
+  enqueueUploads: (request: EnqueueUploadRequest) =>
+    invoke<string[]>('enqueue_uploads', { request }),
 
   listDownloads: () => invoke<DownloadJobDto[]>('list_downloads'),
   enqueueRcloneDownloads: (request: EnqueueRcloneRequest) =>
@@ -204,6 +209,8 @@ export const api = {
   registerTorrentAssociation: () =>
     invoke<TorrentAssociationStatusDto>('register_torrent_association'),
   takePendingOpenTarget: () => invoke<PendingOpenTargetDto | null>('take_pending_open_target'),
+  onOpenTarget: (callback: () => void) =>
+    listen('app:open-target', () => callback()),
 
   checkYtdlpUpdate: () => invoke<YtdlpUpdateInfoDto>('check_ytdlp_update'),
   checkComponentUpdates: (force = false) =>

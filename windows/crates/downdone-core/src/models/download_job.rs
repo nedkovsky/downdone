@@ -7,6 +7,16 @@ use std::collections::BTreeMap;
 use url::Url;
 use uuid::Uuid;
 
+/// Direction of a transfer job. Persisted jobs written before this field
+/// existed decode as downloads, so older history never becomes uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobDirection {
+    #[default]
+    Download,
+    Upload,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DownloadStatus {
@@ -154,6 +164,12 @@ pub struct PersistedDownloadJob {
     pub provider_id: String,
     #[serde(rename = "engineID")]
     pub engine_id: DownloadEngineKind,
+    #[serde(default)]
+    pub direction: JobDirection,
+    /// Upload jobs only: destination path inside the remote (no `remote:`
+    /// prefix). Empty for downloads.
+    #[serde(rename = "destinationRemotePath", default)]
+    pub destination_remote_path: String,
     pub is_directory: bool,
     pub resource_type: LinkResourceType,
     pub source_path: String,
@@ -216,6 +232,10 @@ struct JobInput {
     #[serde(rename = "engineID", default)]
     engine_id: Option<DownloadEngineKind>,
     #[serde(default)]
+    direction: JobDirection,
+    #[serde(default)]
+    destination_remote_path: String,
+    #[serde(default)]
     is_directory: bool,
     #[serde(default)]
     resource_type: Option<LinkResourceType>,
@@ -274,6 +294,8 @@ impl<'de> Deserialize<'de> for PersistedDownloadJob {
             public_key: j.public_key,
             provider_id: j.provider_id,
             engine_id,
+            direction: j.direction,
+            destination_remote_path: j.destination_remote_path,
             is_directory: j.is_directory,
             resource_type: j.resource_type.unwrap_or(if j.is_directory {
                 LinkResourceType::Folder
@@ -355,6 +377,8 @@ impl DownloadJob {
             public_key: None,
             provider_id,
             engine_id,
+            direction: JobDirection::Download,
+            destination_remote_path: String::new(),
             is_directory,
             resource_type,
             source_path,
@@ -376,7 +400,7 @@ impl DownloadJob {
             torrent_metadata_path: None,
             provider_label,
             media_thumbnail_url: None,
-            schema_version: 4,
+            schema_version: 5,
         }
     }
 
@@ -506,6 +530,47 @@ impl DownloadJob {
         let mut job = Self::from(persisted);
         job.transient_source_url = transient_source_url;
         job
+    }
+
+    /// Upload jobs only. The local item being copied is stored in
+    /// `local_path`; `destination_remote_path` names the cloud destination.
+    pub fn is_upload(&self) -> bool {
+        self.persisted.direction == JobDirection::Upload
+    }
+
+    /// Set when a provider rejected an upload for missing write permission.
+    /// The UI can offer a direct reconnect action without affecting downloads.
+    pub fn upload_needs_reconnect(&self) -> bool {
+        self.is_upload()
+            && self
+                .persisted
+                .metadata
+                .get("uploadNeedsReconnect")
+                .is_some_and(|v| v == "true")
+    }
+
+    /// `REMOTE:path` destination for an upload. An empty remote name is only
+    /// valid for local-folder (iCloud Drive) jobs, which never call rclone.
+    pub fn upload_destination_spec(&self) -> Option<String> {
+        if !self.is_upload() {
+            return None;
+        }
+        crate::downloads::upload::upload_destination_spec_optional(
+            &self.persisted.remote_name,
+            &self.persisted.destination_remote_path,
+        )
+        .ok()
+    }
+
+    /// Human-readable destination for UI. Uploads show the remote path;
+    /// downloads keep showing the local path.
+    pub fn display_destination(&self) -> String {
+        if self.is_upload() {
+            return self
+                .upload_destination_spec()
+                .unwrap_or_else(|| self.persisted.destination_remote_path.clone());
+        }
+        self.persisted.local_path.clone()
     }
 
     pub fn source_spec(&self) -> String {

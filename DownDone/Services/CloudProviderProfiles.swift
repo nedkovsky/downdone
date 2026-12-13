@@ -21,11 +21,11 @@ struct CloudProviderProfile: Sendable, Identifiable {
     var summary: String {
         switch providerID {
         case .googleDrive:
-            L10n.t("Browse and download Google Drive files. Requests the drive.readonly scope for downloading.")
+            L10n.t("Browse, download, and upload Google Drive files. Requests the drive scope for read/write access.")
         case .dropbox:
-            L10n.t("Browse and download Dropbox files. Uses rclone's built-in OAuth client: no app registration required.")
+            L10n.t("Browse, download, and upload Dropbox files. Uses rclone's built-in OAuth client: no app registration required.")
         case .oneDrive:
-            L10n.t("Browse and download OneDrive files (personal or business drive). Uses rclone's built-in OAuth client.")
+            L10n.t("Browse, download, and upload OneDrive files (personal or business drive). Uses rclone's built-in OAuth client.")
         default:
             ""
         }
@@ -97,14 +97,15 @@ struct CloudProviderProfile: Sendable, Identifiable {
         options["type"] = backendType
         switch providerID {
         case .googleDrive:
-            // Минимальный scope для просмотра и скачивания.
-            options["scope"] = "drive.readonly"
+            // Read/write scope. Existing read-only tokens keep their stored
+            // `drive.readonly` option and are never treated as upgraded.
+            options["scope"] = "drive"
         case .dropbox:
             break
         case .oneDrive:
             options["drive_type"] = driveType == "business" ? "business" : "personal"
-            // Read-only scopes из документации rclone (--onedrive-access-scopes).
-            options["access_scopes"] = "Files.Read Files.Read.All Sites.Read.All offline_access"
+            // Write-capable scopes: browsing, downloads, and uploads.
+            options["access_scopes"] = "Files.ReadWrite Files.ReadWrite.All Sites.Read.All offline_access"
         default:
             break
         }

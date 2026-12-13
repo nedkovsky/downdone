@@ -59,6 +59,7 @@ struct ProviderCapabilities: OptionSet, Hashable, Sendable {
     static let authentication = ProviderCapabilities(rawValue: 1 << 5)
     static let metadata = ProviderCapabilities(rawValue: 1 << 6)
     static let resume = ProviderCapabilities(rawValue: 1 << 7)
+    static let upload = ProviderCapabilities(rawValue: 1 << 8)
 
     static let yandexDisk: ProviderCapabilities = [
         .accountConnection,
@@ -66,6 +67,7 @@ struct ProviderCapabilities: OptionSet, Hashable, Sendable {
         .publicLinks,
         .singleFileDownload,
         .folderDownload,
+        .upload,
         .authentication,
         .metadata,
         .resume
@@ -80,6 +82,7 @@ struct ProviderCapabilities: OptionSet, Hashable, Sendable {
         .publicLinks,
         .singleFileDownload,
         .folderDownload,
+        .upload,
         .authentication,
         .metadata
     ]
@@ -91,6 +94,7 @@ struct ProviderCapabilities: OptionSet, Hashable, Sendable {
         .publicLinks,
         .singleFileDownload,
         .folderDownload,
+        .upload,
         .authentication,
         .metadata
     ]
@@ -102,6 +106,7 @@ struct ProviderCapabilities: OptionSet, Hashable, Sendable {
         .publicLinks,
         .singleFileDownload,
         .folderDownload,
+        .upload,
         .authentication,
         .metadata
     ]

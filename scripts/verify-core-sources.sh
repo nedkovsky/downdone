@@ -52,6 +52,7 @@ SERVICES_CORE=(
     DownDone/Services/DownloadHistoryStore.swift
     DownDone/Services/RcloneRuntimeSession.swift
     DownDone/Services/DownloadEngine.swift
+    DownDone/Services/UploadPathPolicy.swift
     DownDone/Services/ICloudFolder.swift
     DownDone/Services/RcloneDownloadEngine.swift
     DownDone/Services/PublicDownloadEngineAdapter.swift

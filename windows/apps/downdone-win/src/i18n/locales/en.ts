@@ -272,6 +272,27 @@ export const en = {
   ytdlpUpToDate: 'yt-dlp is up to date ({version})',
   ytdlpUpdateAvailable: 'Update available: {version}',
   installYtdlpUpdate: 'Install Update',
+  // Uploads
+  uploadFiles: 'Upload Files',
+  uploadFolder: 'Upload Folder',
+  uploads: 'uploads',
+  uploadDestination: 'Upload destination',
+  uploadQueued: 'Upload queued: {count} → {destination}',
+  uploadNeedsReconnectTitle: 'Upload requires additional permissions',
+  uploadNeedsReconnectBody:
+    'This account was connected with read-only access. Reconnect it and grant write access to upload files. Downloads continue to work.',
+  uploadUnavailable: 'Upload is not available for this account. Reconnect it with write access.',
+  uploadConflictDescription:
+    'Some items already exist in the destination. Skip keeps existing cloud files and uploads only new files, including new files inside conflicting folders. Replace overwrites matching files.',
+  retryUpload: 'Retry upload',
+  statusUploadQueued: 'Queued upload',
+  statusUploadPreparing: 'Preparing upload',
+  statusUploading: 'Uploading',
+  statusUploadPaused: 'Upload paused',
+  statusUploaded: 'Uploaded',
+  statusUploadFailed: 'Upload failed',
+  statusUploadCancelled: 'Upload cancelled',
+  statusUploadInterrupted: 'Upload interrupted',
   // Statuses
   statusQueued: 'Queued',
   statusPreparing: 'Preparing',

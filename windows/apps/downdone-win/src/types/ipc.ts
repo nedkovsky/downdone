@@ -38,6 +38,7 @@ export interface AccountDto {
   errorMessage: string | null;
   backoffRemainingSeconds: number | null;
   needsReconnect: boolean;
+  uploadAuthorization: 'available' | 'requiresReconnect' | 'unknown' | 'unsupported';
 }
 
 export interface StorageItemDto {
@@ -67,6 +68,9 @@ export interface DownloadJobDto {
   accountId: string;
   accountDisplayName: string;
   engineKind: string;
+  direction: 'download' | 'upload';
+  isUpload: boolean;
+  uploadNeedsReconnect: boolean;
   isDirectory: boolean;
   destinationPath: string;
   status: string;
@@ -188,6 +192,17 @@ export interface EnqueueRcloneRequest {
   destinationDir: string;
   items: EnqueueItem[];
   allowOverwrite?: boolean;
+}
+
+export interface UploadItem {
+  localPath: string;
+  allowOverwrite?: boolean;
+}
+
+export interface EnqueueUploadRequest {
+  accountId: string;
+  remoteParentPath: string;
+  items: UploadItem[];
 }
 
 export type CloudProvider = 'google-drive' | 'dropbox' | 'onedrive';

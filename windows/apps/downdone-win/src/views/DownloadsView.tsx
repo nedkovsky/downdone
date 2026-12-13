@@ -14,12 +14,14 @@ export function DownloadsView({
   language,
   run,
   confirmHistory,
+  onSettings,
 }: {
   jobs: DownloadJobDto[];
   mode: 'active' | 'completed';
   language: Language;
   run: (action: () => Promise<unknown>) => void;
   confirmHistory: () => void;
+  onSettings: () => void;
 }) {
   const t = createTranslator(language);
   const [filter, setFilter] = useState<'all' | 'active' | 'completed' | 'attention'>(mode);
@@ -27,6 +29,27 @@ export function DownloadsView({
 
   const statusLabel = (j: DownloadJobDto): string => {
     if (j.isSeeding) return t('seeding');
+    if (j.isUpload) {
+      switch (j.status) {
+        case 'queued':
+          return t('statusUploadQueued');
+        case 'preparing':
+          return t('statusUploadPreparing');
+        case 'downloading':
+          return t('statusUploading');
+        case 'paused':
+          return t('statusUploadPaused');
+        case 'completed':
+        case 'finished':
+          return t('statusUploaded');
+        case 'failed':
+          return t('statusUploadFailed');
+        case 'cancelled':
+          return t('statusUploadCancelled');
+        case 'interrupted':
+          return t('statusUploadInterrupted');
+      }
+    }
     switch (j.status) {
       case 'queued':
         return t('statusQueued');
@@ -155,24 +178,31 @@ export function DownloadsView({
                     {t('stopSeeding')}
                   </button>
                 )}
-                {j.canPause && !j.isSeeding && (
+                {j.canPause && !j.isSeeding && !j.isUpload && (
                   <button onClick={() => run(() => api.pauseDownload(j.id))}>{t('pause')}</button>
                 )}
-                {j.canResume && (
+                {j.canResume && !j.isUpload && (
                   <button onClick={() => run(() => api.resumeDownload(j.id))}>{t('resume')}</button>
                 )}
                 {j.canCancel && !j.isSeeding && (
                   <button onClick={() => run(() => api.cancelDownload(j.id))}>{t('cancel')}</button>
                 )}
                 {j.canRetry && (
-                  <button onClick={() => run(() => api.retryDownload(j.id))}>{t('retry')}</button>
+                  <button onClick={() => run(() => api.retryDownload(j.id))}>
+                    {j.isUpload ? t('retryUpload') : t('retry')}
+                  </button>
                 )}
-                {j.canRedownload && (
+                {j.canRedownload && !j.isUpload && (
                   <button onClick={() => run(() => api.redownload(j.id))}>
                     {t('redownload')}
                   </button>
                 )}
-                {j.destinationExists && (
+                {j.uploadNeedsReconnect && (
+                  <button className="primary" onClick={onSettings}>
+                    {t('reconnect')}
+                  </button>
+                )}
+                {!j.isUpload && j.destinationExists && (
                   <button onClick={() => run(() => api.revealInExplorer(j.destinationPath))}>
                     {t('revealInExplorer')}
                   </button>

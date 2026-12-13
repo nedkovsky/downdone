@@ -1,5 +1,6 @@
 use crate::models::download_job::{
-    DownloadEngineKind, DownloadJob, LinkResourceType, TorrentJobInfo, TorrentPrivacyModes,
+    DownloadEngineKind, DownloadJob, JobDirection, LinkResourceType, TorrentJobInfo,
+    TorrentPrivacyModes,
 };
 use async_trait::async_trait;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -125,6 +126,10 @@ pub struct DownloadRequest {
     pub public_key: Option<String>,
     pub provider_id: String,
     pub engine_id: DownloadEngineKind,
+    /// Download (default) or upload. Never inferred from engine kind.
+    pub direction: JobDirection,
+    /// Upload jobs only: destination path inside the remote.
+    pub destination_remote_path: String,
     pub is_directory: bool,
     pub resource_type: LinkResourceType,
     pub source_path: String,
@@ -145,6 +150,8 @@ impl From<&DownloadJob> for DownloadRequest {
             public_key: p.public_key.clone(),
             provider_id: p.provider_id.clone(),
             engine_id: p.engine_id,
+            direction: p.direction,
+            destination_remote_path: p.destination_remote_path.clone(),
             is_directory: p.is_directory,
             resource_type: p.resource_type,
             source_path: p.source_path.clone(),
@@ -155,6 +162,49 @@ impl From<&DownloadJob> for DownloadRequest {
             metadata: p.metadata.clone(),
             torrent: p.torrent.clone(),
             transient_source_url: j.transient_source_url.clone(),
+        }
+    }
+}
+
+impl DownloadRequest {
+    /// Upload request: copies a local file or folder into the current remote
+    /// directory. The original local item is never moved or deleted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_upload(
+        account_id: impl Into<String>,
+        remote_name: impl Into<String>,
+        provider_id: impl Into<String>,
+        engine_id: DownloadEngineKind,
+        local_source: impl Into<String>,
+        destination_remote_path: impl Into<String>,
+        name: impl Into<String>,
+        is_directory: bool,
+        expected_size: Option<i64>,
+        allow_overwrite: bool,
+    ) -> Self {
+        let local_source = local_source.into();
+        Self {
+            account_id: account_id.into(),
+            remote_name: remote_name.into(),
+            public_key: None,
+            provider_id: provider_id.into(),
+            engine_id,
+            direction: JobDirection::Upload,
+            destination_remote_path: destination_remote_path.into(),
+            is_directory,
+            resource_type: if is_directory {
+                LinkResourceType::Folder
+            } else {
+                LinkResourceType::File
+            },
+            source_path: local_source.clone(),
+            name: name.into(),
+            local_path: local_source,
+            expected_size,
+            allow_overwrite,
+            metadata: BTreeMap::new(),
+            torrent: None,
+            transient_source_url: None,
         }
     }
 }

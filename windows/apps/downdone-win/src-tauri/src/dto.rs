@@ -57,6 +57,7 @@ pub struct AccountDto {
     pub error_message: Option<String>,
     pub backoff_remaining_seconds: Option<u64>,
     pub needs_reconnect: bool,
+    pub upload_authorization: String,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +85,9 @@ pub struct DownloadJobDto {
     pub account_id: String,
     pub account_display_name: String,
     pub engine_kind: String,
+    pub direction: String,
+    pub is_upload: bool,
+    pub upload_needs_reconnect: bool,
     pub is_directory: bool,
     pub destination_path: String,
     pub status: String,

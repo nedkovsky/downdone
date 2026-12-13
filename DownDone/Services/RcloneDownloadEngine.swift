@@ -59,6 +59,7 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
         threshold: Int64 = defaultResumableSingleFileThreshold
     ) -> Bool {
         guard !job.isDirectory else { return false }
+        guard !job.isUpload else { return false }
         guard !job.remoteName.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         guard let expected = job.expectedSize, expected > 0, expected >= threshold else { return false }
         guard aria2Available else { return false }
@@ -69,6 +70,7 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
         for job: DownloadJob
     ) -> (parentRemoteSpec: String, fileName: String)? {
         guard !job.isDirectory else { return nil }
+        guard !job.isUpload else { return nil }
 
         let trimmedRemote = job.remoteName.trimmingCharacters(in: .whitespaces)
         guard !trimmedRemote.isEmpty else { return nil }
@@ -161,6 +163,11 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
                 pausedFolderJobIDs.insert(job.id)
             }
             throw DownloadEngineError.pausedByUser
+        }
+
+        if job.isUpload {
+            try await uploadViaRclone(job: job, progress: progress)
+            return
         }
 
         if let aria2URL = aria2Locator(),
@@ -864,6 +871,143 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
         }
     }
 
+    // MARK: - Upload Path
+
+    /// Copies a local file or folder into the remote destination using
+    /// `rclone copyto`/`copy`. `--ignore-existing` is used unless the user
+    /// explicitly confirmed replacement, so existing cloud files are never
+    /// silently overwritten. The source is only read; it is never moved or
+    /// deleted.
+    private func uploadViaRclone(
+        job: DownloadJob,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {
+        try UploadPathPolicy.validateLocalSource(job.localUploadSourceURL, isDirectory: job.isDirectory)
+        let destinationSpec = try UploadPathPolicy.uploadDestinationSpec(
+            remoteName: job.remoteName,
+            path: job.destinationRemotePath
+        )
+
+        var failedLeaseVersion: UInt64?
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+
+            let (service, leaseVersion) = try await leaseAwareServiceProvider(job.accountID, failedLeaseVersion)
+            try Task.checkCancellation()
+
+            let parser = RcloneStatsParser()
+            let latestSnapshot = LatestSnapshotBox()
+            let progressCallback: @Sendable (RcloneProgressSnapshot) -> Void = { snapshot in
+                latestSnapshot.set(snapshot)
+                Task { @MainActor in
+                    progress(DownloadEngineProgress(
+                        bytes: snapshot.bytes,
+                        totalBytes: snapshot.totalBytes,
+                        speed: snapshot.speed,
+                        eta: snapshot.eta
+                    ))
+                }
+            }
+            let progressHandler: ProcessOutputHandler = { stream, data in
+                guard stream == .stderr else { return }
+                parser.append(data, onStats: progressCallback)
+            }
+
+            let rcEndpoint = RcloneRCEndpoint.make()
+            let rcClient: RcloneRCClient? = rcEndpoint.flatMap { RcloneRCClient(endpoint: $0) }
+            let poller: Task<Void, Never>? = rcClient.map { client in
+                Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        guard !Task.isCancelled else { break }
+                        guard let snapshot = await client.fetchStats() else { continue }
+                        progress(DownloadEngineProgress(
+                            bytes: snapshot.bytes,
+                            totalBytes: snapshot.totalBytes,
+                            speed: snapshot.speed,
+                            eta: snapshot.eta
+                        ))
+                    }
+                }
+            }
+
+            let arguments = Self.uploadArguments(for: job, destinationSpec: destinationSpec, rcEndpoint: rcEndpoint)
+            guard !arguments.isEmpty else {
+                poller?.cancel()
+                throw DownloadEngineError.rcloneFailed(UploadPathError.invalidRemotePath.localizedDescription)
+            }
+            let environment = Self.rcEnvironment(for: rcEndpoint)
+            let processTask = Task {
+                try await service.executeProcess(
+                    arguments: arguments,
+                    timeout: Self.downloadTimeout,
+                    environment: environment,
+                    onOutput: progressHandler
+                )
+            }
+            runningTasks[job.id] = processTask
+
+            let result: ProcessResult
+            do {
+                result = try await withTaskCancellationHandler {
+                    try await processTask.value
+                } onCancel: {
+                    processTask.cancel()
+                }
+            } catch is CancellationError {
+                poller?.cancel()
+                runningTasks.removeValue(forKey: job.id)
+                throw CancellationError()
+            } catch {
+                poller?.cancel()
+                runningTasks.removeValue(forKey: job.id)
+                throw error
+            }
+            poller?.cancel()
+            runningTasks.removeValue(forKey: job.id)
+
+            parser.flush(onStats: progressCallback)
+            if let snapshot = latestSnapshot.get() {
+                progress(DownloadEngineProgress(
+                    bytes: snapshot.bytes,
+                    totalBytes: snapshot.totalBytes,
+                    speed: snapshot.speed,
+                    eta: snapshot.eta
+                ))
+            }
+
+            if result.timedOut {
+                throw DownloadEngineError.rcloneTimedOut
+            }
+            if result.exitCode == 0 {
+                return
+            }
+
+            let raw = result.stderrText
+            let message = DownloadErrorParser.message(fromJSONLogs: raw)
+                ?? RcloneService.sanitizedErrorMessage(raw)
+
+            if attempt == 0,
+               !Task.isCancelled,
+               let leaseVersion,
+               RcloneError.isAuthorizationFailureMessage(raw)
+                || RcloneError.isAuthorizationFailureMessage(message) {
+                failedLeaseVersion = leaseVersion
+                continue
+            }
+
+            if Self.isUploadPermissionMessage(raw) || Self.isUploadPermissionMessage(message) {
+                throw DownloadEngineError.uploadPermissionDenied
+            }
+
+            throw DownloadEngineError.rcloneFailed(
+                message.isEmpty
+                    ? L10n.f("rclone exited with an error (code %lld).", Int(result.exitCode))
+                    : message
+            )
+        }
+    }
+
     // MARK: - HTTP Bridge Helpers
 
     private static func prepareHTTPBridgeDestination(
@@ -1311,6 +1455,7 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
 
     private static func cleanupOrphanedPartials(for job: DownloadJob) {
         guard !job.isDirectory else { return }
+        guard !job.isUpload else { return }
         let prefix = "\(job.destinationURL.lastPathComponent)."
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: job.destinationDirectory,
@@ -1424,6 +1569,110 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
         }
 
         return arguments
+    }
+
+    /// Upload arguments. Source is always the local path stored in
+    /// `destinationURL`; destination is the remote spec. No `sync`, `move`,
+    /// or `delete` is ever used, and `--ignore-existing` protects conflicts
+    /// unless replacement was explicitly confirmed.
+    static func uploadArguments(
+        for job: DownloadJob,
+        destinationSpec: String? = nil,
+        rcEndpoint: RcloneRCEndpoint? = nil
+    ) -> [String] {
+        guard job.isUpload else { return [] }
+        let source = job.localUploadSourceURL.path
+        let destination: String
+        if let destinationSpec {
+            destination = destinationSpec
+        } else if let validated = try? UploadPathPolicy.uploadDestinationSpec(
+            remoteName: job.remoteName,
+            path: job.destinationRemotePath
+        ) {
+            destination = validated
+        } else {
+            return []
+        }
+        guard !source.isEmpty, !destination.isEmpty else { return [] }
+
+        var arguments: [String]
+        if job.isDirectory {
+            arguments = [
+                "copy",
+                source,
+                destination,
+                "--create-empty-src-dirs",
+                "--transfers", "4",
+                "--checkers", "8"
+            ]
+        } else {
+            arguments = [
+                "copyto",
+                source,
+                destination
+            ]
+        }
+
+        if !job.allowOverwrite {
+            arguments.append("--ignore-existing")
+        }
+
+        arguments.append(contentsOf: [
+            "--retries", "10",
+            "--retries-sleep", "5s",
+            "--low-level-retries", "20",
+            "--stats", "1s",
+            "--stats-one-line=false",
+            "--use-json-log",
+            "-v"
+        ])
+
+        if let rcEndpoint {
+            arguments.append(contentsOf: [
+                "--rc",
+                "--rc-addr", "127.0.0.1:\(rcEndpoint.port)"
+            ])
+        }
+
+        return arguments
+    }
+
+    nonisolated static func isUploadPermissionMessage(_ raw: String) -> Bool {
+        let text = raw.lowercased()
+        // Quota and disk-full errors are not authorization failures and must
+        // not tell the user to reconnect. Check them first because providers
+        // often phrase them with the word "insufficient".
+        let nonPermissionMarkers = [
+            "insufficient storage",
+            "insufficient space",
+            "insufficient disk",
+            "insufficient quota",
+            "quota exceeded",
+            "storage quota",
+            "no space left",
+            "disk full",
+            "not enough space",
+            "out of space"
+        ]
+        if nonPermissionMarkers.contains(where: { text.contains($0) }) {
+            return false
+        }
+        let markers = [
+            "insufficient_permissions",
+            "insufficient permissions",
+            "insufficient authentication scopes",
+            "insufficient_scope",
+            "access_denied",
+            "access denied",
+            "permission denied",
+            "does not have permission",
+            "write access",
+            "forbidden"
+        ]
+        if markers.contains(where: { text.contains($0) }) {
+            return true
+        }
+        return text.range(of: #"\b403\b"#, options: .regularExpression) != nil
     }
 
     /// Учётные данные локального RC API передаются только через окружение процесса,

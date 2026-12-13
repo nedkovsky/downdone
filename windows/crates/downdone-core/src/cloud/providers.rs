@@ -34,7 +34,7 @@ impl CloudProviderKind {
                 "GD",
                 true,
                 false,
-                vec![("scope", "drive.readonly")],
+                vec![("scope", "drive")],
             ),
             Self::Dropbox => ("dropbox", "dropbox", "DBX", false, false, vec![]),
             Self::Onedrive => (
@@ -47,7 +47,7 @@ impl CloudProviderKind {
                     ("drive_type", "personal"),
                     (
                         "access_scopes",
-                        "Files.Read Files.Read.All Sites.Read.All offline_access",
+                        "Files.ReadWrite Files.ReadWrite.All Sites.Read.All offline_access",
                     ),
                 ],
             ),

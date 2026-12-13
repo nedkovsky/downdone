@@ -12,6 +12,7 @@ use super::{
     CloudConfigError,
 };
 use crate::{
+    downloads::upload::{upload_authorization_state, CloudUploadAuthorizationState},
     models::account::{
         AccountSource, AppAccountRecord, DROPBOX, GOOGLE_DRIVE, ICLOUD_DRIVE, ONEDRIVE, YANDEX_DISK,
     },
@@ -207,6 +208,41 @@ impl AccountManager {
         records.push(record);
         self.store.save(&records)?;
         Ok(account)
+    }
+
+    /// Saved authorization state for uploads. Derived from stored options so
+    /// an account connected with an old read-only scope keeps reporting
+    /// `requiresReconnect` after an update; downloads continue to work.
+    pub fn upload_authorization_state(&self, account: &Account) -> CloudUploadAuthorizationState {
+        if account.source == AccountSource::LocalFolder
+            || account.source == AccountSource::RcloneConfig
+        {
+            return CloudUploadAuthorizationState::Available;
+        }
+        if account.provider_id == YANDEX_DISK {
+            return CloudUploadAuthorizationState::Available;
+        }
+        if account.provider_id == DROPBOX {
+            return CloudUploadAuthorizationState::Available;
+        }
+        if account.provider_id != GOOGLE_DRIVE && account.provider_id != ONEDRIVE {
+            return CloudUploadAuthorizationState::Unsupported;
+        }
+        let Some(app_id) = account.app_account_id else {
+            return CloudUploadAuthorizationState::Unknown;
+        };
+        let credentials = self
+            .secrets
+            .read_token(app_id)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<CloudAccountCredentials>(&raw).ok());
+        match credentials {
+            Some(credentials) => {
+                upload_authorization_state(&account.provider_id, &credentials.options)
+            }
+            None => CloudUploadAuthorizationState::RequiresReconnect,
+        }
     }
 
     pub fn rename_account(&self, id: &str, name: &str) -> Result<Account, AccountError> {
