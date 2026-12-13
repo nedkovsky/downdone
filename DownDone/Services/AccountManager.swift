@@ -886,6 +886,7 @@ final class AccountManager: ObservableObject {
         appAccounts = updated
         rebuildAccounts()
         await PreviewCache.shared.clearAccount(accountID: account.id)
+        await ArchiveIndexCache.shared.clearAccount(accountID: account.id)
     }
 
     // MARK: - Account list

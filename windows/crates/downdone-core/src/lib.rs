@@ -20,3 +20,4 @@ pub mod torrent;
 pub mod p2p;
 pub mod local_disks;
 pub mod preview;
+pub mod archive;

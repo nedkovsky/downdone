@@ -5,6 +5,7 @@ use crate::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use downdone_core::{
+    archive::ArchiveIndexCache,
     cloud::{
         account_manager::{account_from_record, classify_preflight_failure, Account, AccountManager, RemoteConnection},
         coordinator::{
@@ -742,6 +743,7 @@ pub struct AppState {
     pub media_service: Arc<MediaService>,
     pub preview_cache: Arc<PreviewCache>,
     pub preview_service: Arc<PreviewService>,
+    pub archive_index_cache: Arc<ArchiveIndexCache>,
     pub p2p_sends: Mutex<HashMap<String, Vec<PathBuf>>>,
     pub p2p_receives: Mutex<HashMap<String, ActiveP2pReceive>>,
     pub p2p_receive_offsets: Mutex<HashMap<String, HashMap<u32, u64>>>,
@@ -987,6 +989,7 @@ impl AppState {
         );
         let ftp_receiver = downdone_core::lan::ftp::FtpReceiver::new(secrets.clone());
         let preview_cache = Arc::new(PreviewCache::with_default_limit(dir.join("PreviewCache")));
+        let archive_index_cache = Arc::new(ArchiveIndexCache::with_default_limit(dir.join("ArchiveIndexCache")));
         let preview_context = Arc::new(TauriCloudPreviewContext {
             dependencies: dependencies.clone(),
             runner: runner.clone(),
@@ -1023,6 +1026,7 @@ impl AppState {
             media_service,
             preview_cache,
             preview_service,
+            archive_index_cache,
             p2p_sends: Mutex::new(HashMap::new()),
             p2p_receives: Mutex::new(HashMap::new()),
             p2p_receive_offsets: Mutex::new(HashMap::new()),
@@ -1243,6 +1247,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
         self.preview_cache.clear_account_sync(id);
+        self.archive_index_cache.clear_account_sync(id);
         self.refresh_account_name_cache();
         Ok(())
     }

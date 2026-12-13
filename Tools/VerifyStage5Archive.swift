@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import zlib
 
 @main
 struct VerifyStage5Archive {
@@ -8,7 +9,8 @@ struct VerifyStage5Archive {
             try testVersionTokensAndCapabilities()
             try await testControlledHTTPProbeStartMidEndAndErrors()
             try await testRcloneCatHttpTrafficAudit()
-            print("VSE PROVERKI STAGE 5.1 PROYDENY")
+            try await testStage52ZIPAndZIP64Parsing()
+            print("VSE PROVERKI STAGE 5.2 PROYDENY")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -345,6 +347,402 @@ struct VerifyStage5Archive {
         try expect(stdoutData.count == 65536, "rclone cat output == 65536")
         try expect(stdoutData == testBlob.subdata(in: 123456..<(123456 + 65536)), "rclone cat bytes match slice")
         print("OK: real rclone cat --offset 123456 --count 65536 audit -> server wire bytes sent: \(state.totalBytesSent) (requests=\(state.requestCount))")
+    }
+
+    // MARK: - Stage 5.2 Helpers & Tests
+
+    struct ZipEntrySpec {
+        let rawName: Data
+        let payload: Data
+        let method: UInt16
+        let flags: UInt16
+        let extraCD: Data
+        let externalAttr: UInt32
+        let versionMadeBy: UInt16
+    }
+
+    static func appendLE16(_ data: inout Data, _ v: UInt16) {
+        var le = v.littleEndian
+        data.append(Data(bytes: &le, count: 2))
+    }
+
+    static func appendLE32(_ data: inout Data, _ v: UInt32) {
+        var le = v.littleEndian
+        data.append(Data(bytes: &le, count: 4))
+    }
+
+    static func appendLE64(_ data: inout Data, _ v: UInt64) {
+        var le = v.littleEndian
+        data.append(Data(bytes: &le, count: 8))
+    }
+
+    static func rawDeflateCompress(_ input: Data) throws -> Data {
+        if input.isEmpty { return Data() }
+        var stream = z_stream()
+        let rc = deflateInit2_(
+            &stream,
+            Z_DEFAULT_COMPRESSION,
+            Z_DEFLATED,
+            -MAX_WBITS,
+            8,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        try expect(rc == Z_OK, "deflateInit2_ failed")
+        defer { deflateEnd(&stream) }
+        var out = Data()
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        try input.withUnsafeBytes { rawIn in
+            stream.next_in = UnsafeMutablePointer(mutating: rawIn.bindMemory(to: Bytef.self).baseAddress)
+            stream.avail_in = uInt(input.count)
+            repeat {
+                try chunk.withUnsafeMutableBytes { rawOut in
+                    stream.next_out = rawOut.bindMemory(to: Bytef.self).baseAddress
+                    stream.avail_out = uInt(rawOut.count)
+                    let status = deflate(&stream, Z_FINISH)
+                    try expect(status != Z_STREAM_ERROR, "deflate stream error")
+                    let produced = rawOut.count - Int(stream.avail_out)
+                    if produced > 0 {
+                        out.append(rawOut.bindMemory(to: UInt8.self).baseAddress!, count: produced)
+                    }
+                }
+            } while stream.avail_out == 0
+        }
+        return out
+    }
+
+    static func buildSyntheticZip(specs: [ZipEntrySpec], comment: Data = Data()) throws -> Data {
+        var out = Data()
+        var cd = Data()
+        for spec in specs {
+            let lfhOffset = UInt32(out.count)
+            let crc = ArchiveEncodingHelper.crc32Checksum(spec.payload)
+            let compressed = spec.method == 8 ? try rawDeflateCompress(spec.payload) : spec.payload
+            let compLen = UInt32(compressed.count)
+            let uncompLen = UInt32(spec.payload.count)
+            let hasDD = (spec.flags & 0x0008) != 0
+
+            appendLE32(&out, 0x0403_4B50)
+            appendLE16(&out, 20)
+            appendLE16(&out, spec.flags)
+            appendLE16(&out, spec.method)
+            appendLE16(&out, 0)
+            appendLE16(&out, 0x5421)
+            appendLE32(&out, hasDD ? 0 : crc)
+            appendLE32(&out, hasDD ? 0 : compLen)
+            appendLE32(&out, hasDD ? 0 : uncompLen)
+            appendLE16(&out, UInt16(spec.rawName.count))
+            appendLE16(&out, 0)
+            out.append(spec.rawName)
+            out.append(compressed)
+            if hasDD {
+                appendLE32(&out, 0x0807_4B50)
+                appendLE32(&out, crc)
+                appendLE32(&out, compLen)
+                appendLE32(&out, uncompLen)
+            }
+
+            appendLE32(&cd, 0x0201_4B50)
+            appendLE16(&cd, spec.versionMadeBy)
+            appendLE16(&cd, 20)
+            appendLE16(&cd, spec.flags)
+            appendLE16(&cd, spec.method)
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0x5421)
+            appendLE32(&cd, crc)
+            appendLE32(&cd, compLen)
+            appendLE32(&cd, uncompLen)
+            appendLE16(&cd, UInt16(spec.rawName.count))
+            appendLE16(&cd, UInt16(spec.extraCD.count))
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0)
+            appendLE32(&cd, spec.externalAttr)
+            appendLE32(&cd, lfhOffset)
+            cd.append(spec.rawName)
+            cd.append(spec.extraCD)
+        }
+
+        let cdOffset = UInt32(out.count)
+        let cdSize = UInt32(cd.count)
+        out.append(cd)
+
+        appendLE32(&out, 0x0605_4B50)
+        appendLE16(&out, 0)
+        appendLE16(&out, 0)
+        appendLE16(&out, UInt16(specs.count))
+        appendLE16(&out, UInt16(specs.count))
+        appendLE32(&out, cdSize)
+        appendLE32(&out, cdOffset)
+        appendLE16(&out, UInt16(comment.count))
+        out.append(comment)
+        return out
+    }
+
+    static func buildVirtual30GiBZip64Tail() -> (tail: Data, totalSize: UInt64) {
+        let totalSize: UInt64 = 30 * 1024 * 1024 * 1024
+        let past4GiBOffset: UInt64 = 5 * 1024 * 1024 * 1024
+        var cd = Data()
+
+        let entries: [(String, UInt64, UInt64)] = [
+            ("start/photo1.jpg", 0, 100),
+            ("past4gb/photo2.jpg", past4GiBOffset, 1234)
+        ]
+        for (name, offset, size) in entries {
+            let nb = Data(name.utf8)
+            var extra = Data()
+            let use64 = offset > UInt64(UInt32.max)
+            if use64 {
+                appendLE16(&extra, 0x0001)
+                appendLE16(&extra, 8)
+                appendLE64(&extra, offset)
+            }
+            appendLE32(&cd, 0x0201_4B50)
+            appendLE16(&cd, 0x032D)
+            appendLE16(&cd, 45)
+            appendLE16(&cd, 0x0800)
+            appendLE16(&cd, 8)
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0x5421)
+            appendLE32(&cd, 0x1234_5678)
+            appendLE32(&cd, UInt32(size))
+            appendLE32(&cd, UInt32(size))
+            appendLE16(&cd, UInt16(nb.count))
+            appendLE16(&cd, UInt16(extra.count))
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0)
+            appendLE16(&cd, 0)
+            appendLE32(&cd, 0)
+            appendLE32(&cd, use64 ? UInt32.max : UInt32(offset))
+            cd.append(nb)
+            cd.append(extra)
+        }
+
+        let cdSize = UInt64(cd.count)
+        let cdOffset = totalSize - (cdSize + 56 + 20 + 22)
+        let z64EocdOffset = cdOffset + cdSize
+
+        var tail = cd
+        appendLE32(&tail, 0x0606_4B50)
+        appendLE64(&tail, 44)
+        appendLE16(&tail, 45)
+        appendLE16(&tail, 45)
+        appendLE32(&tail, 0)
+        appendLE32(&tail, 0)
+        appendLE64(&tail, UInt64(entries.count))
+        appendLE64(&tail, UInt64(entries.count))
+        appendLE64(&tail, cdSize)
+        appendLE64(&tail, cdOffset)
+
+        appendLE32(&tail, 0x0706_4B50)
+        appendLE32(&tail, 0)
+        appendLE64(&tail, z64EocdOffset)
+        appendLE32(&tail, 1)
+
+        appendLE32(&tail, 0x0605_4B50)
+        appendLE16(&tail, 0)
+        appendLE16(&tail, 0)
+        appendLE16(&tail, UInt16.max)
+        appendLE16(&tail, UInt16.max)
+        appendLE32(&tail, UInt32.max)
+        appendLE32(&tail, UInt32.max)
+        appendLE16(&tail, 0)
+        return (tail, totalSize)
+    }
+
+    static func testStage52ZIPAndZIP64Parsing() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dd-stage52-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let unicodeRaw = Data("fallback.txt".utf8)
+        let unicodeName = Data("Фотографии/Кириллица.txt".utf8)
+        var extra7075 = Data()
+        appendLE16(&extra7075, 0x7075)
+        appendLE16(&extra7075, UInt16(5 + unicodeName.count))
+        extra7075.append(1)
+        appendLE32(&extra7075, ArchiveEncodingHelper.crc32Checksum(unicodeRaw))
+        extra7075.append(unicodeName)
+
+        var fakeComment = Data("Archive comment fake EOCD: ".utf8)
+        appendLE32(&fakeComment, 0x0605_4B50)
+        fakeComment.append(Data(repeating: 0, count: 18))
+
+        let zipData = try buildSyntheticZip(
+            specs: [
+                ZipEntrySpec(rawName: Data("Folder/Store.bin".utf8), payload: Data("HelloStore".utf8), method: 0, flags: 0x0800, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E),
+                ZipEntrySpec(rawName: Data("Folder/DeflateDD.txt".utf8), payload: Data("Compressed Data Descriptor!".utf8), method: 8, flags: 0x0808, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E),
+                ZipEntrySpec(rawName: Data("EmptyDir/".utf8), payload: Data(), method: 0, flags: 0x0800, extraCD: Data(), externalAttr: 0x10, versionMadeBy: 0x001E),
+                ZipEntrySpec(rawName: unicodeRaw, payload: Data("unicode".utf8), method: 0, flags: 0, extraCD: extra7075, externalAttr: 0, versionMadeBy: 0x031E),
+                ZipEntrySpec(rawName: Data("bad-link".utf8), payload: Data("/etc/passwd".utf8), method: 0, flags: 0x0800, extraCD: Data(), externalAttr: UInt32(0o120777) << 16, versionMadeBy: 0x031E),
+                ZipEntrySpec(rawName: Data("secret.bin".utf8), payload: Data("enc".utf8), method: 0, flags: 0x0801, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E)
+            ],
+            comment: fakeComment
+        )
+        let zipURL = dir.appendingPathComponent("test.zip")
+        try zipData.write(to: zipURL)
+
+        let cache = ArchiveIndexCache(rootURL: dir.appendingPathComponent("idx-cache", isDirectory: true), maxBytes: 1024 * 1024)
+        let zipReader = ZIPArchiveReader(reader: RemoteFileReader())
+        let localTarget = RemoteFileTarget.local(url: zipURL, accountID: "acc-mac")
+        let opened = try await zipReader.openIndex(target: localTarget, archiveName: "test.zip", encoding: .auto, cache: cache)
+        try expect(!opened.loadedFromCache, "Initial open parses from archive")
+        try expect(opened.index.search(query: "Кириллица").count == 1, "0x7075 Unicode path decoded")
+        try expect(opened.index.items(in: "").contains(where: { $0.name == "Folder" && $0.isDirectory }), "Implicit Folder synthesized")
+        try expect(opened.index.items(in: "").contains(where: { $0.name == "EmptyDir" && $0.isDirectory }), "EmptyDir preserved")
+        try expect(opened.index.entries.contains(where: { $0.name == "bad-link" && $0.isSymlink }), "Unix symlink detected")
+        try expect(opened.index.entries.contains(where: { $0.name == "secret.bin" && $0.isEncrypted }), "Encrypted entry detected")
+
+        // LFH offset check
+        var lfhMetrics = TransferMetrics()
+        let defEntry = opened.index.items(in: "Folder").first(where: { $0.name == "DeflateDD.txt" })!
+        let resolvedOffset = try await zipReader.resolveDataOffset(
+            for: defEntry,
+            target: localTarget,
+            expectedVersion: opened.index.versionToken,
+            fileSize: opened.index.fileSize,
+            metrics: &lfhMetrics
+        )
+        try expect(resolvedOffset > defEntry.localHeaderOffset + 30, "LFH data offset resolved past header")
+
+        // Selection deduplication: selecting "Folder" + "Folder/Store.bin" counts files once
+        let folderID = opened.index.items(in: "").first(where: { $0.name == "Folder" })!.id
+        let storeID = opened.index.items(in: "Folder").first(where: { $0.name == "Store.bin" })!.id
+        let summary = opened.index.selectionSummary(selectedIDs: [folderID, storeID])
+        try expect(summary.selectedFileCount == 2, "Selection summary deduplicates folder+child")
+
+        // Cache hit on reopen (0 bytes transferred)
+        let reopened = try await zipReader.openIndex(target: localTarget, archiveName: "test.zip", encoding: .auto, cache: cache)
+        try expect(reopened.loadedFromCache && reopened.metrics.bytesTransferred == 0, "Reopen hits ArchiveIndexCache")
+
+        // Legacy CP866 auto-detection ("Привет.txt" in CP866)
+        let cp866Bytes = Data([0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2, 0x2E, 0x74, 0x78, 0x74])
+        let cp866Zip = try buildSyntheticZip(specs: [
+            ZipEntrySpec(rawName: cp866Bytes, payload: Data(), method: 0, flags: 0, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x001E)
+        ])
+        let cp866URL = dir.appendingPathComponent("cp866.zip")
+        try cp866Zip.write(to: cp866URL)
+        let cpRes = try await zipReader.openIndex(target: .local(url: cp866URL), archiveName: "cp866.zip", encoding: .auto, cache: nil)
+        try expect(cpRes.index.encoding == .cp866 && cpRes.index.search(query: "Привет").count == 1, "CP866 Cyrillic auto-detected")
+
+        // Account cache clearing
+        let freed = await cache.clearAccount(accountID: "acc-mac")
+        try expect(freed > 0, "clearAccount frees cached index entries")
+
+        // Virtual 30 GiB ZIP64 over controlled HTTP server + 100k catalog check
+        let (tailData, total30GiB) = buildVirtual30GiBZip64Tail()
+        let tailStart = total30GiB - UInt64(tailData.count)
+        let sentBox = ControlledServerState(payload: Data())
+        let listener = try NWListener(using: .tcp, on: .any)
+        let queue = DispatchQueue(label: "verify-30gb-52")
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let once = OnceFlag()
+            listener.stateUpdateHandler = { stateChange in
+                guard !once.markIfFirst() else { return }
+                if case .ready = stateChange, let p = listener.port?.rawValue {
+                    continuation.resume(returning: p)
+                } else if case .failed(let error) = stateChange {
+                    continuation.resume(throwing: error)
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: queue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                    let req = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                    let first = req.components(separatedBy: "\r\n").first ?? ""
+                    if first.hasPrefix("HEAD ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(total30GiB)\r\nAccept-Ranges: bytes\r\nETag: \"30gb-v1\"\r\nConnection: close\r\n\r\n"
+                        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                        return
+                    }
+                    if let rl = req.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range:") }) {
+                        let spec = rl.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "bytes=", with: "")
+                        let parts = spec.split(separator: "-")
+                        let start = UInt64(parts[0]) ?? 0
+                        let end = UInt64(parts[1]) ?? start
+                        let len = Int(end - start + 1)
+                        var body = Data(repeating: 0xAA, count: len)
+                        for idx in 0..<len {
+                            let absPos = start + UInt64(idx)
+                            if absPos >= tailStart {
+                                body[idx] = tailData[Int(absPos - tailStart)]
+                            }
+                        }
+                        let header = "HTTP/1.1 206 Partial Content\r\nContent-Length: \(len)\r\nContent-Range: bytes \(start)-\(end)/\(total30GiB)\r\nETag: \"30gb-v1\"\r\nConnection: close\r\n\r\n"
+                        var out = Data(header.utf8)
+                        out.append(body)
+                        sentBox.addBytesSent(Int64(len))
+                        conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                    }
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+
+        let httpTarget = RemoteFileTarget.http(url: URL(string: "http://127.0.0.1:\(port)/30gb.zip")!, allowLoopbackForTesting: true)
+        let z64Res = try await zipReader.openIndex(target: httpTarget, archiveName: "30gb.zip", encoding: .auto, cache: nil)
+        try expect(z64Res.index.isZip64 && z64Res.index.fileSize == total30GiB, "30 GiB ZIP64 opened")
+        let past4GiB = z64Res.index.search(query: "photo2.jpg").first!
+        try expect(past4GiB.localHeaderOffset > 4 * 1024 * 1024 * 1024, "Entry >4 GiB offset parsed cleanly")
+        try expect(sentBox.totalBytesSent < 128 * 1024, "Only tail bytes transferred for 30 GiB ZIP64 (\(sentBox.totalBytesSent) bytes)")
+
+        // 100,000-entry ZIP64 catalog open test via synthetic local archive (no compression payload, instant generation)
+        var cd100k = Data()
+        cd100k.reserveCapacity(100_000 * 60)
+        for idx in 0..<100_000 {
+            let nameBytes = Data("dir\(idx / 1000)/item_\(idx).jpg".utf8)
+            appendLE32(&cd100k, 0x0201_4B50)
+            appendLE16(&cd100k, 0x031E)
+            appendLE16(&cd100k, 20)
+            appendLE16(&cd100k, 0x0800)
+            appendLE16(&cd100k, 0)
+            appendLE16(&cd100k, 0)
+            appendLE16(&cd100k, 0x5421)
+            appendLE32(&cd100k, 0)
+            appendLE32(&cd100k, 0)
+            appendLE32(&cd100k, 0)
+            appendLE16(&cd100k, UInt16(nameBytes.count))
+            appendLE16(&cd100k, 0)
+            appendLE16(&cd100k, 0)
+            appendLE16(&cd100k, 0)
+            appendLE16(&cd100k, 0)
+            appendLE32(&cd100k, 0)
+            appendLE32(&cd100k, 0)
+            cd100k.append(nameBytes)
+        }
+        var zip100k = cd100k
+        let cd100kSize = UInt64(cd100k.count)
+        let z64Offset100k = cd100kSize
+        appendLE32(&zip100k, 0x0606_4B50)
+        appendLE64(&zip100k, 44)
+        appendLE16(&zip100k, 45)
+        appendLE16(&zip100k, 45)
+        appendLE32(&zip100k, 0)
+        appendLE32(&zip100k, 0)
+        appendLE64(&zip100k, 100_000)
+        appendLE64(&zip100k, 100_000)
+        appendLE64(&zip100k, cd100kSize)
+        appendLE64(&zip100k, 0)
+        appendLE32(&zip100k, 0x0706_4B50)
+        appendLE32(&zip100k, 0)
+        appendLE64(&zip100k, z64Offset100k)
+        appendLE32(&zip100k, 1)
+        appendLE32(&zip100k, 0x0605_4B50)
+        appendLE16(&zip100k, 0)
+        appendLE16(&zip100k, 0)
+        appendLE16(&zip100k, UInt16.max)
+        appendLE16(&zip100k, UInt16.max)
+        appendLE32(&zip100k, UInt32.max)
+        appendLE32(&zip100k, UInt32.max)
+        appendLE16(&zip100k, 0)
+        let url100k = dir.appendingPathComponent("100k.zip")
+        try zip100k.write(to: url100k)
+        let res100k = try await zipReader.openIndex(target: .local(url: url100k), archiveName: "100k.zip", encoding: .auto, cache: nil)
+        try expect(res100k.index.totalFileCount == 100_000, "100,000-entry ZIP64 parsed")
+        try expect(res100k.index.search(query: "item_99999").count == 1, "Search across 100,000 entries works")
+        print("OK: Stage 5.2 ZIP/ZIP64 (30 GiB >4 GiB, 100k entries, CP866, 0x7075, symlinks, cache)")
     }
 }
 

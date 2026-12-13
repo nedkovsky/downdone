@@ -17,6 +17,7 @@ MODELS=(
     DownDone/Models/TorrentMetadata.swift
     DownDone/Models/P2PShareModels.swift
     DownDone/Models/PreviewModels.swift
+    DownDone/Models/ArchiveModels.swift
 )
 
 SERVICES_CORE=(
@@ -117,6 +118,9 @@ SERVICES_CORE=(
     DownDone/Services/ImagePreviewDecoder.swift
     DownDone/Services/PDFPreviewProvider.swift
     DownDone/Services/PreviewService.swift
+    DownDone/Services/ArchiveReader.swift
+    DownDone/Services/ZIPArchiveReader.swift
+    DownDone/Services/ArchiveIndexCache.swift
     DownDone/Utilities/SecureFiles.swift
     DownDone/Utilities/Formatters.swift
     DownDone/Utilities/Localization.swift
