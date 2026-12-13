@@ -51,17 +51,10 @@ struct LocalFilesView: View {
                         }
                     },
                     onExtractEntries: { entries in
-                        guard let zip = openedLocalZip else { return }
-                        ArchiveExtractionUI.enqueueExtraction(
-                            entries: entries,
-                            viewModel: archiveViewModel,
-                            accountID: "local",
-                            remoteName: "",
-                            providerID: .local,
-                            archivePath: zip.url.path,
-                            archiveParentPath: zip.url.deletingLastPathComponent().path,
-                            downloads: downloads
-                        )
+                        extractLocalArchiveEntries(entries)
+                    },
+                    onPreviewEntry: { entry, index, target in
+                        openLocalArchivePreview(entry, index: index, target: target)
                     }
                 )
             } else {
@@ -318,6 +311,34 @@ struct LocalFilesView: View {
         }
     }
 
+    private func extractLocalArchiveEntries(_ entries: [ArchiveEntry]) {
+        guard let zip = openedLocalZip else { return }
+        ArchiveExtractionUI.enqueueExtraction(
+            entries: entries,
+            viewModel: archiveViewModel,
+            accountID: "local",
+            remoteName: "",
+            providerID: .local,
+            archivePath: zip.url.path,
+            archiveParentPath: zip.url.deletingLastPathComponent().path,
+            downloads: downloads
+        )
+    }
+
+    private func openLocalArchivePreview(_ entry: ArchiveEntry, index: ArchiveIndex, target: RemoteFileTarget) {
+        let previewItems = archiveViewModel.visibleEntries.compactMap {
+            PreviewableItem.fromArchiveEntry($0, in: index, target: target)
+        }
+        let chosen = PreviewableItem.fromArchiveEntry(entry, in: index, target: target)
+            ?? previewItems.first
+        guard let chosen else { return }
+        let list = previewItems.contains(where: { $0.id == chosen.id }) ? previewItems : [chosen]
+        previewService.open(item: chosen, in: list) { downloadedItem in
+            guard let archiveEntry = downloadedItem.archiveContext?.entry else { return }
+            extractLocalArchiveEntries([archiveEntry])
+        }
+    }
+
     private func installSpaceMonitor() {
         removeSpaceMonitor()
         spaceKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -325,12 +346,21 @@ struct LocalFilesView: View {
                   !previewService.isPresented,
                   NSApp.modalWindow == nil,
                   let window = NSApp.keyWindow,
-                  !(window.firstResponder is NSTextView),
-                  let entry = selectedPreviewEntry else {
+                  !(window.firstResponder is NSTextView) else {
                 return event
             }
-            openLocalPreview(entry)
-            return nil
+            if archiveViewModel.isActive,
+               case .open(let index) = archiveViewModel.state,
+               let target = archiveViewModel.target,
+               let entry = archiveViewModel.selectedPreviewableEntry {
+                openLocalArchivePreview(entry, index: index, target: target)
+                return nil
+            }
+            if !archiveViewModel.isActive, let entry = selectedPreviewEntry {
+                openLocalPreview(entry)
+                return nil
+            }
+            return event
         }
     }
 

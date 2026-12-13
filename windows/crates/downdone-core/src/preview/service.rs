@@ -1,3 +1,6 @@
+use crate::archive::{
+    ArchiveEntry, ArchiveError, ArchiveExtractionEngine, ArchiveIndex, STREAM_BUFFER_BYTES,
+};
 use super::{
     cache::{PreviewCache, PreviewCacheStats, PreviewCacheVariant},
     decoder::{EmbeddedThumbnailExtractor, ImagePreviewDecoder},
@@ -19,12 +22,20 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_CONFIRMED_PREVIEW_BYTES: u64 = 500 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
+pub struct ArchivePreviewContext {
+    pub archive_index: ArchiveIndex,
+    pub entry: ArchiveEntry,
+    pub archive_target: RemoteFileTarget,
+}
+
+#[derive(Debug, Clone)]
 pub struct PreviewOpenRequest {
     pub id: String,
     pub name: String,
     pub format: PreviewFormat,
     pub target: RemoteFileTarget,
     pub force_download: bool,
+    pub archive_context: Option<ArchivePreviewContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,7 +131,7 @@ impl PreviewService {
 
     pub async fn prefetch_small_thumbnails(&self, requests: Vec<PreviewOpenRequest>) {
         for req in requests {
-            if req.format.kind() == PreviewMediaKind::Pdf {
+            if req.format.kind() == PreviewMediaKind::Pdf || req.archive_context.is_some() {
                 continue;
             }
             let reader = Arc::clone(&self.reader);
@@ -144,6 +155,10 @@ impl PreviewService {
             .acquire()
             .await
             .map_err(|_| PreviewError::Cancelled)?;
+
+        if let Some(ctx) = req.archive_context.as_ref() {
+            return self.fetch_archive_entry_and_decode(&req, ctx).await;
+        }
 
         let target = &req.target;
         let meta = self.reader.stat(target).await?;
@@ -499,6 +514,165 @@ impl PreviewService {
         }))
     }
 
+    async fn fetch_archive_entry_and_decode(
+        &self,
+        req: &PreviewOpenRequest,
+        ctx: &ArchivePreviewContext,
+    ) -> Result<PreviewOpenOutcome, PreviewError> {
+        let entry = &ctx.entry;
+        let archive_target = &ctx.archive_target;
+        let provider_key = archive_target.provider_key();
+        let account_key = archive_target.account_key();
+        let cache_path = format!("{}#entry:{}", archive_target.normalized_path(), entry.id);
+        let version_id = &ctx.archive_index.version_token.value;
+        let is_pdf = req.format.kind() == PreviewMediaKind::Pdf;
+        let variant = if is_pdf {
+            PreviewCacheVariant::Pdf
+        } else {
+            PreviewCacheVariant::Screen
+        };
+
+        if let Some(hit) = self
+            .cache
+            .get(provider_key, account_key, &cache_path, version_id, variant)
+            .await
+        {
+            return Ok(PreviewOpenOutcome::Loaded(PreviewLoadedPayload {
+                data: hit.data,
+                format: req.format,
+                mime_type: hit.mime_type,
+                original_width: hit.width,
+                original_height: hit.height,
+                original_size: hit.original_size.or(Some(entry.uncompressed_size)),
+                bytes_transferred: 0,
+                source_tier: PreviewSourceTier::Cache,
+                page_count: hit.page_count,
+            }));
+        }
+
+        let auto_limit = req.format.max_auto_load_bytes();
+        let guarded_size = entry.compressed_size.max(entry.uncompressed_size);
+        if !req.force_download && guarded_size > auto_limit {
+            return Ok(PreviewOpenOutcome::NeedsConfirmation {
+                size: Some(guarded_size),
+                limit: auto_limit,
+                is_evicted_placeholder: false,
+            });
+        }
+        let max_cap = if req.force_download {
+            MAX_CONFIRMED_PREVIEW_BYTES
+        } else {
+            auto_limit
+        };
+        if guarded_size > max_cap {
+            return Err(PreviewError::FileTooLarge {
+                size: guarded_size,
+                limit: max_cap,
+            });
+        }
+
+        let extractor = ArchiveExtractionEngine::with_limits(
+            Arc::clone(&self.reader),
+            max_cap,
+            STREAM_BUFFER_BYTES,
+        );
+        let (entry_bytes, transferred) = extractor
+            .extract_entry_bytes(
+                archive_target,
+                &ctx.archive_index,
+                entry,
+                max_cap,
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| match err {
+                ArchiveError::VersionMismatch { expected, actual } => {
+                    PreviewError::VersionMismatch { expected, actual }
+                }
+                ArchiveError::AuthorizationRequired(s) => PreviewError::AuthorizationRequired(s),
+                ArchiveError::OfflineOrUnavailable(s) => PreviewError::OfflineOrUnavailable(s),
+                ArchiveError::Cancelled => PreviewError::Cancelled,
+                ArchiveError::ZipBombDetected { actual, .. } => PreviewError::FileTooLarge {
+                    size: actual,
+                    limit: max_cap,
+                },
+                other => PreviewError::CorruptedFile(other.to_string()),
+            })?;
+
+        if is_pdf {
+            if !PreviewFormat::is_actual_format_safe(&entry_bytes, PreviewMediaKind::Pdf) {
+                return Err(PreviewError::CorruptedFile(
+                    "archive entry does not contain a valid PDF document".into(),
+                ));
+            }
+            self.cache
+                .put(
+                    &entry_bytes,
+                    provider_key,
+                    account_key,
+                    &cache_path,
+                    version_id,
+                    PreviewCacheVariant::Pdf,
+                    None,
+                    None,
+                    "application/pdf",
+                    PreviewSourceTier::FullDownload,
+                    Some(entry.uncompressed_size),
+                    transferred,
+                    None,
+                )
+                .await;
+            return Ok(PreviewOpenOutcome::Loaded(PreviewLoadedPayload {
+                data: entry_bytes,
+                format: PreviewFormat::Pdf,
+                mime_type: "application/pdf".into(),
+                original_width: None,
+                original_height: None,
+                original_size: Some(entry.uncompressed_size),
+                bytes_transferred: transferred,
+                source_tier: PreviewSourceTier::FullDownload,
+                page_count: None,
+            }));
+        }
+
+        let decoded = ImagePreviewDecoder::decode_async(
+            entry_bytes,
+            req.format.kind(),
+            MAX_PREVIEW_DIMENSION,
+        )
+        .await?;
+        self.cache
+            .put(
+                &decoded.encoded_data,
+                provider_key,
+                account_key,
+                &cache_path,
+                version_id,
+                PreviewCacheVariant::Screen,
+                Some(decoded.original_width),
+                Some(decoded.original_height),
+                &decoded.mime_type,
+                PreviewSourceTier::FullDownload,
+                Some(entry.uncompressed_size),
+                transferred,
+                None,
+            )
+            .await;
+
+        Ok(PreviewOpenOutcome::Loaded(PreviewLoadedPayload {
+            data: decoded.encoded_data,
+            format: req.format,
+            mime_type: decoded.mime_type,
+            original_width: Some(decoded.original_width),
+            original_height: Some(decoded.original_height),
+            original_size: Some(entry.uncompressed_size),
+            bytes_transferred: transferred,
+            source_tier: PreviewSourceTier::FullDownload,
+            page_count: None,
+        }))
+    }
+
     async fn prefetch_single(
         req: &PreviewOpenRequest,
         reader: &RemoteFileReader,
@@ -732,6 +906,7 @@ mod tests {
                         known_modified: None,
                     },
                     force_download: false,
+                    archive_context: None,
                 };
                 let PreviewOpenOutcome::Loaded(loaded) = service.open(req).await.unwrap() else {
                     panic!("expected loaded");
@@ -757,6 +932,7 @@ mod tests {
                     known_modified: None,
                 },
                 force_download: false,
+                archive_context: None,
             })
             .await
             .unwrap()
@@ -781,6 +957,7 @@ mod tests {
                         known_modified: None,
                     },
                     force_download: false,
+                    archive_context: None,
                 })
                 .await,
             Err(PreviewError::OfflineOrUnavailable(_))
@@ -802,6 +979,7 @@ mod tests {
                     known_modified: None,
                 },
                 force_download: false,
+                archive_context: None,
             })
             .await
             .unwrap();
@@ -841,6 +1019,7 @@ mod tests {
                 known_modified: None,
             },
             force_download: false,
+            archive_context: None,
         };
         let first = service.open(req.clone()).await.unwrap();
         let PreviewOpenOutcome::Loaded(payload1) = first else {
@@ -855,5 +1034,223 @@ mod tests {
         };
         assert_eq!(payload2.source_tier, PreviewSourceTier::Cache);
         assert_eq!(payload2.bytes_transferred, 0);
+    }
+
+    #[tokio::test]
+    async fn preview_service_handles_archive_entries_bounds_and_version_invalidation() {
+        use crate::archive::{
+            models::ArchiveFilenameEncoding,
+            zip_reader::{ArchiveReader, ZipArchiveReader},
+        };
+        use flate2::{write::DeflateEncoder, Compression};
+        use std::io::Write;
+
+        fn build_zip(items: Vec<(&str, &[u8], u16)>) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            let count = items.len() as u16;
+            for (name, payload, method) in items {
+                let lfh_off = out.len() as u32;
+                let crc = crc32fast::hash(payload);
+                let comp = if method == 8 {
+                    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                    enc.write_all(payload).unwrap();
+                    enc.finish().unwrap()
+                } else {
+                    payload.to_vec()
+                };
+                let nb = name.as_bytes();
+                out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0x0800u16.to_le_bytes());
+                out.extend_from_slice(&method.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(&comp);
+
+                cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+                cd.extend_from_slice(&0x031Eu16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0x0800u16.to_le_bytes());
+                cd.extend_from_slice(&method.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&lfh_off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_len = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&cd_len.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jpg_bytes = make_jpeg_with_orientation(180, 120, 1);
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n".to_vec();
+        let zip_bytes = build_zip(vec![
+            ("photos/shot.jpg", &jpg_bytes, 0),
+            ("docs/manual.pdf", &pdf_bytes, 8),
+        ]);
+        let zip_path = dir.path().join("gallery.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let reader = Arc::new(RemoteFileReader::new(None));
+        let cache = Arc::new(PreviewCache::with_default_limit(dir.path().join("cache")));
+        let service = PreviewService::new(Arc::clone(&reader), Arc::clone(&cache));
+
+        let target = RemoteFileTarget::Local {
+            path: zip_path.clone(),
+            account_id: "local-test".into(),
+            known_size: Some(zip_bytes.len() as u64),
+            known_modified: None,
+        };
+        let zip_reader = ZipArchiveReader::new(Arc::clone(&reader));
+        let opened = zip_reader
+            .open_index(&target, "gallery.zip", ArchiveFilenameEncoding::Auto, None)
+            .await
+            .unwrap();
+        let jpg_entry = opened
+            .index
+            .entries
+            .iter()
+            .find(|e| e.path == "photos/shot.jpg")
+            .unwrap()
+            .clone();
+        let pdf_entry = opened
+            .index
+            .entries
+            .iter()
+            .find(|e| e.path == "docs/manual.pdf")
+            .unwrap()
+            .clone();
+
+        let jpg_req = PreviewOpenRequest {
+            id: jpg_entry.id.clone(),
+            name: jpg_entry.name.clone(),
+            format: PreviewFormat::Jpeg,
+            target: target.clone(),
+            force_download: false,
+            archive_context: Some(ArchivePreviewContext {
+                archive_index: opened.index.clone(),
+                entry: jpg_entry.clone(),
+                archive_target: target.clone(),
+            }),
+        };
+
+        let PreviewOpenOutcome::Loaded(first_jpg) = service.open(jpg_req.clone()).await.unwrap()
+        else {
+            panic!("expected loaded JPEG");
+        };
+        assert_eq!(first_jpg.original_width, Some(180));
+        assert_eq!(first_jpg.source_tier, PreviewSourceTier::FullDownload);
+
+        let PreviewOpenOutcome::Loaded(cached_jpg) = service.open(jpg_req).await.unwrap() else {
+            panic!("expected cache hit");
+        };
+        assert_eq!(cached_jpg.source_tier, PreviewSourceTier::Cache);
+        assert_eq!(cached_jpg.bytes_transferred, 0);
+
+        let pdf_req = PreviewOpenRequest {
+            id: pdf_entry.id.clone(),
+            name: pdf_entry.name.clone(),
+            format: PreviewFormat::Pdf,
+            target: target.clone(),
+            force_download: false,
+            archive_context: Some(ArchivePreviewContext {
+                archive_index: opened.index.clone(),
+                entry: pdf_entry,
+                archive_target: target.clone(),
+            }),
+        };
+        let PreviewOpenOutcome::Loaded(loaded_pdf) = service.open(pdf_req).await.unwrap() else {
+            panic!("expected loaded PDF");
+        };
+        assert_eq!(loaded_pdf.format, PreviewFormat::Pdf);
+
+        let mut oversized = jpg_entry.clone();
+        oversized.id = format!("{}#huge", jpg_entry.id);
+        oversized.uncompressed_size = MAX_AUTO_IMAGE_BYTES + 1024;
+        let PreviewOpenOutcome::NeedsConfirmation { limit, .. } = service
+            .open(PreviewOpenRequest {
+                id: oversized.id.clone(),
+                name: "huge.jpg".into(),
+                format: PreviewFormat::Jpeg,
+                target: target.clone(),
+                force_download: false,
+                archive_context: Some(ArchivePreviewContext {
+                    archive_index: opened.index.clone(),
+                    entry: oversized,
+                    archive_target: target.clone(),
+                }),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected confirmation gate");
+        };
+        assert_eq!(limit, MAX_AUTO_IMAGE_BYTES);
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let jpg_v2 = make_jpeg_with_orientation(310, 120, 1);
+        let zip_v2 = build_zip(vec![("photos/shot.jpg", &jpg_v2, 0)]);
+        std::fs::write(&zip_path, &zip_v2).unwrap();
+        let target_v2 = RemoteFileTarget::Local {
+            path: zip_path,
+            account_id: "local-test".into(),
+            known_size: Some(zip_v2.len() as u64),
+            known_modified: None,
+        };
+        let opened_v2 = zip_reader
+            .open_index(&target_v2, "gallery.zip", ArchiveFilenameEncoding::Auto, None)
+            .await
+            .unwrap();
+        let entry_v2 = opened_v2
+            .index
+            .entries
+            .iter()
+            .find(|e| e.path == "photos/shot.jpg")
+            .unwrap()
+            .clone();
+        let PreviewOpenOutcome::Loaded(reloaded) = service
+            .open(PreviewOpenRequest {
+                id: entry_v2.id.clone(),
+                name: entry_v2.name.clone(),
+                format: PreviewFormat::Jpeg,
+                target: target_v2.clone(),
+                force_download: false,
+                archive_context: Some(ArchivePreviewContext {
+                    archive_index: opened_v2.index,
+                    entry: entry_v2,
+                    archive_target: target_v2,
+                }),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected re-decoded JPEG after version change");
+        };
+        assert_eq!(reloaded.original_width, Some(310));
+        assert_eq!(reloaded.source_tier, PreviewSourceTier::FullDownload);
     }
 }

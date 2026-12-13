@@ -76,7 +76,11 @@ export function StorageBrowserView({
   const [planRequest, setPlanRequest] = useState<PlanRequest | null>(null);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [openedArchive, setOpenedArchive] = useState<StorageItemDto | null>(null);
-  const [previewSession, setPreviewSession] = useState<{ items: PreviewModalItem[]; initialIndex: number } | null>(null);
+  const [previewSession, setPreviewSession] = useState<{
+    items: PreviewModalItem[];
+    initialIndex: number;
+    archiveSessionId?: string;
+  } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ item: StorageItemDto; x: number; y: number } | null>(null);
   const loadSequence = useRef(0);
   const seenUploads = useRef<Set<string>>(new Set());
@@ -185,6 +189,34 @@ export function StorageBrowserView({
     [accountId, previewableShown],
   );
 
+  const openPreviewForArchiveEntry = useCallback(
+    (sessionId: string, entry: { id: string; name: string; isDirectory: boolean; uncompressedSize: number }, visibleEntries: Array<{ id: string; name: string; isDirectory: boolean; uncompressedSize: number }>) => {
+      if (entry.isDirectory || !isPreviewableName(entry.name)) return;
+      const queue = buildPreviewQueue(
+        visibleEntries,
+        (e) => e.isDirectory,
+        (e) => e.name,
+      );
+      const modalItems: PreviewModalItem[] = queue.map((row) => ({
+        id: row.id,
+        name: row.name,
+        sizeBytes: row.uncompressedSize,
+        target: {
+          kind: 'archiveEntry',
+          sessionId,
+          entryId: row.id,
+          name: row.name,
+          sizeBytes: row.uncompressedSize,
+        },
+      }));
+      const initialIndex = modalItems.findIndex((m) => m.id === entry.id);
+      if (initialIndex < 0) return;
+      setContextMenu(null);
+      setPreviewSession({ items: modalItems, initialIndex, archiveSessionId: sessionId });
+    },
+    [],
+  );
+
   useEffect(() => {
     const closeMenu = () => setContextMenu(null);
     window.addEventListener('click', closeMenu);
@@ -193,7 +225,7 @@ export function StorageBrowserView({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (previewSession || planRequest) return;
+      if (previewSession || planRequest || openedArchive) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -211,7 +243,7 @@ export function StorageBrowserView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activePreviewCandidate, openPreviewForItem, planRequest, previewSession]);
+  }, [activePreviewCandidate, openPreviewForItem, openedArchive, planRequest, previewSession]);
 
   const toggle = (id: string) =>
     setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
@@ -395,6 +427,58 @@ export function StorageBrowserView({
   const destination = account ? remoteDisplayPath(account, path) : '';
   const allShownSelected = shown.length > 0 && shown.every((item) => selected.includes(item.id));
 
+  const extractArchiveSelection = (sessionId: string, ids: string[]) => {
+    const archiveItem = openedArchive;
+    const currentAcc = account;
+    if (!archiveItem || !currentAcc) return;
+    void (async () => {
+      try {
+        const destination = await api.pickDownloadFolder(settings.defaultDownloadDir);
+        if (!destination) return;
+        const conflicts = await api.archiveCheckConflicts(sessionId, ids, destination);
+        let allowOverwrite = false;
+        if (conflicts > 0) {
+          const choice = await onConflict([archiveItem.name], `${conflicts} files already exist in ${destination}`);
+          if (choice === 'cancel') return;
+          allowOverwrite = choice === 'replace';
+        }
+        const idx = archiveItem.remotePath.lastIndexOf('/');
+        const parentPath = idx >= 0 ? archiveItem.remotePath.slice(0, idx) : '';
+        await api.archiveExtract({
+          sessionId,
+          selectedIds: ids,
+          destinationDir: destination,
+          allowOverwrite,
+          accountId: currentAcc.id,
+          remoteName: currentAcc.remoteName,
+          providerId: currentAcc.provider,
+          archivePath: archiveItem.remotePath,
+          archiveParentPath: parentPath,
+        });
+        onToast(ru ? 'Распаковка добавлена в очередь' : 'Archive extraction enqueued');
+      } catch (e) {
+        setError(errorMessage(e));
+      }
+    })();
+  };
+
+  const previewModal = previewSession ? (
+    <CloudPreviewModal
+      items={previewSession.items}
+      initialIndex={previewSession.initialIndex}
+      language={settings.language}
+      onClose={() => setPreviewSession(null)}
+      onDownloadOriginal={(previewItem) => {
+        if (previewSession.archiveSessionId) {
+          extractArchiveSelection(previewSession.archiveSessionId, [previewItem.id]);
+          return;
+        }
+        const found = items.find((i) => i.id === previewItem.id);
+        if (found) void downloadSingleItem(found);
+      }}
+    />
+  ) : null;
+
   if (openedArchive) {
     const parentCrumbs = [
       { id: '__root__', label: account?.displayName ?? (ru ? 'Хранилище' : 'Storage') },
@@ -429,42 +513,12 @@ export function StorageBrowserView({
               setOpenedArchive(null);
               void downloadSingleItem(target);
             }}
-            onExtractSelection={(sessionId, ids) => {
-              const archiveItem = openedArchive;
-              const currentAcc = account;
-              if (!archiveItem || !currentAcc) return;
-              void (async () => {
-                try {
-                  const destination = await api.pickDownloadFolder(settings.defaultDownloadDir);
-                  if (!destination) return;
-                  const conflicts = await api.archiveCheckConflicts(sessionId, ids, destination);
-                  let allowOverwrite = false;
-                  if (conflicts > 0) {
-                    const choice = await onConflict([archiveItem.name], `${conflicts} files already exist in ${destination}`);
-                    if (choice === 'cancel') return;
-                    allowOverwrite = choice === 'replace';
-                  }
-                  const idx = archiveItem.remotePath.lastIndexOf('/');
-                  const parentPath = idx >= 0 ? archiveItem.remotePath.slice(0, idx) : '';
-                  await api.archiveExtract({
-                    sessionId,
-                    selectedIds: ids,
-                    destinationDir: destination,
-                    allowOverwrite,
-                    accountId: currentAcc.id,
-                    remoteName: currentAcc.remoteName,
-                    providerId: currentAcc.provider,
-                    archivePath: archiveItem.remotePath,
-                    archiveParentPath: parentPath,
-                  });
-                  onToast(ru ? 'Распаковка добавлена в очередь' : 'Archive extraction enqueued');
-                } catch (e) {
-                  setError(errorMessage(e));
-                }
-              })();
-            }}
+            onExtractSelection={extractArchiveSelection}
+            onPreviewArchiveEntry={openPreviewForArchiveEntry}
+            isPreviewActive={previewSession !== null}
           />
         </section>
+        {previewModal}
       </main>
     );
   }
@@ -688,18 +742,7 @@ export function StorageBrowserView({
           </button>
         </div>
       )}
-      {previewSession && (
-        <CloudPreviewModal
-          items={previewSession.items}
-          initialIndex={previewSession.initialIndex}
-          language={settings.language}
-          onClose={() => setPreviewSession(null)}
-          onDownloadOriginal={(previewItem) => {
-            const found = items.find((i) => i.id === previewItem.id);
-            if (found) void downloadSingleItem(found);
-          }}
-        />
-      )}
+      {previewModal}
       {planRequest && <CloudPlanDialog
         accountId={accountId}
         request={planRequest}

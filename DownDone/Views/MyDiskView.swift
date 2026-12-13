@@ -94,8 +94,25 @@ struct StorageBrowserView: View {
             },
             onExtractEntries: { entries in
                 extractOpenedArchiveEntries(entries)
+            },
+            onPreviewEntry: { entry, index, target in
+                openArchiveEntryPreview(entry, index: index, target: target)
             }
         )
+    }
+
+    private func openArchiveEntryPreview(_ entry: ArchiveEntry, index: ArchiveIndex, target: RemoteFileTarget) {
+        let previewItems = archiveViewModel.visibleEntries.compactMap {
+            PreviewableItem.fromArchiveEntry($0, in: index, target: target)
+        }
+        let chosen = PreviewableItem.fromArchiveEntry(entry, in: index, target: target)
+            ?? previewItems.first
+        guard let chosen else { return }
+        let list = previewItems.contains(where: { $0.id == chosen.id }) ? previewItems : [chosen]
+        previewService.open(item: chosen, in: list) { downloadedItem in
+            guard let archiveEntry = downloadedItem.archiveContext?.entry else { return }
+            extractOpenedArchiveEntries([archiveEntry])
+        }
     }
 
     private func extractOpenedArchiveEntries(_ entries: [ArchiveEntry]) {
@@ -567,12 +584,21 @@ struct StorageBrowserView: View {
                   planRequest == nil,
                   NSApp.modalWindow == nil,
                   let window = NSApp.keyWindow,
-                  !(window.firstResponder is NSTextView),
-                  let item = selectedPreviewItem else {
+                  !(window.firstResponder is NSTextView) else {
                 return event
             }
-            openPreview(for: item)
-            return nil
+            if archiveViewModel.isActive,
+               case .open(let index) = archiveViewModel.state,
+               let target = archiveViewModel.target,
+               let entry = archiveViewModel.selectedPreviewableEntry {
+                openArchiveEntryPreview(entry, index: index, target: target)
+                return nil
+            }
+            if !archiveViewModel.isActive, let item = selectedPreviewItem {
+                openPreview(for: item)
+                return nil
+            }
+            return event
         }
     }
 

@@ -353,6 +353,14 @@ pub enum PreviewTargetDto {
         #[serde(default)]
         size_bytes: Option<u64>,
     },
+    #[serde(rename_all = "camelCase")]
+    ArchiveEntry {
+        session_id: String,
+        entry_id: String,
+        name: String,
+        #[serde(default)]
+        size_bytes: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]

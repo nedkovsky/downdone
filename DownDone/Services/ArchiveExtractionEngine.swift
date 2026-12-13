@@ -564,4 +564,200 @@ final class ArchiveExtractionEngine: @unchecked Sendable {
             }
         }
     }
+
+    /// Streams a single verified archive entry directly into memory for bounded preview (25/50 MiB).
+    func extractEntryData(
+        index: ArchiveIndex,
+        entry: ArchiveEntry,
+        target: RemoteFileTarget,
+        maxUncompressedBytes: UInt64,
+        indexCache: ArchiveIndexCache? = .shared
+    ) async throws -> (data: Data, bytesTransferred: Int64) {
+        try Task.checkCancellation()
+        guard !entry.isDirectory else {
+            throw ArchiveError.unsupportedCompression(method: entry.compressionMethod, entryName: entry.name)
+        }
+        guard !entry.isSymlink else {
+            throw ArchiveError.symlinkUnsupported(entry.rawDecodedPath)
+        }
+        guard !entry.isEncrypted else {
+            throw ArchiveError.encryptedArchive(entry.name)
+        }
+        guard entry.isMethodSupported else {
+            throw ArchiveError.unsupportedCompression(method: entry.compressionMethod, entryName: entry.name)
+        }
+        let allowedCap = min(maxSingleFileBytes, maxUncompressedBytes)
+        guard entry.uncompressedSize <= allowedCap else {
+            throw ArchiveError.zipBombDetected(declared: entry.uncompressedSize, actual: allowedCap)
+        }
+
+        // Verify archive version before reading compressed entry payload
+        do {
+            let currentMeta = try await reader.stat(target)
+            guard currentMeta.versionToken.matches(index.versionToken),
+                  currentMeta.size == Int64(index.fileSize) else {
+                if let indexCache { await indexCache.invalidate(target: target) }
+                throw ArchiveError.versionMismatch(
+                    expected: index.versionToken.value,
+                    actual: currentMeta.versionToken.value
+                )
+            }
+        } catch let err as ArchiveError {
+            throw err
+        } catch let err as PreviewError {
+            if case .versionMismatch = err, let indexCache {
+                await indexCache.invalidate(target: target)
+            }
+            throw ZIPArchiveReader.mapPreviewError(err)
+        }
+
+        let zipReader = ZIPArchiveReader(reader: reader)
+        let coordinator = ArchiveRangeFetchCoordinator(reader: reader, maxConcurrent: ArchiveConstants.maxConcurrentRangeRequests)
+        var metrics = TransferMetrics()
+
+        let dataOffset: UInt64
+        if let known = entry.dataOffset {
+            dataOffset = known
+        } else {
+            do {
+                dataOffset = try await zipReader.resolveDataOffset(
+                    for: entry,
+                    target: target,
+                    expectedVersion: index.versionToken,
+                    fileSize: index.fileSize,
+                    metrics: &metrics
+                )
+            } catch let err as ArchiveError {
+                if case .versionMismatch = err, let indexCache {
+                    await indexCache.invalidate(target: target)
+                }
+                throw err
+            }
+        }
+
+        var output = Data()
+        if let cap = Int(exactly: entry.uncompressedSize), cap <= 8 * 1024 * 1024 {
+            output.reserveCapacity(cap)
+        }
+        var crc: uLong = zlib.crc32(0, nil, 0)
+        var totalDecompressed: UInt64 = 0
+
+        if entry.compressedSize == 0 {
+            guard entry.uncompressedSize == 0 else {
+                throw ArchiveError.sizeMismatch(entry: entry.name, expected: entry.uncompressedSize, actual: 0)
+            }
+        } else if entry.compressionMethod == 0 {
+            var cursor = dataOffset
+            var remaining = entry.compressedSize
+            while remaining > 0 {
+                try Task.checkCancellation()
+                let sliceLen = Int(min(remaining, UInt64(chunkSize)))
+                let slice = try await fetchVerifiedRange(
+                    coordinator: coordinator,
+                    target: target,
+                    offset: cursor,
+                    length: sliceLen,
+                    expectedVersion: index.versionToken,
+                    fileSize: index.fileSize,
+                    indexCache: indexCache,
+                    metrics: &metrics
+                )
+                let chunk = slice.data
+                totalDecompressed += UInt64(chunk.count)
+                if totalDecompressed > entry.uncompressedSize || totalDecompressed > allowedCap {
+                    throw ArchiveError.zipBombDetected(declared: entry.uncompressedSize, actual: totalDecompressed)
+                }
+                crc = chunk.withUnsafeBytes { raw in
+                    guard let ptr = raw.bindMemory(to: Bytef.self).baseAddress else { return crc }
+                    return zlib.crc32(crc, ptr, uInt(raw.count))
+                }
+                output.append(chunk)
+                cursor += UInt64(sliceLen)
+                remaining -= UInt64(sliceLen)
+            }
+        } else if entry.compressionMethod == 8 {
+            var zStream = z_stream()
+            let initRC = inflateInit2_(&zStream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+            guard initRC == Z_OK else {
+                throw ArchiveError.corruptedArchive("inflateInit2_ failed (\(initRC))")
+            }
+            defer { inflateEnd(&zStream) }
+
+            var outBuffer = [UInt8](repeating: 0, count: 256 * 1024)
+            var cursor = dataOffset
+            var remaining = entry.compressedSize
+            var reachedStreamEnd = false
+
+            while remaining > 0 && !reachedStreamEnd {
+                try Task.checkCancellation()
+                let sliceLen = Int(min(remaining, UInt64(chunkSize)))
+                let slice = try await fetchVerifiedRange(
+                    coordinator: coordinator,
+                    target: target,
+                    offset: cursor,
+                    length: sliceLen,
+                    expectedVersion: index.versionToken,
+                    fileSize: index.fileSize,
+                    indexCache: indexCache,
+                    metrics: &metrics
+                )
+                cursor += UInt64(sliceLen)
+                remaining -= UInt64(sliceLen)
+
+                let inputData = slice.data
+                try inputData.withUnsafeBytes { rawIn in
+                    guard let baseIn = rawIn.bindMemory(to: Bytef.self).baseAddress else { return }
+                    zStream.next_in = UnsafeMutablePointer(mutating: baseIn)
+                    zStream.avail_in = uInt(rawIn.count)
+
+                    while zStream.avail_in > 0 && !reachedStreamEnd {
+                        try Task.checkCancellation()
+                        let outCount = outBuffer.count
+                        let status = outBuffer.withUnsafeMutableBytes { rawOut -> Int32 in
+                            zStream.next_out = rawOut.bindMemory(to: Bytef.self).baseAddress
+                            zStream.avail_out = uInt(outCount)
+                            return inflate(&zStream, Z_NO_FLUSH)
+                        }
+
+                        let produced = outCount - Int(zStream.avail_out)
+                        if produced > 0 {
+                            totalDecompressed += UInt64(produced)
+                            if totalDecompressed > entry.uncompressedSize || totalDecompressed > allowedCap {
+                                throw ArchiveError.zipBombDetected(declared: entry.uncompressedSize, actual: totalDecompressed)
+                            }
+                            let producedData = Data(outBuffer.prefix(produced))
+                            crc = producedData.withUnsafeBytes { rawChunk in
+                                guard let ptr = rawChunk.bindMemory(to: Bytef.self).baseAddress else { return crc }
+                                return zlib.crc32(crc, ptr, uInt(rawChunk.count))
+                            }
+                            output.append(producedData)
+                        }
+
+                        if status == Z_STREAM_END {
+                            reachedStreamEnd = true
+                            break
+                        }
+                        if status != Z_OK && status != Z_BUF_ERROR {
+                            throw ArchiveError.corruptedArchive("DEFLATE stream error (\(status)) for \(entry.name).")
+                        }
+                        if zStream.avail_out > 0 && zStream.avail_in == 0 {
+                            break
+                        }
+                    }
+                }
+            }
+        } else {
+            throw ArchiveError.unsupportedCompression(method: entry.compressionMethod, entryName: entry.name)
+        }
+
+        guard totalDecompressed == entry.uncompressedSize else {
+            throw ArchiveError.sizeMismatch(entry: entry.name, expected: entry.uncompressedSize, actual: totalDecompressed)
+        }
+        let actualCRC = UInt32(crc & 0xFFFF_FFFF)
+        guard actualCRC == entry.crc32 else {
+            throw ArchiveError.crcMismatch(entry: entry.name, expected: entry.crc32, actual: actualCRC)
+        }
+
+        return (output, metrics.bytesTransferred)
+    }
 }

@@ -1,6 +1,12 @@
 import Combine
 import Foundation
 
+struct ArchivePreviewContext: Sendable, Equatable {
+    let archiveIndex: ArchiveIndex
+    let entry: ArchiveEntry
+    let archiveTarget: RemoteFileTarget
+}
+
 struct PreviewableItem: Identifiable, Sendable, Equatable {
     let id: String
     let name: String
@@ -12,6 +18,61 @@ struct PreviewableItem: Identifiable, Sendable, Equatable {
     let target: RemoteFileTarget
     let storageItem: StorageItem?
     let localURL: URL?
+    let archiveContext: ArchivePreviewContext?
+
+    init(
+        id: String,
+        name: String,
+        path: String,
+        size: Int64?,
+        modified: Date?,
+        mimeType: String?,
+        format: PreviewFormat,
+        target: RemoteFileTarget,
+        storageItem: StorageItem?,
+        localURL: URL?,
+        archiveContext: ArchivePreviewContext? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.path = path
+        self.size = size
+        self.modified = modified
+        self.mimeType = mimeType
+        self.format = format
+        self.target = target
+        self.storageItem = storageItem
+        self.localURL = localURL
+        self.archiveContext = archiveContext
+    }
+
+    static func fromArchiveEntry(
+        _ entry: ArchiveEntry,
+        in index: ArchiveIndex,
+        target: RemoteFileTarget
+    ) -> PreviewableItem? {
+        guard !entry.isDirectory,
+              let format = PreviewFormat.from(fileName: entry.name) else {
+            return nil
+        }
+        return PreviewableItem(
+            id: "archive:\(target.providerKey):\(target.accountKey):\(entry.id)",
+            name: entry.name,
+            path: entry.path,
+            size: Int64(exactly: entry.uncompressedSize),
+            modified: entry.modified,
+            mimeType: format.mimeType,
+            format: format,
+            target: target,
+            storageItem: nil,
+            localURL: nil,
+            archiveContext: ArchivePreviewContext(
+                archiveIndex: index,
+                entry: entry,
+                archiveTarget: target
+            )
+        )
+    }
 
     static func fromStorageItem(_ item: StorageItem, connection: StorageConnection?, account: Account?) -> PreviewableItem? {
         guard !item.isDirectory,
@@ -297,7 +358,7 @@ final class PreviewService: ObservableObject {
             let targetIndex = index + offset
             guard items.indices.contains(targetIndex) else { continue }
             let neighbor = items[targetIndex]
-            guard neighbor.format.kind != .pdf else { continue }
+            guard neighbor.format.kind != .pdf, neighbor.archiveContext == nil else { continue }
             if prefetchTasks[neighbor.id] != nil { continue }
 
             let reader = self.reader
@@ -353,6 +414,16 @@ final class PreviewService: ObservableObject {
             if let limiter {
                 Task { await limiter.release() }
             }
+        }
+
+        if let archiveContext = item.archiveContext {
+            return try await fetchArchiveEntryAndDecode(
+                item: item,
+                ctx: archiveContext,
+                reader: reader,
+                cache: cache,
+                forceDownload: forceDownload
+            )
         }
 
         let target = item.target
@@ -645,6 +716,136 @@ final class PreviewService: ObservableObject {
         )
     }
 
+    private nonisolated static func fetchArchiveEntryAndDecode(
+        item: PreviewableItem,
+        ctx: ArchivePreviewContext,
+        reader: RemoteFileReader,
+        cache: PreviewCache,
+        forceDownload: Bool
+    ) async throws -> PreviewLoadedDocument {
+        let entry = ctx.entry
+        let archiveTarget = ctx.archiveTarget
+        let providerKey = archiveTarget.providerKey
+        let accountKey = archiveTarget.accountKey
+        let cachePath = "\(archiveTarget.normalizedPath)#entry:\(entry.id)"
+        let versionID = ctx.archiveIndex.versionToken.value
+        let isPDF = item.format.kind == .pdf
+
+        // 1. Check PreviewCache keyed by (provider, account, archivePath + entryID, archiveVersionID)
+        if let hit = await cache.get(
+            providerID: providerKey,
+            accountID: accountKey,
+            path: cachePath,
+            versionID: versionID,
+            variant: isPDF ? .pdf : .screen
+        ) {
+            return PreviewLoadedDocument(
+                item: item,
+                format: item.format,
+                data: hit.data,
+                mimeType: hit.mimeType,
+                originalWidth: hit.width,
+                originalHeight: hit.height,
+                originalSize: hit.originalSize ?? Int64(exactly: entry.uncompressedSize),
+                bytesTransferred: 0,
+                sourceTier: .cache,
+                pageCount: hit.pageCount
+            )
+        }
+
+        // 2. Enforce 25 MiB image / 50 MiB PDF automatic limit against BOTH compressed & uncompressed sizes
+        let autoLimit = item.format.maxAutoLoadBytes
+        let guardedSize = max(entry.compressedSize, entry.uncompressedSize)
+        if !forceDownload && guardedSize > UInt64(autoLimit) {
+            throw PreviewError.fileTooLarge(
+                size: Int64(min(guardedSize, UInt64(Int64.max))),
+                limit: autoLimit
+            )
+        }
+        let maxCap = forceDownload ? UInt64(maxConfirmedPreviewBytes) : UInt64(autoLimit)
+        if guardedSize > maxCap {
+            throw PreviewError.fileTooLarge(
+                size: Int64(min(guardedSize, UInt64(Int64.max))),
+                limit: Int64(maxCap)
+            )
+        }
+
+        // 3. Extract single entry via streaming range read & CRC32 verification
+        let extractionEngine = ArchiveExtractionEngine(
+            reader: reader,
+            maxSingleFileBytes: maxCap
+        )
+        let (entryData, transferred) = try await extractionEngine.extractEntryData(
+            index: ctx.archiveIndex,
+            entry: entry,
+            target: archiveTarget,
+            maxUncompressedBytes: maxCap,
+            indexCache: .shared
+        )
+        try Task.checkCancellation()
+
+        if isPDF {
+            let inspected = try await PDFPreviewProvider.inspect(data: entryData)
+            await cache.put(
+                data: entryData,
+                providerID: providerKey,
+                accountID: accountKey,
+                path: cachePath,
+                versionID: versionID,
+                variant: .pdf,
+                mimeType: "application/pdf",
+                sourceTier: .fullDownload,
+                originalSize: Int64(exactly: entry.uncompressedSize),
+                bytesTransferred: transferred,
+                pageCount: inspected.pageCount
+            )
+            return PreviewLoadedDocument(
+                item: item,
+                format: .pdf,
+                data: entryData,
+                mimeType: "application/pdf",
+                originalWidth: nil,
+                originalHeight: nil,
+                originalSize: Int64(exactly: entry.uncompressedSize),
+                bytesTransferred: transferred,
+                sourceTier: .fullDownload,
+                pageCount: inspected.pageCount
+            )
+        } else {
+            let decoded = try await ImagePreviewDecoder.decode(
+                data: entryData,
+                expectedKind: item.format.kind,
+                maxDimension: PreviewConstants.maxPreviewDimension
+            )
+            await cache.put(
+                data: decoded.encodedData,
+                providerID: providerKey,
+                accountID: accountKey,
+                path: cachePath,
+                versionID: versionID,
+                variant: .screen,
+                width: decoded.originalWidth,
+                height: decoded.originalHeight,
+                mimeType: decoded.mimeType,
+                sourceTier: .fullDownload,
+                originalSize: Int64(exactly: entry.uncompressedSize),
+                bytesTransferred: transferred
+            )
+            return PreviewLoadedDocument(
+                item: item,
+                format: item.format,
+                data: decoded.encodedData,
+                mimeType: decoded.mimeType,
+                originalWidth: decoded.originalWidth,
+                originalHeight: decoded.originalHeight,
+                originalSize: Int64(exactly: entry.uncompressedSize),
+                bytesTransferred: transferred,
+                sourceTier: .fullDownload,
+                pageCount: nil
+            )
+        }
+    }
+
     /// Prefetches ONLY small thumbnails (Cache, Provider Thumbnail, or <= 512 KiB embedded thumbnail).
     /// Never triggers full downloads of large originals or PDFs.
     nonisolated static func prefetchSmallThumbnail(
@@ -656,6 +857,12 @@ final class PreviewService: ObservableObject {
         guard item.format.kind != .pdf else { return }
         try await limiter.acquire()
         defer { Task { await limiter.release() } }
+
+        if item.archiveContext != nil {
+            // Prefetch only applies to lightweight provider/embedded thumbnails;
+            // do not pre-extract compressed archive entries ahead of user navigation.
+            return
+        }
 
         let target = item.target
         let meta = try await reader.stat(target)

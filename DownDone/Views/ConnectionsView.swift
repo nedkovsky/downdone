@@ -21,6 +21,8 @@ struct ConnectionsView: View {
     @State private var showingActiveTransfersUpdateConfirm = false
     @State private var previewCacheStats: PreviewCacheStats?
     @State private var isClearingPreviewCache = false
+    @State private var archiveCacheStats: ArchiveIndexCacheStats?
+    @State private var isClearingArchiveCache = false
 
     var body: some View {
         ScrollView {
@@ -32,6 +34,7 @@ struct ConnectionsView: View {
                 TorrentSettingsSection(isCompact: isCompact)
                 ComponentsSection()
                 previewCacheCard
+                archiveCacheCard
                 accountsCard
                 privacyCard
                 if let migrationWarning = accountManager.keychainMigrationWarning {
@@ -65,6 +68,7 @@ struct ConnectionsView: View {
         }
         .task {
             previewCacheStats = await PreviewCache.shared.stats()
+            archiveCacheStats = await ArchiveIndexCache.shared.stats()
             await viewModel.checkAll(accounts: checkableAccounts(accountManager.accounts), using: accountManager)
         }
         .onChange(of: accountManager.accounts) { _, accounts in
@@ -500,6 +504,48 @@ struct ConnectionsView: View {
                 .disabled(isClearingPreviewCache || usedBytes == 0)
             }
             Text(L10n.t("Stores scaled images and PDF documents for faster reopening. Cleared automatically by LRU limit and never includes download history or credentials."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .cardStyle()
+    }
+
+    private var archiveCacheCard: some View {
+        let usedBytes = archiveCacheStats?.totalBytes ?? 0
+        let maxBytes = archiveCacheStats?.maxBytes ?? ArchiveConstants.maxIndexCacheBytes
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(L10n.t("Archive Catalog Cache"), systemImage: "doc.zipper")
+                        .font(.headline)
+                    Text(
+                        L10n.f(
+                            "%@ of %@ used",
+                            FileSizeFormatter.string(for: usedBytes),
+                            FileSizeFormatter.string(for: maxBytes)
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                }
+                Spacer(minLength: 12)
+                Button {
+                    guard !isClearingArchiveCache else { return }
+                    isClearingArchiveCache = true
+                    Task {
+                        _ = await ArchiveIndexCache.shared.clearAll()
+                        archiveCacheStats = await ArchiveIndexCache.shared.stats()
+                        isClearingArchiveCache = false
+                    }
+                } label: {
+                    Text(L10n.t("Clear Archive Cache"))
+                }
+                .controlSize(.small)
+                .disabled(isClearingArchiveCache || usedBytes == 0)
+            }
+            Text(L10n.t("Stores parsed ZIP/ZIP64 file catalogs for faster reopening. Cleared automatically by LRU limit (100 MB) and contains no extracted file contents or credentials."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

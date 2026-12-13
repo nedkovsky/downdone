@@ -54,6 +54,14 @@ final class ArchiveBrowserViewModel: ObservableObject {
     @Published private(set) var lastMetrics = TransferMetrics()
     @Published private(set) var loadedFromCache = false
 
+    var selectedPreviewableEntry: ArchiveEntry? {
+        visibleEntries.first {
+            selectedIDs.contains($0.id)
+                && !$0.isDirectory
+                && PreviewFormat.isSupported(fileName: $0.name)
+        }
+    }
+
     private var openTask: Task<Void, Never>?
     private var readerProvider: @Sendable () -> RemoteFileReader
 

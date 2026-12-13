@@ -43,7 +43,7 @@ use downdone_core::{
         P2P_RESUME_WINDOW_SECS,
     },
     preview::{
-        service::{PreviewOpenOutcome, PreviewOpenRequest},
+        service::{ArchivePreviewContext, PreviewOpenOutcome, PreviewOpenRequest},
         PreviewError, PreviewFormat, PreviewSourceTier, RemoteFileTarget,
     },
     rclone::{RcloneConfigMode, RcloneService, StorageItemKind},
@@ -3308,7 +3308,7 @@ fn preview_format_str(fmt: PreviewFormat) -> String {
     .into()
 }
 
-fn resolve_preview_request(
+async fn resolve_preview_request(
     state: &AppState,
     target: PreviewTargetDto,
     force_download: bool,
@@ -3360,6 +3360,7 @@ fn resolve_preview_request(
                 format,
                 target: remote_target,
                 force_download,
+                archive_context: None,
             })
         }
         PreviewTargetDto::Local {
@@ -3383,6 +3384,46 @@ fn resolve_preview_request(
                     known_modified: None,
                 },
                 force_download,
+                archive_context: None,
+            })
+        }
+        PreviewTargetDto::ArchiveEntry {
+            session_id,
+            entry_id,
+            name,
+            size_bytes: _,
+        } => {
+            let session = state
+                .archive_sessions
+                .get_session(&session_id)
+                .await
+                .ok_or_else(|| CommandError::new("preview", "Archive session expired."))?;
+            let entry = session
+                .index
+                .entries
+                .iter()
+                .find(|e| e.id == entry_id && !e.is_directory)
+                .cloned()
+                .ok_or_else(|| CommandError::new("preview", "Archive entry not found."))?;
+            let effective_name = if entry.name.is_empty() {
+                name
+            } else {
+                entry.name.clone()
+            };
+            let format = PreviewFormat::from_name(&effective_name, None)
+                .ok_or_else(|| CommandError::new("preview", "Unsupported preview format"))?;
+            let cache_target = session.target.clone();
+            Ok(PreviewOpenRequest {
+                id: format!("{session_id}:{}", entry.id),
+                name: effective_name,
+                format,
+                target: cache_target.clone(),
+                force_download,
+                archive_context: Some(ArchivePreviewContext {
+                    archive_index: session.index,
+                    entry,
+                    archive_target: cache_target,
+                }),
             })
         }
     }
@@ -3406,7 +3447,7 @@ pub async fn preview_open(
     target: PreviewTargetDto,
     force_download: bool,
 ) -> Result<PreviewOpenDto, CommandError> {
-    let req = resolve_preview_request(&state, target, force_download)?;
+    let req = resolve_preview_request(&state, target, force_download).await?;
     let outcome = state
         .preview_service
         .open(req)
@@ -3449,7 +3490,10 @@ pub async fn preview_prefetch(
 ) -> Result<(), CommandError> {
     let mut requests = Vec::new();
     for t in targets.into_iter().take(4) {
-        if let Ok(req) = resolve_preview_request(&state, t, false) {
+        if matches!(t, PreviewTargetDto::ArchiveEntry { .. }) {
+            continue;
+        }
+        if let Ok(req) = resolve_preview_request(&state, t, false).await {
             requests.push(req);
         }
     }

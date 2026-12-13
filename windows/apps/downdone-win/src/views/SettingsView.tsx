@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { ChevronRight, Cloud, Cookie, Download, Eye, Globe, Network, Package, Paintbrush, Shield } from 'lucide-react';
+import { Archive, ChevronRight, Cloud, Cookie, Download, Eye, Globe, Network, Package, Paintbrush, Shield } from 'lucide-react';
 import { AppUpdatesSection } from '../updates/AppUpdatesSection';
 import type { AppUpdater } from '../updates/useAppUpdater';
 import { AppFooter } from '../components/AppFooter';
@@ -13,6 +13,7 @@ import { isComponentUsable } from '../types/ipc';
 import type {
   AccountDto,
   AppSettings,
+  ArchiveCacheStatsDto,
   CloudProvider,
   ComponentDownloadProgressDto,
   ComponentStatusDto,
@@ -114,6 +115,8 @@ export function SettingsView({
   const [ytdlpUpdateInfo, setYtdlpUpdateInfo] = useState<YtdlpUpdateInfoDto | null>(null);
   const [previewCacheStats, setPreviewCacheStats] = useState<PreviewCacheStatsDto | null>(null);
   const [clearingPreviewCache, setClearingPreviewCache] = useState(false);
+  const [archiveCacheStats, setArchiveCacheStats] = useState<ArchiveCacheStatsDto | null>(null);
+  const [clearingArchiveCache, setClearingArchiveCache] = useState(false);
 
   useEffect(() => {
     setDeviceNameInput(settings.lanDeviceName ?? lan?.deviceName ?? '');
@@ -137,6 +140,12 @@ export function SettingsView({
       .previewCacheStats()
       .then((stats) => {
         if (active) setPreviewCacheStats(stats);
+      })
+      .catch(() => {});
+    void api
+      .archiveCacheStats()
+      .then((stats) => {
+        if (active) setArchiveCacheStats(stats);
       })
       .catch(() => {});
     return () => {
@@ -194,6 +203,20 @@ export function SettingsView({
       onLanError(e);
     } finally {
       setClearingPreviewCache(false);
+    }
+  };
+
+  const handleClearArchiveCache = async () => {
+    setClearingArchiveCache(true);
+    try {
+      const freed = await api.archiveCacheClear();
+      const updated = await api.archiveCacheStats();
+      setArchiveCacheStats(updated);
+      onToast(`${ru ? 'Кеш каталогов архивов очищен' : 'Archive catalog cache cleared'} (${formatBytes(freed)})`);
+    } catch (e) {
+      onLanError(e);
+    } finally {
+      setClearingArchiveCache(false);
     }
   };
 
@@ -403,6 +426,29 @@ export function SettingsView({
               used: formatBytes(previewCacheStats?.totalBytes ?? 0),
               limit: formatBytes(previewCacheStats?.maxBytes ?? 500 * 1024 * 1024),
             })}
+          </p>
+        </section>
+
+        <section className="settings-card" aria-labelledby="archive-cache-heading">
+          <div className="settings-card-header">
+            <h3 id="archive-cache-heading">
+              <Archive size={18} aria-hidden="true" />
+              {ru ? 'Кеш каталогов архивов' : 'Archive Catalog Cache'}
+            </h3>
+            <div className="settings-actions">
+              <button
+                type="button"
+                disabled={clearingArchiveCache || (archiveCacheStats?.totalBytes ?? 0) === 0}
+                onClick={() => void handleClearArchiveCache()}
+              >
+                {ru ? 'Очистить кеш архивов' : 'Clear Archive Cache'}
+              </button>
+            </div>
+          </div>
+          <p className="settings-help">
+            {ru
+              ? `Используется ${formatBytes(archiveCacheStats?.totalBytes ?? 0)} из ${formatBytes(archiveCacheStats?.maxBytes ?? 100 * 1024 * 1024)} (${archiveCacheStats?.itemCount ?? 0} архивов)`
+              : `Using ${formatBytes(archiveCacheStats?.totalBytes ?? 0)} of ${formatBytes(archiveCacheStats?.maxBytes ?? 100 * 1024 * 1024)} (${archiveCacheStats?.itemCount ?? 0} archives)`}
           </p>
         </section>
 

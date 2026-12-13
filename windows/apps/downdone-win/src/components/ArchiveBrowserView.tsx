@@ -50,6 +50,7 @@ export function ArchiveBrowserView({
   onDownloadEntireArchive,
   onExtractSelection,
   onPreviewArchiveEntry,
+  isPreviewActive = false,
 }: {
   target: ArchiveTargetDto;
   archiveName: string;
@@ -61,6 +62,7 @@ export function ArchiveBrowserView({
   onDownloadEntireArchive: () => void;
   onExtractSelection: (sessionId: string, selectedIds: string[]) => void;
   onPreviewArchiveEntry?: (sessionId: string, entry: ArchiveEntryDto, visibleEntries: ArchiveEntryDto[]) => void;
+  isPreviewActive?: boolean;
 }) {
   const t = createTranslator(language);
   const ru = resolveLanguage(language) === 'ru';
@@ -189,13 +191,29 @@ export function ArchiveBrowserView({
     [entries, sortField, sortAsc],
   );
 
+  const previewCandidate =
+    sortedEntries.find((e) => e.id === focusedId && !e.isDirectory && isPreviewableName(e.name)) ??
+    sortedEntries.find((e) => selectedIds.includes(e.id) && !e.isDirectory && isPreviewableName(e.name)) ??
+    null;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isPreviewActive) return;
+      const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+      const isEditable =
+        activeTag === 'INPUT' ||
+        activeTag === 'TEXTAREA' ||
+        activeTag === 'SELECT' ||
+        (document.activeElement as HTMLElement | null)?.isContentEditable;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && sortedEntries.length > 0) {
-        const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
-        if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
+        if (!isEditable) {
           e.preventDefault();
           setSelectedIds(sortedEntries.map((item) => item.id));
+        }
+      } else if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!isEditable && session && onPreviewArchiveEntry && previewCandidate) {
+          e.preventDefault();
+          onPreviewArchiveEntry(session.sessionId, previewCandidate, sortedEntries);
         }
       } else if (e.key === 'Escape') {
         if (contextMenu) setContextMenu(null);
@@ -204,7 +222,7 @@ export function ArchiveBrowserView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [contextMenu, searchQuery, sortedEntries]);
+  }, [contextMenu, isPreviewActive, onPreviewArchiveEntry, previewCandidate, searchQuery, session, sortedEntries]);
 
   const folderParts = currentFolder.split('/').filter(Boolean);
   const allVisibleSelected =
@@ -237,11 +255,6 @@ export function ArchiveBrowserView({
       setSortAsc(true);
     }
   };
-
-  const previewCandidate =
-    sortedEntries.find((e) => e.id === focusedId && !e.isDirectory && isPreviewableName(e.name)) ??
-    sortedEntries.find((e) => selectedIds.includes(e.id) && !e.isDirectory && isPreviewableName(e.name)) ??
-    null;
 
   return (
     <div className="archive-browser-shell">

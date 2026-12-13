@@ -107,18 +107,18 @@ impl ArchiveRangeCoordinator {
     }
 }
 
-struct BombGuardedSink {
-    file: File,
+struct BombGuardedSink<W: Write> {
+    inner: W,
     hasher: Hasher,
     bytes_written: u64,
     declared_limit: u64,
     hard_limit: u64,
 }
 
-impl BombGuardedSink {
-    fn new(file: File, declared_limit: u64, hard_limit: u64) -> Self {
+impl<W: Write> BombGuardedSink<W> {
+    fn new(inner: W, declared_limit: u64, hard_limit: u64) -> Self {
         Self {
-            file,
+            inner,
             hasher: Hasher::new(),
             bytes_written: 0,
             declared_limit,
@@ -126,12 +126,9 @@ impl BombGuardedSink {
         }
     }
 
-    fn finalize_and_verify(mut self, expected_crc: u32, entry_name: &str) -> Result<u64, ArchiveError> {
-        self.file
+    fn verify_and_into_inner(mut self, expected_crc: u32, entry_name: &str) -> Result<(W, u64), ArchiveError> {
+        self.inner
             .flush()
-            .map_err(|e| ArchiveError::OfflineOrUnavailable(e.to_string()))?;
-        self.file
-            .sync_all()
             .map_err(|e| ArchiveError::OfflineOrUnavailable(e.to_string()))?;
         if self.bytes_written != self.declared_limit {
             return Err(ArchiveError::SizeMismatch {
@@ -148,11 +145,20 @@ impl BombGuardedSink {
                 actual: actual_crc,
             });
         }
-        Ok(self.bytes_written)
+        Ok((self.inner, self.bytes_written))
     }
 }
 
-impl Write for BombGuardedSink {
+impl BombGuardedSink<File> {
+    fn finalize_and_verify(self, expected_crc: u32, entry_name: &str) -> Result<u64, ArchiveError> {
+        let (file, written) = self.verify_and_into_inner(expected_crc, entry_name)?;
+        file.sync_all()
+            .map_err(|e| ArchiveError::OfflineOrUnavailable(e.to_string()))?;
+        Ok(written)
+    }
+}
+
+impl<W: Write> Write for BombGuardedSink<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let next = self
             .bytes_written
@@ -164,14 +170,14 @@ impl Write for BombGuardedSink {
                 format!("ZIP_BOMB:{}:{next}", self.declared_limit),
             ));
         }
-        self.file.write_all(buf)?;
+        self.inner.write_all(buf)?;
         self.hasher.update(buf);
         self.bytes_written = next;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.inner.flush()
     }
 }
 
@@ -590,6 +596,171 @@ impl ArchiveExtractionEngine {
             extracted_files,
             metrics,
         })
+    }
+
+    /// Streams and verifies a single archive entry into an in-memory buffer for preview.
+    pub async fn extract_entry_bytes(
+        &self,
+        target: &RemoteFileTarget,
+        index: &ArchiveIndex,
+        entry: &ArchiveEntry,
+        max_uncompressed_bytes: u64,
+        index_cache: Option<&ArchiveIndexCache>,
+        cancel_token: Option<&CancellationToken>,
+    ) -> Result<(Vec<u8>, u64), ArchiveError> {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ArchiveError::Cancelled);
+        }
+        if entry.is_directory {
+            return Err(ArchiveError::CorruptedArchive(
+                "Cannot preview a directory entry.".into(),
+            ));
+        }
+        if entry.is_symlink {
+            return Err(ArchiveError::SymlinkUnsupported(entry.raw_decoded_path.clone()));
+        }
+        if entry.is_encrypted {
+            return Err(ArchiveError::EncryptedArchive(entry.name.clone()));
+        }
+        if !entry.is_method_supported() {
+            return Err(ArchiveError::UnsupportedCompression {
+                method: entry.compression_method,
+                entry_name: entry.name.clone(),
+            });
+        }
+
+        let effective_limit = max_uncompressed_bytes.min(self.max_single_file_bytes);
+        if entry.uncompressed_size > effective_limit {
+            return Err(ArchiveError::ZipBombDetected {
+                declared: entry.uncompressed_size,
+                actual: effective_limit,
+            });
+        }
+
+        let current_meta = self
+            .reader
+            .stat(target)
+            .await
+            .map_err(ArchiveError::from_preview_error)?;
+        if !current_meta.version_token.matches(&index.version_token)
+            || current_meta.size != Some(index.file_size)
+        {
+            if let Some(cache) = index_cache {
+                cache.invalidate(target).await;
+            }
+            return Err(ArchiveError::VersionMismatch {
+                expected: index.version_token.value.clone(),
+                actual: current_meta.version_token.value,
+            });
+        }
+
+        let zip_reader = ZipArchiveReader::new(Arc::clone(&self.reader));
+        let coordinator = ArchiveRangeCoordinator::new(
+            Arc::clone(&self.reader),
+            MAX_CONCURRENT_RANGE_REQUESTS,
+        );
+        let mut metrics = TransferMetrics::default();
+        let data_offset = match entry.data_offset {
+            Some(off) => off,
+            None => match zip_reader
+                .resolve_data_offset(
+                    entry,
+                    target,
+                    &index.version_token,
+                    index.file_size,
+                    &mut metrics,
+                )
+                .await
+            {
+                Ok(off) => off,
+                Err(err @ ArchiveError::VersionMismatch { .. }) => {
+                    if let Some(cache) = index_cache {
+                        cache.invalidate(target).await;
+                    }
+                    return Err(err);
+                }
+                Err(e) => return Err(e),
+            },
+        };
+
+        let initial_cap = usize::try_from(entry.uncompressed_size.min(4 * 1024 * 1024)).unwrap_or(0);
+        let mut sink = BombGuardedSink::new(
+            Vec::with_capacity(initial_cap),
+            entry.uncompressed_size,
+            effective_limit,
+        );
+
+        if entry.compressed_size == 0 {
+            // Empty entry verified below
+        } else if entry.compression_method == 0 {
+            let mut cursor = data_offset;
+            let mut rem = entry.compressed_size;
+            while rem > 0 {
+                if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(ArchiveError::Cancelled);
+                }
+                let slice_len =
+                    usize::try_from(rem.min(self.chunk_size as u64)).unwrap_or(self.chunk_size);
+                metrics.requests_count += 1;
+                metrics.range_bytes_requested += slice_len as u64;
+                let res = match coordinator
+                    .fetch_range(target, cursor, slice_len, &index.version_token, index.file_size)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err @ ArchiveError::VersionMismatch { .. }) => {
+                        if let Some(cache) = index_cache {
+                            cache.invalidate(target).await;
+                        }
+                        return Err(err);
+                    }
+                    Err(e) => return Err(e),
+                };
+                metrics.bytes_transferred += res.bytes_transferred;
+                sink.write_all(&res.data)
+                    .map_err(|e| map_bomb_or_io(e, entry.uncompressed_size, sink.bytes_written))?;
+                cursor += res.data.len() as u64;
+                rem -= res.data.len() as u64;
+            }
+        } else {
+            let mut decoder = DeflateDecoder::new(sink);
+            let mut cursor = data_offset;
+            let mut rem = entry.compressed_size;
+            while rem > 0 {
+                if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(ArchiveError::Cancelled);
+                }
+                let slice_len =
+                    usize::try_from(rem.min(self.chunk_size as u64)).unwrap_or(self.chunk_size);
+                metrics.requests_count += 1;
+                metrics.range_bytes_requested += slice_len as u64;
+                let res = match coordinator
+                    .fetch_range(target, cursor, slice_len, &index.version_token, index.file_size)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err @ ArchiveError::VersionMismatch { .. }) => {
+                        if let Some(cache) = index_cache {
+                            cache.invalidate(target).await;
+                        }
+                        return Err(err);
+                    }
+                    Err(e) => return Err(e),
+                };
+                metrics.bytes_transferred += res.bytes_transferred;
+                decoder.write_all(&res.data).map_err(|e| {
+                    map_bomb_or_io(e, entry.uncompressed_size, decoder.get_ref().bytes_written)
+                })?;
+                cursor += res.data.len() as u64;
+                rem -= res.data.len() as u64;
+            }
+            sink = decoder
+                .finish()
+                .map_err(|e| ArchiveError::CorruptedArchive(format!("DEFLATE finish failed: {e}")))?;
+        }
+
+        let (bytes, _) = sink.verify_and_into_inner(entry.crc32, &entry.name)?;
+        Ok((bytes, metrics.bytes_transferred))
     }
 }
 

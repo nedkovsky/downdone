@@ -629,6 +629,13 @@ export type PreviewTargetDto =
       parts: string[];
       name: string;
       sizeBytes: number | null;
+    }
+  | {
+      kind: 'archiveEntry';
+      sessionId: string;
+      entryId: string;
+      name: string;
+      sizeBytes: number | null;
     };
 
 export type PreviewOpenDto =

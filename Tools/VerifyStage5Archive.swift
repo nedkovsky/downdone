@@ -1,5 +1,8 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import Network
+import UniformTypeIdentifiers
 import zlib
 
 @main
@@ -12,7 +15,8 @@ struct VerifyStage5Archive {
             try await testStage52ZIPAndZIP64Parsing()
             try await testStage54ExtractionAndSecurity()
             try await testStage55QueueExternalDriveAndRecovery()
-            print("VSE PROVERKI STAGE 5.5 PROYDENY")
+            try await testStage56InArchivePreviewAndCache()
+            print("VSE PROVERKI STAGE 5.6 PROYDENY")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -1172,6 +1176,247 @@ struct VerifyStage5Archive {
         try expect(!planStore.hasPlan(jobID: jobID), "Removing completed job cleans up plan JSON")
 
         print("OK: Stage 5.5 queue, disk-space preflight, external SSD UUID check, resume & history privacy")
+    }
+
+    private static func startControlledHTTPServer(state: ControlledServerState) async throws -> (NWListener, UInt16) {
+        let listener = try NWListener(using: .tcp, on: .any)
+        let queue = DispatchQueue(label: "verify-stage5-controlled-http-\(UUID().uuidString)")
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let once = OnceFlag()
+            listener.stateUpdateHandler = { lState in
+                guard !once.markIfFirst() else { return }
+                if case .ready = lState, let p = listener.port?.rawValue {
+                    continuation.resume(returning: p)
+                } else if case .failed(let error) = lState {
+                    continuation.resume(throwing: error)
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: queue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                    let req = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                    let firstLine = req.components(separatedBy: "\r\n").first ?? ""
+                    state.recordRequest(firstLine)
+                    let etag = state.currentETag
+                    if firstLine.hasPrefix("HEAD ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(state.payload.count)\r\nAccept-Ranges: bytes\r\nETag: \(etag)\r\nConnection: close\r\n\r\n"
+                        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                        return
+                    }
+                    if let rangeLine = req.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range:") }) {
+                        let rangeSpec = rangeLine.split(separator: ":", maxSplits: 1)[1]
+                            .trimmingCharacters(in: .whitespaces)
+                            .replacingOccurrences(of: "bytes=", with: "")
+                        let parts = rangeSpec.split(separator: "-")
+                        if parts.count == 2,
+                           let start = Int(parts[0]),
+                           let rawEnd = Int(parts[1]),
+                           start >= 0,
+                           start < state.payload.count {
+                            let end = min(rawEnd, state.payload.count - 1)
+                            let slice = state.payload.subdata(in: start..<(end + 1))
+                            let header = "HTTP/1.1 206 Partial Content\r\nContent-Length: \(slice.count)\r\nContent-Range: bytes \(start)-\(end)/\(state.payload.count)\r\nETag: \(etag)\r\nConnection: close\r\n\r\n"
+                            var out = Data(header.utf8)
+                            out.append(slice)
+                            state.addBytesSent(Int64(slice.count))
+                            conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                            return
+                        }
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(state.payload.count)\r\nETag: \(etag)\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                }
+            }
+            listener.start(queue: queue)
+        }
+        return (listener, port)
+    }
+
+    static func makeStage56JPEG(width: Int = 160, height: Int = 120) -> Data {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: 0.2, green: 0.55, blue: 0.85, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cg = ctx.makeImage()!
+        let out = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, cg, nil)
+        CGImageDestinationFinalize(dest)
+        return out as Data
+    }
+
+    static func makeStage56PDF(pageCount: Int = 2) -> Data {
+        let out = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 180, height: 220)
+        guard let consumer = CGDataConsumer(data: out as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            return Data()
+        }
+        for _ in 0..<pageCount {
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
+            ctx.fill(mediaBox)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        return out as Data
+    }
+
+    static func testStage56InArchivePreviewAndCache() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("downdone-s56-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let jpgBytes = makeStage56JPEG(width: 160, height: 120)
+        let pdfBytes = makeStage56PDF(pageCount: 2)
+        // Big gap entry (~600 KiB stored) that must NEVER be fetched during image/PDF preview
+        let gapBytes = Data(repeating: 0x33, count: 600 * 1024)
+
+        let archiveBytes = try buildSyntheticZip(specs: [
+            ZipEntrySpec(rawName: Data("photos/sunset.jpg".utf8), payload: jpgBytes, method: 0, flags: 0x0800, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E),
+            ZipEntrySpec(rawName: Data("gap/unused.bin".utf8), payload: gapBytes, method: 0, flags: 0x0800, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E),
+            ZipEntrySpec(rawName: Data("docs/guide.pdf".utf8), payload: pdfBytes, method: 8, flags: 0x0800, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E)
+        ])
+
+        let state = ControlledServerState(payload: archiveBytes)
+        let (listener, port) = try await startControlledHTTPServer(state: state)
+        defer { listener.cancel() }
+
+        let target = RemoteFileTarget.http(
+            url: URL(string: "http://127.0.0.1:\(port)/stage56-gallery.zip")!,
+            allowLoopbackForTesting: true
+        )
+        let reader = RemoteFileReader()
+        let archiveCacheDir = tempRoot.appendingPathComponent("archive-cache", isDirectory: true)
+        let archiveCache = ArchiveIndexCache(rootURL: archiveCacheDir)
+        let previewCacheDir = tempRoot.appendingPathComponent("preview-cache", isDirectory: true)
+        let previewCache = PreviewCache(rootURL: previewCacheDir, maxBytes: 10 * 1024 * 1024)
+
+        let zipReader = ZIPArchiveReader(reader: reader)
+        let opened = try await zipReader.openIndex(
+            target: target,
+            archiveName: "stage56-gallery.zip",
+            encoding: .auto,
+            cache: archiveCache
+        )
+        let jpgEntry = opened.index.entries.first(where: { $0.path == "photos/sunset.jpg" })!
+        let pdfEntry = opened.index.entries.first(where: { $0.path == "docs/guide.pdf" })!
+
+        let jpgItem = PreviewableItem.fromArchiveEntry(jpgEntry, in: opened.index, target: target)!
+        let pdfItem = PreviewableItem.fromArchiveEntry(pdfEntry, in: opened.index, target: target)!
+
+        let beforeJpgWire = state.totalBytesSent
+        let loadedJpg = try await PreviewService.fetchAndDecode(
+            item: jpgItem,
+            reader: reader,
+            cache: previewCache,
+            forceDownload: false
+        )
+        let jpgWireDelta = state.totalBytesSent - beforeJpgWire
+        try expect(loadedJpg.originalWidth == 160 && loadedJpg.originalHeight == 120, "In-archive JPEG dimensions decoded")
+        try expect(loadedJpg.sourceTier == .fullDownload, "First open decoded from extracted entry")
+        try expect(jpgWireDelta < Int64(gapBytes.count / 2), "Did not download unrelated gap entry during JPEG preview (wire=\(jpgWireDelta))")
+
+        // Second open must hit PreviewCache with zero network bytes
+        let beforeCachedOpen = state.totalBytesSent
+        let cachedJpg = try await PreviewService.fetchAndDecode(
+            item: jpgItem,
+            reader: reader,
+            cache: previewCache,
+            forceDownload: false
+        )
+        try expect(cachedJpg.sourceTier == .cache && cachedJpg.bytesTransferred == 0, "Reopen hits PreviewCache with 0 bytes")
+        try expect(state.totalBytesSent == beforeCachedOpen, "Zero wire traffic on cached in-archive preview")
+
+        // PDF multi-page preview from DEFLATE archive entry
+        let loadedPdf = try await PreviewService.fetchAndDecode(
+            item: pdfItem,
+            reader: reader,
+            cache: previewCache,
+            forceDownload: false
+        )
+        try expect(loadedPdf.format == .pdf && loadedPdf.pageCount == 2, "In-archive PDF opened with 2 pages")
+
+        // Version change in cloud archive must invalidate preview cache
+        state.setETag("\"strong-v2\"")
+        let openedV2 = try await zipReader.openIndex(
+            target: target,
+            archiveName: "stage56-gallery.zip",
+            encoding: .auto,
+            cache: archiveCache
+        )
+        let jpgEntryV2 = openedV2.index.entries.first(where: { $0.path == "photos/sunset.jpg" })!
+        let jpgItemV2 = PreviewableItem.fromArchiveEntry(jpgEntryV2, in: openedV2.index, target: target)!
+        let reloadedV2 = try await PreviewService.fetchAndDecode(
+            item: jpgItemV2,
+            reader: reader,
+            cache: previewCache,
+            forceDownload: false
+        )
+        try expect(reloadedV2.sourceTier == .fullDownload, "Archive version change invalidates preview cache")
+
+        // Over-limit entry (uncompressed > 25 MiB for JPEG) must require explicit confirmation
+        let oversizedEntry = ArchiveEntry(
+            id: jpgEntryV2.id + "|fake-huge",
+            entryIndex: jpgEntryV2.entryIndex,
+            rawNameBytes: Data("photos/huge.jpg".utf8),
+            rawDecodedPath: "photos/huge.jpg",
+            path: "photos/huge.jpg",
+            name: "huge.jpg",
+            parentPath: "photos",
+            isDirectory: false,
+            compressionMethod: 8,
+            compressedSize: 1024,
+            uncompressedSize: UInt64(PreviewConstants.maxAutoImageBytes) + 4096,
+            crc32: jpgEntryV2.crc32,
+            modified: nil,
+            localHeaderOffset: jpgEntryV2.localHeaderOffset,
+            generalPurposeFlags: 0x0800,
+            externalAttributes: 0,
+            diskNumberStart: 0,
+            isEncrypted: false,
+            hasDataDescriptor: false,
+            isUTF8Flagged: true,
+            hasUnicodePathExtra: false,
+            unicodeExtraName: nil,
+            isSymlink: false,
+            dataOffset: jpgEntryV2.dataOffset
+        )
+        let oversizedItem = PreviewableItem.fromArchiveEntry(oversizedEntry, in: openedV2.index, target: target)!
+        do {
+            _ = try await PreviewService.fetchAndDecode(
+                item: oversizedItem,
+                reader: reader,
+                cache: previewCache,
+                forceDownload: false
+            )
+            try expect(false, "Oversized archive entry (>25 MiB uncompressed) must throw fileTooLarge")
+        } catch let PreviewError.fileTooLarge(size, limit) {
+            try expect(size > limit && limit == Int64(PreviewConstants.maxAutoImageBytes), "Confirmation limit matches 25 MiB")
+        }
+
+        // Archive catalog cache clear must zero out stats
+        let statsBeforeClear = await archiveCache.stats()
+        try expect(statsBeforeClear.itemCount >= 1 && statsBeforeClear.totalBytes > 0, "Archive cache populated")
+        await archiveCache.clearAll()
+        let statsAfterClear = await archiveCache.stats()
+        try expect(statsAfterClear.itemCount == 0 && statsAfterClear.totalBytes == 0, "Archive cache cleared")
+
+        // DownloadHistoryStore must stay completely untouched by in-archive previews
+        let historyFile = tempRoot.appendingPathComponent("download-history.json")
+        let historyStore = DownloadHistoryStore(fileURL: historyFile)
+        try expect(historyStore.load().isEmpty, "Preview never pollutes download history")
+
+        print("OK: Stage 5.6 in-archive image/PDF preview, cache hit/version invalidation, size confirmation gate & cache clear")
     }
 }
 

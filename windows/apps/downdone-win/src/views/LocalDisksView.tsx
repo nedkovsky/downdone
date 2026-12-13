@@ -24,7 +24,11 @@ export function LocalDisksView({ language }: { language: Language }) {
   const [entries, setEntries] = useState<LocalDirectoryEntry[]>([]);
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [openedArchive, setOpenedArchive] = useState<LocalDirectoryEntry | null>(null);
-  const [previewSession, setPreviewSession] = useState<{ items: PreviewModalItem[]; initialIndex: number } | null>(null);
+  const [previewSession, setPreviewSession] = useState<{
+    items: PreviewModalItem[];
+    initialIndex: number;
+    archiveSessionId?: string;
+  } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ entry: LocalDirectoryEntry; x: number; y: number } | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(true);
@@ -82,6 +86,34 @@ export function LocalDisksView({ language }: { language: Language }) {
     [location, previewableEntries],
   );
 
+  const openPreviewForArchiveEntry = useCallback(
+    (sessionId: string, entry: { id: string; name: string; isDirectory: boolean; uncompressedSize: number }, visibleEntries: Array<{ id: string; name: string; isDirectory: boolean; uncompressedSize: number }>) => {
+      if (entry.isDirectory || !isPreviewableName(entry.name)) return;
+      const queue = buildPreviewQueue(
+        visibleEntries,
+        (e) => e.isDirectory,
+        (e) => e.name,
+      );
+      const modalItems: PreviewModalItem[] = queue.map((row) => ({
+        id: row.id,
+        name: row.name,
+        sizeBytes: row.uncompressedSize,
+        target: {
+          kind: 'archiveEntry',
+          sessionId,
+          entryId: row.id,
+          name: row.name,
+          sizeBytes: row.uncompressedSize,
+        },
+      }));
+      const initialIndex = modalItems.findIndex((m) => m.id === entry.id);
+      if (initialIndex < 0) return;
+      setContextMenu(null);
+      setPreviewSession({ items: modalItems, initialIndex, archiveSessionId: sessionId });
+    },
+    [],
+  );
+
   useEffect(() => {
     const closeMenu = () => setContextMenu(null);
     window.addEventListener('click', closeMenu);
@@ -90,7 +122,7 @@ export function LocalDisksView({ language }: { language: Language }) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (previewSession) return;
+      if (previewSession || openedArchive) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -108,7 +140,63 @@ export function LocalDisksView({ language }: { language: Language }) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openPreviewForEntry, previewSession, selectedPreviewEntry]);
+  }, [openPreviewForEntry, openedArchive, previewSession, selectedPreviewEntry]);
+
+  const extractLocalArchiveSelection = (sessionId: string, ids: string[]) => {
+    if (!openedArchive || !location) return;
+    const archiveEntry = openedArchive;
+    const sep = location.disk.mount.includes('\\') ? '\\' : '/';
+    const baseMount = location.disk.mount.replace(/[\\/]+$/, '');
+    const parentPath = location.parts.length
+      ? `${baseMount}${sep}${location.parts.join(sep)}`
+      : location.disk.mount;
+    const archivePath = `${parentPath.replace(/[\\/]+$/, '')}${sep}${archiveEntry.name}`;
+    void (async () => {
+      try {
+        const destination = await api.pickDownloadFolder(null);
+        if (!destination) return;
+        const conflicts = await api.archiveCheckConflicts(sessionId, ids, destination);
+        let allowOverwrite = false;
+        if (conflicts > 0) {
+          allowOverwrite = await ask(
+            ru
+              ? `${conflicts} файлов уже существует в ${destination}. Заменить?`
+              : `${conflicts} files already exist in ${destination}. Replace them?`,
+            { kind: 'warning' },
+          );
+        }
+        await api.archiveExtract({
+          sessionId,
+          selectedIds: ids,
+          destinationDir: destination,
+          allowOverwrite,
+          accountId: 'local',
+          remoteName: '',
+          providerId: 'local',
+          archivePath,
+          archiveParentPath: parentPath,
+        });
+      } catch (e) {
+        setError(errorMessage(e));
+      }
+    })();
+  };
+
+  const previewModal = previewSession ? (
+    <CloudPreviewModal
+      items={previewSession.items}
+      initialIndex={previewSession.initialIndex}
+      language={language}
+      onClose={() => setPreviewSession(null)}
+      onDownloadOriginal={
+        previewSession.archiveSessionId
+          ? (previewItem) => {
+              extractLocalArchiveSelection(previewSession.archiveSessionId!, [previewItem.id]);
+            }
+          : undefined
+      }
+    />
+  ) : null;
 
   const goUp = () => {
     if (!location || location.parts.length === 0) setLocation(null);
@@ -150,45 +238,11 @@ export function LocalDisksView({ language }: { language: Language }) {
           onDownloadEntireArchive={() => {
             void api.openLocalItem(location.disk.id, [...location.parts, openedArchive.name]);
           }}
-          onExtractSelection={(sessionId, ids) => {
-            const archiveEntry = openedArchive;
-            const sep = location.disk.mount.includes('\\') ? '\\' : '/';
-            const baseMount = location.disk.mount.replace(/[\\/]+$/, '');
-            const parentPath = location.parts.length
-              ? `${baseMount}${sep}${location.parts.join(sep)}`
-              : location.disk.mount;
-            const archivePath = `${parentPath.replace(/[\\/]+$/, '')}${sep}${archiveEntry.name}`;
-            void (async () => {
-              try {
-                const destination = await api.pickDownloadFolder(null);
-                if (!destination) return;
-                const conflicts = await api.archiveCheckConflicts(sessionId, ids, destination);
-                let allowOverwrite = false;
-                if (conflicts > 0) {
-                  allowOverwrite = await ask(
-                    ru
-                      ? `${conflicts} файлов уже существует в ${destination}. Заменить?`
-                      : `${conflicts} files already exist in ${destination}. Replace them?`,
-                    { kind: 'warning' },
-                  );
-                }
-                await api.archiveExtract({
-                  sessionId,
-                  selectedIds: ids,
-                  destinationDir: destination,
-                  allowOverwrite,
-                  accountId: 'local',
-                  remoteName: '',
-                  providerId: 'local',
-                  archivePath,
-                  archiveParentPath: parentPath,
-                });
-              } catch (e) {
-                setError(errorMessage(e));
-              }
-            })();
-          }}
+          onExtractSelection={extractLocalArchiveSelection}
+          onPreviewArchiveEntry={openPreviewForArchiveEntry}
+          isPreviewActive={previewSession !== null}
         />
+        {previewModal}
       </section>
     );
   }
@@ -297,14 +351,7 @@ export function LocalDisksView({ language }: { language: Language }) {
           </button>
         </div>
       )}
-      {previewSession && (
-        <CloudPreviewModal
-          items={previewSession.items}
-          initialIndex={previewSession.initialIndex}
-          language={language}
-          onClose={() => setPreviewSession(null)}
-        />
-      )}
+      {previewModal}
     </section>
   );
 }
