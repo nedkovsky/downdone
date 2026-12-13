@@ -1,6 +1,7 @@
 import type { TranslationDict } from './en.ts';
 
 export const pl: TranslationDict = {
+  waitingForDisk: "Oczekiwanie na dysk",
   localDisks: "Dyski lokalne",
   refreshDisks: "Odśwież",
   availableDiskSpace: "Wolne miejsce: {size}",
@@ -77,6 +78,12 @@ export const pl: TranslationDict = {
   attention: 'Wymaga uwagi',
   retry: 'Ponów',
   redownload: 'Pobierz ponownie',
+  cloudPlanTitle: "Plan pobierania",
+  cloudPlanFiles: "Pliki · {count}",
+  cloudPlanSize: "Rozmiar zaznaczenia",
+  cloudPlanSpace: "Dostępne miejsce",
+  cloudPlanCapacityError: "Za mało miejsca lub nieznany rozmiar.",
+  cloudPlanError: "Nie udało się przygotować pełnego planu pobierania.",
   openDownloadSource: 'Otwórz źródło',
   revealInExplorer: 'Pokaż w Eksploratorze',
   remove: 'Usuń',

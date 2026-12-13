@@ -1,6 +1,7 @@
 import type { TranslationDict } from './en.ts';
 
 export const vi: TranslationDict = {
+  waitingForDisk: "Đang chờ ổ đĩa",
   localDisks: "Ổ đĩa cục bộ",
   refreshDisks: "Làm mới",
   availableDiskSpace: "Còn trống {size}",
@@ -77,6 +78,12 @@ export const vi: TranslationDict = {
   attention: 'Cần chú ý',
   retry: 'Thử lại',
   redownload: 'Tải lại',
+  cloudPlanTitle: "Kế hoạch tải xuống",
+  cloudPlanFiles: "Tệp · {count}",
+  cloudPlanSize: "Kích thước đã chọn",
+  cloudPlanSpace: "Dung lượng trống",
+  cloudPlanCapacityError: "Không đủ dung lượng hoặc chưa biết kích thước.",
+  cloudPlanError: "Không thể lập kế hoạch tải xuống đầy đủ.",
   openDownloadSource: 'Mở nguồn',
   revealInExplorer: 'Hiển thị trong Explorer',
   remove: 'Xóa',

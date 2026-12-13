@@ -1,6 +1,7 @@
 import type { TranslationDict } from './en.ts';
 
 export const ko: TranslationDict = {
+  waitingForDisk: "디스크 연결 대기 중",
   localDisks: "로컬 디스크",
   refreshDisks: "새로 고침",
   availableDiskSpace: "사용 가능 공간 {size}",
@@ -77,6 +78,12 @@ export const ko: TranslationDict = {
   attention: '주의 필요',
   retry: '다시 시도',
   redownload: '다시 다운로드',
+  cloudPlanTitle: "다운로드 계획",
+  cloudPlanFiles: "파일 수 · {count}",
+  cloudPlanSize: "선택한 크기",
+  cloudPlanSpace: "사용 가능한 공간",
+  cloudPlanCapacityError: "공간이 부족하거나 크기를 알 수 없습니다.",
+  cloudPlanError: "완전한 다운로드 계획을 준비할 수 없습니다.",
   openDownloadSource: '원본 위치 열기',
   revealInExplorer: '탐색기에서 보기',
   remove: '제거',

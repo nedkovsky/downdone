@@ -1,4 +1,5 @@
 use super::engine::*;
+use super::volume::{DestinationVolumes, SystemVolumes, VOLUME_KEY};
 use crate::{
     cloud::coordinator::Clock,
     models::download_job::{
@@ -8,6 +9,7 @@ use crate::{
     stores::{DownloadHistoryStore, StoreError},
 };
 use chrono::{DateTime, Utc};
+use std::{collections::BTreeMap, path::Path};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -53,6 +55,7 @@ struct State {
     running: HashMap<Uuid, Running>,
     resumed: HashSet<Uuid>,
     stopping_seeding: HashSet<Uuid>,
+    disk_interruptions: HashSet<Uuid>,
     samples: HashMap<Uuid, (DateTime<Utc>, i64, Option<f64>)>,
     pending_network_retries: Vec<Uuid>,
     network_retry_attempts: HashMap<Uuid, u32>,
@@ -74,6 +77,7 @@ struct Inner {
     events: watch::Sender<DownloadEvent>,
     is_shutting_down: AtomicBool,
     rclone_pause_checker: RwLock<Option<RclonePauseChecker>>,
+    volumes: Arc<dyn DestinationVolumes>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -132,6 +136,8 @@ fn matches_request(j: &DownloadJob, r: &DownloadRequest) -> bool {
     let p = &j.persisted;
     let mut a = p.metadata.clone();
     let mut b = r.metadata.clone();
+    a.remove("destinationVolumeLabel");
+    b.remove("destinationVolumeLabel");
     a.remove("torrentResume");
     b.remove("torrentResume");
     a.remove("rcloneResume");
@@ -433,12 +439,9 @@ pub fn is_transient_network_failure(engine: Kind, error: &str) -> bool {
 
 async fn probe_network_connectivity() -> bool {
     for addr in ["1.1.1.1:443", "8.8.8.8:443"] {
-        if tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::net::TcpStream::connect(addr),
-        )
-        .await
-        .is_ok_and(|res| res.is_ok())
+        if tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+            .await
+            .is_ok_and(|res| res.is_ok())
         {
             return true;
         }
@@ -457,11 +460,40 @@ impl DownloadManager {
         sleep: Arc<dyn SleepProtecting>,
         engines: HashMap<Kind, Arc<dyn DownloadEngine>>,
         clock: Arc<dyn Clock>,
+        config: DownloadManagerConfig,
+    ) -> Result<Self, StoreError> {
+        Self::with_volumes(
+            store,
+            sleep,
+            engines,
+            clock,
+            config,
+            Arc::new(SystemVolumes),
+        )
+    }
+
+    pub fn with_volumes(
+        store: DownloadHistoryStore,
+        sleep: Arc<dyn SleepProtecting>,
+        engines: HashMap<Kind, Arc<dyn DownloadEngine>>,
+        clock: Arc<dyn Clock>,
         mut config: DownloadManagerConfig,
+        volumes: Arc<dyn DestinationVolumes>,
     ) -> Result<Self, StoreError> {
         config.max_concurrent_downloads = config.max_concurrent_downloads.max(1);
         config.max_concurrent_torrent_downloads = config.max_concurrent_torrent_downloads.max(1);
         let mut jobs = store.load_raw()?;
+        for job in &mut jobs {
+            if job.is_unfinished_at_launch()
+                && job
+                    .persisted
+                    .metadata
+                    .get(VOLUME_KEY)
+                    .is_some_and(|id| !volumes.online(id))
+            {
+                job.persisted.status = Status::WaitingForDisk;
+            }
+        }
         if recover_launch_jobs(&mut jobs, &engines) {
             let _ = store.save(&jobs);
         }
@@ -473,6 +505,7 @@ impl DownloadManager {
                     running: HashMap::new(),
                     resumed: HashSet::new(),
                     stopping_seeding: HashSet::new(),
+                    disk_interruptions: HashSet::new(),
                     samples: HashMap::new(),
                     pending_network_retries: Vec::new(),
                     network_retry_attempts: HashMap::new(),
@@ -489,6 +522,7 @@ impl DownloadManager {
                 events,
                 is_shutting_down: AtomicBool::new(false),
                 rclone_pause_checker: RwLock::new(None),
+                volumes,
             }),
         })
     }
@@ -586,16 +620,104 @@ impl DownloadManager {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         self.update(&mut s, false);
     }
+    fn bind_destination(
+        &self,
+        source: &str,
+        engine: Kind,
+        path: &mut String,
+        metadata: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        // Uploaded files use their local input as both source and local_path.
+        if matches!(engine, Kind::Rclone | Kind::IcloudDrive) && source == path {
+            return Ok(());
+        }
+        if matches!(engine, Kind::Webkit | Kind::LanShare | Kind::P2pShare) {
+            return Ok(());
+        }
+        if let Some(target) = self
+            .inner
+            .volumes
+            .bind(Path::new(path))
+            .map_err(|e| e.to_string())?
+        {
+            *path = target.path.to_string_lossy().into_owned();
+            metadata.insert(VOLUME_KEY.into(), target.volume_id);
+            if let Some(label) = target.label {
+                metadata.insert("destinationVolumeLabel".into(), label);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn refresh_destination_volumes(&self) {
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.shutting_down || self.is_shutting_down() {
+            return;
+        }
+        let mut online = HashMap::new();
+        let mut resume = Vec::new();
+        let mut suspend = Vec::new();
+        for job in &s.jobs {
+            let p = &job.persisted;
+            if p.status != Status::WaitingForDisk && !active(p.status) {
+                continue;
+            }
+            let Some(volume) = p.metadata.get(VOLUME_KEY) else {
+                continue;
+            };
+            let present = *online
+                .entry(volume.clone())
+                .or_insert_with(|| self.inner.volumes.online(volume));
+            if p.status == Status::WaitingForDisk && present {
+                resume.push(p.id);
+            }
+            if active(p.status) && !present {
+                suspend.push(p.id);
+            }
+        }
+        for id in suspend {
+            if s.disk_interruptions.insert(id) {
+                if let Some(running) = s.running.get(&id) {
+                    running.control.pause();
+                }
+            }
+        }
+        if resume.is_empty() {
+            return;
+        }
+        for id in resume {
+            if let Some(job) = s.jobs.iter_mut().find(|j| j.persisted.id == id) {
+                prepare_job_for_requeue(job);
+                s.resumed.insert(id);
+            }
+        }
+        self.update(&mut s, true);
+        drop(s);
+        self.start_next_if_needed();
+    }
+
     pub fn enqueue(&self, requests: Vec<DownloadRequest>) -> Vec<Uuid> {
         self.enqueue_internal(requests, true)
     }
     pub fn enqueue_job(&self, mut job: DownloadJob) -> DownloadJob {
+        let p = &mut job.persisted;
+        let bind_error = self
+            .bind_destination(
+                &p.source_path,
+                p.engine_id,
+                &mut p.local_path,
+                &mut p.metadata,
+            )
+            .err();
         let id = {
             let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = s.jobs.iter().find(|j| {
                 matches!(
                     j.persisted.status,
-                    Status::Queued | Status::Preparing | Status::Downloading
+                    Status::Queued
+                        | Status::Preparing
+                        | Status::Downloading
+                        | Status::WaitingForDisk
                 ) && j.persisted.engine_id == job.persisted.engine_id
                     && j.persisted.source_path == job.persisted.source_path
                     && j.persisted.local_path == job.persisted.local_path
@@ -617,11 +739,16 @@ impl DownloadManager {
                 self.update(&mut s, true);
                 existing_id
             } else {
-                job.persisted.status = Status::Queued;
+                job.persisted.status = if bind_error.is_some() {
+                    Status::Failed
+                } else {
+                    Status::Queued
+                };
+
                 job.persisted.added_at = self.inner.clock.now();
                 job.persisted.started_at = None;
                 job.persisted.completed_at = None;
-                job.persisted.error_message = None;
+                job.persisted.error_message = bind_error;
                 job.persisted.schema_version = 4;
                 if job.persisted.total_bytes.is_none() && !job.persisted.is_directory {
                     job.persisted.total_bytes = job.persisted.expected_size;
@@ -870,7 +997,15 @@ impl DownloadManager {
     fn enqueue_internal(&self, requests: Vec<DownloadRequest>, resume_matches: bool) -> Vec<Uuid> {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids = Vec::new();
-        for r in requests {
+        for mut r in requests {
+            let bind_error = self
+                .bind_destination(
+                    &r.source_path,
+                    r.engine_id,
+                    &mut r.local_path,
+                    &mut r.metadata,
+                )
+                .err();
             if let Some(i) = s.jobs.iter().position(|j| {
                 resume_matches && j.persisted.status == Status::Paused && matches_request(j, &r)
             }) {
@@ -900,7 +1035,11 @@ impl DownloadManager {
                 allow_overwrite: r.allow_overwrite,
                 metadata: r.metadata,
                 added_at: self.inner.clock.now(),
-                status: Status::Queued,
+                status: if bind_error.is_some() {
+                    Status::Failed
+                } else {
+                    Status::Queued
+                },
                 started_at: None,
                 completed_at: None,
                 bytes_downloaded: 0,
@@ -909,7 +1048,7 @@ impl DownloadManager {
                 } else {
                     r.expected_size
                 },
-                error_message: None,
+                error_message: bind_error,
                 torrent: r.torrent,
                 media_options_json: None,
                 selected_torrent_files: None,
@@ -964,6 +1103,30 @@ impl DownloadManager {
             });
             let Some(i) = pos else { break };
             let id = s.jobs[i].persisted.id;
+            let p = &mut s.jobs[i].persisted;
+            // Recheck unbound legacy/retried jobs as well as freshly enqueued tasks.
+            if !p.metadata.contains_key(VOLUME_KEY) {
+                if let Err(error) = self.bind_destination(
+                    &p.source_path,
+                    p.engine_id,
+                    &mut p.local_path,
+                    &mut p.metadata,
+                ) {
+                    p.error_message = Some(error);
+                    p.status = Status::Failed;
+                    p.completed_at = Some(self.inner.clock.now());
+                    self.update(&mut s, true);
+                    continue;
+                }
+            }
+            if p.metadata
+                .get(VOLUME_KEY)
+                .is_some_and(|id| !self.inner.volumes.online(id))
+            {
+                p.status = Status::WaitingForDisk;
+                self.update(&mut s, true);
+                continue;
+            }
             let resumed = s.resumed.remove(&id);
             let j = &mut s.jobs[i];
             j.persisted.status = Status::Preparing;
@@ -1076,7 +1239,15 @@ impl DownloadManager {
             j.persisted.name = v;
         }
         if let Some(v) = p.delivered_destination {
-            j.persisted.local_path = v.to_string_lossy().into_owned();
+            if let Some(id) = j.persisted.metadata.get(VOLUME_KEY) {
+                if let Ok(Some(target)) = self.inner.volumes.bind(&v) {
+                    if &target.volume_id == id {
+                        j.persisted.local_path = target.path.to_string_lossy().into_owned();
+                    }
+                }
+            } else {
+                j.persisted.local_path = v.to_string_lossy().into_owned();
+            }
         }
         if let Some(v) = p.delivered_is_directory {
             j.persisted.is_directory = v;
@@ -1088,9 +1259,7 @@ impl DownloadManager {
         if s.shutting_down
             || self.is_shutting_down()
             || s.pending_network_retries.is_empty()
-            || s.network_watcher
-                .as_ref()
-                .is_some_and(|h| !h.is_finished())
+            || s.network_watcher.as_ref().is_some_and(|h| !h.is_finished())
         {
             return;
         }
@@ -1105,7 +1274,11 @@ impl DownloadManager {
                 let secs = BACKOFFS_SECS[attempt_idx.min(BACKOFFS_SECS.len() - 1)];
                 tokio::time::sleep(Duration::from_secs(secs)).await;
                 {
-                    let mut s = manager.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut s = manager
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if s.shutting_down
                         || manager.is_shutting_down()
                         || s.pending_network_retries.is_empty()
@@ -1116,7 +1289,11 @@ impl DownloadManager {
                 }
                 if probe_network_connectivity().await {
                     manager.trigger_network_restored();
-                    let mut s = manager.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut s = manager
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if s.shutting_down
                         || manager.is_shutting_down()
                         || s.pending_network_retries.is_empty()
@@ -1144,6 +1321,7 @@ impl DownloadManager {
             s.samples.remove(&id);
             return;
         }
+        let interrupted_by_disk = s.disk_interruptions.remove(&id);
         let stopped_seeding = s.stopping_seeding.remove(&id);
         let mut transient_failed_job = None;
         let mut final_completed = false;
@@ -1168,7 +1346,18 @@ impl DownloadManager {
             clear_live(j);
             j.persisted.error_message = None;
             let mut failed_err = None;
+            let disk_missing = interrupted_by_disk
+                || j.persisted
+                    .metadata
+                    .get(VOLUME_KEY)
+                    .is_some_and(|volume| !self.inner.volumes.online(volume));
             j.persisted.status = match outcome {
+                _ if disk_missing
+                    && !control.is_cancelled()
+                    && !matches!(outcome, DownloadExecutionOutcome::Completed) =>
+                {
+                    Status::WaitingForDisk
+                }
                 DownloadExecutionOutcome::Completed => {
                     final_completed = true;
                     Status::Completed
@@ -1184,11 +1373,12 @@ impl DownloadManager {
                     Status::Failed
                 }
             };
-            j.persisted.completed_at = if j.persisted.status == Status::Paused {
-                None
-            } else {
-                Some(self.inner.clock.now())
-            };
+            j.persisted.completed_at =
+                if matches!(j.persisted.status, Status::Paused | Status::WaitingForDisk) {
+                    None
+                } else {
+                    Some(self.inner.clock.now())
+                };
             if let Some(err) = failed_err {
                 transient_failed_job = Some((j.clone(), err));
             }
@@ -1284,9 +1474,7 @@ impl DownloadManager {
                     .metadata
                     .get("browserStaticDirectURL")
                     .is_none_or(|v| v != "true")
-                    || p.metadata
-                        .get("acceptRanges")
-                        .is_some_and(|v| v == "false")))
+                    || p.metadata.get("acceptRanges").is_some_and(|v| v == "false")))
             && !(p.engine_id == Kind::Ytdlp
                 && (p.metadata.contains_key("mediaLiveMinutes")
                     || p.metadata.contains_key("mediaLiveDurationSeconds")
@@ -1365,7 +1553,10 @@ impl DownloadManager {
                     self.update(&mut s, true);
                     (None, None)
                 }
-            } else if matches!(status, Status::Queued | Status::Paused) {
+            } else if matches!(
+                status,
+                Status::Queued | Status::Paused | Status::WaitingForDisk
+            ) {
                 let j = &mut s.jobs[i];
                 let old = j.clone();
                 j.persisted.status = Status::Cancelled;
@@ -1402,8 +1593,13 @@ impl DownloadManager {
             let now = self.inner.clock.now();
             let running_ids: HashSet<Uuid> = s.running.keys().copied().collect();
             for job in &mut s.jobs {
-                if job.persisted.status == Status::Queued {
-                    queued.push(job.clone());
+                if matches!(
+                    job.persisted.status,
+                    Status::Queued | Status::WaitingForDisk
+                ) {
+                    if job.persisted.status == Status::Queued {
+                        queued.push(job.clone());
+                    }
                     job.persisted.status = Status::Cancelled;
                     job.persisted.completed_at = Some(now);
                     job.persisted.error_message =

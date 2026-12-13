@@ -1,6 +1,7 @@
 import type { TranslationDict } from './en.ts';
 
 export const tr: TranslationDict = {
+  waitingForDisk: "Disk bekleniyor",
   localDisks: "Yerel diskler",
   refreshDisks: "Yenile",
   availableDiskSpace: "{size} boş",
@@ -77,6 +78,12 @@ export const tr: TranslationDict = {
   attention: 'Dikkat',
   retry: 'Yeniden dene',
   redownload: 'Tekrar indir',
+  cloudPlanTitle: "İndirme planı",
+  cloudPlanFiles: "Dosyalar · {count}",
+  cloudPlanSize: "Seçilen boyut",
+  cloudPlanSpace: "Kullanılabilir alan",
+  cloudPlanCapacityError: "Yetersiz alan veya bilinmeyen boyut.",
+  cloudPlanError: "Eksiksiz bir indirme planı hazırlanamadı.",
   openDownloadSource: 'Kaynağı aç',
   revealInExplorer: 'Gezginde Göster',
   remove: 'Kaldır',

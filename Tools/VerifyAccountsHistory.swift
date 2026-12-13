@@ -315,6 +315,36 @@ struct VerifyAccountsHistory {
 
         // MARK: - Download history
 
+        let planConnection = UUID()
+        func planItem(_ path: String, size: Int64? = nil, folder: Bool = false) -> StorageItem {
+            let components = path.split(separator: "/")
+            return StorageItem(
+                id: path, name: String(components.last ?? ""), path: path,
+                parentPath: components.dropLast().joined(separator: "/"), type: folder ? .folder : .file,
+                size: size, modified: nil, providerID: .yandexDisk,
+                connectionID: planConnection, accountID: "test", remoteName: "Test"
+            )
+        }
+        do {
+            let plan = try await CloudDownloadPlan.scan([planItem("shoot", folder: true)]) { path in
+                switch path {
+                case "shoot": [planItem("shoot/final", folder: true), planItem("shoot/clip.mov", size: 40)]
+                case "shoot/final": [planItem("shoot/final/cut.mov", size: 8)]
+                default: throw CloudPlanError.unavailable
+                }
+            }
+            let selected = plan.selected(excluding: ["shoot/final"])
+            check(selected.map(\.id) == ["shoot/clip.mov"], "plan excludes the whole unchecked subtree")
+            let bytes = CloudDownloadPlan.requiredBytes(for: selected)
+            check(bytes == 40 && CloudDownloadPlan.hasCapacity(required: bytes, available: 40),
+                  "plan counts the selected bytes against the destination")
+            check(!CloudDownloadPlan.hasCapacity(required: bytes, available: 39)
+                  && !CloudDownloadPlan.hasCapacity(required: nil, available: 100),
+                  "plan blocks insufficient and unknown sizes")
+        } catch {
+            check(false, "cloud plan should scan a nested listing: \(error)")
+        }
+
         let historyURL = testRoot.appendingPathComponent("download-history.json")
         let historyStore = DownloadHistoryStore(fileURL: historyURL)
         let now = Date()

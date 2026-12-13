@@ -1,6 +1,7 @@
 import type { TranslationDict } from './en.ts';
 
 export const ja: TranslationDict = {
+  waitingForDisk: "ディスクの接続待ち",
   localDisks: "ローカルディスク",
   refreshDisks: "更新",
   availableDiskSpace: "空き容量 {size}",
@@ -77,6 +78,12 @@ export const ja: TranslationDict = {
   attention: '要確認',
   retry: '再試行',
   redownload: '再ダウンロード',
+  cloudPlanTitle: "ダウンロード計画",
+  cloudPlanFiles: "ファイル数 · {count}",
+  cloudPlanSize: "選択したサイズ",
+  cloudPlanSpace: "空き容量",
+  cloudPlanCapacityError: "空き容量が不足しているか、サイズが不明です。",
+  cloudPlanError: "完全なダウンロード計画を作成できませんでした。",
   openDownloadSource: '取得元を開く',
   revealInExplorer: 'エクスプローラーで表示',
   remove: '削除',

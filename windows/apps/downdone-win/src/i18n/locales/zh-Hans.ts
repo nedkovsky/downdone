@@ -1,6 +1,7 @@
 import type { TranslationDict } from './en.ts';
 
 export const zhHans: TranslationDict = {
+  waitingForDisk: "等待磁盘连接",
   localDisks: "本地磁盘",
   refreshDisks: "刷新",
   availableDiskSpace: "可用空间 {size}",
@@ -77,6 +78,12 @@ export const zhHans: TranslationDict = {
   attention: '需注意',
   retry: '重试',
   redownload: '重新下载',
+  cloudPlanTitle: "下载计划",
+  cloudPlanFiles: "文件数 · {count}",
+  cloudPlanSize: "所选大小",
+  cloudPlanSpace: "可用空间",
+  cloudPlanCapacityError: "空间不足或大小未知。",
+  cloudPlanError: "无法准备完整的下载计划。",
   openDownloadSource: '打开来源',
   revealInExplorer: '在资源管理器中显示',
   remove: '移除',

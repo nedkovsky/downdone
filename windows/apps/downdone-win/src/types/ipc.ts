@@ -73,6 +73,7 @@ export interface DownloadJobDto {
   engineKind: string;
   isDirectory: boolean;
   destinationPath: string;
+  destinationVolumeLabel?: string | null;
   status: string;
   downloadedBytes: number;
   totalBytes: number | null;

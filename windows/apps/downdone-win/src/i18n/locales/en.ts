@@ -1,4 +1,5 @@
 export const en = {
+  waitingForDisk: "Waiting for disk",
   localDisks: "Local disks",
   refreshDisks: "Refresh",
   availableDiskSpace: "{size} free",
@@ -75,6 +76,12 @@ export const en = {
   attention: 'Attention',
   retry: 'Retry',
   redownload: 'Redownload',
+  cloudPlanTitle: "Download Plan",
+  cloudPlanFiles: "Files · {count}",
+  cloudPlanSize: "Selected size",
+  cloudPlanSpace: "Available space",
+  cloudPlanCapacityError: "Insufficient space or unknown size.",
+  cloudPlanError: "Could not prepare a complete download plan.",
   openDownloadSource: 'Open Source',
   revealInExplorer: 'Reveal in Explorer',
   remove: 'Remove',

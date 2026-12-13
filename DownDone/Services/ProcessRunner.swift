@@ -66,6 +66,7 @@ final class ProcessRunner: @unchecked Sendable {
         timeout: TimeInterval,
         environment: [String: String]? = nil,
         standardInput: FileHandle? = nil,
+        standardOutput: FileHandle? = nil,
         outputLimit: Int? = nil,
         terminateProcessTree: Bool = false,
         currentDirectoryURL: URL? = nil,
@@ -80,6 +81,7 @@ final class ProcessRunner: @unchecked Sendable {
             timeout: timeout,
             environment: environment,
             standardInput: standardInput,
+            standardOutput: standardOutput,
             outputLimit: outputLimit,
             terminateProcessTree: terminateProcessTree,
             currentDirectoryURL: currentDirectoryURL,
@@ -114,7 +116,7 @@ private final class ProcessExecution: @unchecked Sendable {
     private var timeoutWorkItem: DispatchWorkItem?
 
     private var exitCode: Int32?
-    private var readersPending = 2
+    private var readersPending: Int
     private var finished = false
     private var timedOut = false
     private var cancelled = false
@@ -126,6 +128,7 @@ private final class ProcessExecution: @unchecked Sendable {
         timeout: TimeInterval,
         environment: [String: String]?,
         standardInput: FileHandle?,
+        standardOutput: FileHandle?,
         outputLimit: Int?,
         terminateProcessTree: Bool,
         currentDirectoryURL: URL?,
@@ -148,7 +151,8 @@ private final class ProcessExecution: @unchecked Sendable {
         // rclone может запросить ввод (например, пароль конфигурации).
         // Пустой stdin гарантирует, что процесс завершится ошибкой, а не зависнет.
         process.standardInput = standardInput ?? FileHandle.nullDevice
-        process.standardOutput = stdoutPipe
+        process.standardOutput = standardOutput as Any? ?? stdoutPipe
+        readersPending = standardOutput == nil ? 2 : 1
         process.standardError = stderrPipe
     }
 
@@ -234,9 +238,11 @@ private final class ProcessExecution: @unchecked Sendable {
         let stdoutHandle = stdoutPipe.fileHandleForReading
         let stderrHandle = stderrPipe.fileHandleForReading
 
-        DispatchQueue.global(qos: .utility).async { [self] in
-            readAll(from: stdoutHandle, stream: .stdout)
-            readerDidFinish()
+        if process.standardOutput is Pipe {
+            DispatchQueue.global(qos: .utility).async { [self] in
+                readAll(from: stdoutHandle, stream: .stdout)
+                readerDidFinish()
+            }
         }
 
         DispatchQueue.global(qos: .utility).async { [self] in

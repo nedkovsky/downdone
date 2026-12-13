@@ -219,6 +219,17 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let state = Arc::new(state::AppState::new()?);
+            let disk_queue = state.download_manager.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    timer.tick().await;
+                    if disk_queue.is_shutting_down() { break; }
+                    let queue = disk_queue.clone();
+                    if tokio::task::spawn_blocking(move || queue.refresh_destination_volumes()).await.is_err() { break; }
+                }
+            });
             let deps_for_aria2 = state.dependencies.clone();
             downdone_core::downloads::set_default_aria2_resolver(Arc::new(move || {
                 deps_for_aria2.sync_candidate_path("aria2")
@@ -430,6 +441,7 @@ pub fn run() {
             commands::get_no_sleep,
             commands::toggle_no_sleep,
             commands::pick_folder,
+            commands::pick_download_folder,
             commands::pick_executable,
             commands::pick_torrent_file,
             commands::pick_cookies_file,
@@ -571,6 +583,7 @@ mod tests {
             account_display_name: "Drive".into(),
             engine_kind: "rclone".into(),
             is_directory: false,
+            destination_volume_label: Some("Disk".into()),
             destination_path: "/tmp/file".into(),
             status: "queued".into(),
             downloaded_bytes: 0,

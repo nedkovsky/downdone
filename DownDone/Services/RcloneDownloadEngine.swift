@@ -163,6 +163,11 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
             throw DownloadEngineError.pausedByUser
         }
 
+        if let external = job.externalDestination, !job.isDirectory || job.metadata["createEmptyFolderOnly"] == "true" {
+            try await downloadToExternalDrive(job: job, binding: external, progress: progress)
+            return
+        }
+
         if let aria2URL = aria2Locator(),
            Self.supportsSingleFileResume(
                for: job,
@@ -182,6 +187,101 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
         }
 
         try await downloadViaRcloneCopy(job: job, progress: progress)
+    }
+
+    // For external volumes, the child only sees an already opened output handle.
+    // It can never recreate a vanished mount directory or write through a reused path.
+    private func downloadToExternalDrive(
+        job: DownloadJob,
+        binding: ExternalDownloadDestination,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {
+        guard let uuid = binding.uuid else { throw ExternalDestinationError.unidentified }
+        guard let disk = binding.connectedDisk(in: LocalStorage.mountedDisks()),
+              binding.target(on: disk, isDirectory: job.isDirectory).path == job.destinationURL.path else {
+            throw ExternalDestinationError.unavailable
+        }
+        let root = try ExternalDownloadDirectory(disk: disk, expectedUUID: uuid)
+        if job.isDirectory, job.metadata["createEmptyFolderOnly"] == "true" {
+            _ = try root.directory(binding.components)
+            return
+        }
+        guard !job.isDirectory, let fileName = binding.components.last,
+              ExternalDownloadDestination.validComponent(fileName),
+              Self.splitRemoteDirectoryAndFilename(for: job) != nil else {
+            throw ExternalDestinationError.unsupported
+        }
+        let directory = try root.directory(Array(binding.components.dropLast()))
+        var rejectedLease: UInt64?
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            let (service, lease) = try await leaseAwareServiceProvider(job.accountID, rejectedLease)
+            do {
+                try await streamToExternalDrive(
+                    job: job, service: service, directory: directory, name: fileName, progress: progress
+                )
+                return
+            } catch let error as RcloneError {
+                if attempt == 0, let lease, error.isAuthorizationFailure {
+                    rejectedLease = lease
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
+    private func streamToExternalDrive(
+        job: DownloadJob,
+        service: RcloneService,
+        directory: ExternalDownloadDirectory,
+        name: String,
+        progress: @escaping @MainActor @Sendable (DownloadEngineProgress) -> Void
+    ) async throws {
+        let stat = try await service.executeProcess(
+            arguments: ["lsjson", "--stat", job.sourceSpec], timeout: 60, outputLimit: 512 * 1024
+        )
+        try Self.checkExternalProcess(stat, timeout: 60)
+        guard let item = try? JSONDecoder().decode(RemoteFile.self, from: stat.stdout),
+              !item.isDir else { throw ExternalDestinationError.incompleteFile }
+        let expectedSize = item.size >= 0 ? item.size : job.expectedSize
+
+        let file = try directory.openPartial(jobID: job.id)
+        defer {
+            try? file.close()
+            directory.discardPartial(jobID: job.id)
+        }
+        let sampling = Task {
+            while !Task.isCancelled {
+                progress(.init(bytes: ExternalDownloadDirectory.bytesWritten(file), totalBytes: expectedSize))
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+            }
+        }
+        defer { sampling.cancel() }
+        let result = try await service.executeProcess(
+            arguments: ["cat", job.sourceSpec, "--retries", "1", "--low-level-retries", "10"],
+            timeout: Self.downloadTimeout, standardOutput: file, outputLimit: 4 * 1024 * 1024
+        )
+        try Self.checkExternalProcess(result, timeout: Self.downloadTimeout)
+        try Task.checkCancellation()
+        let count = ExternalDownloadDirectory.bytesWritten(file)
+        if let expectedSize, count != expectedSize {
+            throw ExternalDestinationError.incompleteFile
+        }
+        try await Task.detached(priority: .utility) { try file.synchronize() }.value
+        try Task.checkCancellation()
+        try directory.publish(file, jobID: job.id, name: name, overwrite: job.allowOverwrite)
+        progress(.init(bytes: count, totalBytes: count))
+    }
+
+    private static func checkExternalProcess(_ result: ProcessResult, timeout: TimeInterval) throws {
+        if result.timedOut { throw RcloneError.timedOut(seconds: Int(timeout)) }
+        if result.exitCode != 0 {
+            throw RcloneError.commandFailed(
+                message: RcloneService.sanitizedErrorMessage(result.stderrText), exitCode: result.exitCode
+            )
+        }
     }
 
     // MARK: - Loopback rclone serve http + aria2c Bridge

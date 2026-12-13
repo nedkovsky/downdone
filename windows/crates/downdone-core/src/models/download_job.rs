@@ -19,6 +19,7 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub enum DownloadStatus {
     Queued,
+    WaitingForDisk,
     Preparing,
     Downloading,
     Paused,

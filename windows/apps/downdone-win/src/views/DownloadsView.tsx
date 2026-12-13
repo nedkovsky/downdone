@@ -6,7 +6,7 @@ import { formatBytes, formatEta, formatSpeed } from '../utils/format';
 import type { DownloadJobDto, Language } from '../types/ipc';
 
 const isActiveJob = (j: DownloadJobDto) =>
-  ['queued', 'preparing', 'downloading', 'paused'].includes(j.status) || j.isSeeding;
+  ['queued', 'preparing', 'downloading', 'paused', 'waitingForDisk'].includes(j.status) || j.isSeeding;
 
 export function DownloadsView({
   jobs,
@@ -30,6 +30,8 @@ export function DownloadsView({
   const statusLabel = (j: DownloadJobDto): string => {
     if (j.isSeeding) return t('seeding');
     switch (j.status) {
+      case 'waitingForDisk':
+        return [t('waitingForDisk'), j.destinationVolumeLabel].filter(Boolean).join(' · ');
       case 'queued':
         return t('statusQueued');
       case 'preparing':

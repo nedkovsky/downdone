@@ -144,7 +144,7 @@ export function TorrentModal({
 
   const handlePickDest = async () => {
     try {
-      const picked = await api.pickFolder(destinationDir || settings.defaultDownloadDir);
+      const picked = await api.pickDownloadFolder(destinationDir || settings.defaultDownloadDir);
       if (picked) setDestinationDir(picked);
     } catch (err) {
       setError(errorMessage(err));
@@ -157,7 +157,7 @@ export function TorrentModal({
     setError('');
     try {
       const existingDest = (destinationDir || settings.defaultDownloadDir || '').trim();
-      const dest = existingDest || (await api.pickFolder(null));
+      const dest = existingDest || (await api.pickDownloadFolder(null));
       if (!dest) {
         setSubmitting(false);
         return;

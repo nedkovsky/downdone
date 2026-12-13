@@ -69,6 +69,72 @@ enum ICloudFolder {
         try publish(stagedItem, to: target, allowOverwrite: allowOverwrite)
     }
 
+    static func copyToBoundDrive(
+        _ job: DownloadJob, from folder: URL, binding: ExternalDownloadDestination,
+        read: ICloudCoordinatedRead, progress: @Sendable (Int64, Int64?) -> Void
+    ) throws {
+        guard let uuid = binding.uuid, let disk = binding.connectedDisk(in: LocalStorage.mountedDisks()),
+              binding.target(on: disk, isDirectory: job.isDirectory).path == job.destinationURL.path else {
+            throw ExternalDestinationError.unavailable
+        }
+        let sourceRoot = try root(folder)
+        let source = try resolve(job.sourcePath, in: sourceRoot)
+        let rootParts = sourceRoot.pathComponents.map { $0.lowercased() }
+        let targetParts = job.destinationURL.pathComponents.map { $0.lowercased() }
+        guard !job.sourcePath.isEmpty, !targetParts.starts(with: rootParts), !rootParts.starts(with: targetParts) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+
+        try Task.checkCancellation()
+        let root = try ExternalDownloadDirectory(disk: disk, expectedUUID: uuid)
+        if job.isDirectory, job.metadata["createEmptyFolderOnly"] == "true" {
+            guard try source.resourceValues(forKeys: itemKeys).isDirectory == true else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            _ = try root.directory(binding.components)
+            return
+        }
+
+        guard !job.isDirectory, let fileName = binding.components.last else {
+            throw ExternalDestinationError.unsupported
+        }
+        let destination = try root.directory(Array(binding.components.dropLast()))
+        let partial = try destination.openPartial(jobID: job.id)
+        defer {
+            try? partial.close()
+            destination.discardPartial(jobID: job.id)
+        }
+        try read.withFile(at: source) { url in
+            guard try SecureFiles.canonicalPath(url.path) == source.path else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+            let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+                throw CocoaError(.fileReadUnsupportedScheme)
+            }
+            var written: Int64 = 0
+            var reportedAt = ContinuousClock().now
+            while true {
+                try Task.checkCancellation()
+                guard let data = try input.read(upToCount: 256 * 1024), !data.isEmpty else { break }
+                try partial.write(contentsOf: data)
+                written += Int64(data.count)
+                if reportedAt.duration(to: ContinuousClock().now) >= .milliseconds(250) {
+                    progress(written, info.st_size)
+                    reportedAt = ContinuousClock().now
+                }
+            }
+            guard written == info.st_size else { throw ExternalDestinationError.incompleteFile }
+            progress(written, written)
+        }
+        try partial.synchronize()
+        try Task.checkCancellation()
+        try destination.publish(partial, jobID: job.id, name: fileName, overwrite: job.allowOverwrite)
+    }
+
     private static func copyItem(at source: URL, to destination: URL, read: ICloudCoordinatedRead) throws {
         try Task.checkCancellation()
         let files = FileManager.default
@@ -178,8 +244,14 @@ final class ICloudDownloadEngine: DownloadEngine {
         progress(.init(bytes: 0, totalBytes: job.expectedSize, indeterminate: true))
         let read = ICloudCoordinatedRead()
         let copy = Task.detached(priority: .userInitiated) {
-            try ICloudFolder.copy(path: path, from: folder, to: destination,
-                                  isDirectory: isDirectory, allowOverwrite: allowOverwrite, read: read)
+            if let binding = job.externalDestination, !isDirectory || job.metadata["createEmptyFolderOnly"] == "true" {
+                try ICloudFolder.copyToBoundDrive(job, from: folder, binding: binding, read: read) { bytes, total in
+                    Task { @MainActor in progress(.init(bytes: bytes, totalBytes: total)) }
+                }
+            } else {
+                try ICloudFolder.copy(path: path, from: folder, to: destination,
+                                      isDirectory: isDirectory, allowOverwrite: allowOverwrite, read: read)
+            }
         }
         try await withTaskCancellationHandler {
             do {

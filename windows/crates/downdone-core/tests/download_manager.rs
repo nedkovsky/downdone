@@ -1346,3 +1346,96 @@ async fn transient_network_errors_classify_and_auto_resume_up_to_max_attempts() 
     assert!(cleaned.contains(&id));
     assert!(cleaned.contains(&perm_id));
 }
+
+#[tokio::test]
+async fn target_disk_binding_survives_disconnect_drive_reuse_restart_and_cancel() {
+    use downdone_core::downloads::volume::{BoundDestination, DestinationVolumes};
+    use std::path::{Path, PathBuf};
+
+    struct Disks {
+        letter: PathBuf,
+        stable: PathBuf,
+        connected: AtomicBool,
+    }
+    impl DestinationVolumes for Disks {
+        fn bind(&self, path: &Path) -> std::io::Result<Option<BoundDestination>> {
+            let relative = path.strip_prefix(&self.letter).or_else(|_| path.strip_prefix(&self.stable));
+            Ok(relative.ok().map(|relative| BoundDestination {
+                volume_id: "original".into(),
+                label: Some("Camera SSD".into()),
+                path: self.stable.join(relative),
+            }))
+        }
+        fn online(&self, id: &str) -> bool {
+            id == "original" && self.connected.load(Ordering::SeqCst)
+        }
+    }
+    struct Writer {
+        finish: Notify,
+        starts: AtomicUsize,
+    }
+    #[async_trait]
+    impl DownloadEngine for Writer {
+        fn kind(&self) -> Kind { Kind::PublicHttp }
+        async fn execute(&self, job: &DownloadJob, control: JobControl, _: ProgressSink) -> DownloadExecutionOutcome {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            tokio::select! {
+                _ = control.paused() => DownloadExecutionOutcome::Paused,
+                _ = control.cancelled() => DownloadExecutionOutcome::Cancelled,
+                _ = self.finish.notified() => {
+                    std::fs::write(&job.persisted.local_path, b"complete").unwrap();
+                    DownloadExecutionOutcome::Completed
+                }
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let disks = Arc::new(Disks {
+        letter: dir.path().join("E"),
+        stable: dir.path().join("volume-89"),
+        connected: AtomicBool::new(false),
+    });
+    std::fs::create_dir(&disks.letter).unwrap();
+    std::fs::create_dir(&disks.stable).unwrap();
+    let writer = Arc::new(Writer { finish: Notify::new(), starts: AtomicUsize::new(0) });
+    let make_manager = || {
+        let mut engines: HashMap<Kind, Arc<dyn DownloadEngine>> = HashMap::new();
+        engines.insert(Kind::PublicHttp, writer.clone());
+        DownloadManager::with_volumes(DownloadHistoryStore::new(dir.path()), Arc::new(Sleep::default()),
+            engines, Arc::new(ManualClock(Mutex::new(Utc::now()))), DownloadManagerConfig::default(), disks.clone()).unwrap()
+    };
+    let make_request = |name| {
+        let mut req = request(Kind::PublicHttp, name);
+        req.local_path = disks.letter.join(name).to_string_lossy().into_owned();
+        req
+    };
+    let m = make_manager();
+    let id = m.enqueue(vec![make_request("photo.jpg")])[0];
+    assert_eq!(status(&m, id), Status::WaitingForDisk);
+    assert_eq!(writer.starts.load(Ordering::SeqCst), 0);
+    // The letter exists, but now points to a different drive.
+    m.refresh_destination_volumes();
+    assert_eq!(status(&m, id), Status::WaitingForDisk);
+    drop(m);
+    let m = make_manager();
+    assert_eq!(status(&m, id), Status::WaitingForDisk);
+    disks.connected.store(true, Ordering::SeqCst);
+    m.refresh_destination_volumes();
+    tick().await;
+    assert_eq!(writer.starts.load(Ordering::SeqCst), 1);
+    disks.connected.store(false, Ordering::SeqCst);
+    m.refresh_destination_volumes();
+    tick().await;
+    assert_eq!(status(&m, id), Status::WaitingForDisk);
+
+    let cancelled = m.enqueue(vec![make_request("cancel.jpg")])[0];
+    m.cancel(cancelled).await;
+    disks.connected.store(true, Ordering::SeqCst);
+    m.refresh_destination_volumes();
+    writer.finish.notify_one();
+    tick().await;
+    assert_eq!(status(&m, id), Status::Completed);
+    assert_eq!(status(&m, cancelled), Status::Cancelled);
+    assert_eq!(std::fs::read(disks.stable.join("photo.jpg")).unwrap(), b"complete");
+    assert_eq!(std::fs::read_dir(&disks.letter).unwrap().count(), 0);
+}

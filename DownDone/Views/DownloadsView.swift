@@ -562,7 +562,7 @@ private struct QueuedDownloadRow: View {
     }
 
     private var subtitle: String {
-        var parts = [L10n.t("Waiting to start")]
+        var parts = [job.status == .waitingForDrive ? job.driveWaitTitle : L10n.t("Waiting to start")]
         if let size = DownloadFormatter.bytes(job.expectedSize) {
             parts.append(size)
         }
@@ -855,7 +855,7 @@ private struct HistoryDownloadCard: View {
         case .completed: .green
         case .failed: .red
         case .cancelled: .secondary
-        case .paused: .orange
+        case .paused, .waitingForDrive: .orange
         case .interrupted: .orange
         case .queued, .preparing, .downloading: .blue
         }
@@ -887,8 +887,8 @@ struct DownloadBottomBar: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
-                            if job.status == .queued {
-                                Text(L10n.t("Queued"))
+                            if job.status == .queued || job.status == .waitingForDrive {
+                                Text(job.status.title)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else if job.status == .paused {
@@ -907,8 +907,8 @@ struct DownloadBottomBar: View {
                             }
                         }
 
-                        if job.status == .queued {
-                            Text(L10n.t("Waiting to start"))
+                        if job.status == .queued || job.status == .waitingForDrive {
+                            Text(job.status == .waitingForDrive ? job.driveWaitTitle : L10n.t("Waiting to start"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else if job.status == .paused {

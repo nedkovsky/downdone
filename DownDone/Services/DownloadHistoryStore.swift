@@ -26,6 +26,7 @@ struct PersistedDownloadJob: Codable, Sendable {
     let name: String
     let isDirectory: Bool
     let localPath: String
+    let externalDestination: ExternalDownloadDestination?
     let expectedSize: Int64?
     let allowOverwrite: Bool
     let metadata: [String: String]
@@ -42,11 +43,11 @@ struct PersistedDownloadJob: Codable, Sendable {
     /// Версия записи. Старые файлы без поля считаются версией 1.
     let schemaVersion: Int
 
-    static let currentSchemaVersion = 4
+    static let currentSchemaVersion = 5
 
     private enum CodingKeys: String, CodingKey {
         case id, accountID, remoteName, publicKey, providerID, engineID, resourceType
-        case sourcePath, name, isDirectory, localPath
+        case sourcePath, name, isDirectory, localPath, externalDestination
         case expectedSize, allowOverwrite, metadata, status, addedAt, startedAt, completedAt
         case bytesDownloaded, totalBytes, errorMessage, torrent, schemaVersion
     }
@@ -63,6 +64,7 @@ struct PersistedDownloadJob: Codable, Sendable {
         self.name = job.name
         self.isDirectory = job.isDirectory
         self.localPath = job.destinationURL.path
+        self.externalDestination = job.externalDestination
         self.expectedSize = job.expectedSize
         self.allowOverwrite = job.allowOverwrite
         self.metadata = job.metadata
@@ -98,6 +100,7 @@ struct PersistedDownloadJob: Codable, Sendable {
         sourcePath = try container.decodeIfPresent(String.self, forKey: .sourcePath) ?? ""
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
         localPath = try container.decode(String.self, forKey: .localPath)
+        externalDestination = try container.decodeIfPresent(ExternalDownloadDestination.self, forKey: .externalDestination)
         expectedSize = try container.decodeIfPresent(Int64.self, forKey: .expectedSize)
         allowOverwrite = try container.decodeIfPresent(Bool.self, forKey: .allowOverwrite) ?? true
         metadata = try container.decodeIfPresent([String: String].self, forKey: .metadata) ?? [:]
@@ -135,7 +138,8 @@ extension DownloadJob {
             allowOverwrite: persisted.allowOverwrite,
             addedAt: persisted.addedAt,
             metadata: persisted.metadata,
-            torrent: persisted.torrent
+            torrent: persisted.torrent,
+            externalDestination: persisted.externalDestination
         )
 
         self.status = persisted.status.isUnfinishedAtLaunch ? .interrupted : persisted.status

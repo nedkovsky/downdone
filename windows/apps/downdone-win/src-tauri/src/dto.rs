@@ -93,6 +93,7 @@ pub struct DownloadJobDto {
     pub engine_kind: String,
     pub is_directory: bool,
     pub destination_path: String,
+    pub destination_volume_label: Option<String>,
     pub status: String,
     pub downloaded_bytes: i64,
     pub total_bytes: Option<i64>,

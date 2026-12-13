@@ -157,17 +157,18 @@ pub fn mounted_disks() -> io::Result<Vec<LocalDisk>> {
 /// Resolve a picker path against the enumerated local mounts. Network paths,
 /// mapped network drives and paths through junctions must not probe remote hosts.
 pub fn available_bytes(path: &Path) -> io::Result<u64> {
-    let disk = mounted_disks()?
-        .into_iter()
-        .filter(|disk| path.starts_with(&disk.mount))
+    let disks = mounted_disks()?;
+    let disk = disks
+        .iter()
+        .filter(|disk| path.starts_with(&disk.mount) || path.starts_with(&disk.id))
         .max_by_key(|disk| disk.mount.components().count())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Local disk unavailable"))?;
+    let relative = path
+        .strip_prefix(&disk.id)
+        .or_else(|_| path.strip_prefix(&disk.mount))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid folder"))?;
     let mut parts = Vec::new();
-    for part in path
-        .strip_prefix(&disk.mount)
-        .expect("selected matching mount")
-        .components()
-    {
+    for part in relative.components() {
         let Component::Normal(name) = part else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

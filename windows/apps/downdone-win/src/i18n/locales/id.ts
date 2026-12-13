@@ -1,6 +1,7 @@
 import type { TranslationDict } from './en.ts';
 
 export const id: TranslationDict = {
+  waitingForDisk: "Menunggu disk",
   localDisks: "Disk lokal",
   refreshDisks: "Muat ulang",
   availableDiskSpace: "{size} tersedia",
@@ -77,6 +78,12 @@ export const id: TranslationDict = {
   attention: 'Perhatian',
   retry: 'Coba lagi',
   redownload: 'Unduh ulang',
+  cloudPlanTitle: "Rencana unduhan",
+  cloudPlanFiles: "Berkas · {count}",
+  cloudPlanSize: "Ukuran pilihan",
+  cloudPlanSpace: "Ruang tersedia",
+  cloudPlanCapacityError: "Ruang penyimpanan tidak cukup atau ukuran tidak diketahui.",
+  cloudPlanError: "Tidak dapat menyiapkan rencana unduhan lengkap.",
   openDownloadSource: 'Buka sumber',
   revealInExplorer: 'Tampilkan di Explorer',
   remove: 'Hapus',

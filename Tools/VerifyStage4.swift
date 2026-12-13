@@ -150,7 +150,7 @@ struct VerifyStage4 {
 
         // MARK: - History schema
 
-        check(PersistedDownloadJob.currentSchemaVersion == 4, "текущая схема истории — версия 4")
+        check(PersistedDownloadJob.currentSchemaVersion == 5, "текущая схема истории — версия 5")
         check(AppAccountRecord.currentSchemaVersion == 2, "текущая схема аккаунтов — версия 2")
 
         print(failures == 0 ? "ИТОГ: все проверки пройдены" : "ИТОГ: ошибок — \(failures)")

@@ -51,6 +51,7 @@ SERVICES_CORE=(
     DownDone/Services/StorageBrowserAdapter.swift
     DownDone/Services/DownloadHistoryStore.swift
     DownDone/Services/LocalStorage.swift
+    DownDone/Services/ExternalDownloadDestination.swift
     DownDone/Services/RcloneRuntimeSession.swift
     DownDone/Services/DownloadEngine.swift
     DownDone/Services/ICloudFolder.swift

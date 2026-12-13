@@ -1,6 +1,7 @@
 import type { TranslationDict } from './en.ts';
 
 export const ptBR: TranslationDict = {
+  waitingForDisk: "Aguardando o disco",
   localDisks: "Discos locais",
   refreshDisks: "Atualizar",
   availableDiskSpace: "{size} livres",
@@ -77,6 +78,12 @@ export const ptBR: TranslationDict = {
   attention: 'Atenção',
   retry: 'Tentar novamente',
   redownload: 'Baixar novamente',
+  cloudPlanTitle: "Plano de download",
+  cloudPlanFiles: "Arquivos · {count}",
+  cloudPlanSize: "Tamanho da seleção",
+  cloudPlanSpace: "Espaço disponível",
+  cloudPlanCapacityError: "Espaço insuficiente ou tamanho desconhecido.",
+  cloudPlanError: "Não foi possível preparar um plano de download completo.",
   openDownloadSource: 'Abrir origem',
   revealInExplorer: 'Mostrar no Explorador',
   remove: 'Remover',

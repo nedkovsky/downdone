@@ -2,6 +2,7 @@ import Foundation
 
 enum DownloadStatus: String, Sendable, CaseIterable, Codable {
     case queued
+    case waitingForDrive
     case preparing
     case downloading
     case paused
@@ -13,6 +14,7 @@ enum DownloadStatus: String, Sendable, CaseIterable, Codable {
     var title: String {
         switch self {
         case .queued: L10n.t("Queued")
+        case .waitingForDrive: L10n.t("Waiting for external drive")
         case .preparing: L10n.t("Preparing")
         case .downloading: L10n.t("Downloading")
         case .paused: L10n.t("Paused")
@@ -128,6 +130,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     var name: String
     var isDirectory: Bool
     var destinationURL: URL
+    var externalDestination: ExternalDownloadDestination?
     let expectedSize: Int64?
     let addedAt: Date
     var allowOverwrite: Bool
@@ -176,7 +179,8 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         addedAt: Date = Date(),
         metadata: [String: String] = [:],
         transientSourceURL: URL? = nil,
-        torrent: TorrentJobInfo? = nil
+        torrent: TorrentJobInfo? = nil,
+        externalDestination: ExternalDownloadDestination? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -189,6 +193,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         self.name = name
         self.isDirectory = isDirectory
         self.destinationURL = destinationURL
+        self.externalDestination = externalDestination
         self.expectedSize = expectedSize
         self.allowOverwrite = allowOverwrite
         self.metadata = metadata
@@ -217,7 +222,8 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             allowOverwrite: request.allowOverwrite,
             metadata: request.metadata,
             transientSourceURL: request.transientSourceURL,
-            torrent: request.torrent
+            torrent: request.torrent,
+            externalDestination: request.externalDestination
         )
     }
 
@@ -308,7 +314,8 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             addedAt: addedAt,
             metadata: metadata,
             transientSourceURL: url,
-            torrent: torrent
+            torrent: torrent,
+            externalDestination: externalDestination
         )
     }
 
@@ -316,6 +323,11 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
 
     /// Медиа- или торрент-загрузка: отображаемое состояние этапа вместо
     /// общего «Скачивание».
+    var driveWaitTitle: String {
+        guard let name = externalDestination?.volumeName, !name.isEmpty else { return status.title }
+        return L10n.f("Waiting for %@", name)
+    }
+
     var activeStageTitle: String? {
         guard status.isActive else { return nil }
         guard engineID == .ytdlp || engineID == .torrent || engineID == .p2pShare else { return nil }
@@ -327,7 +339,13 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     }
 
     var destinationExists: Bool {
-        FileManager.default.fileExists(atPath: destinationURL.path)
+        if let externalDestination {
+            guard let disk = externalDestination.connectedDisk(in: LocalStorage.mountedDisks()),
+                  externalDestination.target(on: disk, isDirectory: isDirectory).path == destinationURL.path else {
+                return false
+            }
+        }
+        return FileManager.default.fileExists(atPath: destinationURL.path)
     }
 
     var historyDate: Date {
@@ -360,6 +378,7 @@ struct DownloadRequest: Equatable, Sendable {
     let isDirectory: Bool
     let expectedSize: Int64?
     let destinationURL: URL
+    var externalDestination: ExternalDownloadDestination?
     let allowOverwrite: Bool
     let metadata: [String: String]
     let transientSourceURL: URL?
@@ -392,7 +411,8 @@ struct DownloadRequest: Equatable, Sendable {
         torrent: TorrentJobInfo? = nil,
         torrentData: Data? = nil,
         torrentSourceJobID: UUID? = nil,
-        torrentNetworkOverrides: TorrentNetworkOverrides? = nil
+        torrentNetworkOverrides: TorrentNetworkOverrides? = nil,
+        externalDestination: ExternalDownloadDestination? = nil
     ) {
         self.accountID = accountID
         self.remoteName = remoteName
@@ -405,6 +425,7 @@ struct DownloadRequest: Equatable, Sendable {
         self.isDirectory = isDirectory
         self.expectedSize = expectedSize
         self.destinationURL = destinationURL
+        self.externalDestination = externalDestination
         self.allowOverwrite = allowOverwrite
         self.metadata = metadata
         self.transientSourceURL = transientSourceURL
@@ -516,7 +537,8 @@ struct DownloadRequest: Equatable, Sendable {
             metadata: metadata,
             transientSourceURL: job.transientSourceURL,
             torrent: job.torrent,
-            torrentSourceJobID: torrentSourceJobID
+            torrentSourceJobID: torrentSourceJobID,
+            externalDestination: job.externalDestination
         )
     }
 

@@ -340,7 +340,7 @@ export function SettingsView({
             <div className="settings-actions">
               <span className="path selectable">{settings.defaultDownloadDir || text('Default', 'По умолчанию')}</span>
               <button onClick={() => run(async () => {
-                const p = await api.pickFolder(settings.defaultDownloadDir);
+                const p = await api.pickDownloadFolder(settings.defaultDownloadDir);
                 if (p) await update({ ...settings, defaultDownloadDir: p });
               })}>{text('Choose…', 'Выбрать…')}</button>
               <button disabled={!settings.defaultDownloadDir} onClick={() => patch({ defaultDownloadDir: null })}>{text('Reset', 'Сбросить')}</button>

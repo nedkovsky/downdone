@@ -84,6 +84,7 @@ export const api = {
   getNoSleep: () => invoke<boolean>('get_no_sleep'),
   toggleNoSleep: () => invoke<boolean>('toggle_no_sleep'),
 
+  pickDownloadFolder: (initialDir: string | null = null) => invoke<string | null>('pick_download_folder', { initialDir }),
   pickFolder: (initialDir: string | null = null) => invoke<string | null>('pick_folder', { initialDir }),
   pickExecutable: (initialDir: string | null = null) => invoke<string | null>('pick_executable', { initialDir }),
   pickTorrentFile: () => invoke<string | null>('pick_torrent_file'),

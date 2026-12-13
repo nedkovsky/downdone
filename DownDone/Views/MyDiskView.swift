@@ -8,6 +8,7 @@ struct StorageBrowserView: View {
     var onOpenSettings: () -> Void = {}
 
     @State private var selection: Set<StorageItem.ID> = []
+    @State private var planRequest: CloudPlanRequest?
 
     var body: some View {
         Group {
@@ -22,6 +23,13 @@ struct StorageBrowserView: View {
             }
         }
         .navigationTitle(viewModel.connection?.displayName ?? L10n.t("Storage"))
+        .sheet(item: $planRequest) { request in
+            CloudDownloadPlanSheet(
+                request: request,
+                scan: { try await viewModel.scanDownloadPlan(request.items) },
+                queue: { entries in try queuePlan(entries, request: request) }
+            )
+        }
         .task(id: viewModel.connection?.id) {
             await viewModel.loadInitial()
         }
@@ -148,6 +156,20 @@ struct StorageBrowserView: View {
         }
         guard panel.runModal() == .OK, let destinationDirectory = panel.url else { return }
 
+        if items.contains(where: \.isDirectory) {
+            planRequest = CloudPlanRequest(items: items, destination: destinationDirectory)
+            return
+        }
+
+        let external = ExternalDownloadDestination.capture(
+            target: destinationDirectory.resolvingSymlinksInPath(), disks: LocalStorage.mountedDisks()
+        )
+        if let external, external.uuid == nil {
+            let alert = NSAlert()
+            alert.messageText = ExternalDestinationError.unidentified.localizedDescription
+            alert.runModal()
+            return
+        }
         var requests: [DownloadRequest] = []
 
         for item in items {
@@ -180,7 +202,8 @@ struct StorageBrowserView: View {
                     isDirectory: item.isDirectory,
                     expectedSize: item.isDirectory ? nil : item.size,
                     destinationURL: destination,
-                    allowOverwrite: allowOverwrite
+                    allowOverwrite: allowOverwrite,
+                    externalDestination: external?.appending([item.name])
                 )
             )
         }
@@ -188,6 +211,74 @@ struct StorageBrowserView: View {
         guard !requests.isEmpty else { return }
         downloads.enqueue(requests)
         selection = []
+    }
+
+    private func queuePlan(_ entries: [CloudDownloadPlan.Entry], request: CloudPlanRequest) throws -> Bool {
+        let base = request.destination
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard request.volumeMatches, viewModel.connection != nil,
+              entries.allSatisfy({ $0.item.connectionID == viewModel.connection?.id }),
+              fileManager.fileExists(atPath: base.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw CloudPlanError.unavailable
+        }
+
+        let external = request.externalDestination
+        if let external {
+            guard external.uuid != nil else { throw ExternalDestinationError.unidentified }
+            guard entries.allSatisfy({ $0.item.engineID == .rclone || $0.item.engineID == .iCloudDrive }) else {
+                throw ExternalDestinationError.unsupported
+            }
+        }
+        var requests: [DownloadRequest] = []
+        var folders: Set<URL> = []
+        for entry in entries {
+            var destination = base
+            for component in entry.components {
+                destination.appendPathComponent(component)
+                if (try? fileManager.destinationOfSymbolicLink(atPath: destination.path)) != nil
+                    || (fileManager.fileExists(atPath: destination.path) && !request.isOnSelectedVolume(destination)) {
+                    throw CloudPlanError.unavailable
+                }
+            }
+            let item = entry.item
+            var targetIsDirectory: ObjCBool = false
+            var overwrite = false
+            if fileManager.fileExists(atPath: destination.path, isDirectory: &targetIsDirectory) {
+                if item.isDirectory && targetIsDirectory.boolValue { continue }
+                guard item.isDirectory == targetIsDirectory.boolValue else { throw CloudPlanError.unavailable }
+                switch resolveExistingDestination(for: item, at: destination) {
+                case .cancel: return false
+                case .skip: continue
+                case .replace: overwrite = true
+                }
+            }
+            if external == nil {
+                folders.insert(item.isDirectory ? destination : destination.deletingLastPathComponent())
+                if item.isDirectory { continue }
+            }
+            requests.append(DownloadRequest(
+                accountID: item.accountID, remoteName: item.remoteName, providerID: item.providerID,
+                engineID: item.engineID, resourceType: item.isDirectory ? .folder : .file,
+                sourcePath: item.path, name: item.name, isDirectory: item.isDirectory,
+                expectedSize: item.size, destinationURL: destination, allowOverwrite: overwrite,
+                metadata: item.isDirectory ? ["createEmptyFolderOnly": "true"] : [:],
+                externalDestination: external?.appending(entry.components)
+            ))
+        }
+
+        guard request.volumeMatches, CloudDownloadPlan.hasCapacity(
+            required: CloudDownloadPlan.requiredBytes(for: entries),
+            available: LocalStorage.freeBytes(at: base)
+        ) else {
+            throw CloudPlanError.unavailable
+        }
+        for folder in folders {
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        if !requests.isEmpty { downloads.enqueue(requests) }
+        selection = []
+        return true
     }
 
     private enum ExistingDestinationChoice {
@@ -221,6 +312,117 @@ struct StorageBrowserView: View {
             return .skip
         default:
             return .replace
+        }
+    }
+}
+
+private struct CloudPlanRequest: Identifiable {
+    let id = UUID()
+    let items: [StorageItem]
+    let destination: URL
+    private let volumeID: AnyHashable?
+    let externalDestination: ExternalDownloadDestination?
+
+    init(items: [StorageItem], destination: URL) {
+        self.items = items
+        self.destination = destination.resolvingSymlinksInPath()
+        volumeID = Self.volumeIdentifier(at: self.destination)
+        externalDestination = ExternalDownloadDestination.capture(
+            target: self.destination, disks: LocalStorage.mountedDisks()
+        )
+    }
+
+    var volumeMatches: Bool { isOnSelectedVolume(destination) }
+
+    func isOnSelectedVolume(_ url: URL) -> Bool {
+        guard let volumeID else { return false }
+        return Self.volumeIdentifier(at: url) == volumeID
+    }
+
+    private static func volumeIdentifier(at url: URL) -> AnyHashable? {
+        let freshURL = URL(fileURLWithPath: url.path, isDirectory: true)
+        let values = try? freshURL.resourceValues(forKeys: [.volumeUUIDStringKey, .volumeIdentifierKey])
+        return values?.volumeUUIDString.map(AnyHashable.init) ?? values?.volumeIdentifier as? AnyHashable
+    }
+}
+
+private struct CloudDownloadPlanSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: CloudPlanRequest
+    let scan: () async throws -> CloudDownloadPlan
+    let queue: ([CloudDownloadPlan.Entry]) throws -> Bool
+
+    @State private var plan: CloudDownloadPlan?
+    @State private var excluded: Set<String> = []
+    @State private var free: Int64?
+    @State private var error: String?
+
+    var body: some View {
+        let selected = plan?.selected(excluding: excluded) ?? []
+        let bytes = CloudDownloadPlan.requiredBytes(for: selected)
+        let canQueue = !selected.isEmpty && CloudDownloadPlan.hasCapacity(required: bytes, available: free)
+        VStack(alignment: .leading, spacing: 14) {
+            Text(L10n.t("Download Plan")).font(.title2.bold())
+            Text(request.destination.path)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            if let error {
+                Text(error).foregroundStyle(.red)
+            }
+            if let plan {
+                Text(ItemCountFormatter.string(selected.filter { !$0.item.isDirectory }.count))
+                LabeledContent(L10n.t("Selected size"), value: DownloadFormatter.bytes(bytes) ?? "—")
+                LabeledContent(L10n.t("Available space"), value: DownloadFormatter.bytes(free) ?? "—")
+                if !canQueue && !selected.isEmpty {
+                    Text(L10n.t("Insufficient space or unknown size."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                List(plan.entries) { entry in
+                    let coveredByParent = CloudDownloadPlan.isExcluded(
+                        entry, by: excluded, parentOnly: true
+                    )
+                    Toggle(isOn: Binding(
+                        get: { !coveredByParent && !excluded.contains(entry.id) },
+                        set: { isOn in
+                            if isOn { excluded.remove(entry.id) } else { excluded.insert(entry.id) }
+                        }
+                    )) {
+                        Label(entry.item.name, systemImage: entry.item.isDirectory ? "folder" : "doc")
+                    }
+                    .disabled(coveredByParent)
+                    .padding(.leading, CGFloat(entry.components.count - 1) * 13)
+                }
+            } else if error == nil {
+                ProgressView(L10n.t("Loading contents…"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            HStack {
+                Spacer()
+                Button(L10n.t("Cancel"), role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(L10n.t("Download")) {
+                    do {
+                        if try queue(selected) { dismiss() }
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canQueue)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 490, minHeight: 410)
+        .task {
+            do {
+                plan = try await scan()
+                free = request.volumeMatches ? LocalStorage.freeBytes(at: request.destination) : nil
+            } catch is CancellationError {
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 }
