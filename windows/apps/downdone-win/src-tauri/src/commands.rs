@@ -1543,7 +1543,70 @@ pub async fn resolve_any_link(
     }
 
     // 4. Cloud Public & Direct HTTP
-    let resolved = resolve_link(trimmed).await.map_err(|e| err("http", e))?;
+    let candidate_url = if trimmed.contains("://")
+        || trimmed
+            .split_once(':')
+            .is_some_and(|(scheme, _)| {
+                !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            }) {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    if let Err(policy_err) = validate_public_url(&candidate_url) {
+        let disposition = downdone_core::http::classify_cloud_link_error(
+            &policy_err,
+            Some(&candidate_url),
+            None,
+            None,
+            false,
+            false,
+            false,
+        );
+        return Ok(ResolvedAnyLinkDto::LinkIssue {
+            original_url: trimmed.to_string(),
+            disposition,
+        });
+    }
+
+    let resolved = match resolve_link(&candidate_url).await {
+        Ok(r) => r,
+        Err(e) => {
+            let disposition = downdone_core::http::classify_cloud_link_error(
+                &e,
+                Some(&candidate_url),
+                None,
+                None,
+                false,
+                false,
+                false,
+            );
+            match disposition {
+                downdone_core::http::CloudLinkDisposition::BrowserRequired {
+                    reason,
+                    page_url,
+                    message,
+                } => {
+                    return Ok(ResolvedAnyLinkDto::HtmlPage {
+                        original_url: page_url,
+                        title: None,
+                        warning: Some(message),
+                        browser_reason: Some(reason),
+                    });
+                }
+                other => {
+                    return Ok(ResolvedAnyLinkDto::LinkIssue {
+                        original_url: trimmed.to_string(),
+                        disposition: other,
+                    });
+                }
+            }
+        }
+    };
     match resolved.kind {
         ResolvedLinkKind::DirectHttp => Ok(ResolvedAnyLinkDto::DirectHttp {
             original_url: resolved.original_url.clone(),
@@ -1570,11 +1633,26 @@ pub async fn resolve_any_link(
             supports_resume: resolved.supports_resume,
             warning: resolved.warning,
         }),
-        ResolvedLinkKind::HtmlPage { title } => Ok(ResolvedAnyLinkDto::HtmlPage {
-            original_url: resolved.original_url,
-            title,
-            warning: resolved.warning,
-        }),
+        ResolvedLinkKind::HtmlPage { ref title } => {
+            let page_title = title.clone();
+            let disposition = downdone_core::http::classify_resolved_link(&resolved, false);
+            match disposition {
+                downdone_core::http::CloudLinkDisposition::BrowserRequired {
+                    reason,
+                    page_url,
+                    message,
+                } => Ok(ResolvedAnyLinkDto::HtmlPage {
+                    original_url: page_url,
+                    title: page_title,
+                    warning: Some(message),
+                    browser_reason: Some(reason),
+                }),
+                other => Ok(ResolvedAnyLinkDto::LinkIssue {
+                    original_url: resolved.original_url,
+                    disposition: other,
+                }),
+            }
+        }
     }
 }
 

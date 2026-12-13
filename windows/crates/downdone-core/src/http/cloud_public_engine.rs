@@ -3,7 +3,9 @@ use crate::downloads::engine::{
 };
 use crate::http::aria2_engine::{Aria2DownloadEngine, Aria2PathResolver};
 use crate::http::public_http_engine::PublicHttpDownloadEngine;
-use crate::http::resolvers::{HttpResolverClient, ResolvedLinkKind};
+use crate::http::resolvers::{
+    classify_resolved_link, HttpResolverClient, ResolvedLinkKind, MAX_TEMPORARY_URL_REFRESH_ATTEMPTS,
+};
 use crate::models::download_job::{DownloadEngineKind, DownloadJob};
 use async_trait::async_trait;
 use url::Url;
@@ -79,108 +81,149 @@ impl DownloadEngine for CloudPublicDownloadEngine {
             ..Default::default()
         });
 
-        // Always re-resolve fresh from source_path; never persist temporary tokenized URLs.
-        let resolved = tokio::select! {
-            res = self.resolver_client.resolve_link(source_url) => match res {
-                Ok(link) => link,
-                Err(e) => return DownloadExecutionOutcome::Failed(e.to_string()),
-            },
-            _ = control.cancelled() => return DownloadExecutionOutcome::Cancelled,
-            _ = control.paused() => return DownloadExecutionOutcome::Paused,
-            _ = control.terminated() => return DownloadExecutionOutcome::Paused,
-        };
-
-        if control.is_cancelled() {
-            return DownloadExecutionOutcome::Cancelled;
-        }
-        if control.is_paused() || control.is_terminating() {
-            return DownloadExecutionOutcome::Paused;
-        }
-
-        match resolved.kind {
-            ResolvedLinkKind::YandexPublicFolder => {
-                let mut folder_job = job.clone();
-                folder_job.persisted.is_directory = true;
-                folder_job.persisted.public_key = Some(resolved.original_url);
-                folder_job.transient_source_url = None;
-                self.public_http
-                    .execute(&folder_job, control, on_progress)
-                    .await
+        let max_attempts = 1 + MAX_TEMPORARY_URL_REFRESH_ATTEMPTS;
+        for attempt in 0..max_attempts {
+            if control.is_cancelled() {
+                return DownloadExecutionOutcome::Cancelled;
             }
-            ResolvedLinkKind::HtmlPage { .. } => DownloadExecutionOutcome::Failed(
-                resolved.warning.unwrap_or_else(|| {
-                    "The link points to a web page that requires manual action in a browser."
-                        .to_string()
-                }),
-            ),
-            ResolvedLinkKind::YandexPublicFile
-            | ResolvedLinkKind::GoogleDrivePublic
-            | ResolvedLinkKind::DropboxPublic
-            | ResolvedLinkKind::OneDrivePublic
-            | ResolvedLinkKind::DirectHttp => {
-                let Some(direct_str) = resolved.direct_url else {
-                    return DownloadExecutionOutcome::Failed(
-                        "provider did not return a direct download URL".to_string(),
-                    );
-                };
-                let direct_url = match Url::parse(&direct_str) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        return DownloadExecutionOutcome::Failed(format!(
-                            "provider returned invalid download URL: {e}"
-                        ))
+            if control.is_paused() || control.is_terminating() {
+                return DownloadExecutionOutcome::Paused;
+            }
+
+            // Always re-resolve fresh from source_path; never persist temporary tokenized URLs.
+            let resolved = tokio::select! {
+                res = self.resolver_client.resolve_link(source_url) => match res {
+                    Ok(link) => link,
+                    Err(e) => return DownloadExecutionOutcome::Failed(e.to_string()),
+                },
+                _ = control.cancelled() => return DownloadExecutionOutcome::Cancelled,
+                _ = control.paused() => return DownloadExecutionOutcome::Paused,
+                _ = control.terminated() => return DownloadExecutionOutcome::Paused,
+            };
+
+            if control.is_cancelled() {
+                return DownloadExecutionOutcome::Cancelled;
+            }
+            if control.is_paused() || control.is_terminating() {
+                return DownloadExecutionOutcome::Paused;
+            }
+
+            match resolved.kind {
+                ResolvedLinkKind::YandexPublicFolder => {
+                    let mut folder_job = job.clone();
+                    folder_job.persisted.is_directory = true;
+                    folder_job.persisted.public_key = Some(resolved.original_url);
+                    folder_job.transient_source_url = None;
+                    return self
+                        .public_http
+                        .execute(&folder_job, control, on_progress)
+                        .await;
+                }
+                ResolvedLinkKind::HtmlPage { .. } => {
+                    let disposition = classify_resolved_link(&resolved, false);
+                    let msg = match disposition {
+                        crate::http::resolvers::CloudLinkDisposition::BrowserRequired {
+                            message,
+                            ..
+                        }
+                        | crate::http::resolvers::CloudLinkDisposition::PolicyBlocked { message } => {
+                            message
+                        }
+                        _ => resolved.warning.unwrap_or_else(|| {
+                            "The link points to a web page that requires manual action in a browser."
+                                .to_string()
+                        }),
+                    };
+                    return DownloadExecutionOutcome::Failed(msg);
+                }
+                ResolvedLinkKind::YandexPublicFile
+                | ResolvedLinkKind::GoogleDrivePublic
+                | ResolvedLinkKind::DropboxPublic
+                | ResolvedLinkKind::OneDrivePublic
+                | ResolvedLinkKind::DirectHttp => {
+                    let Some(direct_str) = resolved.direct_url else {
+                        return DownloadExecutionOutcome::Failed(
+                            "provider did not return a direct download URL".to_string(),
+                        );
+                    };
+                    let direct_url = match Url::parse(&direct_str) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            return DownloadExecutionOutcome::Failed(format!(
+                                "provider returned invalid download URL: {e}"
+                            ))
+                        }
+                    };
+
+                    // Transient URL exists only on this in-memory execution clone.
+                    let mut exec_job = job.clone();
+                    exec_job.transient_source_url = Some(direct_url);
+                    exec_job.persisted.is_directory = false;
+                    if matches!(resolved.kind, ResolvedLinkKind::YandexPublicFile)
+                        && exec_job.persisted.public_key.is_none()
+                    {
+                        exec_job.persisted.public_key = Some(resolved.original_url.clone());
                     }
-                };
+                    if exec_job.persisted.expected_size.is_none() {
+                        exec_job.persisted.expected_size =
+                            resolved.size_bytes.and_then(|s| i64::try_from(s).ok());
+                    }
+                    if let Some(sha256) = resolved
+                        .sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        exec_job
+                            .persisted
+                            .metadata
+                            .entry("sha256".to_string())
+                            .or_insert_with(|| sha256.to_string());
+                    }
+                    if let Some(md5) = resolved
+                        .md5
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        exec_job
+                            .persisted
+                            .metadata
+                            .entry("md5".to_string())
+                            .or_insert_with(|| md5.to_string());
+                    }
+                    if resolved.is_folder {
+                        exec_job
+                            .persisted
+                            .metadata
+                            .entry("folderZip".to_string())
+                            .or_insert_with(|| "true".to_string());
+                    }
 
-                // Transient URL exists only on this in-memory execution clone.
-                let mut exec_job = job.clone();
-                exec_job.transient_source_url = Some(direct_url);
-                exec_job.persisted.is_directory = false;
-                if matches!(resolved.kind, ResolvedLinkKind::YandexPublicFile)
-                    && exec_job.persisted.public_key.is_none()
-                {
-                    exec_job.persisted.public_key = Some(resolved.original_url.clone());
+                    // Aria2DownloadEngine uses aria2c when available and falls back to PublicHttpDownloadEngine.
+                    let outcome = self.aria2.execute(&exec_job, control.clone(), on_progress.clone()).await;
+                    if let DownloadExecutionOutcome::Failed(ref msg) = outcome {
+                        let lower = msg.to_ascii_lowercase();
+                        let temp_expired = lower.contains("temporary download link unavailable")
+                            || lower.contains("http error 401")
+                            || lower.contains("http error 403")
+                            || lower.contains("http error 410");
+                        if temp_expired && attempt + 1 < max_attempts {
+                            on_progress(DownloadEngineProgress {
+                                stage: Some("Refreshing temporary download link...".to_string()),
+                                indeterminate: true,
+                                ..Default::default()
+                            });
+                            continue;
+                        }
+                    }
+                    return outcome;
                 }
-                if exec_job.persisted.expected_size.is_none() {
-                    exec_job.persisted.expected_size =
-                        resolved.size_bytes.and_then(|s| i64::try_from(s).ok());
-                }
-                if let Some(sha256) = resolved
-                    .sha256
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    exec_job
-                        .persisted
-                        .metadata
-                        .entry("sha256".to_string())
-                        .or_insert_with(|| sha256.to_string());
-                }
-                if let Some(md5) = resolved
-                    .md5
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    exec_job
-                        .persisted
-                        .metadata
-                        .entry("md5".to_string())
-                        .or_insert_with(|| md5.to_string());
-                }
-                if resolved.is_folder {
-                    exec_job
-                        .persisted
-                        .metadata
-                        .entry("folderZip".to_string())
-                        .or_insert_with(|| "true".to_string());
-                }
-
-                // Aria2DownloadEngine uses aria2c when available and falls back to PublicHttpDownloadEngine.
-                self.aria2.execute(&exec_job, control, on_progress).await
             }
         }
+        DownloadExecutionOutcome::Failed(
+            "Temporary download link expired after bounded refresh attempts.".to_string(),
+        )
     }
 
     async fn cancel_queued(&self, job: &DownloadJob) {

@@ -1,16 +1,20 @@
 use crate::downloads::engine::{
     DownloadEngine, DownloadEngineProgress, DownloadExecutionOutcome, JobControl, ProgressSink,
 };
-use crate::http::policy::{safe_local_name, validate_url_with_policy, HttpError};
+use crate::http::policy::{
+    is_attachment_disposition, safe_local_name, validate_url_with_policy, HttpError,
+};
 use crate::http::resolvers::{
-    is_allowed_yandex_download_url, normalize_yandex_public_key_str,
-    normalize_yandex_public_url, parse_content_range,
-    send_following_safe_redirects_with_if_range, YandexPublicApiClient,
+    is_allowed_yandex_download_url, is_html_content_type, is_html_expected_file,
+    looks_like_html_payload, normalize_yandex_public_key_str, normalize_yandex_public_url,
+    parse_content_range, send_following_safe_redirects_with_if_range, YandexPublicApiClient,
 };
 use crate::models::download_job::{DownloadEngineKind, DownloadJob, DownloadStatus};
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED};
+use reqwest::header::{
+    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED,
+};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -812,6 +816,23 @@ impl PublicHttpDownloadEngine {
             return Err(StreamAttemptOutcome::Fatal(format!("HTTP error {status}")));
         }
 
+        let resp_content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        let is_attachment_resp = resp
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_attachment_disposition);
+        let dest_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let html_expected = is_html_expected_file(dest_name);
+        if is_html_content_type(resp_content_type) && !is_attachment_resp && !html_expected {
+            return Err(StreamAttemptOutcome::Fatal(
+                "HTML web page returned instead of a direct file".to_string(),
+            ));
+        }
+
         let (resuming, expected_http_total, explicitly_reported_zero_length) = if status == 206 {
             let content_range = resp
                 .headers()
@@ -882,6 +903,7 @@ impl PublicHttpDownloadEngine {
         let mut stream = resp.bytes_stream();
         let started = Instant::now();
         let start_bytes = written_bytes;
+        let mut checked_initial_bytes = false;
         let mut last_emit: Option<Instant> = None;
 
         loop {
@@ -909,6 +931,20 @@ impl PublicHttpDownloadEngine {
 
             match next_chunk {
                 Some(Ok(bytes)) => {
+                    if !checked_initial_bytes && !bytes.is_empty() {
+                        checked_initial_bytes = true;
+                        if start_bytes == 0
+                            && !is_attachment_resp
+                            && !html_expected
+                            && looks_like_html_payload(&bytes)
+                        {
+                            let _ = file.flush().await;
+                            drop(file);
+                            return Err(StreamAttemptOutcome::Fatal(
+                                "HTML web page returned instead of a direct file".to_string(),
+                            ));
+                        }
+                    }
                     if let Err(e) = file.write_all(&bytes).await {
                         let _ = file.flush().await;
                         return Err(StreamAttemptOutcome::Fatal(format!(

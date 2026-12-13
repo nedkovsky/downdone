@@ -4,6 +4,7 @@ enum CloudPublicEngineError: LocalizedError, Equatable {
     case invalidSourceURL
     case resolveFailed(String)
     case directUnavailable
+    case browserRequired(String)
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +14,8 @@ enum CloudPublicEngineError: LocalizedError, Equatable {
             L10n.f("Could not get download URL from the public link: %@", details)
         case .directUnavailable:
             L10n.t("The provider did not return a direct download URL. The link may have expired — try opening it again.")
+        case .browserRequired(let details):
+            details.isEmpty ? CloudLinkErrorClassifier.defaultBrowserGuidance : details
         }
     }
 }
@@ -82,46 +85,86 @@ final class CloudPublicDownloadEngine: PausableDownloadEngine {
             throw CloudPublicEngineError.invalidSourceURL
         }
 
-        let resolve = self.resolve
-        let resolveTask = Task { @MainActor in
-            try await resolve(source)
-        }
-        resolveTasks[job.id] = resolveTask
+        let maxAttempts = 1 + CloudLinkErrorClassifier.maxTemporaryURLRefreshAttempts
+        var lastError: Error?
 
-        let resolved: ResolvedLink
-        do {
-            resolved = try await withTaskCancellationHandler {
-                try await resolveTask.value
-            } onCancel: {
-                resolveTask.cancel()
+        for attempt in 1...maxAttempts {
+            if Task.isCancelled {
+                throw CancellationError()
             }
-        } catch is CancellationError {
-            if pauseRequested.contains(job.id) && !Task.isCancelled {
+            if pauseRequested.contains(job.id) {
                 throw DownloadEngineError.pausedByUser
             }
-            throw CancellationError()
-        } catch let error as CloudPublicLinkError {
-            throw error
-        } catch {
-            throw CloudPublicEngineError.resolveFailed(error.localizedDescription)
-        }
-        resolveTasks.removeValue(forKey: job.id)
 
-        if Task.isCancelled {
-            throw CancellationError()
-        }
-        if pauseRequested.contains(job.id) {
-            throw DownloadEngineError.pausedByUser
+            let resolve = self.resolve
+            let resolveTask = Task { @MainActor in
+                try await resolve(source)
+            }
+            resolveTasks[job.id] = resolveTask
+
+            let resolved: ResolvedLink
+            do {
+                resolved = try await withTaskCancellationHandler {
+                    try await resolveTask.value
+                } onCancel: {
+                    resolveTask.cancel()
+                }
+            } catch is CancellationError {
+                if pauseRequested.contains(job.id) && !Task.isCancelled {
+                    throw DownloadEngineError.pausedByUser
+                }
+                throw CancellationError()
+            } catch let error as CloudPublicLinkError {
+                throw error
+            } catch {
+                throw CloudPublicEngineError.resolveFailed(error.localizedDescription)
+            }
+            resolveTasks.removeValue(forKey: job.id)
+
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            if pauseRequested.contains(job.id) {
+                throw DownloadEngineError.pausedByUser
+            }
+
+            if resolved.resourceType == .webPage {
+                // Never loop resolver -> browser -> resolver; surface browser requirement cleanly.
+                let disposition = CloudLinkErrorClassifier.classify(resolved: resolved)
+                throw CloudPublicEngineError.browserRequired(disposition.userMessage)
+            }
+
+            guard resolved.resourceType == .file,
+                  let directString = resolved.payload["directURL"],
+                  let direct = URL(string: directString) else {
+                throw CloudPublicEngineError.directUnavailable
+            }
+
+            let executionJob = job.withTransientSource(direct)
+            do {
+                try await aria2.download(job: executionJob, progress: progress)
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch DownloadEngineError.pausedByUser {
+                throw DownloadEngineError.pausedByUser
+            } catch {
+                lastError = error
+                let disposition = CloudLinkErrorClassifier.classify(
+                    error: error,
+                    url: source,
+                    isTemporaryDirectURL: true
+                )
+                if case .temporaryURLRefreshNeeded = disposition, attempt < maxAttempts {
+                    // Wait briefly and refresh the short-lived direct URL from sourcePath (bounded max 2 refreshes).
+                    try? await Task.sleep(for: .milliseconds(350))
+                    continue
+                }
+                throw error
+            }
         }
 
-        guard resolved.resourceType == .file,
-              let directString = resolved.payload["directURL"],
-              let direct = URL(string: directString) else {
-            throw CloudPublicEngineError.directUnavailable
-        }
-
-        let executionJob = job.withTransientSource(direct)
-        try await aria2.download(job: executionJob, progress: progress)
+        throw lastError ?? CloudPublicEngineError.directUnavailable
     }
 
     func cancelQueued(job: DownloadJob) async {

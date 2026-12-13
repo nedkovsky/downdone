@@ -16,9 +16,300 @@ use url::{Host, Url};
 pub const MAX_REDIRECTS: usize = 10;
 pub const MAX_HTML_PROBE_BYTES: usize = 256 * 1024;
 pub const YANDEX_PUBLIC_API_BASE: &str = "https://cloud-api.yandex.net/v1/disk/public/resources";
+pub const MAX_TEMPORARY_URL_REFRESH_ATTEMPTS: usize = 2;
+pub const DEFAULT_BROWSER_GUIDANCE: &str =
+    "To get this file, open the cloud page and click its download button.";
 const DEFAULT_USER_AGENT: &str = "DownDone/1.0 (Windows)";
 const YANDEX_PAGE_SIZE: usize = 200;
 const YANDEX_MAX_PAGES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudBrowserRequiredReason {
+    WebPage,
+    HtmlInsteadOfFile,
+    ConfirmationRequired,
+    AuthorizationRequired,
+    UnsupportedFolder,
+    UnsupportedShareForm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CloudLinkDisposition {
+    DirectFile,
+    BrowserRequired {
+        reason: CloudBrowserRequiredReason,
+        page_url: String,
+        message: String,
+    },
+    TemporaryUrlRefreshNeeded {
+        reason: String,
+    },
+    AccessDeniedOrRemoved {
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        page_url: Option<String>,
+        can_replace_link: bool,
+    },
+    NetworkUnavailable {
+        message: String,
+    },
+    PolicyBlocked {
+        message: String,
+    },
+}
+
+pub fn is_html_content_type(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else { return false };
+    let mime = raw
+        .split(';')
+        .next()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    mime == "text/html" || mime == "application/xhtml+xml"
+}
+
+pub fn is_html_expected_file(file_name: &str) -> bool {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "html" | "htm" | "xhtml" | "mhtml")
+}
+
+pub fn looks_like_html_payload(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let slice = &data[..data.len().min(512)];
+    let slice = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
+    let text = String::from_utf8_lossy(slice);
+    let trimmed = text.trim_start().to_ascii_lowercase();
+    trimmed.starts_with("<!doctype html")
+        || trimmed.starts_with("<html")
+        || trimmed.starts_with("<head")
+        || trimmed.starts_with("<body")
+        || trimmed.starts_with("<script")
+        || (trimmed.starts_with("<!--")
+            && (trimmed.contains("<html") || trimmed.contains("<!doctype html")))
+}
+
+fn sanitize_page_url(raw: Option<&str>, allow_private: bool) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    validate_url_with_policy(raw, allow_private)
+        .ok()
+        .map(|u| u.to_string())
+}
+
+pub fn classify_resolved_link(
+    resolved: &ResolvedLink,
+    allow_private: bool,
+) -> CloudLinkDisposition {
+    let ResolvedLinkKind::HtmlPage { .. } = resolved.kind else {
+        return CloudLinkDisposition::DirectFile;
+    };
+    let Some(page_url) = sanitize_page_url(Some(&resolved.original_url), allow_private) else {
+        return CloudLinkDisposition::PolicyBlocked {
+            message: "This link is blocked by the URL security policy.".to_string(),
+        };
+    };
+    let reason = resolved
+        .browser_reason
+        .unwrap_or(CloudBrowserRequiredReason::WebPage);
+    let message = resolved
+        .browser_message
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(DEFAULT_BROWSER_GUIDANCE)
+        .to_string();
+    CloudLinkDisposition::BrowserRequired {
+        reason,
+        page_url,
+        message,
+    }
+}
+
+pub fn classify_cloud_link_error(
+    error: &HttpError,
+    url: Option<&str>,
+    http_status: Option<u16>,
+    content_type: Option<&str>,
+    is_temporary_direct_url: bool,
+    started_from_browser: bool,
+    allow_private: bool,
+) -> CloudLinkDisposition {
+    match error {
+        HttpError::InvalidUrl(_)
+        | HttpError::UnsupportedScheme
+        | HttpError::CredentialsNotAllowed
+        | HttpError::UrlTooLong
+        | HttpError::ForbiddenHost(_)
+        | HttpError::BlockedAddress(_)
+        | HttpError::InvalidPort(_) => {
+            return CloudLinkDisposition::PolicyBlocked {
+                message: error.to_string(),
+            };
+        }
+        _ => {}
+    }
+
+    let safe_page_url = match url {
+        Some(raw) => match sanitize_page_url(Some(raw), allow_private) {
+            Some(valid) => Some(valid),
+            None => {
+                return CloudLinkDisposition::PolicyBlocked {
+                    message: "This link is blocked by the URL security policy.".to_string(),
+                };
+            }
+        },
+        None => None,
+    };
+
+    if is_html_content_type(content_type) {
+        if !started_from_browser {
+            if let Some(page_url) = safe_page_url {
+                return CloudLinkDisposition::BrowserRequired {
+                    reason: CloudBrowserRequiredReason::HtmlInsteadOfFile,
+                    page_url,
+                    message: DEFAULT_BROWSER_GUIDANCE.to_string(),
+                };
+            }
+        }
+        return CloudLinkDisposition::AccessDeniedOrRemoved {
+            reason: "The link returned an HTML web page instead of the expected file.".to_string(),
+            page_url: safe_page_url,
+            can_replace_link: true,
+        };
+    }
+
+    if let Some(status) = http_status {
+        if is_temporary_direct_url && matches!(status, 401 | 403 | 407 | 410) {
+            return CloudLinkDisposition::TemporaryUrlRefreshNeeded {
+                reason: "The temporary download address expired; refreshing from the source link."
+                    .to_string(),
+            };
+        }
+        if status == 429 || (500..=599).contains(&status) {
+            return CloudLinkDisposition::NetworkUnavailable {
+                message: format!("The server is temporarily unavailable (HTTP {status})."),
+            };
+        }
+    }
+
+    match error {
+        HttpError::AuthorizationRequired(details) => {
+            if !started_from_browser {
+                if let Some(page_url) = safe_page_url {
+                    return CloudLinkDisposition::BrowserRequired {
+                        reason: CloudBrowserRequiredReason::AuthorizationRequired,
+                        page_url,
+                        message: DEFAULT_BROWSER_GUIDANCE.to_string(),
+                    };
+                }
+            }
+            CloudLinkDisposition::AccessDeniedOrRemoved {
+                reason: details.clone(),
+                page_url: safe_page_url,
+                can_replace_link: true,
+            }
+        }
+        HttpError::UnsupportedFolder(details) => {
+            if !started_from_browser {
+                if let Some(page_url) = safe_page_url {
+                    let message = if details.trim().is_empty() {
+                        DEFAULT_BROWSER_GUIDANCE.to_string()
+                    } else {
+                        format!("{DEFAULT_BROWSER_GUIDANCE} {details}")
+                    };
+                    return CloudLinkDisposition::BrowserRequired {
+                        reason: CloudBrowserRequiredReason::UnsupportedFolder,
+                        page_url,
+                        message,
+                    };
+                }
+            }
+            CloudLinkDisposition::AccessDeniedOrRemoved {
+                reason: error.to_string(),
+                page_url: safe_page_url,
+                can_replace_link: true,
+            }
+        }
+        HttpError::AccessDenied(_) => {
+            if is_temporary_direct_url {
+                CloudLinkDisposition::TemporaryUrlRefreshNeeded {
+                    reason: error.to_string(),
+                }
+            } else {
+                CloudLinkDisposition::AccessDeniedOrRemoved {
+                    reason: error.to_string(),
+                    page_url: safe_page_url,
+                    can_replace_link: true,
+                }
+            }
+        }
+        HttpError::NotFound(code) => {
+            if is_temporary_direct_url && *code == 410 {
+                CloudLinkDisposition::TemporaryUrlRefreshNeeded {
+                    reason: error.to_string(),
+                }
+            } else {
+                CloudLinkDisposition::AccessDeniedOrRemoved {
+                    reason: error.to_string(),
+                    page_url: safe_page_url,
+                    can_replace_link: true,
+                }
+            }
+        }
+        HttpError::QuotaExceeded(_) => CloudLinkDisposition::AccessDeniedOrRemoved {
+            reason: error.to_string(),
+            page_url: safe_page_url,
+            can_replace_link: true,
+        },
+        HttpError::UnsupportedResource(_) | HttpError::TooManyRedirects => {
+            if !started_from_browser {
+                if let Some(page_url) = safe_page_url {
+                    return CloudLinkDisposition::BrowserRequired {
+                        reason: CloudBrowserRequiredReason::UnsupportedShareForm,
+                        page_url,
+                        message: DEFAULT_BROWSER_GUIDANCE.to_string(),
+                    };
+                }
+            }
+            CloudLinkDisposition::AccessDeniedOrRemoved {
+                reason: error.to_string(),
+                page_url: safe_page_url,
+                can_replace_link: true,
+            }
+        }
+        HttpError::Network(_)
+        | HttpError::UnresolvedHost(_)
+        | HttpError::RateLimited
+        | HttpError::ServerError(_, _) => CloudLinkDisposition::NetworkUnavailable {
+            message: error.to_string(),
+        },
+        HttpError::InvalidResponse(_) | HttpError::Proxy(_) | HttpError::Rpc(_) | HttpError::Io(_) => {
+            CloudLinkDisposition::AccessDeniedOrRemoved {
+                reason: error.to_string(),
+                page_url: safe_page_url,
+                can_replace_link: true,
+            }
+        }
+        _ => CloudLinkDisposition::AccessDeniedOrRemoved {
+            reason: error.to_string(),
+            page_url: safe_page_url,
+            can_replace_link: true,
+        },
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +364,10 @@ pub struct ResolvedLink {
     pub md5: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_reason: Option<CloudBrowserRequiredReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_message: Option<String>,
 }
 
 // ============================================================================
@@ -1260,6 +1555,8 @@ impl HttpResolverClient {
                 sha256: meta.sha256.clone(),
                 md5: meta.md5.clone(),
                 warning: None,
+                browser_reason: None,
+                browser_message: None,
             });
         }
 
@@ -1278,6 +1575,8 @@ impl HttpResolverClient {
             sha256: meta.sha256,
             md5: meta.md5,
             warning: None,
+            browser_reason: None,
+            browser_message: None,
         })
     }
 
@@ -1312,6 +1611,8 @@ impl HttpResolverClient {
                         sha256: None,
                         md5: None,
                         warning: None,
+                        browser_reason: None,
+                        browser_message: None,
                     });
                 }
                 let html = self.fetch_html_snippet(&probe).await?;
@@ -1348,6 +1649,8 @@ impl HttpResolverClient {
                         sha256: None,
                         md5: None,
                         warning: None,
+                        browser_reason: None,
+                        browser_message: None,
                     });
                 }
 
@@ -1390,6 +1693,8 @@ impl HttpResolverClient {
                                         sha256: None,
                                         md5: None,
                                         warning: None,
+                                        browser_reason: None,
+                                        browser_message: None,
                                     });
                                 }
                                 if let Ok(next_html) = self.fetch_html_snippet(&confirmed).await {
@@ -1424,6 +1729,8 @@ impl HttpResolverClient {
                             warning: Some(
                                 "Google Drive requires manual confirmation in a browser.".into(),
                             ),
+                            browser_reason: Some(CloudBrowserRequiredReason::ConfirmationRequired),
+                            browser_message: Some(DEFAULT_BROWSER_GUIDANCE.to_string()),
                         })
                     }
                 }
@@ -1459,6 +1766,8 @@ impl HttpResolverClient {
                         sha256: None,
                         md5: None,
                         warning: None,
+                        browser_reason: None,
+                        browser_message: None,
                     });
                 }
 
@@ -1489,9 +1798,37 @@ impl HttpResolverClient {
                         sha256: None,
                         md5: None,
                         warning: None,
+                        browser_reason: None,
+                        browser_message: None,
                     });
                 }
-                Err(HttpError::NotFound(404))
+                let fb_html = self.fetch_html_snippet(&fb_probe).await.unwrap_or_default();
+                let fb_lower = fb_html.to_ascii_lowercase();
+                if fb_lower.contains("link is not available")
+                    || fb_lower.contains("file has been deleted")
+                    || fb_lower.contains("link you followed has expired")
+                {
+                    return Err(HttpError::NotFound(404));
+                }
+                Ok(ResolvedLink {
+                    original_url: original.to_string(),
+                    direct_url: None,
+                    kind: ResolvedLinkKind::HtmlPage {
+                        title: extract_html_title(&fb_html),
+                    },
+                    provider_id: "dropbox".to_string(),
+                    provider_name: "Dropbox".to_string(),
+                    file_name: "Dropbox Page".to_string(),
+                    size_bytes: None,
+                    is_folder: false,
+                    supports_resume: false,
+                    folder_items: None,
+                    sha256: None,
+                    md5: None,
+                    warning: Some("Dropbox requires opening the page in a browser.".into()),
+                    browser_reason: Some(CloudBrowserRequiredReason::ConfirmationRequired),
+                    browser_message: Some(DEFAULT_BROWSER_GUIDANCE.to_string()),
+                })
             }
             DropboxUrlKind::ZipFolder { .. } => {
                 let zip_url = build_dropbox_direct_url(original, &kind)
@@ -1512,9 +1849,37 @@ impl HttpResolverClient {
                         sha256: None,
                         md5: None,
                         warning: Some("Dropbox folder will be downloaded as a ZIP archive.".into()),
+                        browser_reason: None,
+                        browser_message: None,
                     });
                 }
-                Err(HttpError::NotFound(404))
+                let fb_html = self.fetch_html_snippet(&probe).await.unwrap_or_default();
+                let fb_lower = fb_html.to_ascii_lowercase();
+                if fb_lower.contains("link is not available")
+                    || fb_lower.contains("file has been deleted")
+                    || fb_lower.contains("link you followed has expired")
+                {
+                    return Err(HttpError::NotFound(404));
+                }
+                Ok(ResolvedLink {
+                    original_url: original.to_string(),
+                    direct_url: None,
+                    kind: ResolvedLinkKind::HtmlPage {
+                        title: extract_html_title(&fb_html),
+                    },
+                    provider_id: "dropbox".to_string(),
+                    provider_name: "Dropbox".to_string(),
+                    file_name: "Dropbox Page".to_string(),
+                    size_bytes: None,
+                    is_folder: false,
+                    supports_resume: false,
+                    folder_items: None,
+                    sha256: None,
+                    md5: None,
+                    warning: Some("Dropbox folder requires opening in a browser.".into()),
+                    browser_reason: Some(CloudBrowserRequiredReason::ConfirmationRequired),
+                    browser_message: Some(DEFAULT_BROWSER_GUIDANCE.to_string()),
+                })
             }
         }
     }
@@ -1543,6 +1908,8 @@ impl HttpResolverClient {
                 sha256: None,
                 md5: None,
                 warning: None,
+                browser_reason: None,
+                browser_message: None,
             });
         }
 
@@ -1579,6 +1946,8 @@ impl HttpResolverClient {
             sha256: None,
             md5: None,
             warning: Some("OneDrive returned a preview or folder web page.".into()),
+            browser_reason: Some(CloudBrowserRequiredReason::WebPage),
+            browser_message: Some(DEFAULT_BROWSER_GUIDANCE.to_string()),
         })
     }
 
@@ -1601,6 +1970,8 @@ impl HttpResolverClient {
                 sha256: None,
                 md5: None,
                 warning: Some("The URL points to an HTML web page rather than a direct file.".into()),
+                browser_reason: Some(CloudBrowserRequiredReason::HtmlInsteadOfFile),
+                browser_message: Some(DEFAULT_BROWSER_GUIDANCE.to_string()),
             });
         }
 
@@ -1618,6 +1989,8 @@ impl HttpResolverClient {
             sha256: None,
             md5: None,
             warning: None,
+            browser_reason: None,
+            browser_message: None,
         })
     }
 

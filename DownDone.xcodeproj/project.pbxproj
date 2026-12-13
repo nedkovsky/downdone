@@ -93,6 +93,7 @@
 		BC000000000000000000005F /* AddCloudAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB000000000000000000005F /* AddCloudAccountView.swift */; };
 		BC0000000000000000000060 /* CloudCredentialCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000060 /* CloudCredentialCoordinator.swift */; };
 		BC0000000000000000000061 /* CloudPublicResolvers.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000061 /* CloudPublicResolvers.swift */; };
+		BC00000000000000000611 /* CloudLinkErrorClassifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000611 /* CloudLinkErrorClassifier.swift */; };
 		BC0000000000000000000062 /* CloudPublicDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000062 /* CloudPublicDownloadEngine.swift */; };
 		BC0000000000000000000063 /* OneDriveDriveInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000063 /* OneDriveDriveInfo.swift */; };
 		BC0000000000000000000064 /* LinkClipboardExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000064 /* LinkClipboardExtractor.swift */; };
@@ -275,6 +276,7 @@
 		FB000000000000000000005F /* AddCloudAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddCloudAccountView.swift; sourceTree = "<group>"; };
 		FB0000000000000000000060 /* CloudCredentialCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudCredentialCoordinator.swift; sourceTree = "<group>"; };
 		FB0000000000000000000061 /* CloudPublicResolvers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPublicResolvers.swift; sourceTree = "<group>"; };
+		FB00000000000000000611 /* CloudLinkErrorClassifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudLinkErrorClassifier.swift; sourceTree = "<group>"; };
 		FB0000000000000000000062 /* CloudPublicDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPublicDownloadEngine.swift; sourceTree = "<group>"; };
 		FB0000000000000000000063 /* OneDriveDriveInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OneDriveDriveInfo.swift; sourceTree = "<group>"; };
 		FB0000000000000000000064 /* LinkClipboardExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkClipboardExtractor.swift; sourceTree = "<group>"; };
@@ -576,6 +578,7 @@
 				FB000000000000000000005D /* RcloneRemoteConfig.swift */,
 				FB0000000000000000000060 /* CloudCredentialCoordinator.swift */,
 				FB0000000000000000000061 /* CloudPublicResolvers.swift */,
+				FB00000000000000000611 /* CloudLinkErrorClassifier.swift */,
 				FB0000000000000000000062 /* CloudPublicDownloadEngine.swift */,
 				FB0000000000000000000063 /* OneDriveDriveInfo.swift */,
 				FB0000000000000000000064 /* LinkClipboardExtractor.swift */,
@@ -949,6 +952,7 @@
 				BC000000000000000000005F /* AddCloudAccountView.swift in Sources */,
 				BC0000000000000000000060 /* CloudCredentialCoordinator.swift in Sources */,
 				BC0000000000000000000061 /* CloudPublicResolvers.swift in Sources */,
+				BC00000000000000000611 /* CloudLinkErrorClassifier.swift in Sources */,
 				BC0000000000000000000062 /* CloudPublicDownloadEngine.swift in Sources */,
 				BC0000000000000000000063 /* OneDriveDriveInfo.swift in Sources */,
 				BC0000000000000000000064 /* LinkClipboardExtractor.swift in Sources */,

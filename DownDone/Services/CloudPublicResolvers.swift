@@ -297,13 +297,23 @@ struct GoogleDrivePublicResolver: LinkResolver {
             // проверку на робота и т.п.). Не подменяем сценарий молча:
             // отдаём страницу предпросмотра, чтобы пользователь мог пройти
             // подтверждение во встроенном браузере вручную.
-            return previewFallback(url: url, html: html, info: info)
+            return previewFallback(
+                url: url,
+                html: html,
+                info: info,
+                reason: .confirmationRequired
+            )
 
         case .quota:
             throw CloudPublicLinkError.quotaExceeded
         case .loginRequired:
             // Публичный доступ требует входа: браузер — единственный путь.
-            return previewFallback(url: url, html: html, info: info)
+            return previewFallback(
+                url: url,
+                html: html,
+                info: info,
+                reason: .authorizationRequired
+            )
         case .notFound:
             throw CloudPublicLinkError.removed
         case .unknown:
@@ -328,16 +338,28 @@ struct GoogleDrivePublicResolver: LinkResolver {
                     )
                 }
             }
-            return previewFallback(url: url, html: html, info: info)
+            return previewFallback(
+                url: url,
+                html: html,
+                info: info,
+                reason: .confirmationRequired
+            )
         }
     }
 
     /// Страница для ручного подтверждения во встроенном браузере:
     /// обычная web-страница без автоматического скачивания.
-    private func previewFallback(url: URL, html: String, info: HTTPResourceInfo) -> ResolvedLink {
+    private func previewFallback(
+        url: URL,
+        html: String,
+        info: HTTPResourceInfo,
+        reason: CloudBrowserRequiredReason = .confirmationRequired
+    ) -> ResolvedLink {
         var meta = info.metadata
         meta["cloudProvider"] = providerID.rawValue
         meta["manualConfirmation"] = "true"
+        meta["browserReason"] = reason.rawValue
+        meta["browserMessage"] = CloudLinkErrorClassifier.defaultBrowserGuidance
         _ = html
         return ResolvedLink(
             providerID: providerID,
@@ -348,7 +370,11 @@ struct GoogleDrivePublicResolver: LinkResolver {
             size: nil,
             metadata: meta,
             availableActions: [],
-            payload: ["kind": "webPage", "manualConfirmation": "true"]
+            payload: [
+                "kind": "webPage",
+                "manualConfirmation": "true",
+                "browserReason": reason.rawValue
+            ]
         )
     }
 
@@ -743,6 +769,19 @@ struct DropboxPublicResolver: LinkResolver {
                     metadata: fallbackInfo.metadata
                 )
             }
+            if fallbackInfo.kind == .webPage {
+                let fbHTML = try? await CloudPublicHTMLProbe(
+                    allowLoopbackForTesting: allowLoopbackForTesting
+                ).fetch(fallbackInfo.finalURL)
+                if let fbHTML, Self.isUnavailablePage(fbHTML) {
+                    throw CloudPublicLinkError.removed
+                }
+                return browserFallback(
+                    original: url,
+                    metadata: fallbackInfo.metadata,
+                    reason: .confirmationRequired
+                )
+            }
             throw CloudPublicLinkError.removed
 
         case .zipFolder(let path):
@@ -776,6 +815,19 @@ struct DropboxPublicResolver: LinkResolver {
                     payload: ["directURL": zipURL.absoluteString, "folderZip": "true"]
                 )
             }
+            if info.kind == .webPage {
+                let fbHTML = try? await CloudPublicHTMLProbe(
+                    allowLoopbackForTesting: allowLoopbackForTesting
+                ).fetch(info.finalURL)
+                if let fbHTML, Self.isUnavailablePage(fbHTML) {
+                    throw CloudPublicLinkError.removed
+                }
+                return browserFallback(
+                    original: url,
+                    metadata: info.metadata,
+                    reason: .confirmationRequired
+                )
+            }
             throw CloudPublicLinkError.removed
         }
     }
@@ -785,6 +837,28 @@ struct DropboxPublicResolver: LinkResolver {
         return lowered.contains("link is not available")
             || lowered.contains("file has been deleted")
             || lowered.contains("link you followed has expired")
+    }
+
+    private func browserFallback(
+        original: URL,
+        metadata: [String: String],
+        reason: CloudBrowserRequiredReason
+    ) -> ResolvedLink {
+        var meta = metadata
+        meta["cloudProvider"] = providerID.rawValue
+        meta["browserReason"] = reason.rawValue
+        meta["browserMessage"] = CloudLinkErrorClassifier.defaultBrowserGuidance
+        return ResolvedLink(
+            providerID: providerID,
+            originalURL: original,
+            normalizedURL: original,
+            resourceType: .webPage,
+            name: L10n.t("Dropbox Page"),
+            size: nil,
+            metadata: meta,
+            availableActions: [],
+            payload: ["kind": "webPage", "browserReason": reason.rawValue]
+        )
     }
 
     private func link(
@@ -906,6 +980,8 @@ struct OneDrivePublicResolver: LinkResolver {
         // Страница предпросмотра: предложить открыть во встроенном браузере.
         var meta = info.metadata
         meta["cloudProvider"] = providerID.rawValue
+        meta["browserReason"] = CloudBrowserRequiredReason.webPage.rawValue
+        meta["browserMessage"] = CloudLinkErrorClassifier.defaultBrowserGuidance
         return ResolvedLink(
             providerID: providerID,
             originalURL: url,
@@ -915,7 +991,7 @@ struct OneDrivePublicResolver: LinkResolver {
             size: nil,
             metadata: meta,
             availableActions: [],
-            payload: ["kind": "webPage"]
+            payload: ["kind": "webPage", "browserReason": CloudBrowserRequiredReason.webPage.rawValue]
         )
     }
 }

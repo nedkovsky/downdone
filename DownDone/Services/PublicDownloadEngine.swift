@@ -435,6 +435,8 @@ struct PublicDownloadEngine: Sendable {
             return PublicAPIError.redirectBlocked
         case .rangeNotSatisfiable:
             return PublicDownloadError.rangeNotSatisfiable
+        case .htmlResponse:
+            return Aria2EngineError.webPage
         case .invalidResponse:
             return PublicAPIError.invalidResponse
         case .network(let message):
@@ -702,11 +704,13 @@ enum HTTPRangeDownloadError: Error, Sendable {
     case redirectBlocked
     case writeFailed(String)
     case rangeNotSatisfiable
+    case htmlResponse(Int)
 }
 
 final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let url: URL
     private let partialURL: URL
+    private let expectedFileName: String
     private let expectedTotal: Int64?
     private let ifRangeValidator: String?
     private let isAllowedDownloadURL: @Sendable (URL) -> Bool
@@ -723,6 +727,9 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     private var explicitlyReportedZeroLength = false
     private var completedBy416 = false
     private var responseAccepted = false
+    private var isAttachmentResponse = false
+    private var checkedInitialBytes = false
+    private var initialOffsetForAttempt: Int64 = 0
     private var failure: Error?
     private var finished = false
     private var cancelled = false
@@ -738,6 +745,7 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     init(
         url: URL,
         partialURL: URL,
+        expectedFileName: String? = nil,
         expectedTotal: Int64?,
         ifRangeValidator: String? = nil,
         isAllowedDownloadURL: @escaping @Sendable (URL) -> Bool = PublicURLPolicy.isAllowedDownloadURL,
@@ -746,6 +754,14 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     ) throws {
         self.url = url
         self.partialURL = partialURL
+        if let expectedFileName, !expectedFileName.isEmpty {
+            self.expectedFileName = expectedFileName
+        } else {
+            let name = partialURL.lastPathComponent
+            self.expectedFileName = name.hasSuffix(".downdone.part")
+                ? String(name.dropLast(".downdone.part".count))
+                : name
+        }
         self.expectedTotal = expectedTotal
         self.ifRangeValidator = ifRangeValidator
         self.isAllowedDownloadURL = isAllowedDownloadURL
@@ -883,6 +899,20 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let lastModified = (rawLastModified?.isEmpty == false) ? rawLastModified : nil
         let contentLength = Self.parseContentLength(http.value(forHTTPHeaderField: "Content-Length"))
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")
+        let disposition = ContentDisposition.parse(http.value(forHTTPHeaderField: "Content-Disposition"))
+        isAttachmentResponse = disposition?.isAttachment == true
+        checkedInitialBytes = false
+        initialOffsetForAttempt = currentOffset
+
+        if (200...299).contains(http.statusCode),
+           CloudLinkErrorClassifier.isHTMLContentType(contentType),
+           !isAttachmentResponse,
+           !CloudLinkErrorClassifier.isHTMLExpectedFile(fileName: expectedFileName) {
+            failure = HTTPRangeDownloadError.htmlResponse(http.statusCode)
+            completionHandler(.cancel)
+            return
+        }
 
         switch http.statusCode {
         case 200:
@@ -961,6 +991,17 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !isCancelled, failure == nil, responseAccepted else { return }
+        if !checkedInitialBytes {
+            checkedInitialBytes = true
+            if initialOffsetForAttempt == 0,
+               !isAttachmentResponse,
+               !CloudLinkErrorClassifier.isHTMLExpectedFile(fileName: expectedFileName),
+               CloudLinkErrorClassifier.looksLikeHTMLPayload(data) {
+                failure = HTTPRangeDownloadError.htmlResponse(200)
+                dataTask.cancel()
+                return
+            }
+        }
         guard let fileHandle else {
             failure = HTTPRangeDownloadError.writeFailed(L10n.t("File is closed."))
             dataTask.cancel()

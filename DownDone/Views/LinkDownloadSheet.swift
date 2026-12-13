@@ -186,14 +186,41 @@ struct LinkDownloadSheet: View {
                 }
             }
         case .failed(let message):
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 8) {
+                    if let pageURL = viewModel.resolutionDisposition?.browserPageURL {
+                        Button {
+                            openBrowserURL(pageURL)
+                        } label: {
+                            Label(L10n.t("Open in Browser"), systemImage: "safari")
+                        }
+                        .controlSize(.small)
+                    }
+                    if !viewModel.linkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            copyEnteredLink()
+                        } label: {
+                            Label(L10n.t("Copy Link"), systemImage: "doc.on.doc")
+                        }
+                        .controlSize(.small)
+                    }
+                    if case .networkUnavailable = viewModel.resolutionDisposition {
+                        Button(L10n.t("Try Again")) {
+                            viewModel.startResolve()
+                        }
+                        .controlSize(.small)
+                    }
+                }
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -245,16 +272,26 @@ struct LinkDownloadSheet: View {
                     Text(link.metadata["domain"] ?? webPage.normalizedURL.host ?? "")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(L10n.t("This is a web page or a file requiring confirmation. Open it in the built-in browser and click the download button on the site."))
+                    Text(link.metadata["browserMessage"] ?? CloudLinkErrorClassifier.defaultBrowserGuidance)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button {
-                        openBrowser(webPage)
-                    } label: {
-                        Label(L10n.t("Open Page"), systemImage: "safari")
+                    HStack(spacing: 8) {
+                        Button {
+                            openBrowser(webPage)
+                        } label: {
+                            Label(L10n.t("Open in Browser"), systemImage: "safari")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button {
+                            copyEnteredLink()
+                        } label: {
+                            Label(L10n.t("Copy Link"), systemImage: "doc.on.doc")
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1010,20 +1047,54 @@ struct LinkDownloadSheet: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: {
+        if let fileProvider = providers.first(where: {
             $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-        }) else {
-            return false
-        }
-        provider.loadObject(ofClass: URL.self) { url, _ in
-            guard let url, url.isFileURL, url.pathExtension.lowercased() == "torrent" else {
-                return
+        }) {
+            fileProvider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url, url.isFileURL else { return }
+                if url.pathExtension.lowercased() == "torrent" {
+                    Task { @MainActor in
+                        viewModel.loadTorrentFile(url)
+                    }
+                }
             }
-            Task { @MainActor in
-                viewModel.loadTorrentFile(url)
-            }
+            return true
         }
-        return true
+        if let urlProvider = providers.first(where: {
+            $0.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+        }) {
+            urlProvider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url else { return }
+                Task { @MainActor in
+                    viewModel.linkText = url.absoluteString
+                    viewModel.startResolve()
+                }
+            }
+            return true
+        }
+        if let textProvider = providers.first(where: {
+            $0.hasItemConformingToTypeIdentifier(UTType.text.identifier)
+        }) {
+            textProvider.loadObject(ofClass: String.self) { text, _ in
+                guard let text else { return }
+                Task { @MainActor in
+                    let trimmed = LinkClipboardExtractor.urlFromText(text)?.absoluteString
+                        ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    viewModel.linkText = trimmed
+                    viewModel.startResolve()
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    private func copyEnteredLink() {
+        let trimmed = viewModel.linkText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(trimmed, forType: .string)
     }
 
     private var mediaDescription: String {
@@ -1034,12 +1105,17 @@ struct LinkDownloadSheet: View {
     }
 
     private func openBrowser(_ link: ResolvedLink) {
+        openBrowserURL(link.normalizedURL)
+    }
+
+    private func openBrowserURL(_ targetURL: URL) {
+        guard CloudLinkErrorClassifier.sanitizePageURL(targetURL) != nil else { return }
         showingBrowser = true
         Task {
             await appModel.browserManager.open(
-                url: link.normalizedURL,
-                sourcePage: link.normalizedURL,
-                allowInsecureHTTP: link.normalizedURL.scheme?.lowercased() == "http"
+                url: targetURL,
+                sourcePage: targetURL,
+                allowInsecureHTTP: targetURL.scheme?.lowercased() == "http"
             )
         }
     }

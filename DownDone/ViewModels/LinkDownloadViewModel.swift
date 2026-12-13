@@ -31,6 +31,7 @@ final class LinkDownloadViewModel: ObservableObject {
     @Published private(set) var yandexFolder: YandexFolderInfo?
     @Published private(set) var errorMessage: String?
     @Published private(set) var webPageLink: ResolvedLink?
+    @Published private(set) var resolutionDisposition: CloudLinkResolutionDisposition?
     @Published var destinationDirectory: URL = LinkDownloadViewModel.defaultDestination
 
     // MARK: BitTorrent (этап 10)
@@ -154,6 +155,7 @@ final class LinkDownloadViewModel: ObservableObject {
         resolvedLink = nil
         yandexFolder = nil
         webPageLink = nil
+        resolutionDisposition = nil
         errorMessage = nil
         clearMediaState()
         clearTorrentState()
@@ -171,6 +173,7 @@ final class LinkDownloadViewModel: ObservableObject {
         resolvedLink = nil
         yandexFolder = nil
         webPageLink = nil
+        resolutionDisposition = nil
         errorMessage = nil
         clearMediaState()
         clearTorrentState()
@@ -258,9 +261,25 @@ final class LinkDownloadViewModel: ObservableObject {
             return
         }
 
-        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        let hasExplicitScheme: Bool = {
+            guard let colon = trimmed.firstIndex(of: ":") else { return false }
+            let scheme = String(trimmed[..<colon])
+            return !scheme.isEmpty && scheme.allSatisfy { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == "." }
+        }()
+        let candidate = (trimmed.contains("://") || hasExplicitScheme) ? trimmed : "https://\(trimmed)"
         guard let url = URL(string: candidate) else {
-            fail(L10n.t("The link is empty or has an invalid format."))
+            fail(L10n.t("The link is empty or has an invalid format."), disposition: .policyBlocked(message: L10n.t("The link is empty or has an invalid format.")))
+            return
+        }
+
+        do {
+            _ = try HTTPURLPolicy.normalizedURL(
+                from: url.absoluteString,
+                allowLoopbackForTesting: HTTPURLPolicy.debugAllowsLoopbackForTesting
+            )
+        } catch {
+            let disposition = CloudLinkErrorClassifier.classify(error: error, url: url)
+            fail(disposition.userMessage, disposition: disposition)
             return
         }
 
@@ -271,6 +290,7 @@ final class LinkDownloadViewModel: ObservableObject {
         resolvedLink = nil
         yandexFolder = nil
         webPageLink = nil
+        resolutionDisposition = nil
         clearMediaState()
         clearTorrentState()
 
@@ -289,7 +309,34 @@ final class LinkDownloadViewModel: ObservableObject {
             guard let resolved else {
                 guard activeRequestID == requestID else { return }
                 trace.record("resolver.registry", since: resolveStart)
-                fail(L10n.t("Unsupported link. Supported links include public cloud storage links, direct HTTP/HTTPS links, and video/audio from popular platforms."))
+                let fallbackURL = CloudLinkErrorClassifier.sanitizePageURL(url)
+                if let fallbackURL {
+                    let webLink = ResolvedLink(
+                        providerID: .http,
+                        originalURL: fallbackURL,
+                        normalizedURL: fallbackURL,
+                        resourceType: .webPage,
+                        name: fallbackURL.host ?? fallbackURL.absoluteString,
+                        size: nil,
+                        metadata: [
+                            "domain": fallbackURL.host ?? "",
+                            "browserReason": CloudBrowserRequiredReason.unsupportedShareForm.rawValue,
+                            "browserMessage": CloudLinkErrorClassifier.defaultBrowserGuidance
+                        ],
+                        availableActions: [],
+                        payload: ["kind": "webPage", "browserReason": CloudBrowserRequiredReason.unsupportedShareForm.rawValue]
+                    )
+                    webPageLink = webLink
+                    resolvedLink = webLink
+                    resolutionDisposition = CloudLinkErrorClassifier.classify(resolved: webLink)
+                    phase = .resolved
+                    trace.record("card.ready")
+                } else {
+                    fail(
+                        L10n.t("Unsupported link. Supported links include public cloud storage links, direct HTTP/HTTPS links, and video/audio from popular platforms."),
+                        disposition: .policyBlocked(message: L10n.t("This link is blocked by the URL security policy."))
+                    )
+                }
                 return
             }
             trace.record("resolver.registry", since: resolveStart)
@@ -299,45 +346,82 @@ final class LinkDownloadViewModel: ObservableObject {
                 resolvedLink = resolved
                 mediaCollection = collection
                 selectedMediaIDs = Set(collection.items.map(\.id))
+                resolutionDisposition = .directFile
                 phase = .resolved
                 trace.record("card.ready")
                 return
             }
             if let metadata = resolved.mediaMetadata {
+                resolutionDisposition = .directFile
                 try await applyMedia(metadata, resolved: resolved, requestID: requestID, trace: trace)
                 return
             }
 
             if resolved.providerID == .yandexDisk {
                 try await resolveYandex(resolved, requestID: requestID)
-                if activeRequestID == requestID { trace.record("card.ready") }
+                if activeRequestID == requestID {
+                    resolutionDisposition = .directFile
+                    trace.record("card.ready")
+                }
                 return
             }
 
             if resolved.resourceType == .webPage {
+                let disposition = CloudLinkErrorClassifier.classify(resolved: resolved)
+                if case .policyBlocked(let message) = disposition {
+                    fail(message, disposition: disposition)
+                    return
+                }
                 webPageLink = resolved
                 self.resolvedLink = resolved
+                self.resolutionDisposition = disposition
                 phase = .resolved
                 trace.record("card.ready")
                 return
             }
 
             guard resolved.resourceType == .file else {
-                fail(L10n.t("This resource type is not supported for downloading yet."))
+                let fallbackMessage = L10n.t("This resource type is not supported for downloading yet.")
+                fail(fallbackMessage)
                 return
             }
 
             self.resolvedLink = resolved
+            self.resolutionDisposition = .directFile
             phase = .resolved
             trace.record("card.ready")
         } catch is CancellationError {
             // Запрос заменён новым: ничего не показываем.
-        } catch let error as PublicAPIError where error == .unsupportedLink {
-            guard activeRequestID == requestID else { return }
-            fail(L10n.t("Unsupported link."))
         } catch {
             guard activeRequestID == requestID else { return }
-            fail(error.localizedDescription)
+            let disposition = CloudLinkErrorClassifier.classify(error: error, url: url)
+            if case .browserRequired(let reason, let pageURL, let message) = disposition {
+                let webLink = ResolvedLink(
+                    providerID: registry.resolver(for: url)?.providerID ?? .http,
+                    originalURL: pageURL,
+                    normalizedURL: pageURL,
+                    resourceType: .webPage,
+                    name: pageURL.host ?? L10n.t("Cloud Page"),
+                    size: nil,
+                    metadata: [
+                        "domain": pageURL.host ?? "",
+                        "browserReason": reason.rawValue,
+                        "browserMessage": message
+                    ],
+                    availableActions: [],
+                    payload: [
+                        "kind": "webPage",
+                        "browserReason": reason.rawValue
+                    ]
+                )
+                webPageLink = webLink
+                resolvedLink = webLink
+                resolutionDisposition = disposition
+                phase = .resolved
+                trace.record("card.ready")
+            } else {
+                fail(disposition.userMessage, disposition: disposition)
+            }
         }
     }
 
@@ -401,9 +485,10 @@ final class LinkDownloadViewModel: ObservableObject {
         loadThumbnail(from: metadata.thumbnailURL, trace: trace)
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, disposition: CloudLinkResolutionDisposition? = nil) {
         phase = .failed(message)
         errorMessage = message
+        resolutionDisposition = disposition
         resolvedLink = nil
         yandexFolder = nil
         webPageLink = nil
@@ -446,6 +531,7 @@ final class LinkDownloadViewModel: ObservableObject {
         resolvedLink = nil
         yandexFolder = nil
         webPageLink = nil
+        resolutionDisposition = nil
         errorMessage = nil
         clearMediaState()
         clearTorrentState()

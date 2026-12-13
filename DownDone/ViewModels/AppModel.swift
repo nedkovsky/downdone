@@ -189,6 +189,21 @@ final class AppModel: ObservableObject {
                     return URL(fileURLWithPath: path)
                 }
                 if files.count == items.count { openShare(with: files) }
+            } else if url.scheme == "downdone", url.host == "open",
+                      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                      let targetRaw = items.first(where: { $0.name == "url" })?.value,
+                      let targetURL = LinkClipboardExtractor.urlFromText(targetRaw)
+                          ?? URL(string: targetRaw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      HTTPURLPolicy.isPotentiallyAllowed(targetURL) {
+                linkSheetSeedFileURL = nil
+                linkSheetSeedText = targetURL.absoluteString
+                linkSheetRevision = UUID()
+                presentLinkSheet()
+            } else if url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" {
+                linkSheetSeedFileURL = nil
+                linkSheetSeedText = url.absoluteString
+                linkSheetRevision = UUID()
+                presentLinkSheet()
             } else if url.isFileURL, url.pathExtension.lowercased() == "torrent" {
                 openTorrentFile(url)
             }

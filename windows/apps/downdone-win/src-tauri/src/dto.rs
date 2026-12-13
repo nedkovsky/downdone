@@ -1,4 +1,5 @@
 use downdone_core::{
+    http::{CloudBrowserRequiredReason, CloudLinkDisposition},
     media::{MediaExportOptions, MediaMetadata},
     models::download_job::TorrentPrivacyModes,
     p2p::P2pManifest,
@@ -178,6 +179,12 @@ pub enum ResolvedAnyLinkDto {
         original_url: String,
         title: Option<String>,
         warning: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        browser_reason: Option<CloudBrowserRequiredReason>,
+    },
+    LinkIssue {
+        original_url: String,
+        disposition: CloudLinkDisposition,
     },
     Media {
         metadata: MediaMetadata,

@@ -97,6 +97,9 @@ struct HTTPResolver: LinkResolver {
             )
 
         case .webPage:
+            var webMetadata = metadata
+            webMetadata["browserReason"] = CloudBrowserRequiredReason.htmlInsteadOfFile.rawValue
+            webMetadata["browserMessage"] = CloudLinkErrorClassifier.defaultBrowserGuidance
             return ResolvedLink(
                 providerID: providerID,
                 originalURL: url,
@@ -104,9 +107,12 @@ struct HTTPResolver: LinkResolver {
                 resourceType: .webPage,
                 name: info.name,
                 size: nil,
-                metadata: metadata,
+                metadata: webMetadata,
                 availableActions: [],
-                payload: ["kind": "webPage"]
+                payload: [
+                    "kind": "webPage",
+                    "browserReason": CloudBrowserRequiredReason.htmlInsteadOfFile.rawValue
+                ]
             )
         }
     }
@@ -221,8 +227,8 @@ struct HTTPResolver: LinkResolver {
 
         let contentType = normalizedContentType(response.header("content-type"))
         let disposition = ContentDisposition.parse(response.header("content-disposition"))
-        let isHTML = contentType == "text/html" || contentType == "application/xhtml+xml"
         let isAttachment = disposition?.isAttachment == true
+        let isHTML = CloudLinkErrorClassifier.isHTMLContentType(contentType)
 
         let size: Int64?
         if usedRange || response.statusCode == 206 {

@@ -996,7 +996,10 @@ export function LinkDownloadModal({
                 </span>
               </div>
               <h3>{resolved.title || t('htmlPageDetected')}</h3>
-              <p className="modal-copy">{t('htmlPageDetectedDesc')}</p>
+              <p className="modal-copy">
+                {resolved.warning ||
+                  'To get this file, open the cloud page and click its download button.'}
+              </p>
               <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
                 {t('browserDownloadHint')}
               </p>
@@ -1006,17 +1009,17 @@ export function LinkDownloadModal({
 
             <div className="modal-actions" style={{ marginTop: 4 }}>
               <button type="button" onClick={onClose}>
-                {t('close')}
+                {t('cancel')}
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  void api.openUrl(resolved.originalUrl);
-                  onClose();
+                  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    void navigator.clipboard.writeText(urlInput.trim() || resolved.originalUrl);
+                  }
                 }}
               >
-                <ExternalLink size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-                {t('openSystemBrowser')}
+                {t('copyLink')}
               </button>
               <button
                 type="button"
@@ -1026,6 +1029,62 @@ export function LinkDownloadModal({
                 <Globe size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
                 {t('openBuiltInBrowser')}
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Typed Link Issue */}
+        {resolved && resolved.kind === 'linkIssue' && (
+          <div className="preview-card">
+            <div className="banner-warn">
+              <span>
+                {resolved.disposition.kind === 'accessDeniedOrRemoved'
+                  ? resolved.disposition.reason
+                  : resolved.disposition.kind === 'networkUnavailable' ||
+                      resolved.disposition.kind === 'policyBlocked'
+                    ? resolved.disposition.message
+                    : ''}
+              </span>
+            </div>
+            <div className="modal-actions" style={{ marginTop: 8 }}>
+              <button type="button" onClick={onClose}>
+                {t('close')}
+              </button>
+              {urlInput.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                      void navigator.clipboard.writeText(urlInput.trim());
+                    }
+                  }}
+                >
+                  {t('copyLink')}
+                </button>
+              )}
+              {resolved.disposition.kind === 'networkUnavailable' && (
+                <button type="button" className="primary" onClick={() => void resolveLink(urlInput)}>
+                  {t('retry')}
+                </button>
+              )}
+              {resolved.disposition.kind === 'accessDeniedOrRemoved' &&
+                resolved.disposition.pageUrl && (
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => {
+                      if (
+                        resolved.disposition.kind === 'accessDeniedOrRemoved' &&
+                        resolved.disposition.pageUrl
+                      ) {
+                        void handleOpenBuiltInBrowser(resolved.disposition.pageUrl);
+                      }
+                    }}
+                  >
+                    <Globe size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                    {t('openBuiltInBrowser')}
+                  </button>
+                )}
             </div>
           </div>
         )}

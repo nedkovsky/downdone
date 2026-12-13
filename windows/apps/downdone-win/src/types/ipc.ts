@@ -418,6 +418,32 @@ export interface P2pManifest {
   files: P2pManifestFile[];
 }
 
+export type CloudBrowserRequiredReason =
+  | 'webPage'
+  | 'htmlInsteadOfFile'
+  | 'confirmationRequired'
+  | 'authorizationRequired'
+  | 'unsupportedFolder'
+  | 'unsupportedShareForm';
+
+export type CloudLinkDisposition =
+  | { kind: 'directFile' }
+  | {
+      kind: 'browserRequired';
+      reason: CloudBrowserRequiredReason;
+      pageUrl: string;
+      message: string;
+    }
+  | { kind: 'temporaryUrlRefreshNeeded'; reason: string }
+  | {
+      kind: 'accessDeniedOrRemoved';
+      reason: string;
+      pageUrl?: string | null;
+      canReplaceLink: boolean;
+    }
+  | { kind: 'networkUnavailable'; message: string }
+  | { kind: 'policyBlocked'; message: string };
+
 export type ResolvedAnyLinkDto =
   | {
       kind: 'directHttp';
@@ -447,6 +473,12 @@ export type ResolvedAnyLinkDto =
       originalUrl: string;
       title: string | null;
       warning: string | null;
+      browserReason?: CloudBrowserRequiredReason | null;
+    }
+  | {
+      kind: 'linkIssue';
+      originalUrl: string;
+      disposition: CloudLinkDisposition;
     }
   | {
       kind: 'media';

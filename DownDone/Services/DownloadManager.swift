@@ -1816,7 +1816,7 @@ final class DownloadManager: ObservableObject {
             switch cloudError {
             case .resolveFailed(let details):
                 return indicatesTransientNetworkFailure(details)
-            case .invalidSourceURL, .directUnavailable:
+            case .invalidSourceURL, .directUnavailable, .browserRequired:
                 return false
             }
         }
