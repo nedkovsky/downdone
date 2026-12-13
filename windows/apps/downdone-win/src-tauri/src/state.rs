@@ -5,7 +5,10 @@ use crate::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use downdone_core::{
-    archive::{ArchiveIndexCache, ArchiveSessionManager},
+    archive::{
+        ArchiveExtractionDownloadEngine, ArchiveExtractionPlanStore, ArchiveIndexCache,
+        ArchiveSessionManager,
+    },
     cloud::{
         account_manager::{account_from_record, classify_preflight_failure, Account, AccountManager, RemoteConnection},
         coordinator::{
@@ -744,6 +747,7 @@ pub struct AppState {
     pub preview_cache: Arc<PreviewCache>,
     pub preview_service: Arc<PreviewService>,
     pub archive_index_cache: Arc<ArchiveIndexCache>,
+    pub archive_plan_store: ArchiveExtractionPlanStore,
     pub archive_sessions: Arc<ArchiveSessionManager>,
     pub p2p_sends: Mutex<HashMap<String, Vec<PathBuf>>>,
     pub p2p_receives: Mutex<HashMap<String, ActiveP2pReceive>>,
@@ -944,6 +948,30 @@ impl AppState {
             active_engines: tokio::sync::Mutex::new(HashMap::new()),
         };
 
+        let preview_cache = Arc::new(PreviewCache::with_default_limit(dir.join("PreviewCache")));
+        let archive_index_cache = Arc::new(ArchiveIndexCache::with_default_limit(dir.join("ArchiveIndexCache")));
+        let archive_plan_store = ArchiveExtractionPlanStore::new(&dir);
+        let preview_context = Arc::new(TauriCloudPreviewContext {
+            dependencies: dependencies.clone(),
+            runner: runner.clone(),
+            session: session.clone(),
+            coordinator: coordinator.clone(),
+            accounts: accounts.clone(),
+            secrets: secrets.clone(),
+            system_remotes: system_remotes.clone(),
+        });
+        let preview_reader = Arc::new(RemoteFileReader::new(Some(preview_context)));
+        let preview_service = Arc::new(PreviewService::new(preview_reader.clone(), preview_cache.clone()));
+        let archive_sessions = Arc::new(ArchiveSessionManager::new(
+            preview_reader.clone(),
+            archive_index_cache.clone(),
+        ));
+        let archive_extract_engine = ArchiveExtractionDownloadEngine::new(
+            preview_reader,
+            archive_plan_store.clone(),
+            archive_index_cache.clone(),
+        );
+
         let mut engines: HashMap<DownloadEngineKind, Arc<dyn DownloadEngine>> = HashMap::new();
         engines.insert(DownloadEngineKind::Rclone, Arc::new(rclone_engine));
         engines.insert(
@@ -958,6 +986,10 @@ impl AppState {
         );
         engines.insert(DownloadEngineKind::Ytdlp, Arc::new(ytdlp_engine));
         engines.insert(DownloadEngineKind::Torrent, Arc::new(torrent_engine));
+        engines.insert(
+            DownloadEngineKind::ArchiveExtract,
+            Arc::new(archive_extract_engine),
+        );
 
         let config = {
             let s = settings.read().unwrap_or_else(|e| e.into_inner());
@@ -989,23 +1021,6 @@ impl AppState {
             temp_dir.join("mobile-transfer"),
         );
         let ftp_receiver = downdone_core::lan::ftp::FtpReceiver::new(secrets.clone());
-        let preview_cache = Arc::new(PreviewCache::with_default_limit(dir.join("PreviewCache")));
-        let archive_index_cache = Arc::new(ArchiveIndexCache::with_default_limit(dir.join("ArchiveIndexCache")));
-        let preview_context = Arc::new(TauriCloudPreviewContext {
-            dependencies: dependencies.clone(),
-            runner: runner.clone(),
-            session: session.clone(),
-            coordinator: coordinator.clone(),
-            accounts: accounts.clone(),
-            secrets: secrets.clone(),
-            system_remotes: system_remotes.clone(),
-        });
-        let preview_reader = Arc::new(RemoteFileReader::new(Some(preview_context)));
-        let preview_service = Arc::new(PreviewService::new(preview_reader.clone(), preview_cache.clone()));
-        let archive_sessions = Arc::new(ArchiveSessionManager::new(
-            preview_reader,
-            archive_index_cache.clone(),
-        ));
         let state = Self {
             paths,
             app_support_dir: dir,
@@ -1032,6 +1047,7 @@ impl AppState {
             preview_cache,
             preview_service,
             archive_index_cache,
+            archive_plan_store,
             archive_sessions,
             p2p_sends: Mutex::new(HashMap::new()),
             p2p_receives: Mutex::new(HashMap::new()),

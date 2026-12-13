@@ -45,6 +45,11 @@ struct PersistedDownloadJob: Codable, Sendable {
     /// Торрент-параметры (без tracker passkeys и RPC-секретов).
     /// nil для всех остальных типов заданий.
     let torrent: TorrentJobInfo?
+    let archiveExtractedFiles: Int?
+    let archiveTotalFiles: Int?
+    let archiveUncompressedWritten: Int64?
+    let archiveUncompressedTotal: Int64?
+    let archiveEntryPaths: [String]?
     /// Версия записи. Старые файлы без поля считаются версией 1.
     let schemaVersion: Int
 
@@ -56,6 +61,7 @@ struct PersistedDownloadJob: Codable, Sendable {
         case sourcePath, name, isDirectory, localPath, externalDestination
         case expectedSize, allowOverwrite, metadata, status, addedAt, startedAt, completedAt
         case bytesDownloaded, totalBytes, errorMessage, torrent, schemaVersion
+        case archiveExtractedFiles, archiveTotalFiles, archiveUncompressedWritten, archiveUncompressedTotal, archiveEntryPaths
     }
 
     init(job: DownloadJob) {
@@ -84,6 +90,11 @@ struct PersistedDownloadJob: Codable, Sendable {
         self.totalBytes = job.totalBytes
         self.errorMessage = job.errorMessage
         self.torrent = job.torrent
+        self.archiveExtractedFiles = job.archiveExtractedFiles
+        self.archiveTotalFiles = job.archiveTotalFiles
+        self.archiveUncompressedWritten = job.archiveUncompressedWritten
+        self.archiveUncompressedTotal = job.archiveUncompressedTotal
+        self.archiveEntryPaths = job.archiveEntryPaths
         self.schemaVersion = Self.currentSchemaVersion
     }
 
@@ -122,6 +133,11 @@ struct PersistedDownloadJob: Codable, Sendable {
         totalBytes = try container.decodeIfPresent(Int64.self, forKey: .totalBytes)
         errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
         torrent = try container.decodeIfPresent(TorrentJobInfo.self, forKey: .torrent)
+        archiveExtractedFiles = try container.decodeIfPresent(Int.self, forKey: .archiveExtractedFiles)
+        archiveTotalFiles = try container.decodeIfPresent(Int.self, forKey: .archiveTotalFiles)
+        archiveUncompressedWritten = try container.decodeIfPresent(Int64.self, forKey: .archiveUncompressedWritten)
+        archiveUncompressedTotal = try container.decodeIfPresent(Int64.self, forKey: .archiveUncompressedTotal)
+        archiveEntryPaths = try container.decodeIfPresent([String].self, forKey: .archiveEntryPaths)
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
     }
 }
@@ -151,7 +167,10 @@ extension DownloadJob {
             torrent: persisted.torrent,
             direction: persisted.direction,
             destinationRemotePath: persisted.destinationRemotePath,
-            externalDestination: persisted.externalDestination
+            externalDestination: persisted.externalDestination,
+            archiveTotalFiles: persisted.archiveTotalFiles,
+            archiveUncompressedTotal: persisted.archiveUncompressedTotal,
+            archiveEntryPaths: persisted.archiveEntryPaths
         )
 
         self.status = persisted.status.isUnfinishedAtLaunch ? .interrupted : persisted.status
@@ -159,6 +178,8 @@ extension DownloadJob {
         self.completedAt = persisted.completedAt
         self.bytesDownloaded = persisted.bytesDownloaded
         self.totalBytes = persisted.totalBytes
+        self.archiveExtractedFiles = persisted.archiveExtractedFiles
+        self.archiveUncompressedWritten = persisted.archiveUncompressedWritten
         self.errorMessage = persisted.errorMessage
         self.speed = nil
         self.eta = nil

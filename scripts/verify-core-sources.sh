@@ -18,6 +18,7 @@ MODELS=(
     DownDone/Models/P2PShareModels.swift
     DownDone/Models/PreviewModels.swift
     DownDone/Models/ArchiveModels.swift
+    DownDone/Models/ArchiveExtractionPlan.swift
 )
 
 SERVICES_CORE=(
@@ -123,6 +124,7 @@ SERVICES_CORE=(
     DownDone/Services/ArchiveIndexCache.swift
     DownDone/Services/ArchivePathPolicy.swift
     DownDone/Services/ArchiveExtractionEngine.swift
+    DownDone/Services/ArchiveExtractionDownloadEngine.swift
     DownDone/Utilities/SecureFiles.swift
     DownDone/Utilities/Formatters.swift
     DownDone/Utilities/Localization.swift

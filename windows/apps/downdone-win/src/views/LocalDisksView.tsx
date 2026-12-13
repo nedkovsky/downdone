@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Archive, ChevronRight, Eye, File, Folder, HardDrive, RefreshCw } from 'lucide-react';
+import { ask } from '@tauri-apps/plugin-dialog';
 import { api } from '../api/tauri';
 import { ArchiveBrowserView } from '../components/ArchiveBrowserView';
 import { CloudPreviewModal, type PreviewModalItem } from '../components/CloudPreviewModal';
@@ -149,7 +150,44 @@ export function LocalDisksView({ language }: { language: Language }) {
           onDownloadEntireArchive={() => {
             void api.openLocalItem(location.disk.id, [...location.parts, openedArchive.name]);
           }}
-          onExtractSelection={(_sessionId, _ids) => {}}
+          onExtractSelection={(sessionId, ids) => {
+            const archiveEntry = openedArchive;
+            const sep = location.disk.mount.includes('\\') ? '\\' : '/';
+            const baseMount = location.disk.mount.replace(/[\\/]+$/, '');
+            const parentPath = location.parts.length
+              ? `${baseMount}${sep}${location.parts.join(sep)}`
+              : location.disk.mount;
+            const archivePath = `${parentPath.replace(/[\\/]+$/, '')}${sep}${archiveEntry.name}`;
+            void (async () => {
+              try {
+                const destination = await api.pickDownloadFolder(null);
+                if (!destination) return;
+                const conflicts = await api.archiveCheckConflicts(sessionId, ids, destination);
+                let allowOverwrite = false;
+                if (conflicts > 0) {
+                  allowOverwrite = await ask(
+                    ru
+                      ? `${conflicts} файлов уже существует в ${destination}. Заменить?`
+                      : `${conflicts} files already exist in ${destination}. Replace them?`,
+                    { kind: 'warning' },
+                  );
+                }
+                await api.archiveExtract({
+                  sessionId,
+                  selectedIds: ids,
+                  destinationDir: destination,
+                  allowOverwrite,
+                  accountId: 'local',
+                  remoteName: '',
+                  providerId: 'local',
+                  archivePath,
+                  archiveParentPath: parentPath,
+                });
+              } catch (e) {
+                setError(errorMessage(e));
+              }
+            })();
+          }}
         />
       </section>
     );

@@ -8,6 +8,7 @@ import type {
   AppSettings,
   ArchiveCacheStatsDto,
   ArchiveEntryDto,
+  ArchiveExtractRequest,
   ArchiveOpenDto,
   ArchiveSelectionSummaryDto,
   ArchiveTargetDto,
@@ -273,4 +274,8 @@ export const api = {
   archiveClose: (sessionId: string) => invoke<void>('archive_close', { sessionId }),
   archiveCacheStats: () => invoke<ArchiveCacheStatsDto>('archive_cache_stats'),
   archiveCacheClear: () => invoke<number>('archive_cache_clear'),
+  archiveCheckConflicts: (sessionId: string, selectedIds: string[], destinationDir: string) =>
+    invoke<number>('archive_check_conflicts', { sessionId, selectedIds, destinationDir }),
+  archiveExtract: (request: ArchiveExtractRequest) =>
+    invoke<string[]>('archive_extract', { request }),
 };

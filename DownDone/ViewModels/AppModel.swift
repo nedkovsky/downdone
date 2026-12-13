@@ -306,6 +306,12 @@ final class AppModel: ObservableObject {
             webKitEngine: WebKitDownloadEngine(coordinator: browserManager),
             ytdlpEngine: YTDLPDownloadEngine(),
             p2pEngine: P2PDownloadEngine(),
+            archiveExtractEngine: ArchiveExtractionDownloadEngine(
+                reader: RemoteFileReader(accountProvider: accountManager),
+                planStore: .shared,
+                indexCache: .shared,
+                mountedDisks: LocalStorage.mountedDisks
+            ),
             leaseAwareServiceProvider: { accountID, failedVersion in
                 let resolved = try await accountManager.serviceWithLeaseAsync(
                     forAccountID: accountID,

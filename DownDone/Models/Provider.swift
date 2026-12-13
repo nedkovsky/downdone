@@ -33,6 +33,7 @@ struct ProviderID: RawRepresentable, Hashable, Codable, Sendable, CustomStringCo
     static let browser = ProviderID("browser")
     static let torrent = ProviderID("torrent")
     static let p2pShare = ProviderID("p2p-share")
+    static let local = ProviderID("local")
 }
 
 enum ProviderKind: String, Codable, Sendable {

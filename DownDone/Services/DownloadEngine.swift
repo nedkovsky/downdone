@@ -24,6 +24,12 @@ struct DownloadEngineProgress: Sendable, Equatable {
     let deliveredIsDirectory: Bool?
     /// Живой маршрут P2P-соединения (LAN vs Direct P2P).
     let p2pRoute: P2PTransportRoute?
+    /// Selective archive extraction dual progress metrics.
+    let archiveExtractedFiles: Int?
+    let archiveTotalFiles: Int?
+    let archiveUncompressedWritten: Int64?
+    let archiveUncompressedTotal: Int64?
+    let archiveCurrentEntry: String?
 
     init(
         bytes: Int64,
@@ -41,7 +47,12 @@ struct DownloadEngineProgress: Sendable, Equatable {
         deliveredName: String? = nil,
         deliveredDestinationURL: URL? = nil,
         deliveredIsDirectory: Bool? = nil,
-        p2pRoute: P2PTransportRoute? = nil
+        p2pRoute: P2PTransportRoute? = nil,
+        archiveExtractedFiles: Int? = nil,
+        archiveTotalFiles: Int? = nil,
+        archiveUncompressedWritten: Int64? = nil,
+        archiveUncompressedTotal: Int64? = nil,
+        archiveCurrentEntry: String? = nil
     ) {
         self.bytes = bytes
         self.totalBytes = totalBytes
@@ -59,6 +70,11 @@ struct DownloadEngineProgress: Sendable, Equatable {
         self.deliveredDestinationURL = deliveredDestinationURL
         self.deliveredIsDirectory = deliveredIsDirectory
         self.p2pRoute = p2pRoute
+        self.archiveExtractedFiles = archiveExtractedFiles
+        self.archiveTotalFiles = archiveTotalFiles
+        self.archiveUncompressedWritten = archiveUncompressedWritten
+        self.archiveUncompressedTotal = archiveUncompressedTotal
+        self.archiveCurrentEntry = archiveCurrentEntry
     }
 }
 

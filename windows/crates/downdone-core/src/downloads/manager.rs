@@ -124,6 +124,7 @@ fn clear_live(j: &mut DownloadJob) {
     j.seed_ratio = None;
     j.torrent_privacy = None;
     j.p2p_route = None;
+    j.archive_current_entry = None;
 }
 fn prepare_job_for_requeue(j: &mut DownloadJob) {
     j.persisted.status = Status::Queued;
@@ -147,6 +148,11 @@ fn prepare_job_for_requeue(j: &mut DownloadJob) {
             .metadata
             .insert("rcloneResume".into(), "true".into());
     }
+    if j.persisted.engine_id == Kind::ArchiveExtract {
+        j.persisted
+            .metadata
+            .insert("archiveResume".into(), "true".into());
+    }
 }
 fn matches_request(j: &DownloadJob, r: &DownloadRequest) -> bool {
     let p = &j.persisted;
@@ -158,6 +164,8 @@ fn matches_request(j: &DownloadJob, r: &DownloadRequest) -> bool {
     b.remove("torrentResume");
     a.remove("rcloneResume");
     b.remove("rcloneResume");
+    a.remove("archiveResume");
+    b.remove("archiveResume");
     p.local_path == r.local_path
         && p.source_path == r.source_path
         && p.engine_id == r.engine_id
@@ -242,6 +250,9 @@ fn is_resumable_at_launch(
         Kind::P2pShare => engines
             .get(&Kind::P2pShare)
             .is_some_and(|e| e.has_resumable_state(p.id)),
+        Kind::ArchiveExtract => engines
+            .get(&Kind::ArchiveExtract)
+            .is_none_or(|e| e.has_archive_plan(p.id)),
     }
 }
 
@@ -1066,7 +1077,11 @@ impl DownloadManager {
                 ids.push(id);
                 continue;
             }
-            let id = Uuid::new_v4();
+            let id = r
+                .metadata
+                .get("archiveJobId")
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .unwrap_or_else(Uuid::new_v4);
             let p = PersistedDownloadJob {
                 id,
                 account_id: r.account_id,
@@ -1093,7 +1108,10 @@ impl DownloadManager {
                 started_at: None,
                 completed_at: None,
                 bytes_downloaded: 0,
-                total_bytes: if r.is_directory && r.direction != JobDirection::Upload {
+                total_bytes: if r.is_directory
+                    && r.direction != JobDirection::Upload
+                    && r.engine_id != Kind::ArchiveExtract
+                {
                     None
                 } else {
                     r.expected_size
@@ -1285,6 +1303,29 @@ impl DownloadManager {
             j.torrent_privacy = Some(privacy);
         }
         j.p2p_route = p.p2p_route;
+        if let Some(extracted) = p.archive_extracted_files {
+            j.persisted
+                .metadata
+                .insert("archiveExtractedFiles".into(), extracted.to_string());
+        }
+        if let Some(total_files) = p.archive_total_files {
+            j.persisted
+                .metadata
+                .insert("archiveTotalFiles".into(), total_files.to_string());
+        }
+        if let Some(written) = p.archive_uncompressed_written {
+            j.persisted
+                .metadata
+                .insert("archiveUncompressedWritten".into(), written.to_string());
+        }
+        if let Some(uncomp_total) = p.archive_uncompressed_total {
+            j.persisted
+                .metadata
+                .insert("archiveUncompressedTotal".into(), uncomp_total.to_string());
+        }
+        if let Some(entry_name) = p.archive_current_entry {
+            j.archive_current_entry = Some(entry_name);
+        }
         if let Some(v) = p.delivered_name {
             j.persisted.name = v;
         }
@@ -1707,6 +1748,7 @@ impl DownloadManager {
                 && matches!(p.status, Status::Failed | Status::Interrupted)
                 && e.is_some_and(|e| e.has_resumable_state(p.id))))
             && (p.engine_id != Kind::Torrent || e.is_some_and(|e| e.has_torrent_source(p.id)))
+            && (p.engine_id != Kind::ArchiveExtract || e.is_some_and(|e| e.has_archive_plan(p.id)))
     }
     pub fn retry(&self, id: Uuid) -> Option<Uuid> {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1742,6 +1784,12 @@ impl DownloadManager {
                     .engines
                     .get(&p.engine_id)
                     .is_some_and(|e| e.has_torrent_source(p.id)))
+            && (p.engine_id != Kind::ArchiveExtract
+                || self
+                    .inner
+                    .engines
+                    .get(&p.engine_id)
+                    .is_some_and(|e| e.has_archive_plan(p.id)))
     }
     pub fn redownload(&self, id: Uuid) -> Option<Uuid> {
         let j = self.jobs().into_iter().find(|j| j.persisted.id == id)?;
@@ -1749,6 +1797,12 @@ impl DownloadManager {
             return None;
         }
         let mut r = DownloadRequest::from(&j);
+        if j.persisted.engine_id == Kind::ArchiveExtract {
+            r.metadata.remove("archiveJobId");
+            r.metadata
+                .insert("archiveSourcePlanId".into(), id.to_string());
+            r.metadata.remove("archiveResume");
+        }
         r.allow_overwrite = true;
         self.enqueue_internal(vec![r], false).into_iter().next()
     }

@@ -116,10 +116,15 @@ final class ArchiveExtractionEngine: @unchecked Sendable {
         target: RemoteFileTarget,
         destinationRoot: URL,
         allowOverwrite: Bool,
+        reuseVerifiedExistingOnResume: Bool = false,
         indexCache: ArchiveIndexCache? = .shared,
+        destinationVerifier: (@Sendable () async throws -> Void)? = nil,
         onProgress: (@Sendable (ArchiveExtractionProgress) -> Void)? = nil
     ) async throws -> ArchiveExtractionBatchResult {
         try Task.checkCancellation()
+        if let destinationVerifier {
+            try await destinationVerifier()
+        }
 
         // Pre-flight version check before any destination writes
         do {
@@ -204,6 +209,9 @@ final class ArchiveExtractionEngine: @unchecked Sendable {
 
         for item in planned {
             try Task.checkCancellation()
+            if let destinationVerifier {
+                try await destinationVerifier()
+            }
             let entry = item.entry
 
             if entry.isDirectory {
@@ -215,7 +223,8 @@ final class ArchiveExtractionEngine: @unchecked Sendable {
             try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
             // Resume / integrity skip check: ONLY reuse existing file if exact size & CRC32 match!
-            if !allowOverwrite && Self.verifyExistingFile(at: item.destinationURL, entry: entry) {
+            if (reuseVerifiedExistingOnResume || !allowOverwrite),
+               Self.verifyExistingFile(at: item.destinationURL, entry: entry) {
                 completedFiles += 1
                 writtenTotal += Int64(entry.uncompressedSize)
                 extractedResults.append(
@@ -239,6 +248,11 @@ final class ArchiveExtractionEngine: @unchecked Sendable {
                         currentEntryName: entry.name
                     )
                 )
+                continue
+            }
+
+            if !allowOverwrite && FileManager.default.fileExists(atPath: item.destinationURL.path) {
+                // Skip conflicting file without downloading remote compressed bytes.
                 continue
             }
 
@@ -433,6 +447,9 @@ final class ArchiveExtractionEngine: @unchecked Sendable {
 
             close(fd)
             closedFD = true
+            if let destinationVerifier {
+                try await destinationVerifier()
+            }
 
             // Atomic destination publish on the same filesystem
             if FileManager.default.fileExists(atPath: item.destinationURL.path) {

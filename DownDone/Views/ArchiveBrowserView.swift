@@ -531,3 +531,137 @@ struct ArchiveBrowserView: View {
         return "doc"
     }
 }
+
+@MainActor
+enum ArchiveExtractionUI {
+    static func enqueueExtraction(
+        entries: [ArchiveEntry],
+        viewModel: ArchiveBrowserViewModel,
+        accountID: String,
+        remoteName: String,
+        providerID: ProviderID,
+        archivePath: String,
+        archiveParentPath: String,
+        downloads: DownloadManager
+    ) {
+        let extractable = entries.filter { $0.isDirectory || $0.unsupportedReason == nil }
+        let fileEntries = extractable.filter { !$0.isDirectory }
+        guard !fileEntries.isEmpty || !extractable.isEmpty else { return }
+        guard case .open(let index) = viewModel.state,
+              let target = viewModel.target else { return }
+
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("Extraction destination")
+        panel.message = L10n.t("Choose a folder to extract the selected archive items.")
+        panel.prompt = L10n.t("Extract")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        if let downloadsDirectory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            panel.directoryURL = downloadsDirectory
+        }
+        guard panel.runModal() == .OK, let baseDirectory = panel.url else { return }
+
+        let folderStem = (index.archiveName as NSString).deletingPathExtension
+        let destinationRoot = baseDirectory.appendingPathComponent(
+            folderStem.isEmpty ? index.archiveName : folderStem,
+            isDirectory: true
+        )
+
+        let resolvedBase = baseDirectory.resolvingSymlinksInPath()
+        let external = ExternalDownloadDestination.capture(
+            target: resolvedBase.appendingPathComponent(destinationRoot.lastPathComponent, isDirectory: true),
+            disks: LocalStorage.mountedDisks()
+        )
+        if let external, external.uuid == nil {
+            let alert = NSAlert()
+            alert.messageText = ExternalDestinationError.unidentified.localizedDescription
+            alert.runModal()
+            return
+        }
+
+        let compressedTotal = fileEntries.reduce(UInt64(0)) { $0 &+ $1.compressedSize }
+        let uncompressedTotal = fileEntries.reduce(UInt64(0)) { $0 &+ $1.uncompressedSize }
+        let requiredBytes = uncompressedTotal > 0 ? uncompressedTotal &+ ArchiveExtractionDownloadEngine.tempHeadroomBytes : 0
+        if requiredBytes > 0, let available = ArchiveExtractionDownloadEngine.systemAvailableSpace(at: baseDirectory) {
+            if available < 0 || UInt64(available) < requiredBytes {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L10n.t("Not enough free disk space")
+                alert.informativeText = L10n.f(
+                    "Need %@, available %@.",
+                    FileSizeFormatter.string(for: Int64(min(requiredBytes, UInt64(Int64.max)))),
+                    FileSizeFormatter.string(for: available)
+                )
+                alert.runModal()
+                return
+            }
+        }
+
+        var allowOverwrite = false
+        let existingConflicts = fileEntries.filter { entry in
+            let comps = entry.path.split(separator: "/").map(String.init)
+            let dest = comps.reduce(destinationRoot) { $0.appendingPathComponent($1, isDirectory: false) }
+            return FileManager.default.fileExists(atPath: dest.path)
+        }
+        if !existingConflicts.isEmpty {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.t("Files already exist")
+            alert.informativeText = L10n.f(
+                "%lld selected files already exist in “%@”. Replace them or skip existing matching files?",
+                Int64(existingConflicts.count),
+                destinationRoot.lastPathComponent
+            )
+            alert.addButton(withTitle: L10n.t("Cancel"))
+            alert.addButton(withTitle: L10n.t("Skip Existing"))
+            let replaceBtn = alert.addButton(withTitle: L10n.t("Replace"))
+            replaceBtn.hasDestructiveAction = true
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                return
+            case .alertSecondButtonReturn:
+                allowOverwrite = false
+            default:
+                allowOverwrite = true
+            }
+        }
+
+        do {
+            let plan = try ArchiveExtractionPlan.make(
+                index: index,
+                entries: extractable,
+                target: target,
+                archiveParentPath: archiveParentPath,
+                allowOverwrite: allowOverwrite
+            )
+            let displayName = fileEntries.count == 1
+                ? "\(index.archiveName) → \(fileEntries[0].name)"
+                : L10n.f("%@ (%lld items)", index.archiveName, Int64(fileEntries.count))
+            let request = DownloadRequest(
+                accountID: accountID,
+                remoteName: remoteName,
+                providerID: providerID,
+                engineID: .archiveExtract,
+                resourceType: .folder,
+                sourcePath: archivePath,
+                name: displayName,
+                isDirectory: true,
+                expectedSize: Int64(min(compressedTotal, UInt64(Int64.max))),
+                destinationURL: destinationRoot,
+                allowOverwrite: allowOverwrite,
+                externalDestination: external,
+                archivePlan: plan
+            )
+            downloads.enqueue([request])
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.t("Archive Extraction")
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+}

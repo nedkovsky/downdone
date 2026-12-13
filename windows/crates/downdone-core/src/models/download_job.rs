@@ -52,6 +52,7 @@ pub enum DownloadEngineKind {
     Torrent,
     P2pShare,
     LanShare,
+    ArchiveExtract,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -348,6 +349,7 @@ pub struct DownloadJob {
     pub seed_ratio: Option<f64>,
     pub torrent_privacy: Option<TorrentPrivacyModes>,
     pub p2p_route: Option<String>,
+    pub archive_current_entry: Option<String>,
 }
 impl From<PersistedDownloadJob> for DownloadJob {
     fn from(persisted: PersistedDownloadJob) -> Self {
@@ -364,6 +366,7 @@ impl From<PersistedDownloadJob> for DownloadJob {
             seed_ratio: None,
             torrent_privacy: None,
             p2p_route: None,
+            archive_current_entry: None,
         }
     }
 }
@@ -541,6 +544,64 @@ impl DownloadJob {
         job
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_archive_extract(
+        id: Uuid,
+        account_id: impl Into<String>,
+        remote_name: impl Into<String>,
+        provider_id: impl Into<String>,
+        source_path: impl Into<String>,
+        name: impl Into<String>,
+        local_path: impl Into<String>,
+        expected_compressed_bytes: i64,
+        total_uncompressed_bytes: i64,
+        total_files: usize,
+        entry_paths: Vec<String>,
+        allow_overwrite: bool,
+    ) -> Self {
+        let mut persisted = Self::base_persisted(
+            provider_id.into(),
+            None,
+            DownloadEngineKind::ArchiveExtract,
+            LinkResourceType::Folder,
+            source_path.into(),
+            name.into(),
+            local_path.into(),
+            Some(expected_compressed_bytes),
+            true,
+        );
+        persisted.id = id;
+        persisted.account_id = account_id.into();
+        persisted.remote_name = remote_name.into();
+        persisted.allow_overwrite = allow_overwrite;
+        persisted.total_bytes = (expected_compressed_bytes > 0).then_some(expected_compressed_bytes);
+        persisted.metadata.insert("archiveExtractedFiles".into(), "0".into());
+        persisted.metadata.insert("archiveTotalFiles".into(), total_files.to_string());
+        persisted.metadata.insert("archiveUncompressedWritten".into(), "0".into());
+        persisted.metadata.insert("archiveUncompressedTotal".into(), total_uncompressed_bytes.to_string());
+        if let Ok(paths_json) = serde_json::to_string(&entry_paths.into_iter().take(200).collect::<Vec<_>>()) {
+            persisted.metadata.insert("archiveEntryPaths".into(), paths_json);
+        }
+        Self::from(persisted)
+    }
+
+    pub fn archive_extracted_files(&self) -> Option<usize> {
+        self.persisted.metadata.get("archiveExtractedFiles")?.parse().ok()
+    }
+    pub fn archive_total_files(&self) -> Option<usize> {
+        self.persisted.metadata.get("archiveTotalFiles")?.parse().ok()
+    }
+    pub fn archive_uncompressed_written(&self) -> Option<i64> {
+        self.persisted.metadata.get("archiveUncompressedWritten")?.parse().ok()
+    }
+    pub fn archive_uncompressed_total(&self) -> Option<i64> {
+        self.persisted.metadata.get("archiveUncompressedTotal")?.parse().ok()
+    }
+    pub fn archive_entry_paths(&self) -> Option<Vec<String>> {
+        let raw = self.persisted.metadata.get("archiveEntryPaths")?;
+        serde_json::from_str(raw).ok()
+    }
+
     /// Upload jobs only. The local item being copied is stored in
     /// `local_path`; `destination_remote_path` names the cloud destination.
     pub fn is_upload(&self) -> bool {
@@ -587,12 +648,18 @@ impl DownloadJob {
         if job.status != DownloadStatus::Completed
             || !matches!(
                 job.engine_id,
-                DownloadEngineKind::Rclone | DownloadEngineKind::IcloudDrive
+                DownloadEngineKind::Rclone
+                    | DownloadEngineKind::IcloudDrive
+                    | DownloadEngineKind::ArchiveExtract
             )
         {
             return None;
         }
-        if job.source_path.starts_with('/') || job.source_path == job.local_path {
+        if (job.engine_id == DownloadEngineKind::ArchiveExtract
+            && matches!(job.provider_id.as_str(), "http" | "local"))
+            || job.source_path.starts_with('/')
+            || job.source_path == job.local_path
+        {
             return None;
         }
         let path = job.source_path.trim_end_matches('/');
@@ -600,6 +667,9 @@ impl DownloadJob {
         if parts.iter().any(|part| matches!(*part, "" | "." | "..")) || path.contains(['\\', '\0'])
         {
             return None;
+        }
+        if job.engine_id == DownloadEngineKind::ArchiveExtract {
+            return Some(parts[..parts.len().saturating_sub(1)].join("/"));
         }
         if job.is_directory {
             Some(path.to_owned())
@@ -619,6 +689,13 @@ impl DownloadJob {
             | DownloadEngineKind::Torrent
             | DownloadEngineKind::P2pShare
             | DownloadEngineKind::LanShare => None,
+            DownloadEngineKind::ArchiveExtract => {
+                if job.provider_id == "http" {
+                    history_website_url(&job.source_path, None)
+                } else {
+                    None
+                }
+            }
             DownloadEngineKind::Webkit => {
                 history_website_url(job.metadata.get("sourcePage")?, None)
             }

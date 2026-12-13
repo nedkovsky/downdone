@@ -538,6 +538,8 @@ pub fn run() {
             commands::archive_close,
             commands::archive_cache_stats,
             commands::archive_cache_clear,
+            commands::archive_check_conflicts,
+            commands::archive_extract,
             commands::import_media_cookies,
             commands::list_media_cookie_families,
             commands::delete_media_cookies,
@@ -660,6 +662,12 @@ mod tests {
             is_seeding: false,
             can_stop_seeding: false,
             thumbnail_url: None,
+            archive_extracted_files: None,
+            archive_total_files: None,
+            archive_uncompressed_written: None,
+            archive_uncompressed_total: None,
+            archive_current_entry: None,
+            archive_entry_paths: None,
         };
         let pending = OAuthPendingResultDto {
             session_id: "session".into(),

@@ -20,31 +20,7 @@ struct StorageBrowserView: View {
         Group {
             if viewModel.connection != nil {
                 if archiveViewModel.isActive {
-                    ArchiveBrowserView(
-                        viewModel: archiveViewModel,
-                        parentBreadcrumbs: viewModel.breadcrumbs.map {
-                            ArchiveParentBreadcrumb(id: $0.id, title: $0.title)
-                        },
-                        onSelectParentBreadcrumb: { crumb in
-                            archiveViewModel.close()
-                            openedArchiveItem = nil
-                            if let target = viewModel.breadcrumbs.first(where: { $0.id == crumb.id }) {
-                                Task { await viewModel.navigate(to: target) }
-                            }
-                        },
-                        onExitArchive: {
-                            archiveViewModel.close()
-                            openedArchiveItem = nil
-                        },
-                        onDownloadEntireArchive: {
-                            if let item = openedArchiveItem {
-                                startDownload([item])
-                            }
-                        },
-                        onExtractEntries: { entries in
-                            _ = entries
-                        }
-                    )
+                    archiveBrowserSection
                 } else {
                     browserContent
                 }
@@ -91,6 +67,51 @@ struct StorageBrowserView: View {
         .onDisappear {
             removeSpaceMonitor()
         }
+    }
+
+    private var archiveBrowserSection: some View {
+        let parentBreadcrumbs: [ArchiveParentBreadcrumb] = viewModel.breadcrumbs.map {
+            ArchiveParentBreadcrumb(id: $0.id, title: $0.title)
+        }
+        return ArchiveBrowserView(
+            viewModel: archiveViewModel,
+            parentBreadcrumbs: parentBreadcrumbs,
+            onSelectParentBreadcrumb: { crumb in
+                archiveViewModel.close()
+                openedArchiveItem = nil
+                if let target = viewModel.breadcrumbs.first(where: { $0.id == crumb.id }) {
+                    Task { await viewModel.navigate(to: target) }
+                }
+            },
+            onExitArchive: {
+                archiveViewModel.close()
+                openedArchiveItem = nil
+            },
+            onDownloadEntireArchive: {
+                if let item = openedArchiveItem {
+                    startDownload([item])
+                }
+            },
+            onExtractEntries: { entries in
+                extractOpenedArchiveEntries(entries)
+            }
+        )
+    }
+
+    private func extractOpenedArchiveEntries(_ entries: [ArchiveEntry]) {
+        guard let item = openedArchiveItem,
+              let connection = viewModel.connection else { return }
+        let parentFolder = (item.path as NSString).deletingLastPathComponent
+        ArchiveExtractionUI.enqueueExtraction(
+            entries: entries,
+            viewModel: archiveViewModel,
+            accountID: item.accountID,
+            remoteName: connection.remoteName ?? "",
+            providerID: item.providerID,
+            archivePath: item.path,
+            archiveParentPath: parentFolder,
+            downloads: downloads
+        )
     }
 
     private var browserContent: some View {

@@ -26,6 +26,11 @@ pub struct DownloadEngineProgress {
     pub delivered_destination: Option<PathBuf>,
     pub delivered_is_directory: Option<bool>,
     pub p2p_route: Option<String>,
+    pub archive_extracted_files: Option<usize>,
+    pub archive_total_files: Option<usize>,
+    pub archive_uncompressed_written: Option<i64>,
+    pub archive_uncompressed_total: Option<i64>,
+    pub archive_current_entry: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadExecutionOutcome {
@@ -114,6 +119,9 @@ pub trait DownloadEngine: Send + Sync {
         false
     }
     fn has_torrent_source(&self, _job_id: Uuid) -> bool {
+        false
+    }
+    fn has_archive_plan(&self, _job_id: Uuid) -> bool {
         false
     }
     fn cleanup_private_metadata(&self, _job_id: Uuid) {}

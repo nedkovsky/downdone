@@ -269,6 +269,7 @@ final class DownloadManager: ObservableObject {
     @Published private(set) var maxConcurrentTorrentDownloads: Int
     private let historyStore: DownloadHistoryStore
     private let torrentStore: TorrentSessionStore
+    private let archivePlanStore: ArchiveExtractionPlanStore
     private let engines: [DownloadEngineKind: any DownloadEngine]
     private let sleepPreventer = SleepPreventer()
     private let networkMonitor = NetworkConnectivityMonitor()
@@ -307,7 +308,9 @@ final class DownloadManager: ObservableObject {
         ytdlpEngine: (any DownloadEngine)? = nil,
         torrentEngine: (any DownloadEngine)? = nil,
         p2pEngine: (any DownloadEngine)? = nil,
+        archiveExtractEngine: (any DownloadEngine)? = nil,
         torrentStore: TorrentSessionStore = TorrentSessionStore(),
+        archivePlanStore: ArchiveExtractionPlanStore = .shared,
         maxConcurrentTorrentDownloads: Int? = nil,
         leaseAwareServiceProvider: LeaseAwareServiceProvider? = nil,
         networkRetryDebounceSeconds: TimeInterval = 2.0,
@@ -317,6 +320,7 @@ final class DownloadManager: ObservableObject {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.historyStore = historyStore
         self.torrentStore = torrentStore
+        self.archivePlanStore = archivePlanStore
         self.mountedDisks = mountedDisks
         self.networkRetryDebounceSeconds = max(0, networkRetryDebounceSeconds)
         self.preventSleepDuringDownloads = (UserDefaults.standard.object(forKey: Self.preventSleepDefaultsKey) as? Bool) ?? true
@@ -335,7 +339,8 @@ final class DownloadManager: ObservableObject {
             .publicHTTP: PublicDownloadEngineAdapter(engine: publicEngine),
             .aria2: aria2Engine ?? Aria2DownloadEngine(),
             .torrent: torrentEngine ?? TorrentDownloadEngine(store: torrentStore),
-            .p2pShare: p2pEngine ?? P2PDownloadEngine()
+            .p2pShare: p2pEngine ?? P2PDownloadEngine(),
+            .archiveExtract: archiveExtractEngine ?? ArchiveExtractionDownloadEngine(planStore: archivePlanStore, mountedDisks: mountedDisks)
         ]
         if let iCloudEngine {
             engines[.iCloudDrive] = iCloudEngine
@@ -363,7 +368,7 @@ final class DownloadManager: ObservableObject {
                 job.errorMessage = nil
                 promotedAnyUnfinished = true
             } else if entry.wasUnfinishedAtLaunch,
-                      Self.isRecoverableAtLaunch(job, torrentStore: torrentStore, engines: engines) {
+                      Self.isRecoverableAtLaunch(job, torrentStore: torrentStore, archivePlanStore: archivePlanStore, engines: engines) {
                 job.status = .paused
                 job.completedAt = nil
                 job.errorMessage = nil
@@ -541,6 +546,28 @@ final class DownloadManager: ObservableObject {
             }
 
             let job = DownloadJob(request: request)
+            if job.engineID == .archiveExtract, let plan = request.archivePlan {
+                let boundPlan = plan.jobID == job.id
+                    ? plan
+                    : ArchiveExtractionPlan(
+                        jobID: job.id,
+                        archiveName: plan.archiveName,
+                        archiveParentPath: plan.archiveParentPath,
+                        targetDescriptor: plan.targetDescriptor,
+                        versionToken: plan.versionToken,
+                        fileSize: plan.fileSize,
+                        encoding: plan.encoding,
+                        comment: plan.comment,
+                        centralDirectoryOffset: plan.centralDirectoryOffset,
+                        centralDirectorySize: plan.centralDirectorySize,
+                        isZip64: plan.isZip64,
+                        entries: plan.entries,
+                        totalCompressedBytes: plan.totalCompressedBytes,
+                        totalUncompressedBytes: plan.totalUncompressedBytes,
+                        allowOverwrite: plan.allowOverwrite
+                    )
+                try? archivePlanStore.save(boundPlan)
+            }
             if job.engineID == .torrent {
                 if let data = request.torrentData {
                     try? torrentStore.saveSource(job.id, data: data)
@@ -691,6 +718,8 @@ final class DownloadManager: ObservableObject {
             job.seedRatio = nil
             if job.engineID == .torrent {
                 job.metadata["torrentResume"] = "true"
+            } else if job.engineID == .archiveExtract {
+                job.metadata["archiveResume"] = "true"
             }
             job.metadata.removeValue(forKey: "uploadNeedsReconnect")
         }
@@ -788,6 +817,7 @@ final class DownloadManager: ObservableObject {
     private static func normalizedComparisonMetadata(_ metadata: [String: String]) -> [String: String] {
         var copy = metadata
         copy.removeValue(forKey: "torrentResume")
+        copy.removeValue(forKey: "archiveResume")
         return copy
     }
 
@@ -796,6 +826,9 @@ final class DownloadManager: ObservableObject {
     func canRetry(_ job: DownloadJob) -> Bool {
         if let binding = job.externalDestination, Self.externalPreflight(binding) != nil {
             return false
+        }
+        if job.engineID == .archiveExtract {
+            return job.status.isProblem && archivePlanStore.hasPlan(jobID: job.id)
         }
         if job.engineID == .p2pShare {
             guard job.status.isProblem else { return false }
@@ -822,6 +855,9 @@ final class DownloadManager: ObservableObject {
         }
         if job.engineID == .torrent {
             return torrentStore.hasSource(job.id)
+        }
+        if job.engineID == .archiveExtract {
+            return archivePlanStore.hasPlan(jobID: job.id)
         }
         return true
     }
@@ -927,6 +963,8 @@ final class DownloadManager: ObservableObject {
             }
             if current.engineID == .torrent {
                 current.metadata["torrentResume"] = "true"
+            } else if current.engineID == .archiveExtract {
+                current.metadata["archiveResume"] = "true"
             }
             current.metadata.removeValue(forKey: "uploadNeedsReconnect")
         }
@@ -940,9 +978,30 @@ final class DownloadManager: ObservableObject {
         guard let job = jobs.first(where: { $0.id == jobID }), canRedownload(job) else {
             return nil
         }
+        var copiedPlan: ArchiveExtractionPlan?
+        if job.engineID == .archiveExtract, let oldPlan = archivePlanStore.load(jobID: job.id) {
+            copiedPlan = ArchiveExtractionPlan(
+                jobID: UUID(),
+                archiveName: oldPlan.archiveName,
+                archiveParentPath: oldPlan.archiveParentPath,
+                targetDescriptor: oldPlan.targetDescriptor,
+                versionToken: oldPlan.versionToken,
+                fileSize: oldPlan.fileSize,
+                encoding: oldPlan.encoding,
+                comment: oldPlan.comment,
+                centralDirectoryOffset: oldPlan.centralDirectoryOffset,
+                centralDirectorySize: oldPlan.centralDirectorySize,
+                isZip64: oldPlan.isZip64,
+                entries: oldPlan.entries,
+                totalCompressedBytes: oldPlan.totalCompressedBytes,
+                totalUncompressedBytes: oldPlan.totalUncompressedBytes,
+                allowOverwrite: true
+            )
+        }
         let request = DownloadRequest(
             job: job,
-            torrentSourceJobID: job.engineID == .torrent ? job.id : nil
+            torrentSourceJobID: job.engineID == .torrent ? job.id : nil,
+            archivePlan: copiedPlan
         )
         return enqueue([request]).first
     }
@@ -1450,6 +1509,21 @@ final class DownloadManager: ObservableObject {
         if job.engineID == .p2pShare, let route = snapshot.p2pRoute {
             job.p2pRoute = route
         }
+        if let extracted = snapshot.archiveExtractedFiles {
+            job.archiveExtractedFiles = extracted
+        }
+        if let totalFiles = snapshot.archiveTotalFiles {
+            job.archiveTotalFiles = totalFiles
+        }
+        if let written = snapshot.archiveUncompressedWritten {
+            job.archiveUncompressedWritten = written
+        }
+        if let uncompTotal = snapshot.archiveUncompressedTotal {
+            job.archiveUncompressedTotal = uncompTotal
+        }
+        if let currentEntry = snapshot.archiveCurrentEntry {
+            job.archiveCurrentEntry = currentEntry
+        }
 
         if snapshot.indeterminate {
             // Постобработка/проверка: точный прогресс недоступен.
@@ -1518,6 +1592,7 @@ final class DownloadManager: ObservableObject {
             job.seedRatio = nil
             job.torrentPrivacy = nil
             job.p2pRoute = nil
+            job.archiveCurrentEntry = nil
             job.stage = nil
 
             switch status {
@@ -1645,7 +1720,8 @@ final class DownloadManager: ObservableObject {
 
     static func isRecoverableAtLaunch(
         _ job: DownloadJob,
-        torrentStore: TorrentSessionStore,
+        torrentStore: TorrentSessionStore = TorrentSessionStore(),
+        archivePlanStore: ArchiveExtractionPlanStore = .shared,
         engines: [DownloadEngineKind: any DownloadEngine]
     ) -> Bool {
         if job.metadata["browserDownload"] == "true",
@@ -1657,6 +1733,8 @@ final class DownloadManager: ObservableObject {
             return true
         case .torrent:
             return job.torrent != nil && torrentStore.hasSource(job.id)
+        case .archiveExtract:
+            return archivePlanStore.hasPlan(jobID: job.id)
         case .p2pShare:
             return (engines[.p2pShare] as? any P2PResumableEngine)?.hasResumableState(jobID: job.id) == true
         case .webkit, .lanShare:

@@ -175,6 +175,13 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     var torrentPrivacy: TorrentPrivacyModes? = nil
     /// Живой маршрут P2P-соединения (LAN vs Direct P2P). В историю не пишется.
     var p2pRoute: P2PTransportRoute? = nil
+    /// Dual progress & expandable entry preview list for selective archive extraction.
+    var archiveExtractedFiles: Int? = nil
+    var archiveTotalFiles: Int? = nil
+    var archiveUncompressedWritten: Int64? = nil
+    var archiveUncompressedTotal: Int64? = nil
+    var archiveCurrentEntry: String? = nil
+    var archiveEntryPaths: [String]? = nil
 
     init(
         id: UUID = UUID(),
@@ -196,7 +203,10 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         torrent: TorrentJobInfo? = nil,
         direction: JobDirection = .download,
         destinationRemotePath: String = "",
-        externalDestination: ExternalDownloadDestination? = nil
+        externalDestination: ExternalDownloadDestination? = nil,
+        archiveTotalFiles: Int? = nil,
+        archiveUncompressedTotal: Int64? = nil,
+        archiveEntryPaths: [String]? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -221,11 +231,15 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         self.status = .queued
         self.stage = nil
         self.bytesDownloaded = 0
-        self.totalBytes = isDirectory ? nil : expectedSize
+        self.totalBytes = (engineID == .archiveExtract || !isDirectory) ? expectedSize : nil
+        self.archiveTotalFiles = archiveTotalFiles
+        self.archiveUncompressedTotal = archiveUncompressedTotal
+        self.archiveEntryPaths = archiveEntryPaths
     }
 
     init(request: DownloadRequest) {
         self.init(
+            id: request.archivePlan?.jobID ?? UUID(),
             accountID: request.accountID,
             remoteName: request.remoteName,
             publicKey: request.publicKey,
@@ -243,7 +257,10 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             torrent: request.torrent,
             direction: request.direction,
             destinationRemotePath: request.destinationRemotePath,
-            externalDestination: request.externalDestination
+            externalDestination: request.externalDestination,
+            archiveTotalFiles: request.archivePlan?.fileEntries.count,
+            archiveUncompressedTotal: request.archivePlan.map { Int64($0.totalUncompressedBytes) },
+            archiveEntryPaths: request.archivePlan.map { Array($0.fileEntries.prefix(200).map(\.path)) }
         )
     }
 
@@ -257,6 +274,18 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             guard !path.isEmpty, !path.contains("\0"),
                   components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
             return .storageFolder(isDirectory ? path : components.dropLast().joined(separator: "/"))
+        case .archiveExtract:
+            if providerID == .http {
+                return DownloadHistorySource.websiteURL(sourcePath)
+                    .map(DownloadHistorySource.website)
+            }
+            guard !sourcePath.hasPrefix("/"), sourcePath != destinationURL.path else { return nil }
+            let path = sourcePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let components = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard !path.isEmpty, !path.contains("\0"),
+                  components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+            // Point back to the archive's parent folder in cloud storage
+            return .storageFolder(components.dropLast().joined(separator: "/"))
         case .publicHTTP:
             guard let canonical = try? PublicURLPolicy.normalizePublicLink(publicKey ?? sourcePath),
                   let url = URL(string: canonical) else { return nil }
@@ -439,7 +468,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         if providerID == .p2pShare { return L10n.t("Direct P2P Transfer") }
         if providerID == .torrent { return "BitTorrent" }
         if providerID == .media { return L10n.t("Media") }
-        if providerID == .http { return "HTTP/HTTPS" }
+        if providerID == .http || providerID == .local { return providerID == .http ? "HTTP/HTTPS" : L10n.t("Local files") }
         if providerID == .browser { return L10n.t("Browser") }
         if providerID != .yandexDisk { return providerID.rawValue }
         return remoteName.isEmpty ? "—" : "\(remoteName):"
@@ -477,6 +506,8 @@ struct DownloadRequest: Equatable, Sendable {
     /// Приватные дополнительные трекеры и web seed для публичного торрента.
     /// Сохраняются только в 0600 `network-overrides.json`, не попадают в историю.
     let torrentNetworkOverrides: TorrentNetworkOverrides?
+    /// Secret-free plan for selective ZIP/ZIP64 archive extraction.
+    let archivePlan: ArchiveExtractionPlan?
 
     init(
         accountID: String,
@@ -499,7 +530,8 @@ struct DownloadRequest: Equatable, Sendable {
         torrentNetworkOverrides: TorrentNetworkOverrides? = nil,
         direction: JobDirection = .download,
         destinationRemotePath: String = "",
-        externalDestination: ExternalDownloadDestination? = nil
+        externalDestination: ExternalDownloadDestination? = nil,
+        archivePlan: ArchiveExtractionPlan? = nil
     ) {
         self.accountID = accountID
         self.remoteName = remoteName
@@ -522,6 +554,7 @@ struct DownloadRequest: Equatable, Sendable {
         self.torrentData = torrentData
         self.torrentSourceJobID = torrentSourceJobID
         self.torrentNetworkOverrides = torrentNetworkOverrides
+        self.archivePlan = archivePlan
     }
 
     static func defaultEngine(
@@ -634,12 +667,18 @@ struct DownloadRequest: Equatable, Sendable {
     }
 
     /// Повторная загрузка в тот же путь. Пользователь уже явно запросил повтор.
-    init(job: DownloadJob, torrentSourceJobID: UUID? = nil) {
+    init(
+        job: DownloadJob,
+        torrentSourceJobID: UUID? = nil,
+        archivePlan: ArchiveExtractionPlan? = nil
+    ) {
         var metadata = job.metadata
         if job.engineID == .torrent {
             // Повтор/повторное скачивание явно разрешает продолжить
             // существующую control-сессию aria2.
             metadata["torrentResume"] = "true"
+        } else if job.engineID == .archiveExtract {
+            metadata.removeValue(forKey: "archiveResume")
         }
         self.init(
             accountID: job.accountID,
@@ -662,7 +701,8 @@ struct DownloadRequest: Equatable, Sendable {
             torrentSourceJobID: torrentSourceJobID,
             direction: job.direction,
             destinationRemotePath: job.destinationRemotePath,
-            externalDestination: job.externalDestination
+            externalDestination: job.externalDestination,
+            archivePlan: archivePlan
         )
     }
 

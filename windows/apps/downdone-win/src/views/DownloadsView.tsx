@@ -151,6 +151,16 @@ export function DownloadsView({
                   {formatBytes(j.downloadedBytes)} / {formatBytes(j.totalBytes)}
                 </span>
                 <span>{Math.round(pct)}%</span>
+                {j.archiveTotalFiles != null && j.archiveTotalFiles > 0 && (
+                  <span>
+                    {(j.archiveExtractedFiles ?? 0)} / {j.archiveTotalFiles} {language === 'ru' ? 'файлов' : 'files'}
+                    {j.archiveUncompressedTotal != null &&
+                      ` (${formatBytes(j.archiveUncompressedWritten ?? 0)} / ${formatBytes(j.archiveUncompressedTotal)})`}
+                  </span>
+                )}
+                {j.archiveCurrentEntry && isActiveJob(j) && (
+                  <small className="muted">{j.archiveCurrentEntry}</small>
+                )}
                 {j.speedBytesPerSec != null && <span>{formatSpeed(j.speedBytesPerSec)}</span>}
                 {!j.isSeeding && j.etaSeconds != null && <span>ETA {formatEta(j.etaSeconds)}</span>}
                 {j.torrentSeeders != null && (
@@ -174,6 +184,30 @@ export function DownloadsView({
                   </span>
                 )}
               </div>
+
+              {j.archiveEntryPaths && j.archiveEntryPaths.length > 0 && (
+                <details className="archive-job-files">
+                  <summary>
+                    {language === 'ru'
+                      ? `Выбранные файлы (${j.archiveTotalFiles ?? j.archiveEntryPaths.length})`
+                      : `Selected files (${j.archiveTotalFiles ?? j.archiveEntryPaths.length})`}
+                  </summary>
+                  <ul>
+                    {j.archiveEntryPaths.slice(0, 50).map((entryPath, idx) => (
+                      <li key={idx}>
+                        <small className="path">{entryPath}</small>
+                      </li>
+                    ))}
+                    {(j.archiveTotalFiles ?? j.archiveEntryPaths.length) > 50 && (
+                      <li>
+                        <small className="muted">
+                          ...{((j.archiveTotalFiles ?? j.archiveEntryPaths.length) - 50)} more
+                        </small>
+                      </li>
+                    )}
+                  </ul>
+                </details>
+              )}
 
               {j.errorMessage && <p className="error-text selectable">{j.errorMessage}</p>}
 

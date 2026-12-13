@@ -234,6 +234,38 @@ impl ArchiveExtractionEngine {
         allow_overwrite: bool,
         index_cache: Option<&ArchiveIndexCache>,
         cancel_token: Option<&CancellationToken>,
+        on_progress: F,
+    ) -> Result<ArchiveExtractionBatchResult, ArchiveError>
+    where
+        F: FnMut(ArchiveExtractionProgress) + Send,
+    {
+        self.extract_with_options(
+            index,
+            entries,
+            target,
+            destination_root,
+            allow_overwrite,
+            false,
+            index_cache,
+            cancel_token,
+            None,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn extract_with_options<F>(
+        &self,
+        index: &ArchiveIndex,
+        entries: &[ArchiveEntry],
+        target: &RemoteFileTarget,
+        destination_root: &Path,
+        allow_overwrite: bool,
+        reuse_verified_existing_on_resume: bool,
+        index_cache: Option<&ArchiveIndexCache>,
+        cancel_token: Option<&CancellationToken>,
+        destination_verifier: Option<&(dyn Fn() -> Result<(), ArchiveError> + Send + Sync)>,
         mut on_progress: F,
     ) -> Result<ArchiveExtractionBatchResult, ArchiveError>
     where
@@ -241,6 +273,9 @@ impl ArchiveExtractionEngine {
     {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Err(ArchiveError::Cancelled);
+        }
+        if let Some(verify) = destination_verifier {
+            verify()?;
         }
 
         // Verify archive version before extracting anything
@@ -342,6 +377,9 @@ impl ArchiveExtractionEngine {
             if cancel_token.is_some_and(CancellationToken::is_cancelled) {
                 return Err(ArchiveError::Cancelled);
             }
+            if let Some(verify) = destination_verifier {
+                verify()?;
+            }
             let entry = item.entry;
             if entry.is_directory {
                 fs::create_dir_all(&item.dest_path)
@@ -355,7 +393,9 @@ impl ArchiveExtractionEngine {
             fs::create_dir_all(parent_dir)
                 .map_err(|e| ArchiveError::OfflineOrUnavailable(e.to_string()))?;
 
-            if !allow_overwrite && verify_existing_file(&item.dest_path, entry) {
+            if (reuse_verified_existing_on_resume || !allow_overwrite)
+                && verify_existing_file(&item.dest_path, entry)
+            {
                 completed_files += 1;
                 written_total += entry.uncompressed_size;
                 extracted_files.push(ArchiveExtractedFileResult {
@@ -375,6 +415,9 @@ impl ArchiveExtractionEngine {
                     total_files,
                     current_entry_name: Some(entry.name.clone()),
                 });
+                continue;
+            }
+            if !allow_overwrite && item.dest_path.exists() {
                 continue;
             }
 
@@ -506,6 +549,9 @@ impl ArchiveExtractionEngine {
             }
 
             let written_entry = sink.finalize_and_verify(entry.crc32, &entry.name)?;
+            if let Some(verify) = destination_verifier {
+                verify()?;
+            }
 
             if item.dest_path.exists() {
                 if allow_overwrite {

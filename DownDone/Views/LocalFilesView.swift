@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct LocalFilesView: View {
+    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var previewService: PreviewService
 
     private struct Location {
@@ -50,7 +51,17 @@ struct LocalFilesView: View {
                         }
                     },
                     onExtractEntries: { entries in
-                        _ = entries
+                        guard let zip = openedLocalZip else { return }
+                        ArchiveExtractionUI.enqueueExtraction(
+                            entries: entries,
+                            viewModel: archiveViewModel,
+                            accountID: "local",
+                            remoteName: "",
+                            providerID: .local,
+                            archivePath: zip.url.path,
+                            archiveParentPath: zip.url.deletingLastPathComponent().path,
+                            downloads: downloads
+                        )
                     }
                 )
             } else {

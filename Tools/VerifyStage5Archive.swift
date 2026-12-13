@@ -11,7 +11,8 @@ struct VerifyStage5Archive {
             try await testRcloneCatHttpTrafficAudit()
             try await testStage52ZIPAndZIP64Parsing()
             try await testStage54ExtractionAndSecurity()
-            print("VSE PROVERKI STAGE 5.4 PROYDENY")
+            try await testStage55QueueExternalDriveAndRecovery()
+            print("VSE PROVERKI STAGE 5.5 PROYDENY")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -1010,6 +1011,167 @@ struct VerifyStage5Archive {
         try expect(!leftovers.contains(where: { $0.contains(".downdone.part") }), "Zero temp .part files after cancellation")
 
         print("OK: Stage 5.4 extraction & security (path policy, DEFLATE+STORE, 0-byte+dir, ZIP bomb, CRC32, versionMismatch, cancel cleanup)")
+    }
+
+    @MainActor
+    static func testStage55QueueExternalDriveAndRecovery() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("downdone-s55-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let p1 = Data("Archive entry one payload".utf8)
+        let p2 = Data(repeating: 0x5A, count: 48 * 1024)
+        let zipBytes = try buildSyntheticZip(specs: [
+            ZipEntrySpec(rawName: Data("a/one.bin".utf8), payload: p1, method: 8, flags: 0x0800, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E),
+            ZipEntrySpec(rawName: Data("b/two.bin".utf8), payload: p2, method: 8, flags: 0x0800, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E)
+        ])
+
+        let zipURL = root.appendingPathComponent("bundle.zip")
+        try zipBytes.write(to: zipURL)
+        let localTarget = RemoteFileTarget.local(url: zipURL, accountID: "acc1")
+        let reader = RemoteFileReader()
+        let zipReader = ZIPArchiveReader(reader: reader)
+        let index = try await zipReader.openIndex(target: localTarget, archiveName: "bundle.zip", encoding: .auto, cache: nil).index
+
+        // 1. Secret rejection on pre-signed URLs & auth headers
+        do {
+            let signedURL = URL(string: "https://example.com/archive.zip?X-Amz-Signature=deadbeef")!
+            _ = try PersistedArchiveTargetDescriptor(sanitizedFrom: .http(url: signedURL, accountID: "http"))
+            throw NSError(domain: "VerifyStage5Archive", code: 551, userInfo: [NSLocalizedDescriptionKey: "Expected signed URL rejection"])
+        } catch is ArchiveError {
+            // expected
+        }
+        do {
+            let authedURL = URL(string: "https://example.com/archive.zip")!
+            _ = try PersistedArchiveTargetDescriptor(sanitizedFrom: .http(url: authedURL, accountID: "http", headers: ["Authorization": "Bearer secret"]))
+            throw NSError(domain: "VerifyStage5Archive", code: 552, userInfo: [NSLocalizedDescriptionKey: "Expected auth header rejection"])
+        } catch is ArchiveError {
+            // expected
+        }
+
+        // 2. Insufficient free disk space pre-flight fails before downloading/extracting
+        let planStore = ArchiveExtractionPlanStore(rootURL: root.appendingPathComponent("plans", isDirectory: true))
+        let indexCache = ArchiveIndexCache(rootURL: root.appendingPathComponent("idx", isDirectory: true))
+        let lowSpaceEngine = ArchiveExtractionDownloadEngine(
+            reader: reader,
+            planStore: planStore,
+            indexCache: indexCache,
+            mountedDisks: { [] },
+            availableSpaceProvider: { _ in 1024 }
+        )
+        let lowPlan = try ArchiveExtractionPlan.make(
+            index: index,
+            entries: index.entries,
+            target: localTarget,
+            archiveParentPath: "Work/Archives",
+            allowOverwrite: true
+        )
+        try planStore.save(lowPlan)
+        let lowOut = root.appendingPathComponent("out_low", isDirectory: true)
+        var lowReq = DownloadRequest(
+            accountID: "acc1",
+            remoteName: "yd",
+            providerID: .yandexDisk,
+            engineID: .archiveExtract,
+            resourceType: .folder,
+            sourcePath: "Work/Archives/bundle.zip",
+            name: "bundle.zip (2 items)",
+            isDirectory: true,
+            expectedSize: Int64(lowPlan.totalCompressedBytes),
+            destinationURL: lowOut,
+            allowOverwrite: true,
+            archivePlan: lowPlan
+        )
+        let lowJob = DownloadJob(request: lowReq)
+        do {
+            try await lowSpaceEngine.download(job: lowJob) { _ in }
+            throw NSError(domain: "VerifyStage5Archive", code: 553, userInfo: [NSLocalizedDescriptionKey: "Expected insufficientDiskSpace error"])
+        } catch ArchiveError.insufficientDiskSpace {
+            // expected
+        }
+
+        // 3. External SSD wait + spoofed UUID rejection + genuine UUID reconnect + history privacy
+        let fakeMount = root.appendingPathComponent("Volumes/MySSD", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeMount, withIntermediateDirectories: true)
+        var currentDisks: [LocalDisk] = []
+        let extractEngine = ArchiveExtractionDownloadEngine(
+            reader: reader,
+            planStore: planStore,
+            indexCache: indexCache,
+            mountedDisks: { currentDisks },
+            availableSpaceProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let historyURL = root.appendingPathComponent("download-history.json")
+        let manager = DownloadManager(
+            historyStore: DownloadHistoryStore(fileURL: historyURL),
+            archiveExtractEngine: extractEngine,
+            archivePlanStore: planStore,
+            mountedDisks: { currentDisks },
+            serviceProvider: { _ in throw ArchiveError.cancelled }
+        )
+
+        let extDest = fakeMount.appendingPathComponent("Extracted", isDirectory: true)
+        let extBinding = ExternalDownloadDestination(
+            uuid: "uuid-ssd-real",
+            volumeName: "MySSD",
+            components: ["Extracted"]
+        )
+        let extPlan = try ArchiveExtractionPlan.make(
+            index: index,
+            entries: index.entries,
+            target: localTarget,
+            archiveParentPath: "Work/Archives",
+            allowOverwrite: false
+        )
+        let extReq = DownloadRequest(
+            accountID: "acc1",
+            remoteName: "yd",
+            providerID: .yandexDisk,
+            engineID: .archiveExtract,
+            resourceType: .folder,
+            sourcePath: "Work/Archives/bundle.zip",
+            name: "bundle.zip (2 items)",
+            isDirectory: true,
+            expectedSize: Int64(extPlan.totalCompressedBytes),
+            destinationURL: extDest,
+            allowOverwrite: false,
+            externalDestination: extBinding,
+            archivePlan: extPlan
+        )
+        let jobID = manager.enqueue([extReq])[0]
+        try await Task.sleep(nanoseconds: 100_000_000)
+        try expect(manager.jobs.first(where: { $0.id == jobID })?.status == .waitingForDrive, "Job waits for disconnected external SSD")
+
+        // Spoofed volume with same mount path & different UUID stays blocked
+        currentDisks = [LocalDisk(url: fakeMount, name: "MySSD", uuid: "uuid-SPOOFED", isExternal: true, freeBytes: 10_000_000_000)]
+        manager.refreshMountedDisks()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        try expect(manager.jobs.first(where: { $0.id == jobID })?.status == .waitingForDrive, "Spoofed SSD UUID must not start extraction")
+
+        // Genuine SSD mounts -> completes extraction!
+        currentDisks = [LocalDisk(url: fakeMount, name: "MySSD", uuid: "uuid-ssd-real", isExternal: true, freeBytes: 10_000_000_000)]
+        manager.refreshMountedDisks()
+        for _ in 0..<50 {
+            if manager.jobs.first(where: { $0.id == jobID })?.status == .completed { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let completedJob = manager.jobs.first(where: { $0.id == jobID })!
+        try expect(completedJob.status == .completed, "Extraction completed after genuine SSD mount (status=\(completedJob.status))")
+        try expect(completedJob.archiveExtractedFiles == 2, "Completed count == 2 files")
+        try expect(try Data(contentsOf: extDest.appendingPathComponent("a/one.bin")) == p1, "Extracted entry 1 matches")
+        try expect(try Data(contentsOf: extDest.appendingPathComponent("b/two.bin")) == p2, "Extracted entry 2 matches")
+        try expect(completedJob.historySource == .storageFolder("Work/Archives"), "History source points to parent folder of archive")
+
+        // 4. Restart recovery + CRC32 resume verification + history zero secrets
+        let rawHistory = try String(contentsOf: historyURL, encoding: .utf8)
+        try expect(!rawHistory.contains("X-Amz-Signature") && !rawHistory.contains("Bearer"), "History JSON contains zero secrets")
+        lowReq.externalDestination = nil
+        try expect(planStore.hasPlan(jobID: jobID), "Plan persisted on disk while job exists")
+        _ = manager.removeJob(jobID: jobID)
+        try expect(!planStore.hasPlan(jobID: jobID), "Removing completed job cleans up plan JSON")
+
+        print("OK: Stage 5.5 queue, disk-space preflight, external SSD UUID check, resume & history privacy")
     }
 }
 

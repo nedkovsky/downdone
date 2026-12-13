@@ -357,6 +357,9 @@ private struct ActiveDownloadCard: View {
             if job.engineID == .torrent {
                 TorrentMetricsRow(job: job)
             }
+            if job.engineID == .archiveExtract {
+                ArchiveExtractionProgressDetails(job: job, showFilesList: true)
+            }
 
             HStack(spacing: 8) {
                 Text(DownloadFormatter.progressDetails(for: job))
@@ -453,8 +456,79 @@ private struct PausedDownloadCard: View {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .lineLimit(1)
+
+            if job.engineID == .archiveExtract {
+                ArchiveExtractionProgressDetails(job: job, showFilesList: true)
+            }
         }
         .cardStyle()
+    }
+}
+
+private struct ArchiveExtractionProgressDetails: View {
+    let job: DownloadJob
+    let showFilesList: Bool
+    @State private var isExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let totalFiles = job.archiveTotalFiles, totalFiles > 0 {
+                let extracted = job.archiveExtractedFiles ?? 0
+                let written = ByteCountFormatter.string(
+                    fromByteCount: job.archiveUncompressedWritten ?? 0,
+                    countStyle: .file
+                )
+                let uncompTotal = ByteCountFormatter.string(
+                    fromByteCount: job.archiveUncompressedTotal ?? 0,
+                    countStyle: .file
+                )
+                HStack(spacing: 8) {
+                    Text(L10n.f("Extracted %lld of %lld files", Int64(extracted), Int64(totalFiles)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text("\(written) / \(uncompTotal)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    if let current = job.archiveCurrentEntry, !current.isEmpty, job.status.isActive {
+                        Text("· \(current)")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+
+            if showFilesList, let paths = job.archiveEntryPaths, !paths.isEmpty {
+                DisclosureGroup(
+                    L10n.f("Selected files (%lld)", Int64(job.archiveTotalFiles ?? paths.count)),
+                    isExpanded: $isExpanded
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(paths.prefix(50).enumerated()), id: \.offset) { _, entryPath in
+                            Text(entryPath)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        let total = job.archiveTotalFiles ?? paths.count
+                        if total > 50 {
+                            Text(L10n.f("...and %lld more", Int64(total - 50)))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -748,6 +822,10 @@ private struct HistoryDownloadCard: View {
                     .foregroundStyle(job.status == .failed ? Color.red : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+            }
+
+            if job.engineID == .archiveExtract {
+                ArchiveExtractionProgressDetails(job: job, showFilesList: true)
             }
 
             HStack(spacing: 8) {

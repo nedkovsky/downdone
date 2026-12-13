@@ -11,6 +11,7 @@ enum DownloadEngineKind: String, Codable, Hashable, Sendable, CaseIterable {
     case torrent
     case p2pShare
     case lanShare
+    case archiveExtract
 
     var title: String {
         switch self {
@@ -24,6 +25,7 @@ enum DownloadEngineKind: String, Codable, Hashable, Sendable, CaseIterable {
         case .torrent: "BitTorrent (aria2)"
         case .p2pShare: L10n.t("Direct P2P Transfer")
         case .lanShare: L10n.t("LAN")
+        case .archiveExtract: L10n.t("Archive Extraction")
         }
     }
 }

@@ -227,6 +227,12 @@ pub(crate) fn job_dto_with_accounts(
         is_seeding,
         can_stop_seeding,
         thumbnail_url: p.media_thumbnail_url.clone(),
+        archive_extracted_files: j.archive_extracted_files(),
+        archive_total_files: j.archive_total_files(),
+        archive_uncompressed_written: j.archive_uncompressed_written(),
+        archive_uncompressed_total: j.archive_uncompressed_total(),
+        archive_current_entry: j.archive_current_entry.clone(),
+        archive_entry_paths: j.archive_entry_paths(),
     }
 }
 #[tauri::command]
@@ -3708,6 +3714,169 @@ pub async fn archive_cache_stats(state: Shared<'_>) -> Result<ArchiveCacheStatsD
 #[tauri::command]
 pub async fn archive_cache_clear(state: Shared<'_>) -> Result<u64, CommandError> {
     Ok(state.archive_index_cache.clear_all().await)
+}
+
+#[tauri::command]
+pub async fn archive_check_conflicts(
+    state: Shared<'_>,
+    session_id: String,
+    selected_ids: Vec<String>,
+    destination_dir: String,
+) -> Result<usize, CommandError> {
+    let session = state
+        .archive_sessions
+        .get_session(&session_id)
+        .await
+        .ok_or_else(|| CommandError::new("archive", "Archive session expired."))?;
+    let selected: Vec<_> = if selected_ids.is_empty() {
+        session.index.entries.clone()
+    } else {
+        let set: std::collections::HashSet<String> = selected_ids.into_iter().collect();
+        session.index.expanded_entries(&set)
+    };
+    let stem = Path::new(&session.index.archive_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&session.index.archive_name);
+    let dest_root = PathBuf::from(&destination_dir).join(stem);
+    let mut conflicts = 0usize;
+    for entry in selected.into_iter().filter(|e| !e.is_directory) {
+        let mut p = dest_root.clone();
+        for comp in entry.path.split('/').filter(|s| !s.is_empty()) {
+            p.push(comp);
+        }
+        if p.exists() {
+            conflicts += 1;
+        }
+    }
+    Ok(conflicts)
+}
+
+#[tauri::command]
+pub async fn archive_extract(
+    state: Shared<'_>,
+    request: ArchiveExtractRequest,
+) -> Result<Vec<String>, CommandError> {
+    use downdone_core::archive::{
+        default_available_space, ArchiveExtractionPlan, EXTRACTION_TEMP_HEADROOM_BYTES,
+    };
+
+    let session = state
+        .archive_sessions
+        .get_session(&request.session_id)
+        .await
+        .ok_or_else(|| CommandError::new("archive", "Archive session expired."))?;
+
+    let raw_selected: Vec<_> = if request.selected_ids.is_empty() {
+        session.index.entries.clone()
+    } else {
+        let set: std::collections::HashSet<String> = request.selected_ids.into_iter().collect();
+        session.index.expanded_entries(&set)
+    };
+    let extractable: Vec<_> = raw_selected
+        .into_iter()
+        .filter(|e| {
+            e.is_directory || (!e.is_symlink && !e.is_encrypted && e.is_method_supported())
+        })
+        .collect();
+    let file_entries: Vec<_> = extractable.iter().filter(|e| !e.is_directory).collect();
+    if extractable.is_empty() {
+        return Err(CommandError::new(
+            "archive",
+            "No extractable entries selected.",
+        ));
+    }
+
+    let compressed_total: u64 = file_entries.iter().map(|e| e.compressed_size).sum();
+    let uncompressed_total: u64 = file_entries.iter().map(|e| e.uncompressed_size).sum();
+    let stem = Path::new(&session.index.archive_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&session.index.archive_name);
+    let dest_root = PathBuf::from(&request.destination_dir).join(stem);
+
+    let required_with_headroom = if uncompressed_total > 0 {
+        uncompressed_total.saturating_add(EXTRACTION_TEMP_HEADROOM_BYTES)
+    } else {
+        0
+    };
+    if required_with_headroom > 0 {
+        if let Some(avail) = default_available_space(&dest_root) {
+            if avail < required_with_headroom {
+                return Err(CommandError::new(
+                    "diskSpace",
+                    format!(
+                        "Not enough free disk space (required {} B, available {} B).",
+                        required_with_headroom, avail
+                    ),
+                ));
+            }
+        }
+    }
+
+    let job_id = Uuid::new_v4();
+    let plan = ArchiveExtractionPlan::make(
+        job_id,
+        &session.index,
+        extractable.clone(),
+        &session.target,
+        &request.archive_parent_path,
+        request.allow_overwrite,
+    )
+    .map_err(|e| CommandError::new("archive", e.to_string()))?;
+    state
+        .archive_plan_store
+        .save(&plan)
+        .map_err(|e| CommandError::new("archive", e.to_string()))?;
+
+    let display_name = if file_entries.len() == 1 {
+        format!("{} → {}", session.index.archive_name, file_entries[0].name)
+    } else {
+        format!("{} ({} items)", session.index.archive_name, file_entries.len())
+    };
+    let entry_paths: Vec<String> = file_entries
+        .iter()
+        .take(200)
+        .map(|e| e.path.clone())
+        .collect();
+
+    let mut meta = std::collections::BTreeMap::new();
+    meta.insert("archiveJobId".into(), job_id.to_string());
+    meta.insert("archiveExtractedFiles".into(), "0".into());
+    meta.insert("archiveTotalFiles".into(), file_entries.len().to_string());
+    meta.insert("archiveUncompressedWritten".into(), "0".into());
+    meta.insert(
+        "archiveUncompressedTotal".into(),
+        i64::try_from(uncompressed_total)
+            .unwrap_or(i64::MAX)
+            .to_string(),
+    );
+    if let Ok(paths_json) = serde_json::to_string(&entry_paths) {
+        meta.insert("archiveEntryPaths".into(), paths_json);
+    }
+    let req = DownloadRequest {
+        account_id: request.account_id,
+        remote_name: request.remote_name,
+        public_key: None,
+        provider_id: request.provider_id,
+        engine_id: DownloadEngineKind::ArchiveExtract,
+        direction: downdone_core::models::download_job::JobDirection::Download,
+        destination_remote_path: String::new(),
+        is_directory: true,
+        resource_type: LinkResourceType::Folder,
+        source_path: request.archive_path,
+        name: display_name,
+        local_path: dest_root.to_string_lossy().into_owned(),
+        expected_size: Some(i64::try_from(compressed_total).unwrap_or(i64::MAX)),
+        allow_overwrite: request.allow_overwrite,
+        metadata: meta,
+        torrent: None,
+        transient_source_url: None,
+    };
+    let ids = state.download_manager.enqueue(vec![req]);
+    Ok(ids.into_iter().map(|id| id.to_string()).collect())
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, String> {

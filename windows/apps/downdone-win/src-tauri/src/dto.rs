@@ -121,6 +121,12 @@ pub struct DownloadJobDto {
     pub is_seeding: bool,
     pub can_stop_seeding: bool,
     pub thumbnail_url: Option<String>,
+    pub archive_extracted_files: Option<usize>,
+    pub archive_total_files: Option<usize>,
+    pub archive_uncompressed_written: Option<i64>,
+    pub archive_uncompressed_total: Option<i64>,
+    pub archive_current_entry: Option<String>,
+    pub archive_entry_paths: Option<Vec<String>>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -461,4 +467,18 @@ pub struct ArchiveCacheStatsDto {
     pub total_bytes: u64,
     pub item_count: usize,
     pub max_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveExtractRequest {
+    pub session_id: String,
+    pub selected_ids: Vec<String>,
+    pub destination_dir: String,
+    pub allow_overwrite: bool,
+    pub account_id: String,
+    pub remote_name: String,
+    pub provider_id: String,
+    pub archive_path: String,
+    pub archive_parent_path: String,
 }

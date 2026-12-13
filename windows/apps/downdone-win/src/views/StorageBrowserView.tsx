@@ -429,7 +429,40 @@ export function StorageBrowserView({
               setOpenedArchive(null);
               void downloadSingleItem(target);
             }}
-            onExtractSelection={(_sessionId, _ids) => {}}
+            onExtractSelection={(sessionId, ids) => {
+              const archiveItem = openedArchive;
+              const currentAcc = account;
+              if (!archiveItem || !currentAcc) return;
+              void (async () => {
+                try {
+                  const destination = await api.pickDownloadFolder(settings.defaultDownloadDir);
+                  if (!destination) return;
+                  const conflicts = await api.archiveCheckConflicts(sessionId, ids, destination);
+                  let allowOverwrite = false;
+                  if (conflicts > 0) {
+                    const choice = await onConflict([archiveItem.name], `${conflicts} files already exist in ${destination}`);
+                    if (choice === 'cancel') return;
+                    allowOverwrite = choice === 'replace';
+                  }
+                  const idx = archiveItem.remotePath.lastIndexOf('/');
+                  const parentPath = idx >= 0 ? archiveItem.remotePath.slice(0, idx) : '';
+                  await api.archiveExtract({
+                    sessionId,
+                    selectedIds: ids,
+                    destinationDir: destination,
+                    allowOverwrite,
+                    accountId: currentAcc.id,
+                    remoteName: currentAcc.remoteName,
+                    providerId: currentAcc.provider,
+                    archivePath: archiveItem.remotePath,
+                    archiveParentPath: parentPath,
+                  });
+                  onToast(ru ? 'Распаковка добавлена в очередь' : 'Archive extraction enqueued');
+                } catch (e) {
+                  setError(errorMessage(e));
+                }
+              })();
+            }}
           />
         </section>
       </main>

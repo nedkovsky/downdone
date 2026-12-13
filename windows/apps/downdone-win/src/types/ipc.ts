@@ -101,6 +101,24 @@ export interface DownloadJobDto {
   isSeeding: boolean;
   canStopSeeding: boolean;
   thumbnailUrl: string | null;
+  archiveExtractedFiles?: number | null;
+  archiveTotalFiles?: number | null;
+  archiveUncompressedWritten?: number | null;
+  archiveUncompressedTotal?: number | null;
+  archiveCurrentEntry?: string | null;
+  archiveEntryPaths?: string[] | null;
+}
+
+export interface ArchiveExtractRequest {
+  sessionId: string;
+  selectedIds: string[];
+  destinationDir: string;
+  allowOverwrite: boolean;
+  accountId: string;
+  remoteName: string;
+  providerId: string;
+  archivePath: string;
+  archiveParentPath: string;
 }
 
 export interface DownloadEventDto {
