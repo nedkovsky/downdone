@@ -1,5 +1,7 @@
 pub mod cache;
+pub mod decoder;
 pub mod reader;
+pub mod service;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

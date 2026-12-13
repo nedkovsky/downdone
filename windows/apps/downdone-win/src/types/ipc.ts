@@ -595,3 +595,46 @@ export interface LocalDirectoryEntry {
   directory: boolean;
   bytes: number | null;
 }
+
+export type PreviewTargetDto =
+  | {
+      kind: 'cloud';
+      accountId: string;
+      remotePath: string;
+      name: string;
+      sizeBytes: number | null;
+      modifiedAt: string | null;
+    }
+  | {
+      kind: 'local';
+      diskId: string;
+      parts: string[];
+      name: string;
+      sizeBytes: number | null;
+    };
+
+export type PreviewOpenDto =
+  | {
+      kind: 'loaded';
+      dataBase64: string;
+      format: string;
+      mimeType: string;
+      originalWidth: number | null;
+      originalHeight: number | null;
+      originalSize: number | null;
+      bytesTransferred: number;
+      sourceTier: string;
+      pageCount: number | null;
+    }
+  | {
+      kind: 'needsConfirmation';
+      size: number | null;
+      limit: number;
+      isEvictedPlaceholder: boolean;
+    };
+
+export interface PreviewCacheStatsDto {
+  totalBytes: number;
+  entryCount: number;
+  maxBytes: number;
+}

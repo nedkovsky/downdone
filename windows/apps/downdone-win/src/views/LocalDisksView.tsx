@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
-import { ChevronRight, File, Folder, HardDrive, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { ChevronRight, Eye, File, Folder, HardDrive, RefreshCw } from 'lucide-react';
 import { api } from '../api/tauri';
+import { CloudPreviewModal, type PreviewModalItem } from '../components/CloudPreviewModal';
 import { errorMessage } from '../components/RenameAccountModal';
-import { createTranslator } from '../i18n/translations';
+import { createTranslator, resolveLanguage } from '../i18n/translations';
 import type { Language, LocalDisk, LocalDirectoryEntry } from '../types/ipc';
 import { formatBytes } from '../utils/format';
+import { buildPreviewQueue, isPreviewableName } from '../utils/preview';
 
 interface Location {
   disk: LocalDisk;
@@ -13,9 +15,13 @@ interface Location {
 
 export function LocalDisksView({ language }: { language: Language }) {
   const t = createTranslator(language);
+  const ru = resolveLanguage(language) === 'ru';
   const [location, setLocation] = useState<Location | null>(null);
   const [disks, setDisks] = useState<LocalDisk[]>([]);
   const [entries, setEntries] = useState<LocalDirectoryEntry[]>([]);
+  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [previewSession, setPreviewSession] = useState<{ items: PreviewModalItem[]; initialIndex: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ entry: LocalDirectoryEntry; x: number; y: number } | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(true);
   const [refresh, setRefresh] = useState(0);
@@ -24,6 +30,7 @@ export function LocalDisksView({ language }: { language: Language }) {
     let current = true;
     setBusy(true);
     setEntries([]);
+    setSelectedName(null);
     setError('');
     async function load() {
       if (location) {
@@ -40,6 +47,65 @@ export function LocalDisksView({ language }: { language: Language }) {
     return () => { current = false; };
   }, [location, refresh]);
 
+  const previewableEntries = buildPreviewQueue(
+    entries,
+    (entry) => entry.directory,
+    (entry) => entry.name,
+  );
+  const selectedPreviewEntry =
+    previewableEntries.find((entry) => entry.name === selectedName) ?? null;
+
+  const openPreviewForEntry = useCallback(
+    (entry: LocalDirectoryEntry) => {
+      if (!location || entry.directory || !isPreviewableName(entry.name)) return;
+      const modalItems: PreviewModalItem[] = previewableEntries.map((row) => ({
+        id: row.name,
+        name: row.name,
+        sizeBytes: row.bytes,
+        target: {
+          kind: 'local',
+          diskId: location.disk.id,
+          parts: [...location.parts, row.name],
+          name: row.name,
+          sizeBytes: row.bytes,
+        },
+      }));
+      const initialIndex = modalItems.findIndex((m) => m.id === entry.name);
+      if (initialIndex < 0) return;
+      setContextMenu(null);
+      setPreviewSession({ items: modalItems, initialIndex });
+    },
+    [location, previewableEntries],
+  );
+
+  useEffect(() => {
+    const closeMenu = () => setContextMenu(null);
+    window.addEventListener('click', closeMenu);
+    return () => window.removeEventListener('click', closeMenu);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (previewSession) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.code === 'Space' && selectedPreviewEntry) {
+        event.preventDefault();
+        openPreviewForEntry(selectedPreviewEntry);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openPreviewForEntry, previewSession, selectedPreviewEntry]);
+
   const goUp = () => {
     if (!location || location.parts.length === 0) setLocation(null);
     else setLocation({ disk: location.disk, parts: location.parts.slice(0, -1) });
@@ -49,6 +115,16 @@ export function LocalDisksView({ language }: { language: Language }) {
       <div className="toolbar">
         <h2>{t('localDisks')}</h2>
         {location && <button onClick={goUp}>{t('back')}</button>}
+        {location && (
+          <button
+            disabled={!selectedPreviewEntry}
+            title={ru ? 'Предпросмотр' : 'Preview'}
+            aria-label={ru ? 'Предпросмотр' : 'Preview'}
+            onClick={() => selectedPreviewEntry && openPreviewForEntry(selectedPreviewEntry)}
+          >
+            <Eye size={16} />
+          </button>
+        )}
         <button aria-label={t('refreshDisks')} title={t('refreshDisks')} onClick={() => setRefresh((v) => v + 1)}>
           <RefreshCw size={16}/>
         </button>
@@ -64,17 +140,67 @@ export function LocalDisksView({ language }: { language: Language }) {
             <ChevronRight size={16}/>
           </button>
         )) : entries.length === 0 ? <p className="muted">{t('empty')}</p> : entries.map((entry) => (
-          <button className="list-row" key={entry.name} onClick={() => {
-            const parts = [...location.parts, entry.name];
-            if (entry.directory) setLocation({ disk: location.disk, parts });
-            else void api.openLocalItem(location.disk.id, parts).catch((e) => setError(errorMessage(e)));
-          }}>
+          <button
+            className={`list-row${selectedName === entry.name ? ' row-focused' : ''}`}
+            key={entry.name}
+            onClick={() => setSelectedName(entry.name)}
+            onDoubleClick={() => {
+              const parts = [...location.parts, entry.name];
+              if (entry.directory) setLocation({ disk: location.disk, parts });
+              else if (isPreviewableName(entry.name)) openPreviewForEntry(entry);
+              else void api.openLocalItem(location.disk.id, parts).catch((e) => setError(errorMessage(e)));
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setSelectedName(entry.name);
+              setContextMenu({ entry, x: e.clientX, y: e.clientY });
+            }}
+          >
             {entry.directory ? <Folder size={18}/> : <File size={18}/>}
             <strong>{entry.name}</strong>
             {entry.bytes != null && <small>{formatBytes(entry.bytes)}</small>}
             {entry.directory && <ChevronRight size={16}/>}
           </button>
         ))
+      )}
+      {contextMenu && location && (
+        <div
+          className="preview-context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {!contextMenu.entry.directory && isPreviewableName(contextMenu.entry.name) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => openPreviewForEntry(contextMenu.entry)}
+            >
+              <Eye size={14} /> {ru ? 'Предпросмотр' : 'Preview'}
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const entry = contextMenu.entry;
+              setContextMenu(null);
+              const parts = [...location.parts, entry.name];
+              if (entry.directory) setLocation({ disk: location.disk, parts });
+              else void api.openLocalItem(location.disk.id, parts).catch((e) => setError(errorMessage(e)));
+            }}
+          >
+            {ru ? 'Открыть' : 'Open'}
+          </button>
+        </div>
+      )}
+      {previewSession && (
+        <CloudPreviewModal
+          items={previewSession.items}
+          initialIndex={previewSession.initialIndex}
+          language={language}
+          onClose={() => setPreviewSession(null)}
+        />
       )}
     </section>
   );

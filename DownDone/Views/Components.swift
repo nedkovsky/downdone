@@ -6,6 +6,7 @@ struct FileRowView: View {
     let item: StorageItem
     let onOpen: () -> Void
     let onDownload: () -> Void
+    var onPreview: (() -> Void)? = nil
 
     var body: some View {
         if item.isDirectory {
@@ -55,6 +56,15 @@ struct FileRowView: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: onOpen)
         .contextMenu {
+            if let onPreview, !item.isDirectory, PreviewFormat.isSupported(fileName: item.name, mimeType: item.mimeType) {
+                Button {
+                    onPreview()
+                } label: {
+                    Label(L10n.t("Preview"), systemImage: "eye")
+                }
+                Divider()
+            }
+
             Button {
                 onDownload()
             } label: {

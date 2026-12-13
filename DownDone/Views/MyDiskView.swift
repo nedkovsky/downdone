@@ -4,6 +4,7 @@ import SwiftUI
 struct StorageBrowserView: View {
     @EnvironmentObject private var accountManager: AccountManager
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var previewService: PreviewService
     @ObservedObject var viewModel: StorageBrowserViewModel
     var onOpenSettings: () -> Void = {}
 
@@ -11,6 +12,7 @@ struct StorageBrowserView: View {
     @State private var uploadNotice: String?
     @State private var seenCompletedUploadIDs: Set<UUID> = []
     @State private var planRequest: CloudPlanRequest?
+    @State private var spaceKeyMonitor: Any?
 
     var body: some View {
         Group {
@@ -50,6 +52,10 @@ struct StorageBrowserView: View {
         }
         .onAppear {
             rememberExistingUploadCompletions()
+            installSpaceMonitor()
+        }
+        .onDisappear {
+            removeSpaceMonitor()
         }
     }
 
@@ -89,6 +95,16 @@ struct StorageBrowserView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .help(L10n.t("Upload to the current remote folder"))
+
+                Button {
+                    previewSelected()
+                } label: {
+                    Image(systemName: "eye")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(selectedPreviewItem == nil)
+                .help(L10n.t("Preview"))
 
                 Button {
                     downloadSelection()
@@ -162,6 +178,9 @@ struct StorageBrowserView: View {
                     },
                     onDownload: {
                         downloadFromContextMenu(item)
+                    },
+                    onPreview: {
+                        openPreview(for: item)
                     }
                 )
                 .tag(item.id)
@@ -415,6 +434,62 @@ struct StorageBrowserView: View {
             startDownload(selectedItems)
         } else {
             startDownload([item])
+        }
+    }
+
+    // MARK: - Preview
+
+    private var previewableItems: [PreviewableItem] {
+        let connection = viewModel.connection
+        let account = connection.flatMap { accountManager.account(for: $0) }
+        return viewModel.items.compactMap { item in
+            PreviewableItem.fromStorageItem(item, connection: connection, account: account)
+        }
+    }
+
+    private var selectedPreviewItem: StorageItem? {
+        viewModel.items.first {
+            selection.contains($0.id)
+                && !$0.isDirectory
+                && PreviewFormat.isSupported(fileName: $0.name, mimeType: $0.mimeType)
+        }
+    }
+
+    private func previewSelected() {
+        guard let target = selectedPreviewItem else { return }
+        openPreview(for: target)
+    }
+
+    private func openPreview(for item: StorageItem) {
+        let list = previewableItems
+        guard let previewItem = list.first(where: { $0.id == item.id }) else { return }
+        previewService.open(item: previewItem, in: list) { chosen in
+            guard let storageItem = chosen.storageItem else { return }
+            startDownload([storageItem])
+        }
+    }
+
+    private func installSpaceMonitor() {
+        removeSpaceMonitor()
+        spaceKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 49,
+                  !previewService.isPresented,
+                  planRequest == nil,
+                  NSApp.modalWindow == nil,
+                  let window = NSApp.keyWindow,
+                  !(window.firstResponder is NSTextView),
+                  let item = selectedPreviewItem else {
+                return event
+            }
+            openPreview(for: item)
+            return nil
+        }
+    }
+
+    private func removeSpaceMonitor() {
+        if let spaceKeyMonitor {
+            NSEvent.removeMonitor(spaceKeyMonitor)
+            self.spaceKeyMonitor = nil
         }
     }
 

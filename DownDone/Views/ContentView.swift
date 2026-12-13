@@ -7,6 +7,7 @@ struct ContentView: View {
     @EnvironmentObject private var appModel: AppModel
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var lanShareManager: LANShareManager
+    @EnvironmentObject private var previewService: PreviewService
     @EnvironmentObject private var updater: AppUpdater
     @EnvironmentObject private var localization: LocalizationManager
 
@@ -34,7 +35,8 @@ struct ContentView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
+        ZStack {
+            GeometryReader { geo in
             let isMini = geo.size.width < Self.miniThresholdWidth
             let dimWorkspace = hasPhoneRequest && !appModel.showingLinkSheet
 
@@ -197,6 +199,18 @@ struct ContentView: View {
                 .environmentObject(localization)
                 .environment(\.locale, localization.locale)
                 .opacity(hasPhoneRequest ? 0.45 : 1)
+            }
+        }
+
+            if previewService.isPresented {
+                CloudPreviewView {
+                    hostWindow?.toggleFullScreen(nil)
+                }
+                .environmentObject(previewService)
+                .environmentObject(localization)
+                .environment(\.locale, localization.locale)
+                .zIndex(100)
+                .transition(.opacity)
             }
         }
     }

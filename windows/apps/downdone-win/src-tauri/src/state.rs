@@ -39,6 +39,12 @@ use downdone_core::{
     platform::{
         ApplicationPathsProvider, DependencyLocating, ProcessRunning, SecretStore, SleepProtecting,
     },
+    preview::{
+        cache::PreviewCache,
+        reader::{CloudExecutionContext, CloudPreviewContextProvider, RemoteFileReader},
+        service::PreviewService,
+        PreviewError,
+    },
     rclone::{RcloneConfigMode, RcloneService, StorageItem},
     stores::{AccountStore, DownloadHistoryStore},
     torrent::{TorrentDownloadEngine, TorrentRuntimeConfig},
@@ -734,6 +740,8 @@ pub struct AppState {
     pub media_cache: Arc<MediaMetadataCache>,
     pub media_cookies: Arc<MediaCookieStore>,
     pub media_service: Arc<MediaService>,
+    pub preview_cache: Arc<PreviewCache>,
+    pub preview_service: Arc<PreviewService>,
     pub p2p_sends: Mutex<HashMap<String, Vec<PathBuf>>>,
     pub p2p_receives: Mutex<HashMap<String, ActiveP2pReceive>>,
     pub p2p_receive_offsets: Mutex<HashMap<String, HashMap<u32, u64>>>,
@@ -937,7 +945,7 @@ impl AppState {
         engines.insert(DownloadEngineKind::Rclone, Arc::new(rclone_engine));
         engines.insert(
             DownloadEngineKind::IcloudDrive,
-            Arc::new(ICloudDownloadEngine(accounts)),
+            Arc::new(ICloudDownloadEngine(accounts.clone())),
         );
         engines.insert(DownloadEngineKind::Aria2, Arc::new(aria2_engine));
         engines.insert(DownloadEngineKind::PublicHttp, Arc::new(public_http_engine));
@@ -978,6 +986,18 @@ impl AppState {
             temp_dir.join("mobile-transfer"),
         );
         let ftp_receiver = downdone_core::lan::ftp::FtpReceiver::new(secrets.clone());
+        let preview_cache = Arc::new(PreviewCache::with_default_limit(dir.join("PreviewCache")));
+        let preview_context = Arc::new(TauriCloudPreviewContext {
+            dependencies: dependencies.clone(),
+            runner: runner.clone(),
+            session: session.clone(),
+            coordinator: coordinator.clone(),
+            accounts: accounts.clone(),
+            secrets: secrets.clone(),
+            system_remotes: system_remotes.clone(),
+        });
+        let preview_reader = Arc::new(RemoteFileReader::new(Some(preview_context)));
+        let preview_service = Arc::new(PreviewService::new(preview_reader, preview_cache.clone()));
         let state = Self {
             paths,
             app_support_dir: dir,
@@ -1001,6 +1021,8 @@ impl AppState {
             media_cache,
             media_cookies,
             media_service,
+            preview_cache,
+            preview_service,
             p2p_sends: Mutex::new(HashMap::new()),
             p2p_receives: Mutex::new(HashMap::new()),
             p2p_receive_offsets: Mutex::new(HashMap::new()),
@@ -1348,6 +1370,71 @@ fn ensure_deletable(jobs: &[DownloadJob], id: &str) -> Result<(), CommandError> 
         ))
     } else {
         Ok(())
+    }
+}
+
+pub struct TauriCloudPreviewContext {
+    pub dependencies: Arc<DependencyManager>,
+    pub runner: Arc<dyn ProcessRunning>,
+    pub session: Arc<RcloneRuntimeSession>,
+    pub coordinator: Arc<CloudCredentialCoordinator>,
+    pub accounts: AccountStore,
+    pub secrets: Arc<dyn SecretStore>,
+    pub system_remotes: Arc<RwLock<Vec<RemoteConnection>>>,
+}
+
+#[async_trait]
+impl CloudPreviewContextProvider for TauriCloudPreviewContext {
+    async fn resolve_rclone_mode(
+        &self,
+        account_id: &str,
+    ) -> Result<CloudExecutionContext, PreviewError> {
+        let rclone_path = self
+            .dependencies
+            .sync_candidate_path("rclone")
+            .ok_or_else(|| PreviewError::OfflineOrUnavailable("rclone not found".into()))?;
+        let remotes = self
+            .system_remotes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mode = mode_for_account(account_id, &self.accounts, self.secrets.as_ref(), &remotes)
+            .map_err(|e| {
+                if e.code == "credentials" {
+                    PreviewError::AuthorizationRequired(e.message)
+                } else {
+                    PreviewError::OfflineOrUnavailable(e.message)
+                }
+            })?;
+        Ok(CloudExecutionContext {
+            rclone_path,
+            runner: Arc::clone(&self.runner),
+            session: Arc::clone(&self.session),
+            coordinator: Some(Arc::clone(&self.coordinator)),
+            mode,
+        })
+    }
+
+    async fn resolve_oauth_token(&self, account_id: &str) -> Option<(String, String)> {
+        let records = self.accounts.load().ok()?;
+        let record = records
+            .into_iter()
+            .find(|r| r.id.to_string() == account_id)?;
+        let secret = self.secrets.read_token(record.id).ok()??;
+        let credentials: CloudAccountCredentials = serde_json::from_str(&secret).ok()?;
+        let lease = self
+            .coordinator
+            .begin_operation(record.id, credentials, None)
+            .await
+            .ok()?;
+        let token_json: serde_json::Value = serde_json::from_str(&lease.credentials.token).ok()?;
+        let access_token = token_json
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        Some((access_token, record.provider_id))
     }
 }
 

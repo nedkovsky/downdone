@@ -128,6 +128,9 @@
 		BC00000000000000000E3001 /* PreviewModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3001 /* PreviewModels.swift */; };
 		BC00000000000000000E3002 /* PreviewCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3002 /* PreviewCache.swift */; };
 		BC00000000000000000E3003 /* RemoteFileReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3003 /* RemoteFileReader.swift */; };
+		BC00000000000000000E3004 /* ImagePreviewDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3004 /* ImagePreviewDecoder.swift */; };
+		BC00000000000000000E3005 /* PreviewService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3005 /* PreviewService.swift */; };
+		BC00000000000000000E3006 /* CloudPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3006 /* CloudPreviewView.swift */; };
 		BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B1 /* P2PCryptoProtocol.swift */; };
 		BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B2 /* P2PFileManifest.swift */; };
 		BC00000000000000000000B3 /* P2PTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B3 /* P2PTransport.swift */; };
@@ -304,6 +307,9 @@
 		FB00000000000000000E3001 /* PreviewModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewModels.swift; sourceTree = "<group>"; };
 		FB00000000000000000E3002 /* PreviewCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewCache.swift; sourceTree = "<group>"; };
 		FB00000000000000000E3003 /* RemoteFileReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteFileReader.swift; sourceTree = "<group>"; };
+		FB00000000000000000E3004 /* ImagePreviewDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImagePreviewDecoder.swift; sourceTree = "<group>"; };
+		FB00000000000000000E3005 /* PreviewService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewService.swift; sourceTree = "<group>"; };
+		FB00000000000000000E3006 /* CloudPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPreviewView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B1 /* P2PCryptoProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PCryptoProtocol.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B2 /* P2PFileManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PFileManifest.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B3 /* P2PTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PTransport.swift; sourceTree = "<group>"; };
@@ -583,6 +589,8 @@
 				FB00000000000000000D1022 /* MobileTransferFiles.swift */,
 				FB00000000000000000E3002 /* PreviewCache.swift */,
 				FB00000000000000000E3003 /* RemoteFileReader.swift */,
+				FB00000000000000000E3004 /* ImagePreviewDecoder.swift */,
+				FB00000000000000000E3005 /* PreviewService.swift */,
 				FB00000000000000000D1021 /* MobileShareServer.swift */,
 				FB00000000000000000D1028 /* FTPShareServer.swift */,
 				FB00000000000000000D1052 /* LocalStorage.swift */,
@@ -637,6 +645,7 @@
 				FB00000000000000000000C5 /* BentoHomeView.swift */,
 				FB00000000000000000000C6 /* AllStoragesView.swift */,
 				FB00000000000000000D1053 /* LocalFilesView.swift */,
+				FB00000000000000000E3006 /* CloudPreviewView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -939,6 +948,9 @@
 				BC00000000000000000E3001 /* PreviewModels.swift in Sources */,
 				BC00000000000000000E3002 /* PreviewCache.swift in Sources */,
 				BC00000000000000000E3003 /* RemoteFileReader.swift in Sources */,
+				BC00000000000000000E3004 /* ImagePreviewDecoder.swift in Sources */,
+				BC00000000000000000E3005 /* PreviewService.swift in Sources */,
+				BC00000000000000000E3006 /* CloudPreviewView.swift in Sources */,
 				BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */,
 				BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */,
 				BC00000000000000000000B3 /* P2PTransport.swift in Sources */,

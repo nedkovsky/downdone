@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct LocalFilesView: View {
+    @EnvironmentObject private var previewService: PreviewService
+
     private struct Location {
         let folder: URL
         let root: URL
@@ -17,6 +19,8 @@ struct LocalFilesView: View {
     @State private var location: Location?
     @State private var listing = Listing.loading
     @State private var refreshID = UUID()
+    @State private var selectedEntryID: URL?
+    @State private var spaceKeyMonitor: Any?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -50,6 +54,8 @@ struct LocalFilesView: View {
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in refresh() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refresh() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didRenameVolumeNotification)) { _ in refresh() }
+        .onAppear { installSpaceMonitor() }
+        .onDisappear { removeSpaceMonitor() }
     }
 
     private func diskList(_ disks: [LocalDisk]) -> some View {
@@ -110,6 +116,16 @@ struct LocalFilesView: View {
                 .layoutPriority(1)
 
             Spacer(minLength: 0)
+            if currentFolderEntries.contains(where: { !$0.isDirectory && PreviewFormat.isSupported(fileName: $0.name) }) {
+                Button {
+                    previewSelectedLocal()
+                } label: {
+                    Label(L10n.t("Preview"), systemImage: "eye")
+                        .labelStyle(.iconOnly)
+                }
+                .help(L10n.t("Preview"))
+                .disabled(selectedPreviewEntry == nil)
+            }
             Button(L10n.t("Refresh"), systemImage: "arrow.clockwise", action: refresh)
                 .labelStyle(.iconOnly)
                 .help(L10n.t("Refresh"))
@@ -124,29 +140,46 @@ struct LocalFilesView: View {
     }
 
     private func fileList(_ entries: [LocalFileEntry]) -> some View {
-        List(entries) { item in
-            Button {
+        List(entries, selection: $selectedEntryID) { item in
+            HStack {
+                Label(item.name, systemImage: item.isDirectory ? "folder" : "doc")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
+                if let size = item.size {
+                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+            .tag(item.id)
+            .onTapGesture(count: 2) {
                 guard let location, validateOpen(location) else { return }
                 if item.isDirectory {
                     browse(Location(folder: item.url, root: location.root, disk: location.disk))
                 } else {
                     NSWorkspace.shared.open(item.url)
                 }
-            } label: {
-                HStack {
-                    Label(item.name, systemImage: item.isDirectory ? "folder" : "doc")
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    if let size = item.size {
-                        Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            }
+            .contextMenu {
+                if !item.isDirectory && PreviewFormat.isSupported(fileName: item.name) {
+                    Button {
+                        openLocalPreview(item)
+                    } label: {
+                        Label(L10n.t("Preview"), systemImage: "eye")
+                    }
+                    Divider()
+                }
+                Button(item.isDirectory ? L10n.t("Open") : L10n.t("Open in Default App")) {
+                    guard let location, validateOpen(location) else { return }
+                    if item.isDirectory {
+                        browse(Location(folder: item.url, root: location.root, disk: location.disk))
+                    } else {
+                        NSWorkspace.shared.open(item.url)
                     }
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
         }
         .listStyle(.inset)
     }
@@ -171,8 +204,59 @@ struct LocalFilesView: View {
     }
 
     private func browse(_ location: Location?) {
+        self.selectedEntryID = nil
         self.location = location
         refresh()
+    }
+
+    private var currentFolderEntries: [LocalFileEntry] {
+        if case .folder(let entries) = listing { return entries }
+        return []
+    }
+
+    private var selectedPreviewEntry: LocalFileEntry? {
+        guard let selectedEntryID else { return nil }
+        return currentFolderEntries.first {
+            $0.id == selectedEntryID && !$0.isDirectory && PreviewFormat.isSupported(fileName: $0.name)
+        }
+    }
+
+    private func previewSelectedLocal() {
+        guard let entry = selectedPreviewEntry else { return }
+        openLocalPreview(entry)
+    }
+
+    private func openLocalPreview(_ entry: LocalFileEntry) {
+        let previewItems = currentFolderEntries.compactMap { PreviewableItem.fromLocalEntry($0) }
+        guard let target = previewItems.first(where: { $0.localURL == entry.url }) else { return }
+        previewService.open(item: target, in: previewItems) { chosen in
+            if let url = chosen.localURL {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+    }
+
+    private func installSpaceMonitor() {
+        removeSpaceMonitor()
+        spaceKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 49,
+                  !previewService.isPresented,
+                  NSApp.modalWindow == nil,
+                  let window = NSApp.keyWindow,
+                  !(window.firstResponder is NSTextView),
+                  let entry = selectedPreviewEntry else {
+                return event
+            }
+            openLocalPreview(entry)
+            return nil
+        }
+    }
+
+    private func removeSpaceMonitor() {
+        if let spaceKeyMonitor {
+            NSEvent.removeMonitor(spaceKeyMonitor)
+            self.spaceKeyMonitor = nil
+        }
     }
 
     private func refresh() {

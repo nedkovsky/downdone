@@ -16,6 +16,7 @@ struct DownDoneApp: App {
                 .environmentObject(appModel.shareManager)
                 .environmentObject(appModel.lanShareManager)
                 .environmentObject(appModel.torrentShareManager)
+                .environmentObject(appModel.previewService)
                 .environmentObject(updater)
                 .environmentObject(localization)
                 .environment(\.locale, localization.locale)

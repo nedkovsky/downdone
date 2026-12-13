@@ -42,6 +42,10 @@ use downdone_core::{
         P2pReceiveSession, P2pResumeCheckpoint, MAX_THUMBNAIL_SOURCE_BYTES,
         P2P_RESUME_WINDOW_SECS,
     },
+    preview::{
+        service::{PreviewOpenOutcome, PreviewOpenRequest},
+        PreviewError, PreviewFormat, PreviewSourceTier, RemoteFileTarget,
+    },
     rclone::{RcloneConfigMode, RcloneService, StorageItemKind},
     torrent::{
         clear_metadata_cache, create_torrent_from_path, parse_magnet_uri, parse_torrent_bytes,
@@ -3269,6 +3273,197 @@ fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+fn preview_source_tier_str(tier: PreviewSourceTier) -> String {
+    match tier {
+        PreviewSourceTier::Cache => "cache",
+        PreviewSourceTier::ProviderThumbnail => "providerThumbnail",
+        PreviewSourceTier::EmbeddedThumbnail => "embeddedThumbnail",
+        PreviewSourceTier::PartialRead => "partialRead",
+        PreviewSourceTier::FullDownload => "fullDownload",
+        PreviewSourceTier::LocalDirect => "localDirect",
+    }
+    .into()
+}
+
+fn preview_format_str(fmt: PreviewFormat) -> String {
+    match fmt {
+        PreviewFormat::Jpeg => "jpeg",
+        PreviewFormat::Png => "png",
+        PreviewFormat::Webp => "webp",
+        PreviewFormat::Gif => "gif",
+        PreviewFormat::Heic => "heic",
+        PreviewFormat::Heif => "heif",
+        PreviewFormat::Tiff => "tiff",
+        PreviewFormat::Pdf => "pdf",
+        PreviewFormat::Raw => "raw",
+    }
+    .into()
+}
+
+fn resolve_preview_request(
+    state: &AppState,
+    target: PreviewTargetDto,
+    force_download: bool,
+) -> Result<PreviewOpenRequest, CommandError> {
+    match target {
+        PreviewTargetDto::Cloud {
+            account_id,
+            remote_path,
+            name,
+            size_bytes,
+            modified_at,
+        } => {
+            let format = PreviewFormat::from_name(&name, None)
+                .ok_or_else(|| CommandError::new("preview", "Unsupported preview format"))?;
+            let account = state
+                .accounts()?
+                .into_iter()
+                .find(|a| a.id == account_id)
+                .ok_or_else(|| CommandError::new("account", "Account not found"))?;
+            let modified = modified_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            let remote_target = if account.source == AccountSource::LocalFolder {
+                let root_dir = account.folder_path.ok_or_else(|| {
+                    CommandError::new("preview", "iCloud Drive folder is unavailable")
+                })?;
+                RemoteFileTarget::ICloud {
+                    account_id: account.id.clone(),
+                    root_dir,
+                    relative_path: remote_path.clone(),
+                    known_size: size_bytes,
+                    known_modified: modified,
+                }
+            } else {
+                RemoteFileTarget::Cloud {
+                    account_id: account.id.clone(),
+                    provider_id: account.provider_id.clone(),
+                    remote_name: account.remote_name.clone(),
+                    path: remote_path.clone(),
+                    item_id: None,
+                    known_size: size_bytes,
+                    known_modified: modified,
+                }
+            };
+            Ok(PreviewOpenRequest {
+                id: format!("{account_id}:{remote_path}"),
+                name,
+                format,
+                target: remote_target,
+                force_download,
+            })
+        }
+        PreviewTargetDto::Local {
+            disk_id,
+            parts,
+            name,
+            size_bytes,
+        } => {
+            let format = PreviewFormat::from_name(&name, None)
+                .ok_or_else(|| CommandError::new("preview", "Unsupported preview format"))?;
+            let path = downdone_core::local_disks::path_on_disk(&disk_id, &parts)
+                .map_err(|e| err("preview", e))?;
+            Ok(PreviewOpenRequest {
+                id: path.to_string_lossy().into_owned(),
+                name,
+                format,
+                target: RemoteFileTarget::Local {
+                    path,
+                    account_id: format!("local:{disk_id}"),
+                    known_size: size_bytes,
+                    known_modified: None,
+                },
+                force_download,
+            })
+        }
+    }
+}
+
+fn map_preview_error(error: PreviewError) -> CommandError {
+    let code = match &error {
+        PreviewError::AuthorizationRequired(_) => "credentials",
+        PreviewError::Cancelled => "cancelled",
+        PreviewError::UnsupportedFormat(_) => "unsupported",
+        PreviewError::PasswordProtected => "password_protected",
+        PreviewError::CorruptedFile(_) => "corrupted",
+        _ => "preview",
+    };
+    CommandError::new(code, error.to_string())
+}
+
+#[tauri::command]
+pub async fn preview_open(
+    state: Shared<'_>,
+    target: PreviewTargetDto,
+    force_download: bool,
+) -> Result<PreviewOpenDto, CommandError> {
+    let req = resolve_preview_request(&state, target, force_download)?;
+    let outcome = state
+        .preview_service
+        .open(req)
+        .await
+        .map_err(map_preview_error)?;
+    match outcome {
+        PreviewOpenOutcome::Loaded(payload) => Ok(PreviewOpenDto::Loaded {
+            data_base64: base64_encode(&payload.data),
+            format: preview_format_str(payload.format),
+            mime_type: payload.mime_type,
+            original_width: payload.original_width,
+            original_height: payload.original_height,
+            original_size: payload.original_size,
+            bytes_transferred: payload.bytes_transferred,
+            source_tier: preview_source_tier_str(payload.source_tier),
+            page_count: payload.page_count,
+        }),
+        PreviewOpenOutcome::NeedsConfirmation {
+            size,
+            limit,
+            is_evicted_placeholder,
+        } => Ok(PreviewOpenDto::NeedsConfirmation {
+            size,
+            limit,
+            is_evicted_placeholder,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn preview_cancel(state: Shared<'_>) -> Result<(), CommandError> {
+    state.preview_service.cancel_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn preview_prefetch(
+    state: Shared<'_>,
+    targets: Vec<PreviewTargetDto>,
+) -> Result<(), CommandError> {
+    let mut requests = Vec::new();
+    for t in targets.into_iter().take(4) {
+        if let Ok(req) = resolve_preview_request(&state, t, false) {
+            requests.push(req);
+        }
+    }
+    state.preview_service.prefetch_small_thumbnails(requests).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn preview_cache_stats(state: Shared<'_>) -> Result<PreviewCacheStatsDto, CommandError> {
+    let stats = state.preview_service.cache_stats().await;
+    Ok(PreviewCacheStatsDto {
+        total_bytes: stats.total_bytes,
+        entry_count: stats.entry_count,
+        max_bytes: stats.max_bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn preview_cache_clear(state: Shared<'_>) -> Result<u64, CommandError> {
+    Ok(state.preview_service.clear_cache().await)
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, String> {

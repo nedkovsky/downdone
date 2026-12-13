@@ -238,6 +238,7 @@ final class AppModel: ObservableObject {
     let torrentShareManager: TorrentShareSessionManager
     let dependencyManager: DependencyManager
     let componentInstaller: ComponentInstaller
+    let previewService: PreviewService
 
     private let browsers: BrowserStore
     private var hasStarted = false
@@ -293,7 +294,12 @@ final class AppModel: ObservableObject {
         self.shareManager = P2PShareSessionManager()
         let lanShareManager = LANShareManager()
         self.lanShareManager = lanShareManager
-        self.torrentShareManager = TorrentShareSessionManager()
+        let torrentShareManager = TorrentShareSessionManager()
+        self.torrentShareManager = torrentShareManager
+        self.previewService = PreviewService(
+            reader: RemoteFileReader(accountProvider: accountManager),
+            cache: .shared
+        )
         self.downloads = DownloadManager(
             iCloudEngine: ICloudDownloadEngine(accountManager: accountManager),
             cloudPublicEngine: cloudPublicEngine,

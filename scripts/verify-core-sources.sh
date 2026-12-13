@@ -114,6 +114,8 @@ SERVICES_CORE=(
     DownDone/Services/MobileTransferFiles.swift
     DownDone/Services/PreviewCache.swift
     DownDone/Services/RemoteFileReader.swift
+    DownDone/Services/ImagePreviewDecoder.swift
+    DownDone/Services/PreviewService.swift
     DownDone/Utilities/SecureFiles.swift
     DownDone/Utilities/Formatters.swift
     DownDone/Utilities/Localization.swift

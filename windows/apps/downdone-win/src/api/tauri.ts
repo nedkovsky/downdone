@@ -33,6 +33,9 @@ import type {
   P2pReceiveStartedDto,
   P2pResumeCheckpoint,
   PendingOpenTargetDto,
+  PreviewCacheStatsDto,
+  PreviewOpenDto,
+  PreviewTargetDto,
   ResolvedAnyLinkDto,
   TorrentAssociationStatusDto,
   TorrentInspectionDto,
@@ -239,4 +242,11 @@ export const api = {
     listen<void>('app:close-requested', () => callback()),
 
   openUrl,
+  previewOpen: (target: PreviewTargetDto, forceDownload = false) =>
+    invoke<PreviewOpenDto>('preview_open', { target, forceDownload }),
+  previewCancel: () => invoke<void>('preview_cancel'),
+  previewPrefetch: (targets: PreviewTargetDto[]) =>
+    invoke<void>('preview_prefetch', { targets }),
+  previewCacheStats: () => invoke<PreviewCacheStatsDto>('preview_cache_stats'),
+  previewCacheClear: () => invoke<number>('preview_cache_clear'),
 };

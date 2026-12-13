@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Eye } from 'lucide-react';
 import { ask, open } from '@tauri-apps/plugin-dialog';
+import { CloudPreviewModal, type PreviewModalItem } from '../components/CloudPreviewModal';
 import { ProviderIcon } from '../components/ProviderIcon';
 import { api } from '../api/tauri';
 import { errorMessage } from '../components/RenameAccountModal';
@@ -14,6 +16,7 @@ import {
   selectedCloudPlanEntries,
 } from '../utils/cloudDownloadPlan';
 import { formatBytes, formatRelativeDate } from '../utils/format';
+import { buildPreviewQueue, isPreviewableName } from '../utils/preview';
 
 function localItemName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
@@ -69,6 +72,9 @@ export function StorageBrowserView({
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [planRequest, setPlanRequest] = useState<PlanRequest | null>(null);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [previewSession, setPreviewSession] = useState<{ items: PreviewModalItem[]; initialIndex: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ item: StorageItemDto; x: number; y: number } | null>(null);
   const loadSequence = useRef(0);
   const seenUploads = useRef<Set<string>>(new Set());
   const previousAccount = useRef(accountId);
@@ -141,8 +147,87 @@ export function StorageBrowserView({
         Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name),
     );
 
+  const previewableShown = buildPreviewQueue(
+    shown,
+    (item) => item.isDirectory,
+    (item) => item.name,
+  );
+  const activePreviewCandidate =
+    previewableShown.find((item) => item.id === focusedId) ??
+    previewableShown.find((item) => selected.includes(item.id)) ??
+    null;
+
+  const openPreviewForItem = useCallback(
+    (targetItem: StorageItemDto) => {
+      if (targetItem.isDirectory || !isPreviewableName(targetItem.name)) return;
+      const modalItems: PreviewModalItem[] = previewableShown.map((item) => ({
+        id: item.id,
+        name: item.name,
+        sizeBytes: item.sizeBytes,
+        target: {
+          kind: 'cloud',
+          accountId,
+          remotePath: item.remotePath,
+          name: item.name,
+          sizeBytes: item.sizeBytes,
+          modifiedAt: item.modifiedAt,
+        },
+      }));
+      const initialIndex = modalItems.findIndex((m) => m.id === targetItem.id);
+      if (initialIndex < 0) return;
+      setContextMenu(null);
+      setPreviewSession({ items: modalItems, initialIndex });
+    },
+    [accountId, previewableShown],
+  );
+
+  useEffect(() => {
+    const closeMenu = () => setContextMenu(null);
+    window.addEventListener('click', closeMenu);
+    return () => window.removeEventListener('click', closeMenu);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (previewSession || planRequest) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.code === 'Space' && activePreviewCandidate) {
+        event.preventDefault();
+        openPreviewForItem(activePreviewCandidate);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activePreviewCandidate, openPreviewForItem, planRequest, previewSession]);
+
   const toggle = (id: string) =>
     setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+
+  async function downloadSingleItem(item: StorageItemDto) {
+    setBusy(true);
+    try {
+      const destination = await api.pickDownloadFolder(settings.defaultDownloadDir);
+      if (!destination) return;
+      if (item.isDirectory) {
+        setPlanRequest({ roots: [item], destination });
+      } else {
+        await queue(destination, [{ item, parts: [item.name] }], false);
+      }
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function queue(
     destination: string,
@@ -335,6 +420,14 @@ export function StorageBrowserView({
             {t('uploadFolder')}
           </button>
           <button
+            disabled={!activePreviewCandidate || loading}
+            title={ru ? 'Предпросмотр' : 'Preview'}
+            aria-label={ru ? 'Предпросмотр' : 'Preview'}
+            onClick={() => activePreviewCandidate && openPreviewForItem(activePreviewCandidate)}
+          >
+            <Eye size={15} />
+          </button>
+          <button
             className="primary"
             disabled={!selected.length || busy || loading}
             onClick={() => void download()}
@@ -415,9 +508,19 @@ export function StorageBrowserView({
                 {shown.map((i) => (
                   <tr
                     key={i.id}
-                    onClick={() => toggle(i.id)}
+                    className={focusedId === i.id ? 'row-focused' : undefined}
+                    onClick={() => {
+                      setFocusedId(i.id);
+                      toggle(i.id);
+                    }}
                     onDoubleClick={() => {
                       if (i.isDirectory) setPath(i.remotePath);
+                      else if (isPreviewableName(i.name)) openPreviewForItem(i);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setFocusedId(i.id);
+                      setContextMenu({ item: i, x: e.clientX, y: e.clientY });
                     }}
                   >
                     <td>
@@ -441,6 +544,59 @@ export function StorageBrowserView({
           </div>
         )}
       </section>
+      {contextMenu && (
+        <div
+          className="preview-context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {!contextMenu.item.isDirectory && isPreviewableName(contextMenu.item.name) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => openPreviewForItem(contextMenu.item)}
+            >
+              <Eye size={14} /> {ru ? 'Предпросмотр' : 'Preview'}
+            </button>
+          )}
+          {contextMenu.item.isDirectory && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setPath(contextMenu.item.remotePath);
+                setContextMenu(null);
+              }}
+            >
+              {ru ? 'Открыть' : 'Open'}
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = contextMenu.item;
+              setContextMenu(null);
+              void downloadSingleItem(target);
+            }}
+          >
+            {t('download')}
+          </button>
+        </div>
+      )}
+      {previewSession && (
+        <CloudPreviewModal
+          items={previewSession.items}
+          initialIndex={previewSession.initialIndex}
+          language={settings.language}
+          onClose={() => setPreviewSession(null)}
+          onDownloadOriginal={(previewItem) => {
+            const found = items.find((i) => i.id === previewItem.id);
+            if (found) void downloadSingleItem(found);
+          }}
+        />
+      )}
       {planRequest && <CloudPlanDialog
         accountId={accountId}
         request={planRequest}

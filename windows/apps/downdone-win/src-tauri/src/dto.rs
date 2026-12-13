@@ -325,3 +325,57 @@ pub struct BrowserDownloadFinishedDto {
     pub success: bool,
     pub error_message: Option<String>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PreviewTargetDto {
+    #[serde(rename_all = "camelCase")]
+    Cloud {
+        account_id: String,
+        remote_path: String,
+        name: String,
+        #[serde(default)]
+        size_bytes: Option<u64>,
+        #[serde(default)]
+        modified_at: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Local {
+        disk_id: String,
+        parts: Vec<String>,
+        name: String,
+        #[serde(default)]
+        size_bytes: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PreviewOpenDto {
+    #[serde(rename_all = "camelCase")]
+    Loaded {
+        data_base64: String,
+        format: String,
+        mime_type: String,
+        original_width: Option<u32>,
+        original_height: Option<u32>,
+        original_size: Option<u64>,
+        bytes_transferred: u64,
+        source_tier: String,
+        page_count: Option<u32>,
+    },
+    #[serde(rename_all = "camelCase")]
+    NeedsConfirmation {
+        size: Option<u64>,
+        limit: u64,
+        is_evicted_placeholder: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewCacheStatsDto {
+    pub total_bytes: u64,
+    pub entry_count: usize,
+    pub max_bytes: u64,
+}

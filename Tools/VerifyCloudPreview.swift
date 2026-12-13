@@ -1,5 +1,8 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import Network
+import UniformTypeIdentifiers
 
 @main
 struct VerifyCloudPreview {
@@ -9,7 +12,9 @@ struct VerifyCloudPreview {
             try await testPreviewCacheLRUAndAccountIsolation()
             try await testRemoteFileReaderLocalRangeAndCap()
             try await testRemoteFileReaderHTTPRangeAndIgnored200Abort()
-            print("VSE PROVERKI CLOUD PREVIEW 4.1 PROYDENY")
+            try await testImageDecoderExifAndLimits()
+            try await testPreviewServiceLargeFileGateAndRapidSwitch()
+            print("VSE PROVERKI CLOUD PREVIEW 4.2 PROYDENY")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -201,6 +206,163 @@ struct VerifyCloudPreview {
             // expected
         }
         print("OK: RemoteFileReader HTTP range & 200 abort")
+    }
+
+    static func makeSolidJPEG(width: Int, height: Int, orientation: Int = 1) -> Data {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cg = ctx.makeImage()!
+        let out = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
+        let props: [CFString: Any] = [kCGImagePropertyOrientation: orientation]
+        CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+        CGImageDestinationFinalize(dest)
+        return out as Data
+    }
+
+    static func testImageDecoderExifAndLimits() async throws {
+        // Orientation 6 swaps reported width & height and caps longest side to 2560
+        let jpeg = makeSolidJPEG(width: 3000, height: 1200, orientation: 6)
+        let decoded = try await ImagePreviewDecoder.decode(data: jpeg, expectedKind: .image, maxDimension: 2560)
+        try expect(decoded.originalWidth == 1200 && decoded.originalHeight == 3000, "EXIF orientation 6 swaps W/H")
+        try expect(decoded.displayHeight <= 2560 && decoded.displayWidth <= 2560, "Caps preview to 2560px")
+
+        do {
+            _ = try await ImagePreviewDecoder.decode(data: Data("not an image".utf8), expectedKind: .image)
+            try expect(false, "Corrupted image must fail")
+        } catch PreviewError.corruptedFile {
+            // expected
+        }
+        print("OK: ImagePreviewDecoder EXIF, 2560px cap & corrupted rejection")
+    }
+
+    @MainActor
+    static func testPreviewServiceLargeFileGateAndRapidSwitch() async throws {
+        let listener = try NWListener(using: .tcp, on: .any)
+        let queue = DispatchQueue(label: "verify-2gb-gate")
+        let fullGetCountBox = CounterBox()
+        let jpeg = makeSolidJPEG(width: 120, height: 80)
+
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            final class Once: @unchecked Sendable { var done = false }
+            let once = Once()
+            listener.stateUpdateHandler = { state in
+                guard !once.done else { return }
+                if case .ready = state, let port = listener.port?.rawValue {
+                    once.done = true
+                    continuation.resume(returning: port)
+                } else if case .failed(let error) = state {
+                    once.done = true
+                    continuation.resume(throwing: error)
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: queue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
+                    let req = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                    if req.hasPrefix("HEAD ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\nAccept-Ranges: none\r\nETag: \"huge-v1\"\r\nConnection: close\r\n\r\n"
+                        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    } else if req.contains("/huge") {
+                        fullGetCountBox.increment()
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\nConnection: close\r\n\r\n"
+                        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    } else {
+                        let header = "HTTP/1.1 200 OK\r\nContent-Length: \(jpeg.count)\r\nETag: \"small-v1\"\r\nConnection: close\r\n\r\n"
+                        var payload = Data(header.utf8)
+                        payload.append(jpeg)
+                        conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+                    }
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dd-service-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = PreviewCache(rootURL: dir)
+        let service = PreviewService(reader: RemoteFileReader(), cache: cache)
+
+        let hugeTarget = RemoteFileTarget.http(
+            url: URL(string: "http://127.0.0.1:\(port)/huge.jpg")!,
+            allowLoopbackForTesting: true
+        )
+        let hugeItem = PreviewableItem(
+            id: "huge",
+            name: "huge.jpg",
+            path: "huge.jpg",
+            size: 2_147_483_648,
+            modified: nil,
+            mimeType: "image/jpeg",
+            format: .jpeg,
+            target: hugeTarget,
+            storageItem: nil,
+            localURL: nil
+        )
+        service.open(item: hugeItem, in: [hugeItem])
+        try await Task.sleep(for: .milliseconds(300))
+        if case .needsConfirmation(_, let size, _, _) = service.state {
+            try expect(size == 2_147_483_648, "2 GB confirmation gate reports 2 GB")
+        } else {
+            try expect(false, "Expected needsConfirmation for 2 GB file, got \(service.state)")
+        }
+        try expect(fullGetCountBox.value == 0, "2 GB file was never auto-downloaded")
+
+        // Test rapid switch across 5 items without stale frame leak
+        let dirLocal = dir.appendingPathComponent("local", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirLocal, withIntermediateDirectories: true)
+        var list: [PreviewableItem] = []
+        for i in 1...5 {
+            let fileURL = dirLocal.appendingPathComponent("photo-\(i).jpg")
+            try makeSolidJPEG(width: 100 + i * 10, height: 80).write(to: fileURL)
+            list.append(PreviewableItem(
+                id: "item-\(i)",
+                name: "photo-\(i).jpg",
+                path: fileURL.path,
+                size: nil,
+                modified: nil,
+                mimeType: "image/jpeg",
+                format: .jpeg,
+                target: .local(url: fileURL),
+                storageItem: nil,
+                localURL: fileURL
+            ))
+        }
+        service.open(item: list[0], in: list)
+        service.selectIndex(1)
+        service.selectIndex(2)
+        service.selectIndex(4)
+        try await Task.sleep(for: .milliseconds(400))
+        if case .loaded(let doc) = service.state {
+            try expect(doc.item.id == "item-5" && doc.originalWidth == 150, "Only latest item-5 loaded cleanly")
+        } else {
+            try expect(false, "Expected item-5 loaded, got \(service.state)")
+        }
+        print("OK: PreviewService 2 GB confirmation gate & rapid switch")
+    }
+}
+
+private final class CounterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raw = 0
+    var value: Int {
+        lock.lock(); defer { lock.unlock() }
+        return raw
+    }
+    func increment() {
+        lock.lock(); defer { lock.unlock() }
+        raw += 1
     }
 }
 
