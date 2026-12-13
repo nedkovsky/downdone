@@ -267,11 +267,241 @@ impl RemoteFileTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RangeSupportState {
+    Confirmed,
+    Unsupported,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteVersionTokenKind {
+    StrongETag,
+    RevisionId,
+    ContentHash,
+    LocalInodeMtime,
+    CompositeStrong,
+    WeakOrFallback,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteVersionToken {
+    pub kind: RemoteVersionTokenKind,
+    pub value: String,
+}
+
+impl RemoteVersionToken {
+    pub fn none() -> Self {
+        Self {
+            kind: RemoteVersionTokenKind::None,
+            value: String::new(),
+        }
+    }
+
+    pub fn is_strong(&self) -> bool {
+        !matches!(
+            self.kind,
+            RemoteVersionTokenKind::WeakOrFallback | RemoteVersionTokenKind::None
+        ) && !self.value.trim().is_empty()
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.is_strong() && other.is_strong() && self.value == other.value
+    }
+
+    pub fn is_weak_etag(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/")
+    }
+
+    pub fn strong_etag(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if Self::is_weak_etag(trimmed) {
+            Self::weak_or_fallback(trimmed)
+        } else {
+            Self {
+                kind: RemoteVersionTokenKind::StrongETag,
+                value: trimmed.to_string(),
+            }
+        }
+    }
+
+    pub fn revision_id(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::none()
+        } else {
+            Self {
+                kind: RemoteVersionTokenKind::RevisionId,
+                value: trimmed.to_string(),
+            }
+        }
+    }
+
+    pub fn content_hash(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::none()
+        } else {
+            Self {
+                kind: RemoteVersionTokenKind::ContentHash,
+                value: trimmed.to_string(),
+            }
+        }
+    }
+
+    pub fn local_inode_mtime(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::none()
+        } else {
+            Self {
+                kind: RemoteVersionTokenKind::LocalInodeMtime,
+                value: trimmed.to_string(),
+            }
+        }
+    }
+
+    pub fn composite_strong(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::none()
+        } else {
+            Self {
+                kind: RemoteVersionTokenKind::CompositeStrong,
+                value: trimmed.to_string(),
+            }
+        }
+    }
+
+    pub fn weak_or_fallback(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::none()
+        } else {
+            Self {
+                kind: RemoteVersionTokenKind::WeakOrFallback,
+                value: trimmed.to_string(),
+            }
+        }
+    }
+
+    pub fn from_http_headers(
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        size: Option<u64>,
+    ) -> Self {
+        if let Some(etag_raw) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+            if !Self::is_weak_etag(etag_raw) {
+                return Self::strong_etag(&format!("etag={etag_raw}"));
+            }
+            let mut weak = vec![format!("etag={etag_raw}")];
+            if let Some(lm) = last_modified.map(str::trim).filter(|s| !s.is_empty()) {
+                weak.push(format!("lm={lm}"));
+            }
+            if let Some(s) = size {
+                weak.push(format!("s={s}"));
+            }
+            return Self::weak_or_fallback(&weak.join(";"));
+        }
+        let mut weak = Vec::new();
+        if let Some(lm) = last_modified.map(str::trim).filter(|s| !s.is_empty()) {
+            weak.push(format!("lm={lm}"));
+        }
+        if let Some(s) = size {
+            weak.push(format!("s={s}"));
+        }
+        if weak.is_empty() {
+            Self::weak_or_fallback("http")
+        } else {
+            Self::weak_or_fallback(&weak.join(";"))
+        }
+    }
+
+    pub fn from_rclone_metadata(
+        hashes: &std::collections::BTreeMap<String, String>,
+        id: Option<&str>,
+        modified: Option<DateTime<Utc>>,
+        size: Option<u64>,
+    ) -> Self {
+        let mut strong = Vec::new();
+        for (k, v) in hashes {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                strong.push(format!("{k}={trimmed}"));
+            }
+        }
+        if !strong.is_empty() {
+            if let Some(s) = size {
+                strong.push(format!("s={s}"));
+            }
+            return if strong.len() == 1 {
+                Self::content_hash(&strong[0])
+            } else {
+                Self::composite_strong(&strong.join(";"))
+            };
+        }
+        if let (Some(id_val), Some(m), Some(s)) = (
+            id.map(str::trim).filter(|v| !v.is_empty()),
+            modified,
+            size,
+        ) {
+            return Self::composite_strong(&format!(
+                "id={id_val};m={};s={s}",
+                m.timestamp_millis()
+            ));
+        }
+        let mut weak = Vec::new();
+        if let Some(id_val) = id.map(str::trim).filter(|v| !v.is_empty()) {
+            weak.push(format!("id={id_val}"));
+        }
+        if let Some(m) = modified {
+            weak.push(format!("m={}", m.timestamp_millis()));
+        }
+        if let Some(s) = size {
+            weak.push(format!("s={s}"));
+        }
+        if weak.is_empty() {
+            Self::weak_or_fallback("cloud")
+        } else {
+            Self::weak_or_fallback(&weak.join(";"))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSourceCapabilities {
+    pub exact_size: Option<u64>,
+    pub range_support: RangeSupportState,
+    pub tail_read_supported: bool,
+    pub version_token: RemoteVersionToken,
+    pub efficiency_verified: bool,
+    pub reason: Option<String>,
+}
+
+impl RemoteSourceCapabilities {
+    pub fn supports_selective_archive_read(&self) -> bool {
+        self.exact_size.is_some()
+            && self.range_support == RangeSupportState::Confirmed
+            && self.tail_read_supported
+            && self.version_token.is_strong()
+            && self.efficiency_verified
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFileMetadata {
     pub size: Option<u64>,
+    pub range_support: RangeSupportState,
     pub supports_range: bool,
     pub version_id: String,
+    pub version_token: RemoteVersionToken,
+    pub capabilities: RemoteSourceCapabilities,
     pub supports_provider_thumbnail: bool,
     pub is_evicted_placeholder: bool,
     pub provider_file_id: Option<String>,
@@ -286,6 +516,15 @@ pub struct RemoteReadResult {
     pub bytes_transferred: u64,
     pub total_size: Option<u64>,
     pub version_id: String,
+    pub version_token: RemoteVersionToken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferMetrics {
+    pub requests_count: usize,
+    pub bytes_transferred: u64,
+    pub range_bytes_requested: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +546,14 @@ pub enum PreviewError {
     FileTooLarge { size: u64, limit: u64 },
     #[error("server ignored the range request and tried to send the full file")]
     RangeIgnoredFullResponse,
+    #[error("server returned an invalid byte range header: {0}")]
+    InvalidContentRange(String),
+    #[error("server returned fewer bytes than requested ({actual} of {expected})")]
+    TruncatedResponse { expected: usize, actual: usize },
+    #[error("file version changed in cloud storage (expected {expected}, got {actual})")]
+    VersionMismatch { expected: String, actual: String },
+    #[error("selective range reads are not supported: {0}")]
+    RangeUnsupported(String),
     #[error("preview read exceeded the {0} byte safety limit")]
     ReadLimitExceeded(u64),
     #[error("file appears corrupted and cannot be previewed: {0}")]

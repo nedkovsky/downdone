@@ -299,15 +299,209 @@ enum RemoteFileTarget: Sendable, Equatable {
     }
 }
 
+enum RangeSupportState: String, Codable, Sendable, Equatable {
+    case confirmed
+    case unsupported
+    case unknown
+}
+
+enum RemoteVersionTokenKind: String, Codable, Sendable, Equatable {
+    case strongETag
+    case revisionID
+    case contentHash
+    case localInodeMtime
+    case compositeStrong
+    case weakOrFallback
+    case none
+}
+
+struct RemoteVersionToken: Codable, Sendable, Equatable, Hashable {
+    let kind: RemoteVersionTokenKind
+    let value: String
+
+    static let empty = RemoteVersionToken(kind: .none, value: "")
+
+    var isStrong: Bool {
+        kind != .weakOrFallback
+            && kind != .none
+            && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func matches(_ other: RemoteVersionToken) -> Bool {
+        guard isStrong, other.isStrong else { return false }
+        return value == other.value
+    }
+
+    static func strongETag(_ raw: String) -> RemoteVersionToken {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isWeakETag(trimmed) else {
+            return .weakOrFallback(trimmed)
+        }
+        return RemoteVersionToken(kind: .strongETag, value: trimmed)
+    }
+
+    static func revisionID(_ raw: String) -> RemoteVersionToken {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        return RemoteVersionToken(kind: .revisionID, value: trimmed)
+    }
+
+    static func contentHash(_ raw: String) -> RemoteVersionToken {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        return RemoteVersionToken(kind: .contentHash, value: trimmed)
+    }
+
+    static func localInodeMtime(_ raw: String) -> RemoteVersionToken {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        return RemoteVersionToken(kind: .localInodeMtime, value: trimmed)
+    }
+
+    static func compositeStrong(_ raw: String) -> RemoteVersionToken {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        return RemoteVersionToken(kind: .compositeStrong, value: trimmed)
+    }
+
+    static func weakOrFallback(_ raw: String) -> RemoteVersionToken {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        return RemoteVersionToken(kind: .weakOrFallback, value: trimmed)
+    }
+
+    static func isWeakETag(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed.hasPrefix("W/") || trimmed.hasPrefix("w/")
+    }
+
+    static func fromHTTPHeaders(etag: String?, lastModified: String?, size: Int64?) -> RemoteVersionToken {
+        if let etag {
+            let trimmed = etag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !isWeakETag(trimmed) {
+                return .strongETag("etag=\(trimmed)")
+            }
+            var weakParts: [String] = []
+            if !trimmed.isEmpty { weakParts.append("etag=\(trimmed)") }
+            if let lastModified, !lastModified.isEmpty { weakParts.append("lm=\(lastModified)") }
+            if let size { weakParts.append("s=\(size)") }
+            return weakParts.isEmpty ? .weakOrFallback("http") : .weakOrFallback(weakParts.joined(separator: ";"))
+        }
+        var weakParts: [String] = []
+        if let lastModified, !lastModified.isEmpty { weakParts.append("lm=\(lastModified)") }
+        if let size { weakParts.append("s=\(size)") }
+        return weakParts.isEmpty ? .weakOrFallback("http") : .weakOrFallback(weakParts.joined(separator: ";"))
+    }
+
+    static func fromRcloneMetadata(
+        hashes: [String: String],
+        id: String?,
+        modified: Date?,
+        size: Int64?
+    ) -> RemoteVersionToken {
+        var strongParts: [String] = []
+        if !hashes.isEmpty {
+            let sorted = hashes.keys.sorted().compactMap { key -> String? in
+                guard let val = hashes[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty else {
+                    return nil
+                }
+                return "\(key)=\(val)"
+            }
+            strongParts.append(contentsOf: sorted)
+        }
+        if !strongParts.isEmpty {
+            if let size { strongParts.append("s=\(size)") }
+            return strongParts.count == 1
+                ? .contentHash(strongParts[0])
+                : .compositeStrong(strongParts.joined(separator: ";"))
+        }
+        if let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+           let modified, let size {
+            let modMs = Int64(modified.timeIntervalSince1970 * 1000)
+            return .compositeStrong("id=\(id);m=\(modMs);s=\(size)")
+        }
+        var weakParts: [String] = []
+        if let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            weakParts.append("id=\(id)")
+        }
+        if let modified {
+            weakParts.append("m=\(Int64(modified.timeIntervalSince1970 * 1000))")
+        }
+        if let size {
+            weakParts.append("s=\(size)")
+        }
+        return weakParts.isEmpty ? .weakOrFallback("cloud") : .weakOrFallback(weakParts.joined(separator: ";"))
+    }
+}
+
+struct RemoteSourceCapabilities: Sendable, Equatable {
+    let exactSize: Int64?
+    let rangeSupport: RangeSupportState
+    let tailReadSupported: Bool
+    let versionToken: RemoteVersionToken
+    let efficiencyVerified: Bool
+    let reason: String?
+
+    var supportsSelectiveArchiveRead: Bool {
+        exactSize != nil
+            && rangeSupport == .confirmed
+            && tailReadSupported
+            && versionToken.isStrong
+            && efficiencyVerified
+    }
+}
+
 struct RemoteFileMetadata: Sendable, Equatable {
     let size: Int64?
+    let rangeSupport: RangeSupportState
     let supportsRange: Bool
     let versionID: String
+    let versionToken: RemoteVersionToken
+    let capabilities: RemoteSourceCapabilities
     let supportsProviderThumbnail: Bool
     let isEvictedPlaceholder: Bool
     let providerFileID: String?
     let mimeType: String?
     let modified: Date?
+
+    init(
+        size: Int64?,
+        supportsRange: Bool,
+        versionID: String,
+        supportsProviderThumbnail: Bool,
+        isEvictedPlaceholder: Bool,
+        providerFileID: String?,
+        mimeType: String?,
+        modified: Date?,
+        rangeSupport: RangeSupportState? = nil,
+        versionToken: RemoteVersionToken? = nil,
+        tailReadSupported: Bool? = nil,
+        efficiencyVerified: Bool? = nil,
+        capabilityReason: String? = nil
+    ) {
+        let resolvedRange: RangeSupportState = rangeSupport ?? (supportsRange ? .confirmed : .unknown)
+        let resolvedToken: RemoteVersionToken = versionToken ?? .weakOrFallback(versionID)
+        let resolvedTail = tailReadSupported ?? (resolvedRange == .confirmed)
+        let resolvedEfficiency = efficiencyVerified ?? false
+        self.size = size
+        self.rangeSupport = resolvedRange
+        self.supportsRange = (resolvedRange == .confirmed)
+        self.versionID = resolvedToken.value.isEmpty ? versionID : resolvedToken.value
+        self.versionToken = resolvedToken
+        self.capabilities = RemoteSourceCapabilities(
+            exactSize: size,
+            rangeSupport: resolvedRange,
+            tailReadSupported: resolvedTail,
+            versionToken: resolvedToken,
+            efficiencyVerified: resolvedEfficiency,
+            reason: capabilityReason
+        )
+        self.supportsProviderThumbnail = supportsProviderThumbnail
+        self.isEvictedPlaceholder = isEvictedPlaceholder
+        self.providerFileID = providerFileID
+        self.mimeType = mimeType
+        self.modified = modified
+    }
 
     var actualBytesTracked: Int64 { 0 }
 }
@@ -318,6 +512,29 @@ struct RemoteReadResult: Sendable {
     let bytesTransferred: Int64
     let totalSize: Int64?
     let versionID: String
+    let versionToken: RemoteVersionToken
+
+    init(
+        data: Data,
+        range: ClosedRange<Int64>?,
+        bytesTransferred: Int64,
+        totalSize: Int64?,
+        versionID: String,
+        versionToken: RemoteVersionToken? = nil
+    ) {
+        self.data = data
+        self.range = range
+        self.bytesTransferred = bytesTransferred
+        self.totalSize = totalSize
+        self.versionID = versionID
+        self.versionToken = versionToken ?? .weakOrFallback(versionID)
+    }
+}
+
+struct TransferMetrics: Sendable, Equatable {
+    var requestsCount: Int = 0
+    var bytesTransferred: Int64 = 0
+    var rangeBytesRequested: Int64 = 0
 }
 
 enum PreviewSourceTier: String, Codable, Sendable, Equatable {
@@ -333,6 +550,10 @@ enum PreviewError: LocalizedError, Equatable {
     case unsupportedFormat(String)
     case fileTooLarge(size: Int64, limit: Int64)
     case rangeIgnoredFullResponse
+    case invalidContentRange(String)
+    case truncatedResponse(expected: Int, actual: Int)
+    case versionMismatch(expected: String, actual: String)
+    case rangeUnsupported(String)
     case readLimitExceeded(Int64)
     case corruptedFile(String)
     case passwordProtected
@@ -349,6 +570,16 @@ enum PreviewError: LocalizedError, Equatable {
             return L10n.f("File size (%@) exceeds automatic preview limit.", FileSizeFormatter.string(for: size))
         case .rangeIgnoredFullResponse:
             return L10n.t("The server ignored the range request and tried to send the full file.")
+        case .invalidContentRange(let header):
+            return header.isEmpty
+                ? L10n.t("The server returned an invalid byte range header.")
+                : L10n.f("The server returned an invalid byte range (%@).", header)
+        case .truncatedResponse(let expected, let actual):
+            return L10n.f("The server returned fewer bytes than requested (%@ of %@).", FileSizeFormatter.string(for: Int64(actual)), FileSizeFormatter.string(for: Int64(expected)))
+        case .versionMismatch:
+            return L10n.t("The file changed in cloud storage. Refresh it and try again.")
+        case .rangeUnsupported(let reason):
+            return reason.isEmpty ? L10n.t("This storage does not support verified partial reads.") : reason
         case .readLimitExceeded(let limit):
             return L10n.f("Preview read exceeded the %@ safety limit.", FileSizeFormatter.string(for: limit))
         case .corruptedFile(let details):

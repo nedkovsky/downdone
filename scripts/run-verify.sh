@@ -249,6 +249,11 @@ run_tool verify-cloud-preview \
     Tools/VerifyCloudPreview.swift \
     "${ALL_CORE[@]}"
 
+# 25а. Этап 5: Cloud ZIP/ZIP64 — аудит диапазонов, парсер, извлечение, приёмка
+run_tool verify-stage5-archive \
+    Tools/VerifyStage5Archive.swift \
+    "${ALL_CORE[@]}"
+
 # 26. Локализация: Localizable.xcstrings, мгновенное переключение en/ru, плюрализация
 run_tool verify-l10n \
     Tools/VerifyLocalization.swift \
