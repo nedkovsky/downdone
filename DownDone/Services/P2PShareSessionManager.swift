@@ -184,6 +184,9 @@ final class P2PShareSessionManager: ObservableObject {
             case .progress(let bytesSent, let speed):
                 item.bytesSent = bytesSent
                 item.speedBytesPerSec = speed
+            case .selection(let fileCount, let totalBytes):
+                item.fileCount = fileCount
+                item.totalSize = totalBytes
             case .route(let route):
                 item.route = route
             }
@@ -213,6 +216,7 @@ final class P2PShareSessionManager: ObservableObject {
 private enum SenderSessionUpdate: Sendable {
     case state(P2PShareSessionState, errorMessage: String?)
     case progress(bytesSent: UInt64, speedBytesPerSec: Double?)
+    case selection(fileCount: Int, totalBytes: UInt64)
     case route(P2PTransportRoute?)
 }
 
@@ -285,6 +289,7 @@ private actor SenderSessionRunner {
     private var iceServers: [String] = []
     private var isClaimed = false
     private var verifiedHashes: [UInt32: String] = [:]
+    private var selectedFileIds: Set<UInt32>?
     private var didComplete = false
     private var didTerminate = false
 
@@ -562,6 +567,11 @@ private actor SenderSessionRunner {
                     await self?.handleProgress(bytesSent: bytesSent, totalBytes: totalBytes)
                 }
             },
+            onSelectionChanged: { [weak self] fileCount, totalBytes in
+                Task { [weak self] in
+                    await self?.handleSelectionChanged(fileCount: fileCount, totalBytes: totalBytes)
+                }
+            },
             onTransferComplete: { [weak self] _ in
                 try await client.sendComplete()
                 await self?.markCompleted()
@@ -576,7 +586,8 @@ private actor SenderSessionRunner {
             mode: mode,
             transport: transport,
             hooks: hooks,
-            previouslyVerifiedHashes: verifiedHashes
+            previouslyVerifiedHashes: verifiedHashes,
+            previouslySelectedFileIds: selectedFileIds
         )
         self.activeProtocol = proto
 
@@ -640,6 +651,7 @@ private actor SenderSessionRunner {
                 case .dataChannelClosed:
                     await proto.handleClosed()
                     self.verifiedHashes = await proto.currentVerifiedHashes()
+                    self.selectedFileIds = await proto.currentSelectedFileIds()
                     if let streamErr = await proto.lastStreamingError(),
                        case P2PShareError.fileModifiedTOCTOU = streamErr {
                         didTerminate = true
@@ -746,6 +758,10 @@ private actor SenderSessionRunner {
         onUpdate(.state(.completed, errorMessage: nil))
     }
 
+    private func handleSelectionChanged(fileCount: Int, totalBytes: UInt64) {
+        onUpdate(.selection(fileCount: fileCount, totalBytes: totalBytes))
+    }
+
     private func handleProgress(bytesSent: UInt64, totalBytes: UInt64) {
         let now = Date()
         if bytesSent < totalBytes && now.timeIntervalSince(lastProgressDate) < 0.1 {
@@ -775,6 +791,7 @@ private actor SenderSessionRunner {
         if let proto = activeProtocol {
             await proto.handleClosed()
             self.verifiedHashes = await proto.currentVerifiedHashes()
+            self.selectedFileIds = await proto.currentSelectedFileIds()
         }
         transportTask?.cancel()
         transportTask = nil

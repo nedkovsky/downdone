@@ -173,6 +173,8 @@ export const api = {
   p2pPrepareSend: (paths: string[]) => invoke<P2pPreparedSendDto>('p2p_prepare_send', { paths }),
   p2pReadChunk: (sendId: string, fileId: number, offset: number, length: number) =>
     invoke<string>('p2p_read_chunk', { sendId, fileId, offset, length }),
+  p2pReadImageForThumbnail: (sendId: string, fileId: number, maxSourceBytes?: number) =>
+    invoke<string | null>('p2p_read_image_for_thumbnail', { sendId, fileId, maxSourceBytes }),
   p2pFileSha256: (sendId: string, fileId: number) =>
     invoke<string>('p2p_file_sha256', { sendId, fileId }),
   p2pCloseSend: (sendId: string) => invoke<void>('p2p_close_send', { sendId }),

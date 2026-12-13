@@ -170,6 +170,26 @@ pub fn read_verified_chunk(
     Ok(buf)
 }
 
+pub const MAX_THUMBNAIL_SOURCE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Safely reads an image file up to `max_source_bytes` using `O_NOFOLLOW` for thumbnail generation.
+pub fn read_image_for_thumbnail(
+    source_path: &Path,
+    max_source_bytes: usize,
+) -> Result<Vec<u8>, P2pError> {
+    let cap = max_source_bytes.min(MAX_THUMBNAIL_SOURCE_BYTES);
+    let mut file = open_regular_nofollow(source_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 || file_len > cap as u64 {
+        return Err(P2pError::OutOfBounds(format!(
+            "image size {file_len} outside thumbnail source range 1..={cap}"
+        )));
+    }
+    let mut buf = vec![0u8; file_len as usize];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 /// Computes lowercase hex SHA-256 of a regular non-symlink file streaming in 256 KiB chunks.
 pub fn compute_file_sha256(path: &Path) -> Result<String, P2pError> {
     let mut file = open_regular_nofollow(path)?;
@@ -1014,4 +1034,44 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_image_for_thumbnail_enforces_bounds_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("photo.jpg");
+        std::fs::write(&small, b"jpeg-bytes").unwrap();
+        assert_eq!(
+            read_image_for_thumbnail(&small, 1024).unwrap(),
+            b"jpeg-bytes"
+        );
+
+        let too_big = dir.path().join("big.png");
+        std::fs::write(&too_big, vec![0x89; 2048]).unwrap();
+        assert!(matches!(
+            read_image_for_thumbnail(&too_big, 1024),
+            Err(P2pError::OutOfBounds(_))
+        ));
+
+        let empty = dir.path().join("empty.jpg");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            read_image_for_thumbnail(&empty, 1024),
+            Err(P2pError::OutOfBounds(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.jpg");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            assert!(matches!(
+                read_image_for_thumbnail(&link, 1024),
+                Err(P2pError::SymlinkRejected(_))
+            ));
+        }
+    }
 }

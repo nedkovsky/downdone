@@ -529,6 +529,7 @@ pub fn run() {
             commands::delete_media_cookies,
             commands::p2p_prepare_send,
             commands::p2p_read_chunk,
+            commands::p2p_read_image_for_thumbnail,
             commands::p2p_file_sha256,
             commands::p2p_close_send,
             commands::p2p_begin_receive,

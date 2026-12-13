@@ -1,5 +1,8 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 /// verify-11c: Этап 11C — автономная проверка нативной прямой P2P-передачи DownDone-P2P-v1:
 /// 1. Байт-в-байт крипто-паритет с Server/signaling/public/assets/share-crypto.js (initial + resume, ECDH/HKDF/HMAC/AEAD/resumeAuthKey).
@@ -1675,6 +1678,303 @@ struct Verify11C {
             timePair.receiver.close()
         } catch {
             check(false, "Hardening regression suite failed: \(error.localizedDescription)")
+        }
+
+        // 13. Этап 3: Витрина файлов по ссылке (100 файлов, выбор 3, миниатюры без claim, resume подмножества, совместимость)
+        do {
+            let s3Dir = testRoot.appendingPathComponent("stage3-100-files", isDirectory: true)
+            let dirCyr = s3Dir.appendingPathComponent("Документы/Отчёт 🚀", isDirectory: true)
+            let dirDupA = s3Dir.appendingPathComponent("ПапкаА/Дубликат", isDirectory: true)
+            let dirDupB = s3Dir.appendingPathComponent("ПапкаБ/Дубликат", isDirectory: true)
+            let dirMisc = s3Dir.appendingPathComponent("Разное", isDirectory: true)
+            try FileManager.default.createDirectory(at: dirCyr, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirDupA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirDupB, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirMisc, withIntermediateDirectories: true)
+
+            // Создаём настоящее PNG-изображение 512x512 через CoreGraphics/ImageIO
+            let imgURL = dirCyr.appendingPathComponent("фото_обложка.png")
+            if let ctx = CGContext(
+                data: nil,
+                width: 512,
+                height: 512,
+                bitsPerComponent: 8,
+                bytesPerRow: 512 * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ),
+               let cgImg = {
+                   ctx.setFillColor(red: 0.88, green: 0.25, blue: 0.19, alpha: 1.0)
+                   ctx.fill(CGRect(x: 0, y: 0, width: 512, height: 512))
+                   return ctx.makeImage()
+               }(),
+               let dest = CGImageDestinationCreateWithURL(imgURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cgImg, nil)
+                _ = CGImageDestinationFinalize(dest)
+            }
+
+            let cyrTxtURL = dirCyr.appendingPathComponent("заметка.txt")
+            try Data("Привет мир 🚀 Кириллица".utf8).write(to: cyrTxtURL)
+            let dupAURL = dirDupA.appendingPathComponent("общий.bin")
+            try Data((0..<90_000).map { UInt8(($0 * 7) & 0xff) }).write(to: dupAURL)
+            let dupBURL = dirDupB.appendingPathComponent("общий.bin")
+            try Data((0..<4_096).map { UInt8(($0 * 13) & 0xff) }).write(to: dupBURL)
+
+            for idx in 0..<96 {
+                let fURL = dirMisc.appendingPathComponent(String(format: "файл_%03d.dat", idx))
+                try Data(repeating: UInt8(idx & 0xff), count: 512 + idx).write(to: fURL)
+            }
+
+            let prepared = try P2PFileManifestBuilder.build(from: [s3Dir])
+            check(prepared.manifest.files.count == 100, "Stage 3: 100-file manifest built cleanly")
+            let imgEntry = prepared.manifest.files.first { $0.relPath.hasSuffix("фото_обложка.png") }
+            let txtEntry = prepared.manifest.files.first { $0.relPath.hasSuffix("заметка.txt") }
+            let dupAEntry = prepared.manifest.files.first { $0.relPath == "ПапкаА/Дубликат/общий.bin" }
+            let dupBEntry = prepared.manifest.files.first { $0.relPath == "ПапкаБ/Дубликат/общий.bin" }
+            check(
+                imgEntry?.hasThumb == true && txtEntry?.hasThumb == nil,
+                "Stage 3: hasThumb marked only on supported image files"
+            )
+
+            let selectedIds: [UInt32] = [txtEntry!.id, dupAEntry!.id, dupBEntry!.id]
+            let selectedTotal = selectedIds.reduce(UInt64(0)) { $0 + prepared.filesById[$1]!.size }
+
+            let sid = P2PCrypto.randomBytes(count: 16)
+            let secret = P2PCrypto.randomBytes(count: 32)
+            let resumeTok = P2PCrypto.randomBytes(count: 32)
+            let pair1 = InMemoryP2PTransport.makePair()
+            let claimFlag = AtomicBool()
+            let selectionHookCount = AtomicInt()
+
+            let sender1 = P2PSenderProtocolSession(
+                preparedShare: prepared,
+                sessionIdBytes: sid,
+                secretBytes: secret,
+                resumeTokenBytes: resumeTok,
+                mode: P2PWire.modeInitial,
+                transport: pair1.sender,
+                hooks: P2PSenderHooks(
+                    onClaimRequired: { _ in claimFlag.set(true) },
+                    onAuthRejected: {},
+                    onTransferStarted: {},
+                    onProgress: { _, _ in },
+                    onSelectionChanged: { count, _ in selectionHookCount.set(count) },
+                    onTransferComplete: { _ in }
+                )
+            )
+
+            try pair1.sender.startOffer(channelLabel: P2PWire.dataChannelLabel)
+            let s3Offer = pair1.sender.localSDP!
+            try pair1.receiver.setRemoteDescription(sdp: s3Offer, type: "offer")
+            let s3Answer = pair1.receiver.localSDP!
+            try pair1.sender.setRemoteDescription(sdp: s3Answer, type: "answer")
+            try await sender1.setFingerprints(localSDP: s3Offer, remoteSDP: s3Answer)
+            try await sender1.handleTransportOpen()
+
+            var sIter1 = pair1.receiver.events.makeAsyncIterator()
+            var sHello1Data: Data?
+            while let ev = await sIter1.next() {
+                if case .dataChannelMessage(let d) = ev { sHello1Data = d; break }
+            }
+            let sHello1 = try P2PCrypto.decodeHello(sHello1Data!, expectedType: P2PWire.msgHelloSender)
+            let rKP1 = P2PCrypto.generateEphemeralKeyPair()
+            let rNonce1 = P2PCrypto.randomBytes(count: 32)
+            try await sender1.handleIncomingMessage(
+                try P2PCrypto.encodeHello(type: P2PWire.msgHelloReceiver, mode: P2PWire.modeInitial, publicKeyBytes: rKP1.publicKeyBytes, nonce: rNonce1)
+            )
+            let th1 = try P2PCrypto.computeTranscriptHash(
+                sessionIdBytes: sid,
+                mode: P2PWire.modeInitial,
+                fpSender: try P2PCrypto.extractDtlsFingerprint(sdp: s3Offer),
+                fpReceiver: try P2PCrypto.extractDtlsFingerprint(sdp: s3Answer),
+                pubSender: sHello1.publicKeyBytes,
+                pubReceiver: rKP1.publicKeyBytes,
+                nonceSender: sHello1.nonce,
+                nonceReceiver: rNonce1
+            )
+            let rKeys1 = try P2PCrypto.deriveHandshakeKeys(
+                mode: P2PWire.modeInitial,
+                sessionIdBytes: sid,
+                secretBytes: secret,
+                localPrivateKey: rKP1.privateKey,
+                remotePublicKeyBytes: sHello1.publicKeyBytes,
+                transcriptHash: th1
+            )
+            let rCipher1 = try P2PSessionCipher(sessionKey: rKeys1.sessionKey, sessionIdBytes: sid, localRole: .receiver, epoch: 0)
+            try await sender1.handleIncomingMessage(P2PCrypto.computeAuthMessage(authKey: rKeys1.authKey, transcriptHash: th1, role: .receiver))
+
+            func nextSenderPlain1() async throws -> Data {
+                fatalError("unused")
+            }
+            @Sendable
+            func readPlain1(
+                _ iter: inout AsyncStream<P2PTransportEvent>.AsyncIterator,
+                _ cipher: P2PSessionCipher
+            ) async throws -> Data {
+                while let ev = await iter.next() {
+                    if case .dataChannelMessage(let d) = ev, d.first == P2PWire.msgEncryptedFrame {
+                        return try cipher.decrypt(d)
+                    }
+                }
+                throw P2PShareError.cancelled
+            }
+            _ = nextSenderPlain1
+
+            let mPlain1 = try await readPlain1(&sIter1, rCipher1)
+            let mObj1 = try P2PCrypto.decodeJsonInner(mPlain1, expectedType: P2PWire.innerManifest, as: P2PManifest.self)
+            check(
+                mObj1.supportsSelection == true && mObj1.supportsThumbnails == true,
+                "Stage 3: macOS sender advertises supportsSelection & supportsThumbnails"
+            )
+
+            // Запрос миниатюры PNG + .txt без сжигания одноразовой ссылки (claimFlag == false)
+            let thumbReqImg = try P2PCrypto.encodeJsonInner(P2PWire.innerRequestThumbnail, payload: P2PRequestThumbnailPayload(fileId: imgEntry!.id, maxSide: 200))
+            try await sender1.handleIncomingMessage(try rCipher1.encrypt(thumbReqImg))
+            let thumbRespImg = try P2PCrypto.decodeThumbnailDataInner(try await readPlain1(&sIter1, rCipher1))
+            check(
+                thumbRespImg.ok && thumbRespImg.mimeType == "image/jpeg" && thumbRespImg.data.count > 0 && thumbRespImg.data.count <= P2PShareConstants.maxThumbnailBytes,
+                "Stage 3: macOS ImageIO thumbnail generated as JPEG <= 48 KiB"
+            )
+
+            let thumbReqTxt = try P2PCrypto.encodeJsonInner(P2PWire.innerRequestThumbnail, payload: P2PRequestThumbnailPayload(fileId: txtEntry!.id, maxSide: 200))
+            try await sender1.handleIncomingMessage(try rCipher1.encrypt(thumbReqTxt))
+            let thumbRespTxt = try P2PCrypto.decodeThumbnailDataInner(try await readPlain1(&sIter1, rCipher1))
+            check(!thumbRespTxt.ok && !claimFlag.get(), "Stage 3: thumbnail requests return ok=false for non-images and never claim link")
+
+            // Согласуем выбор 3 файлов
+            try await sender1.handleIncomingMessage(try rCipher1.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerSelectFiles, payload: P2PSelectFilesPayload(fileIds: selectedIds))))
+            let selAck1 = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter1, rCipher1), expectedType: P2PWire.innerSelectAck, as: P2PSelectAckPayload.self)
+            check(
+                selAck1.ok && selAck1.selectedCount == 3 && selAck1.totalSize == selectedTotal && selectionHookCount.get() == 3,
+                "Stage 3: SELECT_FILES locks 3-file subset and reports recalculated size"
+            )
+
+            // Запрос невыбранного файла должен отклоняться RANGE_ACK(ok: false)
+            let unselectedId = prepared.manifest.files.first { !selectedIds.contains($0.id) }!.id
+            try await sender1.handleIncomingMessage(try rCipher1.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerRequestRange, payload: P2PRequestRangePayload(fileId: unselectedId, offset: 0, tailHash: nil, creditBytes: 1_048_576))))
+            let rejRangeAck = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter1, rCipher1), expectedType: P2PWire.innerRangeAck, as: P2PRangeAckPayload.self)
+            check(!rejRangeAck.ok && !claimFlag.get(), "Stage 3: unselected file REQUEST_RANGE is rejected with ok=false without claiming link")
+
+            // Скачиваем 1-й выбранный файл (заметка.txt)
+            try await sender1.handleIncomingMessage(try rCipher1.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerRequestRange, payload: P2PRequestRangePayload(fileId: selectedIds[0], offset: 0, tailHash: nil, creditBytes: 1_048_576))))
+            _ = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter1, rCipher1), expectedType: P2PWire.innerRangeAck, as: P2PRangeAckPayload.self)
+            check(claimFlag.get(), "Stage 3: valid selected file REQUEST_RANGE claims link")
+            _ = try P2PCrypto.decodeChunkInner(try await readPlain1(&sIter1, rCipher1))
+            let comp0 = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter1, rCipher1), expectedType: P2PWire.innerFileComplete, as: P2PFileCompletePayload.self)
+            let savedHashes = await sender1.currentVerifiedHashes()
+            let savedSelection = await sender1.currentSelectedFileIds()
+            pair1.sender.close()
+            pair1.receiver.close()
+
+            // Возобновление MODE_RESUME с сохранённым выбором
+            let pair2 = InMemoryP2PTransport.makePair()
+            let completeFlag2 = AtomicBool()
+            let sender2 = P2PSenderProtocolSession(
+                preparedShare: prepared,
+                sessionIdBytes: sid,
+                secretBytes: secret,
+                resumeTokenBytes: resumeTok,
+                mode: P2PWire.modeResume,
+                transport: pair2.sender,
+                hooks: P2PSenderHooks(
+                    onClaimRequired: { _ in },
+                    onAuthRejected: {},
+                    onTransferStarted: {},
+                    onProgress: { _, _ in },
+                    onTransferComplete: { _ in completeFlag2.set(true) }
+                ),
+                previouslyVerifiedHashes: savedHashes,
+                previouslySelectedFileIds: savedSelection
+            )
+            try pair2.sender.startOffer(channelLabel: P2PWire.dataChannelLabel)
+            let o2 = pair2.sender.localSDP!
+            try pair2.receiver.setRemoteDescription(sdp: o2, type: "offer")
+            let a2 = pair2.receiver.localSDP!
+            try pair2.sender.setRemoteDescription(sdp: a2, type: "answer")
+            try await sender2.setFingerprints(localSDP: o2, remoteSDP: a2)
+            try await sender2.handleTransportOpen()
+
+            var sIter2 = pair2.receiver.events.makeAsyncIterator()
+            var sHello2Data: Data?
+            while let ev = await sIter2.next() {
+                if case .dataChannelMessage(let d) = ev { sHello2Data = d; break }
+            }
+            let sHello2 = try P2PCrypto.decodeHello(sHello2Data!, expectedType: P2PWire.msgHelloSender)
+            let rKP2 = P2PCrypto.generateEphemeralKeyPair()
+            let rNonce2 = P2PCrypto.randomBytes(count: 32)
+            try await sender2.handleIncomingMessage(
+                try P2PCrypto.encodeHello(type: P2PWire.msgHelloReceiver, mode: P2PWire.modeResume, publicKeyBytes: rKP2.publicKeyBytes, nonce: rNonce2)
+            )
+            let th2 = try P2PCrypto.computeTranscriptHash(
+                sessionIdBytes: sid,
+                mode: P2PWire.modeResume,
+                fpSender: try P2PCrypto.extractDtlsFingerprint(sdp: o2),
+                fpReceiver: try P2PCrypto.extractDtlsFingerprint(sdp: a2),
+                pubSender: sHello2.publicKeyBytes,
+                pubReceiver: rKP2.publicKeyBytes,
+                nonceSender: sHello2.nonce,
+                nonceReceiver: rNonce2
+            )
+            let rKeys2 = try P2PCrypto.deriveHandshakeKeys(
+                mode: P2PWire.modeResume,
+                sessionIdBytes: sid,
+                secretBytes: secret,
+                resumeTokenBytes: resumeTok,
+                localPrivateKey: rKP2.privateKey,
+                remotePublicKeyBytes: sHello2.publicKeyBytes,
+                transcriptHash: th2
+            )
+            let rCipher2 = try P2PSessionCipher(sessionKey: rKeys2.sessionKey, sessionIdBytes: sid, localRole: .receiver, epoch: 0)
+            try await sender2.handleIncomingMessage(P2PCrypto.computeAuthMessage(authKey: rKeys2.authKey, transcriptHash: th2, role: .receiver))
+
+            _ = try await readPlain1(&sIter2, rCipher2) // MANIFEST
+
+            // Попытка сменить набор при resume должна быть отклонена
+            try await sender2.handleIncomingMessage(try rCipher2.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerSelectFiles, payload: P2PSelectFilesPayload(fileIds: [selectedIds[0]]))))
+            let badSelAck = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter2, rCipher2), expectedType: P2PWire.innerSelectAck, as: P2PSelectAckPayload.self)
+            check(!badSelAck.ok, "Stage 3: changing selected subset on resume is rejected")
+
+            // Повторное подтверждение прежнего набора проходит
+            try await sender2.handleIncomingMessage(try rCipher2.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerSelectFiles, payload: P2PSelectFilesPayload(fileIds: selectedIds))))
+            let okSelAck2 = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter2, rCipher2), expectedType: P2PWire.innerSelectAck, as: P2PSelectAckPayload.self)
+            check(okSelAck2.ok, "Stage 3: confirming locked subset on resume succeeds")
+
+            // Скачиваем оставшиеся 2 выбранных файла (dupA со смещения 65536 и dupB целиком)
+            let dupATail = try P2PFileManifestBuilder.computeTailHash(for: prepared.filesById[selectedIds[1]]!, offset: 65_536)
+            try await sender2.handleIncomingMessage(try rCipher2.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerRequestRange, payload: P2PRequestRangePayload(fileId: selectedIds[1], offset: 65_536, tailHash: dupATail, creditBytes: 1_048_576))))
+            let dupAAck = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter2, rCipher2), expectedType: P2PWire.innerRangeAck, as: P2PRangeAckPayload.self)
+            check(dupAAck.acceptedOffset == 65_536, "Stage 3: resumed selected file continues from verified tailHash offset")
+            _ = try P2PCrypto.decodeChunkInner(try await readPlain1(&sIter2, rCipher2))
+            let comp1 = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter2, rCipher2), expectedType: P2PWire.innerFileComplete, as: P2PFileCompletePayload.self)
+
+            try await sender2.handleIncomingMessage(try rCipher2.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerRequestRange, payload: P2PRequestRangePayload(fileId: selectedIds[2], offset: 0, tailHash: nil, creditBytes: 1_048_576))))
+            _ = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter2, rCipher2), expectedType: P2PWire.innerRangeAck, as: P2PRangeAckPayload.self)
+            _ = try P2PCrypto.decodeChunkInner(try await readPlain1(&sIter2, rCipher2))
+            let comp2 = try P2PCrypto.decodeJsonInner(try await readPlain1(&sIter2, rCipher2), expectedType: P2PWire.innerFileComplete, as: P2PFileCompletePayload.self)
+
+            let verifiedSubset = [
+                P2PVerifiedFile(fileId: selectedIds[0], size: prepared.filesById[selectedIds[0]]!.size, sha256: comp0.sha256),
+                P2PVerifiedFile(fileId: selectedIds[1], size: prepared.filesById[selectedIds[1]]!.size, sha256: comp1.sha256),
+                P2PVerifiedFile(fileId: selectedIds[2], size: prepared.filesById[selectedIds[2]]!.size, sha256: comp2.sha256),
+            ]
+            try await sender2.handleIncomingMessage(try rCipher2.encrypt(try P2PCrypto.encodeJsonInner(P2PWire.innerTransferCompleteAck, payload: P2PTransferCompleteAckPayload(mode: "opfs_verified", verifiedFiles: verifiedSubset))))
+            check(completeFlag2.get(), "Stage 3: TRANSFER_COMPLETE_ACK succeeds for verified 3-file subset after resume")
+            pair2.sender.close()
+            pair2.receiver.close()
+
+            // Обратная совместимость: старый получатель (P2PReceiverProtocolSession без SELECT_FILES) качает весь набор
+            let compatSrcDir = testRoot.appendingPathComponent("stage3-compat-src", isDirectory: true)
+            let compatOutDir = testRoot.appendingPathComponent("stage3-compat-out", isDirectory: true)
+            let compatStaging = testRoot.appendingPathComponent("stage3-compat-staging", isDirectory: true)
+            try FileManager.default.createDirectory(at: compatSrcDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: compatOutDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: compatStaging, withIntermediateDirectories: true)
+            let compatFile = compatSrcDir.appendingPathComponent("compat.txt")
+            try Data("Old receiver compatibility check".utf8).write(to: compatFile)
+            let compatOutcome = try await runInMemoryTransfer(sourceURLs: [compatFile], destinationDir: compatOutDir, stagingRoot: compatStaging)
+            check(compatOutcome.completeCalled, "Stage 3: backward compatibility with legacy receiver (no SELECT_FILES)")
+        } catch {
+            check(false, "Stage 3 showcase suite failed: \(error.localizedDescription)")
         }
 
         print("----------------------------------------------------------------")

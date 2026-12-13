@@ -1,6 +1,8 @@
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 /// Политика безопасных путей для P2P-манифеста (блокировка traversal,
 /// абсолютных путей, управляющих символов, Windows-дисков, коллизий регистра/Unicode).
@@ -286,7 +288,14 @@ enum P2PFileManifestBuilder {
                 throw P2PShareError.ioError(L10n.t("Total file size exceeds the allowed limit."))
             }
             totalSize = nextTotal
-            entries.append(P2PFileEntry(id: snap.fileId, relPath: snap.relPath, size: snap.size))
+            entries.append(
+                P2PFileEntry(
+                    id: snap.fileId,
+                    relPath: snap.relPath,
+                    size: snap.size,
+                    hasThumb: P2PThumbnailSupport.isSupportedExtension(snap.relPath) ? true : nil
+                )
+            )
             byId[snap.fileId] = snap
         }
 
@@ -641,5 +650,89 @@ enum P2PFileManifestBuilder {
             }
         }
         return P2PCrypto.bytesToHex(Data(hasher.finalize()))
+    }
+}
+
+enum P2PThumbnailSupport {
+    private static let supportedExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "tif", "tiff"
+    ]
+
+    static func isSupportedExtension(_ relPath: String) -> Bool {
+        let ext = (relPath as NSString).pathExtension.lowercased()
+        return supportedExtensions.contains(ext)
+    }
+}
+
+enum P2PThumbnailGenerator {
+    static let maxSourceImageBytes: UInt64 = 64 * 1024 * 1024
+
+    static func generateJPEGThumbnail(
+        for snapshot: P2PFileSnapshot,
+        maxSide: Int = 240,
+        maxBytes: Int = P2PShareConstants.maxThumbnailBytes
+    ) -> Data? {
+        guard P2PThumbnailSupport.isSupportedExtension(snapshot.relPath),
+              snapshot.size > 0,
+              snapshot.size <= maxSourceImageBytes,
+              let fd = try? P2PFileManifestBuilder.openVerifiedReadDescriptor(for: snapshot) else {
+            return nil
+        }
+        defer { Darwin.close(fd) }
+
+        var rawData = Data()
+        rawData.reserveCapacity(Int(snapshot.size))
+        var buf = [UInt8](repeating: 0, count: 262_144)
+        while rawData.count < Int(snapshot.size) {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n < 0 { return nil }
+            if n == 0 { break }
+            rawData.append(contentsOf: buf[0..<n])
+        }
+        guard (try? P2PFileManifestBuilder.verifyDescriptor(fd, against: snapshot)) != nil,
+              rawData.count == Int(snapshot.size) else {
+            return nil
+        }
+
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+            return nil
+        }
+
+        let clampedMaxSide = max(64, min(320, maxSide))
+        let sideCandidates = Array(Set([clampedMaxSide, min(clampedMaxSide, 160), 96])).sorted(by: >)
+        let qualities: [CGFloat] = [0.72, 0.55, 0.38]
+
+        for side in sideCandidates {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: side,
+                kCGImageSourceShouldCache: false
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                return nil
+            }
+            for quality in qualities {
+                let out = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(
+                    out as CFMutableData,
+                    UTType.jpeg.identifier as CFString,
+                    1,
+                    nil
+                ) else {
+                    return nil
+                }
+                let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+                CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+                guard CGImageDestinationFinalize(dest) else { continue }
+                if out.length > 0 && out.length <= maxBytes {
+                    return out as Data
+                }
+            }
+        }
+        return nil
     }
 }

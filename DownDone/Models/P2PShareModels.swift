@@ -13,6 +13,7 @@ enum P2PShareConstants {
     static let defaultChunkSize = 65_536
     static let minChunkSize = 16_384
     static let tailHashLength = 65_536
+    static let maxThumbnailBytes = 48 * 1024
     static let creditWindowBytes = 4 * 1024 * 1024
     static let creditGrantThreshold = 1024 * 1024
     static let bufferedLowThreshold = 256 * 1024
@@ -206,6 +207,14 @@ struct P2PFileEntry: Codable, Hashable, Sendable, Identifiable {
     let id: UInt32
     let relPath: String
     let size: UInt64
+    let hasThumb: Bool?
+
+    init(id: UInt32, relPath: String, size: UInt64, hasThumb: Bool? = nil) {
+        self.id = id
+        self.relPath = relPath
+        self.size = size
+        self.hasThumb = hasThumb
+    }
 }
 
 /// Манифест передачи MANIFEST (0x20).
@@ -215,6 +224,8 @@ struct P2PManifest: Codable, Equatable, Sendable {
     let totalSize: UInt64
     let isMultiFile: Bool
     let files: [P2PFileEntry]
+    let supportsSelection: Bool?
+    let supportsThumbnails: Bool?
     /// 64-hex resumeToken передаётся ТОЛЬКО при mode == 0x01 (initial). На mode == 0x02 всегда nil.
     let resumeToken: String?
 
@@ -224,6 +235,8 @@ struct P2PManifest: Codable, Equatable, Sendable {
         totalSize: UInt64,
         isMultiFile: Bool,
         files: [P2PFileEntry],
+        supportsSelection: Bool? = nil,
+        supportsThumbnails: Bool? = nil,
         resumeToken: String? = nil
     ) {
         self.version = version
@@ -231,6 +244,8 @@ struct P2PManifest: Codable, Equatable, Sendable {
         self.totalSize = totalSize
         self.isMultiFile = isMultiFile
         self.files = files
+        self.supportsSelection = supportsSelection
+        self.supportsThumbnails = supportsThumbnails
         self.resumeToken = resumeToken
     }
 }
@@ -287,8 +302,8 @@ struct P2PShareSessionItem: Identifiable, Equatable, Sendable, CustomStringConve
     let id: UUID
     let sessionId: String
     let shareName: String
-    let fileCount: Int
-    let totalSize: UInt64
+    var fileCount: Int
+    var totalSize: UInt64
     var bytesSent: UInt64
     var speedBytesPerSec: Double?
     let shareableURL: URL

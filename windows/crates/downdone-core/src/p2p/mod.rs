@@ -78,8 +78,8 @@ pub use link::{
     DEFAULT_STUN_URL,
 };
 pub use manifest::{
-    compute_file_sha256, prepare_send_manifest, read_verified_chunk, P2pManifest, P2pManifestFile,
-    P2pReceiveSession, MAX_CHUNK_SIZE,
+    compute_file_sha256, prepare_send_manifest, read_image_for_thumbnail, read_verified_chunk,
+    P2pManifest, P2pManifestFile, P2pReceiveSession, MAX_CHUNK_SIZE, MAX_THUMBNAIL_SOURCE_BYTES,
 };
 pub use resume::{
     compute_tail_hash, verify_sender_tail_hash, P2pResumeCheckpoint, P2pResumeStore,

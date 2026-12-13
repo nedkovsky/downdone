@@ -15,8 +15,26 @@ struct P2PSenderHooks: Sendable {
     let onTransferStarted: @Sendable () async -> Void
     /// Вызывается по мере отправки байтов.
     let onProgress: @Sendable (_ bytesSent: UInt64, _ totalBytes: UInt64) -> Void
+    /// Вызывается при согласовании выбранного подмножества файлов (Этап 3).
+    let onSelectionChanged: (@Sendable (_ fileCount: Int, _ totalBytes: UInt64) -> Void)?
     /// Вызывается ПОСЛЕ валидации `TRANSFER_COMPLETE_ACK` (для отправки `COMPLETE`).
     let onTransferComplete: @Sendable (_ ack: P2PTransferCompleteAckPayload) async throws -> Void
+
+    init(
+        onClaimRequired: @escaping @Sendable (_ resumeAuthKeyHex: String) async throws -> Void,
+        onAuthRejected: @escaping @Sendable () async -> Void,
+        onTransferStarted: @escaping @Sendable () async -> Void,
+        onProgress: @escaping @Sendable (_ bytesSent: UInt64, _ totalBytes: UInt64) -> Void,
+        onSelectionChanged: (@Sendable (_ fileCount: Int, _ totalBytes: UInt64) -> Void)? = nil,
+        onTransferComplete: @escaping @Sendable (_ ack: P2PTransferCompleteAckPayload) async throws -> Void
+    ) {
+        self.onClaimRequired = onClaimRequired
+        self.onAuthRejected = onAuthRejected
+        self.onTransferStarted = onTransferStarted
+        self.onProgress = onProgress
+        self.onSelectionChanged = onSelectionChanged
+        self.onTransferComplete = onTransferComplete
+    }
 }
 
 /// Строгий линейный конечный автомат отправителя поверх `P2PDataChannelTransport` (DownDone-P2P-v1).
@@ -64,6 +82,7 @@ actor P2PSenderProtocolSession {
     private var bufferWaiters: [CheckedContinuation<Void, Never>] = []
     private var verifiedSentHashes: [UInt32: String] = [:]
     private var bytesSentByFile: [UInt32: UInt64] = [:]
+    private var selectedFileIds: Set<UInt32>?
     private var lastError: Error?
 
     init(
@@ -74,7 +93,8 @@ actor P2PSenderProtocolSession {
         mode: UInt8,
         transport: any P2PDataChannelTransport,
         hooks: P2PSenderHooks,
-        previouslyVerifiedHashes: [UInt32: String] = [:]
+        previouslyVerifiedHashes: [UInt32: String] = [:],
+        previouslySelectedFileIds: Set<UInt32>? = nil
     ) {
         self.preparedShare = preparedShare
         self.sessionIdBytes = sessionIdBytes
@@ -84,6 +104,7 @@ actor P2PSenderProtocolSession {
         self.transport = transport
         self.hooks = hooks
         self.verifiedSentHashes = previouslyVerifiedHashes
+        self.selectedFileIds = previouslySelectedFileIds
         for (fid, _) in previouslyVerifiedHashes {
             if let snap = preparedShare.filesById[fid] {
                 self.bytesSentByFile[fid] = snap.size
@@ -102,6 +123,10 @@ actor P2PSenderProtocolSession {
 
     func currentVerifiedHashes() -> [UInt32: String] {
         verifiedSentHashes
+    }
+
+    func currentSelectedFileIds() -> Set<UInt32>? {
+        selectedFileIds
     }
 
     func isCompleted() -> Bool {
@@ -230,6 +255,8 @@ actor P2PSenderProtocolSession {
                 totalSize: preparedShare.manifest.totalSize,
                 isMultiFile: preparedShare.manifest.isMultiFile,
                 files: preparedShare.manifest.files,
+                supportsSelection: true,
+                supportsThumbnails: true,
                 resumeToken: mode == P2PWire.modeInitial ? P2PCrypto.bytesToHex(resumeTokenBytes) : nil
             )
             let manifestInner = try P2PCrypto.encodeJsonInner(P2PWire.innerManifest, payload: wireManifest)
@@ -250,6 +277,16 @@ actor P2PSenderProtocolSession {
                 let abort = try? P2PCrypto.decodeJsonInner(pt, expectedType: P2PWire.innerErrorAbort, as: P2PErrorAbortPayload.self)
                 phase = .failed
                 throw P2PShareError.protocolError(abort?.message ?? L10n.t("The receiver aborted the transfer"))
+            }
+            if innerType == P2PWire.innerSelectFiles {
+                let req = try P2PCrypto.decodeJsonInner(pt, expectedType: P2PWire.innerSelectFiles, as: P2PSelectFilesPayload.self)
+                try await handleSelectFiles(req)
+                return
+            }
+            if innerType == P2PWire.innerRequestThumbnail {
+                let req = try P2PCrypto.decodeJsonInner(pt, expectedType: P2PWire.innerRequestThumbnail, as: P2PRequestThumbnailPayload.self)
+                try await handleRequestThumbnail(req)
+                return
             }
             if innerType == P2PWire.innerRequestRange {
                 let req = try P2PCrypto.decodeJsonInner(pt, expectedType: P2PWire.innerRequestRange, as: P2PRequestRangePayload.self)
@@ -353,8 +390,140 @@ actor P2PSenderProtocolSession {
         await hooks.onTransferStarted()
     }
 
+    private func effectiveTargetFiles() -> [P2PFileEntry] {
+        guard let selectedFileIds else {
+            return preparedShare.manifest.files
+        }
+        return preparedShare.manifest.files.filter { selectedFileIds.contains($0.id) }
+    }
+
+    private func effectiveTotalBytes() -> UInt64 {
+        effectiveTargetFiles().reduce(UInt64(0)) { $0 + $1.size }
+    }
+
+    private func handleSelectFiles(_ req: P2PSelectFilesPayload) async throws {
+        guard let cipher else { throw P2PShareError.protocolError(L10n.t("Missing session cipher")) }
+
+        if req.fileIds.isEmpty {
+            let reject = P2PSelectAckPayload(
+                ok: false,
+                selectedCount: 0,
+                totalSize: 0,
+                reason: "Select at least one file."
+            )
+            try sendEncrypted(P2PWire.innerSelectAck, payload: reject, cipher: cipher)
+            return
+        }
+
+        var uniqueSet: Set<UInt32> = []
+        var totalBytes: UInt64 = 0
+        for fid in req.fileIds {
+            guard uniqueSet.insert(fid).inserted else {
+                let reject = P2PSelectAckPayload(
+                    ok: false,
+                    selectedCount: 0,
+                    totalSize: 0,
+                    reason: "Duplicate fileId in selection."
+                )
+                try sendEncrypted(P2PWire.innerSelectAck, payload: reject, cipher: cipher)
+                return
+            }
+            guard let snap = preparedShare.filesById[fid] else {
+                let reject = P2PSelectAckPayload(
+                    ok: false,
+                    selectedCount: 0,
+                    totalSize: 0,
+                    reason: "Unknown fileId in selection."
+                )
+                try sendEncrypted(P2PWire.innerSelectAck, payload: reject, cipher: cipher)
+                return
+            }
+            let (nextTotal, overflow) = totalBytes.addingReportingOverflow(snap.size)
+            guard !overflow else {
+                let reject = P2PSelectAckPayload(
+                    ok: false,
+                    selectedCount: 0,
+                    totalSize: 0,
+                    reason: "Selection size overflow."
+                )
+                try sendEncrypted(P2PWire.innerSelectAck, payload: reject, cipher: cipher)
+                return
+            }
+            totalBytes = nextTotal
+        }
+
+        if let locked = selectedFileIds {
+            guard locked == uniqueSet else {
+                let reject = P2PSelectAckPayload(
+                    ok: false,
+                    selectedCount: locked.count,
+                    totalSize: effectiveTotalBytes(),
+                    reason: "File selection is already locked for this session."
+                )
+                try sendEncrypted(P2PWire.innerSelectAck, payload: reject, cipher: cipher)
+                return
+            }
+        } else if hasClaimedInitialSession {
+            let reject = P2PSelectAckPayload(
+                ok: false,
+                selectedCount: preparedShare.manifest.files.count,
+                totalSize: preparedShare.manifest.totalSize,
+                reason: "File selection cannot be changed after transfer starts."
+            )
+            try sendEncrypted(P2PWire.innerSelectAck, payload: reject, cipher: cipher)
+            return
+        } else {
+            selectedFileIds = uniqueSet
+            hooks.onSelectionChanged?(uniqueSet.count, totalBytes)
+            reportProgress()
+        }
+
+        let ack = P2PSelectAckPayload(
+            ok: true,
+            selectedCount: uniqueSet.count,
+            totalSize: totalBytes,
+            reason: nil
+        )
+        try sendEncrypted(P2PWire.innerSelectAck, payload: ack, cipher: cipher)
+    }
+
+    private func handleRequestThumbnail(_ req: P2PRequestThumbnailPayload) async throws {
+        let maxSide = req.maxSide ?? 240
+        let snapshot = preparedShare.filesById[req.fileId]
+        let thumbData: Data? = if let snapshot {
+            await Task.detached(priority: .utility) {
+                P2PThumbnailGenerator.generateJPEGThumbnail(for: snapshot, maxSide: maxSide)
+            }.value
+        } else {
+            nil
+        }
+
+        guard phase != .failed, phase != .completed, let cipher, transport.isOpen else {
+            return
+        }
+        let inner = try P2PCrypto.encodeThumbnailDataInner(
+            fileId: req.fileId,
+            ok: thumbData != nil,
+            mimeType: "image/jpeg",
+            data: thumbData ?? Data()
+        )
+        let frame = try cipher.encrypt(inner)
+        try transport.send(frame)
+    }
+
     private func handleRequestRange(_ req: P2PRequestRangePayload) async throws {
         guard let cipher else { throw P2PShareError.protocolError(L10n.t("Missing session cipher")) }
+        if let selectedFileIds, !selectedFileIds.contains(req.fileId) {
+            let reject = P2PRangeAckPayload(
+                fileId: req.fileId,
+                ok: false,
+                reason: "Requested file is not in selected subset",
+                acceptedOffset: 0,
+                chunkSize: P2PShareConstants.defaultChunkSize
+            )
+            try sendEncrypted(P2PWire.innerRangeAck, payload: reject, cipher: cipher)
+            return
+        }
         guard let snapshot = preparedShare.filesById[req.fileId] else {
             let reject = P2PRangeAckPayload(
                 fileId: req.fileId,
@@ -581,7 +750,8 @@ actor P2PSenderProtocolSession {
                 L10n.f("Invalid TRANSFER_COMPLETE_ACK mode: %@", ack.mode)
             )
         }
-        guard ack.verifiedFiles.count == preparedShare.manifest.files.count else {
+        let targetFiles = effectiveTargetFiles()
+        guard ack.verifiedFiles.count == targetFiles.count else {
             throw P2PShareError.protocolError(
                 L10n.t("Verified file count does not match the manifest")
             )
@@ -590,7 +760,7 @@ actor P2PSenderProtocolSession {
         for vf in ack.verifiedFiles {
             byId[vf.fileId] = vf
         }
-        for file in preparedShare.manifest.files {
+        for file in targetFiles {
             guard let vf = byId[file.id],
                   vf.size == file.size,
                   P2PCrypto.isValidHex64(vf.sha256) else {
@@ -648,8 +818,11 @@ actor P2PSenderProtocolSession {
     }
 
     private func reportProgress() {
-        let sent = bytesSentByFile.values.reduce(UInt64(0), +)
-        hooks.onProgress(sent, preparedShare.manifest.totalSize)
+        let targetIds = Set(effectiveTargetFiles().map(\.id))
+        let sent = bytesSentByFile.reduce(UInt64(0)) { acc, pair in
+            targetIds.contains(pair.key) ? acc + pair.value : acc
+        }
+        hooks.onProgress(sent, effectiveTotalBytes())
     }
 }
 

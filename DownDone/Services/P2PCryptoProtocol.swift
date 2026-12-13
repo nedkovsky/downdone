@@ -28,6 +28,10 @@ enum P2PWire {
     static let innerFileComplete: UInt8 = 0x25
     static let innerTransferCompleteAck: UInt8 = 0x26
     static let innerErrorAbort: UInt8 = 0x27
+    static let innerSelectFiles: UInt8 = 0x28
+    static let innerRequestThumbnail: UInt8 = 0x29
+    static let innerSelectAck: UInt8 = 0x2a
+    static let innerThumbnailData: UInt8 = 0x2b
 
     static let transcriptDomain = Data("DownDone-P2P-v1-Transcript".utf8)
     static let signalResumeDomain = Data("downdone-p2p-v1-signal-resume".utf8)
@@ -95,6 +99,29 @@ struct P2PTransferCompleteAckPayload: Codable, Equatable, Sendable {
 struct P2PErrorAbortPayload: Codable, Equatable, Sendable {
     let code: String
     let message: String
+}
+
+struct P2PSelectFilesPayload: Codable, Equatable, Sendable {
+    let fileIds: [UInt32]
+}
+
+struct P2PSelectAckPayload: Codable, Equatable, Sendable {
+    let ok: Bool
+    let selectedCount: Int
+    let totalSize: UInt64
+    let reason: String?
+}
+
+struct P2PRequestThumbnailPayload: Codable, Equatable, Sendable {
+    let fileId: UInt32
+    let maxSide: Int?
+}
+
+struct P2PThumbnailDataMessage: Equatable, Sendable {
+    let fileId: UInt32
+    let ok: Bool
+    let mimeType: String
+    let data: Data
 }
 
 enum P2PCrypto {
@@ -720,6 +747,88 @@ enum P2PCrypto {
         let payloadStart = plaintext.index(base, offsetBy: 17)
         let payload = Data(plaintext[payloadStart..<plaintext.endIndex])
         return P2PChunkMessage(fileId: fileId, offset: offset, length: length, payload: payload)
+    }
+
+    private static let allowedThumbnailMimes: Set<String> = ["image/jpeg", "image/png", "image/webp"]
+
+    static func encodeThumbnailDataInner(
+        fileId: UInt32,
+        ok: Bool,
+        mimeType: String = "image/jpeg",
+        data: Data = Data()
+    ) throws -> Data {
+        let mimeBytes: Data
+        let payload: Data
+        if ok {
+            guard allowedThumbnailMimes.contains(mimeType) else {
+                throw P2PShareError.protocolError("Unsupported thumbnail MIME type: \(mimeType)")
+            }
+            mimeBytes = Data(mimeType.utf8)
+            guard !mimeBytes.isEmpty, mimeBytes.count <= 255 else {
+                throw P2PShareError.protocolError("Invalid thumbnail MIME length")
+            }
+            guard !data.isEmpty, data.count <= P2PShareConstants.maxThumbnailBytes else {
+                throw P2PShareError.protocolError("Thumbnail payload size out of bounds")
+            }
+            payload = data
+        } else {
+            mimeBytes = Data()
+            payload = Data()
+        }
+
+        var out = Data(capacity: 11 + mimeBytes.count + payload.count)
+        out.append(P2PWire.innerThumbnailData)
+        appendUInt32BE(&out, fileId)
+        out.append(ok ? 1 : 0)
+        out.append(UInt8(mimeBytes.count))
+        out.append(mimeBytes)
+        appendUInt32BE(&out, UInt32(payload.count))
+        out.append(payload)
+        return out
+    }
+
+    static func decodeThumbnailDataInner(_ plaintext: Data) throws -> P2PThumbnailDataMessage {
+        guard plaintext.count >= 11, plaintext[plaintext.startIndex] == P2PWire.innerThumbnailData else {
+            throw P2PShareError.protocolError("Malformed THUMBNAIL_DATA header")
+        }
+        let base = plaintext.startIndex
+        let fileId = readUInt32BE(plaintext, offset: base + 1)
+        let status = plaintext[base + 5]
+        guard status == 0 || status == 1 else {
+            throw P2PShareError.protocolError("Invalid THUMBNAIL_DATA status")
+        }
+        let mimeLen = Int(plaintext[base + 6])
+        guard plaintext.count >= 11 + mimeLen else {
+            throw P2PShareError.protocolError("Malformed THUMBNAIL_DATA mime length")
+        }
+        let mimeStart = plaintext.index(base, offsetBy: 7)
+        let mimeEnd = plaintext.index(mimeStart, offsetBy: mimeLen)
+        let mimeType = mimeLen > 0 ? (String(data: plaintext[mimeStart..<mimeEnd], encoding: .utf8) ?? "") : ""
+        if mimeLen > 0 && mimeType.isEmpty {
+            throw P2PShareError.protocolError("Invalid UTF-8 in THUMBNAIL_DATA mimeType")
+        }
+        let dataLen = Int(readUInt32BE(plaintext, offset: base + 7 + mimeLen))
+        guard plaintext.count == 11 + mimeLen + dataLen else {
+            throw P2PShareError.protocolError("THUMBNAIL_DATA length mismatch")
+        }
+        if status == 0 {
+            guard mimeLen == 0, dataLen == 0 else {
+                throw P2PShareError.protocolError("Unavailable THUMBNAIL_DATA must have empty payload")
+            }
+            return P2PThumbnailDataMessage(fileId: fileId, ok: false, mimeType: "", data: Data())
+        }
+        guard allowedThumbnailMimes.contains(mimeType),
+              dataLen > 0,
+              dataLen <= P2PShareConstants.maxThumbnailBytes else {
+            throw P2PShareError.protocolError("Invalid thumbnail MIME or size")
+        }
+        let payloadStart = plaintext.index(base, offsetBy: 11 + mimeLen)
+        return P2PThumbnailDataMessage(
+            fileId: fileId,
+            ok: true,
+            mimeType: mimeType,
+            data: Data(plaintext[payloadStart..<plaintext.endIndex])
+        )
     }
 
     static func validateManifest(_ manifest: P2PManifest, mode: UInt8) throws -> (manifest: P2PManifest, resumeTokenBytes: Data?) {

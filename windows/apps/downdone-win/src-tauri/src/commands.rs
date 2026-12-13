@@ -37,8 +37,9 @@ use downdone_core::{
         },
     },
     p2p::{
-        compute_file_sha256, parse_p2p_share_link, prepare_send_manifest, read_verified_chunk,
-        verify_sender_tail_hash, P2pManifest, P2pReceiveSession, P2pResumeCheckpoint,
+        compute_file_sha256, parse_p2p_share_link, prepare_send_manifest,
+        read_image_for_thumbnail, read_verified_chunk, verify_sender_tail_hash, P2pManifest,
+        P2pReceiveSession, P2pResumeCheckpoint, MAX_THUMBNAIL_SOURCE_BYTES,
         P2P_RESUME_WINDOW_SECS,
     },
     rclone::{RcloneConfigMode, RcloneService, StorageItemKind},
@@ -2178,6 +2179,48 @@ pub async fn p2p_read_chunk(
             .map_err(|e| err("p2p", e))?
             .map_err(|e| err("p2p", e))?;
     Ok(base64_encode(&bytes))
+}
+
+#[tauri::command]
+pub async fn p2p_read_image_for_thumbnail(
+    state: Shared<'_>,
+    send_id: String,
+    file_id: u32,
+    max_source_bytes: Option<usize>,
+) -> Result<Option<String>, CommandError> {
+    let source_path = {
+        let sends = state.p2p_sends.lock().unwrap_or_else(|e| e.into_inner());
+        let files = sends
+            .get(&send_id)
+            .ok_or_else(|| CommandError::new("p2p", "Unknown P2P send session"))?;
+        files
+            .get(file_id as usize)
+            .cloned()
+            .ok_or_else(|| CommandError::new("p2p", "Unknown file id in P2P send session"))?
+    };
+    let ext_allowed = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "ico" | "avif"
+            )
+        });
+    if !ext_allowed {
+        return Ok(None);
+    }
+    let cap = max_source_bytes
+        .unwrap_or(MAX_THUMBNAIL_SOURCE_BYTES)
+        .min(MAX_THUMBNAIL_SOURCE_BYTES);
+    let result =
+        tokio::task::spawn_blocking(move || read_image_for_thumbnail(&source_path, cap))
+            .await
+            .map_err(|e| err("p2p", e))?;
+    match result {
+        Ok(bytes) => Ok(Some(base64_encode(&bytes))),
+        Err(_) => Ok(None),
+    }
 }
 
 #[tauri::command]

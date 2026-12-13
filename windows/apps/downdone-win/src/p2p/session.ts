@@ -16,7 +16,11 @@ import {
   INNER_MANIFEST,
   INNER_RANGE_ACK,
   INNER_REQUEST_RANGE,
+  INNER_REQUEST_THUMBNAIL,
+  INNER_SELECT_ACK,
+  INNER_SELECT_FILES,
   INNER_TRANSFER_COMPLETE_ACK,
+  MAX_THUMBNAIL_BYTES,
   MODE_INITIAL,
   MODE_RESUME,
   MSG_HELLO_RECEIVER,
@@ -35,6 +39,7 @@ import {
   encodeChunkInner,
   encodeHello,
   encodeJsonInner,
+  encodeThumbnailDataInner,
   extractDtlsFingerprint,
   generateEphemeralKeyPair,
   hexToBytes,
@@ -58,6 +63,92 @@ const CHECKPOINT_SAVE_INTERVAL_MS = 2_000;
 const CHECKPOINT_SAVE_BYTE_THRESHOLD = 512 * 1024;
 const P2P_RESUME_WINDOW_SECS = 6 * 3600;
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
+const THUMBNAIL_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'ico', 'avif']);
+
+function isThumbnailImagePath(relPath: string): boolean {
+  const dot = relPath.lastIndexOf('.');
+  if (dot < 0 || dot === relPath.length - 1) return false;
+  return THUMBNAIL_EXTENSIONS.has(relPath.slice(dot + 1).toLowerCase());
+}
+
+function thumbnailMimeHint(relPath: string): string {
+  const dot = relPath.lastIndexOf('.');
+  const ext = dot >= 0 ? relPath.slice(dot + 1).toLowerCase() : '';
+  switch (ext) {
+    case 'png':
+      return 'image/png';
+    case 'webp':
+      return 'image/webp';
+    case 'gif':
+      return 'image/gif';
+    case 'bmp':
+      return 'image/bmp';
+    case 'avif':
+      return 'image/avif';
+    default:
+      return 'image/jpeg';
+  }
+}
+
+async function generateJpegThumbnail(
+  base64Data: string,
+  mimeHint: string,
+  requestedMaxSide: number,
+): Promise<Uint8Array | null> {
+  if (typeof createImageBitmap !== 'function') return null;
+  const raw = base64ToBytes(base64Data);
+  const blob = new Blob([raw], { type: mimeHint });
+  const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+  try {
+    const srcW = bitmap.width;
+    const srcH = bitmap.height;
+    if (srcW <= 0 || srcH <= 0) return null;
+
+    const clamped = Math.max(64, Math.min(320, Math.round(requestedMaxSide || 240)));
+    const sideCandidates = Array.from(new Set([clamped, Math.min(clamped, 160), 96])).sort((a, b) => b - a);
+    const qualities = [0.72, 0.55, 0.38];
+
+    for (const side of sideCandidates) {
+      const scale = Math.min(1, side / Math.max(srcW, srcH));
+      const dstW = Math.max(1, Math.round(srcW * scale));
+      const dstH = Math.max(1, Math.round(srcH * scale));
+
+      let canvas: OffscreenCanvas | HTMLCanvasElement;
+      if (typeof OffscreenCanvas !== 'undefined') {
+        canvas = new OffscreenCanvas(dstW, dstH);
+      } else if (typeof document !== 'undefined') {
+        const el = document.createElement('canvas');
+        el.width = dstW;
+        el.height = dstH;
+        canvas = el;
+      } else {
+        return null;
+      }
+
+      const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null;
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0, dstW, dstH);
+
+      for (const quality of qualities) {
+        let encodedBlob: Blob | null = null;
+        if ('convertToBlob' in canvas && typeof canvas.convertToBlob === 'function') {
+          encodedBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+        } else if ('toBlob' in canvas && typeof canvas.toBlob === 'function') {
+          encodedBlob = await new Promise<Blob | null>((resolve) =>
+            (canvas as HTMLCanvasElement).toBlob((b) => resolve(b), 'image/jpeg', quality),
+          );
+        }
+        if (!encodedBlob) continue;
+        if (encodedBlob.size > 0 && encodedBlob.size <= MAX_THUMBNAIL_BYTES) {
+          return new Uint8Array(await encodedBlob.arrayBuffer());
+        }
+      }
+    }
+    return null;
+  } finally {
+    bitmap.close();
+  }
+}
 
 export type P2pSessionStatus =
   | 'idle'
@@ -94,9 +185,9 @@ function isTerminal(status: P2pSessionStatus): boolean {
   return status === 'completed' || status === 'cancelled' || status === 'failed';
 }
 
-function base64ToBytes(b64: string): Uint8Array {
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
   const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
   for (let i = 0; i < bin.length; i += 1) {
     out[i] = bin.charCodeAt(i);
   }
@@ -171,12 +262,21 @@ export class P2pSenderSession {
   private bufferWaiters: Array<() => void> = [];
   private streamingAbort = false;
   private bytesSentByFile = new Map<number, number>();
+  private verifiedSentHashes = new Map<number, string>();
+  private selectedFileIds: Set<number> | null = null;
   private transferStartMs = 0;
   private lastProgressEmitMs = 0;
 
-  constructor(onUpdate: SnapshotListener, origin: string = DEFAULT_SIGNALING_ORIGIN) {
+  private readonly p2pApi: typeof api;
+
+  constructor(
+    onUpdate: SnapshotListener,
+    origin: string = DEFAULT_SIGNALING_ORIGIN,
+    deps?: { api?: typeof api },
+  ) {
     this.onUpdate = onUpdate;
     this.origin = origin;
+    this.p2pApi = deps?.api ?? api;
   }
 
   getSnapshot(): P2pSessionSnapshot {
@@ -195,7 +295,7 @@ export class P2pSenderSession {
     this.emit({ status: 'preparing', error: null, bytesTransferred: 0, speedBytesPerSec: null });
 
     try {
-      const prepared = await api.p2pPrepareSend(paths);
+      const prepared = await this.p2pApi.p2pPrepareSend(paths);
       this.sendId = prepared.sendId;
       this.manifest = prepared.manifest;
 
@@ -496,10 +596,13 @@ export class P2pSenderSession {
         shareName: this.manifest.rootName,
         totalSize: this.manifest.totalBytes,
         isMultiFile: this.manifest.isDirectory,
+        supportsSelection: true,
+        supportsThumbnails: true,
         files: this.manifest.files.map((f) => ({
           id: f.id,
           relPath: f.relativePath,
           size: f.sizeBytes,
+          ...(isThumbnailImagePath(f.relativePath) ? { hasThumb: true } : {}),
         })),
       };
       if (this.currentMode === MODE_INITIAL) {
@@ -545,6 +648,24 @@ export class P2pSenderSession {
       return;
     }
 
+    if (innerType === INNER_SELECT_FILES) {
+      if (this.phase !== 'ready') {
+        throw new Error('Unexpected SELECT_FILES while streaming');
+      }
+      const req = decodeJsonInner<{ fileIds: unknown }>(pt, INNER_SELECT_FILES);
+      await this.handleSelectFiles(req);
+      return;
+    }
+
+    if (innerType === INNER_REQUEST_THUMBNAIL) {
+      if (this.phase !== 'ready') {
+        throw new Error('Unexpected REQUEST_THUMBNAIL while streaming');
+      }
+      const req = decodeJsonInner<{ fileId: number; maxSide?: number }>(pt, INNER_REQUEST_THUMBNAIL);
+      await this.handleRequestThumbnail(req);
+      return;
+    }
+
     if (innerType === INNER_REQUEST_RANGE) {
       if (this.phase !== 'ready') {
         throw new Error('Unexpected REQUEST_RANGE while streaming');
@@ -563,12 +684,17 @@ export class P2pSenderSession {
       if (this.phase !== 'ready') {
         throw new Error('Unexpected TRANSFER_COMPLETE_ACK');
       }
+      const ack = decodeJsonInner<{
+        mode: string;
+        verifiedFiles: Array<{ fileId: number; size: number; sha256: string }>;
+      }>(pt, INNER_TRANSFER_COMPLETE_ACK);
+      this.validateTransferCompleteAck(ack);
       await this.ensureInitialSessionClaimed();
       this.phase = 'done';
       this.signaling?.sendComplete();
       this.emit({
         status: 'completed',
-        bytesTransferred: this.manifest?.totalBytes ?? this.snapshot.bytesTransferred,
+        bytesTransferred: this.effectiveTotalBytes(),
         speedBytesPerSec: null,
       });
       await this.cleanup(false);
@@ -602,6 +728,176 @@ export class P2pSenderSession {
     }
   }
 
+  private effectiveTargetFiles() {
+    if (!this.manifest) return [];
+    if (!this.selectedFileIds) return this.manifest.files;
+    return this.manifest.files.filter((f) => this.selectedFileIds!.has(f.id));
+  }
+
+  private effectiveTotalBytes(): number {
+    return this.effectiveTargetFiles().reduce((sum, f) => sum + f.sizeBytes, 0);
+  }
+
+  private async handleSelectFiles(req: { fileIds: unknown }): Promise<void> {
+    if (!this.manifest) throw new Error('Missing send manifest');
+    if (!Array.isArray(req.fileIds) || req.fileIds.length === 0) {
+      await this.sendEncrypted(
+        encodeJsonInner(INNER_SELECT_ACK, {
+          ok: false,
+          selectedCount: 0,
+          totalSize: 0,
+          reason: 'Select at least one file.',
+        }),
+      );
+      return;
+    }
+
+    const byId = new Map(this.manifest.files.map((f) => [f.id, f]));
+    const uniqueIds = new Set<number>();
+    let totalBytes = 0;
+    for (const rawId of req.fileIds) {
+      if (typeof rawId !== 'number' || !Number.isInteger(rawId) || uniqueIds.has(rawId)) {
+        await this.sendEncrypted(
+          encodeJsonInner(INNER_SELECT_ACK, {
+            ok: false,
+            selectedCount: 0,
+            totalSize: 0,
+            reason: 'Invalid or duplicate fileId in selection.',
+          }),
+        );
+        return;
+      }
+      const entry = byId.get(rawId);
+      if (!entry) {
+        await this.sendEncrypted(
+          encodeJsonInner(INNER_SELECT_ACK, {
+            ok: false,
+            selectedCount: 0,
+            totalSize: 0,
+            reason: 'Unknown fileId in selection.',
+          }),
+        );
+        return;
+      }
+      uniqueIds.add(rawId);
+      totalBytes += entry.sizeBytes;
+      if (!Number.isSafeInteger(totalBytes)) {
+        await this.sendEncrypted(
+          encodeJsonInner(INNER_SELECT_ACK, {
+            ok: false,
+            selectedCount: 0,
+            totalSize: 0,
+            reason: 'Selection size overflow.',
+          }),
+        );
+        return;
+      }
+    }
+
+    if (this.selectedFileIds !== null) {
+      const same =
+        this.selectedFileIds.size === uniqueIds.size &&
+        Array.from(uniqueIds).every((id) => this.selectedFileIds!.has(id));
+      if (!same) {
+        await this.sendEncrypted(
+          encodeJsonInner(INNER_SELECT_ACK, {
+            ok: false,
+            selectedCount: this.selectedFileIds.size,
+            totalSize: this.effectiveTotalBytes(),
+            reason: 'File selection is already locked for this session.',
+          }),
+        );
+        return;
+      }
+    } else if (this.claimed) {
+      await this.sendEncrypted(
+        encodeJsonInner(INNER_SELECT_ACK, {
+          ok: false,
+          selectedCount: this.manifest.files.length,
+          totalSize: this.manifest.totalBytes,
+          reason: 'File selection cannot be changed after transfer starts.',
+        }),
+      );
+      return;
+    } else {
+      this.selectedFileIds = uniqueIds;
+      this.emit({ fileCount: uniqueIds.size, totalBytes });
+      this.reportProgress(true);
+    }
+
+    await this.sendEncrypted(
+      encodeJsonInner(INNER_SELECT_ACK, {
+        ok: true,
+        selectedCount: uniqueIds.size,
+        totalSize: totalBytes,
+      }),
+    );
+  }
+
+  private async handleRequestThumbnail(req: { fileId: number; maxSide?: number }): Promise<void> {
+    if (!this.manifest || !this.sendId) throw new Error('Missing send manifest');
+    const file = this.manifest.files.find((f) => f.id === req.fileId);
+    let jpegBytes: Uint8Array | null = null;
+    if (file && isThumbnailImagePath(file.relativePath)) {
+      try {
+        const rawB64 = await this.p2pApi.p2pReadImageForThumbnail(this.sendId, file.id);
+        if (rawB64) {
+          jpegBytes = await generateJpegThumbnail(
+            rawB64,
+            thumbnailMimeHint(file.relativePath),
+            typeof req.maxSide === 'number' ? req.maxSide : 240,
+          );
+        }
+      } catch {
+        jpegBytes = null;
+      }
+    }
+
+    if (!this.cipher || !this.dc || this.dc.readyState !== 'open' || isTerminal(this.snapshot.status)) {
+      return;
+    }
+    await this.sendEncrypted(
+      encodeThumbnailDataInner({
+        fileId: req.fileId,
+        ok: jpegBytes !== null,
+        mimeType: 'image/jpeg',
+        data: jpegBytes ?? new Uint8Array(0),
+      }),
+    );
+  }
+
+  private validateTransferCompleteAck(ack: {
+    mode: string;
+    verifiedFiles: Array<{ fileId: number; size: number; sha256: string }>;
+  }): void {
+    if (ack.mode !== 'disk_saved' && ack.mode !== 'opfs_verified') {
+      throw new Error(`Invalid TRANSFER_COMPLETE_ACK mode: ${ack.mode}`);
+    }
+    const targetFiles = this.effectiveTargetFiles();
+    if (!Array.isArray(ack.verifiedFiles) || ack.verifiedFiles.length !== targetFiles.length) {
+      throw new Error('Verified file count does not match selected files');
+    }
+    const byId = new Map<number, { fileId: number; size: number; sha256: string }>();
+    for (const vf of ack.verifiedFiles) {
+      if (vf && typeof vf.fileId === 'number') {
+        byId.set(vf.fileId, vf);
+      }
+    }
+    for (const file of targetFiles) {
+      const vf = byId.get(file.id);
+      if (!vf || vf.size !== file.sizeBytes || typeof vf.sha256 !== 'string' || !HEX_64_RE.test(vf.sha256)) {
+        throw new Error(`Verified file mismatch for id=${file.id}`);
+      }
+      const expectedHash = this.verifiedSentHashes.get(file.id);
+      if (!expectedHash) {
+        throw new Error(`Premature TRANSFER_COMPLETE_ACK: file id=${file.id} not transferred`);
+      }
+      if (vf.sha256.toLowerCase() !== expectedHash.toLowerCase()) {
+        throw new Error(`SHA-256 mismatch for ${file.relativePath}`);
+      }
+    }
+  }
+
   private async handleRequestRange(req: {
     fileId: number;
     offset: number;
@@ -609,6 +905,18 @@ export class P2pSenderSession {
     tailHash?: string | null;
   }): Promise<void> {
     if (!this.manifest || !this.sendId) throw new Error('Missing send manifest');
+    if (this.selectedFileIds !== null && !this.selectedFileIds.has(req.fileId)) {
+      await this.sendEncrypted(
+        encodeJsonInner(INNER_RANGE_ACK, {
+          fileId: req.fileId,
+          ok: false,
+          reason: 'Requested file is not in selected subset',
+          acceptedOffset: 0,
+          chunkSize: SENDER_CHUNK_SIZE,
+        }),
+      );
+      return;
+    }
     await this.ensureInitialSessionClaimed();
     const file = this.manifest.files.find((f) => f.id === req.fileId);
     if (!file || !Number.isSafeInteger(req.offset) || req.offset < 0 || req.offset > file.sizeBytes || req.creditBytes <= 0) {
@@ -629,7 +937,7 @@ export class P2pSenderSession {
       const expectedTailHash = typeof req.tailHash === 'string' ? req.tailHash.trim() : '';
       if (expectedTailHash.length > 0) {
         try {
-          const matches = await api.p2pVerifySenderTailHash(
+          const matches = await this.p2pApi.p2pVerifySenderTailHash(
             this.sendId,
             file.id,
             req.offset,
@@ -693,7 +1001,7 @@ export class P2pSenderSession {
       await this.waitForBufferDrain();
       if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
 
-      const chunkB64 = await api.p2pReadChunk(this.sendId, fileId, offset, toRead);
+      const chunkB64 = await this.p2pApi.p2pReadChunk(this.sendId, fileId, offset, toRead);
       const chunkBytes = base64ToBytes(chunkB64);
       if (chunkBytes.byteLength === 0) {
         throw new Error('Unexpected EOF reading file chunk');
@@ -707,8 +1015,9 @@ export class P2pSenderSession {
     }
 
     if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
-    const sha256 = await api.p2pFileSha256(this.sendId, fileId);
+    const sha256 = await this.p2pApi.p2pFileSha256(this.sendId, fileId);
     if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+    this.verifiedSentHashes.set(fileId, sha256);
 
     await this.sendEncrypted(
       encodeJsonInner(INNER_FILE_COMPLETE, {
@@ -726,8 +1035,11 @@ export class P2pSenderSession {
     const now = performance.now();
     if (!force && now - this.lastProgressEmitMs < PROGRESS_INTERVAL_MS) return;
     this.lastProgressEmitMs = now;
+    const targetIds = new Set(this.effectiveTargetFiles().map((f) => f.id));
     let totalSent = 0;
-    for (const v of this.bytesSentByFile.values()) totalSent += v;
+    for (const [fid, v] of this.bytesSentByFile.entries()) {
+      if (targetIds.has(fid)) totalSent += v;
+    }
     const elapsedSec = Math.max(0.1, (now - this.transferStartMs) / 1000);
     const speed = totalSent > 0 ? totalSent / elapsedSec : null;
     this.emit({ bytesTransferred: totalSent, speedBytesPerSec: speed });
@@ -839,7 +1151,7 @@ export class P2pSenderSession {
     if (this.sendId) {
       const sid = this.sendId;
       this.sendId = null;
-      await api.p2pCloseSend(sid).catch(() => {});
+      await this.p2pApi.p2pCloseSend(sid).catch(() => {});
     }
   }
 }

@@ -55,6 +55,33 @@
         </div>
       </div>
 
+      <div id="showcase-panel" class="showcase-panel is-hidden">
+        <div class="showcase-toolbar">
+          <div class="showcase-toolbar-actions">
+            <button id="btn-select-all" type="button" class="btn btn-secondary btn-sm">
+              Выбрать всё
+            </button>
+            <button id="btn-deselect-all" type="button" class="btn btn-secondary btn-sm">
+              Снять выделение
+            </button>
+          </div>
+          <div id="selection-summary" class="selection-summary"></div>
+        </div>
+        <p id="compat-note" class="compat-note is-hidden"></p>
+        <div id="showcase-tree" class="showcase-tree" role="region" aria-label="Файлы для скачивания"></div>
+        <div class="showcase-actions">
+          <button id="btn-download-selected" type="button" class="btn btn-primary">
+            Скачать выбранное
+          </button>
+          <button id="btn-download-all" type="button" class="btn btn-ghost">
+            Скачать всё
+          </button>
+          <button id="btn-download-buffer" type="button" class="btn btn-secondary is-hidden">
+            Скачать через буфер (с докачкой)
+          </button>
+        </div>
+      </div>
+
       <div id="progress-panel" class="progress-panel is-hidden">
         <div class="progress-row">
           <span id="progress-label" class="progress-label">Передача…</span>

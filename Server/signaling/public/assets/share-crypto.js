@@ -26,6 +26,13 @@ export const INNER_CREDIT_UPDATE = 0x24;
 export const INNER_FILE_COMPLETE = 0x25;
 export const INNER_TRANSFER_COMPLETE_ACK = 0x26;
 export const INNER_ERROR_ABORT = 0x27;
+export const INNER_SELECT_FILES = 0x28;
+export const INNER_REQUEST_THUMBNAIL = 0x29;
+export const INNER_SELECT_ACK = 0x2a;
+export const INNER_THUMBNAIL_DATA = 0x2b;
+
+export const MAX_THUMBNAIL_BYTES = 48 * 1024;
+const ALLOWED_THUMBNAIL_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -831,6 +838,90 @@ export function decodeChunkInner(plaintext) {
   };
 }
 
+/**
+ * Encode binary THUMBNAIL_DATA (0x2B):
+ * [0x2B][fileId(4B BE)][status(1B)][mimeLen(1B)][mimeUTF8][dataLen(4B BE)][imageBytes]
+ */
+export function encodeThumbnailDataInner({ fileId, ok, mimeType = 'image/jpeg', data = new Uint8Array(0) }) {
+  if (!Number.isInteger(fileId) || fileId < 0 || fileId > 0xffffffff) {
+    throw new Error('Invalid fileId for THUMBNAIL_DATA');
+  }
+  const isOk = Boolean(ok);
+  let mimeBytes = new Uint8Array(0);
+  let payload = new Uint8Array(0);
+  if (isOk) {
+    if (typeof mimeType !== 'string' || !ALLOWED_THUMBNAIL_MIMES.has(mimeType)) {
+      throw new Error(`Unsupported thumbnail mimeType: ${String(mimeType)}`);
+    }
+    mimeBytes = utf8Encode(mimeType);
+    if (mimeBytes.byteLength === 0 || mimeBytes.byteLength > 255) {
+      throw new Error('Invalid thumbnail mimeType length');
+    }
+    payload = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (payload.byteLength === 0 || payload.byteLength > MAX_THUMBNAIL_BYTES) {
+      throw new Error(`Thumbnail payload size out of bounds: ${payload.byteLength}`);
+    }
+  }
+  const out = new Uint8Array(11 + mimeBytes.byteLength + payload.byteLength);
+  const view = new DataView(out.buffer);
+  out[0] = INNER_THUMBNAIL_DATA;
+  view.setUint32(1, fileId >>> 0, false);
+  out[5] = isOk ? 1 : 0;
+  out[6] = mimeBytes.byteLength;
+  out.set(mimeBytes, 7);
+  view.setUint32(7 + mimeBytes.byteLength, payload.byteLength >>> 0, false);
+  out.set(payload, 11 + mimeBytes.byteLength);
+  return out;
+}
+
+/**
+ * Decode and strictly validate binary THUMBNAIL_DATA (0x2B).
+ */
+export function decodeThumbnailDataInner(plaintext) {
+  const pt = plaintext instanceof Uint8Array ? plaintext : new Uint8Array(plaintext);
+  if (pt.byteLength < 11 || pt[0] !== INNER_THUMBNAIL_DATA) {
+    throw new Error('Malformed THUMBNAIL_DATA inner message');
+  }
+  const view = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+  const fileId = view.getUint32(1, false);
+  const status = pt[5];
+  if (status !== 0 && status !== 1) {
+    throw new Error(`Invalid THUMBNAIL_DATA status: ${status}`);
+  }
+  const mimeLen = pt[6];
+  if (pt.byteLength < 11 + mimeLen) {
+    throw new Error('Malformed THUMBNAIL_DATA mime length');
+  }
+  const mimeType = mimeLen > 0 ? utf8Decode(pt.subarray(7, 7 + mimeLen)) : '';
+  const dataLen = view.getUint32(7 + mimeLen, false);
+  if (pt.byteLength !== 11 + mimeLen + dataLen) {
+    throw new Error(`THUMBNAIL_DATA length mismatch: header=${dataLen}, actual=${pt.byteLength - (11 + mimeLen)}`);
+  }
+  if (status === 0) {
+    if (mimeLen !== 0 || dataLen !== 0) {
+      throw new Error('Unavailable THUMBNAIL_DATA must have empty mime and payload');
+    }
+    return {
+      fileId,
+      ok: false,
+      mimeType: '',
+      data: new Uint8Array(0),
+    };
+  }
+  if (!ALLOWED_THUMBNAIL_MIMES.has(mimeType)) {
+    throw new Error(`Disallowed thumbnail mimeType: ${mimeType}`);
+  }
+  if (dataLen === 0 || dataLen > MAX_THUMBNAIL_BYTES) {
+    throw new Error(`Thumbnail size exceeds limit: ${dataLen}`);
+  }
+  return {
+    fileId,
+    ok: true,
+    mimeType,
+    data: pt.subarray(11 + mimeLen, 11 + mimeLen + dataLen),
+  };
+}
+
 const DISALLOWED_NAME_CHAR_RE = /[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 
 /**
@@ -925,16 +1016,39 @@ export function validateManifest(manifest, mode) {
     if (!Number.isSafeInteger(f.size) || f.size < 0) {
       throw new Error(`Invalid file size for ${relPath}`);
     }
+    if (f.hasThumb !== undefined && f.hasThumb !== null && typeof f.hasThumb !== 'boolean') {
+      throw new Error(`Invalid hasThumb flag for ${relPath}`);
+    }
     sumSize += f.size;
     if (!Number.isSafeInteger(sumSize)) {
       throw new Error('Manifest total size overflow');
     }
 
-    validatedFiles.push({ id: f.id, relPath, size: f.size });
+    validatedFiles.push({
+      id: f.id,
+      relPath,
+      size: f.size,
+      hasThumb: f.hasThumb === true,
+    });
   }
 
   if (sumSize !== manifest.totalSize) {
     throw new Error(`Manifest totalSize mismatch: declared=${manifest.totalSize}, sum=${sumSize}`);
+  }
+
+  if (
+    manifest.supportsSelection !== undefined &&
+    manifest.supportsSelection !== null &&
+    typeof manifest.supportsSelection !== 'boolean'
+  ) {
+    throw new Error('Invalid manifest.supportsSelection');
+  }
+  if (
+    manifest.supportsThumbnails !== undefined &&
+    manifest.supportsThumbnails !== null &&
+    typeof manifest.supportsThumbnails !== 'boolean'
+  ) {
+    throw new Error('Invalid manifest.supportsThumbnails');
   }
 
   let resumeTokenBytes = null;
@@ -954,6 +1068,8 @@ export function validateManifest(manifest, mode) {
     totalSize: manifest.totalSize,
     isMultiFile: manifest.isMultiFile,
     files: validatedFiles,
+    supportsSelection: manifest.supportsSelection === true,
+    supportsThumbnails: manifest.supportsThumbnails === true,
     resumeTokenBytes,
   };
 }

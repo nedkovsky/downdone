@@ -14,6 +14,10 @@ import {
   INNER_MANIFEST,
   INNER_RANGE_ACK,
   INNER_REQUEST_RANGE,
+  INNER_REQUEST_THUMBNAIL,
+  INNER_SELECT_ACK,
+  INNER_SELECT_FILES,
+  INNER_THUMBNAIL_DATA,
   INNER_TRANSFER_COMPLETE_ACK,
   MODE_INITIAL,
   MODE_RESUME,
@@ -27,6 +31,7 @@ import {
   decodeChunkInner,
   decodeHello,
   decodeJsonInner,
+  decodeThumbnailDataInner,
   deriveHandshakeKeys,
   encodeHello,
   encodeJsonInner,
@@ -85,6 +90,15 @@ const el = {
   fileSummary: document.getElementById('file-summary'),
   fileName: document.getElementById('file-name'),
   fileDetails: document.getElementById('file-details'),
+  showcasePanel: document.getElementById('showcase-panel'),
+  btnSelectAll: document.getElementById('btn-select-all'),
+  btnDeselectAll: document.getElementById('btn-deselect-all'),
+  selectionSummary: document.getElementById('selection-summary'),
+  compatNote: document.getElementById('compat-note'),
+  showcaseTree: document.getElementById('showcase-tree'),
+  btnDownloadSelected: document.getElementById('btn-download-selected'),
+  btnDownloadAll: document.getElementById('btn-download-all'),
+  btnDownloadBuffer: document.getElementById('btn-download-buffer'),
   progressPanel: document.getElementById('progress-panel'),
   progressLabel: document.getElementById('progress-label'),
   progressPercent: document.getElementById('progress-percent'),
@@ -343,7 +357,7 @@ async function probeCapabilities() {
 // ---------------------------------------------------------------------------
 // 5. Strict Linear Transfer State Machine
 // ---------------------------------------------------------------------------
-// States: 'IDLE' | 'WAIT_HELLO' | 'WAIT_AUTH' | 'WAIT_MANIFEST' | 'WAIT_RANGE_ACK' | 'RECEIVING' | 'INTERRUPTED' | 'DONE' | 'FAILED'
+// States: 'IDLE' | 'WAIT_HELLO' | 'WAIT_AUTH' | 'WAIT_MANIFEST' | 'SHOWCASE' | 'WAIT_SELECT_ACK' | 'WAIT_RANGE_ACK' | 'RECEIVING' | 'INTERRUPTED' | 'DONE' | 'FAILED'
 let state = 'IDLE';
 // Signaling one-shot state: 'IDLE' | 'WAIT_CHALLENGE' | 'WAIT_AUTH_OK' | 'WAIT_OFFER' | 'ACTIVE'
 let signalState = 'IDLE';
@@ -369,8 +383,21 @@ let authKey = null;
 let cipher = null;
 let resumeTokenBytes = null;
 
-// Manifest & transfer progress state
+// Manifest, showcase selection & transfer progress state
 let manifest = null;
+let selectedIds = new Set();
+let activeFiles = [];
+let activeTotalSize = 0;
+let activeIsZip = false;
+let activeDownloadName = 'download';
+let folderCheckboxes = [];
+let fileCheckboxes = new Map();
+let thumbElements = new Map();
+let thumbCache = new Map();
+let thumbQueue = [];
+let thumbInFlight = false;
+let thumbObserver = null;
+
 let waitingForUserStorageChoice = false;
 let pickerInFlight = false;
 let currentFileIndex = 0;
@@ -484,6 +511,7 @@ function enterInterrupted(userMessage) {
   state = 'INTERRUPTED';
   waitingForUserStorageChoice = false;
   pickerInFlight = false;
+  stopThumbnailLoading();
   closeTransportOnly();
 
   setBadge('Передача прервана', 'warn');
@@ -491,6 +519,7 @@ function enterInterrupted(userMessage) {
   el.subtext.textContent = 'Прогресс сохранён в буфере браузера. Вы можете возобновить передачу.';
   showAlert('warn', 'Можно продолжить', userMessage);
 
+  setHidden(el.showcasePanel, true);
   setHidden(el.btnDownloadBrowser, true);
   setHidden(el.btnPickSave, true);
   setHidden(el.btnFallbackBuffer, true);
@@ -500,13 +529,35 @@ function enterInterrupted(userMessage) {
   highlightDownDoneCTA(false);
 }
 
+function enterShowcaseDisconnected(userMessage) {
+  if (state === 'FAILED' || state === 'DONE') return;
+  state = 'IDLE';
+  waitingForUserStorageChoice = false;
+  pickerInFlight = false;
+  stopThumbnailLoading();
+  closeTransportOnly();
+
+  setBadge('Нет соединения', 'warn');
+  el.headline.textContent = 'Соединение с отправителем закрыто';
+  el.subtext.textContent = 'Выбор ещё не запущен. Нажмите кнопку ниже, чтобы переподключиться к витрине файлов.';
+  showAlert('warn', 'Соединение прервано', userMessage);
+
+  setHidden(el.showcasePanel, true);
+  setHidden(el.progressPanel, true);
+  setHidden(el.btnCancel, true);
+  setHidden(el.btnResume, true);
+  setHidden(el.btnDownloadBrowser, false);
+  el.btnDownloadBrowser.textContent = 'Подключиться снова';
+}
+
 function canResumeTransfer() {
   return (
     Boolean(resumeTokenBytes) &&
     Boolean(manifest) &&
+    activeFiles.length > 0 &&
     (storageTier === 'opfs' || storageTier === 'memory') &&
     workerClient !== null &&
-    (state === 'RECEIVING' || state === 'WAIT_RANGE_ACK' || currentMode === MODE_RESUME)
+    (state === 'RECEIVING' || state === 'WAIT_RANGE_ACK' || state === 'WAIT_SELECT_ACK' || currentMode === MODE_RESUME)
   );
 }
 
@@ -526,6 +577,7 @@ function fail(code, userMessage) {
   state = 'FAILED';
   waitingForUserStorageChoice = false;
   pickerInFlight = false;
+  stopThumbnailLoading();
 
   closeTransportOnly();
   abortFsaWritable();
@@ -541,6 +593,7 @@ function fail(code, userMessage) {
   el.subtext.textContent = 'Прямая передача остановлена.';
   showAlert('error', 'Передача прервана', userMessage);
 
+  setHidden(el.showcasePanel, true);
   setHidden(el.btnDownloadBrowser, true);
   setHidden(el.btnPickSave, true);
   setHidden(el.btnFallbackBuffer, true);
@@ -570,7 +623,7 @@ function updateProgressUI(force = false) {
   if (!force && now - lastProgressRenderMs < 100) return;
   lastProgressRenderMs = now;
 
-  const total = manifest.totalSize;
+  const total = activeTotalSize;
   const received = Math.min(totalReceivedBytes, total);
   // Handle 0-byte files cleanly without NaN%
   const pct = total === 0 ? 100 : Math.min(100, Math.floor((received / total) * 100));
@@ -580,10 +633,10 @@ function updateProgressUI(force = false) {
   el.progressPercent.textContent = `${pct}%`;
   el.progressBytes.textContent = `${formatBytes(received)} / ${formatBytes(total)}`;
 
-  const activeFile = manifest.files[currentFileIndex];
+  const activeFile = activeFiles[currentFileIndex];
   if (activeFile) {
-    el.progressLabel.textContent = manifest.isMultiFile
-      ? `Файл ${currentFileIndex + 1} из ${manifest.files.length}: ${activeFile.relPath}`
+    el.progressLabel.textContent = activeFiles.length > 1
+      ? `Файл ${currentFileIndex + 1} из ${activeFiles.length}: ${activeFile.relPath}`
       : activeFile.relPath;
   }
 
@@ -624,11 +677,479 @@ async function saveFromLocalOutput() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Transfer Protocol Flow
+// 6. Showcase Tree, Lazy Thumbnails & Selection Helpers (Stage 3)
+// ---------------------------------------------------------------------------
+const TREE_COLLATOR = new Intl.Collator('ru', { numeric: true, sensitivity: 'base' });
+
+function getBasename(relPath) {
+  const idx = relPath.lastIndexOf('/');
+  return idx >= 0 ? relPath.slice(idx + 1) : relPath;
+}
+
+function getFileTypeInfo(relPath) {
+  const name = getBasename(relPath);
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : '';
+  if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif', 'bmp', 'tif', 'tiff', 'avif', 'svg'].includes(ext)) {
+    return { badge: 'IMG', label: ext ? ext.toUpperCase() : 'Изображение', isImage: true };
+  }
+  if (['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v'].includes(ext)) {
+    return { badge: 'VID', label: ext.toUpperCase(), isImage: false };
+  }
+  if (['mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'opus'].includes(ext)) {
+    return { badge: 'AUD', label: ext.toUpperCase(), isImage: false };
+  }
+  if (ext === 'pdf') {
+    return { badge: 'PDF', label: 'PDF', isImage: false };
+  }
+  if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'].includes(ext)) {
+    return { badge: 'ARC', label: ext.toUpperCase(), isImage: false };
+  }
+  if (['doc', 'docx', 'rtf', 'odt', 'pages', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext)) {
+    return { badge: 'DOC', label: ext.toUpperCase(), isImage: false };
+  }
+  if (['txt', 'md', 'csv', 'json', 'xml', 'log', 'yml', 'yaml'].includes(ext)) {
+    return { badge: 'TXT', label: ext.toUpperCase(), isImage: false };
+  }
+  return { badge: 'FILE', label: ext ? ext.toUpperCase() : 'Файл', isImage: false };
+}
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunk) {
+    const slice = bytes.subarray(i, Math.min(i + chunk, bytes.byteLength));
+    bin += String.fromCharCode(...slice);
+  }
+  return btoa(bin);
+}
+
+function buildShowcaseTree(files) {
+  const root = {
+    name: '',
+    path: '',
+    folders: new Map(),
+    files: [],
+    descendantFileIds: [],
+    totalSize: 0,
+  };
+
+  for (const file of files) {
+    const parts = file.relPath.split('/');
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i];
+      if (!cur.folders.has(seg)) {
+        cur.folders.set(seg, {
+          name: seg,
+          path: cur.path ? `${cur.path}/${seg}` : seg,
+          folders: new Map(),
+          files: [],
+          descendantFileIds: [],
+          totalSize: 0,
+        });
+      }
+      cur = cur.folders.get(seg);
+    }
+    cur.files.push(file);
+  }
+
+  function finalizeNode(node) {
+    const sortedFolders = Array.from(node.folders.values()).sort((a, b) => TREE_COLLATOR.compare(a.name, b.name));
+    node.sortedFolders = sortedFolders;
+    node.files.sort((a, b) => TREE_COLLATOR.compare(getBasename(a.relPath), getBasename(b.relPath)));
+
+    const ids = [];
+    let size = 0;
+    for (const sub of sortedFolders) {
+      finalizeNode(sub);
+      for (const fid of sub.descendantFileIds) {
+        ids.push(fid);
+      }
+      size += sub.totalSize;
+    }
+    for (const f of node.files) {
+      ids.push(f.id);
+      size += f.size;
+    }
+    node.descendantFileIds = ids;
+    node.totalSize = size;
+  }
+
+  finalizeNode(root);
+  return root;
+}
+
+function stopThumbnailLoading() {
+  if (thumbObserver) {
+    thumbObserver.disconnect();
+    thumbObserver = null;
+  }
+  thumbQueue = [];
+  thumbInFlight = false;
+}
+
+function renderThumbnailIntoBox(fileId, dataUrl) {
+  const box = thumbElements.get(fileId);
+  if (!box) return;
+  while (box.firstChild) {
+    box.removeChild(box.firstChild);
+  }
+  const img = document.createElement('img');
+  img.className = 'file-thumb-img';
+  img.alt = '';
+  img.loading = 'lazy';
+  img.src = dataUrl;
+  box.appendChild(img);
+}
+
+function pumpThumbnailQueue() {
+  if (state !== 'SHOWCASE' || thumbInFlight || thumbQueue.length === 0) return;
+  if (!cipher || !dc || dc.readyState !== 'open') return;
+  const fileId = thumbQueue.shift();
+  if (fileId === undefined || thumbCache.has(fileId)) {
+    pumpThumbnailQueue();
+    return;
+  }
+  thumbInFlight = true;
+  sendEncrypted(encodeJsonInner(INNER_REQUEST_THUMBNAIL, { fileId, maxSide: 240 })).catch(() => {
+    thumbInFlight = false;
+  });
+}
+
+function enqueueThumbnail(fileId) {
+  if (state !== 'SHOWCASE' || !manifest?.supportsThumbnails) return;
+  if (thumbCache.has(fileId) || thumbQueue.includes(fileId)) return;
+  thumbQueue.push(fileId);
+  pumpThumbnailQueue();
+}
+
+function setupThumbnailObserver() {
+  stopThumbnailLoading();
+  if (!manifest?.supportsThumbnails || thumbElements.size === 0) return;
+
+  if (typeof IntersectionObserver !== 'function') {
+    for (const fileId of thumbElements.keys()) {
+      enqueueThumbnail(fileId);
+    }
+    return;
+  }
+
+  thumbObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const fid = Number.parseInt(entry.target.dataset.thumbFileId || '', 10);
+        if (Number.isInteger(fid)) {
+          thumbObserver?.unobserve(entry.target);
+          if (thumbCache.has(fid)) {
+            const cached = thumbCache.get(fid);
+            if (cached) renderThumbnailIntoBox(fid, cached);
+          } else {
+            enqueueThumbnail(fid);
+          }
+        }
+      }
+    },
+    { root: el.showcaseTree, rootMargin: '120px 0px', threshold: 0.01 },
+  );
+
+  for (const box of thumbElements.values()) {
+    thumbObserver.observe(box);
+  }
+}
+
+function updateSelectionUI() {
+  if (!manifest) return;
+  const supportsSelection = manifest.supportsSelection;
+
+  for (const [fid, cb] of fileCheckboxes.entries()) {
+    cb.checked = supportsSelection ? selectedIds.has(fid) : true;
+    cb.disabled = !supportsSelection;
+  }
+  for (const entry of folderCheckboxes) {
+    if (!supportsSelection) {
+      entry.checkbox.checked = true;
+      entry.checkbox.indeterminate = false;
+      entry.checkbox.disabled = true;
+      continue;
+    }
+    let checkedCount = 0;
+    for (const fid of entry.fileIds) {
+      if (selectedIds.has(fid)) checkedCount += 1;
+    }
+    entry.checkbox.disabled = false;
+    if (checkedCount === 0) {
+      entry.checkbox.checked = false;
+      entry.checkbox.indeterminate = false;
+    } else if (checkedCount === entry.fileIds.length) {
+      entry.checkbox.checked = true;
+      entry.checkbox.indeterminate = false;
+    } else {
+      entry.checkbox.checked = false;
+      entry.checkbox.indeterminate = true;
+    }
+  }
+
+  const chosen = supportsSelection ? manifest.files.filter((f) => selectedIds.has(f.id)) : manifest.files;
+  const chosenCount = chosen.length;
+  const chosenBytes = chosen.reduce((sum, f) => sum + f.size, 0);
+
+  if (chosenCount === 0) {
+    el.selectionSummary.textContent = 'Ничего не выбрано';
+  } else if (chosenCount === 1) {
+    el.selectionSummary.textContent = `Выбрано: 1 файл · ${formatBytes(chosenBytes)} · напрямую`;
+  } else {
+    el.selectionSummary.textContent = `Выбрано: ${formatFilesCount(chosenCount)} · ${formatBytes(chosenBytes)} · архив ZIP`;
+  }
+
+  el.btnDownloadSelected.disabled = !supportsSelection || chosenCount === 0;
+  el.btnDownloadBuffer.disabled = !supportsSelection || chosenCount === 0;
+  el.btnSelectAll.disabled = !supportsSelection || chosenCount === manifest.files.length;
+  el.btnDeselectAll.disabled = !supportsSelection || chosenCount === 0;
+
+  if (supportsSelection) {
+    setHidden(el.btnSelectAll, false);
+    setHidden(el.btnDeselectAll, false);
+    setHidden(el.btnDownloadSelected, false);
+    setHidden(el.compatNote, true);
+    el.btnDownloadAll.className = 'btn btn-ghost';
+    const canFallback = capabilities.hasFSA && (capabilities.hasOPFS || chosenBytes <= MAX_MEMORY_BYTES);
+    setHidden(el.btnDownloadBuffer, !canFallback);
+  } else {
+    setHidden(el.btnSelectAll, true);
+    setHidden(el.btnDeselectAll, true);
+    setHidden(el.btnDownloadSelected, true);
+    setHidden(el.compatNote, false);
+    el.compatNote.textContent =
+      'Отправитель использует предыдущую версию DownDone — выборочная загрузка недоступна, можно скачать весь набор целиком.';
+    el.btnDownloadAll.className = 'btn btn-primary';
+    const canFallback = capabilities.hasFSA && (capabilities.hasOPFS || manifest.totalSize <= MAX_MEMORY_BYTES);
+    setHidden(el.btnDownloadBuffer, !canFallback);
+  }
+}
+
+function renderShowcaseTree() {
+  while (el.showcaseTree.firstChild) {
+    el.showcaseTree.removeChild(el.showcaseTree.firstChild);
+  }
+  folderCheckboxes = [];
+  fileCheckboxes = new Map();
+  thumbElements = new Map();
+
+  if (!manifest) return;
+  const tree = buildShowcaseTree(manifest.files);
+  const frag = document.createDocumentFragment();
+
+  function appendFolderNodes(folderNode, parentContainer) {
+    for (const sub of folderNode.sortedFolders) {
+      const group = document.createElement('div');
+      group.className = 'tree-folder-group';
+
+      const row = document.createElement('div');
+      row.className = 'tree-row';
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'tree-folder-toggle';
+      toggleBtn.textContent = '▾';
+      toggleBtn.setAttribute('aria-expanded', 'true');
+      toggleBtn.setAttribute('aria-label', `Свернуть или развернуть ${sub.name}`);
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'tree-check';
+      cb.setAttribute('aria-label', `Выбрать папку ${sub.name}`);
+      folderCheckboxes.push({ checkbox: cb, fileIds: sub.descendantFileIds });
+
+      const label = document.createElement('div');
+      label.className = 'tree-label';
+
+      const nameWrap = document.createElement('div');
+      nameWrap.className = 'tree-name-wrap';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'tree-name tree-folder-name';
+      nameEl.textContent = sub.name;
+
+      const subEl = document.createElement('span');
+      subEl.className = 'tree-sub';
+      subEl.textContent = `Папка · ${formatFilesCount(sub.descendantFileIds.length)}`;
+
+      nameWrap.appendChild(nameEl);
+      nameWrap.appendChild(subEl);
+
+      const sizeEl = document.createElement('span');
+      sizeEl.className = 'tree-size';
+      sizeEl.textContent = formatBytes(sub.totalSize);
+
+      label.appendChild(nameWrap);
+      label.appendChild(sizeEl);
+
+      const childrenWrap = document.createElement('div');
+      childrenWrap.className = 'tree-children';
+
+      toggleBtn.addEventListener('click', () => {
+        const isCollapsed = childrenWrap.classList.toggle('is-hidden');
+        toggleBtn.textContent = isCollapsed ? '▸' : '▾';
+        toggleBtn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+      });
+
+      const toggleFolderSelection = (checked) => {
+        if (!manifest?.supportsSelection) return;
+        for (const fid of sub.descendantFileIds) {
+          if (checked) selectedIds.add(fid);
+          else selectedIds.delete(fid);
+        }
+        updateSelectionUI();
+      };
+
+      cb.addEventListener('change', () => {
+        toggleFolderSelection(cb.checked);
+      });
+
+      label.addEventListener('click', () => {
+        if (!manifest?.supportsSelection) return;
+        const allChecked = sub.descendantFileIds.every((fid) => selectedIds.has(fid));
+        toggleFolderSelection(!allChecked);
+      });
+
+      row.appendChild(toggleBtn);
+      row.appendChild(cb);
+      row.appendChild(label);
+      group.appendChild(row);
+      appendFolderNodes(sub, childrenWrap);
+      group.appendChild(childrenWrap);
+      parentContainer.appendChild(group);
+    }
+
+    for (const file of folderNode.files) {
+      const row = document.createElement('div');
+      row.className = 'tree-row';
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'tree-check';
+      cb.setAttribute('aria-label', `Выбрать файл ${getBasename(file.relPath)}`);
+      fileCheckboxes.set(file.id, cb);
+
+      const typeInfo = getFileTypeInfo(file.relPath);
+      const thumbBox = document.createElement('div');
+      thumbBox.className = 'file-thumb-box';
+      if (manifest.supportsThumbnails && file.hasThumb) {
+        thumbBox.dataset.thumbFileId = String(file.id);
+        thumbElements.set(file.id, thumbBox);
+        if (thumbCache.has(file.id) && thumbCache.get(file.id)) {
+          renderThumbnailIntoBox(file.id, thumbCache.get(file.id));
+        } else {
+          const tag = document.createElement('span');
+          tag.className = 'file-type-tag is-image';
+          tag.textContent = typeInfo.badge;
+          thumbBox.appendChild(tag);
+        }
+      } else {
+        const tag = document.createElement('span');
+        tag.className = `file-type-tag${typeInfo.isImage ? ' is-image' : ''}`;
+        tag.textContent = typeInfo.badge;
+        thumbBox.appendChild(tag);
+      }
+
+      const label = document.createElement('div');
+      label.className = 'tree-label';
+
+      const nameWrap = document.createElement('div');
+      nameWrap.className = 'tree-name-wrap';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'tree-name';
+      nameEl.textContent = getBasename(file.relPath);
+
+      const subEl = document.createElement('span');
+      subEl.className = 'tree-sub';
+      subEl.textContent = typeInfo.label;
+
+      nameWrap.appendChild(nameEl);
+      nameWrap.appendChild(subEl);
+
+      const sizeEl = document.createElement('span');
+      sizeEl.className = 'tree-size';
+      sizeEl.textContent = formatBytes(file.size);
+
+      label.appendChild(nameWrap);
+      label.appendChild(sizeEl);
+
+      const toggleFileSelection = (checked) => {
+        if (!manifest?.supportsSelection) return;
+        if (checked) selectedIds.add(file.id);
+        else selectedIds.delete(file.id);
+        updateSelectionUI();
+      };
+
+      cb.addEventListener('change', () => {
+        toggleFileSelection(cb.checked);
+      });
+
+      label.addEventListener('click', () => {
+        if (!manifest?.supportsSelection) return;
+        toggleFileSelection(!selectedIds.has(file.id));
+      });
+
+      row.appendChild(cb);
+      row.appendChild(thumbBox);
+      row.appendChild(label);
+      parentContainer.appendChild(row);
+    }
+  }
+
+  appendFolderNodes(tree, frag);
+  el.showcaseTree.appendChild(frag);
+  updateSelectionUI();
+  setupThumbnailObserver();
+}
+
+async function enterShowcase() {
+  if (!manifest) return;
+  if (!capabilities.probed) {
+    await probeCapabilities();
+  } else {
+    await refreshStorageEstimate();
+  }
+
+  state = 'SHOWCASE';
+  selectedIds = new Set(manifest.files.map((f) => f.id));
+  thumbCache.clear();
+
+  el.fileName.textContent = manifest.shareName;
+  el.fileDetails.textContent = manifest.isMultiFile
+    ? `${formatBytes(manifest.totalSize)} · ${formatFilesCount(manifest.files.length)}`
+    : `${formatBytes(manifest.totalSize)} · 1 файл`;
+  setHidden(el.fileSummary, false);
+
+  setBadge('Витрина файлов', 'active');
+  el.headline.textContent = manifest.isMultiFile ? 'Выберите файлы для скачивания' : 'Готово к скачиванию';
+  el.subtext.textContent = manifest.supportsSelection
+    ? 'Отметьте нужные файлы или папки — переданы будут только выбранные оригиналы.'
+    : 'Соединение зашифровано. Нажмите «Скачать всё» для сохранения на устройство.';
+
+  setHidden(el.btnDownloadBrowser, true);
+  setHidden(el.btnPickSave, true);
+  setHidden(el.btnFallbackBuffer, true);
+  setHidden(el.btnSaveAgain, true);
+  setHidden(el.btnResume, true);
+  setHidden(el.progressPanel, true);
+  setHidden(el.btnCancel, false);
+  setHidden(el.showcasePanel, false);
+  hideAlert();
+
+  renderShowcaseTree();
+}
+
+// ---------------------------------------------------------------------------
+// 7. Transfer Protocol Flow
 // ---------------------------------------------------------------------------
 async function requestCurrentFile() {
   if (state === 'FAILED' || state === 'DONE' || !manifest) return;
-  const file = manifest.files[currentFileIndex];
+  const file = activeFiles[currentFileIndex];
   if (!file) {
     fail('INTERNAL_ERROR', 'Внутренняя ошибка индекса файла.');
     return;
@@ -666,6 +1187,7 @@ async function requestCurrentFile() {
 async function startWithWorkerTier(preferredMode) {
   if (!manifest || state === 'FAILED' || state === 'DONE') return;
   waitingForUserStorageChoice = false;
+  setHidden(el.showcasePanel, true);
   setHidden(el.btnPickSave, true);
   setHidden(el.btnFallbackBuffer, true);
   setHidden(el.progressPanel, false);
@@ -678,10 +1200,10 @@ async function startWithWorkerTier(preferredMode) {
     storageTier = initRes.mode; // 'opfs' | 'memory'
   }
 
-  if (storageTier === 'memory' && manifest.totalSize > MAX_MEMORY_BYTES) {
+  if (storageTier === 'memory' && activeTotalSize > MAX_MEMORY_BYTES) {
     await abortAndFail(
       'MEMORY_LIMIT',
-      `Размер передачи (${formatBytes(manifest.totalSize)}) превышает безопасный лимит памяти браузера (256 МБ). Откройте ссылку в DownDone.`,
+      `Размер передачи (${formatBytes(activeTotalSize)}) превышает безопасный лимит памяти браузера (256 МБ). Откройте ссылку в DownDone.`,
     );
     return;
   }
@@ -737,10 +1259,10 @@ async function stopDueToStorageLimit(badgeText, headlineText, subtextText, alert
   highlightDownDoneCTA(true);
 }
 
-async function checkWorkerStorageQuota(targetMode) {
+async function checkWorkerStorageQuota(targetMode, totalBytes = activeTotalSize, isZip = activeIsZip) {
   await refreshStorageEstimate();
   if (targetMode === 'opfs') {
-    const required = manifest.isMultiFile ? manifest.totalSize * 2 : manifest.totalSize;
+    const required = isZip ? totalBytes * 2 : totalBytes;
     const headroom = 16 * 1024 * 1024;
     if (
       capabilities.quotaBytes !== null &&
@@ -760,17 +1282,147 @@ async function checkWorkerStorageQuota(targetMode) {
     return true;
   }
 
-  if (manifest.totalSize > MAX_MEMORY_BYTES) {
+  if (totalBytes > MAX_MEMORY_BYTES) {
     await stopDueToStorageLimit(
       'Ограничение браузера',
       'Файл превышает лимит браузера (256 МБ)',
       'Этот браузер не поддерживает потоковое сохранение на диск или OPFS. Чтобы скачать файл без ограничений, используйте DownDone.',
       'Рекомендуется открыть в DownDone',
-      `Размер передачи: ${formatBytes(manifest.totalSize)}. Загрузка в оперативную память браузера ограничена 256 МБ и не была запущена.`,
+      `Размер передачи: ${formatBytes(totalBytes)}. Загрузка в оперативную память браузера ограничена 256 МБ и не была запущена.`,
     );
     return false;
   }
   return true;
+}
+
+async function startShowcaseDownload({ selectAll, forceBuffer = false }) {
+  if (!manifest || state !== 'SHOWCASE' || pickerInFlight) return;
+  const targetFiles = selectAll
+    ? manifest.files.slice()
+    : manifest.files.filter((f) => selectedIds.has(f.id));
+  if (targetFiles.length === 0) return;
+
+  const totalSize = targetFiles.reduce((sum, f) => sum + f.size, 0);
+  const isZip = targetFiles.length > 1;
+  const baseSuggested = isZip ? manifest.shareName : getBasename(targetFiles[0].relPath);
+  const suggestedName = sanitizeSuggestedFileName(baseSuggested, isZip);
+
+  if (capabilities.hasFSA && !forceBuffer) {
+    pickerInFlight = true;
+    el.btnDownloadSelected.disabled = true;
+    el.btnDownloadAll.disabled = true;
+    el.btnDownloadBuffer.disabled = true;
+
+    let handle;
+    try {
+      handle = await window.showSaveFilePicker({ suggestedName });
+      fsaWritable = await handle.createWritable();
+    } catch (err) {
+      pickerInFlight = false;
+      el.btnDownloadAll.disabled = false;
+      updateSelectionUI();
+      if (err && err.name === 'AbortError') {
+        return;
+      }
+      fail('FSA_ERROR', `Не удалось открыть файл для записи: ${err?.message || err}`);
+      return;
+    }
+
+    pickerInFlight = false;
+    el.btnDownloadAll.disabled = false;
+    storageTier = 'fsa';
+    fsaZipWriter = isZip
+      ? new ZipStreamWriter(async (chunk) => {
+          if (!fsaWritable) throw new Error('Writable closed');
+          await fsaWritable.write(chunk);
+        })
+      : null;
+  } else {
+    const targetMode = capabilities.hasOPFS ? 'opfs' : 'memory';
+    if (!(await checkWorkerStorageQuota(targetMode, totalSize, isZip))) {
+      return;
+    }
+    if (!workerClient) {
+      workerClient = createWorkerClient();
+      const initRes = await workerClient.call('init', { preferredMode: targetMode });
+      storageTier = initRes.mode;
+    }
+    if (storageTier === 'memory' && totalSize > MAX_MEMORY_BYTES) {
+      await abortAndFail(
+        'MEMORY_LIMIT',
+        `Размер передачи (${formatBytes(totalSize)}) превышает безопасный лимит памяти браузера (256 МБ). Откройте ссылку в DownDone.`,
+      );
+      return;
+    }
+  }
+
+  stopThumbnailLoading();
+  activeFiles = targetFiles;
+  activeTotalSize = totalSize;
+  activeIsZip = isZip;
+  activeDownloadName = suggestedName;
+  currentFileIndex = 0;
+  expectedFileOffset = 0;
+  requestedOffset = 0;
+  totalReceivedBytes = 0;
+  verifiedFiles = [];
+  transferStartTime = performance.now();
+
+  setHidden(el.showcasePanel, true);
+  setHidden(el.progressPanel, false);
+  setHidden(el.btnCancel, false);
+  hideAlert();
+
+  if (storageTier === 'fsa') {
+    setBadge('Передача на диск', 'active');
+    el.headline.textContent = 'Идёт прямая запись на диск';
+    el.subtext.textContent = 'Данные расшифровываются и записываются напрямую в выбранный файл с проверкой SHA-256.';
+  } else {
+    setBadge('Передача', 'active');
+    el.headline.textContent = 'Идёт загрузка файла';
+    el.subtext.textContent =
+      storageTier === 'opfs'
+        ? 'Потоковое сохранение в защищённое хранилище браузера (OPFS) с проверкой SHA-256.'
+        : 'Сохранение в памяти браузера с проверкой SHA-256.';
+  }
+
+  updateProgressUI(true);
+
+  if (manifest.supportsSelection) {
+    state = 'WAIT_SELECT_ACK';
+    await sendEncrypted(encodeJsonInner(INNER_SELECT_FILES, { fileIds: activeFiles.map((f) => f.id) }));
+  } else {
+    await requestCurrentFile();
+  }
+}
+
+async function handleSelectAck(payload) {
+  if (!payload.ok) {
+    await abortAndFail('SELECT_REJECTED', payload.reason || 'Отправитель отклонил выбранный набор файлов.');
+    return;
+  }
+  if (payload.selectedCount !== activeFiles.length || payload.totalSize !== activeTotalSize) {
+    await abortAndFail('SELECT_MISMATCH', 'Сервер/отправитель подтвердил несовпадающий набор файлов.');
+    return;
+  }
+  await requestCurrentFile();
+}
+
+async function handleThumbnailData(pt) {
+  const thumb = decodeThumbnailDataInner(pt);
+  thumbInFlight = false;
+  if (thumb.ok) {
+    const dataUrl = `data:${thumb.mimeType};base64,${bytesToBase64(thumb.data)}`;
+    thumbCache.set(thumb.fileId, dataUrl);
+    if (state === 'SHOWCASE') {
+      renderThumbnailIntoBox(thumb.fileId, dataUrl);
+    }
+  } else {
+    thumbCache.set(thumb.fileId, null);
+  }
+  if (state === 'SHOWCASE') {
+    pumpThumbnailQueue();
+  }
 }
 
 async function startWithFsaPicker() {
@@ -781,7 +1433,7 @@ async function startWithFsaPicker() {
   el.btnPickSave.disabled = true;
   el.btnFallbackBuffer.disabled = true;
 
-  const suggestedName = sanitizeSuggestedFileName(manifest.shareName, manifest.isMultiFile);
+  const suggestedName = activeDownloadName;
 
   let handle;
   try {
@@ -813,7 +1465,7 @@ async function startWithFsaPicker() {
   el.btnFallbackBuffer.disabled = false;
   storageTier = 'fsa';
   waitingForUserStorageChoice = false;
-  if (manifest.isMultiFile) {
+  if (activeIsZip) {
     fsaZipWriter = new ZipStreamWriter(async (chunk) => {
       if (!fsaWritable) throw new Error('Writable closed');
       await fsaWritable.write(chunk);
@@ -844,46 +1496,32 @@ async function evaluateStorageBeforeDownload() {
     : `${formatBytes(manifest.totalSize)} · 1 файл`;
   setHidden(el.fileSummary, false);
 
-  // Resume mode reuses the existing OPFS/memory worker directly
+  // Resume mode reuses the existing OPFS/memory worker and locked selection directly
   if (currentMode === MODE_RESUME && workerClient) {
-    await startWithWorkerTier(storageTier || 'opfs');
-    return;
-  }
-
-  // Tier 1: File System Access API (showSaveFilePicker)
-  if (capabilities.hasFSA) {
-    waitingForUserStorageChoice = true;
-    setBadge('Готово к сохранению', 'active');
-    el.headline.textContent = 'Выберите, куда сохранить файл';
-    el.subtext.textContent =
-      'Соединение установлено и зашифровано. Нажмите кнопку ниже, чтобы выбрать папку на диске.';
-    setHidden(el.btnDownloadBrowser, true);
-    setHidden(el.btnPickSave, false);
-    // Offer buffer fallback if OPFS works or file fits in 256 MiB memory cap
-    const canFallback = capabilities.hasOPFS || manifest.totalSize <= MAX_MEMORY_BYTES;
-    setHidden(el.btnFallbackBuffer, !canFallback);
+    setHidden(el.progressPanel, false);
     setHidden(el.btnCancel, false);
-    return;
-  }
-
-  // Tier 2: OPFS Worker available (Safari / Firefox)
-  if (capabilities.hasOPFS) {
-    if (!(await checkWorkerStorageQuota('opfs'))) {
-      return;
+    hideAlert();
+    setBadge('Передача', 'active');
+    el.headline.textContent = 'Идёт загрузка файла';
+    el.subtext.textContent =
+      storageTier === 'opfs'
+        ? 'Потоковое сохранение в защищённое хранилище браузера (OPFS) с проверкой SHA-256.'
+        : 'Сохранение в памяти браузера с проверкой SHA-256.';
+    updateProgressUI(true);
+    if (manifest.supportsSelection) {
+      state = 'WAIT_SELECT_ACK';
+      await sendEncrypted(encodeJsonInner(INNER_SELECT_FILES, { fileIds: activeFiles.map((f) => f.id) }));
+    } else {
+      await startWithWorkerTier(storageTier || 'opfs');
     }
-    await startWithWorkerTier('opfs');
     return;
   }
 
-  // Tier 3: Memory fallback only (hard cap 256 MiB)
-  if (!(await checkWorkerStorageQuota('memory'))) {
-    return;
-  }
-  await startWithWorkerTier('memory');
+  await enterShowcase();
 }
 
 async function handleRangeAck(payload) {
-  const file = manifest.files[currentFileIndex];
+  const file = activeFiles[currentFileIndex];
   if (payload.fileId !== file.id) {
     await abortAndFail('PROTOCOL_ERROR', 'Несовпадение fileId в RANGE_ACK.');
     return;
@@ -915,7 +1553,7 @@ async function handleRangeAck(payload) {
 
   if (storageTier === 'fsa') {
     fsaFileHasher = new StreamingSHA256();
-    if (manifest.isMultiFile && fsaZipWriter) {
+    if (activeIsZip && fsaZipWriter) {
       await fsaZipWriter.beginFile(file.relPath, { size: file.size });
     }
   } else if (workerClient) {
@@ -927,7 +1565,7 @@ async function handleRangeAck(payload) {
 }
 
 async function handleChunk(pt) {
-  const file = manifest.files[currentFileIndex];
+  const file = activeFiles[currentFileIndex];
   const chunk = decodeChunkInner(pt);
 
   if (chunk.length <= 0) {
@@ -955,7 +1593,7 @@ async function handleChunk(pt) {
 
   if (storageTier === 'fsa') {
     fsaFileHasher.update(chunk.payload);
-    if (manifest.isMultiFile && fsaZipWriter) {
+    if (activeIsZip && fsaZipWriter) {
       await fsaZipWriter.writeChunk(chunk.payload);
     } else if (fsaWritable) {
       await fsaWritable.write(chunk.payload);
@@ -988,7 +1626,7 @@ async function handleChunk(pt) {
 }
 
 async function handleFileComplete(payload) {
-  const file = manifest.files[currentFileIndex];
+  const file = activeFiles[currentFileIndex];
   if (payload.fileId !== file.id) {
     await abortAndFail('PROTOCOL_ERROR', 'Несовпадение fileId в FILE_COMPLETE.');
     return;
@@ -1007,7 +1645,7 @@ async function handleFileComplete(payload) {
   let singleOpfsResult = null;
 
   if (storageTier === 'fsa') {
-    if (manifest.isMultiFile && fsaZipWriter) {
+    if (activeIsZip && fsaZipWriter) {
       await fsaZipWriter.endFile();
     }
     computedHash = fsaFileHasher.digestHex();
@@ -1038,18 +1676,18 @@ async function handleFileComplete(payload) {
   expectedFileOffset = 0;
   requestedOffset = 0;
 
-  if (currentFileIndex < manifest.files.length) {
+  if (currentFileIndex < activeFiles.length) {
     setBadge('Передача', 'active');
     await requestCurrentFile();
     return;
   }
 
-  // All files received and verified! Finalize storage BEFORE sending TRANSFER_COMPLETE_ACK.
-  const downloadName = sanitizeSuggestedFileName(manifest.shareName, manifest.isMultiFile);
+  // All selected files received and verified! Finalize storage BEFORE sending TRANSFER_COMPLETE_ACK.
+  const downloadName = activeDownloadName;
   let ackMode;
 
   if (storageTier === 'fsa') {
-    if (manifest.isMultiFile && fsaZipWriter) {
+    if (activeIsZip && fsaZipWriter) {
       await fsaZipWriter.finalize();
       fsaZipWriter = null;
     }
@@ -1058,10 +1696,10 @@ async function handleFileComplete(payload) {
     ackMode = 'disk_saved';
   } else if (storageTier === 'opfs') {
     ackMode = 'opfs_verified';
-    if (manifest.isMultiFile) {
+    if (activeIsZip) {
       setBadge('Сборка ZIP…', 'active');
       const zipRes = await workerClient.call('buildZipArchive', {
-        entries: manifest.files.map((f) => ({ fileId: f.id, relPath: f.relPath })),
+        entries: activeFiles.map((f) => ({ fileId: f.id, relPath: f.relPath })),
       });
       savedLocalOutput = {
         kind: 'opfs',
@@ -1079,10 +1717,10 @@ async function handleFileComplete(payload) {
     }
   } else {
     ackMode = 'opfs_verified';
-    if (manifest.isMultiFile) {
+    if (activeIsZip) {
       setBadge('Сборка ZIP…', 'active');
       const zipRes = await workerClient.call('buildZipArchive', {
-        entries: manifest.files.map((f) => ({ fileId: f.id, relPath: f.relPath })),
+        entries: activeFiles.map((f) => ({ fileId: f.id, relPath: f.relPath })),
       });
       savedLocalOutput = {
         kind: 'blob',
@@ -1090,7 +1728,7 @@ async function handleFileComplete(payload) {
         downloadName,
       };
     } else {
-      const blobRes = await workerClient.call('getMemoryBlob', { fileId: manifest.files[0].id });
+      const blobRes = await workerClient.call('getMemoryBlob', { fileId: activeFiles[0].id });
       savedLocalOutput = {
         kind: 'blob',
         blob: blobRes.blob,
@@ -1140,9 +1778,9 @@ async function handleFileComplete(payload) {
   showAlert(
     'success',
     'Целостность подтверждена',
-    manifest.isMultiFile
-      ? `Проверено ${formatFilesCount(verifiedFiles.length)} (${formatBytes(manifest.totalSize)}).`
-      : `SHA-256 совпал (${formatBytes(manifest.totalSize)}).`,
+    activeFiles.length > 1
+      ? `Проверено ${formatFilesCount(verifiedFiles.length)} (${formatBytes(activeTotalSize)}).`
+      : `SHA-256 совпал (${formatBytes(activeTotalSize)}).`,
   );
 
   setHidden(el.btnDownloadBrowser, true);
@@ -1289,6 +1927,29 @@ async function processDataChannelMessage(rawData) {
     return;
   }
 
+  if (state === 'SHOWCASE') {
+    if (innerType === INNER_THUMBNAIL_DATA) {
+      await handleThumbnailData(pt);
+      return;
+    }
+    await abortAndFail('PROTOCOL_ERROR', `Неожиданный тип сообщения 0x${innerType.toString(16)} в состоянии SHOWCASE.`);
+    return;
+  }
+
+  if (state === 'WAIT_SELECT_ACK') {
+    if (innerType === INNER_THUMBNAIL_DATA) {
+      await handleThumbnailData(pt);
+      return;
+    }
+    if (innerType !== INNER_SELECT_ACK) {
+      await abortAndFail('PROTOCOL_ERROR', 'Ожидалось сообщение SELECT_ACK.');
+      return;
+    }
+    const ack = decodeJsonInner(pt, INNER_SELECT_ACK);
+    await handleSelectAck(ack);
+    return;
+  }
+
   if (state === 'WAIT_RANGE_ACK') {
     if (innerType !== INNER_RANGE_ACK) {
       await abortAndFail('PROTOCOL_ERROR', 'Ожидалось сообщение RANGE_ACK.');
@@ -1361,7 +2022,9 @@ function attachDataChannel(channel) {
   dc.onclose = () => {
     if (state !== 'DONE' && state !== 'FAILED' && state !== 'INTERRUPTED') {
       const msg = 'Канал передачи данных закрыт до завершения загрузки.';
-      if (canResumeTransfer()) {
+      if (state === 'SHOWCASE') {
+        enterShowcaseDisconnected(msg);
+      } else if (canResumeTransfer()) {
         enterInterrupted(msg);
       } else {
         fail('CHANNEL_CLOSED', msg);
@@ -1372,7 +2035,9 @@ function attachDataChannel(channel) {
   dc.onerror = () => {
     if (state !== 'DONE' && state !== 'FAILED' && state !== 'INTERRUPTED') {
       const msg = 'Ошибка канала передачи данных WebRTC.';
-      if (canResumeTransfer()) {
+      if (state === 'SHOWCASE') {
+        enterShowcaseDisconnected(msg);
+      } else if (canResumeTransfer()) {
         enterInterrupted(msg);
       } else {
         fail('CHANNEL_ERROR', msg);
@@ -1431,7 +2096,9 @@ function setupPeerConnection(iceServers) {
       return;
     }
     if (iceState === 'failed') {
-      if (canResumeTransfer()) {
+      if (state === 'SHOWCASE') {
+        enterShowcaseDisconnected(NAT_FAILURE_MESSAGE);
+      } else if (canResumeTransfer()) {
         enterInterrupted(NAT_FAILURE_MESSAGE);
       } else {
         fail('ICE_FAILED', NAT_FAILURE_MESSAGE);
@@ -1442,7 +2109,9 @@ function setupPeerConnection(iceServers) {
       iceDisconnectTimer = setTimeout(() => {
         iceDisconnectTimer = null;
         if (pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
-          if (canResumeTransfer()) {
+          if (state === 'SHOWCASE') {
+            enterShowcaseDisconnected(NAT_FAILURE_MESSAGE);
+          } else if (canResumeTransfer()) {
             enterInterrupted(NAT_FAILURE_MESSAGE);
           } else {
             fail('ICE_DISCONNECTED', NAT_FAILURE_MESSAGE);
@@ -1455,7 +2124,9 @@ function setupPeerConnection(iceServers) {
   pc.onconnectionstatechange = () => {
     if (!pc || state === 'DONE' || state === 'FAILED' || state === 'INTERRUPTED') return;
     if (pc.connectionState === 'failed') {
-      if (canResumeTransfer()) {
+      if (state === 'SHOWCASE') {
+        enterShowcaseDisconnected(NAT_FAILURE_MESSAGE);
+      } else if (canResumeTransfer()) {
         enterInterrupted(NAT_FAILURE_MESSAGE);
       } else {
         fail('PEER_FAILED', NAT_FAILURE_MESSAGE);
@@ -1601,7 +2272,9 @@ async function handleSignalingMessage(msg) {
 
     case 'BYE': {
       if (state !== 'DONE' && state !== 'FAILED' && state !== 'INTERRUPTED') {
-        if (canResumeTransfer()) {
+        if (state === 'SHOWCASE') {
+          enterShowcaseDisconnected('Отправитель временно завершил соединение.');
+        } else if (canResumeTransfer()) {
           enterInterrupted('Отправитель временно завершил соединение.');
         } else {
           fail('PEER_BYE', 'Отправитель завершил сессию.');
@@ -1753,6 +2426,31 @@ el.btnDownloadBrowser.addEventListener('click', () => {
   startSignalingConnection(MODE_INITIAL);
 });
 
+el.btnSelectAll.addEventListener('click', () => {
+  if (!manifest || state !== 'SHOWCASE' || !manifest.supportsSelection) return;
+  selectedIds = new Set(manifest.files.map((f) => f.id));
+  updateSelectionUI();
+});
+
+el.btnDeselectAll.addEventListener('click', () => {
+  if (!manifest || state !== 'SHOWCASE' || !manifest.supportsSelection) return;
+  selectedIds.clear();
+  updateSelectionUI();
+});
+
+el.btnDownloadSelected.addEventListener('click', () => {
+  void startShowcaseDownload({ selectAll: false, forceBuffer: false });
+});
+
+el.btnDownloadAll.addEventListener('click', () => {
+  void startShowcaseDownload({ selectAll: true, forceBuffer: false });
+});
+
+el.btnDownloadBuffer.addEventListener('click', () => {
+  const selectAll = !manifest?.supportsSelection;
+  void startShowcaseDownload({ selectAll, forceBuffer: true });
+});
+
 el.btnPickSave.addEventListener('click', () => {
   void startWithFsaPicker();
 });
@@ -1819,6 +2517,7 @@ el.btnCancel.addEventListener('click', () => {
 });
 
 window.addEventListener('pagehide', () => {
+  stopThumbnailLoading();
   closeTransportOnly();
   abortFsaWritable();
   if (workerClient) {
@@ -1841,4 +2540,5 @@ if (linkError || !linkCreds) {
   cleanupAndRedirectHome();
 } else {
   void probeCapabilities();
+  startSignalingConnection(MODE_INITIAL);
 }
