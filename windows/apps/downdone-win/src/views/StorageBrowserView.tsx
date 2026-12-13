@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Eye } from 'lucide-react';
+import { Archive, Eye } from 'lucide-react';
 import { ask, open } from '@tauri-apps/plugin-dialog';
+import { ArchiveBrowserView } from '../components/ArchiveBrowserView';
 import { CloudPreviewModal, type PreviewModalItem } from '../components/CloudPreviewModal';
 import { ProviderIcon } from '../components/ProviderIcon';
 import { api } from '../api/tauri';
@@ -16,6 +17,7 @@ import {
   selectedCloudPlanEntries,
 } from '../utils/cloudDownloadPlan';
 import { formatBytes, formatRelativeDate } from '../utils/format';
+import { isZipArchiveName } from '../utils/archive';
 import { buildPreviewQueue, isPreviewableName } from '../utils/preview';
 
 function localItemName(path: string): string {
@@ -73,6 +75,7 @@ export function StorageBrowserView({
   const [busy, setBusy] = useState(false);
   const [planRequest, setPlanRequest] = useState<PlanRequest | null>(null);
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [openedArchive, setOpenedArchive] = useState<StorageItemDto | null>(null);
   const [previewSession, setPreviewSession] = useState<{ items: PreviewModalItem[]; initialIndex: number } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ item: StorageItemDto; x: number; y: number } | null>(null);
   const loadSequence = useRef(0);
@@ -119,6 +122,7 @@ export function StorageBrowserView({
   useEffect(() => {
     setPath(initialPath);
     setSelected([]);
+    setOpenedArchive(null);
   }, [accountId, initialPath]);
 
   // Refresh the visible directory when an upload for this account completes.
@@ -391,6 +395,47 @@ export function StorageBrowserView({
   const destination = account ? remoteDisplayPath(account, path) : '';
   const allShownSelected = shown.length > 0 && shown.every((item) => selected.includes(item.id));
 
+  if (openedArchive) {
+    const parentCrumbs = [
+      { id: '__root__', label: account?.displayName ?? (ru ? 'Хранилище' : 'Storage') },
+      ...parts.map((label, idx) => ({
+        id: parts.slice(0, idx + 1).join('/'),
+        label,
+      })),
+    ];
+    return (
+      <main className="page">
+        <section className="bento-card panel">
+          <ArchiveBrowserView
+            target={{
+              kind: 'cloud',
+              accountId,
+              remotePath: openedArchive.remotePath,
+              name: openedArchive.name,
+              sizeBytes: openedArchive.sizeBytes,
+              modifiedAt: openedArchive.modifiedAt,
+            }}
+            archiveName={openedArchive.name}
+            knownSize={openedArchive.sizeBytes}
+            language={settings.language}
+            parentBreadcrumbs={parentCrumbs}
+            onSelectParentBreadcrumb={(crumb) => {
+              setOpenedArchive(null);
+              setPath(crumb.id === '__root__' ? '' : crumb.id);
+            }}
+            onExitArchive={() => setOpenedArchive(null)}
+            onDownloadEntireArchive={() => {
+              const target = openedArchive;
+              setOpenedArchive(null);
+              void downloadSingleItem(target);
+            }}
+            onExtractSelection={(_sessionId, _ids) => {}}
+          />
+        </section>
+      </main>
+    );
+  }
+
   return (
     <main className="page">
       <section className="bento-card panel">
@@ -515,6 +560,7 @@ export function StorageBrowserView({
                     }}
                     onDoubleClick={() => {
                       if (i.isDirectory) setPath(i.remotePath);
+                      else if (isZipArchiveName(i.name, i.isDirectory)) setOpenedArchive(i);
                       else if (isPreviewableName(i.name)) openPreviewForItem(i);
                     }}
                     onContextMenu={(e) => {
@@ -533,7 +579,16 @@ export function StorageBrowserView({
                       />
                     </td>
                     <td>
-                      {i.isDirectory ? '📁' : '📄'} {i.name}
+                      {i.isDirectory ? (
+                        '📁'
+                      ) : isZipArchiveName(i.name, i.isDirectory) ? (
+                        <span className="zip-inline-icon">
+                          <Archive size={14} /> ZIP
+                        </span>
+                      ) : (
+                        '📄'
+                      )}{' '}
+                      {i.name}
                     </td>
                     <td>{formatRelativeDate(i.modifiedAt, settings.language)}</td>
                     <td>{i.isDirectory ? '—' : formatBytes(i.sizeBytes)}</td>
@@ -551,6 +606,19 @@ export function StorageBrowserView({
           role="menu"
           onClick={(e) => e.stopPropagation()}
         >
+          {isZipArchiveName(contextMenu.item.name, contextMenu.item.isDirectory) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = contextMenu.item;
+                setContextMenu(null);
+                setOpenedArchive(target);
+              }}
+            >
+              <Archive size={14} /> {ru ? 'Открыть архив' : 'Open archive'}
+            </button>
+          )}
           {!contextMenu.item.isDirectory && isPreviewableName(contextMenu.item.name) && (
             <button
               type="button"
@@ -581,7 +649,9 @@ export function StorageBrowserView({
               void downloadSingleItem(target);
             }}
           >
-            {t('download')}
+            {isZipArchiveName(contextMenu.item.name, contextMenu.item.isDirectory)
+              ? (ru ? 'Скачать архив целиком' : 'Download entire archive')
+              : t('download')}
           </button>
         </div>
       )}

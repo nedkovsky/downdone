@@ -379,3 +379,86 @@ pub struct PreviewCacheStatsDto {
     pub entry_count: usize,
     pub max_bytes: u64,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ArchiveTargetDto {
+    #[serde(rename_all = "camelCase")]
+    Cloud {
+        account_id: String,
+        remote_path: String,
+        name: String,
+        #[serde(default)]
+        size_bytes: Option<u64>,
+        #[serde(default)]
+        modified_at: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Local {
+        disk_id: String,
+        parts: Vec<String>,
+        name: String,
+        #[serde(default)]
+        size_bytes: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveEntryDto {
+    pub id: String,
+    pub entry_index: i64,
+    pub path: String,
+    pub name: String,
+    pub parent_path: String,
+    pub is_directory: bool,
+    pub compression_method: u16,
+    pub method_display_name: String,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub modified_at: Option<String>,
+    pub is_encrypted: bool,
+    pub is_symlink: bool,
+    pub is_method_supported: bool,
+    pub unsupported_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ArchiveOpenDto {
+    #[serde(rename_all = "camelCase")]
+    Open {
+        session_id: String,
+        archive_name: String,
+        file_size: u64,
+        is_zip64: bool,
+        encoding: String,
+        total_file_count: usize,
+        loaded_from_cache: bool,
+        root_entries: Vec<ArchiveEntryDto>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Unsupported {
+        archive_name: String,
+        size: Option<u64>,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveSelectionSummaryDto {
+    pub selected_file_count: usize,
+    pub total_file_count: usize,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub selected_folder_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveCacheStatsDto {
+    pub total_bytes: u64,
+    pub item_count: usize,
+    pub max_bytes: u64,
+}

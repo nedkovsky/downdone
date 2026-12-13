@@ -3466,6 +3466,250 @@ pub async fn preview_cache_clear(state: Shared<'_>) -> Result<u64, CommandError>
     Ok(state.preview_service.clear_cache().await)
 }
 
+fn resolve_archive_remote_target(
+    state: &AppState,
+    target: ArchiveTargetDto,
+) -> Result<(String, RemoteFileTarget), CommandError> {
+    match target {
+        ArchiveTargetDto::Cloud {
+            account_id,
+            remote_path,
+            name,
+            size_bytes,
+            modified_at,
+        } => {
+            let account = state
+                .accounts()?
+                .into_iter()
+                .find(|a| a.id == account_id)
+                .ok_or_else(|| CommandError::new("account", "Account not found"))?;
+            let modified = modified_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            let remote_target = if account.source == AccountSource::LocalFolder {
+                let root_dir = account.folder_path.ok_or_else(|| {
+                    CommandError::new("archive", "iCloud Drive folder is unavailable")
+                })?;
+                RemoteFileTarget::ICloud {
+                    account_id: account.id.clone(),
+                    root_dir,
+                    relative_path: remote_path,
+                    known_size: size_bytes,
+                    known_modified: modified,
+                }
+            } else {
+                RemoteFileTarget::Cloud {
+                    account_id: account.id.clone(),
+                    provider_id: account.provider_id.clone(),
+                    remote_name: account.remote_name.clone(),
+                    path: remote_path,
+                    item_id: None,
+                    known_size: size_bytes,
+                    known_modified: modified,
+                }
+            };
+            Ok((name, remote_target))
+        }
+        ArchiveTargetDto::Local {
+            disk_id,
+            parts,
+            name,
+            size_bytes,
+        } => {
+            let path = downdone_core::local_disks::path_on_disk(&disk_id, &parts)
+                .map_err(|e| err("archive", e))?;
+            Ok((
+                name,
+                RemoteFileTarget::Local {
+                    path,
+                    account_id: format!("local:{disk_id}"),
+                    known_size: size_bytes,
+                    known_modified: None,
+                },
+            ))
+        }
+    }
+}
+
+fn archive_entry_to_dto(entry: downdone_core::archive::ArchiveEntry) -> ArchiveEntryDto {
+    let unsupported_reason = if entry.is_symlink {
+        Some("Symbolic link (blocked)".into())
+    } else if entry.is_encrypted {
+        Some("Encrypted / Password".into())
+    } else if !entry.is_method_supported() {
+        Some(entry.method().display_name())
+    } else {
+        None
+    };
+    ArchiveEntryDto {
+        id: entry.id.clone(),
+        entry_index: entry.entry_index,
+        path: entry.path.clone(),
+        name: entry.name.clone(),
+        parent_path: entry.parent_path.clone(),
+        is_directory: entry.is_directory,
+        compression_method: entry.compression_method,
+        method_display_name: entry.method().display_name(),
+        compressed_size: entry.compressed_size,
+        uncompressed_size: entry.uncompressed_size,
+        modified_at: entry.modified.map(|dt| dt.to_rfc3339()),
+        is_encrypted: entry.is_encrypted,
+        is_symlink: entry.is_symlink,
+        is_method_supported: entry.is_method_supported(),
+        unsupported_reason,
+    }
+}
+
+fn map_archive_error(error: downdone_core::archive::ArchiveError) -> CommandError {
+    use downdone_core::archive::ArchiveError;
+    let code = match &error {
+        ArchiveError::AuthorizationRequired(_) => "credentials",
+        ArchiveError::Cancelled => "cancelled",
+        ArchiveError::UnsupportedSource { .. } => "unsupported_source",
+        ArchiveError::MultiVolumeUnsupported => "multi_volume",
+        ArchiveError::EncryptedArchive(_) => "encrypted",
+        ArchiveError::VersionMismatch { .. } => "version_mismatch",
+        _ => "archive",
+    };
+    CommandError::new(code, error.to_string())
+}
+
+#[tauri::command]
+pub async fn archive_open(
+    state: Shared<'_>,
+    target: ArchiveTargetDto,
+    encoding: Option<String>,
+) -> Result<ArchiveOpenDto, CommandError> {
+    use downdone_core::archive::{ArchiveError, ArchiveFilenameEncoding};
+    let (archive_name, remote_target) = resolve_archive_remote_target(&state, target)?;
+    let enc = encoding
+        .as_deref()
+        .map(ArchiveFilenameEncoding::from_wire)
+        .unwrap_or(ArchiveFilenameEncoding::Auto);
+    match state
+        .archive_sessions
+        .open(remote_target, archive_name.clone(), enc)
+        .await
+    {
+        Ok(outcome) => Ok(ArchiveOpenDto::Open {
+            session_id: outcome.session_id,
+            archive_name: outcome.index.archive_name,
+            file_size: outcome.index.file_size,
+            is_zip64: outcome.index.is_zip64,
+            encoding: outcome.index.encoding.as_str().to_string(),
+            total_file_count: outcome.index.total_file_count,
+            loaded_from_cache: outcome.loaded_from_cache,
+            root_entries: outcome
+                .root_entries
+                .into_iter()
+                .map(archive_entry_to_dto)
+                .collect(),
+        }),
+        Err(ArchiveError::UnsupportedSource { size, reason }) => Ok(ArchiveOpenDto::Unsupported {
+            archive_name,
+            size,
+            reason,
+        }),
+        Err(e) => Err(map_archive_error(e)),
+    }
+}
+
+#[tauri::command]
+pub async fn archive_cancel_open(state: Shared<'_>) -> Result<(), CommandError> {
+    state.archive_sessions.cancel_open().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn archive_list_dir(
+    state: Shared<'_>,
+    session_id: String,
+    folder_path: String,
+) -> Result<Vec<ArchiveEntryDto>, CommandError> {
+    let items = state
+        .archive_sessions
+        .list_dir(&session_id, &folder_path)
+        .await
+        .map_err(map_archive_error)?;
+    Ok(items.into_iter().map(archive_entry_to_dto).collect())
+}
+
+#[tauri::command]
+pub async fn archive_search(
+    state: Shared<'_>,
+    session_id: String,
+    query: String,
+) -> Result<Vec<ArchiveEntryDto>, CommandError> {
+    let items = state
+        .archive_sessions
+        .search(&session_id, &query)
+        .await
+        .map_err(map_archive_error)?;
+    Ok(items.into_iter().map(archive_entry_to_dto).collect())
+}
+
+#[tauri::command]
+pub async fn archive_selection_summary(
+    state: Shared<'_>,
+    session_id: String,
+    selected_ids: Vec<String>,
+) -> Result<ArchiveSelectionSummaryDto, CommandError> {
+    let summary = state
+        .archive_sessions
+        .selection_summary(&session_id, &selected_ids)
+        .await
+        .map_err(map_archive_error)?;
+    Ok(ArchiveSelectionSummaryDto {
+        selected_file_count: summary.selected_file_count,
+        total_file_count: summary.total_file_count,
+        compressed_bytes: summary.compressed_bytes,
+        uncompressed_bytes: summary.uncompressed_bytes,
+        selected_folder_count: summary.selected_folder_count,
+    })
+}
+
+#[tauri::command]
+pub async fn archive_redecode_encoding(
+    state: Shared<'_>,
+    session_id: String,
+    encoding: String,
+    current_folder: String,
+) -> Result<(String, Vec<ArchiveEntryDto>), CommandError> {
+    use downdone_core::archive::ArchiveFilenameEncoding;
+    let enc = ArchiveFilenameEncoding::from_wire(&encoding);
+    let (eff, items) = state
+        .archive_sessions
+        .redecode_encoding(&session_id, enc, &current_folder)
+        .await
+        .map_err(map_archive_error)?;
+    Ok((
+        eff.as_str().to_string(),
+        items.into_iter().map(archive_entry_to_dto).collect(),
+    ))
+}
+
+#[tauri::command]
+pub async fn archive_close(state: Shared<'_>, session_id: String) -> Result<(), CommandError> {
+    state.archive_sessions.close(&session_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn archive_cache_stats(state: Shared<'_>) -> Result<ArchiveCacheStatsDto, CommandError> {
+    let stats = state.archive_index_cache.stats().await;
+    Ok(ArchiveCacheStatsDto {
+        total_bytes: stats.total_bytes,
+        item_count: stats.item_count,
+        max_bytes: stats.max_bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn archive_cache_clear(state: Shared<'_>) -> Result<u64, CommandError> {
+    Ok(state.archive_index_cache.clear_all().await)
+}
+
 fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let bytes: Vec<u8> = input
         .bytes()

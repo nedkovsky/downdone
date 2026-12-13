@@ -1723,3 +1723,111 @@ tr.row-focused {
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
+.zip-inline-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: rgba(10, 132, 255, 0.12);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.archive-browser-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  flex: 1;
+}
+.archive-toolbar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.archive-breadcrumbs {
+  flex: 1;
+  min-width: 160px;
+}
+.archive-crumb-zip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.archive-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.archive-search-bar {
+  gap: 8px;
+}
+.archive-search-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  max-width: 320px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.archive-search-input-wrap input {
+  border: none;
+  background: transparent;
+  outline: none;
+  width: 100%;
+}
+.archive-entry-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.archive-warn-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.archive-table-wrap {
+  flex: 1;
+  min-height: 180px;
+}
+.sort-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+.archive-state-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 36px 20px;
+  text-align: center;
+}
+.archive-summary-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.archive-summary-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.archive-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

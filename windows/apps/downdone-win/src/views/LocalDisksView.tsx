@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronRight, Eye, File, Folder, HardDrive, RefreshCw } from 'lucide-react';
+import { Archive, ChevronRight, Eye, File, Folder, HardDrive, RefreshCw } from 'lucide-react';
 import { api } from '../api/tauri';
+import { ArchiveBrowserView } from '../components/ArchiveBrowserView';
 import { CloudPreviewModal, type PreviewModalItem } from '../components/CloudPreviewModal';
 import { errorMessage } from '../components/RenameAccountModal';
-import { createTranslator } from '../i18n/translations';
+import { createTranslator, resolveLanguage } from '../i18n/translations';
 import type { Language, LocalDisk, LocalDirectoryEntry } from '../types/ipc';
 import { formatBytes } from '../utils/format';
+import { isZipArchiveName } from '../utils/archive';
 import { buildPreviewQueue, isPreviewableName } from '../utils/preview';
 
 interface Location {
@@ -15,10 +17,12 @@ interface Location {
 
 export function LocalDisksView({ language }: { language: Language }) {
   const t = createTranslator(language);
+  const ru = resolveLanguage(language) === 'ru';
   const [location, setLocation] = useState<Location | null>(null);
   const [disks, setDisks] = useState<LocalDisk[]>([]);
   const [entries, setEntries] = useState<LocalDirectoryEntry[]>([]);
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [openedArchive, setOpenedArchive] = useState<LocalDirectoryEntry | null>(null);
   const [previewSession, setPreviewSession] = useState<{ items: PreviewModalItem[]; initialIndex: number } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ entry: LocalDirectoryEntry; x: number; y: number } | null>(null);
   const [error, setError] = useState('');
@@ -109,6 +113,48 @@ export function LocalDisksView({ language }: { language: Language }) {
     if (!location || location.parts.length === 0) setLocation(null);
     else setLocation({ disk: location.disk, parts: location.parts.slice(0, -1) });
   };
+
+  if (openedArchive && location) {
+    const parentCrumbs = [
+      { id: '__disks__', label: location.disk.label || location.disk.mount },
+      ...location.parts.map((part, idx) => ({
+        id: String(idx),
+        label: part,
+      })),
+    ];
+    return (
+      <section className="bento-card panel">
+        <ArchiveBrowserView
+          target={{
+            kind: 'local',
+            diskId: location.disk.id,
+            parts: [...location.parts, openedArchive.name],
+            name: openedArchive.name,
+            sizeBytes: openedArchive.bytes,
+          }}
+          archiveName={openedArchive.name}
+          knownSize={openedArchive.bytes}
+          language={language}
+          parentBreadcrumbs={parentCrumbs}
+          onSelectParentBreadcrumb={(crumb) => {
+            setOpenedArchive(null);
+            if (crumb.id === '__disks__') {
+              setLocation({ disk: location.disk, parts: [] });
+            } else {
+              const count = Number(crumb.id) + 1;
+              setLocation({ disk: location.disk, parts: location.parts.slice(0, count) });
+            }
+          }}
+          onExitArchive={() => setOpenedArchive(null)}
+          onDownloadEntireArchive={() => {
+            void api.openLocalItem(location.disk.id, [...location.parts, openedArchive.name]);
+          }}
+          onExtractSelection={(_sessionId, _ids) => {}}
+        />
+      </section>
+    );
+  }
+
   return (
     <section className="bento-card panel">
       <div className="toolbar">
@@ -146,6 +192,7 @@ export function LocalDisksView({ language }: { language: Language }) {
             onDoubleClick={() => {
               const parts = [...location.parts, entry.name];
               if (entry.directory) setLocation({ disk: location.disk, parts });
+              else if (isZipArchiveName(entry.name, entry.directory)) setOpenedArchive(entry);
               else if (isPreviewableName(entry.name)) openPreviewForEntry(entry);
               else void api.openLocalItem(location.disk.id, parts).catch((e) => setError(errorMessage(e)));
             }}
@@ -155,7 +202,13 @@ export function LocalDisksView({ language }: { language: Language }) {
               setContextMenu({ entry, x: e.clientX, y: e.clientY });
             }}
           >
-            {entry.directory ? <Folder size={18}/> : <File size={18}/>}
+            {entry.directory ? (
+              <Folder size={18}/>
+            ) : isZipArchiveName(entry.name, entry.directory) ? (
+              <Archive size={18}/>
+            ) : (
+              <File size={18}/>
+            )}
             <strong>{entry.name}</strong>
             {entry.bytes != null && <small>{formatBytes(entry.bytes)}</small>}
             {entry.directory && <ChevronRight size={16}/>}
@@ -169,6 +222,19 @@ export function LocalDisksView({ language }: { language: Language }) {
           role="menu"
           onClick={(e) => e.stopPropagation()}
         >
+          {isZipArchiveName(contextMenu.entry.name, contextMenu.entry.directory) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const entry = contextMenu.entry;
+                setContextMenu(null);
+                setOpenedArchive(entry);
+              }}
+            >
+              <Archive size={14} /> {ru ? 'Открыть архив' : 'Open archive'}
+            </button>
+          )}
           {!contextMenu.entry.directory && isPreviewableName(contextMenu.entry.name) && (
             <button
               type="button"

@@ -137,6 +137,8 @@
 		BC00000000000000000E3010 /* ArchiveReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3010 /* ArchiveReader.swift */; };
 		BC00000000000000000E3011 /* ZIPArchiveReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3011 /* ZIPArchiveReader.swift */; };
 		BC00000000000000000E3012 /* ArchiveIndexCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3012 /* ArchiveIndexCache.swift */; };
+		BC00000000000000000E3013 /* ArchiveBrowserViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3013 /* ArchiveBrowserViewModel.swift */; };
+		BC00000000000000000E3014 /* ArchiveBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3014 /* ArchiveBrowserView.swift */; };
 		BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B1 /* P2PCryptoProtocol.swift */; };
 		BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B2 /* P2PFileManifest.swift */; };
 		BC00000000000000000000B3 /* P2PTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B3 /* P2PTransport.swift */; };
@@ -322,6 +324,8 @@
 		FB00000000000000000E3010 /* ArchiveReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveReader.swift; sourceTree = "<group>"; };
 		FB00000000000000000E3011 /* ZIPArchiveReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZIPArchiveReader.swift; sourceTree = "<group>"; };
 		FB00000000000000000E3012 /* ArchiveIndexCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveIndexCache.swift; sourceTree = "<group>"; };
+		FB00000000000000000E3013 /* ArchiveBrowserViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveBrowserViewModel.swift; sourceTree = "<group>"; };
+		FB00000000000000000E3014 /* ArchiveBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveBrowserView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B1 /* P2PCryptoProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PCryptoProtocol.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B2 /* P2PFileManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PFileManifest.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B3 /* P2PTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PTransport.swift; sourceTree = "<group>"; };
@@ -633,6 +637,7 @@
 				FB000000000000000000003E /* BrowserDownloadViewModel.swift */,
 				FB000000000000000000005E /* AddCloudAccountViewModel.swift */,
 				FB0000000000000000000065 /* LinkDownloadViewModel.swift */,
+				FB00000000000000000E3013 /* ArchiveBrowserViewModel.swift */,
 			);
 			path = ViewModels;
 			sourceTree = "<group>";
@@ -664,6 +669,7 @@
 				FB00000000000000000D1053 /* LocalFilesView.swift */,
 				FB00000000000000000E3006 /* CloudPreviewView.swift */,
 				FB00000000000000000E3008 /* PDFPreviewView.swift */,
+				FB00000000000000000E3014 /* ArchiveBrowserView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -975,6 +981,8 @@
 				BC00000000000000000E3010 /* ArchiveReader.swift in Sources */,
 				BC00000000000000000E3011 /* ZIPArchiveReader.swift in Sources */,
 				BC00000000000000000E3012 /* ArchiveIndexCache.swift in Sources */,
+				BC00000000000000000E3013 /* ArchiveBrowserViewModel.swift in Sources */,
+				BC00000000000000000E3014 /* ArchiveBrowserView.swift in Sources */,
 				BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */,
 				BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */,
 				BC00000000000000000000B3 /* P2PTransport.swift in Sources */,

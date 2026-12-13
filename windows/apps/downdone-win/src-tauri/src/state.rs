@@ -5,7 +5,7 @@ use crate::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use downdone_core::{
-    archive::ArchiveIndexCache,
+    archive::{ArchiveIndexCache, ArchiveSessionManager},
     cloud::{
         account_manager::{account_from_record, classify_preflight_failure, Account, AccountManager, RemoteConnection},
         coordinator::{
@@ -744,6 +744,7 @@ pub struct AppState {
     pub preview_cache: Arc<PreviewCache>,
     pub preview_service: Arc<PreviewService>,
     pub archive_index_cache: Arc<ArchiveIndexCache>,
+    pub archive_sessions: Arc<ArchiveSessionManager>,
     pub p2p_sends: Mutex<HashMap<String, Vec<PathBuf>>>,
     pub p2p_receives: Mutex<HashMap<String, ActiveP2pReceive>>,
     pub p2p_receive_offsets: Mutex<HashMap<String, HashMap<u32, u64>>>,
@@ -1000,7 +1001,11 @@ impl AppState {
             system_remotes: system_remotes.clone(),
         });
         let preview_reader = Arc::new(RemoteFileReader::new(Some(preview_context)));
-        let preview_service = Arc::new(PreviewService::new(preview_reader, preview_cache.clone()));
+        let preview_service = Arc::new(PreviewService::new(preview_reader.clone(), preview_cache.clone()));
+        let archive_sessions = Arc::new(ArchiveSessionManager::new(
+            preview_reader,
+            archive_index_cache.clone(),
+        ));
         let state = Self {
             paths,
             app_support_dir: dir,
@@ -1027,6 +1032,7 @@ impl AppState {
             preview_cache,
             preview_service,
             archive_index_cache,
+            archive_sessions,
             p2p_sends: Mutex::new(HashMap::new()),
             p2p_receives: Mutex::new(HashMap::new()),
             p2p_receive_offsets: Mutex::new(HashMap::new()),

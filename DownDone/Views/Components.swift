@@ -7,12 +7,21 @@ struct FileRowView: View {
     let onOpen: () -> Void
     let onDownload: () -> Void
     var onPreview: (() -> Void)? = nil
+    var onOpenArchive: (() -> Void)? = nil
+
+    private var isZipArchive: Bool {
+        !item.isDirectory && item.name.lowercased().hasSuffix(".zip")
+    }
 
     var body: some View {
-        if item.isDirectory {
+        if item.isDirectory || isZipArchive {
             rowBody
-                .accessibilityAction(named: Text(L10n.t("Open"))) {
-                    onOpen()
+                .accessibilityAction(named: Text(isZipArchive ? L10n.t("Open archive") : L10n.t("Open"))) {
+                    if isZipArchive, let onOpenArchive {
+                        onOpenArchive()
+                    } else {
+                        onOpen()
+                    }
                 }
         } else {
             rowBody
@@ -21,18 +30,38 @@ struct FileRowView: View {
 
     private var rowBody: some View {
         HStack(spacing: 10) {
-            Image(nsImage: FileIconProvider.icon(for: item))
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 20, height: 20)
-                .accessibilityHidden(true)
+            ZStack(alignment: .bottomTrailing) {
+                Image(nsImage: FileIconProvider.icon(for: item))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 20, height: 20)
+                if isZipArchive {
+                    Image(systemName: "doc.zipper")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(1.5)
+                        .background(Circle().fill(Color.accentColor))
+                        .offset(x: 3, y: 2)
+                }
+            }
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.name)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(.primary)
+                HStack(spacing: 5) {
+                    Text(item.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.primary)
+                    if isZipArchive {
+                        Text("ZIP")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
 
                 if let modified = item.modified {
                     Text(modified.listDisplayString)
@@ -54,31 +83,50 @@ struct FileRowView: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2, perform: onOpen)
+        .onTapGesture(count: 2) {
+            if isZipArchive, let onOpenArchive {
+                onOpenArchive()
+            } else {
+                onOpen()
+            }
+        }
         .contextMenu {
-            if let onPreview, !item.isDirectory, PreviewFormat.isSupported(fileName: item.name, mimeType: item.mimeType) {
+            if isZipArchive, let onOpenArchive {
                 Button {
-                    onPreview()
+                    onOpenArchive()
                 } label: {
-                    Label(L10n.t("Preview"), systemImage: "eye")
+                    Label(L10n.t("Open archive"), systemImage: "doc.zipper")
                 }
-                Divider()
-            }
+                Button {
+                    onDownload()
+                } label: {
+                    Label(L10n.t("Download entire archive"), systemImage: "arrow.down.circle")
+                }
+            } else {
+                if let onPreview, !item.isDirectory, PreviewFormat.isSupported(fileName: item.name, mimeType: item.mimeType) {
+                    Button {
+                        onPreview()
+                    } label: {
+                        Label(L10n.t("Preview"), systemImage: "eye")
+                    }
+                    Divider()
+                }
 
-            Button {
-                onDownload()
-            } label: {
-                Label(L10n.t("Download"), systemImage: "arrow.down.circle")
-            }
+                Button {
+                    onDownload()
+                } label: {
+                    Label(L10n.t("Download"), systemImage: "arrow.down.circle")
+                }
 
-            if item.isDirectory {
-                Divider()
-                Button(L10n.t("Open"), action: onOpen)
+                if item.isDirectory {
+                    Divider()
+                    Button(L10n.t("Open"), action: onOpen)
+                }
             }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint(item.isDirectory ? L10n.t("Double-click to open folder") : "")
+        .accessibilityHint(item.isDirectory ? L10n.t("Double-click to open folder") : (isZipArchive ? L10n.t("Double-click to open archive") : ""))
     }
 
     private var accessibilityLabel: String {

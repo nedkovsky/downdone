@@ -13,11 +13,41 @@ struct StorageBrowserView: View {
     @State private var seenCompletedUploadIDs: Set<UUID> = []
     @State private var planRequest: CloudPlanRequest?
     @State private var spaceKeyMonitor: Any?
+    @StateObject private var archiveViewModel = ArchiveBrowserViewModel()
+    @State private var openedArchiveItem: StorageItem?
 
     var body: some View {
         Group {
             if viewModel.connection != nil {
-                browserContent
+                if archiveViewModel.isActive {
+                    ArchiveBrowserView(
+                        viewModel: archiveViewModel,
+                        parentBreadcrumbs: viewModel.breadcrumbs.map {
+                            ArchiveParentBreadcrumb(id: $0.id, title: $0.title)
+                        },
+                        onSelectParentBreadcrumb: { crumb in
+                            archiveViewModel.close()
+                            openedArchiveItem = nil
+                            if let target = viewModel.breadcrumbs.first(where: { $0.id == crumb.id }) {
+                                Task { await viewModel.navigate(to: target) }
+                            }
+                        },
+                        onExitArchive: {
+                            archiveViewModel.close()
+                            openedArchiveItem = nil
+                        },
+                        onDownloadEntireArchive: {
+                            if let item = openedArchiveItem {
+                                startDownload([item])
+                            }
+                        },
+                        onExtractEntries: { entries in
+                            _ = entries
+                        }
+                    )
+                } else {
+                    browserContent
+                }
             } else {
                 ContentUnavailableView {
                     Label(L10n.t("No storage selected"), systemImage: "externaldrive")
@@ -39,10 +69,14 @@ struct StorageBrowserView: View {
         }
         .onChange(of: viewModel.connection?.id) { _, _ in
             selection = []
+            archiveViewModel.close()
+            openedArchiveItem = nil
             rememberExistingUploadCompletions()
         }
         .onChange(of: viewModel.currentPath) { _, _ in
             selection = []
+            archiveViewModel.close()
+            openedArchiveItem = nil
         }
         .onChange(of: viewModel.items) { _, items in
             selection = selection.intersection(Set(items.map(\.id)))
@@ -181,6 +215,9 @@ struct StorageBrowserView: View {
                     },
                     onPreview: {
                         openPreview(for: item)
+                    },
+                    onOpenArchive: {
+                        openArchive(item)
                     }
                 )
                 .tag(item.id)
@@ -467,6 +504,38 @@ struct StorageBrowserView: View {
             guard let storageItem = chosen.storageItem else { return }
             startDownload([storageItem])
         }
+    }
+
+    private func openArchive(_ item: StorageItem) {
+        guard !item.isDirectory, item.name.lowercased().hasSuffix(".zip") else { return }
+        let connection = viewModel.connection
+        let account = connection.flatMap { accountManager.account(for: $0) }
+        let target: RemoteFileTarget
+        if item.providerID == .iCloudDrive, let folderURL = account?.folderURL {
+            target = .iCloud(
+                accountID: item.accountID,
+                rootURL: folderURL,
+                relativePath: item.path,
+                knownSize: item.size,
+                knownModified: item.modified
+            )
+        } else {
+            target = .cloud(
+                accountID: item.accountID,
+                providerID: item.providerID,
+                remoteName: item.remoteName,
+                path: item.path,
+                itemID: nil,
+                knownSize: item.size,
+                knownModified: item.modified
+            )
+        }
+        let provider = accountManager
+        archiveViewModel.setReaderProvider {
+            RemoteFileReader(accountProvider: provider)
+        }
+        openedArchiveItem = item
+        archiveViewModel.openArchive(target: target, archiveName: item.name, knownSize: item.size)
     }
 
     private func installSpaceMonitor() {

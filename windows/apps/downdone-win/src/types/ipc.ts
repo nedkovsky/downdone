@@ -638,3 +638,71 @@ export interface PreviewCacheStatsDto {
   entryCount: number;
   maxBytes: number;
 }
+
+export type ArchiveTargetDto =
+  | {
+      kind: 'cloud';
+      accountId: string;
+      remotePath: string;
+      name: string;
+      sizeBytes: number | null;
+      modifiedAt: string | null;
+    }
+  | {
+      kind: 'local';
+      diskId: string;
+      parts: string[];
+      name: string;
+      sizeBytes: number | null;
+    };
+
+export interface ArchiveEntryDto {
+  id: string;
+  entryIndex: number;
+  path: string;
+  name: string;
+  parentPath: string;
+  isDirectory: boolean;
+  compressionMethod: number;
+  methodDisplayName: string;
+  compressedSize: number;
+  uncompressedSize: number;
+  modifiedAt: string | null;
+  isEncrypted: boolean;
+  isSymlink: boolean;
+  isMethodSupported: boolean;
+  unsupportedReason: string | null;
+}
+
+export type ArchiveOpenDto =
+  | {
+      kind: 'open';
+      sessionId: string;
+      archiveName: string;
+      fileSize: number;
+      isZip64: boolean;
+      encoding: string;
+      totalFileCount: number;
+      loadedFromCache: boolean;
+      rootEntries: ArchiveEntryDto[];
+    }
+  | {
+      kind: 'unsupported';
+      archiveName: string;
+      size: number | null;
+      reason: string;
+    };
+
+export interface ArchiveSelectionSummaryDto {
+  selectedFileCount: number;
+  totalFileCount: number;
+  compressedBytes: number;
+  uncompressedBytes: number;
+  selectedFolderCount: number;
+}
+
+export interface ArchiveCacheStatsDto {
+  totalBytes: number;
+  itemCount: number;
+  maxBytes: number;
+}

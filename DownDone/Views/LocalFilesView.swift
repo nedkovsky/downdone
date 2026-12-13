@@ -21,35 +21,68 @@ struct LocalFilesView: View {
     @State private var refreshID = UUID()
     @State private var selectedEntryID: URL?
     @State private var spaceKeyMonitor: Any?
+    @StateObject private var archiveViewModel = ArchiveBrowserViewModel()
+    @State private var openedLocalZip: LocalFileEntry?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let location {
-                folderHeader(location)
-            }
-            switch listing {
-            case .loading:
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .unavailable:
-                ContentUnavailableView {
-                    Label(L10n.t("Could not open this folder."), systemImage: "exclamationmark.triangle")
-                } description: {
-                    EmptyView()
-                } actions: {
-                    Button(L10n.t("Refresh"), systemImage: "arrow.clockwise", action: refresh)
+        Group {
+            if archiveViewModel.isActive, let location {
+                ArchiveBrowserView(
+                    viewModel: archiveViewModel,
+                    parentBreadcrumbs: localBreadcrumbs(for: location),
+                    onSelectParentBreadcrumb: { crumb in
+                        archiveViewModel.close()
+                        openedLocalZip = nil
+                        if crumb.id == "__disks__" {
+                            browse(nil)
+                        } else {
+                            let targetURL = URL(fileURLWithPath: crumb.id, isDirectory: true)
+                            browse(Location(folder: targetURL, root: location.root, disk: location.disk))
+                        }
+                    },
+                    onExitArchive: {
+                        archiveViewModel.close()
+                        openedLocalZip = nil
+                    },
+                    onDownloadEntireArchive: {
+                        if let entry = openedLocalZip {
+                            NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+                        }
+                    },
+                    onExtractEntries: { entries in
+                        _ = entries
+                    }
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let location {
+                        folderHeader(location)
+                    }
+                    switch listing {
+                    case .loading:
+                        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    case .unavailable:
+                        ContentUnavailableView {
+                            Label(L10n.t("Could not open this folder."), systemImage: "exclamationmark.triangle")
+                        } description: {
+                            EmptyView()
+                        } actions: {
+                            Button(L10n.t("Refresh"), systemImage: "arrow.clockwise", action: refresh)
+                        }
+                    case .disks(let disks):
+                        diskList(disks)
+                    case .folder(let entries):
+                        if entries.isEmpty {
+                            ContentUnavailableView(L10n.t("Folder is empty"), systemImage: "folder")
+                        } else {
+                            fileList(entries)
+                        }
+                    }
                 }
-            case .disks(let disks):
-                diskList(disks)
-            case .folder(let entries):
-                if entries.isEmpty {
-                    ContentUnavailableView(L10n.t("Folder is empty"), systemImage: "folder")
-                } else {
-                    fileList(entries)
-                }
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task(id: refreshID) { await load(location: location) }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in refresh() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refresh() }
@@ -141,10 +174,19 @@ struct LocalFilesView: View {
 
     private func fileList(_ entries: [LocalFileEntry]) -> some View {
         List(entries, selection: $selectedEntryID) { item in
+            let isZip = !item.isDirectory && item.name.lowercased().hasSuffix(".zip")
             HStack {
-                Label(item.name, systemImage: item.isDirectory ? "folder" : "doc")
+                Label(item.name, systemImage: item.isDirectory ? "folder" : (isZip ? "doc.zipper" : "doc"))
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if isZip {
+                    Text("ZIP")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                        .foregroundStyle(Color.accentColor)
+                }
                 Spacer(minLength: 8)
                 if let size = item.size {
                     Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
@@ -158,12 +200,21 @@ struct LocalFilesView: View {
                 guard let location, validateOpen(location) else { return }
                 if item.isDirectory {
                     browse(Location(folder: item.url, root: location.root, disk: location.disk))
+                } else if isZip {
+                    openLocalZip(item)
                 } else {
                     NSWorkspace.shared.open(item.url)
                 }
             }
             .contextMenu {
-                if !item.isDirectory && PreviewFormat.isSupported(fileName: item.name) {
+                if isZip {
+                    Button {
+                        openLocalZip(item)
+                    } label: {
+                        Label(L10n.t("Open archive"), systemImage: "doc.zipper")
+                    }
+                    Divider()
+                } else if !item.isDirectory && PreviewFormat.isSupported(fileName: item.name) {
                     Button {
                         openLocalPreview(item)
                     } label: {
@@ -182,6 +233,26 @@ struct LocalFilesView: View {
             }
         }
         .listStyle(.inset)
+    }
+
+    private func localBreadcrumbs(for location: Location) -> [ArchiveParentBreadcrumb] {
+        var result = [
+            ArchiveParentBreadcrumb(id: "__disks__", title: location.disk?.name ?? L10n.t("Local Disks"))
+        ]
+        if location.folder.standardizedFileURL.path != location.root.standardizedFileURL.path {
+            result.append(ArchiveParentBreadcrumb(id: location.folder.path, title: location.folder.lastPathComponent))
+        }
+        return result
+    }
+
+    private func openLocalZip(_ entry: LocalFileEntry) {
+        openedLocalZip = entry
+        archiveViewModel.setReaderProvider { RemoteFileReader() }
+        archiveViewModel.openArchive(
+            target: .local(url: entry.url, accountID: "local"),
+            archiveName: entry.name,
+            knownSize: entry.size
+        )
     }
 
     private var canOpen: Bool {

@@ -6,6 +6,11 @@ import type {
   LocalDirectoryEntry,
   AccountDto,
   AppSettings,
+  ArchiveCacheStatsDto,
+  ArchiveEntryDto,
+  ArchiveOpenDto,
+  ArchiveSelectionSummaryDto,
+  ArchiveTargetDto,
   BrowserDownloadStartedDto,
   CloudProvider,
   ComponentDownloadProgressDto,
@@ -249,4 +254,23 @@ export const api = {
     invoke<void>('preview_prefetch', { targets }),
   previewCacheStats: () => invoke<PreviewCacheStatsDto>('preview_cache_stats'),
   previewCacheClear: () => invoke<number>('preview_cache_clear'),
+
+  archiveOpen: (target: ArchiveTargetDto, encoding?: string) =>
+    invoke<ArchiveOpenDto>('archive_open', { target, encoding }),
+  archiveCancelOpen: () => invoke<void>('archive_cancel_open'),
+  archiveListDir: (sessionId: string, folderPath: string) =>
+    invoke<ArchiveEntryDto[]>('archive_list_dir', { sessionId, folderPath }),
+  archiveSearch: (sessionId: string, query: string) =>
+    invoke<ArchiveEntryDto[]>('archive_search', { sessionId, query }),
+  archiveSelectionSummary: (sessionId: string, selectedIds: string[]) =>
+    invoke<ArchiveSelectionSummaryDto>('archive_selection_summary', { sessionId, selectedIds }),
+  archiveRedecodeEncoding: (sessionId: string, encoding: string, currentFolder: string) =>
+    invoke<[string, ArchiveEntryDto[]]>('archive_redecode_encoding', {
+      sessionId,
+      encoding,
+      currentFolder,
+    }),
+  archiveClose: (sessionId: string) => invoke<void>('archive_close', { sessionId }),
+  archiveCacheStats: () => invoke<ArchiveCacheStatsDto>('archive_cache_stats'),
+  archiveCacheClear: () => invoke<number>('archive_cache_clear'),
 };
