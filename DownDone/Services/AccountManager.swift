@@ -352,6 +352,71 @@ final class AccountManager: ObservableObject {
         try await serviceWithLeaseAsync(forAccountID: id, forceRefreshIfVersion: nil).service
     }
 
+    /// Extracts only the current OAuth `access_token` for direct read-only provider
+    /// thumbnail API requests. Never logs tokens or stores them in preview cache.
+    func oauthAccessToken(forAccountID id: String) async -> (token: String, providerID: ProviderID)? {
+        guard let account = account(forID: id),
+              account.source == .oauthToken,
+              let appID = account.appAccountID else {
+            return nil
+        }
+
+        if CloudProviderProfile.all.contains(where: { $0.providerID == account.providerID }) {
+            let serialized: String?
+            if let cached = await cloudCredentials.currentCredentials(appAccountID: appID) {
+                serialized = try? cached.serialized()
+            } else {
+                let store = credentialStore
+                serialized = await Task.detached(priority: .userInitiated) {
+                    try? store.readToken(for: appID)
+                }.value
+            }
+            guard let serialized,
+                  let credentials = try? CloudAccountCredentials.deserialize(from: serialized),
+                  let lease = try? await cloudCredentials.beginOperation(
+                      appAccountID: appID,
+                      initial: credentials,
+                      forceRefreshIfVersion: nil
+                  ),
+                  let accessToken = Self.extractAccessToken(fromTokenJSON: lease.credentials.tokenJSON) else {
+                return nil
+            }
+            return (accessToken, account.providerID)
+        }
+
+        if account.providerID == .yandexDisk {
+            let rawToken: String?
+            if let cached = yandexTokenCache[appID] {
+                rawToken = cached
+            } else {
+                let store = credentialStore
+                rawToken = await Task.detached(priority: .userInitiated) {
+                    try? store.readToken(for: appID)
+                }.value
+                if let rawToken {
+                    yandexTokenCache[appID] = rawToken
+                }
+            }
+            guard let rawToken,
+                  let accessToken = Self.extractAccessToken(fromTokenJSON: rawToken) else {
+                return nil
+            }
+            return (accessToken, .yandexDisk)
+        }
+
+        return nil
+    }
+
+    private static func extractAccessToken(fromTokenJSON tokenJSON: String) -> String? {
+        guard let data = tokenJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = object["access_token"] as? String else {
+            return nil
+        }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     /// Асинхронно получает сервис и версию OAuth lease (для облачных провайдеров).
     /// Передача `forceRefreshIfVersion` при повторе после auth-ошибки заставляет
     /// координатор выполнить принудительный single-flight preflight, если версия
@@ -933,5 +998,15 @@ private final class LeaseBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         lease = newLease
+    }
+}
+
+extension AccountManager: RemoteAccountServiceProvider {
+    func resolveRcloneService(accountID: String, forceRefreshIfVersion: UInt64?) async throws -> (service: RcloneService, leaseVersion: UInt64?) {
+        try await serviceWithLeaseAsync(forAccountID: accountID, forceRefreshIfVersion: forceRefreshIfVersion)
+    }
+
+    func resolveOAuthAccessToken(accountID: String) async -> (token: String, providerID: ProviderID)? {
+        await oauthAccessToken(forAccountID: accountID)
     }
 }

@@ -244,7 +244,12 @@ run_tool verify-11g \
     Tools/Verify11G.swift \
     "${ALL_CORE[@]}"
 
-# 25. Локализация: Localizable.xcstrings, мгновенное переключение en/ru, плюрализация
+# 25. Этап 4: Cloud Preview — RemoteFileReader, PreviewCache, декодирование, PDF, приёмка
+run_tool verify-cloud-preview \
+    Tools/VerifyCloudPreview.swift \
+    "${ALL_CORE[@]}"
+
+# 26. Локализация: Localizable.xcstrings, мгновенное переключение en/ru, плюрализация
 run_tool verify-l10n \
     Tools/VerifyLocalization.swift \
     "${ALL_CORE[@]}"

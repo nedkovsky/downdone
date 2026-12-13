@@ -17,6 +17,56 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcloneStatMetadata {
+    pub size: Option<i64>,
+    pub modified: Option<chrono::DateTime<chrono::Utc>>,
+    pub mime_type: Option<String>,
+    pub id: Option<String>,
+    pub hashes: BTreeMap<String, String>,
+    pub is_dir: bool,
+}
+
+impl RcloneStatMetadata {
+    pub fn version_identifier(&self) -> String {
+        let mut parts: Vec<String> = self
+            .hashes
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        if let Some(id) = self.id.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("id={id}"));
+        }
+        if let Some(mod_time) = self.modified {
+            parts.push(format!("m={}", mod_time.timestamp_millis()));
+        }
+        if let Some(size) = self.size {
+            parts.push(format!("s={size}"));
+        }
+        if parts.is_empty() {
+            "unknown".into()
+        } else {
+            parts.join(";")
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawStatEntry {
+    #[serde(rename = "Size", default)]
+    size: Option<i64>,
+    #[serde(rename = "MimeType", default)]
+    mime_type: Option<String>,
+    #[serde(rename = "ModTime", default)]
+    mod_time: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(rename = "IsDir", default)]
+    is_dir: Option<bool>,
+    #[serde(rename = "ID", default)]
+    id: Option<String>,
+    #[serde(rename = "Hashes", default)]
+    hashes: Option<BTreeMap<String, String>>,
+}
+
 #[derive(Debug, Clone)]
 pub enum RcloneConfigMode {
     Standard,
@@ -120,6 +170,132 @@ impl<'a> RcloneService<'a> {
             .collect();
         sort_storage_items(&mut items);
         Ok(items)
+    }
+
+    pub async fn stat_file(
+        &self,
+        remote: &str,
+        path: &str,
+    ) -> Result<RcloneStatMetadata, RcloneError> {
+        let out = self
+            .command(
+                vec![
+                    "lsjson".into(),
+                    "--stat".into(),
+                    "--hash".into(),
+                    rclone_path(remote, path),
+                ],
+                25,
+            )
+            .await?;
+        let raw: RawStatEntry = if let Ok(single) = serde_json::from_str(&out) {
+            single
+        } else if let Ok(list) = serde_json::from_str::<Vec<RawStatEntry>>(&out) {
+            list.into_iter()
+                .next()
+                .ok_or_else(|| RcloneError::InvalidOutput("empty lsjson --stat output".into()))?
+        } else {
+            return Err(RcloneError::InvalidOutput(
+                "invalid lsjson --stat output".into(),
+            ));
+        };
+        Ok(RcloneStatMetadata {
+            size: raw.size,
+            modified: raw.mod_time,
+            mime_type: raw.mime_type,
+            id: raw.id,
+            hashes: raw.hashes.unwrap_or_default(),
+            is_dir: raw.is_dir.unwrap_or(false),
+        })
+    }
+
+    pub async fn read_range(
+        &self,
+        remote: &str,
+        path: &str,
+        offset: u64,
+        length: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, RcloneError> {
+        if length == 0 || length > max_bytes {
+            return Err(RcloneError::InvalidOutput("invalid range length".into()));
+        }
+        let args = vec![
+            "cat".into(),
+            rclone_path(remote, path),
+            "--offset".into(),
+            offset.to_string(),
+            "--count".into(),
+            length.to_string(),
+        ];
+        self.command_bytes_bounded(args, 45, max_bytes).await
+    }
+
+    pub async fn read_full(
+        &self,
+        remote: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, RcloneError> {
+        let args = vec!["cat".into(), rclone_path(remote, path)];
+        self.command_bytes_bounded(args, 120, max_bytes).await
+    }
+
+    async fn command_bytes_bounded(
+        &self,
+        args: Vec<String>,
+        seconds: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, RcloneError> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::sync::Notify;
+
+        let cap = max_bytes.saturating_add(16_384);
+        let result = self
+            .run_configured(|config| {
+                let mut args = args.clone();
+                async move {
+                    if let Some(config) = config {
+                        args.extend(["--config".into(), config.to_string_lossy().into_owned()]);
+                    }
+                    let seen = Arc::new(AtomicUsize::new(0));
+                    let exceeded = Arc::new(Notify::new());
+                    let seen_cb = Arc::clone(&seen);
+                    let exceeded_cb = Arc::clone(&exceeded);
+                    let handler: crate::platform::ProcessOutputHandler =
+                        Arc::new(move |stream, chunk| {
+                            if stream == crate::platform::ProcessStream::Stdout {
+                                let total = seen_cb.fetch_add(chunk.len(), Ordering::Relaxed)
+                                    + chunk.len();
+                                if total > cap {
+                                    exceeded_cb.notify_one();
+                                }
+                            }
+                        });
+                    tokio::select! {
+                        biased;
+                        _ = exceeded.notified() => {
+                            Err(RcloneError::CommandFailed {
+                                message: format!("read exceeded {max_bytes} bytes"),
+                                exit_code: -1,
+                            })
+                        }
+                        res = run_process(self.runner, self.rclone_path, &args, seconds, None, Some(handler)) => res
+                    }
+                }
+            })
+            .await?;
+
+        if result.stdout.len() > max_bytes {
+            return Err(RcloneError::CommandFailed {
+                message: format!("read exceeded {max_bytes} bytes"),
+                exit_code: -1,
+            });
+        }
+        Ok(result.stdout)
     }
     pub(crate) async fn command(
         &self,

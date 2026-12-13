@@ -16,6 +16,7 @@ MODELS=(
     DownDone/Models/MediaMetadata.swift
     DownDone/Models/TorrentMetadata.swift
     DownDone/Models/P2PShareModels.swift
+    DownDone/Models/PreviewModels.swift
 )
 
 SERVICES_CORE=(
@@ -111,6 +112,8 @@ SERVICES_CORE=(
     DownDone/Services/MobileHTTP.swift
     DownDone/Services/MobileShareServer.swift
     DownDone/Services/MobileTransferFiles.swift
+    DownDone/Services/PreviewCache.swift
+    DownDone/Services/RemoteFileReader.swift
     DownDone/Utilities/SecureFiles.swift
     DownDone/Utilities/Formatters.swift
     DownDone/Utilities/Localization.swift

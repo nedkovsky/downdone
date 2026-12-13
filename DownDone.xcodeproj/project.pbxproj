@@ -125,6 +125,9 @@
 		BC0000000000000000000095 /* YTDLPDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000095 /* YTDLPDownloadEngine.swift */; };
 		BC0000000000000000000096 /* MediaComponentUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000096 /* MediaComponentUpdater.swift */; };
 		BC00000000000000000000B0 /* P2PShareModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B0 /* P2PShareModels.swift */; };
+		BC00000000000000000E3001 /* PreviewModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3001 /* PreviewModels.swift */; };
+		BC00000000000000000E3002 /* PreviewCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3002 /* PreviewCache.swift */; };
+		BC00000000000000000E3003 /* RemoteFileReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E3003 /* RemoteFileReader.swift */; };
 		BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B1 /* P2PCryptoProtocol.swift */; };
 		BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B2 /* P2PFileManifest.swift */; };
 		BC00000000000000000000B3 /* P2PTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B3 /* P2PTransport.swift */; };
@@ -298,6 +301,9 @@
 		FB0000000000000000000095 /* YTDLPDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YTDLPDownloadEngine.swift; sourceTree = "<group>"; };
 		FB0000000000000000000096 /* MediaComponentUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaComponentUpdater.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B0 /* P2PShareModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PShareModels.swift; sourceTree = "<group>"; };
+		FB00000000000000000E3001 /* PreviewModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewModels.swift; sourceTree = "<group>"; };
+		FB00000000000000000E3002 /* PreviewCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewCache.swift; sourceTree = "<group>"; };
+		FB00000000000000000E3003 /* RemoteFileReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteFileReader.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B1 /* P2PCryptoProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PCryptoProtocol.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B2 /* P2PFileManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PFileManifest.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B3 /* P2PTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PTransport.swift; sourceTree = "<group>"; };
@@ -486,6 +492,7 @@
 				FB0000000000000000000090 /* MediaMetadata.swift */,
 				FB00000000000000000000A1 /* TorrentMetadata.swift */,
 				FB00000000000000000000B0 /* P2PShareModels.swift */,
+				FB00000000000000000E3001 /* PreviewModels.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -574,6 +581,8 @@
 				FB00000000000000000D0001 /* LANWire.swift */,
 				FB00000000000000000D0002 /* LANStaging.swift */,
 				FB00000000000000000D1022 /* MobileTransferFiles.swift */,
+				FB00000000000000000E3002 /* PreviewCache.swift */,
+				FB00000000000000000E3003 /* RemoteFileReader.swift */,
 				FB00000000000000000D1021 /* MobileShareServer.swift */,
 				FB00000000000000000D1028 /* FTPShareServer.swift */,
 				FB00000000000000000D1052 /* LocalStorage.swift */,
@@ -927,6 +936,9 @@
 				BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */,
 				BC00000000000000000009A4 /* MediaExportOptionsView.swift in Sources */,
 				BC00000000000000000000B0 /* P2PShareModels.swift in Sources */,
+				BC00000000000000000E3001 /* PreviewModels.swift in Sources */,
+				BC00000000000000000E3002 /* PreviewCache.swift in Sources */,
+				BC00000000000000000E3003 /* RemoteFileReader.swift in Sources */,
 				BC00000000000000000000B1 /* P2PCryptoProtocol.swift in Sources */,
 				BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */,
 				BC00000000000000000000B3 /* P2PTransport.swift in Sources */,

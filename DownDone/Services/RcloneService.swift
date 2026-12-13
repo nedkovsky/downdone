@@ -158,6 +158,169 @@ struct RcloneService: Sendable, Equatable {
         }
     }
 
+    struct StatMetadata: Sendable, Equatable {
+        let size: Int64?
+        let modified: Date?
+        let mimeType: String?
+        let id: String?
+        let hashes: [String: String]
+        let isDir: Bool
+
+        var versionIdentifier: String {
+            var parts: [String] = []
+            if !hashes.isEmpty {
+                let sortedHashes = hashes.keys.sorted().compactMap { key in
+                    hashes[key].map { "\(key)=\($0)" }
+                }
+                parts.append(contentsOf: sortedHashes)
+            }
+            if let id, !id.isEmpty {
+                parts.append("id=\(id)")
+            }
+            if let modified {
+                parts.append("m=\(Int64(modified.timeIntervalSince1970 * 1000))")
+            }
+            if let size {
+                parts.append("s=\(size)")
+            }
+            return parts.isEmpty ? "unknown" : parts.joined(separator: ";")
+        }
+    }
+
+    private struct RawStatEntry: Decodable {
+        let size: Int64?
+        let mimeType: String?
+        let modTime: String?
+        let isDir: Bool?
+        let id: String?
+        let hashes: [String: String]?
+
+        private enum CodingKeys: String, CodingKey {
+            case size = "Size"
+            case mimeType = "MimeType"
+            case modTime = "ModTime"
+            case isDir = "IsDir"
+            case id = "ID"
+            case hashes = "Hashes"
+        }
+    }
+
+    /// Reads metadata for a single remote file using `rclone lsjson --stat --hash`.
+    func statFile(remote: RemoteConnection, path: String) async throws -> StatMetadata {
+        let target = Self.rclonePath(remoteName: remote.name, path: path)
+        let result = try await execute(["lsjson", "--stat", "--hash", target], timeout: 25)
+        let decoder = JSONDecoder()
+
+        let entry: RawStatEntry
+        if let single = try? decoder.decode(RawStatEntry.self, from: result.stdout) {
+            entry = single
+        } else if let list = try? decoder.decode([RawStatEntry].self, from: result.stdout),
+                  let first = list.first {
+            entry = first
+        } else {
+            throw RcloneError.invalidOutput(L10n.t("rclone folder response does not match the expected format."))
+        }
+
+        let modified = entry.modTime.flatMap(Self.parseISODate)
+        return StatMetadata(
+            size: entry.size,
+            modified: modified,
+            mimeType: entry.mimeType,
+            id: entry.id,
+            hashes: entry.hashes ?? [:],
+            isDir: entry.isDir ?? false
+        )
+    }
+
+    /// Reads an exact byte slice via `rclone cat --offset <offset> --count <length>`.
+    /// Enforces `maxBytes` strictly via ProcessRunner outputLimit.
+    func readRange(
+        remote: RemoteConnection,
+        path: String,
+        offset: Int64,
+        length: Int,
+        maxBytes: Int
+    ) async throws -> Data {
+        guard offset >= 0, length > 0, length <= maxBytes else {
+            throw RcloneError.invalidOutput("Invalid read range.")
+        }
+        let target = Self.rclonePath(remoteName: remote.name, path: path)
+        let result: ProcessResult
+        do {
+            result = try await executeProcess(
+                arguments: [
+                    "cat",
+                    target,
+                    "--offset", String(offset),
+                    "--count", String(length)
+                ],
+                timeout: 45,
+                outputLimit: maxBytes + 16_384
+            )
+        } catch let error as ProcessRunnerError {
+            if case .outputLimitExceeded(let limit) = error {
+                throw RcloneError.commandFailed(message: "Read exceeded \(limit) bytes", exitCode: -1)
+            }
+            throw RcloneError.launchFailed(error.localizedDescription)
+        }
+
+        if result.timedOut {
+            throw RcloneError.timedOut(seconds: 45)
+        }
+        if result.exitCode != 0 {
+            let message = Self.sanitizedErrorMessage(result.stderrText)
+            throw RcloneError.commandFailed(message: message, exitCode: result.exitCode)
+        }
+        guard result.stdout.count <= maxBytes else {
+            throw RcloneError.commandFailed(message: "Range read exceeded \(maxBytes) bytes", exitCode: -1)
+        }
+        return result.stdout
+    }
+
+    /// Reads a full remote file via `rclone cat` enforcing `maxBytes` as a hard output cap.
+    func readFull(
+        remote: RemoteConnection,
+        path: String,
+        maxBytes: Int
+    ) async throws -> Data {
+        let target = Self.rclonePath(remoteName: remote.name, path: path)
+        let result: ProcessResult
+        do {
+            result = try await executeProcess(
+                arguments: ["cat", target],
+                timeout: 120,
+                outputLimit: maxBytes + 16_384
+            )
+        } catch let error as ProcessRunnerError {
+            if case .outputLimitExceeded(let limit) = error {
+                throw RcloneError.commandFailed(message: "Read exceeded \(limit) bytes", exitCode: -1)
+            }
+            throw RcloneError.launchFailed(error.localizedDescription)
+        }
+
+        if result.timedOut {
+            throw RcloneError.timedOut(seconds: 120)
+        }
+        if result.exitCode != 0 {
+            let message = Self.sanitizedErrorMessage(result.stderrText)
+            throw RcloneError.commandFailed(message: message, exitCode: result.exitCode)
+        }
+        guard result.stdout.count <= maxBytes else {
+            throw RcloneError.commandFailed(message: "Read exceeded \(maxBytes) bytes", exitCode: -1)
+        }
+        return result.stdout
+    }
+
+    private static func parseISODate(_ raw: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: raw) {
+            return date
+        }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: raw)
+    }
+
     /// Собирает аргумент вида `YD:` или `YD:Папка/Подпапка` без shell-экранирования.
     static func rclonePath(remoteName: String, path: String) -> String {
         let name = remoteName.hasSuffix(":") ? String(remoteName.dropLast()) : remoteName
