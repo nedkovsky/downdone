@@ -18,7 +18,7 @@ pub struct DecodedPreviewImage {
 pub struct EmbeddedThumbnailExtractor;
 
 impl EmbeddedThumbnailExtractor {
-    const MIN_JPEG_BYTES: usize = 1024;
+    const MIN_JPEG_BYTES: usize = 512;
 
     pub fn extract_jpeg(data: &[u8]) -> Option<Vec<u8>> {
         if data.len() < Self::MIN_JPEG_BYTES {

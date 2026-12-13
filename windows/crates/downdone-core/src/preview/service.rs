@@ -671,6 +671,43 @@ mod tests {
         assert!(ImagePreviewDecoder::decode(bad, PreviewMediaKind::Image, 2560).is_err());
     }
 
+    #[test]
+    fn decoder_handles_gif_tiff_heic_fallback_and_raw_embedded_thumbnail() {
+        let img = image::DynamicImage::ImageRgb8(ImageBuffer::from_fn(80, 60, |x, y| {
+            Rgb([x as u8, y as u8, 200])
+        }));
+        let mut gif_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut gif_bytes), image::ImageFormat::Gif)
+            .unwrap();
+        let decoded_gif =
+            ImagePreviewDecoder::decode(&gif_bytes, PreviewMediaKind::Image, 2560).unwrap();
+        assert_eq!((decoded_gif.original_width, decoded_gif.original_height), (80, 60));
+
+        let mut tiff_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut tiff_bytes), image::ImageFormat::Tiff)
+            .unwrap();
+        let decoded_tiff =
+            ImagePreviewDecoder::decode(&tiff_bytes, PreviewMediaKind::Image, 2560).unwrap();
+        assert_eq!((decoded_tiff.original_width, decoded_tiff.original_height), (80, 60));
+
+        // Synthetic CR2 RAW prefix with embedded 120x90 JPEG thumbnail
+        let thumb = make_jpeg_with_orientation(120, 90, 1);
+        let mut raw_blob = vec![0x49, 0x49, 0x2A, 0x00, 0x10, 0x00, 0x00, 0x00, b'C', b'R'];
+        raw_blob.extend_from_slice(&[0u8; 64]);
+        raw_blob.extend_from_slice(&thumb);
+        let extracted = EmbeddedThumbnailExtractor::extract_jpeg(&raw_blob).unwrap();
+        let decoded_raw =
+            ImagePreviewDecoder::decode(&extracted, PreviewMediaKind::Image, 2560).unwrap();
+        assert_eq!((decoded_raw.original_width, decoded_raw.original_height), (120, 90));
+
+        // HEIC/HEIF graceful unsupported fallback when no system decoder is present
+        let heic_header = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00";
+        assert!(matches!(
+            ImagePreviewDecoder::decode(heic_header, PreviewMediaKind::Image, 2560),
+            Err(PreviewError::UnsupportedFormat(_))
+        ));
+    }
+
     #[tokio::test]
     async fn preview_service_gates_large_files_and_caches_reopen() {
         let dir = tempfile::tempdir().unwrap();

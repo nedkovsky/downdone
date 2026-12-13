@@ -15,7 +15,7 @@ struct DecodedPreviewImage: Sendable {
 /// Extracts embedded JPEG previews from partial image/RAW headers (EXIF APP1 / TIFF IFD / RAW markers)
 /// so large photos and camera RAW files can preview from a single bounded range read.
 enum EmbeddedThumbnailExtractor {
-    private static let minimumJPEGBytes = 1024
+    private static let minimumJPEGBytes = 512
 
     static func extractJPEG(from data: Data) -> Data? {
         guard data.count >= minimumJPEGBytes else { return nil }

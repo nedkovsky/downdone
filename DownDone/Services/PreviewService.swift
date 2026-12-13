@@ -436,9 +436,7 @@ final class PreviewService: ObservableObject {
                 allowEvictedPlaceholderRead: forceDownload
             )
             try Task.checkCancellation()
-            guard PreviewFormat.isActualFormatSafe(data: result.data, expectedKind: .pdf) else {
-                throw PreviewError.corruptedFile(L10n.t("The file does not contain a valid PDF document."))
-            }
+            let inspected = try await PDFPreviewProvider.inspect(data: result.data)
             await cache.put(
                 data: result.data,
                 providerID: providerKey,
@@ -449,7 +447,8 @@ final class PreviewService: ObservableObject {
                 mimeType: "application/pdf",
                 sourceTier: .fullDownload,
                 originalSize: result.totalSize ?? meta.size,
-                bytesTransferred: result.bytesTransferred
+                bytesTransferred: result.bytesTransferred,
+                pageCount: inspected.pageCount
             )
             return PreviewLoadedDocument(
                 item: item,
@@ -461,7 +460,7 @@ final class PreviewService: ObservableObject {
                 originalSize: result.totalSize ?? meta.size,
                 bytesTransferred: result.bytesTransferred,
                 sourceTier: .fullDownload,
-                pageCount: nil
+                pageCount: inspected.pageCount
             )
         }
 

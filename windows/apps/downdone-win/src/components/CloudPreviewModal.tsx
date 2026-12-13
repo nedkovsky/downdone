@@ -11,6 +11,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api/tauri';
+import { PdfPreviewCanvas } from './PdfPreviewCanvas';
 import { errorMessage } from './RenameAccountModal';
 import { resolveLanguage } from '../i18n/translations';
 import type { Language, PreviewOpenDto, PreviewTargetDto } from '../types/ipc';
@@ -405,10 +406,13 @@ export function CloudPreviewModal({
         )}
 
         {!loading && !error && result?.kind === 'loaded' && result.format === 'pdf' && (
-          <div className="preview-status-card">
-            <strong>{currentItem.name}</strong>
-            <p className="muted">{ru ? 'PDF-документ загружен' : 'PDF document ready'}</p>
-          </div>
+          <PdfPreviewCanvas
+            dataBase64={result.dataBase64}
+            language={language}
+            onDownloadOriginal={
+              onDownloadOriginal ? () => onDownloadOriginal(currentItem) : undefined
+            }
+          />
         )}
       </div>
     </div>

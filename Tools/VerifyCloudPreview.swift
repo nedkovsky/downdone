@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import Network
+import PDFKit
 import UniformTypeIdentifiers
 
 @main
@@ -13,8 +14,10 @@ struct VerifyCloudPreview {
             try await testRemoteFileReaderLocalRangeAndCap()
             try await testRemoteFileReaderHTTPRangeAndIgnored200Abort()
             try await testImageDecoderExifAndLimits()
+            try await testPDFPreviewProviderMultiPageAndSecurity()
+            try await testRawEmbeddedThumbnailGifAndTiff()
             try await testPreviewServiceLargeFileGateAndRapidSwitch()
-            print("VSE PROVERKI CLOUD PREVIEW 4.2 PROYDENY")
+            print("VSE PROVERKI CLOUD PREVIEW 4.3 PROYDENY")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -244,6 +247,70 @@ struct VerifyCloudPreview {
             // expected
         }
         print("OK: ImagePreviewDecoder EXIF, 2560px cap & corrupted rejection")
+    }
+
+    static func makeMultiPagePDF(pageCount: Int) -> Data {
+        let out = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 200, height: 200)
+        guard let consumer = CGDataConsumer(data: out as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            return Data()
+        }
+        for _ in 0..<pageCount {
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(red: 0.9, green: 0.9, blue: 0.9, alpha: 1)
+            ctx.fill(mediaBox)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        return out as Data
+    }
+
+    static func testPDFPreviewProviderMultiPageAndSecurity() async throws {
+        let pdfData = makeMultiPagePDF(pageCount: 3)
+        let inspected = try await PDFPreviewProvider.inspect(data: pdfData)
+        try expect(inspected.pageCount == 3, "Multi-page PDF has 3 pages")
+
+        do {
+            _ = try await PDFPreviewProvider.inspect(data: Data("%PDF-1.4\ncorrupted-body".utf8))
+            try expect(false, "Corrupted PDF must fail")
+        } catch PreviewError.corruptedFile {
+            // expected
+        }
+        print("OK: PDFPreviewProvider multi-page & corrupted rejection")
+    }
+
+    static func testRawEmbeddedThumbnailGifAndTiff() async throws {
+        // GIF first frame
+        let gifOut = NSMutableData()
+        let gifDest = CGImageDestinationCreateWithData(gifOut, UTType.gif.identifier as CFString, 1, nil)!
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let cg = CGContext(data: nil, width: 80, height: 80, bitsPerComponent: 8, bytesPerRow: 320, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        CGImageDestinationAddImage(gifDest, cg, nil)
+        CGImageDestinationFinalize(gifDest)
+        let decodedGif = try await ImagePreviewDecoder.decode(data: gifOut as Data, expectedKind: .image)
+        try expect(decodedGif.originalWidth == 80 && decodedGif.originalHeight == 80, "GIF decoded")
+
+        // TIFF
+        let tiffOut = NSMutableData()
+        let tiffDest = CGImageDestinationCreateWithData(tiffOut, UTType.tiff.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(tiffDest, cg, nil)
+        CGImageDestinationFinalize(tiffDest)
+        let decodedTiff = try await ImagePreviewDecoder.decode(data: tiffOut as Data, expectedKind: .image)
+        try expect(decodedTiff.originalWidth == 80 && decodedTiff.originalHeight == 80, "TIFF decoded")
+
+        // Synthetic RAW header containing embedded 240x180 JPEG
+        let embedded = makeSolidJPEG(width: 240, height: 180)
+        var rawBlob = Data([0x49, 0x49, 0x2A, 0x00, 0x10, 0x00, 0x00, 0x00, 0x43, 0x52])
+        rawBlob.append(Data(repeating: 0, count: 128))
+        rawBlob.append(embedded)
+        let extracted = EmbeddedThumbnailExtractor.extractJPEG(from: rawBlob)
+        try expect(extracted != nil, "Embedded RAW JPEG thumbnail extracted (size=\(embedded.count))")
+        if let extracted {
+            let decodedRawThumb = try await ImagePreviewDecoder.decode(data: extracted, expectedKind: .image)
+            try expect(decodedRawThumb.originalWidth == 240 && decodedRawThumb.originalHeight == 180, "RAW thumb decoded")
+        }
+        print("OK: RAW embedded thumbnail, GIF first frame & TIFF")
     }
 
     @MainActor

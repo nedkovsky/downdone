@@ -243,16 +243,7 @@ struct CloudPreviewView: View {
 
         case .loaded(let doc):
             if doc.format == .pdf {
-                VStack(spacing: 12) {
-                    Image(systemName: "doc.richtext")
-                        .font(.system(size: 40))
-                        .foregroundStyle(.secondary)
-                    Text(doc.item.name)
-                        .font(.headline)
-                    Text(L10n.t("PDF viewer loading…"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                PDFPreviewView(data: doc.data, initialPageCount: doc.pageCount)
             } else if let nsImage = NSImage(data: doc.data) {
                 imageCanvas(nsImage: nsImage, doc: doc, viewport: viewport)
             } else {
