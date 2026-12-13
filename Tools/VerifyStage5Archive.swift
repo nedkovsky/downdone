@@ -10,7 +10,8 @@ struct VerifyStage5Archive {
             try await testControlledHTTPProbeStartMidEndAndErrors()
             try await testRcloneCatHttpTrafficAudit()
             try await testStage52ZIPAndZIP64Parsing()
-            print("VSE PROVERKI STAGE 5.2 PROYDENY")
+            try await testStage54ExtractionAndSecurity()
+            print("VSE PROVERKI STAGE 5.4 PROYDENY")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)
@@ -743,6 +744,272 @@ struct VerifyStage5Archive {
         try expect(res100k.index.totalFileCount == 100_000, "100,000-entry ZIP64 parsed")
         try expect(res100k.index.search(query: "item_99999").count == 1, "Search across 100,000 entries works")
         print("OK: Stage 5.2 ZIP/ZIP64 (30 GiB >4 GiB, 100k entries, CP866, 0x7075, symlinks, cache)")
+    }
+
+    static func testStage54ExtractionAndSecurity() async throws {
+        // 1. ArchivePathPolicy security checks: Zip Slip, symlinks, Windows reserved, trailing dots/spaces, ADS
+        let badPaths: [(String, Bool, Bool)] = [
+            ("../../etc/passwd", false, false),
+            ("/etc/passwd", false, false),
+            ("\\\\server\\share\\file.txt", false, false),
+            ("C:\\Windows\\system32\\cmd.exe", false, false),
+            ("dir/CON.txt", false, false),
+            ("dir/file.", false, false),
+            ("dir/file ", false, false),
+            ("dir/stream.txt:Zone.Identifier", false, false),
+            ("symlink.txt", false, true)
+        ]
+        for (raw, isDir, isSym) in badPaths {
+            do {
+                _ = try ArchivePathPolicy.validateRelativePath(rawPath: raw, isDirectory: isDir, isSymlink: isSym)
+                throw NSError(domain: "VerifyStage5Archive", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected unsafe/symlink rejection for \(raw)"])
+            } catch is ArchiveError {
+                // expected
+            }
+        }
+        let validComps = try ArchivePathPolicy.validateRelativePath(rawPath: "nested/folder/photo.jpg", isDirectory: false, isSymlink: false)
+        try expect(validComps == ["nested", "folder", "photo.jpg"], "Valid relative path accepted")
+
+        // 2. Build a real HTTP-served ZIP containing empty dir, 0-byte file, STORE entry, non-contiguous DEFLATE entry, and a gap entry
+        let storePayload = Data("Hello STORE payload — exact bytes!".utf8)
+        let deflatePayload = Data(repeating: 0x41, count: 64 * 1024) + Data("-DEFLATE-TAIL".utf8)
+
+        let dirSpec = ZipEntrySpec(
+            rawName: Data("empty_dir/".utf8),
+            payload: Data(),
+            method: 0,
+            flags: 0x0800,
+            extraCD: Data(),
+            externalAttr: 0x0010,
+            versionMadeBy: 0x031E
+        )
+        let zeroSpec = ZipEntrySpec(
+            rawName: Data("docs/zero.txt".utf8),
+            payload: Data(),
+            method: 0,
+            flags: 0x0800,
+            extraCD: Data(),
+            externalAttr: 0,
+            versionMadeBy: 0x031E
+        )
+        let storeSpec = ZipEntrySpec(
+            rawName: Data("media/first.bin".utf8),
+            payload: storePayload,
+            method: 0,
+            flags: 0x0800,
+            extraCD: Data(),
+            externalAttr: 0,
+            versionMadeBy: 0x031E
+        )
+        let gapSpec = ZipEntrySpec(
+            rawName: Data("gap/skipped.bin".utf8),
+            payload: Data(repeating: 0x7A, count: 128 * 1024),
+            method: 0,
+            flags: 0x0800,
+            extraCD: Data(),
+            externalAttr: 0,
+            versionMadeBy: 0x031E
+        )
+        let deflateSpec = ZipEntrySpec(
+            rawName: Data("docs/second.txt".utf8),
+            payload: deflatePayload,
+            method: 8,
+            flags: 0x0800,
+            extraCD: Data(),
+            externalAttr: 0,
+            versionMadeBy: 0x031E
+        )
+        let zipBytes = try buildSyntheticZip(specs: [dirSpec, zeroSpec, storeSpec, gapSpec, deflateSpec])
+
+        let state = ControlledServerState(payload: zipBytes)
+        let listener = try NWListener(using: .tcp, on: .any)
+        let queue = DispatchQueue(label: "verify-stage54-http")
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let once = OnceFlag()
+            listener.stateUpdateHandler = { lState in
+                guard !once.markIfFirst() else { return }
+                if case .ready = lState, let p = listener.port?.rawValue {
+                    continuation.resume(returning: p)
+                } else if case .failed(let error) = lState {
+                    continuation.resume(throwing: error)
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: queue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                    let req = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                    let firstLine = req.components(separatedBy: "\r\n").first ?? ""
+                    state.recordRequest(firstLine)
+                    let etag = state.currentETag
+                    if firstLine.hasPrefix("HEAD ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(state.payload.count)\r\nAccept-Ranges: bytes\r\nETag: \(etag)\r\nConnection: close\r\n\r\n"
+                        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                        return
+                    }
+                    if let rangeLine = req.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range:") }) {
+                        let rangeSpec = rangeLine.split(separator: ":", maxSplits: 1)[1]
+                            .trimmingCharacters(in: .whitespaces)
+                            .replacingOccurrences(of: "bytes=", with: "")
+                        let parts = rangeSpec.split(separator: "-")
+                        if parts.count == 2,
+                           let start = Int(parts[0]),
+                           let rawEnd = Int(parts[1]),
+                           start >= 0,
+                           start < state.payload.count {
+                            let end = min(rawEnd, state.payload.count - 1)
+                            let slice = state.payload.subdata(in: start..<(end + 1))
+                            let header = "HTTP/1.1 206 Partial Content\r\nContent-Length: \(slice.count)\r\nContent-Range: bytes \(start)-\(end)/\(state.payload.count)\r\nETag: \(etag)\r\nConnection: close\r\n\r\n"
+                            var out = Data(header.utf8)
+                            out.append(slice)
+                            state.addBytesSent(Int64(slice.count))
+                            conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                            return
+                        }
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(state.payload.count)\r\nETag: \(etag)\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+
+        let archiveURL = URL(string: "http://127.0.0.1:\(port)/stage54-test.zip")!
+        let target = RemoteFileTarget.http(url: archiveURL, accountID: "stage54-http", allowLoopbackForTesting: true)
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("downdone-s54-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cache = ArchiveIndexCache(
+            rootURL: tempRoot.appendingPathComponent("cache", isDirectory: true),
+            maxBytes: 10 * 1024 * 1024
+        )
+        let zipReader = ZIPArchiveReader()
+        let openResult = try await zipReader.openIndex(
+            target: target,
+            archiveName: "stage54-test.zip",
+            encoding: .auto,
+            cache: cache
+        )
+        let index = openResult.index
+        try expect(index.totalFileCount == 4, "Expected 4 files in Stage 5.4 archive (got \(index.totalFileCount))")
+
+        let engine = ArchiveExtractionEngine()
+        let selectedEntries = index.entries.filter { $0.path != "gap" && $0.path != "gap/skipped.bin" }
+        let destSingle = tempRoot.appendingPathComponent("out-selected", isDirectory: true)
+        try FileManager.default.createDirectory(at: destSingle, withIntermediateDirectories: true)
+
+        let bytesBeforeExtract = state.totalBytesSent
+        let batch = try await engine.extract(
+            index: index,
+            entries: selectedEntries,
+            target: target,
+            destinationRoot: destSingle,
+            allowOverwrite: true,
+            indexCache: cache
+        )
+        let bytesDuringExtract = state.totalBytesSent - bytesBeforeExtract
+        try expect(batch.extractedFiles.count == 3, "Expected 3 extracted files (zero.txt, first.bin, second.txt)")
+        try expect(bytesDuringExtract < Int64(gapSpec.payload.count), "Gap entry (128 KiB) must NOT be transferred over HTTP (sent=\(bytesDuringExtract))")
+
+        // Verify empty dir, 0-byte file, STORE and DEFLATE contents + local CRC32 helper
+        var isDirFlag: ObjCBool = false
+        try expect(
+            FileManager.default.fileExists(atPath: destSingle.appendingPathComponent("empty_dir").path, isDirectory: &isDirFlag) && isDirFlag.boolValue,
+            "Empty directory created"
+        )
+        let zeroData = try Data(contentsOf: destSingle.appendingPathComponent("docs/zero.txt"))
+        try expect(zeroData.isEmpty, "0-byte file extracted")
+        let firstData = try Data(contentsOf: destSingle.appendingPathComponent("media/first.bin"))
+        try expect(firstData == storePayload, "STORE entry exact bytes")
+        let secondData = try Data(contentsOf: destSingle.appendingPathComponent("docs/second.txt"))
+        try expect(secondData == deflatePayload, "Non-contiguous DEFLATE entry exact bytes")
+
+        let storeEntry = selectedEntries.first { $0.rawDecodedPath == "media/first.bin" }!
+        try expect(ArchiveExtractionEngine.verifyExistingFile(at: destSingle.appendingPathComponent("media/first.bin"), entry: storeEntry), "verifyExistingFile true for matching CRC32")
+
+        // 3. Corrupt CRC32 test & ZIP bomb test (declared uncompressed size < actual DEFLATE output)
+        let baseBomb = try buildSyntheticZip(specs: [
+            ZipEntrySpec(rawName: Data("bomb.txt".utf8), payload: deflatePayload, method: 8, flags: 0x0800, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E)
+        ])
+        let cdSig = Data([0x50, 0x4B, 0x01, 0x02])
+        guard let cdRange = baseBomb.range(of: cdSig) else {
+            throw NSError(domain: "VerifyStage5Archive", code: 99, userInfo: [NSLocalizedDescriptionKey: "Missing CD signature"])
+        }
+        // Patch CD uncompressedSize (offset +24..+28) down to 128 bytes
+        var bombBytes = baseBomb
+        var lowSizeLE = UInt32(128).littleEndian
+        bombBytes.replaceSubrange((cdRange.lowerBound + 24)..<(cdRange.lowerBound + 28), with: Data(bytes: &lowSizeLE, count: 4))
+        let bombURL = tempRoot.appendingPathComponent("bomb.zip")
+        try bombBytes.write(to: bombURL)
+        let bombTarget = RemoteFileTarget.local(url: bombURL)
+        let bombIndex = try await zipReader.openIndex(target: bombTarget, archiveName: "bomb.zip", encoding: .auto, cache: nil).index
+        do {
+            let bombOut = tempRoot.appendingPathComponent("out-bomb", isDirectory: true)
+            try FileManager.default.createDirectory(at: bombOut, withIntermediateDirectories: true)
+            _ = try await engine.extract(index: bombIndex, entries: bombIndex.entries, target: bombTarget, destinationRoot: bombOut, allowOverwrite: true, indexCache: nil)
+            throw NSError(domain: "VerifyStage5Archive", code: 3, userInfo: [NSLocalizedDescriptionKey: "Expected ZIP bomb detection"])
+        } catch ArchiveError.zipBombDetected {
+            // expected
+        }
+
+        // Corrupt CRC32 (offset +16 in CD)
+        var crcBytes = baseBomb
+        crcBytes[cdRange.lowerBound + 16] ^= 0xFF
+        let crcURL = tempRoot.appendingPathComponent("badcrc.zip")
+        try crcBytes.write(to: crcURL)
+        let crcTarget = RemoteFileTarget.local(url: crcURL)
+        let crcIndex = try await zipReader.openIndex(target: crcTarget, archiveName: "badcrc.zip", encoding: .auto, cache: nil).index
+        do {
+            let crcOut = tempRoot.appendingPathComponent("out-crc", isDirectory: true)
+            try FileManager.default.createDirectory(at: crcOut, withIntermediateDirectories: true)
+            _ = try await engine.extract(index: crcIndex, entries: crcIndex.entries, target: crcTarget, destinationRoot: crcOut, allowOverwrite: true, indexCache: nil)
+            throw NSError(domain: "VerifyStage5Archive", code: 4, userInfo: [NSLocalizedDescriptionKey: "Expected CRC32 mismatch"])
+        } catch ArchiveError.crcMismatch {
+            // expected
+        }
+
+        // 4. Mid-extraction version change (same byte length, changed ETag) invalidates cache
+        state.setETag("\"strong-v2\"")
+        do {
+            _ = try await engine.extract(
+                index: index,
+                entries: [storeEntry],
+                target: target,
+                destinationRoot: destSingle,
+                allowOverwrite: true,
+                indexCache: cache
+            )
+            throw NSError(domain: "VerifyStage5Archive", code: 5, userInfo: [NSLocalizedDescriptionKey: "Expected versionMismatch on ETag change"])
+        } catch ArchiveError.versionMismatch {
+            // expected
+        }
+        let cachedAfterMismatch = await cache.get(target: target, versionToken: index.versionToken, encoding: .auto)
+        try expect(cachedAfterMismatch == nil, "ArchiveIndexCache invalidated after versionMismatch")
+
+        // 5. Cancellation cleanup leaves zero .downdone.part temp files
+        state.setETag("\"strong-v2\"")
+        let openV2 = try await zipReader.openIndex(target: target, archiveName: "stage54-test.zip", encoding: .auto, cache: cache).index
+        let cancelOut = tempRoot.appendingPathComponent("out-cancel", isDirectory: true)
+        try FileManager.default.createDirectory(at: cancelOut, withIntermediateDirectories: true)
+        let cancelTask = Task {
+            try await engine.extract(
+                index: openV2,
+                entries: openV2.entries.filter { !$0.isDirectory },
+                target: target,
+                destinationRoot: cancelOut,
+                allowOverwrite: true,
+                indexCache: cache
+            )
+        }
+        cancelTask.cancel()
+        _ = try? await cancelTask.value
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: cancelOut.path)) ?? []
+        try expect(!leftovers.contains(where: { $0.contains(".downdone.part") }), "Zero temp .part files after cancellation")
+
+        print("OK: Stage 5.4 extraction & security (path policy, DEFLATE+STORE, 0-byte+dir, ZIP bomb, CRC32, versionMismatch, cancel cleanup)")
     }
 }
 

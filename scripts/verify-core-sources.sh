@@ -121,6 +121,8 @@ SERVICES_CORE=(
     DownDone/Services/ArchiveReader.swift
     DownDone/Services/ZIPArchiveReader.swift
     DownDone/Services/ArchiveIndexCache.swift
+    DownDone/Services/ArchivePathPolicy.swift
+    DownDone/Services/ArchiveExtractionEngine.swift
     DownDone/Utilities/SecureFiles.swift
     DownDone/Utilities/Formatters.swift
     DownDone/Utilities/Localization.swift
