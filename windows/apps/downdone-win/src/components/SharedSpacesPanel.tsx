@@ -1,13 +1,32 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { Copy, File, Folder, Link, Plus, RefreshCw, StickyNote } from 'lucide-react';
+import {
+  Copy,
+  File,
+  Folder,
+  Link,
+  Maximize2,
+  Plus,
+  RefreshCw,
+  StickyNote,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import { api } from '../api/tauri';
 import { formatBytes } from '../utils/format';
-import { availabilityBadgeMeta, ORGANIZER_DEPENDENCY_NOTICE } from '../utils/sharedSpaces';
+import {
+  availabilityBadgeMeta,
+  clampBoardZoom,
+  computeShowAllViewport,
+  defaultBoardPosition,
+  isSafeSpaceLinkUrl,
+  ORGANIZER_DEPENDENCY_NOTICE,
+} from '../utils/sharedSpaces';
 import type {
   SharedSpaceDetailDto,
+  SharedSpaceItemDto,
   SharedSpaceSortOrder,
-  SharedSpaceSummaryDto,
+  SharedSpaceThumbnailDto,
 } from '../types/ipc';
 
 export interface SharedSpacesPanelProps {
@@ -15,7 +34,7 @@ export interface SharedSpacesPanelProps {
 }
 
 export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
-  const [spaces, setSpaces] = useState<SharedSpaceSummaryDto[]>([]);
+  const [spaces, setSpaces] = useState<Awaited<ReturnType<typeof api.spacesList>>>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SharedSpaceDetailDto | null>(null);
   const [parentFolderId, setParentFolderId] = useState<string | null>(null);
@@ -25,6 +44,29 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
   const [newTitle, setNewTitle] = useState('');
   const [newMode, setNewMode] = useState<'folder' | 'board'>('folder');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  const [noteComposerOpen, setNoteComposerOpen] = useState(false);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [noteTitle, setNoteTitle] = useState('');
+  const [noteText, setNoteText] = useState('');
+
+  const [linkComposerOpen, setLinkComposerOpen] = useState(false);
+  const [linkTitle, setLinkTitle] = useState('');
+  const [linkUrl, setLinkUrl] = useState('https://');
+
+  const [boardZoom, setBoardZoom] = useState(1);
+  const [boardPan, setBoardPan] = useState({ x: 0, y: 0 });
+  const [dragState, setDragState] = useState<{
+    itemId: string;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    dx: number;
+    dy: number;
+  } | null>(null);
+  const [thumbs, setThumbs] = useState<Record<string, SharedSpaceThumbnailDto>>({});
+  const canvasRef = useRef<HTMLDivElement | null>(null);
 
   const loadList = useCallback(async () => {
     const list = await api.spacesList();
@@ -53,6 +95,28 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
     }
     void loadDetail(selectedSpaceId).catch(onError);
   }, [selectedSpaceId, loadDetail, onError]);
+
+  useEffect(() => {
+    if (!detail) return;
+    const spaceId = detail.summary.spaceId;
+    for (const item of detail.items) {
+      if (
+        item.kind === 'file' &&
+        item.mimeType?.startsWith('image/') &&
+        item.availability === 'available' &&
+        !thumbs[item.itemId]
+      ) {
+        void api
+          .spacesGetItemThumbnail(spaceId, item.itemId)
+          .then((thumb) => {
+            if (thumb) {
+              setThumbs((prev) => ({ ...prev, [item.itemId]: thumb }));
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }, [detail, thumbs]);
 
   const handleCreate = async () => {
     const trimmed = newTitle.trim();
@@ -100,6 +164,69 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
     } catch (e) {
       onError(e);
     }
+  };
+
+  const handleSaveNote = async () => {
+    if (!selectedSpaceId) return;
+    try {
+      if (editingNoteId) {
+        const next = await api.spacesUpdateNote(selectedSpaceId, editingNoteId, noteText);
+        setDetail(next);
+      } else {
+        const next = await api.spacesCreateNote(
+          selectedSpaceId,
+          noteTitle,
+          noteText,
+          parentFolderId,
+        );
+        setDetail(next);
+      }
+      setNoteComposerOpen(false);
+      setEditingNoteId(null);
+      setNoteTitle('');
+      setNoteText('');
+    } catch (e) {
+      onError(e);
+    }
+  };
+
+  const handleCreateLink = async () => {
+    if (!selectedSpaceId) return;
+    if (!isSafeSpaceLinkUrl(linkUrl)) {
+      onError(new Error('Only http:// and https:// URLs are allowed in Shared Spaces.'));
+      return;
+    }
+    try {
+      const next = await api.spacesCreateLink(selectedSpaceId, linkTitle, linkUrl, parentFolderId);
+      setDetail(next);
+      setLinkComposerOpen(false);
+      setLinkTitle('');
+      setLinkUrl('https://');
+    } catch (e) {
+      onError(e);
+    }
+  };
+
+  const handleShowAll = () => {
+    if (!detail) return;
+    const w = canvasRef.current?.clientWidth || 760;
+    const h = canvasRef.current?.clientHeight || 380;
+    const fit = computeShowAllViewport(detail.items, w, h);
+    setBoardZoom(fit.zoom);
+    setBoardPan({ x: fit.panX, y: fit.panY });
+  };
+
+  const renderSafeLinkButton = (item: SharedSpaceItemDto) => {
+    if (!item.linkUrl || !isSafeSpaceLinkUrl(item.linkUrl)) return null;
+    return (
+      <button
+        type="button"
+        className="text-button"
+        onClick={() => void api.openUrl(item.linkUrl!).catch(onError)}
+      >
+        {item.linkUrl}
+      </button>
+    );
   };
 
   return (
@@ -203,6 +330,29 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  setEditingNoteId(null);
+                  setNoteTitle('');
+                  setNoteText('');
+                  setNoteComposerOpen((v) => !v);
+                  setLinkComposerOpen(false);
+                }}
+              >
+                + Note
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLinkTitle('');
+                  setLinkUrl('https://');
+                  setLinkComposerOpen((v) => !v);
+                  setNoteComposerOpen(false);
+                }}
+              >
+                + Link
+              </button>
+              <button
+                type="button"
                 onClick={() => void loadDetail(detail.summary.spaceId).catch(onError)}
               >
                 <RefreshCw size={14} aria-hidden="true" /> Recheck
@@ -235,6 +385,68 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
             </div>
           </div>
 
+          {noteComposerOpen && (
+            <div className="space-create-box">
+              <small className="muted">
+                Space notes belong only to this Shared Space and stay separate from Quick Notes.
+              </small>
+              <input
+                type="text"
+                placeholder="Note title"
+                value={noteTitle}
+                disabled={Boolean(editingNoteId)}
+                onChange={(e) => setNoteTitle(e.target.value)}
+              />
+              <textarea
+                rows={4}
+                placeholder="Write a plain-text note…"
+                value={noteText}
+                onChange={(e) => setNoteText(e.target.value)}
+              />
+              <div className="share-row-actions">
+                <button type="button" onClick={() => setNoteComposerOpen(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!noteTitle.trim()}
+                  onClick={() => void handleSaveNote()}
+                >
+                  Save Note
+                </button>
+              </div>
+            </div>
+          )}
+
+          {linkComposerOpen && (
+            <div className="space-create-box">
+              <input
+                type="text"
+                placeholder="Title (optional)"
+                value={linkTitle}
+                onChange={(e) => setLinkTitle(e.target.value)}
+              />
+              <input
+                type="url"
+                placeholder="https://example.com"
+                value={linkUrl}
+                onChange={(e) => setLinkUrl(e.target.value)}
+              />
+              <div className="share-row-actions">
+                <button type="button" onClick={() => setLinkComposerOpen(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!isSafeSpaceLinkUrl(linkUrl)}
+                  onClick={() => void handleCreateLink()}
+                >
+                  Add Safe Link
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="share-row-actions">
             {parentFolderId && (
               <button type="button" onClick={() => setParentFolderId(null)}>
@@ -261,6 +473,125 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
 
           {detail.items.length === 0 ? (
             <p className="muted">No published items yet.</p>
+          ) : detail.summary.preferredView === 'board' ? (
+            <div className="space-board-wrap">
+              <div className="share-row-actions">
+                <button
+                  type="button"
+                  aria-label="Zoom out"
+                  onClick={() => setBoardZoom((z) => clampBoardZoom(z - 0.15))}
+                >
+                  <ZoomOut size={14} aria-hidden="true" />
+                </button>
+                <span className="muted">{Math.round(boardZoom * 100)}%</span>
+                <button
+                  type="button"
+                  aria-label="Zoom in"
+                  onClick={() => setBoardZoom((z) => clampBoardZoom(z + 0.15))}
+                >
+                  <ZoomIn size={14} aria-hidden="true" />
+                </button>
+                <button type="button" onClick={handleShowAll}>
+                  <Maximize2 size={14} aria-hidden="true" /> Show All
+                </button>
+              </div>
+
+              <div
+                ref={canvasRef}
+                className="space-board-canvas"
+                onPointerMove={(e) => {
+                  if (!dragState) return;
+                  setDragState({
+                    ...dragState,
+                    dx: e.clientX - dragState.startClientX,
+                    dy: e.clientY - dragState.startClientY,
+                  });
+                }}
+                onPointerUp={() => {
+                  if (!dragState) return;
+                  const nextX = dragState.origX + dragState.dx / boardZoom;
+                  const nextY = dragState.origY + dragState.dy / boardZoom;
+                  const movedId = dragState.itemId;
+                  setDragState(null);
+                  void api
+                    .spacesMoveBoardItem(detail.summary.spaceId, movedId, nextX, nextY)
+                    .then(setDetail)
+                    .catch(onError);
+                }}
+              >
+                {detail.items.map((item, idx) => {
+                  const fallback = defaultBoardPosition(idx);
+                  const baseX = item.boardX ?? fallback.x;
+                  const baseY = item.boardY ?? fallback.y;
+                  const baseW = item.boardWidth ?? fallback.width;
+                  const baseH = item.boardHeight ?? fallback.height;
+                  const activeDrag = dragState?.itemId === item.itemId ? dragState : null;
+                  const left = baseX * boardZoom + boardPan.x + (activeDrag?.dx ?? 0);
+                  const top = baseY * boardZoom + boardPan.y + (activeDrag?.dy ?? 0);
+                  const badge = availabilityBadgeMeta(item.availability);
+                  const thumb = thumbs[item.itemId];
+
+                  return (
+                    <article
+                      key={item.itemId}
+                      className="space-board-card"
+                      style={{
+                        left: `${left}px`,
+                        top: `${top}px`,
+                        width: `${Math.max(160, baseW * boardZoom)}px`,
+                        minHeight: `${Math.max(100, baseH * boardZoom)}px`,
+                        zIndex: item.boardZIndex ?? fallback.zIndex,
+                      }}
+                      onPointerDown={(e) => {
+                        if ((e.target as HTMLElement).closest('button, a, input, textarea')) return;
+                        setDragState({
+                          itemId: item.itemId,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origX: baseX,
+                          origY: baseY,
+                          dx: 0,
+                          dy: 0,
+                        });
+                      }}
+                    >
+                      <div className="space-board-card-head">
+                        <strong>{item.title}</strong>
+                        <span className="badge">{badge.labelKey}</span>
+                      </div>
+                      {thumb && (
+                        <img
+                          className="space-board-thumb"
+                          src={thumb.dataUrl}
+                          alt={item.title}
+                        />
+                      )}
+                      {item.noteText != null && (
+                        <p className="space-board-note">{item.noteText}</p>
+                      )}
+                      {renderSafeLinkButton(item)}
+                      <small className="muted">
+                        {item.ownerDisplayName}
+                        {item.sizeBytes != null ? ` · ${formatBytes(item.sizeBytes)}` : ''}
+                      </small>
+                      {item.kind === 'note' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingNoteId(item.itemId);
+                            setNoteTitle(item.title);
+                            setNoteText(item.noteText ?? '');
+                            setNoteComposerOpen(true);
+                          }}
+                        >
+                          Edit Note
+                        </button>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
           ) : (
             <ul className="share-rows">
               {detail.items.map((item) => {
@@ -278,12 +609,27 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                     <Icon size={17} className="muted" aria-hidden="true" />
                     <div className="share-row-copy">
                       <strong>{item.title}</strong>
+                      {item.noteText && <p className="muted">{item.noteText}</p>}
+                      {renderSafeLinkButton(item)}
                       <small className="muted">
                         {item.ownerDisplayName}
                         {item.sizeBytes != null ? ` · ${formatBytes(item.sizeBytes)}` : ''}
                       </small>
                     </div>
                     <span className="badge">{badge.labelKey}</span>
+                    {item.kind === 'note' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingNoteId(item.itemId);
+                          setNoteTitle(item.title);
+                          setNoteText(item.noteText ?? '');
+                          setNoteComposerOpen(true);
+                        }}
+                      >
+                        Edit
+                      </button>
+                    )}
                     {item.kind === 'folder' && (
                       <button type="button" onClick={() => setParentFolderId(item.itemId)}>
                         Open

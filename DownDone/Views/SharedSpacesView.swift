@@ -7,6 +7,16 @@ struct SharedSpacesView: View {
     @EnvironmentObject private var spacesManager: SharedSpacesManager
 
     @State private var showCreateSheet = false
+    @State private var showNoteSheet = false
+    @State private var showLinkSheet = false
+    @State private var editingNoteItem: SpaceItem? = nil
+    @State private var noteTitle = ""
+    @State private var noteBody = ""
+    @State private var linkTitle = ""
+    @State private var linkURLText = ""
+    @State private var boardZoom: CGFloat = 1.0
+    @State private var boardPan: CGSize = .zero
+    @State private var liveDragOffsets: [String: CGSize] = [:]
     @State private var newTitle = ""
     @State private var newMode: SpaceMode = .folder
     @State private var currentFolderId: String? = nil
@@ -49,6 +59,12 @@ struct SharedSpacesView: View {
         }
         .sheet(isPresented: $showCreateSheet) {
             createSpaceSheet
+        }
+        .sheet(isPresented: $showNoteSheet) {
+            createNoteSheet
+        }
+        .sheet(isPresented: $showLinkSheet) {
+            createLinkSheet
         }
     }
 
@@ -156,6 +172,23 @@ struct SharedSpacesView: View {
                 }
 
                 Button {
+                    editingNoteItem = nil
+                    noteTitle = ""
+                    noteBody = ""
+                    showNoteSheet = true
+                } label: {
+                    Label(L10n.t("Add Note"), systemImage: "note.text.badge.plus")
+                }
+
+                Button {
+                    linkTitle = ""
+                    linkURLText = "https://"
+                    showLinkSheet = true
+                } label: {
+                    Label(L10n.t("Add Link"), systemImage: "link.badge.plus")
+                }
+
+                Button {
                     spacesManager.refreshLocalBindingsHealth(spaceId: doc.space.spaceId)
                 } label: {
                     Label(L10n.t("Recheck Files"), systemImage: "arrow.clockwise")
@@ -218,6 +251,8 @@ struct SharedSpacesView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
+            } else if doc.space.preferredView == .board {
+                boardCanvasSection(doc: doc, items: items, membersById: membersById)
             } else {
                 ForEach(items, id: \.itemId) { item in
                     spaceItemRow(item: item, doc: doc, membersById: membersById)
@@ -255,31 +290,54 @@ struct SharedSpacesView: View {
                             .foregroundStyle(availabilityColor(availability))
                     }
                 }
-                HStack(spacing: 8) {
-                    Text(ownerName)
-                    if let file = item.file {
-                        Text(FileSizeFormatter.string(for: Int64(min(file.sizeBytes, UInt64(Int64.max)))))
+                    if let note = item.noteText, !note.isEmpty {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    } else if let rawLink = item.linkURL,
+                              let safeURL = try? SharedSpaceValidator.validateLinkURL(rawLink) {
+                        Button(safeURL.absoluteString) {
+                            NSWorkspace.shared.open(safeURL)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .lineLimit(1)
                     }
+                    HStack(spacing: 8) {
+                        Text(ownerName)
+                        if let file = item.file {
+                            Text(FileSizeFormatter.string(for: Int64(min(file.sizeBytes, UInt64(Int64.max)))))
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
 
-            Spacer()
+                Spacer()
 
-            if item.kind == .folder {
-                Button(L10n.t("Open")) {
-                    currentFolderId = item.itemId
+                if item.kind == .note {
+                    Button(L10n.t("Edit")) {
+                        editingNoteItem = item
+                        noteTitle = item.title
+                        noteBody = item.noteText ?? ""
+                        showNoteSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else if item.kind == .folder {
+                    Button(L10n.t("Open")) {
+                        currentFolderId = item.itemId
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else if availability == .fileMoved || availability == .volumeDisconnected {
+                    Button(L10n.t("Relink")) {
+                        pickRelinkFile(spaceId: doc.space.spaceId, itemId: item.itemId)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            } else if availability == .fileMoved || availability == .volumeDisconnected {
-                Button(L10n.t("Relink")) {
-                    pickRelinkFile(spaceId: doc.space.spaceId, itemId: item.itemId)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
 
             Button(role: .destructive) {
                 try? spacesManager.unpublishItem(spaceId: doc.space.spaceId, itemId: item.itemId)
@@ -322,6 +380,259 @@ struct SharedSpacesView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func boardCanvasSection(
+        doc: SharedSpaceDocument,
+        items: [SpaceItem],
+        membersById: [String: SpaceDeviceMember]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    boardZoom = max(0.35, boardZoom - 0.15)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                Text("\(Int((boardZoom * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 44)
+                Button {
+                    boardZoom = min(2.2, boardZoom + 0.15)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+                Button(L10n.t("Show All")) {
+                    fitBoardViewport(items: items, width: 760, height: 380)
+                }
+                Spacer()
+                Text(L10n.t("Drag cards to arrange"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            GeometryReader { geo in
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(colorScheme == .dark ? Color.black.opacity(0.22) : Color.secondary.opacity(0.06))
+
+                    ForEach(Array(items.enumerated()), id: \.element.itemId) { idx, item in
+                        let basePos = item.boardPosition ?? SharedSpacesManager.defaultBoardPosition(existingCount: idx)
+                        let drag = liveDragOffsets[item.itemId] ?? .zero
+                        let scaledX = (basePos.x * boardZoom) + boardPan.width + drag.width
+                        let scaledY = (basePos.y * boardZoom) + boardPan.height + drag.height
+
+                        boardCardView(
+                            item: item,
+                            doc: doc,
+                            membersById: membersById,
+                            width: max(180, basePos.width * boardZoom),
+                            minHeight: max(110, basePos.height * boardZoom)
+                        )
+                        .offset(x: scaledX, y: scaledY)
+                        .zIndex(Double(basePos.zIndex))
+                        .gesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    liveDragOffsets[item.itemId] = value.translation
+                                }
+                                .onEnded { value in
+                                    liveDragOffsets.removeValue(forKey: item.itemId)
+                                    let nextPos = SpaceBoardPosition(
+                                        x: basePos.x + (value.translation.width / max(0.25, boardZoom)),
+                                        y: basePos.y + (value.translation.height / max(0.25, boardZoom)),
+                                        width: basePos.width,
+                                        height: basePos.height,
+                                        zIndex: basePos.zIndex
+                                    )
+                                    do {
+                                        try spacesManager.moveItemOnBoard(
+                                            spaceId: doc.space.spaceId,
+                                            itemId: item.itemId,
+                                            position: nextPos
+                                        )
+                                    } catch {
+                                        spacesManager.lastError = error.localizedDescription
+                                    }
+                                }
+                        )
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+            }
+            .frame(minHeight: 380, maxHeight: 480)
+        }
+    }
+
+    private func boardCardView(
+        item: SpaceItem,
+        doc: SharedSpaceDocument,
+        membersById: [String: SpaceDeviceMember],
+        width: CGFloat,
+        minHeight: CGFloat
+    ) -> some View {
+        let availability = spacesManager.effectiveAvailability(for: item, in: doc)
+        let ownerName = membersById[item.authorDeviceId]?.displayName ?? item.authorDeviceId
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: iconName(for: item.kind))
+                    .foregroundStyle(.secondary)
+                Text(item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+
+            if let note = item.noteText {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+            } else if let rawURL = item.linkURL,
+                      let safeURL = try? SharedSpaceValidator.validateLinkURL(rawURL) {
+                Button(safeURL.absoluteString) {
+                    NSWorkspace.shared.open(safeURL)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+                .lineLimit(2)
+            } else if let file = item.file {
+                Text(FileSizeFormatter.string(for: Int64(min(file.sizeBytes, UInt64(Int64.max)))))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 6) {
+                Text(ownerName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if item.kind == .file || item.kind == .reference {
+                    Text(availabilityLabel(availability))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(availabilityColor(availability))
+                }
+                if item.kind == .note {
+                    Button(L10n.t("Edit")) {
+                        editingNoteItem = item
+                        noteTitle = item.title
+                        noteBody = item.noteText ?? ""
+                        showNoteSheet = true
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: width, alignment: .topLeading)
+        .frame(minHeight: minHeight, alignment: .topLeading)
+        .background(cardBackground)
+    }
+
+    private func fitBoardViewport(items: [SpaceItem], width: CGFloat, height: CGFloat) {
+        guard let bounds = SharedSpacesManager.computeBoardBounds(items: items) else {
+            boardZoom = 1.0
+            boardPan = .zero
+            return
+        }
+        let padding: CGFloat = 24
+        let contentW = max(120, CGFloat(bounds.maxX - bounds.minX))
+        let contentH = max(120, CGFloat(bounds.maxY - bounds.minY))
+        let fitScale = min((width - padding * 2) / contentW, (height - padding * 2) / contentH)
+        let clampedZoom = max(0.35, min(1.5, fitScale))
+        boardZoom = clampedZoom
+        boardPan = CGSize(
+            width: padding - CGFloat(bounds.minX) * clampedZoom,
+            height: padding - CGFloat(bounds.minY) * clampedZoom
+        )
+    }
+
+    private var createNoteSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(editingNoteItem == nil ? L10n.t("New Space Note") : L10n.t("Edit Space Note"))
+                .font(.headline)
+            Text(L10n.t("Space notes live inside this Shared Space and are separate from Quick Notes."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField(L10n.t("Title"), text: $noteTitle)
+                .textFieldStyle(.roundedBorder)
+                .disabled(editingNoteItem != nil)
+            TextEditor(text: $noteBody)
+                .font(.body)
+                .frame(height: 150)
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.line, lineWidth: 1))
+            HStack {
+                Spacer()
+                Button(L10n.t("Cancel")) { showNoteSheet = false }
+                Button(L10n.t("Save")) {
+                    guard let spaceId = activeDocument?.space.spaceId else { return }
+                    do {
+                        if let existing = editingNoteItem {
+                            try spacesManager.updateNote(spaceId: spaceId, itemId: existing.itemId, noteText: noteBody)
+                        } else {
+                            _ = try spacesManager.createNote(
+                                spaceId: spaceId,
+                                title: noteTitle,
+                                noteText: noteBody,
+                                parentFolderId: currentFolderId
+                            )
+                        }
+                        showNoteSheet = false
+                    } catch {
+                        spacesManager.lastError = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(noteTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private var createLinkSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.t("Add Link to Space"))
+                .font(.headline)
+            TextField(L10n.t("Title (optional)"), text: $linkTitle)
+                .textFieldStyle(.roundedBorder)
+            TextField("https://example.com", text: $linkURLText)
+                .textFieldStyle(.roundedBorder)
+            Text(L10n.t("Only http:// and https:// links are allowed."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button(L10n.t("Cancel")) { showLinkSheet = false }
+                Button(L10n.t("Add")) {
+                    guard let spaceId = activeDocument?.space.spaceId else { return }
+                    do {
+                        _ = try spacesManager.createLink(
+                            spaceId: spaceId,
+                            title: linkTitle,
+                            urlString: linkURLText,
+                            parentFolderId: currentFolderId
+                        )
+                        showLinkSheet = false
+                    } catch {
+                        spacesManager.lastError = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(linkURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)

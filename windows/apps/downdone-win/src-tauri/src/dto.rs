@@ -605,3 +605,14 @@ pub struct SharedSpaceInviteParsedDto {
     pub invite_id: String,
     pub redacted_url: String,
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSpaceThumbnailDto {
+    pub mime_type: String,
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: usize,
+    pub sha256_hex: String,
+}

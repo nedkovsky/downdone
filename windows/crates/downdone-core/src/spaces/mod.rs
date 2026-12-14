@@ -5,6 +5,7 @@ pub mod limits;
 pub mod models;
 pub mod store;
 pub mod sync;
+pub mod thumbnails;
 pub mod transfer;
 
 pub use access::{CreatedSharedSpaceResult, SharedSpaceAccessAction, SharedSpaceAccessController, SharedSpaceAccessError};

@@ -113,6 +113,7 @@ SERVICES_CORE=(
     DownDone/Services/SharedSpaceLinkParser.swift
     DownDone/Services/SharedSpaceAccessController.swift
     DownDone/Services/SharedSpaceSyncEngine.swift
+    DownDone/Services/SharedSpaceThumbnails.swift
     DownDone/Services/SharedSpaceTransferEngine.swift
     DownDone/Services/SharedSpacesManager.swift
     DownDone/Services/LANWire.swift

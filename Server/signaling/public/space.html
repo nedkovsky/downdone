@@ -13,26 +13,49 @@
   <main class="space-shell" id="space-app">
     <header class="space-header">
       <div class="space-brand">
-        <img src="/assets/logo.png" alt="DownDone" class="space-logo" width="28" height="28">
-        <div>
+        <img src="/assets/logo.png" alt="DownDone" class="space-logo" width="32" height="32">
+        <div class="space-title-wrap">
           <h1 id="space-heading">DownDone Shared Space</h1>
           <p id="space-status-line" class="space-status">Checking space link…</p>
         </div>
       </div>
-      <div id="space-role-badge" class="space-badge" hidden>Viewer</div>
+      <div class="space-header-badges">
+        <span id="space-mode-badge" class="space-badge" hidden>Persistent Folder</span>
+        <span id="space-role-badge" class="space-badge" hidden>Viewer</span>
+      </div>
     </header>
 
     <section id="space-join-card" class="space-card" hidden>
       <h2>Join Shared Space</h2>
-      <p class="space-muted">Waiting for organizer approval before revealing catalog items.</p>
+      <p class="space-muted">The organizer approves new participants and keeps the catalog online.</p>
       <label for="guest-name-input" class="space-label">Your device or display name</label>
       <input id="guest-name-input" class="space-input" type="text" maxlength="80" placeholder="Phone or Browser">
       <button id="space-join-btn" class="space-btn" type="button">Request Access</button>
     </section>
 
     <section id="space-catalog-card" class="space-card" hidden>
-      <h2>Catalog</h2>
-      <p id="space-catalog-empty" class="space-muted">Catalog view will appear once admitted.</p>
+      <div class="space-toolbar">
+        <input id="space-search-input" class="space-input space-search-input" type="search" placeholder="Search files, notes, links…">
+        <div class="space-toolbar-actions">
+          <button id="space-view-list-btn" class="space-btn-secondary is-active" type="button">List</button>
+          <button id="space-view-board-btn" class="space-btn-secondary" type="button">Board</button>
+          <button id="space-show-all-btn" class="space-btn-secondary" type="button" hidden>Show All</button>
+        </div>
+      </div>
+
+      <div class="space-selection-bar">
+        <div class="space-toolbar-actions">
+          <button id="space-select-all-btn" class="space-btn-secondary" type="button">Select All</button>
+          <button id="space-clear-sel-btn" class="space-btn-secondary" type="button">Clear</button>
+          <span id="space-selection-summary" class="space-muted">0 selected</span>
+        </div>
+        <button id="space-download-btn" class="space-btn" type="button" disabled>Download Selected</button>
+      </div>
+
+      <div id="space-list-container" class="space-list-container"></div>
+      <div id="space-board-container" class="space-board-canvas" hidden></div>
+      <p id="space-catalog-empty" class="space-muted" hidden>No items match your search or have been published yet.</p>
+      <p id="space-transfer-status" class="space-muted" hidden></p>
     </section>
 
     <section id="space-error-card" class="space-card space-card-error" hidden>

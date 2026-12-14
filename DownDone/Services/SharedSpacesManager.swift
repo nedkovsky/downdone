@@ -13,6 +13,13 @@ enum SharedSpaceSectionTab: String, Equatable, Sendable {
     case spaces
 }
 
+struct SharedSpaceBoardBounds: Equatable, Sendable {
+    let minX: Double
+    let minY: Double
+    let maxX: Double
+    let maxY: Double
+}
+
 @MainActor
 final class SharedSpacesManager: ObservableObject {
     @Published private(set) var spaces: [SharedSpaceDocument] = []
@@ -242,6 +249,227 @@ final class SharedSpacesManager: ObservableObject {
         doc.space.preferredView = view
         try store.saveSpaceDocument(doc)
         reloadFromStore()
+    }
+
+    @discardableResult
+    func createNote(
+        spaceId: String,
+        title: String,
+        noteText: String,
+        parentFolderId: String? = nil,
+        boardPosition: SpaceBoardPosition? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SpaceItem {
+        let store = try ensureStore()
+        let (_, _, sync, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId) else {
+            throw SharedSpaceAccessError.spaceNotFound
+        }
+        let cleanTitle = try SharedSpaceValidator.validateTitle(title)
+        try SharedSpaceValidator.validateNoteText(noteText)
+        let pos = boardPosition ?? Self.defaultBoardPosition(existingCount: doc.items.filter { !$0.deleted }.count)
+        let item = SpaceItem(
+            itemId: "itm-\(UUID().uuidString.lowercased())",
+            spaceId: spaceId,
+            kind: .note,
+            authorDeviceId: identity.deviceId,
+            parentFolderId: parentFolderId,
+            title: cleanTitle,
+            noteText: noteText,
+            linkURL: nil,
+            file: nil,
+            boardPosition: pos,
+            revision: 1,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+            deleted: false
+        )
+        let payloadData = try JSONEncoder().encode(SharedSpaceCreateItemPayload(item: item))
+        let op = try identity.signOperation(
+            SpaceOperation(
+                opId: "op-\(UUID().uuidString.lowercased())",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: identity.deviceId,
+                baseItemRevision: 0,
+                action: .createItem,
+                targetItemId: item.itemId,
+                accessGeneration: doc.space.accessGeneration,
+                createdAtMs: nowMs,
+                payloadJson: String(decoding: payloadData, as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        _ = try sync.applySignedOperation(spaceId: spaceId, operation: op, nowMs: nowMs)
+        reloadFromStore(nowMs: nowMs)
+        return item
+    }
+
+    func updateNote(
+        spaceId: String,
+        itemId: String,
+        noteText: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let store = try ensureStore()
+        let (_, _, sync, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId),
+              let item = doc.items.first(where: { $0.itemId == itemId && !$0.deleted }) else {
+            throw SharedSpaceSyncError.itemNotFound(itemId)
+        }
+        try SharedSpaceValidator.validateNoteText(noteText)
+        let payloadData = try JSONEncoder().encode(SharedSpaceUpdateNotePayload(noteText: noteText))
+        let op = try identity.signOperation(
+            SpaceOperation(
+                opId: "op-\(UUID().uuidString.lowercased())",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: identity.deviceId,
+                baseItemRevision: item.revision,
+                action: .updateNote,
+                targetItemId: itemId,
+                accessGeneration: doc.space.accessGeneration,
+                createdAtMs: nowMs,
+                payloadJson: String(decoding: payloadData, as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        _ = try sync.applySignedOperation(spaceId: spaceId, operation: op, nowMs: nowMs)
+        reloadFromStore(nowMs: nowMs)
+    }
+
+    @discardableResult
+    func createLink(
+        spaceId: String,
+        title: String,
+        urlString: String,
+        parentFolderId: String? = nil,
+        boardPosition: SpaceBoardPosition? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SpaceItem {
+        let store = try ensureStore()
+        let (_, _, sync, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId) else {
+            throw SharedSpaceAccessError.spaceNotFound
+        }
+        let validURL = try SharedSpaceValidator.validateLinkURL(urlString)
+        let effectiveTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (validURL.host ?? validURL.absoluteString)
+            : title
+        let cleanTitle = try SharedSpaceValidator.validateTitle(effectiveTitle)
+        let pos = boardPosition ?? Self.defaultBoardPosition(existingCount: doc.items.filter { !$0.deleted }.count)
+        let item = SpaceItem(
+            itemId: "itm-\(UUID().uuidString.lowercased())",
+            spaceId: spaceId,
+            kind: .link,
+            authorDeviceId: identity.deviceId,
+            parentFolderId: parentFolderId,
+            title: cleanTitle,
+            noteText: nil,
+            linkURL: validURL.absoluteString,
+            file: nil,
+            boardPosition: pos,
+            revision: 1,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+            deleted: false
+        )
+        let payloadData = try JSONEncoder().encode(SharedSpaceCreateItemPayload(item: item))
+        let op = try identity.signOperation(
+            SpaceOperation(
+                opId: "op-\(UUID().uuidString.lowercased())",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: identity.deviceId,
+                baseItemRevision: 0,
+                action: .createItem,
+                targetItemId: item.itemId,
+                accessGeneration: doc.space.accessGeneration,
+                createdAtMs: nowMs,
+                payloadJson: String(decoding: payloadData, as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        _ = try sync.applySignedOperation(spaceId: spaceId, operation: op, nowMs: nowMs)
+        reloadFromStore(nowMs: nowMs)
+        return item
+    }
+
+    func moveItemOnBoard(
+        spaceId: String,
+        itemId: String,
+        position: SpaceBoardPosition,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let store = try ensureStore()
+        let (_, _, sync, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId),
+              let item = doc.items.first(where: { $0.itemId == itemId && !$0.deleted }) else {
+            throw SharedSpaceSyncError.itemNotFound(itemId)
+        }
+        let payload = SharedSpaceMoveItemPayload(parentFolderId: nil, boardPosition: position)
+        let payloadData = try JSONEncoder().encode(payload)
+        let op = try identity.signOperation(
+            SpaceOperation(
+                opId: "op-\(UUID().uuidString.lowercased())",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: identity.deviceId,
+                baseItemRevision: item.revision,
+                action: .moveItem,
+                targetItemId: itemId,
+                accessGeneration: doc.space.accessGeneration,
+                createdAtMs: nowMs,
+                payloadJson: String(decoding: payloadData, as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        _ = try sync.applySignedOperation(spaceId: spaceId, operation: op, nowMs: nowMs)
+        reloadFromStore(nowMs: nowMs)
+    }
+
+    func generateThumbnail(spaceId: String, itemId: String) throws -> SharedSpaceThumbnailResult? {
+        let store = try ensureStore()
+        let bindings = try store.loadLocalBindings(spaceId: spaceId)
+        guard let binding = bindings.first(where: { $0.itemId == itemId }) else {
+            return nil
+        }
+        let url = URL(fileURLWithPath: binding.localPath)
+        return try SharedSpaceThumbnailGenerator.generateStrippedThumbnail(from: url)
+    }
+
+    static func defaultBoardPosition(existingCount: Int) -> SpaceBoardPosition {
+        let cols = 4
+        let col = existingCount % cols
+        let row = existingCount / cols
+        return SpaceBoardPosition(
+            x: Double(40 + col * 260),
+            y: Double(40 + row * 190),
+            width: 240,
+            height: 160,
+            zIndex: existingCount + 1
+        )
+    }
+
+    static func computeBoardBounds(items: [SpaceItem]) -> SharedSpaceBoardBounds? {
+        let positioned = items.filter { !$0.deleted }
+        guard !positioned.isEmpty else { return nil }
+        var minX = Double.greatestFiniteMagnitude
+        var minY = Double.greatestFiniteMagnitude
+        var maxX = -Double.greatestFiniteMagnitude
+        var maxY = -Double.greatestFiniteMagnitude
+        for (idx, item) in positioned.enumerated() {
+            let pos = item.boardPosition ?? defaultBoardPosition(existingCount: idx)
+            minX = min(minX, pos.x)
+            minY = min(minY, pos.y)
+            maxX = max(maxX, pos.x + pos.width)
+            maxY = max(maxY, pos.y + pos.height)
+        }
+        return SharedSpaceBoardBounds(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
     }
 
     func effectiveAvailability(for item: SpaceItem, in doc: SharedSpaceDocument) -> SpaceFileAvailability {

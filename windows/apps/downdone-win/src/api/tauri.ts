@@ -50,6 +50,7 @@ import type {
   SharedSpaceRelinkDto,
   SharedSpaceSortOrder,
   SharedSpaceSummaryDto,
+  SharedSpaceThumbnailDto,
   TorrentAssociationStatusDto,
   TorrentInspectionDto,
   YtdlpUpdateInfoDto,
@@ -353,4 +354,58 @@ export const api = {
     invoke<SharedSpaceDetailDto>('spaces_set_view_mode', { spaceId, view }),
   spacesParseInviteLink: (rawUrl: string) =>
     invoke<SharedSpaceInviteParsedDto>('spaces_parse_invite_link', { rawUrl }),
+  spacesCreateNote: (
+    spaceId: string,
+    title: string,
+    noteText: string,
+    parentFolderId: string | null = null,
+    boardX: number | null = null,
+    boardY: number | null = null,
+  ) =>
+    invoke<SharedSpaceDetailDto>('spaces_create_note', {
+      spaceId,
+      title,
+      noteText,
+      parentFolderId,
+      boardX,
+      boardY,
+    }),
+  spacesUpdateNote: (spaceId: string, itemId: string, noteText: string) =>
+    invoke<SharedSpaceDetailDto>('spaces_update_note', { spaceId, itemId, noteText }),
+  spacesCreateLink: (
+    spaceId: string,
+    title: string,
+    url: string,
+    parentFolderId: string | null = null,
+    boardX: number | null = null,
+    boardY: number | null = null,
+  ) =>
+    invoke<SharedSpaceDetailDto>('spaces_create_link', {
+      spaceId,
+      title,
+      url,
+      parentFolderId,
+      boardX,
+      boardY,
+    }),
+  spacesMoveBoardItem: (
+    spaceId: string,
+    itemId: string,
+    x: number,
+    y: number,
+    width: number | null = null,
+    height: number | null = null,
+    zIndex: number | null = null,
+  ) =>
+    invoke<SharedSpaceDetailDto>('spaces_move_board_item', {
+      spaceId,
+      itemId,
+      x,
+      y,
+      width,
+      height,
+      zIndex,
+    }),
+  spacesGetItemThumbnail: (spaceId: string, itemId: string) =>
+    invoke<SharedSpaceThumbnailDto | null>('spaces_get_item_thumbnail', { spaceId, itemId }),
 };

@@ -1252,3 +1252,50 @@ pub fn sort_and_filter_items(
 
     filtered
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpaceBoardBounds {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+pub fn default_board_position(existing_count: usize) -> SpaceBoardPosition {
+    let col = existing_count % 4;
+    let row = existing_count / 4;
+    SpaceBoardPosition {
+        x: (40 + col * 260) as f64,
+        y: (40 + row * 190) as f64,
+        width: 240.0,
+        height: 160.0,
+        z_index: (existing_count + 1) as i64,
+    }
+}
+
+pub fn compute_board_bounds(items: &[SpaceItem]) -> Option<SpaceBoardBounds> {
+    let active: Vec<&SpaceItem> = items.iter().filter(|i| !i.deleted).collect();
+    if active.is_empty() {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (idx, item) in active.iter().enumerate() {
+        let pos = item
+            .board_position
+            .clone()
+            .unwrap_or_else(|| default_board_position(idx));
+        min_x = min_x.min(pos.x);
+        min_y = min_y.min(pos.y);
+        max_x = max_x.max(pos.x + pos.width);
+        max_y = max_y.max(pos.y + pos.height);
+    }
+    Some(SpaceBoardBounds {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+    })
+}

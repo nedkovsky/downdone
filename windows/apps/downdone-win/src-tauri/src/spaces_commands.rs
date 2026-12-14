@@ -1,18 +1,26 @@
 use crate::dto::{
     CommandError, SharedSpaceDetailDto, SharedSpaceInviteParsedDto, SharedSpaceItemDto,
-    SharedSpaceMemberDto, SharedSpaceRelinkDto, SharedSpaceSummaryDto,
+    SharedSpaceMemberDto, SharedSpaceRelinkDto, SharedSpaceSummaryDto, SharedSpaceThumbnailDto,
 };
 use crate::state::AppState;
+use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use chrono::Utc;
 use downdone_core::spaces::{
     access::SharedSpaceAccessController,
     invite::SharedSpaceInviteLink,
+    limits::SPACE_LIMITS,
     models::{
-        MembershipStatus, SpaceFileAvailability, SpaceItemKind, SpaceMode, SpaceOperation,
-        SpaceOperationAction, SpaceRole, SpaceState, SpaceViewMode,
+        validate_link_url, validate_note_text, validate_title, MembershipStatus,
+        SpaceBoardPosition, SpaceFileAvailability, SpaceItem, SpaceItemKind, SpaceMode,
+        SpaceOperation, SpaceOperationAction, SpaceRole, SpaceState, SpaceViewMode,
     },
     store::SharedSpaceDocument,
-    sync::{sort_and_filter_items, SharedSpaceSortOrder, SharedSpaceSyncEngine},
+    sync::{
+        default_board_position, sort_and_filter_items, SharedSpaceCreateItemPayload,
+        SharedSpaceMoveItemPayload, SharedSpaceSortOrder, SharedSpaceSyncEngine,
+        SharedSpaceUpdateNotePayload,
+    },
+    thumbnails::generate_stripped_thumbnail_from_path,
     transfer::{SharedSpaceBindingHealth, SharedSpaceRelinkResult, SharedSpaceTransferEngine},
 };
 use std::collections::HashMap;
@@ -483,4 +491,271 @@ pub fn spaces_parse_invite_link(raw_url: String) -> Result<SharedSpaceInvitePars
         invite_id: parsed.invite_id.clone(),
         redacted_url: parsed.redacted_url().to_string(),
     })
+}
+
+#[tauri::command]
+pub fn spaces_create_note(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    title: String,
+    note_text: String,
+    parent_folder_id: Option<String>,
+    board_x: Option<f64>,
+    board_y: Option<f64>,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let clean_title = validate_title(&title, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    validate_note_text(&note_text, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    let doc = state
+        .shared_spaces_store
+        .load_space_document(&space_id)
+        .map_err(|e| err("spaces", e))?
+        .ok_or_else(|| err("spaces", "Space not found"))?;
+    let mut pos = default_board_position(doc.items.iter().filter(|i| !i.deleted).count());
+    if let (Some(x), Some(y)) = (board_x, board_y) {
+        pos.x = x;
+        pos.y = y;
+    }
+    let item = SpaceItem {
+        item_id: format!("itm-{}", Uuid::new_v4()),
+        space_id: space_id.clone(),
+        kind: SpaceItemKind::Note,
+        author_device_id: state.shared_spaces_identity.device_id.clone(),
+        parent_folder_id: parent_folder_id.clone(),
+        title: clean_title,
+        note_text: Some(note_text),
+        link_url: None,
+        file: None,
+        board_position: Some(pos),
+        revision: 1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        deleted: false,
+    };
+    let payload_json = serde_json::to_string(&SharedSpaceCreateItemPayload { item: item.clone() })
+        .map_err(|e| err("spaces", e))?;
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
+    let op = state
+        .shared_spaces_identity
+        .sign_operation(SpaceOperation {
+            op_id: format!("op-{}", Uuid::new_v4()),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            base_item_revision: 0,
+            action: SpaceOperationAction::CreateItem,
+            target_item_id: Some(item.item_id),
+            access_generation: doc.space.access_generation,
+            created_at_ms: now_ms,
+            payload_json,
+            signature_b64: String::new(),
+        })
+        .map_err(|e| err("spaces", e))?;
+    sync.apply_signed_operation(&space_id, &op, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    spaces_get_detail(state, space_id, parent_folder_id, None, None, None)
+}
+
+#[tauri::command]
+pub fn spaces_update_note(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    item_id: String,
+    note_text: String,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    validate_note_text(&note_text, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    let doc = state
+        .shared_spaces_store
+        .load_space_document(&space_id)
+        .map_err(|e| err("spaces", e))?
+        .ok_or_else(|| err("spaces", "Space not found"))?;
+    let item = doc
+        .items
+        .iter()
+        .find(|i| i.item_id == item_id && !i.deleted)
+        .ok_or_else(|| err("spaces", "Item not found"))?;
+    let payload_json = serde_json::to_string(&SharedSpaceUpdateNotePayload { note_text })
+        .map_err(|e| err("spaces", e))?;
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
+    let op = state
+        .shared_spaces_identity
+        .sign_operation(SpaceOperation {
+            op_id: format!("op-{}", Uuid::new_v4()),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            base_item_revision: item.revision,
+            action: SpaceOperationAction::UpdateNote,
+            target_item_id: Some(item_id),
+            access_generation: doc.space.access_generation,
+            created_at_ms: now_ms,
+            payload_json,
+            signature_b64: String::new(),
+        })
+        .map_err(|e| err("spaces", e))?;
+    sync.apply_signed_operation(&space_id, &op, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+#[tauri::command]
+pub fn spaces_create_link(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    title: String,
+    url: String,
+    parent_folder_id: Option<String>,
+    board_x: Option<f64>,
+    board_y: Option<f64>,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let valid_url = validate_link_url(&url, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    let effective_title = if title.trim().is_empty() {
+        valid_url.host_str().unwrap_or(valid_url.as_str()).to_string()
+    } else {
+        title
+    };
+    let clean_title = validate_title(&effective_title, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    let doc = state
+        .shared_spaces_store
+        .load_space_document(&space_id)
+        .map_err(|e| err("spaces", e))?
+        .ok_or_else(|| err("spaces", "Space not found"))?;
+    let mut pos = default_board_position(doc.items.iter().filter(|i| !i.deleted).count());
+    if let (Some(x), Some(y)) = (board_x, board_y) {
+        pos.x = x;
+        pos.y = y;
+    }
+    let item = SpaceItem {
+        item_id: format!("itm-{}", Uuid::new_v4()),
+        space_id: space_id.clone(),
+        kind: SpaceItemKind::Link,
+        author_device_id: state.shared_spaces_identity.device_id.clone(),
+        parent_folder_id: parent_folder_id.clone(),
+        title: clean_title,
+        note_text: None,
+        link_url: Some(valid_url.to_string()),
+        file: None,
+        board_position: Some(pos),
+        revision: 1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        deleted: false,
+    };
+    let payload_json = serde_json::to_string(&SharedSpaceCreateItemPayload { item: item.clone() })
+        .map_err(|e| err("spaces", e))?;
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
+    let op = state
+        .shared_spaces_identity
+        .sign_operation(SpaceOperation {
+            op_id: format!("op-{}", Uuid::new_v4()),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            base_item_revision: 0,
+            action: SpaceOperationAction::CreateItem,
+            target_item_id: Some(item.item_id),
+            access_generation: doc.space.access_generation,
+            created_at_ms: now_ms,
+            payload_json,
+            signature_b64: String::new(),
+        })
+        .map_err(|e| err("spaces", e))?;
+    sync.apply_signed_operation(&space_id, &op, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    spaces_get_detail(state, space_id, parent_folder_id, None, None, None)
+}
+
+#[tauri::command]
+pub fn spaces_move_board_item(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    item_id: String,
+    x: f64,
+    y: f64,
+    width: Option<f64>,
+    height: Option<f64>,
+    z_index: Option<i64>,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let doc = state
+        .shared_spaces_store
+        .load_space_document(&space_id)
+        .map_err(|e| err("spaces", e))?
+        .ok_or_else(|| err("spaces", "Space not found"))?;
+    let item = doc
+        .items
+        .iter()
+        .find(|i| i.item_id == item_id && !i.deleted)
+        .ok_or_else(|| err("spaces", "Item not found"))?;
+    let prev = item
+        .board_position
+        .clone()
+        .unwrap_or_else(|| default_board_position(0));
+    let next_pos = SpaceBoardPosition {
+        x,
+        y,
+        width: width.unwrap_or(prev.width).max(120.0),
+        height: height.unwrap_or(prev.height).max(90.0),
+        z_index: z_index.unwrap_or(prev.z_index).max(1),
+    };
+    let payload_json = serde_json::to_string(&SharedSpaceMoveItemPayload {
+        parent_folder_id: None,
+        board_position: Some(next_pos),
+    })
+    .map_err(|e| err("spaces", e))?;
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
+    let op = state
+        .shared_spaces_identity
+        .sign_operation(SpaceOperation {
+            op_id: format!("op-{}", Uuid::new_v4()),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            base_item_revision: item.revision,
+            action: SpaceOperationAction::MoveItem,
+            target_item_id: Some(item_id),
+            access_generation: doc.space.access_generation,
+            created_at_ms: now_ms,
+            payload_json,
+            signature_b64: String::new(),
+        })
+        .map_err(|e| err("spaces", e))?;
+    sync.apply_signed_operation(&space_id, &op, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+#[tauri::command]
+pub fn spaces_get_item_thumbnail(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    item_id: String,
+) -> Result<Option<SharedSpaceThumbnailDto>, CommandError> {
+    let bindings = state
+        .shared_spaces_store
+        .load_local_bindings(&space_id)
+        .map_err(|e| err("spaces", e))?;
+    let Some(binding) = bindings.into_iter().find(|b| b.item_id == item_id) else {
+        return Ok(None);
+    };
+    let thumb = generate_stripped_thumbnail_from_path(
+        Path::new(&binding.local_path),
+        SPACE_LIMITS.max_thumbnail_side_px,
+        SPACE_LIMITS.max_thumbnail_bytes,
+    )
+    .map_err(|e| err("spaces", e))?;
+    Ok(Some(SharedSpaceThumbnailDto {
+        mime_type: "image/jpeg".into(),
+        data_url: format!("data:image/jpeg;base64,{}", B64_STD.encode(&thumb.jpeg_bytes)),
+        width: thumb.width,
+        height: thumb.height,
+        byte_len: thumb.jpeg_bytes.len(),
+        sha256_hex: thumb.sha256_hex,
+    }))
 }

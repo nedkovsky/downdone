@@ -15,10 +15,12 @@ use downdone_core::spaces::models::{
     SpaceSnapshotPage, SpaceState, SpaceTransferGrant,
 };
 use downdone_core::spaces::sync::{
-    sort_and_filter_items, SharedSpaceClientReplica, SharedSpaceCreateItemPayload,
-    SharedSpaceDeltaResponse, SharedSpaceMoveItemPayload, SharedSpaceOpOutcome,
-    SharedSpaceSortOrder, SharedSpaceSyncEngine, SharedSpaceUpdateNotePayload,
+    compute_board_bounds, sort_and_filter_items, SharedSpaceClientReplica,
+    SharedSpaceCreateItemPayload, SharedSpaceDeltaResponse, SharedSpaceMoveItemPayload,
+    SharedSpaceOpOutcome, SharedSpaceSortOrder, SharedSpaceSyncEngine,
+    SharedSpaceUpdateNotePayload,
 };
+use downdone_core::spaces::thumbnails::generate_stripped_thumbnail_from_path;
 use downdone_core::spaces::transfer::{
     sha256_hex_of_file, SharedSpaceBindingHealth, SharedSpaceRelinkResult,
     SharedSpaceResumeCheckpoint, SharedSpaceTransferEngine, SharedSpaceTransferError,
@@ -1377,4 +1379,110 @@ fn ui_sorting_fixture_matches_rust_and_hides_private_paths() {
     let unique_authors: std::collections::HashSet<_> =
         boris_hits.iter().map(|i| i.author_device_id.clone()).collect();
     assert_eq!(unique_authors.len(), 2);
+}
+
+#[derive(Debug, Deserialize)]
+struct BoardCardCase {
+    item_id: String,
+    kind: SpaceItemKind,
+    title: String,
+    note_text: Option<String>,
+    link_url: Option<String>,
+    author_device_id: String,
+    board_x: f64,
+    board_y: f64,
+    board_width: f64,
+    board_height: f64,
+    board_z_index: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BoardCasesBundle {
+    space_id: String,
+    board_cards: Vec<BoardCardCase>,
+    expected_bounds: downdone_core::spaces::sync::SpaceBoardBounds,
+    safe_links: Vec<String>,
+    unsafe_links: Vec<String>,
+    oversized_note_chars: usize,
+}
+
+#[test]
+fn board_bounds_safe_links_and_stripped_thumbnails_match_stage7_6() {
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/stage7/board-and-web-cases.json");
+    let bundle: BoardCasesBundle = serde_json::from_str(
+        &fs::read_to_string(fixture_path).expect("read board-and-web-cases.json"),
+    )
+    .expect("decode board-and-web-cases.json");
+
+    let items: Vec<SpaceItem> = bundle
+        .board_cards
+        .iter()
+        .map(|c| SpaceItem {
+            item_id: c.item_id.clone(),
+            space_id: bundle.space_id.clone(),
+            kind: c.kind,
+            author_device_id: c.author_device_id.clone(),
+            parent_folder_id: None,
+            title: c.title.clone(),
+            note_text: c.note_text.clone(),
+            link_url: c.link_url.clone(),
+            file: None,
+            board_position: Some(SpaceBoardPosition {
+                x: c.board_x,
+                y: c.board_y,
+                width: c.board_width,
+                height: c.board_height,
+                z_index: c.board_z_index,
+            }),
+            revision: 1,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            deleted: false,
+        })
+        .collect();
+
+    let bounds = compute_board_bounds(&items).expect("board bounds");
+    assert_eq!(bounds, bundle.expected_bounds);
+
+    for safe in &bundle.safe_links {
+        assert!(validate_link_url(safe, &SPACE_LIMITS).is_ok(), "safe link {safe}");
+    }
+    for bad in &bundle.unsafe_links {
+        assert!(validate_link_url(bad, &SPACE_LIMITS).is_err(), "unsafe link {bad}");
+    }
+    let oversized_note = "я".repeat(bundle.oversized_note_chars);
+    assert!(validate_note_text(&oversized_note, &SPACE_LIMITS).is_err());
+
+    // Build a 900x600 JPEG and inject a synthetic APP1 Exif/GPS segment to verify stripping
+    let dir = TempDir::new().expect("temp dir");
+    let src_path = dir.path().join("with-exif-gps.jpg");
+    let img = image::RgbImage::from_fn(900, 600, |x, y| {
+        image::Rgb([(x % 251) as u8, (y % 251) as u8, ((x + y) % 251) as u8])
+    });
+    let mut raw_jpeg = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw_jpeg, 90);
+    enc.encode(&img, 900, 600, image::ExtendedColorType::Rgb8)
+        .expect("encode src jpeg");
+    let app1_payload = b"Exif\0\0FakeCameraMakerGPS55N37E";
+    let seg_len = (app1_payload.len() + 2) as u16;
+    let mut tainted = Vec::with_capacity(raw_jpeg.len() + app1_payload.len() + 4);
+    tainted.extend_from_slice(&raw_jpeg[..2]);
+    tainted.extend_from_slice(&[0xFF, 0xE1]);
+    tainted.extend_from_slice(&seg_len.to_be_bytes());
+    tainted.extend_from_slice(app1_payload);
+    tainted.extend_from_slice(&raw_jpeg[2..]);
+    fs::write(&src_path, tainted).expect("write tainted jpeg");
+
+    let thumb = generate_stripped_thumbnail_from_path(
+        &src_path,
+        SPACE_LIMITS.max_thumbnail_side_px,
+        SPACE_LIMITS.max_thumbnail_bytes,
+    )
+    .expect("generate stripped thumbnail");
+    assert!(thumb.width.max(thumb.height) <= SPACE_LIMITS.max_thumbnail_side_px);
+    assert!(thumb.jpeg_bytes.len() <= SPACE_LIMITS.max_thumbnail_bytes);
+    assert!(!thumb.jpeg_bytes.windows(4).any(|w| w == b"Exif"));
+    assert!(!thumb.jpeg_bytes.windows(3).any(|w| w == b"GPS"));
+    assert!(image::load_from_memory(&thumb.jpeg_bytes).is_ok());
 }

@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { availabilityBadgeMeta, sortAndFilterSpaceItems } from '../src/utils/sharedSpaces.ts';
+import {
+  availabilityBadgeMeta,
+  computeBoardBounds,
+  computeShowAllViewport,
+  isSafeSpaceLinkUrl,
+  sortAndFilterSpaceItems,
+} from '../src/utils/sharedSpaces.ts';
 import type { SharedSpaceAvailability, SharedSpaceItemDto } from '../src/types/ipc.ts';
 
 interface FixtureFile {
@@ -96,4 +102,73 @@ test('sharedSpaces availability metadata distinguishes all 8 states with relink 
     assert.equal(meta.canDownload, st === 'available');
   }
   assert.equal(labels.size, 8);
+});
+
+test('sharedSpaces board bounds, Show All fit, and safe http/https link policy match Stage 7.6 fixture', () => {
+  const boardFixturePath = path.resolve(
+    here,
+    '../../../../fixtures/stage7/board-and-web-cases.json',
+  );
+  const boardCases = JSON.parse(fs.readFileSync(boardFixturePath, 'utf8')) as {
+    space_id: string;
+    board_cards: Array<{
+      item_id: string;
+      kind: 'file' | 'folder' | 'note' | 'link';
+      title: string;
+      note_text: string | null;
+      link_url: string | null;
+      author_device_id: string;
+      board_x: number;
+      board_y: number;
+      board_width: number;
+      board_height: number;
+      board_z_index: number;
+    }>;
+    expected_bounds: { min_x: number; min_y: number; max_x: number; max_y: number };
+    safe_links: string[];
+    unsafe_links: string[];
+  };
+
+  const mapped: SharedSpaceItemDto[] = boardCases.board_cards.map((c) => ({
+    itemId: c.item_id,
+    spaceId: boardCases.space_id,
+    kind: c.kind,
+    authorDeviceId: c.author_device_id,
+    ownerDisplayName: c.author_device_id,
+    parentFolderId: null,
+    title: c.title,
+    noteText: c.note_text,
+    linkUrl: c.link_url,
+    fileDisplayName: null,
+    fileRelativePath: null,
+    sizeBytes: null,
+    mimeType: null,
+    contentVersion: null,
+    availability: 'available',
+    boardX: c.board_x,
+    boardY: c.board_y,
+    boardWidth: c.board_width,
+    boardHeight: c.board_height,
+    boardZIndex: c.board_z_index,
+    revision: 1,
+    updatedAtMs: 1_700_000_000_000,
+  }));
+
+  const bounds = computeBoardBounds(mapped);
+  assert.deepEqual(bounds, {
+    minX: boardCases.expected_bounds.min_x,
+    minY: boardCases.expected_bounds.min_y,
+    maxX: boardCases.expected_bounds.max_x,
+    maxY: boardCases.expected_bounds.max_y,
+  });
+
+  const fit = computeShowAllViewport(mapped, 800, 480);
+  assert.ok(fit.zoom >= 0.35 && fit.zoom <= 1.5);
+
+  for (const okUrl of boardCases.safe_links) {
+    assert.equal(isSafeSpaceLinkUrl(okUrl), true, `expected safe link ${okUrl}`);
+  }
+  for (const badUrl of boardCases.unsafe_links) {
+    assert.equal(isSafeSpaceLinkUrl(badUrl), false, `expected unsafe link rejected ${badUrl}`);
+  }
 });

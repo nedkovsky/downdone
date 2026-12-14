@@ -875,3 +875,12 @@ export interface SharedSpaceInviteParsedDto {
   inviteId: string;
   redactedUrl: string;
 }
+
+export interface SharedSpaceThumbnailDto {
+  mimeType: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+  byteLen: number;
+  sha256Hex: string;
+}

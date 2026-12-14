@@ -1,5 +1,8 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 @main
 struct VerifyStage7Spaces {
@@ -1296,6 +1299,172 @@ struct VerifyStage7Spaces {
                 } else {
                     check(false, "expected published item after restart")
                 }
+
+                // 14. Stage 7.6 Board Mode, Notes, Safe Links, Stripped Thumbnails & Quick Notes Isolation
+                let boardFixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                    .appendingPathComponent("fixtures/stage7/board-and-web-cases.json")
+                struct BoardCasesBundle: Decodable {
+                    struct BoardCard: Decodable {
+                        let itemId: String
+                        let kind: SpaceItemKind
+                        let title: String
+                        let noteText: String?
+                        let linkUrl: String?
+                        let authorDeviceId: String
+                        let boardX: Double
+                        let boardY: Double
+                        let boardWidth: Double
+                        let boardHeight: Double
+                        let boardZIndex: Int
+                        enum CodingKeys: String, CodingKey {
+                            case itemId = "item_id", kind, title
+                            case noteText = "note_text", linkUrl = "link_url"
+                            case authorDeviceId = "author_device_id"
+                            case boardX = "board_x", boardY = "board_y"
+                            case boardWidth = "board_width", boardHeight = "board_height"
+                            case boardZIndex = "board_z_index"
+                        }
+                    }
+                    struct Bounds: Decodable {
+                        let minX: Double
+                        let minY: Double
+                        let maxX: Double
+                        let maxY: Double
+                        enum CodingKeys: String, CodingKey {
+                            case minX = "min_x", minY = "min_y", maxX = "max_x", maxY = "max_y"
+                        }
+                    }
+                    let spaceId: String
+                    let boardCards: [BoardCard]
+                    let expectedBounds: Bounds
+                    let safeLinks: [String]
+                    let unsafeLinks: [String]
+                    let oversizedNoteChars: Int
+                    enum CodingKeys: String, CodingKey {
+                        case spaceId = "space_id", boardCards = "board_cards", expectedBounds = "expected_bounds"
+                        case safeLinks = "safe_links", unsafeLinks = "unsafe_links"
+                        case oversizedNoteChars = "oversized_note_chars"
+                    }
+                }
+                let boardCases = try JSONDecoder().decode(
+                    BoardCasesBundle.self,
+                    from: try Data(contentsOf: boardFixtureURL)
+                )
+                let boardItems: [SpaceItem] = boardCases.boardCards.map { c in
+                    SpaceItem(
+                        itemId: c.itemId,
+                        spaceId: boardCases.spaceId,
+                        kind: c.kind,
+                        authorDeviceId: c.authorDeviceId,
+                        parentFolderId: nil,
+                        title: c.title,
+                        noteText: c.noteText,
+                        linkURL: c.linkUrl,
+                        file: nil,
+                        boardPosition: SpaceBoardPosition(
+                            x: c.boardX,
+                            y: c.boardY,
+                            width: c.boardWidth,
+                            height: c.boardHeight,
+                            zIndex: c.boardZIndex
+                        ),
+                        revision: 1,
+                        createdAtMs: baseNow,
+                        updatedAtMs: baseNow,
+                        deleted: false
+                    )
+                }
+                let bounds = SharedSpacesManager.computeBoardBounds(items: boardItems)
+                check(
+                    bounds?.minX == boardCases.expectedBounds.minX
+                        && bounds?.minY == boardCases.expectedBounds.minY
+                        && bounds?.maxX == boardCases.expectedBounds.maxX
+                        && bounds?.maxY == boardCases.expectedBounds.maxY,
+                    "board Show All bounding box matches cross-platform fixture"
+                )
+
+                // Note + Link creation & unsafe rejection & Quick Notes separation
+                let noteItem = try mgr.createNote(
+                    spaceId: fid,
+                    title: "Реквизиты сцены 🗒️",
+                    noteText: "<script>alert(1)</script> Освещение готово",
+                    nowMs: baseNow + 40
+                )
+                try mgr.updateNote(
+                    spaceId: fid,
+                    itemId: noteItem.itemId,
+                    noteText: "Обновлённый текст заметки",
+                    nowMs: baseNow + 45
+                )
+                try mgr.moveItemOnBoard(
+                    spaceId: fid,
+                    itemId: noteItem.itemId,
+                    position: SpaceBoardPosition(x: 420, y: 215, width: 260, height: 180, zIndex: 5),
+                    nowMs: baseNow + 50
+                )
+                let movedReload = SharedSpacesManager(storeDirectoryURL: mgrDir, keyStore: mgrKeyStore)
+                movedReload.reloadFromStore(nowMs: baseNow + 55)
+                let persistedNote = movedReload.spaces.first { $0.space.spaceId == fid }?.items.first { $0.itemId == noteItem.itemId }
+                check(
+                    persistedNote?.boardPosition?.x == 420 && persistedNote?.boardPosition?.y == 215
+                        && persistedNote?.noteText == "Обновлённый текст заметки",
+                    "board note move and edit persist across store reload"
+                )
+                let quickNotesDir = accessDir.appendingPathComponent("quick-notes-check.json")
+                let quickNotesStore = LANNotesStore(fileURL: quickNotesDir)
+                check(
+                    quickNotesStore.load().notes.isEmpty,
+                    "Shared Space notes remain completely isolated from LAN Quick Notes store"
+                )
+
+                var unsafeRejected = 0
+                for badURL in boardCases.unsafeLinks {
+                    if (try? mgr.createLink(spaceId: fid, title: "bad", urlString: badURL, nowMs: baseNow + 60)) == nil {
+                        unsafeRejected += 1
+                    }
+                }
+                check(unsafeRejected == boardCases.unsafeLinks.count, "all unsafe link schemes rejected on createLink")
+                let goodLink = try mgr.createLink(spaceId: fid, title: "Docs", urlString: boardCases.safeLinks[0], nowMs: baseNow + 65)
+                check(goodLink.linkURL == boardCases.safeLinks[0], "safe https link accepted and saved")
+
+                let oversizedNote = String(repeating: "я", count: boardCases.oversizedNoteChars)
+                let oversizedRejected = (try? mgr.createNote(spaceId: fid, title: "TooBig", noteText: oversizedNote, nowMs: baseNow + 70)) == nil
+                check(oversizedRejected, "oversized space note (>32 KiB UTF-8) rejected cleanly")
+
+                // Stripped JPEG thumbnail test with EXIF + GPS metadata removal verification
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                let ctx = CGContext(
+                    data: nil,
+                    width: 960,
+                    height: 640,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 960 * 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.setFillColor(red: 0.2, green: 0.55, blue: 0.85, alpha: 1.0)
+                ctx.fill(CGRect(x: 0, y: 0, width: 960, height: 640))
+                let rawCG = ctx.makeImage()!
+                let exifImageURL = accessDir.appendingPathComponent("gps-sample.jpg")
+                let dest = CGImageDestinationCreateWithURL(exifImageURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+                let metaProps: [CFString: Any] = [
+                    kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: "CanonCameraSecret"],
+                    kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 55.7558, kCGImagePropertyGPSLongitude: 37.6173],
+                ]
+                CGImageDestinationAddImage(dest, rawCG, metaProps as CFDictionary)
+                CGImageDestinationFinalize(dest)
+
+                let strippedThumb = try SharedSpaceThumbnailGenerator.generateStrippedThumbnail(from: exifImageURL)
+                let thumbSource = CGImageSourceCreateWithData(strippedThumb.jpegData as CFData, nil)!
+                let outProps = (CGImageSourceCopyPropertiesAtIndex(thumbSource, 0, nil) as? [CFString: Any]) ?? [:]
+                check(
+                    max(strippedThumb.width, strippedThumb.height) <= 320
+                        && strippedThumb.jpegData.count <= SharedSpaceLimits.current.maxThumbnailBytes
+                        && outProps[kCGImagePropertyExifDictionary] == nil
+                        && outProps[kCGImagePropertyGPSDictionary] == nil
+                        && strippedThumb.jpegData.range(of: Data("CanonCameraSecret".utf8)) == nil,
+                    "stripped thumbnail fits <=320px / <=128 KiB and contains zero EXIF or GPS metadata"
+                )
             } catch {
                 check(false, "SharedSpacesManager lifecycle test threw unexpected error: \(error)")
             }

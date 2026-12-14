@@ -7,7 +7,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSignalingServer } from '../src/server.mjs';
 import { sha256Buffer } from '../src/session-store.mjs';
-import { parseSpaceInviteLocation } from '../public/assets/space-app.js';
+import {
+  computeGuestBoardBounds,
+  computeGuestSelectionSummary,
+  filterGuestCatalogItems,
+  isSafeWebLinkUrl,
+  isStunOnlyIceConfig,
+  parseSpaceInviteLocation,
+  renderSafeNoteText,
+} from '../public/assets/space-app.js';
 
 class SpaceWsClient {
   constructor(socket, initialBuf) {
@@ -435,7 +443,41 @@ async function main() {
     assert.equal(joinedLogs.includes(fakePubOrg), false);
     assert.equal(joinedLogs.includes('a=synthetic'), false);
     console.log('PASS  7. Captured server logs contain zero host tokens, secrets, public keys, or SDP');
-    console.log('\nStage 7.2 Signaling Verification Summary: 7 passed, 0 failed');
+
+    // 8. Stage 7.6 interactive web guest client CSP, STUN-only, safe links, notes, and board geometry
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const spaceAppJsRaw = fs.readFileSync(path.resolve(here, '../public/assets/space-app.js'), 'utf8');
+    const spaceCssRaw = fs.readFileSync(path.resolve(here, '../public/assets/space.css'), 'utf8');
+    assert.equal(/\binnerHTML\b|\binsertAdjacentHTML\b|document\.write\b/i.test(spaceAppJsRaw), false);
+    assert.equal(/\bturn:|\bturns:/i.test(spaceAppJsRaw), false);
+    assert.match(spaceCssRaw, /@media\s*\(max-width:\s*900px\)/);
+    assert.match(spaceCssRaw, /@media\s*\(max-width:\s*600px\)/);
+
+    const boardCasesPath = path.resolve(here, '../../../fixtures/stage7/board-and-web-cases.json');
+    const boardCases = JSON.parse(fs.readFileSync(boardCasesPath, 'utf8'));
+    assert.deepEqual(computeGuestBoardBounds(boardCases.board_cards), boardCases.expected_bounds);
+    for (const okUrl of boardCases.safe_links) {
+      assert.equal(isSafeWebLinkUrl(okUrl), true);
+    }
+    for (const badUrl of boardCases.unsafe_links) {
+      assert.equal(isSafeWebLinkUrl(badUrl), false);
+    }
+    assert.equal(isStunOnlyIceConfig({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }), true);
+    assert.equal(isStunOnlyIceConfig({ iceServers: [{ urls: 'turn:relay.example.com:3478' }] }), false);
+    assert.equal(isStunOnlyIceConfig({ iceServers: [{ urls: 'stun:stun.l.google.com:19302', credential: 'x' }] }), false);
+
+    const fileCards = boardCases.board_cards.filter((c) => c.kind === 'file' && c.availability === 'available');
+    assert.ok(fileCards.length >= 2);
+    const singleSel = computeGuestSelectionSummary(boardCases.board_cards, [fileCards[0].item_id]);
+    assert.equal(singleSel.downloadMode, 'direct');
+    const multiSel = computeGuestSelectionSummary(boardCases.board_cards, [fileCards[0].item_id, fileCards[1].item_id]);
+    assert.equal(multiSel.downloadMode, 'zip');
+
+    const xssHits = filterGuestCatalogItems(boardCases.board_cards, '<script>alert(1)</script>');
+    assert.ok(xssHits.length >= 1);
+    assert.equal(renderSafeNoteText('<script>alert(1)</script>\0ok'), '<script>alert(1)</script>ok');
+    console.log('PASS  8. Stage 7.6 web guest client CSP, STUN-only, safe links, notes, and board geometry verified');
+    console.log('\nStage 7.2 + 7.6 Signaling Verification Summary: 8 passed, 0 failed');
   } finally {
     await srv.stop();
   }

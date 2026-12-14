@@ -132,3 +132,94 @@ function compareLower(a: string, b: string): number {
 
 export const ORGANIZER_DEPENDENCY_NOTICE =
   "The organizer's device stores the authoritative catalog and approves new participants. When offline, snapshots stay readable, while changes and new transfers are paused.";
+
+export interface BoardBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export interface BoardViewportFit {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+export function clampBoardZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 1;
+  return Math.max(0.25, Math.min(2.5, zoom));
+}
+
+export function isSafeSpaceLinkUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function defaultBoardPosition(index: number): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zIndex: number;
+} {
+  const col = index % 4;
+  const row = Math.floor(index / 4);
+  return {
+    x: 40 + col * 260,
+    y: 40 + row * 190,
+    width: 240,
+    height: 160,
+    zIndex: index + 1,
+  };
+}
+
+export function computeBoardBounds(items: SharedSpaceItemDto[]): BoardBounds | null {
+  if (items.length === 0) return null;
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  items.forEach((item, idx) => {
+    const fallback = defaultBoardPosition(idx);
+    const x = item.boardX ?? fallback.x;
+    const y = item.boardY ?? fallback.y;
+    const w = item.boardWidth ?? fallback.width;
+    const h = item.boardHeight ?? fallback.height;
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x + w);
+    maxY = Math.max(maxY, y + h);
+  });
+  return { minX, minY, maxX, maxY };
+}
+
+export function computeShowAllViewport(
+  items: SharedSpaceItemDto[],
+  viewportWidth: number,
+  viewportHeight: number,
+): BoardViewportFit {
+  const bounds = computeBoardBounds(items);
+  if (!bounds) {
+    return { zoom: 1, panX: 0, panY: 0 };
+  }
+  const padding = 24;
+  const cw = Math.max(120, bounds.maxX - bounds.minX);
+  const ch = Math.max(120, bounds.maxY - bounds.minY);
+  const rawZoom = Math.min(
+    (viewportWidth - padding * 2) / cw,
+    (viewportHeight - padding * 2) / ch,
+  );
+  const zoom = clampBoardZoom(Math.min(1.5, Math.max(0.35, rawZoom)));
+  return {
+    zoom,
+    panX: padding - bounds.minX * zoom,
+    panY: padding - bounds.minY * zoom,
+  };
+}
