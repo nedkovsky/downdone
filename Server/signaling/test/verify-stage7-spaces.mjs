@@ -1,0 +1,447 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createSignalingServer } from '../src/server.mjs';
+import { sha256Buffer } from '../src/session-store.mjs';
+import { parseSpaceInviteLocation } from '../public/assets/space-app.js';
+
+class SpaceWsClient {
+  constructor(socket, initialBuf) {
+    this.socket = socket;
+    this.messages = [];
+    this.waiters = [];
+    this.closed = false;
+    this.closeInfo = null;
+    this.closeWaiters = [];
+    this._buf = Buffer.alloc(0);
+
+    socket.on('data', (chunk) => this._onData(chunk));
+    socket.on('error', () => this._onClose(1006, 'ERROR'));
+    socket.on('close', () => this._onClose(1006, 'CLOSED'));
+
+    if (initialBuf && initialBuf.length > 0) {
+      this._onData(initialBuf);
+    }
+  }
+
+  static connect(port, wsPath = '/ws/v1/spaces', host = '127.0.0.1') {
+    return new Promise((resolve, reject) => {
+      const key = crypto.randomBytes(16).toString('base64');
+      const socket = net.createConnection({ host, port }, () => {
+        const req = [
+          `GET ${wsPath} HTTP/1.1`,
+          `Host: ${host}:${port}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${key}`,
+          'Sec-WebSocket-Version: 13',
+          '',
+          '',
+        ].join('\r\n');
+        socket.write(req);
+      });
+
+      let headerBuf = Buffer.alloc(0);
+      const onData = (chunk) => {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        const idx = headerBuf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        socket.removeListener('data', onData);
+        const headStr = headerBuf.subarray(0, idx).toString('utf8');
+        const rest = headerBuf.subarray(idx + 4);
+        const statusLine = headStr.split('\r\n')[0];
+        const statusCode = Number.parseInt(/^HTTP\/1\.1\s+(\d+)/.exec(statusLine)?.[1] ?? '0', 10);
+        if (statusCode !== 101) {
+          socket.destroy();
+          const err = new Error(`WS upgrade failed: ${statusCode}`);
+          err.statusCode = statusCode;
+          reject(err);
+          return;
+        }
+        resolve(new SpaceWsClient(socket, rest));
+      };
+      socket.on('data', onData);
+      socket.once('error', reject);
+    });
+  }
+
+  sendJson(obj) {
+    const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+    const len = payload.length;
+    const header =
+      len < 126
+        ? Buffer.from([0x81, 0x80 | len])
+        : Buffer.from([0x81, 0x80 | 126, (len >> 8) & 0xff, len & 0xff]);
+    const mask = crypto.randomBytes(4);
+    const masked = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i += 1) {
+      masked[i] = payload[i] ^ mask[i & 3];
+    }
+    this.socket.write(Buffer.concat([header, mask, masked]));
+  }
+
+  nextMessage(timeoutMs = 2500) {
+    if (this.messages.length > 0) {
+      return Promise.resolve(this.messages.shift());
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.waiters = this.waiters.filter((w) => w.resolve !== resolve);
+        reject(new Error('Timed out waiting for WS message'));
+      }, timeoutMs);
+      this.waiters.push({
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+    });
+  }
+
+  waitClose(timeoutMs = 2500) {
+    if (this.closed) return Promise.resolve(this.closeInfo);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for WS close')), timeoutMs);
+      this.closeWaiters.push((info) => {
+        clearTimeout(timer);
+        resolve(info);
+      });
+    });
+  }
+
+  close() {
+    this.socket.end();
+  }
+
+  _onClose(code, reason) {
+    if (this.closed) return;
+    this.closed = true;
+    this.closeInfo = { code, reason };
+    while (this.closeWaiters.length > 0) {
+      this.closeWaiters.shift()(this.closeInfo);
+    }
+    while (this.waiters.length > 0) {
+      this.waiters.shift().reject(new Error('Socket closed'));
+    }
+  }
+
+  _onData(chunk) {
+    this._buf = Buffer.concat([this._buf, chunk]);
+    while (this._buf.length >= 2) {
+      const b0 = this._buf[0];
+      const b1 = this._buf[1];
+      const opcode = b0 & 0x0f;
+      let offset = 2;
+      let len = b1 & 0x7f;
+      if (len === 126) {
+        if (this._buf.length < 4) return;
+        len = this._buf.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (this._buf.length < 10) return;
+        len = Number(this._buf.readBigUInt64BE(2));
+        offset = 10;
+      }
+      if (this._buf.length < offset + len) return;
+      const payload = this._buf.subarray(offset, offset + len);
+      this._buf = this._buf.subarray(offset + len);
+      if (opcode === 0x8) {
+        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+        const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
+        this.closeInfo = { code, reason };
+        this.closed = true;
+        this.socket.destroy();
+        while (this.closeWaiters.length > 0) {
+          this.closeWaiters.shift()(this.closeInfo);
+        }
+        return;
+      }
+      if (opcode === 0x1) {
+        const msg = JSON.parse(payload.toString('utf8'));
+        if (this.waiters.length > 0) {
+          this.waiters.shift().resolve(msg);
+        } else {
+          this.messages.push(msg);
+        }
+      }
+    }
+  }
+}
+
+function httpRequest(port, method, reqPath, { headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, method, path: reqPath, headers },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode, headers: res.headers, text });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (body !== undefined) {
+      req.write(typeof body === 'string' ? body : JSON.stringify(body));
+    }
+    req.end();
+  });
+}
+
+function makeHostProof(hostToken, spaceId, nonce) {
+  return crypto
+    .createHmac('sha256', sha256Buffer(hostToken))
+    .update(`dd-space-host-v1:${spaceId}:${nonce}`, 'utf8')
+    .digest('hex');
+}
+
+async function main() {
+  const logs = [];
+  let fakeNow = 1_765_700_000_000;
+  const srv = createSignalingServer({
+    now: () => fakeNow,
+    sweepIntervalMs: 0,
+    rateLimits: {
+      spaceJoin: { windowMs: 60_000, max: 3 },
+      spaceCreate: { windowMs: 60_000, max: 20 },
+      wsConnect: { windowMs: 60_000, max: 100 },
+      wsAuth: { windowMs: 60_000, max: 100 },
+    },
+    logger: (line) => logs.push(line),
+  });
+
+  const addr = await srv.start(0, '127.0.0.1');
+  const port = addr.port;
+  const fakePubOrg = crypto.randomBytes(65).toString('base64url');
+  const fakePub1 = crypto.randomBytes(65).toString('base64url');
+  const fakePub2 = crypto.randomBytes(65).toString('base64url');
+  const fakePub3 = crypto.randomBytes(65).toString('base64url');
+
+  try {
+    // 1. Invite link fragment parser check (secret kept strictly in #fragment)
+    const validSecret = crypto.randomBytes(32).toString('base64url');
+    const parsedOk = parseSpaceInviteLocation('/space/space-room-001', '?i=inv-001', `#${validSecret}`);
+    assert.equal(parsedOk.ok, true);
+    assert.equal(parsedOk.spaceId, 'space-room-001');
+    assert.equal(parsedOk.inviteId, 'inv-001');
+    assert.equal(parsedOk.secretB64, validSecret);
+
+    assert.equal(parseSpaceInviteLocation('/space/space-room-001', '?i=inv-001&secret=leak', `#${validSecret}`).ok, false);
+    assert.equal(parseSpaceInviteLocation('/space/space-room-001', '?i=inv-001', '').ok, false);
+    console.log('PASS  1. Guest space link parser strictly enforces fragment secret & rejects query secret');
+
+    // 2. Capabilities header, strict CSP on /space/:id, and zero inline script/style
+    const health = await httpRequest(port, 'GET', '/healthz');
+    assert.equal(health.status, 200);
+    assert.ok(String(health.headers['x-downdone-capabilities']).includes('spaces-v1'));
+
+    const page = await httpRequest(port, 'GET', '/space/space-room-001');
+    assert.equal(page.status, 200);
+    assert.match(page.headers['content-security-policy'], /script-src 'self'/);
+    assert.match(page.headers['referrer-policy'], /no-referrer/);
+
+    const spaceHtmlPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../public/space.html');
+    const spaceHtmlRaw = fs.readFileSync(spaceHtmlPath, 'utf8');
+    assert.equal(/<style\b|\bstyle\s*=|\bon[a-z]+\s*=/i.test(spaceHtmlRaw), false);
+    console.log('PASS  2. Capabilities header, /space/:id strict CSP, no-referrer, and zero inline code verified');
+
+    // 3. Create space room & verify organizer auth + 2 clients admitted + 3rd outsider blocked
+    const createRes = await httpRequest(port, 'POST', '/api/v1/spaces', {
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        spaceId: 'space-room-001',
+        organizerDeviceId: 'dev-org-001',
+        organizerPublicKeyB64: fakePubOrg,
+        expiresAtMs: fakeNow + 3_600_000,
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const created = JSON.parse(createRes.text);
+    assert.equal(created.spaceId, 'space-room-001');
+    assert.ok(created.hostToken);
+
+    const statusBefore = JSON.parse((await httpRequest(port, 'GET', '/api/v1/spaces/space-room-001/status')).text);
+    assert.deepEqual(statusBefore, { state: 'active', organizerOnline: false });
+
+    const hostWs = await SpaceWsClient.connect(port);
+    const hostCh = await hostWs.nextMessage();
+    assert.equal(hostCh.type, 'CHALLENGE');
+    hostWs.sendJson({
+      type: 'SPACE_AUTH_HOST',
+      spaceId: 'space-room-001',
+      proof: makeHostProof(created.hostToken, 'space-room-001', hostCh.nonce),
+    });
+    const hostOk = await hostWs.nextMessage();
+    assert.equal(hostOk.type, 'SPACE_HOST_OK');
+
+    // Connect Client 1, Client 2, and Outsider 3
+    const c1 = await SpaceWsClient.connect(port);
+    await c1.nextMessage();
+    c1.sendJson({
+      type: 'SPACE_JOIN',
+      spaceId: 'space-room-001',
+      deviceId: 'dev-win-001',
+      publicKeyB64: fakePub1,
+      displayName: 'Рабочий ПК',
+      inviteId: 'inv-001',
+      isGuest: false,
+    });
+    assert.equal((await c1.nextMessage()).type, 'SPACE_JOIN_PENDING');
+    const req1 = await hostWs.nextMessage();
+    assert.equal(req1.type, 'SPACE_JOIN_REQUEST');
+    assert.equal(req1.peerId, 'dev-win-001');
+
+    const c2 = await SpaceWsClient.connect(port);
+    await c2.nextMessage();
+    c2.sendJson({
+      type: 'SPACE_JOIN',
+      spaceId: 'space-room-001',
+      deviceId: 'dev-mac-002',
+      publicKeyB64: fakePub2,
+      displayName: 'Рабочий ПК',
+      inviteId: 'inv-001',
+      isGuest: false,
+    });
+    assert.equal((await c2.nextMessage()).type, 'SPACE_JOIN_PENDING');
+    const req2 = await hostWs.nextMessage();
+    assert.equal(req2.type, 'SPACE_JOIN_REQUEST');
+    assert.equal(req2.peerId, 'dev-mac-002');
+
+    // Before admission, Client 1 CANNOT relay to organizer or Client 2
+    c1.sendJson({ type: 'SPACE_OFFER', toPeerId: 'dev-org-001', sdp: 'v=0' });
+    const notAdmittedErr = await c1.nextMessage();
+    assert.equal(notAdmittedErr.type, 'ERROR');
+    assert.equal(notAdmittedErr.code, 'NOT_ADMITTED');
+
+    // Organizer admits Client 1 (member) and Client 2 (viewer)
+    hostWs.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-win-001', role: 'member' });
+    const c1Admitted = await c1.nextMessage();
+    assert.equal(c1Admitted.type, 'SPACE_ADMITTED');
+    assert.equal(c1Admitted.role, 'member');
+
+    hostWs.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-mac-002', role: 'viewer' });
+    const c2Admitted = await c2.nextMessage();
+    assert.equal(c2Admitted.type, 'SPACE_ADMITTED');
+    assert.equal(c2Admitted.role, 'viewer');
+    const c1Notified = await c1.nextMessage();
+    assert.equal(c1Notified.type, 'SPACE_PEER_JOINED');
+    assert.equal(c1Notified.peerId, 'dev-mac-002');
+
+    // Outsider 3 joins, stays pending -> cannot relay -> gets denied & closed; never sees admitted traffic
+    const outsider = await SpaceWsClient.connect(port);
+    await outsider.nextMessage();
+    outsider.sendJson({
+      type: 'SPACE_JOIN',
+      spaceId: 'space-room-001',
+      deviceId: 'dev-outsider-003',
+      publicKeyB64: fakePub3,
+      displayName: 'Посторонний',
+      inviteId: 'inv-001',
+      isGuest: true,
+    });
+    assert.equal((await outsider.nextMessage()).type, 'SPACE_JOIN_PENDING');
+    assert.equal((await hostWs.nextMessage()).type, 'SPACE_JOIN_REQUEST');
+
+    // Client 1 relays SPACE_OFFER directly to Client 2; outsider must NOT receive it
+    c1.sendJson({ type: 'SPACE_OFFER', toPeerId: 'dev-mac-002', sdp: 'v=0\r\na=synthetic' });
+    const relayedToC2 = await c2.nextMessage();
+    assert.equal(relayedToC2.type, 'SPACE_OFFER');
+    assert.equal(relayedToC2.fromPeerId, 'dev-win-001');
+
+    // Client 1 attempts to target pending outsider -> rejected TARGET_NOT_ADMITTED
+    c1.sendJson({ type: 'SPACE_OFFER', toPeerId: 'dev-outsider-003', sdp: 'v=0' });
+    assert.equal((await c1.nextMessage()).code, 'TARGET_NOT_ADMITTED');
+
+    // Non-host peer cannot admit or revoke
+    c1.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-outsider-003', role: 'member' });
+    assert.equal((await c1.nextMessage()).code, 'FORBIDDEN');
+
+    // Host denies outsider -> outsider receives SPACE_ACCESS_DENIED + close(4003)
+    hostWs.sendJson({ type: 'SPACE_DENY_PEER', peerId: 'dev-outsider-003', reason: 'not_recognized' });
+    const deniedMsg = await outsider.nextMessage();
+    assert.equal(deniedMsg.type, 'SPACE_ACCESS_DENIED');
+    const outsiderClose = await outsider.waitClose();
+    assert.equal(outsiderClose.code, 4003);
+    console.log('PASS  3. Two peers admitted & relayed; outsider blocked before admission and closed on deny');
+
+    // 4. Join rate limit (limit = 3 -> 4th attempt returns RATE_LIMITED + 4029)
+    const spammer = await SpaceWsClient.connect(port);
+    await spammer.nextMessage();
+    spammer.sendJson({
+      type: 'SPACE_JOIN',
+      spaceId: 'space-room-001',
+      deviceId: 'dev-spam-004',
+      publicKeyB64: fakePub3,
+      displayName: 'Spam',
+      inviteId: 'inv-001',
+    });
+    const rateErr = await spammer.nextMessage();
+    assert.equal(rateErr.code, 'RATE_LIMITED');
+    assert.equal((await spammer.waitClose()).code, 4029);
+    console.log('PASS  4. Join attempt rate limit enforced cleanly');
+
+    // 5. Close room terminates connected peers and blocks future re-entry
+    const delRes = await httpRequest(port, 'DELETE', '/api/v1/spaces/space-room-001', {
+      headers: { Authorization: `Bearer ${created.hostToken}` },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal((await c1.nextMessage()).type, 'SPACE_CLOSED');
+    assert.equal((await c2.nextMessage()).type, 'SPACE_CLOSED');
+    assert.equal((await hostWs.nextMessage()).type, 'SPACE_CLOSED');
+
+    const statusClosed = JSON.parse((await httpRequest(port, 'GET', '/api/v1/spaces/space-room-001/status')).text);
+    assert.deepEqual(statusClosed, { state: 'closed', organizerOnline: false });
+
+    const reentry = await httpRequest(port, 'POST', '/api/v1/spaces', {
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        spaceId: 'space-room-001',
+        organizerDeviceId: 'dev-org-001',
+        organizerPublicKeyB64: fakePubOrg,
+      },
+    });
+    assert.equal(reentry.status, 409);
+    console.log('PASS  5. Space close broadcasts SPACE_CLOSED and blocks re-creation/re-entry');
+
+    // 6. Expiration evaluated before servicing request
+    const expRes = await httpRequest(port, 'POST', '/api/v1/spaces', {
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        spaceId: 'space-exp-002',
+        organizerDeviceId: 'dev-org-001',
+        organizerPublicKeyB64: fakePubOrg,
+        expiresAtMs: fakeNow + 1000,
+      },
+    });
+    assert.equal(expRes.status, 201);
+    fakeNow += 2000;
+    const statusExp = JSON.parse((await httpRequest(port, 'GET', '/api/v1/spaces/space-exp-002/status')).text);
+    assert.deepEqual(statusExp, { state: 'expired', organizerOnline: false });
+    console.log('PASS  6. Expired room evaluated and rejected before servicing request');
+
+    // 7. Zero secrets / tokens / public keys / SDP in captured server logs
+    const joinedLogs = logs.join('\n');
+    assert.equal(joinedLogs.includes(created.hostToken), false);
+    assert.equal(joinedLogs.includes(validSecret), false);
+    assert.equal(joinedLogs.includes(fakePubOrg), false);
+    assert.equal(joinedLogs.includes('a=synthetic'), false);
+    console.log('PASS  7. Captured server logs contain zero host tokens, secrets, public keys, or SDP');
+    console.log('\nStage 7.2 Signaling Verification Summary: 7 passed, 0 failed');
+  } finally {
+    await srv.stop();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

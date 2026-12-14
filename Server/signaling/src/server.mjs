@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RateLimiter, extractClientIp } from './rate-limiter.mjs';
 import { SessionStore } from './session-store.mjs';
+import { SpaceStore } from './space-store.mjs';
 import { WebSocketServer, DEFAULT_MAX_MESSAGE_BYTES } from './ws-server.mjs';
 
 const ROBOTS_TXT = Buffer.from('User-agent: *\nDisallow: /\n', 'utf8');
@@ -33,6 +34,8 @@ const ALLOWED_ASSETS = new Map([
   ['gate.js', 'application/javascript; charset=utf-8'],
   ['share-app.js', 'application/javascript; charset=utf-8'],
   ['share-crypto.js', 'application/javascript; charset=utf-8'],
+  ['space-app.js', 'application/javascript; charset=utf-8'],
+  ['space.css', 'text/css; charset=utf-8'],
   ['sha256-stream.js', 'application/javascript; charset=utf-8'],
   ['zip-stream.js', 'application/javascript; charset=utf-8'],
   ['opfs-worker.js', 'application/javascript; charset=utf-8'],
@@ -107,6 +110,7 @@ export function parseIceServers(input) {
 function loadStaticAssets(publicDir) {
   const indexHtml = fs.readFileSync(path.join(publicDir, 'index.html'));
   const shareHtml = fs.readFileSync(path.join(publicDir, 'share.html'));
+  const spaceHtml = fs.readFileSync(path.join(publicDir, 'space.html'));
   const gateHtml = fs.readFileSync(path.join(publicDir, 'gate.html'));
   const legalPages = new Map(['privacy', 'trademarks', 'branding'].map((name) => [
     `/${name}`, fs.readFileSync(path.join(publicDir, `${name}.html`)),
@@ -117,12 +121,14 @@ function loadStaticAssets(publicDir) {
     const body = fs.readFileSync(path.join(assetsDir, name));
     assets.set(name, { body, contentType });
   }
-  return { indexHtml, shareHtml, gateHtml, legalPages, assets };
+  return { indexHtml, shareHtml, spaceHtml, gateHtml, legalPages, assets };
 }
 
 const REDACTED_LOG_KEYS = new Set([
   'sendertoken',
   'sendertokenhash',
+  'hosttoken',
+  'hosttokenhash',
   'token',
   'resumeauthkey',
   'proof',
@@ -131,6 +137,10 @@ const REDACTED_LOG_KEYS = new Set([
   'candidate',
   'authorization',
   'secret',
+  'invitesecret',
+  'inviteid',
+  'spaceid',
+  'publickeyb64',
   'password',
   'pin',
   'gatepin',
@@ -154,6 +164,8 @@ const MAX_BYE_REASON_LEN = 128;
 const DEFAULT_WS_MESSAGE_RATE_LIMIT = Object.freeze({ windowMs: 10_000, max: 120 });
 
 const RELAY_TYPES = new Set(['OFFER', 'ANSWER', 'ICE_CANDIDATE', 'BYE']);
+const SPACE_RELAY_TYPES = new Set(['SPACE_OFFER', 'SPACE_ANSWER', 'SPACE_ICE_CANDIDATE', 'SPACE_BYE']);
+const CAPABILITIES_HEADER = 'p2p-v1,spaces-v1';
 
 function buildShareCsp(connectSrc) {
   return `default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; font-src 'self'; connect-src ${connectSrc}; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'`;
@@ -473,8 +485,26 @@ export function createSignalingServer(options = {}) {
     onEvent: (event, fields) => log('info', event, fields),
   });
 
+  const spaceStore = new SpaceStore({
+    maxSpaces: options.maxSpaces,
+    maxSpacesPerIp: options.maxSpacesPerIp,
+    maxParticipants: options.maxSpaceParticipants,
+    maxTombstones: options.maxTombstones,
+    now: nowFn,
+    onEvent: (event, fields) => log('info', event, fields),
+  });
+
   const wsServer = new WebSocketServer({
     path: '/ws/v1/signal',
+    maxMessageBytes: options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES,
+    maxFragments: options.maxFragments,
+    maxWritableBytes: options.maxWritableBytes,
+    closeDestroyMs: options.closeDestroyMs,
+    pingIntervalMs: options.pingIntervalMs,
+  });
+
+  const spaceWsServer = new WebSocketServer({
+    path: '/ws/v1/spaces',
     maxMessageBytes: options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES,
     maxFragments: options.maxFragments,
     maxWritableBytes: options.maxWritableBytes,
@@ -501,6 +531,7 @@ export function createSignalingServer(options = {}) {
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'X-Robots-Tag': 'noindex, nofollow, noarchive',
+        'X-DownDone-Capabilities': CAPABILITIES_HEADER,
       });
       res.end(method === 'HEAD' ? undefined : body);
       return;
@@ -852,6 +883,137 @@ export function createSignalingServer(options = {}) {
       return;
     }
 
+    // 6. GET /space/:spaceId — Shared Spaces CSP-compliant shell (fragment never hits server)
+    if (/^\/space\/[^/]+$/.test(pathOnly)) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: 'GET, HEAD' });
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': staticFiles.spaceHtml.length,
+        'Cache-Control': 'no-store',
+        'X-Robots-Tag': 'noindex, nofollow, noarchive',
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': sharePageCsp,
+        'X-DownDone-Capabilities': CAPABILITIES_HEADER,
+      });
+      res.end(method === 'HEAD' ? undefined : staticFiles.spaceHtml);
+      return;
+    }
+
+    // 7. POST /api/v1/spaces — create ephemeral room for Shared Space (zero catalog/secrets)
+    if (pathOnly === '/api/v1/spaces') {
+      if (handleWindowsClientCors(req, res, 'POST', 'Content-Type')) return;
+      if (method !== 'POST') {
+        sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: 'POST' });
+        return;
+      }
+      const now = nowFn();
+      const restRate = rateLimiter.check('rest', clientIp, now);
+      if (!restRate.allowed) {
+        const retrySec = Math.max(1, Math.ceil(restRate.retryAfterMs / 1000));
+        sendJson(res, 429, { error: 'RATE_LIMITED' }, { 'Retry-After': String(retrySec) });
+        return;
+      }
+      const spaceRate = rateLimiter.check('spaceCreate', clientIp, now);
+      if (!spaceRate.allowed) {
+        const retrySec = Math.max(1, Math.ceil(spaceRate.retryAfterMs / 1000));
+        sendJson(res, 429, { error: 'RATE_LIMITED' }, { 'Retry-After': String(retrySec) });
+        return;
+      }
+
+      let parsed;
+      try {
+        const rawBody = await readBoundedBody(req, MAX_HTTP_BODY_BYTES);
+        parsed = JSON.parse(rawBody.toString('utf8'));
+      } catch (err) {
+        if (err?.code === 'REQUEST_ABORTED') return;
+        if (err?.code === 'PAYLOAD_TOO_LARGE') {
+          sendJson(res, 413, { error: 'PAYLOAD_TOO_LARGE' }, { Connection: 'close' });
+          return;
+        }
+        sendJson(res, 400, { error: 'INVALID_JSON' });
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        sendJson(res, 400, { error: 'INVALID_PAYLOAD' });
+        return;
+      }
+
+      const created = spaceStore.createRoom({
+        spaceId: parsed.spaceId,
+        organizerDeviceId: parsed.organizerDeviceId,
+        organizerPublicKeyB64: parsed.organizerPublicKeyB64,
+        expiresAtMs: parsed.expiresAtMs ?? null,
+        clientIp,
+      });
+      if (!created.ok) {
+        const status =
+          created.code === 'CAPACITY_EXCEEDED'
+            ? 503
+            : created.code === 'SPACE_QUOTA_EXCEEDED'
+              ? 429
+              : created.code === 'SPACE_EXISTS' || created.code === 'SPACE_CLOSED'
+                ? 409
+                : 400;
+        sendJson(res, status, { error: created.code, message: created.message }, {
+          'X-DownDone-Capabilities': CAPABILITIES_HEADER,
+        });
+        return;
+      }
+
+      sendJson(
+        res,
+        201,
+        {
+          spaceId: created.spaceId,
+          hostToken: created.hostToken,
+          expiresAtMs: created.expiresAtMs,
+          iceServers,
+        },
+        { 'X-DownDone-Capabilities': CAPABILITIES_HEADER },
+      );
+      return;
+    }
+
+    // 8. GET /api/v1/spaces/:id/status
+    const spaceStatusMatch = /^\/api\/v1\/spaces\/([^/]+)\/status$/.exec(pathOnly);
+    if (spaceStatusMatch) {
+      if (handleWindowsClientCors(req, res, 'GET', 'Content-Type')) return;
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: 'GET, HEAD' });
+        return;
+      }
+      const status = spaceStore.getRoomStatus(spaceStatusMatch[1]);
+      sendJson(res, 200, status, { 'X-DownDone-Capabilities': CAPABILITIES_HEADER });
+      return;
+    }
+
+    // 9. DELETE /api/v1/spaces/:id
+    const spaceDeleteMatch = /^\/api\/v1\/spaces\/([^/]+)$/.exec(pathOnly);
+    if (spaceDeleteMatch) {
+      if (handleWindowsClientCors(req, res, 'DELETE', 'Authorization')) return;
+      if (method !== 'DELETE') {
+        sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: 'DELETE' });
+        return;
+      }
+      const authHeader = req.headers.authorization;
+      if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+        sendJson(res, 401, { error: 'UNAUTHORIZED' });
+        return;
+      }
+      const token = authHeader.slice('Bearer '.length).trim();
+      const closed = spaceStore.closeRoom(spaceDeleteMatch[1], token);
+      if (!closed.ok) {
+        sendJson(res, closed.code === 'SPACE_NOT_FOUND' ? 404 : 401, { error: closed.code });
+        return;
+      }
+      sendJson(res, 200, { ok: true, state: 'closed' }, { 'X-DownDone-Capabilities': CAPABILITIES_HEADER });
+      return;
+    }
+
     sendJson(res, 404, { error: 'NOT_FOUND' });
   }
 
@@ -1185,6 +1347,200 @@ export function createSignalingServer(options = {}) {
     });
   });
 
+  spaceWsServer.on('connection', (ws) => {
+    const nonce = crypto.randomBytes(32).toString('hex');
+    const wsState = {
+      nonce,
+      authenticated: false,
+      role: null, // 'host' | 'peer'
+      spaceId: null,
+      peerId: null,
+      authTimer: null,
+      msgTimestamps: [],
+    };
+
+    if (authTimeoutMs > 0) {
+      wsState.authTimer = setTimeout(() => {
+        if (!wsState.authenticated && !ws.closed) {
+          ws.sendJson({ type: 'ERROR', code: 'AUTH_TIMEOUT', message: 'Authentication timed out' });
+          ws.close(4008, 'AUTH_TIMEOUT');
+        }
+      }, authTimeoutMs);
+      wsState.authTimer.unref();
+    }
+
+    ws.sendJson({ type: 'CHALLENGE', nonce });
+
+    ws.on('close', () => {
+      if (wsState.authTimer) {
+        clearTimeout(wsState.authTimer);
+        wsState.authTimer = null;
+      }
+      if (wsState.authenticated && wsState.spaceId) {
+        spaceStore.handleDisconnect(wsState.spaceId, wsState.role, wsState.peerId, ws);
+      }
+    });
+
+    ws.on('message', (rawText) => {
+      if (wsState.authenticated && wsMessageRateLimit.max > 0) {
+        const now = nowFn();
+        const cutoff = now - wsMessageRateLimit.windowMs;
+        let firstValid = 0;
+        while (firstValid < wsState.msgTimestamps.length && wsState.msgTimestamps[firstValid] <= cutoff) {
+          firstValid += 1;
+        }
+        if (firstValid > 0) {
+          wsState.msgTimestamps = wsState.msgTimestamps.slice(firstValid);
+        }
+        if (wsState.msgTimestamps.length >= wsMessageRateLimit.max) {
+          ws.sendJson({ type: 'ERROR', code: 'RATE_LIMITED', message: 'Message rate limit exceeded' });
+          ws.close(4029, 'RATE_LIMITED');
+          return;
+        }
+        wsState.msgTimestamps.push(now);
+      }
+
+      let msg;
+      try {
+        msg = JSON.parse(rawText);
+      } catch {
+        ws.sendJson({ type: 'ERROR', code: 'INVALID_JSON', message: 'Message must be valid JSON' });
+        ws.close(1003, 'INVALID_JSON');
+        return;
+      }
+
+      if (msg === null || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.type !== 'string') {
+        ws.sendJson({ type: 'ERROR', code: 'INVALID_MESSAGE', message: 'Message must be an object with type' });
+        return;
+      }
+
+      if (!wsState.authenticated) {
+        const authRate = rateLimiter.check('wsAuth', ws.clientIp, nowFn());
+        if (!authRate.allowed) {
+          ws.sendJson({ type: 'ERROR', code: 'RATE_LIMITED', message: 'Too many authentication attempts' });
+          ws.close(4029, 'RATE_LIMITED');
+          return;
+        }
+
+        if (msg.type === 'SPACE_AUTH_HOST') {
+          const res = spaceStore.authenticateHost(msg.spaceId, wsState.nonce, msg.proof, ws);
+          if (!res.ok) {
+            ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
+            ws.close(4001, res.code);
+            return;
+          }
+          wsState.authenticated = true;
+          wsState.role = 'host';
+          wsState.spaceId = res.room.spaceId;
+          wsState.peerId = res.room.organizerDeviceId;
+          if (wsState.authTimer) {
+            clearTimeout(wsState.authTimer);
+            wsState.authTimer = null;
+          }
+          ws.sendJson({
+            type: 'SPACE_HOST_OK',
+            spaceId: res.room.spaceId,
+            organizerDeviceId: res.room.organizerDeviceId,
+            iceServers,
+            pendingPeers: res.pendingPeers,
+            admittedPeers: res.admittedPeers,
+          });
+          return;
+        }
+
+        if (msg.type === 'SPACE_JOIN') {
+          const joinKey = `${ws.clientIp}:${String(msg.spaceId || '')}`;
+          const joinRate = rateLimiter.check('spaceJoin', joinKey, nowFn());
+          if (!joinRate.allowed) {
+            ws.sendJson({ type: 'ERROR', code: 'RATE_LIMITED', message: 'Too many join attempts' });
+            ws.close(4029, 'RATE_LIMITED');
+            return;
+          }
+          const res = spaceStore.requestJoin(
+            msg.spaceId,
+            {
+              deviceId: msg.deviceId,
+              publicKeyB64: msg.publicKeyB64,
+              displayName: msg.displayName,
+              inviteId: msg.inviteId,
+              isGuest: msg.isGuest,
+            },
+            ws,
+          );
+          if (!res.ok) {
+            ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
+            ws.close(res.code === 'SPACE_EXPIRED' ? 4002 : res.code === 'SPACE_CLOSED' ? 4010 : 4003, res.code);
+            return;
+          }
+          wsState.authenticated = true;
+          wsState.role = 'peer';
+          wsState.spaceId = res.room.spaceId;
+          wsState.peerId = res.peer.peerId;
+          if (wsState.authTimer) {
+            clearTimeout(wsState.authTimer);
+            wsState.authTimer = null;
+          }
+          ws.sendJson({
+            type: 'SPACE_JOIN_PENDING',
+            spaceId: res.room.spaceId,
+            peerId: res.peer.peerId,
+            iceServers,
+          });
+          return;
+        }
+
+        ws.sendJson({ type: 'ERROR', code: 'UNAUTHENTICATED', message: 'Authenticate before sending messages' });
+        ws.close(4001, 'UNAUTHENTICATED');
+        return;
+      }
+
+      if (msg.spaceId !== undefined && msg.spaceId !== wsState.spaceId) {
+        ws.sendJson({ type: 'ERROR', code: 'CROSS_SPACE_FORBIDDEN', message: 'Cross-space messaging is forbidden' });
+        return;
+      }
+
+      if (msg.type === 'SPACE_ADMIT_PEER') {
+        const res = spaceStore.admitPeer(wsState.spaceId, ws, msg.peerId, msg.role);
+        if (!res.ok) {
+          ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
+        }
+        return;
+      }
+
+      if (msg.type === 'SPACE_DENY_PEER' || msg.type === 'SPACE_REVOKE_PEER') {
+        const res = spaceStore.denyOrRevokePeer(wsState.spaceId, ws, msg.peerId, msg.reason);
+        if (!res.ok) {
+          ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
+        }
+        return;
+      }
+
+      if (SPACE_RELAY_TYPES.has(msg.type)) {
+        const baseType = msg.type.slice('SPACE_'.length);
+        const validated = validateRelayMessage({ ...msg, type: baseType });
+        if (!validated.ok) {
+          ws.sendJson({ type: 'ERROR', code: 'INVALID_PAYLOAD', message: validated.message });
+          return;
+        }
+        const relayed = spaceStore.relaySignal(wsState.spaceId, wsState.peerId, ws, {
+          ...validated.payload,
+          type: msg.type,
+          toPeerId: msg.toPeerId,
+        });
+        if (!relayed.ok) {
+          ws.sendJson({ type: 'ERROR', code: relayed.code, message: relayed.message });
+        }
+        return;
+      }
+
+      ws.sendJson({
+        type: 'ERROR',
+        code: 'UNSUPPORTED_MESSAGE_TYPE',
+        message: 'Message type is not allowlisted',
+      });
+    });
+  });
+
   const server = http.createServer((req, res) => {
     handleHttpRequest(req, res).catch(() => {
       if (!res.headersSent) {
@@ -1197,12 +1553,14 @@ export function createSignalingServer(options = {}) {
 
   server.on('upgrade', (req, socket, head) => {
     const clientIp = extractClientIp(req, { trustProxy });
-    wsServer.handleUpgrade(req, socket, head, {
+    const upgradePath = (req.url || '/').split('?')[0];
+    const targetServer = upgradePath === '/ws/v1/spaces' ? spaceWsServer : wsServer;
+    targetServer.handleUpgrade(req, socket, head, {
       clientIp,
       rateCheck: () => {
         const result = rateLimiter.check('wsConnect', clientIp, nowFn());
         if (!result.allowed) {
-          log('warn', 'rate_limited', { bucket: 'wsConnect', route: '/ws/v1/signal' });
+          log('warn', 'rate_limited', { bucket: 'wsConnect', route: upgradePath });
         }
         return result;
       },
@@ -1214,6 +1572,7 @@ export function createSignalingServer(options = {}) {
     sweepTimer = setInterval(() => {
       const now = nowFn();
       sessionStore.sweep(now);
+      spaceStore.sweep(now);
       rateLimiter.sweep(now);
     }, sweepIntervalMs);
     sweepTimer.unref();
@@ -1222,7 +1581,9 @@ export function createSignalingServer(options = {}) {
   return {
     server,
     sessionStore,
+    spaceStore,
     wsServer,
+    spaceWsServer,
     rateLimiter,
     start(port = 8780, host = '127.0.0.1') {
       return new Promise((resolve, reject) => {
@@ -1244,7 +1605,9 @@ export function createSignalingServer(options = {}) {
         sweepTimer = null;
       }
       sessionStore.shutdown();
+      spaceStore.shutdown();
       wsServer.closeAll();
+      spaceWsServer.closeAll();
       return new Promise((resolve) => {
         if (!server.listening) {
           resolve();

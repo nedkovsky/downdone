@@ -1,0 +1,164 @@
+{
+  "link_cases": [
+    {
+      "name": "valid_https_share_link",
+      "url": "https://dd.denbych.com/space/space-abc12345?i=inv-1234#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": true,
+      "expected_space_id": "space-abc12345",
+      "expected_invite_id": "inv-1234",
+      "expected_error": null
+    },
+    {
+      "name": "valid_downdone_deep_link",
+      "url": "downdone://space?id=space-abc12345&i=inv-1234#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": true,
+      "expected_space_id": "space-abc12345",
+      "expected_invite_id": "inv-1234",
+      "expected_error": null
+    },
+    {
+      "name": "valid_loopback_with_allow",
+      "url": "http://127.0.0.1:8780/space/space-abc12345?i=inv-1234#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": true,
+      "expect_valid": true,
+      "expected_space_id": "space-abc12345",
+      "expected_invite_id": "inv-1234",
+      "expected_error": null
+    },
+    {
+      "name": "loopback_rejected_without_allow",
+      "url": "http://127.0.0.1:8780/space/space-abc12345?i=inv-1234#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "insecure_origin"
+    },
+    {
+      "name": "remote_http_rejected_even_with_allow",
+      "url": "http://example.test/space/space-abc12345?i=inv-1234#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": true,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "insecure_origin"
+    },
+    {
+      "name": "secret_in_query_param_rejected",
+      "url": "https://dd.denbych.com/space/space-abc12345?i=inv-1234&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "query_secret_forbidden"
+    },
+    {
+      "name": "missing_fragment_secret",
+      "url": "https://dd.denbych.com/space/space-abc12345?i=inv-1234",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "missing_or_invalid_secret"
+    },
+    {
+      "name": "short_fragment_secret",
+      "url": "https://dd.denbych.com/space/space-abc12345?i=inv-1234#AAAA",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "missing_or_invalid_secret"
+    },
+    {
+      "name": "path_traversal_space_path",
+      "url": "https://dd.denbych.com/space/../etc?i=inv-1#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "invalid_space_identifier"
+    },
+    {
+      "name": "unsupported_ftp_scheme",
+      "url": "ftp://dd.denbych.com/space/space-abc12345?i=inv-1234#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "unsupported_scheme"
+    },
+    {
+      "name": "space_id_too_short",
+      "url": "https://dd.denbych.com/space/abc?i=inv-1234#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "invalid_space_identifier"
+    },
+    {
+      "name": "invite_id_too_short",
+      "url": "https://dd.denbych.com/space/space-abc12345?i=inv#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "invalid_invite_identifier"
+    },
+    {
+      "name": "deeplink_missing_invite_id",
+      "url": "downdone://space?id=space-abc12345#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "invalid_invite_identifier"
+    },
+    {
+      "name": "non_base64url_fragment",
+      "url": "https://dd.denbych.com/space/space-abc12345?i=inv-1234#!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+      "allow_loopback": false,
+      "expect_valid": false,
+      "expected_space_id": null,
+      "expected_invite_id": null,
+      "expected_error": "missing_or_invalid_secret"
+    }
+  ],
+  "expiry_cases": [
+    {
+      "name": "folder_no_expiry_active",
+      "mode": "folder",
+      "created_at_ms": 1765700000000,
+      "expires_at_ms": null,
+      "check_at_ms": 1766000000000,
+      "expect_state": "active"
+    },
+    {
+      "name": "board_one_ms_before_expiry",
+      "mode": "board",
+      "created_at_ms": 1765700000000,
+      "expires_at_ms": 1765786400000,
+      "check_at_ms": 1765786399999,
+      "expect_state": "active"
+    },
+    {
+      "name": "board_exact_expiry_instant",
+      "mode": "board",
+      "created_at_ms": 1765700000000,
+      "expires_at_ms": 1765786400000,
+      "check_at_ms": 1765786400000,
+      "expect_state": "expired"
+    },
+    {
+      "name": "board_past_expiry_after_restart",
+      "mode": "board",
+      "created_at_ms": 1765700000000,
+      "expires_at_ms": 1765786400000,
+      "check_at_ms": 1765900000000,
+      "expect_state": "expired"
+    }
+  ]
+}

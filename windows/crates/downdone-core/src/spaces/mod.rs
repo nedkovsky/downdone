@@ -1,13 +1,17 @@
+pub mod access;
 pub mod crypto;
+pub mod invite;
 pub mod limits;
 pub mod models;
 pub mod store;
 
+pub use access::{CreatedSharedSpaceResult, SharedSpaceAccessAction, SharedSpaceAccessController, SharedSpaceAccessError};
 pub use crypto::{
     canonical_grant_bytes, canonical_operation_bytes, verify_operation, verify_signature,
     verify_transfer_grant, InMemorySpaceKeyStore, SecretStoreSpaceKeyStore, SpaceCryptoError,
     SpaceDeviceIdentity, SpaceGrantReplayGuard, SpaceKeyStore, StoredSpaceIdentityRecord,
 };
+pub use invite::{SharedSpaceInviteLink, SharedSpaceLinkError};
 pub use limits::{SharedSpaceLimits, SPACE_LIMITS};
 pub use models::{
     MembershipStatus, SharedSpace, SharedSpaceValidationError, SpaceBoardPosition,

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
+  <title>DownDone Shared Space</title>
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/space.css">
+</head>
+<body>
+  <main class="space-shell" id="space-app">
+    <header class="space-header">
+      <div class="space-brand">
+        <img src="/assets/logo.png" alt="DownDone" class="space-logo" width="28" height="28">
+        <div>
+          <h1 id="space-heading">DownDone Shared Space</h1>
+          <p id="space-status-line" class="space-status">Checking space link…</p>
+        </div>
+      </div>
+      <div id="space-role-badge" class="space-badge" hidden>Viewer</div>
+    </header>
+
+    <section id="space-join-card" class="space-card" hidden>
+      <h2>Join Shared Space</h2>
+      <p class="space-muted">Waiting for organizer approval before revealing catalog items.</p>
+      <label for="guest-name-input" class="space-label">Your device or display name</label>
+      <input id="guest-name-input" class="space-input" type="text" maxlength="80" placeholder="Phone or Browser">
+      <button id="space-join-btn" class="space-btn" type="button">Request Access</button>
+    </section>
+
+    <section id="space-catalog-card" class="space-card" hidden>
+      <h2>Catalog</h2>
+      <p id="space-catalog-empty" class="space-muted">Catalog view will appear once admitted.</p>
+    </section>
+
+    <section id="space-error-card" class="space-card space-card-error" hidden>
+      <h2>Access Unavailable</h2>
+      <p id="space-error-text"></p>
+    </section>
+  </main>
+  <script type="module" src="/assets/space-app.js"></script>
+</body>
+</html>

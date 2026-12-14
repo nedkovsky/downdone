@@ -1,12 +1,17 @@
+use downdone_core::spaces::access::{
+    SharedSpaceAccessAction, SharedSpaceAccessController, SharedSpaceAccessError,
+};
 use downdone_core::spaces::crypto::{
     verify_transfer_grant_default, InMemorySpaceKeyStore, SpaceCryptoError, SpaceDeviceIdentity,
     SpaceGrantReplayGuard,
 };
+use downdone_core::spaces::invite::{SharedSpaceInviteLink, SharedSpaceLinkError};
 use downdone_core::spaces::limits::{SharedSpaceLimits, SPACE_LIMITS};
 use downdone_core::spaces::models::{
     validate_board_lifetime_default, validate_link_url, validate_note_text, validate_relative_path,
     SharedSpace, SpaceClosedTombstone, SpaceDeviceMember, SpaceInviteRecord, SpaceItem,
-    SpaceLocalFileBinding, SpaceOperation, SpaceRole, SpaceSnapshotPage, SpaceTransferGrant,
+    SpaceLocalFileBinding, SpaceMode, SpaceOperation, SpaceRole, SpaceSnapshotPage, SpaceState,
+    SpaceTransferGrant,
 };
 use downdone_core::spaces::store::{
     SharedSpaceDocument, SharedSpaceStore, SharedSpaceStoreError,
@@ -304,4 +309,255 @@ fn store_persists_isolates_bindings_recovers_tmp_and_checks_schema() {
         err,
         SharedSpaceStoreError::UnsupportedSchemaVersion(99)
     ));
+}
+
+#[derive(Debug, Deserialize)]
+struct InviteCasesBundle {
+    link_cases: Vec<InviteLinkCase>,
+    expiry_cases: Vec<ExpiryCase>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InviteLinkCase {
+    name: String,
+    url: String,
+    allow_loopback: bool,
+    expect_valid: bool,
+    expected_space_id: Option<String>,
+    expected_invite_id: Option<String>,
+    expected_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpiryCase {
+    name: String,
+    mode: SpaceMode,
+    created_at_ms: i64,
+    expires_at_ms: Option<i64>,
+    check_at_ms: i64,
+    expect_state: SpaceState,
+}
+
+fn map_link_error(err: &SharedSpaceLinkError) -> &'static str {
+    match err {
+        SharedSpaceLinkError::InvalidUrl => "invalid_url",
+        SharedSpaceLinkError::UnsupportedScheme => "unsupported_scheme",
+        SharedSpaceLinkError::InsecureOrigin => "insecure_origin",
+        SharedSpaceLinkError::InvalidSpaceIdentifier => "invalid_space_identifier",
+        SharedSpaceLinkError::InvalidInviteIdentifier => "invalid_invite_identifier",
+        SharedSpaceLinkError::QuerySecretForbidden => "query_secret_forbidden",
+        SharedSpaceLinkError::MissingOrInvalidSecret => "missing_or_invalid_secret",
+    }
+}
+
+#[test]
+fn invite_cases_table_and_secret_redaction() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/stage7/invite-cases.json");
+    let raw = fs::read_to_string(path).expect("read invite-cases.json");
+    let cases: InviteCasesBundle = serde_json::from_str(&raw).expect("decode invite-cases.json");
+
+    for case in &cases.link_cases {
+        match SharedSpaceInviteLink::parse(&case.url, case.allow_loopback) {
+            Ok(parsed) => {
+                assert!(case.expect_valid, "expected error for '{}'", case.name);
+                assert_eq!(Some(parsed.space_id.clone()), case.expected_space_id);
+                assert_eq!(Some(parsed.invite_id.clone()), case.expected_invite_id);
+                assert!(!format!("{parsed}").contains(&parsed.secret_string));
+                assert!(!format!("{parsed:?}").contains(&parsed.secret_string));
+            }
+            Err(err) => {
+                assert!(!case.expect_valid, "expected valid for '{}': {err:?}", case.name);
+                assert_eq!(
+                    Some(map_link_error(&err).to_string()),
+                    case.expected_error,
+                    "wrong error on '{}'",
+                    case.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn access_controller_admission_roles_rotation_and_expiry() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/stage7/invite-cases.json");
+    let raw = fs::read_to_string(path).expect("read invite-cases.json");
+    let cases: InviteCasesBundle = serde_json::from_str(&raw).expect("decode invite-cases.json");
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let store = SharedSpaceStore::open(temp_dir.path()).expect("open store");
+    let ctrl = SharedSpaceAccessController::new(&store);
+
+    let org = SpaceDeviceIdentity::generate().expect("org id");
+    let m1 = SpaceDeviceIdentity::generate().expect("m1 id");
+    let m2 = SpaceDeviceIdentity::generate().expect("m2 id");
+    let outsider = SpaceDeviceIdentity::generate().expect("outsider id");
+    let base_now = 1_765_700_000_000_i64;
+
+    let created = ctrl
+        .create_space(
+            "Съёмка 14 декабря",
+            SpaceMode::Board,
+            &org,
+            "Аня · Mac",
+            None,
+            Some(86_400),
+            None,
+            base_now,
+        )
+        .expect("create space");
+    let space_id = created.document.space.space_id.clone();
+    let inv1 = created.invite_link.clone();
+
+    assert_eq!(
+        ctrl.submit_join_request(
+            &space_id,
+            &inv1.invite_id,
+            Some(&"0".repeat(64)),
+            &outsider.device_id,
+            &outsider.public_key_b64(),
+            "Чужак",
+            None,
+            true,
+            base_now + 100,
+        )
+        .unwrap_err(),
+        SharedSpaceAccessError::InvalidInviteSecret
+    );
+
+    ctrl.submit_join_request(
+        &space_id,
+        &inv1.invite_id,
+        Some(&inv1.invite_secret_hash_hex()),
+        &m1.device_id,
+        &m1.public_key_b64(),
+        "Борис · ПК",
+        None,
+        false,
+        base_now + 200,
+    )
+    .expect("m1 join");
+    ctrl.submit_join_request(
+        &space_id,
+        &inv1.invite_id,
+        Some(&inv1.invite_secret_hash_hex()),
+        &m2.device_id,
+        &m2.public_key_b64(),
+        "Телефон",
+        None,
+        true,
+        base_now + 250,
+    )
+    .expect("m2 join");
+
+    assert_eq!(
+        ctrl.authorized_snapshot(&space_id, &m1.device_id, 0, base_now + 300)
+            .unwrap_err(),
+        SharedSpaceAccessError::NotAdmitted
+    );
+
+    assert_eq!(
+        ctrl.admit_pending_member(
+            &space_id,
+            &org.device_id,
+            &m1.device_id,
+            SpaceRole::Organizer,
+            base_now + 310,
+        )
+        .unwrap_err(),
+        SharedSpaceAccessError::CannotAssignOrganizerRole
+    );
+
+    ctrl.admit_pending_member(&space_id, &org.device_id, &m1.device_id, SpaceRole::Member, base_now + 320)
+        .expect("admit m1");
+    ctrl.admit_pending_member(&space_id, &org.device_id, &m2.device_id, SpaceRole::Viewer, base_now + 330)
+        .expect("admit m2");
+
+    assert!(ctrl
+        .authorized_snapshot(&space_id, &m1.device_id, 0, base_now + 340)
+        .is_ok());
+    assert!(ctrl
+        .authorized_snapshot(&space_id, &m2.device_id, 0, base_now + 350)
+        .is_ok());
+
+    assert!(ctrl
+        .can_perform(SharedSpaceAccessAction::AddOwnItem, &m1.device_id, None, &space_id, base_now + 400)
+        .unwrap());
+    assert!(!ctrl
+        .can_perform(
+            SharedSpaceAccessAction::UnpublishOtherItem,
+            &m1.device_id,
+            Some(&org.device_id),
+            &space_id,
+            base_now + 400
+        )
+        .unwrap());
+    assert!(!ctrl
+        .can_perform(SharedSpaceAccessAction::AddOwnItem, &m2.device_id, None, &space_id, base_now + 400)
+        .unwrap());
+    assert!(ctrl
+        .can_perform(SharedSpaceAccessAction::DownloadFile, &m2.device_id, None, &space_id, base_now + 400)
+        .unwrap());
+    assert!(!ctrl
+        .can_perform(
+            SharedSpaceAccessAction::ReplaceOtherOriginal,
+            &org.device_id,
+            Some(&m1.device_id),
+            &space_id,
+            base_now + 400
+        )
+        .unwrap());
+
+    let inv2 = ctrl
+        .rotate_invite(&space_id, &org.device_id, None, base_now + 500)
+        .expect("rotate invite");
+    assert_ne!(inv2.invite_id, inv1.invite_id);
+    assert_eq!(
+        ctrl.submit_join_request(
+            &space_id,
+            &inv1.invite_id,
+            Some(&inv1.invite_secret_hash_hex()),
+            &outsider.device_id,
+            &outsider.public_key_b64(),
+            "Опоздавший",
+            None,
+            true,
+            base_now + 510,
+        )
+        .unwrap_err(),
+        SharedSpaceAccessError::InviteRevoked
+    );
+
+    let snap = ctrl
+        .authorized_snapshot(&space_id, &m1.device_id, 0, base_now + 520)
+        .expect("approved peers stay admitted");
+    assert_eq!(snap.members.len(), 3);
+
+    for ec in &cases.expiry_cases {
+        let sub_dir = temp_dir.path().join(format!("exp-{}", ec.name));
+        let exp_store = SharedSpaceStore::open(&sub_dir).expect("open exp store");
+        let exp_ctrl = SharedSpaceAccessController::new(&exp_store);
+        let ttl = ec.expires_at_ms.map(|e| (e - ec.created_at_ms) / 1000);
+        let c = exp_ctrl
+            .create_space(
+                &format!("Test {}", ec.name),
+                ec.mode,
+                &org,
+                "Org",
+                None,
+                ttl,
+                None,
+                ec.created_at_ms,
+            )
+            .expect("create exp space");
+
+        let reopened_store = SharedSpaceStore::open(&sub_dir).expect("reopen exp store");
+        let reopened_ctrl = SharedSpaceAccessController::new(&reopened_store);
+        let actual = reopened_ctrl
+            .evaluate_expiration(&c.document.space.space_id, ec.check_at_ms)
+            .expect("evaluate expiry");
+        assert_eq!(actual, ec.expect_state, "expiry mismatch for {}", ec.name);
+    }
 }

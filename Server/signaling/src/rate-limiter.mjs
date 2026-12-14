@@ -7,6 +7,8 @@ const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 export const DEFAULT_RATE_LIMITS = Object.freeze({
   sessionCreate: { windowMs: 60_000, max: 20 },
+  spaceCreate: { windowMs: 60_000, max: 20 },
+  spaceJoin: { windowMs: 60_000, max: 10 },
   rest: { windowMs: 60_000, max: 120 },
   wsConnect: { windowMs: 60_000, max: 60 },
   wsAuth: { windowMs: 60_000, max: 30 },

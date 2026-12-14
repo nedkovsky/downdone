@@ -110,6 +110,8 @@ SERVICES_CORE=(
     DownDone/Services/P2PDownloadEngine.swift
     DownDone/Services/SharedSpaceCrypto.swift
     DownDone/Services/SharedSpaceStore.swift
+    DownDone/Services/SharedSpaceLinkParser.swift
+    DownDone/Services/SharedSpaceAccessController.swift
     DownDone/Services/LANWire.swift
     DownDone/Services/LANStaging.swift
     DownDone/Services/LANTransfer.swift

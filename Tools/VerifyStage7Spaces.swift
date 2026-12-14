@@ -35,6 +35,66 @@ struct VerifyStage7Spaces {
         }
     }
 
+    struct InviteCasesBundle: Codable {
+        struct LinkCase: Codable {
+            let name: String
+            let url: String
+            let allowLoopback: Bool
+            let expectValid: Bool
+            let expectedSpaceId: String?
+            let expectedInviteId: String?
+            let expectedError: String?
+
+            enum CodingKeys: String, CodingKey {
+                case name
+                case url
+                case allowLoopback = "allow_loopback"
+                case expectValid = "expect_valid"
+                case expectedSpaceId = "expected_space_id"
+                case expectedInviteId = "expected_invite_id"
+                case expectedError = "expected_error"
+            }
+        }
+
+        struct ExpiryCase: Codable {
+            let name: String
+            let mode: SpaceMode
+            let createdAtMs: Int64
+            let expiresAtMs: Int64?
+            let checkAtMs: Int64
+            let expectState: SpaceState
+
+            enum CodingKeys: String, CodingKey {
+                case name
+                case mode
+                case createdAtMs = "created_at_ms"
+                case expiresAtMs = "expires_at_ms"
+                case checkAtMs = "check_at_ms"
+                case expectState = "expect_state"
+            }
+        }
+
+        let linkCases: [LinkCase]
+        let expiryCases: [ExpiryCase]
+
+        enum CodingKeys: String, CodingKey {
+            case linkCases = "link_cases"
+            case expiryCases = "expiry_cases"
+        }
+    }
+
+    static func mapLinkError(_ error: SharedSpaceLinkError) -> String {
+        switch error {
+        case .invalidURL: "invalid_url"
+        case .unsupportedScheme: "unsupported_scheme"
+        case .insecureOrigin: "insecure_origin"
+        case .invalidSpaceIdentifier: "invalid_space_identifier"
+        case .invalidInviteIdentifier: "invalid_invite_identifier"
+        case .querySecretForbidden: "query_secret_forbidden"
+        case .missingOrInvalidSecret: "missing_or_invalid_secret"
+        }
+    }
+
     static func main() throws {
         var failures = 0
 
@@ -276,6 +336,179 @@ struct VerifyStage7Spaces {
             check(false, "unsupported schema_version must throw")
         } catch SharedSpaceStoreError.unsupportedSchemaVersion(99) {
             check(true, "unsupported future schema_version rejected cleanly")
+        }
+
+        // 9. Stage 7.2 Invite Link Table Tests
+        let inviteCasesURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("fixtures/stage7/invite-cases.json")
+        let inviteCases = try JSONDecoder().decode(
+            InviteCasesBundle.self,
+            from: try Data(contentsOf: inviteCasesURL)
+        )
+        for c in inviteCases.linkCases {
+            do {
+                let parsed = try SharedSpaceInviteLink.parse(c.url, allowLoopback: c.allowLoopback)
+                let redactedSafe = !String(describing: parsed).contains(parsed.secretString)
+                check(
+                    c.expectValid && parsed.spaceId == c.expectedSpaceId && parsed.inviteId == c.expectedInviteId && redactedSafe,
+                    "invite link case '\(c.name)'"
+                )
+            } catch let err as SharedSpaceLinkError {
+                check(!c.expectValid && mapLinkError(err) == c.expectedError, "invite link case '\(c.name)'")
+            }
+        }
+
+        // 10. Stage 7.2 Access Control, Admission, Invite Rotation, Role Matrix & Expiry
+        let accessDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VerifyStage7Access-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: accessDir) }
+        let accessStore = try SharedSpaceStore(directoryURL: accessDir)
+        let access = SharedSpaceAccessController(store: accessStore)
+
+        let m1Id = SharedSpaceDeviceIdentity(deviceId: "dev-member-01")
+        let m2Id = SharedSpaceDeviceIdentity(deviceId: "dev-viewer-02")
+        let outsiderId = SharedSpaceDeviceIdentity(deviceId: "dev-outsider-03")
+        let baseNow: Int64 = 1_765_700_000_000
+
+        let created = try access.createSpace(
+            title: "Съёмка 14 декабря",
+            mode: .board,
+            organizerIdentity: orgIdentity,
+            organizerDisplayName: "Аня · Mac",
+            lifetimeSeconds: 86_400,
+            nowMs: baseNow
+        )
+        let spaceId = created.document.space.spaceId
+        let inv1 = created.inviteLink
+
+        // Wrong secret rejected
+        do {
+            _ = try access.submitJoinRequest(
+                spaceId: spaceId,
+                inviteId: inv1.inviteId,
+                providedSecretHashHex: String(repeating: "0", count: 64),
+                deviceId: outsiderId.deviceId,
+                publicKeyB64: outsiderId.publicKeyB64,
+                displayName: "Чужак",
+                isTemporaryGuest: true,
+                nowMs: baseNow + 100
+            )
+            check(false, "invalid invite secret must fail")
+        } catch SharedSpaceAccessError.invalidInviteSecret {
+            check(true, "invalid invite secret rejected")
+        }
+
+        // Join request pending -> catalog blocked before admission
+        try access.submitJoinRequest(
+            spaceId: spaceId,
+            inviteId: inv1.inviteId,
+            providedSecretHashHex: inv1.inviteSecretHashHex,
+            deviceId: m1Id.deviceId,
+            publicKeyB64: m1Id.publicKeyB64,
+            displayName: "Борис · ПК",
+            isTemporaryGuest: false,
+            nowMs: baseNow + 200
+        )
+        try access.submitJoinRequest(
+            spaceId: spaceId,
+            inviteId: inv1.inviteId,
+            providedSecretHashHex: inv1.inviteSecretHashHex,
+            deviceId: m2Id.deviceId,
+            publicKeyB64: m2Id.publicKeyB64,
+            displayName: "Телефон",
+            isTemporaryGuest: true,
+            nowMs: baseNow + 250
+        )
+        do {
+            _ = try access.authorizedSnapshot(spaceId: spaceId, requesterDeviceId: m1Id.deviceId, nowMs: baseNow + 300)
+            check(false, "pending peer must not see catalog")
+        } catch SharedSpaceAccessError.notAdmitted {
+            check(true, "pending peer receives zero catalog before admission")
+        }
+
+        // Admit both (organizer assignment blocked)
+        do {
+            _ = try access.admitPendingMember(
+                spaceId: spaceId,
+                actorDeviceId: orgIdentity.deviceId,
+                targetDeviceId: m1Id.deviceId,
+                assignedRole: .organizer,
+                nowMs: baseNow + 310
+            )
+            check(false, "cannot promote peer to organizer")
+        } catch SharedSpaceAccessError.cannotAssignOrganizerRole {
+            check(true, "organizer role assignment blocked")
+        }
+        try access.admitPendingMember(
+            spaceId: spaceId,
+            actorDeviceId: orgIdentity.deviceId,
+            targetDeviceId: m1Id.deviceId,
+            assignedRole: .member,
+            nowMs: baseNow + 320
+        )
+        try access.admitPendingMember(
+            spaceId: spaceId,
+            actorDeviceId: orgIdentity.deviceId,
+            targetDeviceId: m2Id.deviceId,
+            assignedRole: .viewer,
+            nowMs: baseNow + 330
+        )
+
+        let snap1 = try access.authorizedSnapshot(spaceId: spaceId, requesterDeviceId: m1Id.deviceId, nowMs: baseNow + 340)
+        let snap2 = try access.authorizedSnapshot(spaceId: spaceId, requesterDeviceId: m2Id.deviceId, nowMs: baseNow + 350)
+        check(snap1.space.spaceId == spaceId && snap2.space.spaceId == spaceId, "two admitted peers receive catalog")
+
+        // Role permission matrix
+        check(try access.canPerform(.addOwnItem, actorDeviceId: m1Id.deviceId, spaceId: spaceId, nowMs: baseNow + 400), "member can add own item")
+        check(!(try access.canPerform(.unpublishOtherItem, actorDeviceId: m1Id.deviceId, targetItemAuthorId: orgIdentity.deviceId, spaceId: spaceId, nowMs: baseNow + 400)), "member cannot unpublish others item")
+        check(!(try access.canPerform(.addOwnItem, actorDeviceId: m2Id.deviceId, spaceId: spaceId, nowMs: baseNow + 400)), "viewer cannot add item")
+        check(try access.canPerform(.downloadFile, actorDeviceId: m2Id.deviceId, spaceId: spaceId, nowMs: baseNow + 400), "viewer can download file")
+        check(try access.canPerform(.unpublishOtherItem, actorDeviceId: orgIdentity.deviceId, targetItemAuthorId: m1Id.deviceId, spaceId: spaceId, nowMs: baseNow + 400), "organizer can unpublish others item")
+        check(!(try access.canPerform(.replaceOtherOriginal, actorDeviceId: orgIdentity.deviceId, targetItemAuthorId: m1Id.deviceId, spaceId: spaceId, nowMs: baseNow + 400)), "organizer cannot replace another peers original")
+
+        // Invite rotation revokes old link without kicking approved peers
+        let inv2 = try access.rotateInvite(spaceId: spaceId, actorDeviceId: orgIdentity.deviceId, nowMs: baseNow + 500)
+        do {
+            _ = try access.submitJoinRequest(
+                spaceId: spaceId,
+                inviteId: inv1.inviteId,
+                providedSecretHashHex: inv1.inviteSecretHashHex,
+                deviceId: outsiderId.deviceId,
+                publicKeyB64: outsiderId.publicKeyB64,
+                displayName: "Опоздавший",
+                isTemporaryGuest: true,
+                nowMs: baseNow + 510
+            )
+            check(false, "rotated old invite must fail")
+        } catch SharedSpaceAccessError.inviteRevoked {
+            check(true, "old invite rejected after QR rotation")
+        }
+        check(inv2.inviteId != inv1.inviteId, "rotated invite has fresh ID")
+        let stillOk = try access.authorizedSnapshot(spaceId: spaceId, requesterDeviceId: m1Id.deviceId, nowMs: baseNow + 520)
+        check(stillOk.members.count == 3, "approved peers remain admitted after invite rotation")
+
+        // Expiration boundary cases & restart check
+        for ec in inviteCases.expiryCases {
+            let expSubDir = accessDir.appendingPathComponent("exp-\(ec.name)", isDirectory: true)
+            let expStore = try SharedSpaceStore(directoryURL: expSubDir)
+            let expCtrl = SharedSpaceAccessController(store: expStore)
+            let ttl: Int64? = ec.expiresAtMs.map { ($0 - ec.createdAtMs) / 1000 }
+            let expCreated = try expCtrl.createSpace(
+                title: "Test \(ec.name)",
+                mode: ec.mode,
+                organizerIdentity: orgIdentity,
+                organizerDisplayName: "Org",
+                lifetimeSeconds: ttl,
+                nowMs: ec.createdAtMs
+            )
+            // Reopen store to simulate app restart before evaluating expiration
+            let reopenedStore = try SharedSpaceStore(directoryURL: expSubDir)
+            let reopenedCtrl = SharedSpaceAccessController(store: reopenedStore)
+            let actualState = try reopenedCtrl.evaluateExpiration(
+                spaceId: expCreated.document.space.spaceId,
+                nowMs: ec.checkAtMs
+            )
+            check(actualState == ec.expectState, "expiry case '\(ec.name)' after reopen")
         }
 
         if failures > 0 {
