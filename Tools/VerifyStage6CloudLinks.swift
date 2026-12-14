@@ -469,6 +469,7 @@ struct VerifyStage6CloudLinks {
 
         VerifyStage6BrowserFixtures.run(check: check)
         await VerifyStage6IdentityFixtures.run(check: check)
+        await VerifyStage6RecoveryFixtures.run(check: check)
 
         print(failures == 0 ? "OK: verify-stage6-cloud-links" : "FAIL: verify-stage6-cloud-links (\(failures) failed)")
         exit(failures == 0 ? 0 : 1)

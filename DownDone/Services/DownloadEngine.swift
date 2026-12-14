@@ -30,6 +30,8 @@ struct DownloadEngineProgress: Sendable, Equatable {
     let archiveUncompressedWritten: Int64?
     let archiveUncompressedTotal: Int64?
     let archiveCurrentEntry: String?
+    /// Network payload bytes transferred while resuming a replaced link (distinct from verificationWireBytes).
+    let resumedWireBytes: Int64?
 
     init(
         bytes: Int64,
@@ -52,7 +54,8 @@ struct DownloadEngineProgress: Sendable, Equatable {
         archiveTotalFiles: Int? = nil,
         archiveUncompressedWritten: Int64? = nil,
         archiveUncompressedTotal: Int64? = nil,
-        archiveCurrentEntry: String? = nil
+        archiveCurrentEntry: String? = nil,
+        resumedWireBytes: Int64? = nil
     ) {
         self.bytes = bytes
         self.totalBytes = totalBytes
@@ -75,6 +78,7 @@ struct DownloadEngineProgress: Sendable, Equatable {
         self.archiveUncompressedWritten = archiveUncompressedWritten
         self.archiveUncompressedTotal = archiveUncompressedTotal
         self.archiveCurrentEntry = archiveCurrentEntry
+        self.resumedWireBytes = resumedWireBytes
     }
 }
 

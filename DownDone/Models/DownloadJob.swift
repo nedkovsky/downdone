@@ -435,6 +435,55 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
         )
     }
 
+    func withReplacedSource(
+        sourcePath: String,
+        transientSourceURL: URL?,
+        providerID: ProviderID,
+        engineID: DownloadEngineKind,
+        expectedSize: Int64?,
+        allowOverwrite: Bool,
+        metadata: [String: String],
+        status: DownloadStatus,
+        bytesDownloaded: Int64,
+        totalBytes: Int64?
+    ) -> DownloadJob {
+        var copy = DownloadJob(
+            id: id,
+            accountID: accountID,
+            remoteName: remoteName,
+            publicKey: publicKey,
+            providerID: providerID,
+            engineID: engineID,
+            resourceType: resourceType,
+            sourcePath: sourcePath,
+            name: name,
+            isDirectory: isDirectory,
+            destinationURL: destinationURL,
+            expectedSize: expectedSize,
+            allowOverwrite: allowOverwrite,
+            addedAt: addedAt,
+            metadata: metadata,
+            transientSourceURL: transientSourceURL,
+            torrent: torrent,
+            direction: direction,
+            destinationRemotePath: destinationRemotePath,
+            externalDestination: externalDestination,
+            archiveTotalFiles: archiveTotalFiles,
+            archiveUncompressedTotal: archiveUncompressedTotal,
+            archiveEntryPaths: archiveEntryPaths
+        )
+        copy.status = status
+        copy.startedAt = startedAt
+        copy.completedAt = nil
+        copy.bytesDownloaded = bytesDownloaded
+        copy.totalBytes = totalBytes
+        copy.errorMessage = nil
+        copy.stage = nil
+        copy.speed = nil
+        copy.eta = nil
+        return copy
+    }
+
     var isPublic: Bool { engineID == .publicHTTP || publicKey != nil }
 
     /// Медиа- или торрент-загрузка: отображаемое состояние этапа вместо

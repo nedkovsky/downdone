@@ -4,6 +4,13 @@ import Foundation
 struct PublicProgressSnapshot: Sendable {
     let bytes: Int64
     let totalBytes: Int64?
+    let wireBytes: Int64?
+
+    init(bytes: Int64, totalBytes: Int64?, wireBytes: Int64? = nil) {
+        self.bytes = bytes
+        self.totalBytes = totalBytes
+        self.wireBytes = wireBytes
+    }
 }
 
 /// Загружает публичные файлы и папки через официальный API и HTTP.
@@ -54,6 +61,189 @@ struct PublicDownloadEngine: Sendable {
                 progress: progress
             )
         }
+    }
+
+    /// Direct HTTP/HTTPS download supporting strict 206 resume verification,
+    /// pinned validators, separate restart staging files, and wire-byte accounting.
+    func downloadDirectFile(
+        directURL: URL,
+        identityKey: String,
+        destinationURL: URL,
+        partialURLOverride: URL? = nil,
+        expectedSize: Int64?,
+        allowOverwrite: Bool,
+        expectedSHA256: String? = nil,
+        expectedMD5: String? = nil,
+        strict206Resume: Bool = false,
+        pinnedValidator: String? = nil,
+        progress: @escaping @Sendable (PublicProgressSnapshot) -> Void
+    ) async throws {
+        guard !destinationURL.path.isEmpty else {
+            throw PublicDownloadError.writeFailed(L10n.t("Destination path is missing."))
+        }
+        try FileManager.default.createDirectory(
+            at: destinationURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+
+        let normalizedSHA256 = Self.normalizedHex(expectedSHA256)
+        let normalizedMD5 = Self.normalizedHex(expectedMD5)
+        let hasExpectedChecksum = (normalizedSHA256 != nil || normalizedMD5 != nil)
+        let identity = Self.partialIdentity(
+            publicKey: identityKey,
+            apiPath: "",
+            expectedSize: expectedSize,
+            sha256: normalizedSHA256,
+            md5: normalizedMD5
+        )
+
+        let partialURL = partialURLOverride ?? Self.partialURL(for: destinationURL)
+        let sidecarURL = Self.sidecarURL(for: partialURL)
+        var existingSidecar: PublicPartialSidecar?
+
+        if FileManager.default.fileExists(atPath: partialURL.path) {
+            if let sidecar = Self.readSidecar(at: sidecarURL),
+               sidecar.identity == identity {
+                existingSidecar = sidecar
+            } else if strict206Resume {
+                // Keep sidecar intact if strict verification pinned it; error loudly instead of silent wipe.
+                throw PublicDownloadError.rangeNotSatisfiable
+            } else {
+                Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: sidecarURL)
+        }
+
+        let initialSidecar = PublicPartialSidecar(
+            identity: identity,
+            etag: existingSidecar?.etag ?? pinnedValidator,
+            lastModified: existingSidecar?.lastModified,
+            originHost: directURL.host?.lowercased() ?? existingSidecar?.originHost,
+            sha256: normalizedSHA256 ?? existingSidecar?.sha256
+        )
+        try Self.writeSidecar(initialSidecar, to: sidecarURL)
+        let sidecarBox = SidecarStateBox(sidecar: initialSidecar, sidecarURL: sidecarURL)
+
+        let hasPartialBytes = (Self.fileSize(at: partialURL) ?? 0) > 0
+        let ifRange = hasPartialBytes ? (pinnedValidator ?? sidecarBox.ifRangeValidator()) : nil
+        let effectiveStrict206 = strict206Resume && hasPartialBytes
+        let downloader = try HTTPRangeDownloader(
+            url: directURL,
+            partialURL: partialURL,
+            expectedFileName: destinationURL.lastPathComponent,
+            expectedTotal: expectedSize,
+            ifRangeValidator: ifRange,
+            strict206Resume: effectiveStrict206,
+            pinnedValidator: effectiveStrict206 ? (pinnedValidator ?? ifRange) : nil,
+            isAllowedDownloadURL: isAllowedDownloadURL,
+            onValidators: { etag, lastModified, isFullReset in
+                sidecarBox.updateValidators(
+                    etag: etag,
+                    lastModified: lastModified,
+                    isFullReset: isFullReset
+                )
+            },
+            onProgress: { _ in }
+        )
+        downloader.setWireProgressHandler { fileBytes, wireBytes in
+            progress(PublicProgressSnapshot(
+                bytes: fileBytes,
+                totalBytes: expectedSize,
+                wireBytes: wireBytes
+            ))
+        }
+        do {
+            _ = try await downloader.start()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as HTTPRangeDownloadError {
+            throw Self.mapHTTPError(error)
+        }
+
+        let wireBytes = downloader.wireBytesReceived
+        let actualSize = Self.fileSize(at: partialURL)
+        if let expectedSize {
+            let actual = actualSize ?? -1
+            if actual != expectedSize {
+                throw PublicDownloadError.sizeMismatch(expected: expectedSize, actual: actual)
+            }
+        } else if (actualSize ?? 0) == 0 && !downloader.reportedZeroLength {
+            Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
+            throw PublicDownloadError.emptyFile
+        }
+
+        if hasExpectedChecksum {
+            let matched = try Self.verifyChecksums(
+                at: partialURL,
+                expectedSHA256: normalizedSHA256,
+                expectedMD5: normalizedMD5
+            )
+            guard matched else {
+                Self.removePartialAndSidecar(partialURL: partialURL, sidecarURL: sidecarURL)
+                throw PublicDownloadError.checksumMismatch(fileName: destinationURL.lastPathComponent)
+            }
+        }
+
+        let resolvedDest = Self.resolveFinalDestination(destinationURL, allowOverwrite: allowOverwrite)
+        try Self.finalize(
+            partialURL: partialURL,
+            sidecarURL: sidecarURL,
+            destination: resolvedDest,
+            allowOverwrite: allowOverwrite
+        )
+        if let finalSize = Self.fileSize(at: resolvedDest) {
+            progress(PublicProgressSnapshot(
+                bytes: finalSize,
+                totalBytes: expectedSize ?? finalSize,
+                wireBytes: wireBytes
+            ))
+        }
+    }
+
+    private static func resolveFinalDestination(_ destination: URL, allowOverwrite: Bool) -> URL {
+        guard !allowOverwrite, FileManager.default.fileExists(atPath: destination.path) else {
+            return destination
+        }
+        let dir = destination.deletingLastPathComponent()
+        let stem = destination.deletingPathExtension().lastPathComponent
+        let ext = destination.pathExtension
+        for idx in 1...999 {
+            let name = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            let candidate = dir.appendingPathComponent(name)
+            if !FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return destination
+    }
+
+    /// Re-keys an existing `.downdone-part.json` sidecar atomically after identity verification passes.
+    static func updateSidecarIdentity(
+        at sidecarURL: URL,
+        identityKey: String,
+        expectedSize: Int64?,
+        sha256: String?,
+        md5: String?,
+        strongETag: String?,
+        lastModified: String?,
+        originHost: String?
+    ) throws {
+        let newIdentity = partialIdentity(
+            publicKey: identityKey,
+            apiPath: "",
+            expectedSize: expectedSize,
+            sha256: normalizedHex(sha256),
+            md5: normalizedHex(md5)
+        )
+        let sidecar = PublicPartialSidecar(
+            identity: newIdentity,
+            etag: strongETag,
+            lastModified: lastModified,
+            originHost: originHost?.lowercased(),
+            sha256: normalizedHex(sha256)
+        )
+        try writeSidecar(sidecar, to: sidecarURL)
     }
 
     // MARK: - Folder
@@ -725,6 +915,7 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     private let isAllowedDownloadURL: @Sendable (URL) -> Bool
     private let onValidators: (@Sendable (String?, String?, Bool) -> Void)?
     private let onProgress: @Sendable (Int64) -> Void
+    private var onWireProgress: (@Sendable (Int64, Int64) -> Void)?
 
     private let lock = NSLock()
     private var session: URLSession?
@@ -803,6 +994,12 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
             [.posixPermissions: 0o600],
             ofItemAtPath: partialURL.path
         )
+    }
+
+    func setWireProgressHandler(_ handler: @escaping @Sendable (Int64, Int64) -> Void) {
+        lock.lock()
+        self.onWireProgress = handler
+        lock.unlock()
     }
 
     func start() async throws -> Int64 {
@@ -1052,11 +1249,14 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
             currentOffset += Int64(data.count)
             lock.lock()
             networkBytesWritten += Int64(data.count)
+            let wireSoFar = networkBytesWritten
+            let wireHandler = onWireProgress
             lock.unlock()
             let now = Date()
             if now.timeIntervalSince(lastProgressAt) >= 0.2 {
                 lastProgressAt = now
                 onProgress(currentOffset)
+                wireHandler?(currentOffset, wireSoFar)
             }
         } catch {
             failure = HTTPRangeDownloadError.writeFailed(error.localizedDescription)
@@ -1099,6 +1299,11 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         }
 
         onProgress(currentOffset)
+        lock.lock()
+        let wireHandler = onWireProgress
+        let finalWire = networkBytesWritten
+        lock.unlock()
+        wireHandler?(currentOffset, finalWire)
         finish(with: nil)
     }
 

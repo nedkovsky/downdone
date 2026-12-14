@@ -31,6 +31,7 @@ pub struct DownloadEngineProgress {
     pub archive_uncompressed_written: Option<i64>,
     pub archive_uncompressed_total: Option<i64>,
     pub archive_current_entry: Option<String>,
+    pub resumed_wire_bytes: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadExecutionOutcome {

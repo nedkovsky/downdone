@@ -287,6 +287,11 @@ final class DownloadManager: ObservableObject {
     private var lastHistorySave: Date = .distantPast
     private var speedSamples: [UUID: SpeedSample] = [:]
     private var isShuttingDown = false
+    private let historySaveHook: (([DownloadJob]) throws -> Void)?
+    private var activeReplacementGenerations: [UUID: UInt64] = [:]
+    private var jobReplacementGenerations: [UUID: UInt64] = [:]
+    private var nextReplacementGeneration: UInt64 = 0
+    private var boundBrowserReplacementTargets: [UUID: (jobID: UUID, generation: UInt64, expectedFilename: String)] = [:]
 
     private struct SpeedSample {
         let date: Date
@@ -315,10 +320,12 @@ final class DownloadManager: ObservableObject {
         leaseAwareServiceProvider: LeaseAwareServiceProvider? = nil,
         networkRetryDebounceSeconds: TimeInterval = 2.0,
         mountedDisks: @escaping () -> [LocalDisk] = LocalStorage.mountedDisks,
+        historySaveHook: (([DownloadJob]) throws -> Void)? = nil,
         serviceProvider: @escaping ServiceProvider
     ) {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.historyStore = historyStore
+        self.historySaveHook = historySaveHook
         self.torrentStore = torrentStore
         self.archivePlanStore = archivePlanStore
         self.mountedDisks = mountedDisks
@@ -1524,6 +1531,9 @@ final class DownloadManager: ObservableObject {
         if let currentEntry = snapshot.archiveCurrentEntry {
             job.archiveCurrentEntry = currentEntry
         }
+        if let wire = snapshot.resumedWireBytes {
+            job.metadata["resumedWireBytes"] = String(wire)
+        }
 
         if snapshot.indeterminate {
             // Постобработка/проверка: точный прогресс недоступен.
@@ -1606,11 +1616,30 @@ final class DownloadManager: ObservableObject {
                 job.totalBytes = job.totalBytes ?? job.expectedSize ?? job.bytesDownloaded
                 job.eta = 0
 
+                // Clean up old partials preserved during an explicit separate-staging restart ONLY after completion.
+                if let oldPartial = job.metadata.removeValue(forKey: "linkReplacementOldPartialPath") {
+                    try? FileManager.default.removeItem(atPath: oldPartial)
+                }
+                if let oldSidecar = job.metadata.removeValue(forKey: "linkReplacementOldSidecarPath") {
+                    try? FileManager.default.removeItem(atPath: oldSidecar)
+                }
+                if let oldAria2 = job.metadata.removeValue(forKey: "linkReplacementOldAria2Path") {
+                    try? FileManager.default.removeItem(atPath: oldAria2)
+                }
+                job.metadata.removeValue(forKey: "linkReplacementStagingPath")
+                job.metadata.removeValue(forKey: "linkReplacementRestartOpID")
+
             case .failed:
                 job.errorMessage = errorMessage ?? unknownErrorMessage(for: jobID)
 
             case .cancelled:
                 job.errorMessage = errorMessage ?? cancelledMessage(for: jobID)
+                // Remove only our own restart staging file when cancelled; keep pre-existing partial safe.
+                if let staging = job.metadata.removeValue(forKey: "linkReplacementStagingPath") {
+                    try? FileManager.default.removeItem(atPath: staging)
+                    try? FileManager.default.removeItem(atPath: staging + ".json")
+                }
+                job.metadata.removeValue(forKey: "linkReplacementRestartOpID")
 
             case .interrupted:
                 job.errorMessage = errorMessage ?? interruptedMessage(for: jobID)
@@ -2013,10 +2042,649 @@ final class DownloadManager: ObservableObject {
         lastHistorySave = now
 
         do {
-            try historyStore.save(jobs)
+            try saveHistorySnapshot(jobs)
             historySaveError = nil
         } catch {
             historySaveError = error.localizedDescription
+        }
+    }
+
+    private func saveHistorySnapshot(_ snapshot: [DownloadJob]) throws {
+        if let historySaveHook {
+            try historySaveHook(snapshot)
+        } else {
+            try historyStore.save(snapshot)
+        }
+    }
+
+    // MARK: - Managed Link Replacement & Crash-Safe Recovery (Stage 6.4)
+
+    enum LinkReplacementOperationError: LocalizedError, Equatable {
+        case jobNotFound
+        case concurrentReplacementInProgress
+        case staleOperationGeneration
+        case invalidJobState(String)
+        case writerDidNotStop
+        case jobMutatedDuringVerification
+        case partialMutatedDuringVerification
+        case externalVolumeMismatch
+        case accountUnavailable
+        case persistenceFailed(String)
+        case restartRequiresConfirmation
+        case verificationRejected(LinkReplacementVerificationOutcome)
+
+        var errorDescription: String? {
+            switch self {
+            case .jobNotFound:
+                L10n.t("Download job was not found.")
+            case .concurrentReplacementInProgress:
+                L10n.t("A link replacement check is already in progress for this task.")
+            case .staleOperationGeneration:
+                L10n.t("This replacement check is no longer current because the task changed.")
+            case .invalidJobState(let details):
+                details
+            case .writerDidNotStop:
+                L10n.t("The active transfer writer did not finish stopping cleanly.")
+            case .jobMutatedDuringVerification:
+                L10n.t("The download task was modified or cancelled during verification.")
+            case .partialMutatedDuringVerification:
+                L10n.t("Local partial data changed during verification; auto-resume was aborted.")
+            case .externalVolumeMismatch:
+                L10n.t("The external drive for this task is disconnected or replaced by a different volume.")
+            case .accountUnavailable:
+                L10n.t("The connected cloud account for this task is no longer available.")
+            case .persistenceFailed(let details):
+                L10n.f("Failed to save updated task state: %@", details)
+            case .restartRequiresConfirmation:
+                L10n.t("Explicit user confirmation is required before restarting from scratch.")
+            case .verificationRejected(let outcome):
+                switch outcome {
+                case .mismatch(let msg),
+                     .rangeUnsupported(let msg),
+                     .incompatiblePartialState(let msg),
+                     .policyBlocked(let msg),
+                     .networkUnavailable(let msg):
+                    msg
+                case .browserRequired(_, _, let msg):
+                    msg
+                case .requiresPrefixVerification(let prefixLen, _, _, _):
+                    L10n.f("Full-prefix verification (%lld bytes) is required before resuming.", prefixLen)
+                case .verifiedDirectResume:
+                    ""
+                }
+            }
+        }
+    }
+
+    struct LinkReplacementVerifySession: Sendable, Equatable {
+        let jobID: UUID
+        let generation: UInt64
+        let candidateURLString: String
+        let outcome: LinkReplacementVerificationOutcome
+        let preVerifyPartial: LocalPartialInspection
+        let preVerifyAccountID: String
+        let preVerifyVolumeUUID: String?
+        let sourcePageURL: String?
+        let transientDirectURL: URL?
+        let isCapabilitySecretURL: Bool
+    }
+
+    struct LinkReplacementCommitReport: Sendable, Equatable {
+        let jobID: UUID
+        let generation: UInt64
+        let resumeOffset: Int64
+        let verificationWireBytes: Int64
+        let resumedWireBytesBaseline: Int64
+        let usedSeparateRestartStaging: Bool
+        let stagingFilePath: String?
+    }
+
+    struct BrowserReplacementCandidateResult: Sendable, Equatable {
+        let targetJobID: UUID
+        let isAmbiguousFilename: Bool
+        let suggestedFilename: String
+        let session: LinkReplacementVerifySession
+    }
+
+    /// 6-step Steps 1–4: Pins job + generation, quiesces active writer, verifies without mutating
+    /// persisted state, and re-validates post-verify invariants.
+    func verifyReplacementLink(
+        jobID: UUID,
+        candidateURLString: String,
+        preResolvedLink: ResolvedLink? = nil,
+        sourcePageURL: String? = nil,
+        isCapabilitySecretURL: Bool = false,
+        allowFullPrefixRead: Bool = false,
+        verifier: DownloadLinkReplacementVerifier = DownloadLinkReplacementVerifier(),
+        accountExists: ((String) -> Bool)? = nil
+    ) async throws -> LinkReplacementVerifySession {
+        let (pinnedJob, generation, prePartial, preVolumeUUID) = try await acquireAndQuiesceReplacement(
+            for: jobID,
+            accountExists: accountExists
+        )
+        defer { activeReplacementGenerations.removeValue(forKey: jobID) }
+
+        // Step 3: Verify candidate link without mutating any persisted job fields or partial files.
+        let outcome = await verifier.verify(
+            job: pinnedJob,
+            candidateURLString: candidateURLString,
+            preResolvedLink: preResolvedLink,
+            allowFullPrefixRead: allowFullPrefixRead
+        )
+
+        // Step 4: Re-validate invariants after asynchronous network probe.
+        try validatePostVerifyInvariants(
+            jobID: jobID,
+            generation: generation,
+            preVerifyJob: pinnedJob,
+            prePartial: prePartial,
+            preVolumeUUID: preVolumeUUID,
+            accountExists: accountExists
+        )
+
+        let transientDirect: URL? = switch outcome {
+        case .verifiedDirectResume(_, let resolvedURL, _, _, _):
+            resolvedURL
+        case .requiresPrefixVerification(_, _, let resolvedURL, _):
+            resolvedURL
+        default:
+            nil
+        }
+
+        return LinkReplacementVerifySession(
+            jobID: jobID,
+            generation: generation,
+            candidateURLString: candidateURLString,
+            outcome: outcome,
+            preVerifyPartial: prePartial,
+            preVerifyAccountID: pinnedJob.accountID,
+            preVerifyVolumeUUID: preVolumeUUID,
+            sourcePageURL: sourcePageURL,
+            transientDirectURL: transientDirect,
+            isCapabilitySecretURL: isCapabilitySecretURL
+        )
+    }
+
+    /// 6-step Steps 4–6: Re-validates all invariants, atomically saves safe source + updated state
+    /// (with rollback on persistence failure), re-keys sidecar after save, and resumes same job UUID.
+    @discardableResult
+    func commitVerifiedReplacement(
+        session: LinkReplacementVerifySession,
+        autoResume: Bool = true,
+        accountExists: ((String) -> Bool)? = nil
+    ) async throws -> LinkReplacementCommitReport {
+        guard case let .verifiedDirectResume(
+            evidence,
+            resolvedURL,
+            resumeOffset,
+            verificationWireBytes,
+            ifRangeValidator
+        ) = session.outcome else {
+            throw LinkReplacementOperationError.verificationRejected(session.outcome)
+        }
+
+        guard activeReplacementGenerations[session.jobID] == nil else {
+            throw LinkReplacementOperationError.concurrentReplacementInProgress
+        }
+        guard jobReplacementGenerations[session.jobID] == session.generation else {
+            throw LinkReplacementOperationError.staleOperationGeneration
+        }
+
+        activeReplacementGenerations[session.jobID] = session.generation
+        defer { activeReplacementGenerations.removeValue(forKey: session.jobID) }
+
+        // Quiesce again in case the writer resumed after verify and before commit.
+        try await quiesceRunningWriter(for: session.jobID)
+
+        guard let index = jobs.firstIndex(where: { $0.id == session.jobID }) else {
+            throw LinkReplacementOperationError.jobNotFound
+        }
+        let previousJob = jobs[index]
+
+        // Re-validate post-verify invariants right before atomic state commit.
+        try validatePostVerifyInvariants(
+            jobID: session.jobID,
+            generation: session.generation,
+            preVerifyJob: previousJob,
+            prePartial: session.preVerifyPartial,
+            preVolumeUUID: session.preVerifyVolumeUUID,
+            accountExists: accountExists
+        )
+
+        // Step 5: Build updated job keeping exact UUID, destinationURL, and externalDestination.
+        let safeSource: String = {
+            if let page = session.sourcePageURL,
+               let parsedPage = URL(string: page) {
+                return DownloadIdentityEvidence.sanitizeIdentityURL(parsedPage)
+            }
+            if let candidateURL = URL(string: session.candidateURLString) {
+                if session.isCapabilitySecretURL {
+                    var stripped = URLComponents(url: candidateURL, resolvingAgainstBaseURL: false)
+                    stripped?.user = nil
+                    stripped?.password = nil
+                    stripped?.fragment = nil
+                    stripped?.query = nil
+                    return stripped?.string ?? DownloadIdentityEvidence.sanitizeIdentityURL(candidateURL)
+                }
+                return DownloadIdentityEvidence.sanitizeIdentityURL(candidateURL)
+            }
+            return previousJob.sourcePath
+        }()
+
+        let nextTransientURL: URL?
+        var nextMeta = evidence.applying(to: previousJob.metadata)
+        if session.isCapabilitySecretURL {
+            nextTransientURL = session.transientDirectURL ?? resolvedURL
+            nextMeta["browserDownload"] = "true"
+            nextMeta.removeValue(forKey: "browserStaticDirectURL")
+        } else {
+            nextTransientURL = (resolvedURL.absoluteString != safeSource) ? resolvedURL : nil
+        }
+
+        let nextProviderID = evidence.providerID ?? previousJob.providerID
+        let nextEngineID: DownloadEngineKind = {
+            if session.preVerifyPartial.format == .contiguousPart || (session.preVerifyPartial.format == .none && [.aria2, .publicHTTP, .cloudPublic].contains(previousJob.engineID)) {
+                return .publicHTTP
+            }
+            if let engineKind = evidence.engineKind,
+               engineKind == .publicHTTP || engineKind == .aria2 || engineKind == .cloudPublic {
+                return (previousJob.engineID == .publicHTTP || previousJob.engineID == .aria2 || previousJob.engineID == .cloudPublic)
+                    ? previousJob.engineID
+                    : engineKind
+            }
+            return previousJob.engineID
+        }()
+        let nextExpectedSize = evidence.expectedTotalSize ?? previousJob.expectedSize
+        let nextTotalBytes = evidence.expectedTotalSize ?? previousJob.totalBytes
+
+        nextMeta["verificationWireBytes"] = String(verificationWireBytes)
+        nextMeta["resumedWireBytes"] = "0"
+        nextMeta["linkReplacementResumeOffset"] = String(resumeOffset)
+        nextMeta["linkReplacementGeneration"] = String(session.generation)
+        if resumeOffset > 0 {
+            nextMeta["linkReplacementStrict206"] = "true"
+            if let ifRangeValidator, !ifRangeValidator.isEmpty {
+                nextMeta["linkReplacementPinnedValidator"] = ifRangeValidator
+            } else {
+                nextMeta.removeValue(forKey: "linkReplacementPinnedValidator")
+            }
+        } else {
+            nextMeta.removeValue(forKey: "linkReplacementStrict206")
+            nextMeta.removeValue(forKey: "linkReplacementPinnedValidator")
+        }
+        if let safePage = session.sourcePageURL,
+           let parsedPage = URL(string: safePage) {
+            nextMeta["sourcePage"] = DownloadIdentityEvidence.sanitizeIdentityURL(parsedPage)
+        } else if nextMeta["sourcePage"] == nil, let canon = evidence.canonicalURL {
+            nextMeta["sourcePage"] = canon
+        }
+        nextMeta.removeValue(forKey: "linkReplacementStagingPath")
+        nextMeta.removeValue(forKey: "linkReplacementRestartOpID")
+
+        let updated = previousJob.withReplacedSource(
+            sourcePath: safeSource,
+            transientSourceURL: nextTransientURL,
+            providerID: nextProviderID,
+            engineID: nextEngineID,
+            expectedSize: nextExpectedSize,
+            allowOverwrite: previousJob.allowOverwrite,
+            metadata: nextMeta,
+            status: autoResume ? .queued : .paused,
+            bytesDownloaded: resumeOffset,
+            totalBytes: nextTotalBytes
+        )
+
+        // Persist FIRST; rollback in-memory job immediately if disk save throws.
+        jobs[index] = updated
+        do {
+            try saveHistorySnapshot(jobs)
+            lastHistorySave = Date()
+            historySaveError = nil
+        } catch {
+            jobs[index] = previousJob
+            throw LinkReplacementOperationError.persistenceFailed(error.localizedDescription)
+        }
+
+        // Re-key contiguous partial sidecar only AFTER atomic history save succeeds.
+        if let sidecarURL = session.preVerifyPartial.sidecarURL,
+           session.preVerifyPartial.format == .contiguousPart {
+            try? PublicDownloadEngine.updateSidecarIdentity(
+                at: sidecarURL,
+                identityKey: updated.publicKey ?? updated.sourcePath,
+                expectedSize: updated.expectedSize,
+                sha256: evidence.contentSHA256,
+                md5: updated.metadata["md5"],
+                strongETag: evidence.strongETag,
+                lastModified: evidence.lastModified,
+                originHost: evidence.originHost
+            )
+        }
+
+        // Step 6: Bump generation & start the same job UUID.
+        nextReplacementGeneration += 1
+        jobReplacementGenerations[session.jobID] = nextReplacementGeneration
+        if autoResume {
+            resumedFromPauseJobIDs.insert(session.jobID)
+            startNextIfNeeded()
+        }
+
+        return LinkReplacementCommitReport(
+            jobID: session.jobID,
+            generation: nextReplacementGeneration,
+            resumeOffset: resumeOffset,
+            verificationWireBytes: verificationWireBytes,
+            resumedWireBytesBaseline: 0,
+            usedSeparateRestartStaging: false,
+            stagingFilePath: nil
+        )
+    }
+
+    /// Explicit user-confirmed restart using an isolated `<name>.downdone.restart-<opID>.part` staging file.
+    /// Preserves old partial data and destination file until the new download completes cleanly.
+    @discardableResult
+    func restartJobWithNewLink(
+        jobID: UUID,
+        candidateURLString: String,
+        confirmedByUser: Bool,
+        preResolvedLink: ResolvedLink? = nil,
+        sourcePageURL: String? = nil,
+        isCapabilitySecretURL: Bool = false,
+        allowOverwriteFinalDestination: Bool? = nil,
+        autoStart: Bool = true,
+        allowLoopbackForTesting: Bool = HTTPURLPolicy.debugAllowsLoopbackForTesting,
+        accountExists: ((String) -> Bool)? = nil
+    ) async throws -> LinkReplacementCommitReport {
+        guard confirmedByUser else {
+            throw LinkReplacementOperationError.restartRequiresConfirmation
+        }
+        guard let candidateURL = URL(string: candidateURLString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw LinkReplacementOperationError.invalidJobState(L10n.t("Enter a valid http(s) URL."))
+        }
+        do {
+            try HTTPURLPolicy.validate(candidateURL, allowLoopbackForTesting: allowLoopbackForTesting)
+        } catch {
+            throw LinkReplacementOperationError.invalidJobState(error.localizedDescription)
+        }
+
+        let (pinnedJob, generation, prePartial, _) = try await acquireAndQuiesceReplacement(
+            for: jobID,
+            accountExists: accountExists
+        )
+        defer { activeReplacementGenerations.removeValue(forKey: jobID) }
+
+        guard let index = jobs.firstIndex(where: { $0.id == jobID }) else {
+            throw LinkReplacementOperationError.jobNotFound
+        }
+
+        let opID = UUID().uuidString.prefix(8).lowercased()
+        let dest = pinnedJob.destinationURL
+        let stagingURL = dest
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(dest.lastPathComponent).downdone.restart-\(opID).part")
+
+        let safeSource: String = {
+            if let page = sourcePageURL, let parsedPage = URL(string: page) {
+                return DownloadIdentityEvidence.sanitizeIdentityURL(parsedPage)
+            }
+            if isCapabilitySecretURL {
+                var stripped = URLComponents(url: candidateURL, resolvingAgainstBaseURL: false)
+                stripped?.user = nil
+                stripped?.password = nil
+                stripped?.fragment = nil
+                stripped?.query = nil
+                return stripped?.string ?? DownloadIdentityEvidence.sanitizeIdentityURL(candidateURL)
+            }
+            return DownloadIdentityEvidence.sanitizeIdentityURL(candidateURL)
+        }()
+
+        let nextTransientURL: URL? = if let directStr = preResolvedLink?.payload["directURL"], let direct = URL(string: directStr) {
+            direct
+        } else if isCapabilitySecretURL || safeSource != candidateURL.absoluteString {
+            candidateURL
+        } else {
+            nil
+        }
+
+        let nextEngineID: DownloadEngineKind = (pinnedJob.engineID == .aria2 || pinnedJob.engineID == .publicHTTP || pinnedJob.engineID == .cloudPublic)
+            ? .publicHTTP
+            : pinnedJob.engineID
+
+        var meta = pinnedJob.metadata
+        meta["linkReplacementStagingPath"] = stagingURL.path
+        meta["linkReplacementRestartOpID"] = opID
+        meta["resumedWireBytes"] = "0"
+        meta["verificationWireBytes"] = "0"
+        meta["linkReplacementResumeOffset"] = "0"
+        meta["linkReplacementGeneration"] = String(generation)
+        meta.removeValue(forKey: "linkReplacementStrict206")
+        meta.removeValue(forKey: "linkReplacementPinnedValidator")
+        if let oldPart = prePartial.partialURL {
+            meta["linkReplacementOldPartialPath"] = oldPart.path
+        }
+        if let oldSidecar = prePartial.sidecarURL {
+            meta["linkReplacementOldSidecarPath"] = oldSidecar.path
+        }
+        if let oldAria2 = prePartial.aria2StateURL {
+            meta["linkReplacementOldAria2Path"] = oldAria2.path
+        }
+        if let page = sourcePageURL, let parsedPage = URL(string: page) {
+            meta["sourcePage"] = DownloadIdentityEvidence.sanitizeIdentityURL(parsedPage)
+        }
+
+        let updated = pinnedJob.withReplacedSource(
+            sourcePath: safeSource,
+            transientSourceURL: nextTransientURL,
+            providerID: pinnedJob.providerID,
+            engineID: nextEngineID,
+            expectedSize: pinnedJob.expectedSize,
+            allowOverwrite: allowOverwriteFinalDestination ?? pinnedJob.allowOverwrite,
+            metadata: meta,
+            status: autoStart ? .queued : .paused,
+            bytesDownloaded: 0,
+            totalBytes: pinnedJob.expectedSize
+        )
+
+        jobs[index] = updated
+        do {
+            try saveHistorySnapshot(jobs)
+            lastHistorySave = Date()
+            historySaveError = nil
+        } catch {
+            jobs[index] = pinnedJob
+            throw LinkReplacementOperationError.persistenceFailed(error.localizedDescription)
+        }
+
+        if autoStart {
+            startNextIfNeeded()
+        }
+
+        return LinkReplacementCommitReport(
+            jobID: jobID,
+            generation: generation,
+            resumeOffset: 0,
+            verificationWireBytes: 0,
+            resumedWireBytesBaseline: 0,
+            usedSeparateRestartStaging: true,
+            stagingFilePath: stagingURL.path
+        )
+    }
+
+    // MARK: Browser Replacement Session Binding
+
+    func registerBrowserReplacementSession(
+        sessionID: UUID,
+        targetJobID: UUID
+    ) async throws -> UInt64 {
+        let (job, generation, _, _) = try await acquireAndQuiesceReplacement(for: targetJobID, accountExists: nil)
+        activeReplacementGenerations.removeValue(forKey: targetJobID)
+        boundBrowserReplacementTargets[sessionID] = (
+            jobID: targetJobID,
+            generation: generation,
+            expectedFilename: job.name
+        )
+        return generation
+    }
+
+    func cancelBrowserReplacementSession(sessionID: UUID) {
+        // Cancelling the browser leaves targetJobID and all of its partial data completely untouched.
+        boundBrowserReplacementTargets.removeValue(forKey: sessionID)
+    }
+
+    func evaluateBrowserReplacementDownload(
+        sessionID: UUID,
+        suggestedFilename: String,
+        candidateURLString: String,
+        sourcePageURL: String?,
+        preResolvedLink: ResolvedLink? = nil,
+        allowFullPrefixRead: Bool = false,
+        verifier: DownloadLinkReplacementVerifier = DownloadLinkReplacementVerifier(),
+        accountExists: ((String) -> Bool)? = nil
+    ) async throws -> BrowserReplacementCandidateResult {
+        guard let binding = boundBrowserReplacementTargets[sessionID] else {
+            throw LinkReplacementOperationError.staleOperationGeneration
+        }
+        let session = try await verifyReplacementLink(
+            jobID: binding.jobID,
+            candidateURLString: candidateURLString,
+            preResolvedLink: preResolvedLink,
+            sourcePageURL: sourcePageURL,
+            isCapabilitySecretURL: true,
+            allowFullPrefixRead: allowFullPrefixRead,
+            verifier: verifier,
+            accountExists: accountExists
+        )
+        let normExpected = binding.expectedFilename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normSuggested = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isAmbiguous = !normExpected.isEmpty && !normSuggested.isEmpty && normExpected != normSuggested
+        return BrowserReplacementCandidateResult(
+            targetJobID: binding.jobID,
+            isAmbiguousFilename: isAmbiguous,
+            suggestedFilename: suggestedFilename,
+            session: session
+        )
+    }
+
+    // MARK: Replacement Invariant Helpers
+
+    private func acquireAndQuiesceReplacement(
+        for jobID: UUID,
+        accountExists: ((String) -> Bool)?
+    ) async throws -> (DownloadJob, UInt64, LocalPartialInspection, String?) {
+        guard activeReplacementGenerations[jobID] == nil else {
+            throw LinkReplacementOperationError.concurrentReplacementInProgress
+        }
+        guard let initial = jobs.first(where: { $0.id == jobID }) else {
+            throw LinkReplacementOperationError.jobNotFound
+        }
+        try validateEligibleForLinkReplacement(initial, accountExists: accountExists)
+
+        nextReplacementGeneration += 1
+        let generation = nextReplacementGeneration
+        activeReplacementGenerations[jobID] = generation
+        jobReplacementGenerations[jobID] = generation
+
+        // Step 2: Quiesce any active writer before reading partial bytes or mutating state.
+        do {
+            try await quiesceRunningWriter(for: jobID)
+        } catch {
+            activeReplacementGenerations.removeValue(forKey: jobID)
+            throw error
+        }
+
+        guard let pinnedJob = jobs.first(where: { $0.id == jobID }) else {
+            activeReplacementGenerations.removeValue(forKey: jobID)
+            throw LinkReplacementOperationError.jobNotFound
+        }
+        do {
+            try validateEligibleForLinkReplacement(pinnedJob, accountExists: accountExists)
+        } catch {
+            activeReplacementGenerations.removeValue(forKey: jobID)
+            throw error
+        }
+
+        let prePartial: LocalPartialInspection
+        do {
+            prePartial = try LocalPartialInspection.inspect(job: pinnedJob, computePrefixHash: true)
+        } catch {
+            activeReplacementGenerations.removeValue(forKey: jobID)
+            throw LinkReplacementOperationError.invalidJobState(error.localizedDescription)
+        }
+        let preVolumeUUID = pinnedJob.externalDestination?.uuid
+        return (pinnedJob, generation, prePartial, preVolumeUUID)
+    }
+
+    private func quiesceRunningWriter(for jobID: UUID) async throws {
+        if let job = jobs.first(where: { $0.id == jobID }), job.status.isActive {
+            if let engine = engines[job.engineID] as? any PausableDownloadEngine {
+                await engine.pause(jobID: jobID)
+            } else {
+                runningTasks[jobID]?.cancel()
+            }
+        }
+        if let task = runningTasks[jobID] {
+            await task.value
+        }
+        if runningTasks[jobID] != nil {
+            throw LinkReplacementOperationError.writerDidNotStop
+        }
+    }
+
+    private func validateEligibleForLinkReplacement(
+        _ job: DownloadJob,
+        accountExists: ((String) -> Bool)?
+    ) throws {
+        guard !job.isUpload,
+              !job.isDirectory,
+              job.status != .completed,
+              job.status != .cancelled,
+              job.engineID != .p2pShare,
+              job.engineID != .lanShare,
+              job.engineID != .torrent else {
+            throw LinkReplacementOperationError.invalidJobState(
+                L10n.t("Link replacement is only supported for unfinished file downloads.")
+            )
+        }
+        if let accountExists,
+           !job.accountID.isEmpty,
+           ![ProviderID.http.rawValue, ProviderID.browser.rawValue, "local"].contains(job.accountID),
+           !accountExists(job.accountID) {
+            throw LinkReplacementOperationError.accountUnavailable
+        }
+        if let binding = job.externalDestination {
+            if Self.externalPreflight(binding) != nil {
+                throw LinkReplacementOperationError.externalVolumeMismatch
+            }
+            let disks = mountedDisks()
+            guard let connected = binding.connectedDisk(in: disks),
+                  let expectedUUID = binding.uuid,
+                  connected.uuid == expectedUUID else {
+                throw LinkReplacementOperationError.externalVolumeMismatch
+            }
+        }
+    }
+
+    private func validatePostVerifyInvariants(
+        jobID: UUID,
+        generation: UInt64,
+        preVerifyJob: DownloadJob,
+        prePartial: LocalPartialInspection,
+        preVolumeUUID: String?,
+        accountExists: ((String) -> Bool)?
+    ) throws {
+        guard jobReplacementGenerations[jobID] == generation,
+              let current = jobs.first(where: { $0.id == jobID }),
+              current.status != .completed,
+              current.status != .cancelled,
+              current.destinationURL == preVerifyJob.destinationURL,
+              current.externalDestination?.uuid == preVolumeUUID else {
+            throw LinkReplacementOperationError.jobMutatedDuringVerification
+        }
+        try validateEligibleForLinkReplacement(current, accountExists: accountExists)
+
+        let postPartial = try LocalPartialInspection.inspect(job: current, computePrefixHash: true)
+        guard postPartial.confirmedPrefixLength == prePartial.confirmedPrefixLength,
+              postPartial.prefixSHA256 == prePartial.prefixSHA256 else {
+            throw LinkReplacementOperationError.partialMutatedDuringVerification
         }
     }
 

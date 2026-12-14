@@ -3,6 +3,15 @@ use super::volume::{DestinationVolumes, SystemVolumes, VOLUME_KEY};
 use crate::{
     cloud::coordinator::Clock,
     downloads::upload::{UPLOAD_PERMISSION_DENIED_MARKER, UPLOAD_PERMISSION_DENIED_MESSAGE},
+    http::{
+        link_replacement::{
+            sanitize_identity_url, DownloadLinkReplacementVerifier,
+            LinkReplacementVerificationOutcome, LocalPartialInspection, PartialFormatKind,
+        },
+        policy::validate_url_with_policy,
+        public_http_engine::PublicHttpDownloadEngine,
+        resolvers::ResolvedLink,
+    },
     models::download_job::{
         DownloadEngineKind as Kind, DownloadJob, DownloadStatus as Status, JobDirection,
         PersistedDownloadJob,
@@ -11,6 +20,7 @@ use crate::{
     stores::{DownloadHistoryStore, StoreError},
 };
 use chrono::{DateTime, Utc};
+use url::Url;
 use std::{collections::BTreeMap, path::Path};
 use std::{
     collections::{HashMap, HashSet},
@@ -66,9 +76,14 @@ struct State {
     config: DownloadManagerConfig,
     sleep_held: bool,
     shutting_down: bool,
+    active_replacements: HashMap<Uuid, u64>,
+    replacement_generations: HashMap<Uuid, u64>,
+    next_replacement_generation: u64,
+    browser_replacement_sessions: HashMap<Uuid, (Uuid, u64, String)>,
 }
 
 pub type RclonePauseChecker = Arc<dyn Fn(&DownloadJob) -> bool + Send + Sync>;
+pub type StoreSaveHook = Arc<dyn Fn(&[DownloadJob]) -> Result<(), StoreError> + Send + Sync>;
 
 struct Inner {
     state: Mutex<State>,
@@ -80,6 +95,7 @@ struct Inner {
     is_shutting_down: AtomicBool,
     rclone_pause_checker: RwLock<Option<RclonePauseChecker>>,
     volumes: Arc<dyn DestinationVolumes>,
+    save_hook: RwLock<Option<StoreSaveHook>>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -560,6 +576,10 @@ impl DownloadManager {
                     config,
                     sleep_held: false,
                     shutting_down: false,
+                    active_replacements: HashMap::new(),
+                    replacement_generations: HashMap::new(),
+                    next_replacement_generation: 0,
+                    browser_replacement_sessions: HashMap::new(),
                 }),
                 store,
                 sleep,
@@ -569,6 +589,7 @@ impl DownloadManager {
                 is_shutting_down: AtomicBool::new(false),
                 rclone_pause_checker: RwLock::new(None),
                 volumes,
+                save_hook: RwLock::new(None),
             }),
         })
     }
@@ -643,7 +664,7 @@ impl DownloadManager {
                     .to_std()
                     .is_ok_and(|d| d >= s.config.history_save_interval)
             }))
-            && self.inner.store.save(&s.jobs).is_ok()
+            && self.persist_jobs_checked(&s.jobs).is_ok()
         {
             s.last_save = Some(now);
         }
@@ -1349,6 +1370,11 @@ impl DownloadManager {
         if let Some(entry_name) = p.archive_current_entry {
             j.archive_current_entry = Some(entry_name);
         }
+        if let Some(wire) = p.resumed_wire_bytes {
+            j.persisted
+                .metadata
+                .insert("resumedWireBytes".into(), wire.to_string());
+        }
         if let Some(v) = p.delivered_name {
             j.persisted.name = v;
         }
@@ -1474,11 +1500,43 @@ impl DownloadManager {
                 }
                 DownloadExecutionOutcome::Completed => {
                     final_completed = true;
+                    if let Some(old_part) = j
+                        .persisted
+                        .metadata
+                        .remove("linkReplacementOldPartialPath")
+                    {
+                        let _ = std::fs::remove_file(old_part);
+                    }
+                    if let Some(old_sidecar) = j
+                        .persisted
+                        .metadata
+                        .remove("linkReplacementOldSidecarPath")
+                    {
+                        let _ = std::fs::remove_file(old_sidecar);
+                    }
+                    if let Some(old_aria2) = j
+                        .persisted
+                        .metadata
+                        .remove("linkReplacementOldAria2Path")
+                    {
+                        let _ = std::fs::remove_file(old_aria2);
+                    }
+                    j.persisted.metadata.remove("linkReplacementStagingPath");
+                    j.persisted.metadata.remove("linkReplacementRestartOpID");
                     Status::Completed
                 }
                 DownloadExecutionOutcome::Paused => Status::Paused,
                 DownloadExecutionOutcome::Cancelled => {
                     user_paused_or_cancelled = true;
+                    if let Some(staging) = j.persisted.metadata.remove("linkReplacementStagingPath")
+                    {
+                        let staging_path = std::path::PathBuf::from(&staging);
+                        let _ = std::fs::remove_file(&staging_path);
+                        let mut sidecar_os = staging_path.as_os_str().to_os_string();
+                        sidecar_os.push(".json");
+                        let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar_os));
+                    }
+                    j.persisted.metadata.remove("linkReplacementRestartOpID");
                     Status::Cancelled
                 }
                 DownloadExecutionOutcome::Failed(ref e) => {
@@ -1891,5 +1949,833 @@ impl DownloadManager {
     }
     pub fn clear_history(&self) {
         self.remove_where(|j| terminal(j.persisted.status));
+    }
+
+    pub fn set_store_save_hook(&self, hook: Option<StoreSaveHook>) {
+        if let Ok(mut guard) = self.inner.save_hook.write() {
+            *guard = hook;
+        }
+    }
+
+    fn persist_jobs_checked(&self, jobs: &[DownloadJob]) -> Result<(), StoreError> {
+        if let Ok(guard) = self.inner.save_hook.read() {
+            if let Some(ref hook) = *guard {
+                return hook(jobs);
+            }
+        }
+        self.inner.store.save(jobs)
+    }
+
+    pub async fn verify_replacement_link(
+        &self,
+        job_id: Uuid,
+        candidate_url: &str,
+        pre_resolved: Option<ResolvedLink>,
+        source_page_url: Option<&str>,
+        is_capability_secret_url: bool,
+        allow_full_prefix_read: bool,
+        verifier: &DownloadLinkReplacementVerifier,
+        account_exists: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<LinkReplacementVerifySession, LinkReplacementOperationError> {
+        let (pinned_job, generation, pre_partial, pre_volume_id) = self
+            .acquire_and_quiesce_replacement(job_id, account_exists)
+            .await?;
+
+        let outcome = verifier
+            .verify(
+                &pinned_job,
+                candidate_url,
+                pre_resolved,
+                None,
+                allow_full_prefix_read,
+            )
+            .await;
+
+        let res = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.active_replacements.remove(&job_id);
+            self.validate_post_verify_invariants_locked(
+                &s,
+                job_id,
+                generation,
+                &pinned_job,
+                &pre_partial,
+                pre_volume_id.as_deref(),
+                account_exists,
+            )
+        };
+        res?;
+
+        let transient_direct_url = match &outcome {
+            LinkReplacementVerificationOutcome::VerifiedDirectResume { resolved_url, .. }
+            | LinkReplacementVerificationOutcome::RequiresPrefixVerification { resolved_url, .. } => {
+                Some(resolved_url.clone())
+            }
+            _ => None,
+        };
+
+        Ok(LinkReplacementVerifySession {
+            job_id,
+            generation,
+            candidate_url: candidate_url.to_string(),
+            outcome,
+            pre_verify_partial: pre_partial,
+            pre_verify_account_id: pinned_job.persisted.account_id,
+            pre_verify_volume_id: pre_volume_id,
+            source_page_url: source_page_url.map(str::to_string),
+            transient_direct_url,
+            is_capability_secret_url,
+        })
+    }
+
+    pub async fn commit_verified_replacement(
+        &self,
+        session: &LinkReplacementVerifySession,
+        auto_resume: bool,
+        account_exists: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<LinkReplacementCommitReport, LinkReplacementOperationError> {
+        let LinkReplacementVerificationOutcome::VerifiedDirectResume {
+            evidence,
+            resolved_url,
+            resume_offset,
+            verification_wire_bytes,
+            if_range_validator,
+        } = &session.outcome
+        else {
+            return Err(LinkReplacementOperationError::VerificationRejected(
+                session.outcome.clone(),
+            ));
+        };
+
+        // Acquire per-job lock & check generation
+        let wait_opt = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.active_replacements.contains_key(&session.job_id) {
+                return Err(LinkReplacementOperationError::ConcurrentReplacementInProgress);
+            }
+            if s.replacement_generations.get(&session.job_id).copied() != Some(session.generation) {
+                return Err(LinkReplacementOperationError::StaleOperationGeneration);
+            }
+            s.active_replacements
+                .insert(session.job_id, session.generation);
+            if let Some(running) = s.running.get(&session.job_id) {
+                let engine_pausable = self
+                    .inner
+                    .engines
+                    .get(&running.kind)
+                    .is_some_and(|_| true);
+                if engine_pausable {
+                    running.control.pause();
+                } else {
+                    running.control.cancel();
+                }
+                Some(running.done.clone())
+            } else {
+                None
+            }
+        };
+        wait_done(wait_opt).await;
+
+        let commit_res = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let commit_inner = (|| -> Result<LinkReplacementCommitReport, LinkReplacementOperationError> {
+                if let Some(r) = s.running.get(&session.job_id) {
+                    let _ = r;
+                    return Err(LinkReplacementOperationError::WriterDidNotStop);
+                }
+                let idx = s
+                    .jobs
+                    .iter()
+                    .position(|j| j.persisted.id == session.job_id)
+                    .ok_or(LinkReplacementOperationError::JobNotFound)?;
+                let previous_job = s.jobs[idx].clone();
+
+                self.validate_post_verify_invariants_locked(
+                    &s,
+                    session.job_id,
+                    session.generation,
+                    &previous_job,
+                    &session.pre_verify_partial,
+                    session.pre_verify_volume_id.as_deref(),
+                    account_exists,
+                )?;
+
+                let mut updated = previous_job.clone();
+                let safe_source = if let Some(ref page) = session.source_page_url {
+                    Url::parse(page)
+                        .map(|u| sanitize_identity_url(&u))
+                        .unwrap_or_else(|_| page.clone())
+                } else if let Ok(parsed) = Url::parse(&session.candidate_url) {
+                    if session.is_capability_secret_url {
+                        let mut stripped = parsed.clone();
+                        let _ = stripped.set_username("");
+                        let _ = stripped.set_password(None);
+                        stripped.set_fragment(None);
+                        stripped.set_query(None);
+                        stripped.to_string()
+                    } else {
+                        sanitize_identity_url(&parsed)
+                    }
+                } else {
+                    previous_job.persisted.source_path.clone()
+                };
+
+                updated.persisted.source_path = safe_source.clone();
+                if session.is_capability_secret_url {
+                    let transient_str = session
+                        .transient_direct_url
+                        .as_deref()
+                        .unwrap_or(resolved_url.as_str());
+                    updated.transient_source_url = Url::parse(transient_str).ok();
+                    updated
+                        .persisted
+                        .metadata
+                        .insert("browserDownload".into(), "true".into());
+                    updated
+                        .persisted
+                        .metadata
+                        .remove("browserStaticDirectURL");
+                } else {
+                    updated.transient_source_url = if resolved_url != &safe_source {
+                        Url::parse(resolved_url).ok()
+                    } else {
+                        None
+                    };
+                }
+
+                if let Some(ref pid) = evidence.provider_id {
+                    updated.persisted.provider_id = pid.clone();
+                }
+                if session.pre_verify_partial.format == PartialFormatKind::ContiguousPart
+                    || (session.pre_verify_partial.format == PartialFormatKind::None
+                        && matches!(
+                            updated.persisted.engine_id,
+                            Kind::Aria2 | Kind::PublicHttp | Kind::CloudPublic
+                        ))
+                {
+                    updated.persisted.engine_id = Kind::PublicHttp;
+                } else if let Some(kind) = evidence.engine_kind {
+                    if matches!(kind, Kind::PublicHttp | Kind::Aria2 | Kind::CloudPublic)
+                        && !matches!(
+                            updated.persisted.engine_id,
+                            Kind::PublicHttp | Kind::Aria2 | Kind::CloudPublic
+                        )
+                    {
+                        updated.persisted.engine_id = kind;
+                    }
+                }
+
+                if let Some(total) = evidence.expected_total_size {
+                    if let Ok(total_i64) = i64::try_from(total) {
+                        updated.persisted.expected_size = Some(total_i64);
+                        updated.persisted.total_bytes = Some(total_i64);
+                    }
+                }
+
+                evidence.apply_to_metadata(&mut updated.persisted.metadata);
+                updated
+                    .persisted
+                    .metadata
+                    .insert("verificationWireBytes".into(), verification_wire_bytes.to_string());
+                updated
+                    .persisted
+                    .metadata
+                    .insert("resumedWireBytes".into(), "0".into());
+                updated
+                    .persisted
+                    .metadata
+                    .insert("linkReplacementResumeOffset".into(), resume_offset.to_string());
+                updated
+                    .persisted
+                    .metadata
+                    .insert("linkReplacementGeneration".into(), session.generation.to_string());
+                if *resume_offset > 0 {
+                    updated
+                        .persisted
+                        .metadata
+                        .insert("linkReplacementStrict206".into(), "true".into());
+                    if let Some(ref val) = if_range_validator {
+                        if !val.is_empty() {
+                            updated
+                                .persisted
+                                .metadata
+                                .insert("linkReplacementPinnedValidator".into(), val.clone());
+                        }
+                    } else {
+                        updated
+                            .persisted
+                            .metadata
+                            .remove("linkReplacementPinnedValidator");
+                    }
+                } else {
+                    updated.persisted.metadata.remove("linkReplacementStrict206");
+                    updated
+                        .persisted
+                        .metadata
+                        .remove("linkReplacementPinnedValidator");
+                }
+
+                if let Some(ref page) = session.source_page_url {
+                    if let Ok(parsed) = Url::parse(page) {
+                        updated
+                            .persisted
+                            .metadata
+                            .insert("sourcePage".into(), sanitize_identity_url(&parsed));
+                    }
+                } else if !updated.persisted.metadata.contains_key("sourcePage") {
+                    if let Some(ref canon) = evidence.canonical_url {
+                        updated
+                            .persisted
+                            .metadata
+                            .insert("sourcePage".into(), canon.clone());
+                    }
+                }
+                updated.persisted.metadata.remove("linkReplacementStagingPath");
+                updated.persisted.metadata.remove("linkReplacementRestartOpID");
+
+                updated.persisted.bytes_downloaded = *resume_offset as i64;
+                updated.persisted.status = if auto_resume {
+                    Status::Queued
+                } else {
+                    Status::Paused
+                };
+                updated.persisted.error_message = None;
+                updated.persisted.completed_at = None;
+                clear_live(&mut updated);
+
+                // Step 5: Atomically save FIRST; rollback in-memory state if store.save fails!
+                s.jobs[idx] = updated.clone();
+                if let Err(err) = self.persist_jobs_checked(&s.jobs) {
+                    s.jobs[idx] = previous_job;
+                    return Err(LinkReplacementOperationError::PersistenceFailed(
+                        err.to_string(),
+                    ));
+                }
+                s.last_save = Some(self.inner.clock.now());
+                self.inner.events.send_replace(DownloadEvent {
+                    jobs: s.jobs.clone(),
+                });
+
+                // Re-key contiguous partial sidecar ONLY after history save succeeds
+                if session.pre_verify_partial.format == PartialFormatKind::ContiguousPart {
+                    if let Some(ref sidecar_path) = session.pre_verify_partial.sidecar_path {
+                        let identity_key = updated
+                            .persisted
+                            .public_key
+                            .as_deref()
+                            .unwrap_or(&updated.persisted.source_path);
+                        let _ = PublicHttpDownloadEngine::update_sidecar_identity(
+                            sidecar_path,
+                            identity_key,
+                            updated.persisted.expected_size.and_then(|v| u64::try_from(v).ok()),
+                            evidence.content_sha256.as_deref(),
+                            updated.persisted.metadata.get("md5").map(String::as_str),
+                            evidence.strong_etag.as_deref(),
+                            evidence.last_modified.as_deref(),
+                            evidence.origin_host.as_deref(),
+                        );
+                    }
+                }
+
+                s.next_replacement_generation += 1;
+                let next_gen = s.next_replacement_generation;
+                s.replacement_generations.insert(session.job_id, next_gen);
+                if auto_resume {
+                    s.resumed.insert(session.job_id);
+                }
+
+                Ok(LinkReplacementCommitReport {
+                    job_id: session.job_id,
+                    generation: next_gen,
+                    resume_offset: *resume_offset,
+                    verification_wire_bytes: *verification_wire_bytes,
+                    resumed_wire_bytes_baseline: 0,
+                    used_separate_restart_staging: false,
+                    staging_file_path: None,
+                })
+            })();
+            s.active_replacements.remove(&session.job_id);
+            commit_inner
+        }?;
+
+        if auto_resume {
+            self.start_next_if_needed();
+        }
+        Ok(commit_res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restart_job_with_new_link(
+        &self,
+        job_id: Uuid,
+        candidate_url: &str,
+        confirmed_by_user: bool,
+        pre_resolved: Option<ResolvedLink>,
+        source_page_url: Option<&str>,
+        is_capability_secret_url: bool,
+        allow_overwrite_final: Option<bool>,
+        auto_start: bool,
+        allow_private_for_tests: bool,
+        account_exists: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<LinkReplacementCommitReport, LinkReplacementOperationError> {
+        if !confirmed_by_user {
+            return Err(LinkReplacementOperationError::RestartRequiresConfirmation);
+        }
+        let parsed = validate_url_with_policy(candidate_url.trim(), allow_private_for_tests)
+            .map_err(|e| LinkReplacementOperationError::InvalidJobState(e.to_string()))?;
+
+        let (pinned_job, generation, pre_partial, _) = self
+            .acquire_and_quiesce_replacement(job_id, account_exists)
+            .await?;
+
+        let commit_res = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = (|| -> Result<LinkReplacementCommitReport, LinkReplacementOperationError> {
+                let idx = s
+                    .jobs
+                    .iter()
+                    .position(|j| j.persisted.id == job_id)
+                    .ok_or(LinkReplacementOperationError::JobNotFound)?;
+
+                let op_id = Uuid::new_v4().simple().to_string()[..8].to_string();
+                let dest = std::path::PathBuf::from(&pinned_job.persisted.local_path);
+                let staging_path = restart_staging_path(&dest, &op_id);
+
+                let mut updated = pinned_job.clone();
+                let safe_source = if let Some(page) = source_page_url {
+                    Url::parse(page)
+                        .map(|u| sanitize_identity_url(&u))
+                        .unwrap_or_else(|_| page.to_string())
+                } else if is_capability_secret_url {
+                    let mut stripped = parsed.clone();
+                    let _ = stripped.set_username("");
+                    let _ = stripped.set_password(None);
+                    stripped.set_fragment(None);
+                    stripped.set_query(None);
+                    stripped.to_string()
+                } else {
+                    sanitize_identity_url(&parsed)
+                };
+
+                updated.persisted.source_path = safe_source.clone();
+                if let Some(direct) = pre_resolved.and_then(|r| r.direct_url) {
+                    updated.transient_source_url = Url::parse(&direct).ok();
+                } else if is_capability_secret_url || safe_source != parsed.as_str() {
+                    updated.transient_source_url = Some(parsed.clone());
+                } else {
+                    updated.transient_source_url = None;
+                }
+
+                if matches!(
+                    updated.persisted.engine_id,
+                    Kind::Aria2 | Kind::PublicHttp | Kind::CloudPublic
+                ) {
+                    updated.persisted.engine_id = Kind::PublicHttp;
+                }
+                if let Some(ow) = allow_overwrite_final {
+                    updated.persisted.allow_overwrite = ow;
+                }
+                updated.persisted.bytes_downloaded = 0;
+                updated.persisted.status = if auto_start {
+                    Status::Queued
+                } else {
+                    Status::Paused
+                };
+                updated.persisted.error_message = None;
+                updated.persisted.completed_at = None;
+                clear_live(&mut updated);
+
+                let staging_str = staging_path.to_string_lossy().into_owned();
+                updated
+                    .persisted
+                    .metadata
+                    .insert("linkReplacementStagingPath".into(), staging_str.clone());
+                updated
+                    .persisted
+                    .metadata
+                    .insert("linkReplacementRestartOpID".into(), op_id);
+                updated
+                    .persisted
+                    .metadata
+                    .insert("resumedWireBytes".into(), "0".into());
+                updated
+                    .persisted
+                    .metadata
+                    .insert("verificationWireBytes".into(), "0".into());
+                updated
+                    .persisted
+                    .metadata
+                    .insert("linkReplacementResumeOffset".into(), "0".into());
+                updated
+                    .persisted
+                    .metadata
+                    .insert("linkReplacementGeneration".into(), generation.to_string());
+                updated.persisted.metadata.remove("linkReplacementStrict206");
+                updated
+                    .persisted
+                    .metadata
+                    .remove("linkReplacementPinnedValidator");
+
+                if let Some(ref old_p) = pre_partial.partial_path {
+                    updated.persisted.metadata.insert(
+                        "linkReplacementOldPartialPath".into(),
+                        old_p.to_string_lossy().into_owned(),
+                    );
+                }
+                if let Some(ref old_s) = pre_partial.sidecar_path {
+                    updated.persisted.metadata.insert(
+                        "linkReplacementOldSidecarPath".into(),
+                        old_s.to_string_lossy().into_owned(),
+                    );
+                }
+                if let Some(ref old_a) = pre_partial.aria2_state_path {
+                    updated.persisted.metadata.insert(
+                        "linkReplacementOldAria2Path".into(),
+                        old_a.to_string_lossy().into_owned(),
+                    );
+                }
+                if let Some(page) = source_page_url {
+                    if let Ok(parsed_page) = Url::parse(page) {
+                        updated
+                            .persisted
+                            .metadata
+                            .insert("sourcePage".into(), sanitize_identity_url(&parsed_page));
+                    }
+                }
+
+                s.jobs[idx] = updated;
+                if let Err(err) = self.persist_jobs_checked(&s.jobs) {
+                    s.jobs[idx] = pinned_job;
+                    return Err(LinkReplacementOperationError::PersistenceFailed(
+                        err.to_string(),
+                    ));
+                }
+                s.last_save = Some(self.inner.clock.now());
+                self.inner.events.send_replace(DownloadEvent {
+                    jobs: s.jobs.clone(),
+                });
+
+                Ok(LinkReplacementCommitReport {
+                    job_id,
+                    generation,
+                    resume_offset: 0,
+                    verification_wire_bytes: 0,
+                    resumed_wire_bytes_baseline: 0,
+                    used_separate_restart_staging: true,
+                    staging_file_path: Some(staging_str),
+                })
+            })();
+            s.active_replacements.remove(&job_id);
+            inner
+        }?;
+
+        if auto_start {
+            self.start_next_if_needed();
+        }
+        Ok(commit_res)
+    }
+
+    pub async fn register_browser_replacement_session(
+        &self,
+        session_id: Uuid,
+        target_job_id: Uuid,
+    ) -> Result<u64, LinkReplacementOperationError> {
+        let (job, generation, _, _) = self
+            .acquire_and_quiesce_replacement(target_job_id, None)
+            .await?;
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.active_replacements.remove(&target_job_id);
+        s.browser_replacement_sessions.insert(
+            session_id,
+            (target_job_id, generation, job.persisted.name),
+        );
+        Ok(generation)
+    }
+
+    pub fn cancel_browser_replacement_session(&self, session_id: Uuid) {
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.browser_replacement_sessions.remove(&session_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_browser_replacement_download(
+        &self,
+        session_id: Uuid,
+        suggested_filename: &str,
+        candidate_url: &str,
+        source_page_url: Option<&str>,
+        pre_resolved: Option<ResolvedLink>,
+        allow_full_prefix_read: bool,
+        verifier: &DownloadLinkReplacementVerifier,
+        account_exists: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<BrowserReplacementCandidateResult, LinkReplacementOperationError> {
+        let (target_job_id, expected_name) = {
+            let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((jid, _, name)) = s.browser_replacement_sessions.get(&session_id) else {
+                return Err(LinkReplacementOperationError::StaleOperationGeneration);
+            };
+            (*jid, name.clone())
+        };
+        let session = self
+            .verify_replacement_link(
+                target_job_id,
+                candidate_url,
+                pre_resolved,
+                source_page_url,
+                true,
+                allow_full_prefix_read,
+                verifier,
+                account_exists,
+            )
+            .await?;
+
+        let norm_exp = expected_name.trim().to_ascii_lowercase();
+        let norm_sug = suggested_filename.trim().to_ascii_lowercase();
+        let is_ambiguous = !norm_exp.is_empty() && !norm_sug.is_empty() && norm_exp != norm_sug;
+        Ok(BrowserReplacementCandidateResult {
+            target_job_id,
+            is_ambiguous_filename: is_ambiguous,
+            suggested_filename: suggested_filename.to_string(),
+            session,
+        })
+    }
+
+    async fn acquire_and_quiesce_replacement(
+        &self,
+        job_id: Uuid,
+        account_exists: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<(DownloadJob, u64, LocalPartialInspection, Option<String>), LinkReplacementOperationError> {
+        let (generation, wait_opt) = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.active_replacements.contains_key(&job_id) {
+                return Err(LinkReplacementOperationError::ConcurrentReplacementInProgress);
+            }
+            let initial = s
+                .jobs
+                .iter()
+                .find(|j| j.persisted.id == job_id)
+                .ok_or(LinkReplacementOperationError::JobNotFound)?;
+            self.validate_job_eligible_for_replacement(initial, account_exists)?;
+
+            s.next_replacement_generation += 1;
+            let gen = s.next_replacement_generation;
+            s.active_replacements.insert(job_id, gen);
+            s.replacement_generations.insert(job_id, gen);
+
+            let wait = s.running.get(&job_id).map(|r| {
+                r.control.pause();
+                r.done.clone()
+            });
+            (gen, wait)
+        };
+
+        wait_done(wait_opt).await;
+
+        let pinned_job = {
+            let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.running.contains_key(&job_id) {
+                s.active_replacements.remove(&job_id);
+                return Err(LinkReplacementOperationError::WriterDidNotStop);
+            }
+            let Some(job) = s.jobs.iter().find(|j| j.persisted.id == job_id).cloned() else {
+                s.active_replacements.remove(&job_id);
+                return Err(LinkReplacementOperationError::JobNotFound);
+            };
+            if let Err(err) = self.validate_job_eligible_for_replacement(&job, account_exists) {
+                s.active_replacements.remove(&job_id);
+                return Err(err);
+            }
+            job
+        };
+
+        let pre_partial = match LocalPartialInspection::inspect(&pinned_job, true) {
+            Ok(i) => i,
+            Err(e) => {
+                let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.active_replacements.remove(&job_id);
+                return Err(LinkReplacementOperationError::InvalidJobState(e));
+            }
+        };
+        let pre_vol = pinned_job.persisted.metadata.get(VOLUME_KEY).cloned();
+        Ok((pinned_job, generation, pre_partial, pre_vol))
+    }
+
+    fn validate_job_eligible_for_replacement(
+        &self,
+        job: &DownloadJob,
+        account_exists: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<(), LinkReplacementOperationError> {
+        let p = &job.persisted;
+        if job.is_upload()
+            || p.is_directory
+            || matches!(p.status, Status::Completed | Status::Cancelled)
+            || matches!(
+                p.engine_id,
+                Kind::P2pShare | Kind::LanShare | Kind::Torrent
+            )
+        {
+            return Err(LinkReplacementOperationError::InvalidJobState(
+                "Link replacement is only supported for unfinished file downloads.".to_string(),
+            ));
+        }
+        if let Some(check) = account_exists {
+            if !p.account_id.is_empty()
+                && !matches!(p.account_id.as_str(), "http" | "browser" | "local")
+                && !check(&p.account_id)
+            {
+                return Err(LinkReplacementOperationError::AccountUnavailable);
+            }
+        }
+        if let Some(expected_vol) = p.metadata.get(VOLUME_KEY) {
+            if !self.inner.volumes.online(expected_vol) {
+                return Err(LinkReplacementOperationError::ExternalVolumeMismatch);
+            }
+            let dest_path = std::path::PathBuf::from(&p.local_path);
+            let Ok(Some(bound)) = self.inner.volumes.bind(&dest_path) else {
+                return Err(LinkReplacementOperationError::ExternalVolumeMismatch);
+            };
+            if &bound.volume_id != expected_vol {
+                return Err(LinkReplacementOperationError::ExternalVolumeMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_post_verify_invariants_locked(
+        &self,
+        s: &State,
+        job_id: Uuid,
+        generation: u64,
+        pre_job: &DownloadJob,
+        pre_partial: &LocalPartialInspection,
+        pre_volume_id: Option<&str>,
+        account_exists: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<(), LinkReplacementOperationError> {
+        if s.replacement_generations.get(&job_id).copied() != Some(generation) {
+            return Err(LinkReplacementOperationError::StaleOperationGeneration);
+        }
+        let Some(current) = s.jobs.iter().find(|j| j.persisted.id == job_id) else {
+            return Err(LinkReplacementOperationError::JobMutatedDuringVerification);
+        };
+        if matches!(current.persisted.status, Status::Completed | Status::Cancelled)
+            || current.persisted.local_path != pre_job.persisted.local_path
+            || current.persisted.metadata.get(VOLUME_KEY).map(String::as_str) != pre_volume_id
+        {
+            return Err(LinkReplacementOperationError::JobMutatedDuringVerification);
+        }
+        self.validate_job_eligible_for_replacement(current, account_exists)?;
+
+        let post_partial = LocalPartialInspection::inspect(current, true)
+            .map_err(LinkReplacementOperationError::InvalidJobState)?;
+        if post_partial.confirmed_prefix_length != pre_partial.confirmed_prefix_length
+            || post_partial.prefix_sha256 != pre_partial.prefix_sha256
+        {
+            return Err(LinkReplacementOperationError::PartialMutatedDuringVerification);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkReplacementOperationError {
+    JobNotFound,
+    ConcurrentReplacementInProgress,
+    StaleOperationGeneration,
+    InvalidJobState(String),
+    WriterDidNotStop,
+    JobMutatedDuringVerification,
+    PartialMutatedDuringVerification,
+    ExternalVolumeMismatch,
+    AccountUnavailable,
+    PersistenceFailed(String),
+    RestartRequiresConfirmation,
+    VerificationRejected(LinkReplacementVerificationOutcome),
+}
+
+impl std::fmt::Display for LinkReplacementOperationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::JobNotFound => write!(f, "Download job was not found."),
+            Self::ConcurrentReplacementInProgress => {
+                write!(f, "A link replacement check is already in progress for this task.")
+            }
+            Self::StaleOperationGeneration => {
+                write!(f, "This replacement check is no longer current because the task changed.")
+            }
+            Self::InvalidJobState(d) => write!(f, "{d}"),
+            Self::WriterDidNotStop => {
+                write!(f, "The active transfer writer did not finish stopping cleanly.")
+            }
+            Self::JobMutatedDuringVerification => {
+                write!(f, "The download task was modified or cancelled during verification.")
+            }
+            Self::PartialMutatedDuringVerification => {
+                write!(f, "Local partial data changed during verification; auto-resume was aborted.")
+            }
+            Self::ExternalVolumeMismatch => {
+                write!(f, "The external drive for this task is disconnected or replaced by a different volume.")
+            }
+            Self::AccountUnavailable => {
+                write!(f, "The connected cloud account for this task is no longer available.")
+            }
+            Self::PersistenceFailed(d) => write!(f, "Failed to save updated task state: {d}"),
+            Self::RestartRequiresConfirmation => {
+                write!(f, "Explicit user confirmation is required before restarting from scratch.")
+            }
+            Self::VerificationRejected(outcome) => write!(f, "{outcome:?}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkReplacementOperationError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkReplacementVerifySession {
+    pub job_id: Uuid,
+    pub generation: u64,
+    pub candidate_url: String,
+    pub outcome: LinkReplacementVerificationOutcome,
+    pub pre_verify_partial: LocalPartialInspection,
+    pub pre_verify_account_id: String,
+    pub pre_verify_volume_id: Option<String>,
+    pub source_page_url: Option<String>,
+    pub transient_direct_url: Option<String>,
+    pub is_capability_secret_url: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkReplacementCommitReport {
+    pub job_id: Uuid,
+    pub generation: u64,
+    pub resume_offset: u64,
+    pub verification_wire_bytes: u64,
+    pub resumed_wire_bytes_baseline: u64,
+    pub used_separate_restart_staging: bool,
+    pub staging_file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserReplacementCandidateResult {
+    pub target_job_id: Uuid,
+    pub is_ambiguous_filename: bool,
+    pub suggested_filename: String,
+    pub session: LinkReplacementVerifySession,
+}
+
+fn restart_staging_path(dest: &std::path::Path, op_id: &str) -> std::path::PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| std::path::Path::new(""));
+    match dest.file_name() {
+        Some(name) => {
+            let mut os = std::ffi::OsString::from(".");
+            os.push(name);
+            os.push(format!(".downdone.restart-{op_id}.part"));
+            parent.join(os)
+        }
+        None => {
+            let mut os = std::ffi::OsString::from(dest.as_os_str());
+            os.push(format!(".downdone.restart-{op_id}.part"));
+            std::path::PathBuf::from(os)
+        }
     }
 }

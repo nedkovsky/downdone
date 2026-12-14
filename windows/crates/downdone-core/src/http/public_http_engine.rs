@@ -75,6 +75,36 @@ impl PublicHttpDownloadEngine {
         sidecar_file_path(partial_path)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_sidecar_identity(
+        sidecar_path: &Path,
+        identity_key: &str,
+        expected_size: Option<u64>,
+        sha256: Option<&str>,
+        md5: Option<&str>,
+        strong_etag: Option<&str>,
+        last_modified: Option<&str>,
+        origin_host: Option<&str>,
+    ) -> io::Result<()> {
+        let new_identity = Self::partial_identity(
+            identity_key,
+            "",
+            expected_size,
+            normalized_hex(sha256).as_deref(),
+            normalized_hex(md5).as_deref(),
+        );
+        let sidecar = PublicPartialSidecar {
+            identity: new_identity,
+            etag: strong_etag.map(str::to_string),
+            last_modified: last_modified.map(str::to_string),
+            expected_size,
+            url: Some(identity_key.to_string()),
+            origin_host: origin_host.map(|h| h.to_lowercase()),
+            sha256: normalized_hex(sha256),
+        };
+        write_sidecar(&sidecar, sidecar_path)
+    }
+
     pub fn partial_identity(
         public_key: &str,
         api_path: &str,
@@ -335,6 +365,39 @@ impl PublicHttpDownloadEngine {
         control: &JobControl,
         on_progress: &ProgressSink,
     ) -> DownloadExecutionOutcome {
+        self.download_file_verified_with_options(
+            source,
+            dest,
+            expected_size,
+            expected_sha256,
+            expected_md5,
+            allow_overwrite,
+            is_folder_item,
+            None,
+            false,
+            None,
+            control,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_file_verified_with_options(
+        &self,
+        source: FileDownloadSource<'_>,
+        dest: &Path,
+        expected_size: Option<u64>,
+        expected_sha256: Option<&str>,
+        expected_md5: Option<&str>,
+        allow_overwrite: bool,
+        is_folder_item: bool,
+        staging_override: Option<&Path>,
+        strict_206_resume: bool,
+        pinned_validator: Option<&str>,
+        control: &JobControl,
+        on_progress: &ProgressSink,
+    ) -> DownloadExecutionOutcome {
         if control.is_cancelled() {
             return DownloadExecutionOutcome::Cancelled;
         }
@@ -435,9 +498,22 @@ impl PublicHttpDownloadEngine {
             }
         }
 
-        let part_path = part_file_path(dest);
+        let part_path = staging_override
+            .map(PathBuf::from)
+            .unwrap_or_else(|| part_file_path(dest));
         let sidecar_path = sidecar_file_path(&part_path);
         let sidecar_url = (!identity_pk.trim().is_empty()).then(|| identity_pk.to_string());
+        if strict_206_resume && part_path.is_file() {
+            let existing_ok = read_sidecar(&sidecar_path)
+                .await
+                .is_some_and(|s| s.identity == identity);
+            if !existing_ok {
+                return DownloadExecutionOutcome::Failed(
+                    "Local partial sidecar does not match verified replacement identity."
+                        .to_string(),
+                );
+            }
+        }
         let mut sidecar = match Self::prepare_partial_and_sidecar(
             &part_path,
             &sidecar_path,
@@ -524,6 +600,11 @@ impl PublicHttpDownloadEngine {
                 && !self.allow_private_for_tests
                 && self.yandex_api_base_url.is_none();
 
+            let effective_dest = if staging_override.is_some() {
+                resolve_non_overwriting_destination(dest, allow_overwrite)
+            } else {
+                dest.to_path_buf()
+            };
             match self
                 .attempt_http_stream(
                     &target_url,
@@ -531,12 +612,14 @@ impl PublicHttpDownloadEngine {
                     &part_path,
                     &sidecar_path,
                     &mut sidecar,
-                    dest,
+                    &effective_dest,
                     expected_size,
                     norm_sha256.as_deref(),
                     norm_md5.as_deref(),
                     allow_overwrite,
                     is_folder_item,
+                    strict_206_resume,
+                    pinned_validator,
                     control,
                     on_progress,
                 )
@@ -700,6 +783,8 @@ impl PublicHttpDownloadEngine {
         expected_md5: Option<&str>,
         allow_overwrite: bool,
         is_folder_item: bool,
+        strict_206_resume: bool,
+        pinned_validator: Option<&str>,
         control: &JobControl,
         on_progress: &ProgressSink,
     ) -> Result<(), StreamAttemptOutcome> {
@@ -720,9 +805,12 @@ impl PublicHttpDownloadEngine {
             }
         }
 
+        let effective_strict_206 = strict_206_resume && existing_bytes > 0;
         let range_header = (existing_bytes > 0).then(|| format!("bytes={existing_bytes}-"));
         let if_range = if existing_bytes > 0 {
-            sidecar.if_range_validator().map(str::to_string)
+            pinned_validator
+                .map(str::to_string)
+                .or_else(|| sidecar.if_range_validator().map(str::to_string))
         } else {
             None
         };
@@ -898,6 +986,11 @@ impl PublicHttpDownloadEngine {
             }
             (existing_bytes > 0, expected_total, parsed.total == Some(0))
         } else if status == 200 {
+            if effective_strict_206 {
+                return Err(StreamAttemptOutcome::Fatal(
+                    StrictResumeValidationError::UnexpectedHttp200OnResume.to_string(),
+                ));
+            }
             sidecar.update_validators(etag, last_modified, true);
             write_sidecar(sidecar, sidecar_path).map_err(|e| {
                 StreamAttemptOutcome::Fatal(format!("failed updating sidecar: {e}"))
@@ -1008,6 +1101,7 @@ impl PublicHttpDownloadEngine {
                             total_bytes: total_bytes.map(|t| t as i64),
                             speed,
                             eta,
+                            resumed_wire_bytes: Some(written_bytes.saturating_sub(start_bytes)),
                             ..Default::default()
                         });
                         last_emit = Some(Instant::now());
@@ -1095,17 +1189,20 @@ impl PublicHttpDownloadEngine {
             }
         }
 
+        let resumed_wire = written_bytes.saturating_sub(start_bytes);
         finalize_partial_file(part_path, sidecar_path, dest, allow_overwrite)
             .await
             .map_err(StreamAttemptOutcome::Fatal)?;
 
-        emit_completed_progress(
-            actual_size,
-            expected_size.or(Some(actual_size)),
-            dest,
-            is_folder_item,
-            on_progress,
-        );
+        on_progress(DownloadEngineProgress {
+            bytes_downloaded: actual_size as i64,
+            total_bytes: expected_size.or(Some(actual_size)).map(|t| t as i64),
+            eta: Some(0.0),
+            delivered_destination: (!is_folder_item).then(|| dest.to_path_buf()),
+            delivered_is_directory: (!is_folder_item).then_some(false),
+            resumed_wire_bytes: Some(resumed_wire),
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -1267,7 +1364,23 @@ impl DownloadEngine for PublicHttpDownloadEngine {
             target_url.as_str()
         };
 
-        self.download_file_verified(
+        let staging_override = job
+            .persisted
+            .metadata
+            .get("linkReplacementStagingPath")
+            .map(PathBuf::from);
+        let strict_206_resume = job
+            .persisted
+            .metadata
+            .get("linkReplacementStrict206")
+            .is_some_and(|v| v == "true");
+        let pinned_validator = job
+            .persisted
+            .metadata
+            .get("linkReplacementPinnedValidator")
+            .map(String::as_str);
+
+        self.download_file_verified_with_options(
             FileDownloadSource::Direct {
                 url: &target_url,
                 identity_key,
@@ -1278,6 +1391,9 @@ impl DownloadEngine for PublicHttpDownloadEngine {
             expected_md5.as_deref(),
             job.persisted.allow_overwrite,
             false,
+            staging_override.as_deref(),
+            strict_206_resume,
+            pinned_validator,
             &control,
             &on_progress,
         )
@@ -1445,6 +1561,29 @@ fn resolve_yandex_single_source(job: &DownloadJob) -> Option<(String, String)> {
 
     normalize_yandex_public_key_str(&job.persisted.source_path)
         .map(|norm| (norm, "/".to_string()))
+}
+
+fn resolve_non_overwriting_destination(dest: &Path, allow_overwrite: bool) -> PathBuf {
+    if allow_overwrite || !dest.exists() {
+        return dest.to_path_buf();
+    }
+    let parent = dest.parent().unwrap_or_else(|| Path::new(""));
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = dest.extension().and_then(|s| s.to_str());
+    for idx in 1..=999 {
+        let name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({idx}).{e}"),
+            _ => format!("{stem} ({idx})"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest.to_path_buf()
 }
 
 fn emit_completed_progress(

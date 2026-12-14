@@ -34,31 +34,63 @@ final class PublicDownloadEngineAdapter: PausableDownloadEngine {
             throw DownloadEngineError.pausedByUser
         }
 
-        guard let publicKey = job.publicKey else {
-            throw DownloadEngineError.missingPublicKey
-        }
-
         let engine = self.engine
+        let stagingOverride: URL? = job.metadata["linkReplacementStagingPath"].map { URL(fileURLWithPath: $0) }
+        let strict206 = job.metadata["linkReplacementStrict206"] == "true"
+        let pinnedValidator = job.metadata["linkReplacementPinnedValidator"]
+        let directURL = job.transientSourceURL ?? URL(string: job.sourcePath)
+
         let task = Task {
-            try await engine.download(
-                publicKey: publicKey,
-                sourcePath: job.sourcePath,
-                isDirectory: job.isDirectory,
-                destinationURL: job.destinationURL,
-                expectedSize: job.expectedSize,
-                allowOverwrite: job.allowOverwrite,
-                expectedSHA256: job.metadata["sha256"],
-                expectedMD5: job.metadata["md5"],
-                progress: { snapshot in
-                    let mapped = DownloadEngineProgress(
-                        bytes: snapshot.bytes,
-                        totalBytes: snapshot.totalBytes
-                    )
-                    Task { @MainActor in
-                        progress(mapped)
+            if let publicKey = job.publicKey,
+               stagingOverride == nil,
+               !strict206 {
+                try await engine.download(
+                    publicKey: publicKey,
+                    sourcePath: job.sourcePath,
+                    isDirectory: job.isDirectory,
+                    destinationURL: job.destinationURL,
+                    expectedSize: job.expectedSize,
+                    allowOverwrite: job.allowOverwrite,
+                    expectedSHA256: job.metadata["sha256"],
+                    expectedMD5: job.metadata["md5"],
+                    progress: { snapshot in
+                        let mapped = DownloadEngineProgress(
+                            bytes: snapshot.bytes,
+                            totalBytes: snapshot.totalBytes,
+                            resumedWireBytes: snapshot.wireBytes
+                        )
+                        Task { @MainActor in
+                            progress(mapped)
+                        }
                     }
-                }
-            )
+                )
+            } else if let directURL {
+                let identityKey = job.publicKey ?? job.sourcePath
+                try await engine.downloadDirectFile(
+                    directURL: directURL,
+                    identityKey: identityKey,
+                    destinationURL: job.destinationURL,
+                    partialURLOverride: stagingOverride,
+                    expectedSize: job.expectedSize,
+                    allowOverwrite: job.allowOverwrite,
+                    expectedSHA256: job.metadata["sha256"],
+                    expectedMD5: job.metadata["md5"],
+                    strict206Resume: strict206,
+                    pinnedValidator: pinnedValidator,
+                    progress: { snapshot in
+                        let mapped = DownloadEngineProgress(
+                            bytes: snapshot.bytes,
+                            totalBytes: snapshot.totalBytes,
+                            resumedWireBytes: snapshot.wireBytes
+                        )
+                        Task { @MainActor in
+                            progress(mapped)
+                        }
+                    }
+                )
+            } else {
+                throw DownloadEngineError.missingPublicKey
+            }
         }
         runningTasks[job.id] = task
 
