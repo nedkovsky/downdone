@@ -977,6 +977,7 @@ fn make_file_entry(
         expected_size_bytes: size,
         expected_modified_at_ms: mod_ms,
         verified_content_version: content_version,
+        verified_sha256_hex: None,
         bookmark_b64: None,
         readable: true,
         last_checked_at_ms: now_ms,

@@ -19,6 +19,14 @@ use downdone_core::spaces::sync::{
     SharedSpaceMoveItemPayload, SharedSpaceOpOutcome, SharedSpaceSyncEngine,
     SharedSpaceUpdateNotePayload,
 };
+use downdone_core::spaces::transfer::{
+    sha256_hex_of_file, SharedSpaceBindingHealth, SharedSpaceRelinkResult,
+    SharedSpaceResumeCheckpoint, SharedSpaceTransferEngine, SharedSpaceTransferError,
+    DEFAULT_CHUNK_SIZE,
+};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 use downdone_core::spaces::store::{
     SharedSpaceDocument, SharedSpaceStore, SharedSpaceStoreError,
@@ -893,4 +901,420 @@ fn sync_engine_publish_conflicts_tombstone_and_10k_pagination() {
         total_wire_bytes,
         elapsed_ms
     );
+}
+
+#[derive(Debug, Deserialize)]
+struct TransferCasesBundle {
+    files: Vec<TransferSyntheticSpec>,
+    interrupt_after_bytes: u64,
+    same_size_replacement_seed_byte: u8,
+    large_offset_case: LargeOffsetCase,
+}
+
+#[derive(Debug, Deserialize)]
+struct TransferSyntheticSpec {
+    rel_path: String,
+    size_bytes: usize,
+    seed_byte: u8,
+    stride: u8,
+}
+
+#[derive(Debug, Deserialize)]
+struct LargeOffsetCase {
+    virtual_size_bytes: u64,
+    resume_offset: u64,
+    expected_remaining_bytes: u64,
+    expected_tail_window_start: u64,
+    expected_tail_window_length: u64,
+}
+
+#[test]
+fn transfer_engine_selective_resume_relink_revocation_toctou_and_4gb_math() {
+    let tc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/stage7/transfer-cases.json");
+    let cases: TransferCasesBundle =
+        serde_json::from_str(&fs::read_to_string(tc_path).expect("read transfer-cases.json"))
+            .expect("decode transfer-cases.json");
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let store = SharedSpaceStore::open(temp_dir.path()).expect("open store");
+    let ctrl = SharedSpaceAccessController::new(&store);
+    let sync = SharedSpaceSyncEngine::new(&store, &ctrl);
+    let xfer = SharedSpaceTransferEngine::new(&store);
+
+    let org = SpaceDeviceIdentity::generate().expect("org");
+    let boris = SpaceDeviceIdentity::generate().expect("boris");
+    let anya = SpaceDeviceIdentity::generate().expect("anya");
+    let now_ms = 1_765_700_000_000_i64;
+
+    let created = ctrl
+        .create_space("Transfer Space", SpaceMode::Folder, &org, "Org", None, None, None, now_ms)
+        .expect("create space");
+    let space_id = created.document.space.space_id.clone();
+
+    for (dev, name) in [(&boris, "Boris"), (&anya, "Anya")] {
+        ctrl.submit_join_request(
+            &space_id,
+            &created.invite_link.invite_id,
+            Some(&created.invite_link.invite_secret_hash_hex()),
+            &dev.device_id,
+            &dev.public_key_b64(),
+            name,
+            None,
+            false,
+            now_ms + 10,
+        )
+        .expect("join");
+        ctrl.admit_pending_member(&space_id, &org.device_id, &dev.device_id, SpaceRole::Member, now_ms + 20)
+            .expect("admit");
+    }
+
+    let owner_src = temp_dir.path().join("xfer-owner-src");
+    let dest_dir = temp_dir.path().join("xfer-dest");
+    fs::create_dir_all(&owner_src).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+
+    for spec in &cases.files {
+        let fpath = owner_src.join(&spec.rel_path);
+        fs::create_dir_all(fpath.parent().unwrap()).unwrap();
+        let bytes: Vec<u8> = (0..spec.size_bytes)
+            .map(|i| spec.seed_byte.wrapping_add(((i * spec.stride as usize) & 0xff) as u8))
+            .collect();
+        fs::write(&fpath, &bytes).unwrap();
+    }
+
+    let project_root = owner_src.join("Проект");
+    let (_, ops) = sync
+        .prepare_local_publish(&space_id, &boris, &[project_root.as_path()], None, now_ms + 100)
+        .unwrap();
+    for op in &ops {
+        sync.apply_signed_operation(&space_id, op, now_ms + 110).unwrap();
+    }
+
+    let doc = store.load_space_document(&space_id).unwrap().unwrap();
+    let files: Vec<_> = doc.items.iter().filter(|i| i.kind == SpaceItemKind::File).collect();
+    assert_eq!(files.len(), 3);
+    for f in &files {
+        xfer.cache_binding_sha256(&space_id, &f.item_id).unwrap();
+    }
+    let bindings: HashMap<String, _> = store
+        .load_local_bindings(&space_id)
+        .unwrap()
+        .into_iter()
+        .map(|b| (b.item_id.clone(), b))
+        .collect();
+
+    // 1. 1-of-3 selective download + interrupt + strict tail-hash resume + collision safety
+    let item0 = files[0];
+    let binding0 = bindings.get(&item0.item_id).unwrap().clone();
+    let cp_path = temp_dir.path().join("xfer-cp-0.json");
+    let grant0 = xfer
+        .issue_transfer_grant(&space_id, &item0.item_id, &anya.device_id, None, &org, now_ms + 200)
+        .unwrap();
+
+    let drop_err = xfer
+        .execute_direct_transfer(
+            &grant0,
+            &org.public_key_b64(),
+            &space_id,
+            doc.space.access_generation,
+            Some(&anya.device_id),
+            &binding0,
+            None,
+            item0.file.as_ref().unwrap(),
+            &dest_dir,
+            DEFAULT_CHUNK_SIZE,
+            Some(&cp_path),
+            None,
+            None,
+            || false,
+            || now_ms + 210,
+            Some(cases.interrupt_after_bytes),
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(drop_err, SharedSpaceTransferError::IoFailed(_)));
+    assert!(cp_path.exists());
+
+    let grant0_resume = xfer
+        .issue_transfer_grant(&space_id, &item0.item_id, &anya.device_id, None, &org, now_ms + 300)
+        .unwrap();
+    let metrics = xfer
+        .execute_direct_transfer(
+            &grant0_resume,
+            &org.public_key_b64(),
+            &space_id,
+            doc.space.access_generation,
+            Some(&anya.device_id),
+            &binding0,
+            None,
+            item0.file.as_ref().unwrap(),
+            &dest_dir,
+            DEFAULT_CHUNK_SIZE,
+            Some(&cp_path),
+            None,
+            None,
+            || false,
+            || now_ms + 310,
+            None,
+            None,
+        )
+        .unwrap();
+    let expected_sha0 = sha256_hex_of_file(Path::new(&binding0.local_path)).unwrap();
+    assert_eq!(metrics.resumed_from_offset, cases.interrupt_after_bytes);
+    assert_eq!(metrics.retransmitted_bytes, 0);
+    assert_eq!(metrics.verified_sha256_hex, expected_sha0);
+    assert!(!dest_dir.join(&files[1].file.as_ref().unwrap().relative_path).exists());
+
+    let grant_dup = xfer
+        .issue_transfer_grant(&space_id, &item0.item_id, &anya.device_id, None, &org, now_ms + 320)
+        .unwrap();
+    let dup_metrics = xfer
+        .execute_direct_transfer(
+            &grant_dup,
+            &org.public_key_b64(),
+            &space_id,
+            doc.space.access_generation,
+            Some(&anya.device_id),
+            &binding0,
+            None,
+            item0.file.as_ref().unwrap(),
+            &dest_dir,
+            DEFAULT_CHUNK_SIZE,
+            None,
+            None,
+            None,
+            || false,
+            || now_ms + 330,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_ne!(dup_metrics.final_path, metrics.final_path);
+
+    // 2. Mid-transfer revocation & 120s organizer lease expiry
+    let item1 = files[1];
+    let binding1 = bindings.get(&item1.item_id).unwrap().clone();
+    let grant_revoke = xfer
+        .issue_transfer_grant(&space_id, &item1.item_id, &anya.device_id, None, &org, now_ms + 400)
+        .unwrap();
+    let revoke_flag = AtomicBool::new(false);
+    let rev_err = xfer
+        .execute_direct_transfer(
+            &grant_revoke,
+            &org.public_key_b64(),
+            &space_id,
+            doc.space.access_generation,
+            Some(&anya.device_id),
+            &binding1,
+            None,
+            item1.file.as_ref().unwrap(),
+            &dest_dir,
+            DEFAULT_CHUNK_SIZE,
+            None,
+            None,
+            None,
+            || {
+                let cur = revoke_flag.swap(true, Ordering::SeqCst);
+                cur
+            },
+            || now_ms + 410,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rev_err,
+        SharedSpaceTransferError::RevokedDuringTransfer { .. }
+    ));
+
+    let tick_calls = AtomicUsize::new(0);
+    let lease_err = xfer
+        .execute_direct_transfer(
+            &grant_revoke,
+            &org.public_key_b64(),
+            &space_id,
+            doc.space.access_generation,
+            Some(&anya.device_id),
+            &binding1,
+            None,
+            item1.file.as_ref().unwrap(),
+            &dest_dir,
+            DEFAULT_CHUNK_SIZE,
+            None,
+            None,
+            None,
+            || false,
+            || {
+                if tick_calls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    grant_revoke.expires_at_ms + 1
+                } else {
+                    now_ms + 410
+                }
+            },
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(lease_err, SharedSpaceTransferError::LeaseExpiredPaused);
+
+    // 3. SSD swap with same volumeName -> VolumeDisconnected
+    assert_eq!(
+        xfer.inspect_local_binding(&binding0, Some("different-uuid-same-label")),
+        SharedSpaceBindingHealth::VolumeDisconnected
+    );
+
+    // 4. Stale version checkpoint blocks resume, same-size overwrite -> VersionChanged, move + relink
+    let stale_part = PathBuf::from(format!(
+        "{}.downdone-part",
+        dest_dir.join(&item0.file.as_ref().unwrap().relative_path).display()
+    ));
+    fs::write(&stale_part, vec![0x41u8; 65_536]).unwrap();
+    fs::write(
+        &cp_path,
+        serde_json::to_vec(&SharedSpaceResumeCheckpoint {
+            space_id: space_id.clone(),
+            item_id: item0.item_id.clone(),
+            content_version: "v0-stale".to_string(),
+            total_bytes: item0.file.as_ref().unwrap().size_bytes,
+            received_bytes: 65_536,
+            tail_sha256_hex: "a".repeat(64),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let restart_err = xfer
+        .execute_direct_transfer(
+            &grant0_resume,
+            &org.public_key_b64(),
+            &space_id,
+            doc.space.access_generation,
+            Some(&anya.device_id),
+            &binding0,
+            None,
+            item0.file.as_ref().unwrap(),
+            &dest_dir,
+            DEFAULT_CHUNK_SIZE,
+            Some(&cp_path),
+            None,
+            None,
+            || false,
+            || now_ms + 450,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(restart_err, SharedSpaceTransferError::CleanRestartRequired);
+
+    let orig_bytes = fs::read(&binding0.local_path).unwrap();
+    fs::write(
+        &binding0.local_path,
+        vec![cases.same_size_replacement_seed_byte; orig_bytes.len()],
+    )
+    .unwrap();
+    assert_eq!(
+        xfer.inspect_local_binding(&binding0, None),
+        SharedSpaceBindingHealth::VersionChanged
+    );
+    fs::write(&binding0.local_path, &orig_bytes).unwrap();
+    let moved_path = temp_dir.path().join("moved-clip.bin");
+    fs::rename(&binding0.local_path, &moved_path).unwrap();
+    assert_eq!(
+        xfer.inspect_local_binding(&binding0, None),
+        SharedSpaceBindingHealth::FileMoved
+    );
+    assert!(matches!(
+        xfer.relink_local_file(
+            &space_id,
+            &item0.item_id,
+            &moved_path,
+            &binding0.volume_identifier,
+            &binding0.volume_name,
+            now_ms + 500
+        )
+        .unwrap(),
+        SharedSpaceRelinkResult::Restored(_)
+    ));
+    let diff_path = temp_dir.path().join("different-clip.bin");
+    fs::write(&diff_path, vec![cases.same_size_replacement_seed_byte; 1024]).unwrap();
+    assert!(matches!(
+        xfer.relink_local_file(
+            &space_id,
+            &item0.item_id,
+            &diff_path,
+            &binding0.volume_identifier,
+            &binding0.volume_name,
+            now_ms + 510
+        )
+        .unwrap(),
+        SharedSpaceRelinkResult::DifferentContent { .. }
+    ));
+
+    // 5. Modified during read (TOCTOU) & Insufficient disk space & >4 GiB math
+    let item2 = files[2];
+    let binding2 = bindings.get(&item2.item_id).unwrap().clone();
+    let grant_toctou = xfer
+        .issue_transfer_grant(&space_id, &item2.item_id, &anya.device_id, None, &org, now_ms + 600)
+        .unwrap();
+    let toctou_err = xfer
+        .execute_direct_transfer(
+            &grant_toctou,
+            &org.public_key_b64(),
+            &space_id,
+            doc.space.access_generation,
+            Some(&anya.device_id),
+            &binding2,
+            None,
+            item2.file.as_ref().unwrap(),
+            &dest_dir,
+            16_384,
+            None,
+            None,
+            None,
+            || false,
+            || now_ms + 610,
+            None,
+            Some(16_384),
+        )
+        .unwrap_err();
+    assert_eq!(toctou_err, SharedSpaceTransferError::ModifiedDuringRead);
+
+    let refreshed_binding0 = store
+        .load_local_bindings(&space_id)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.item_id == item0.item_id)
+        .unwrap();
+    let space_err = xfer
+        .execute_direct_transfer(
+            &grant_dup,
+            &org.public_key_b64(),
+            &space_id,
+            doc.space.access_generation,
+            Some(&anya.device_id),
+            &refreshed_binding0,
+            None,
+            item0.file.as_ref().unwrap(),
+            &dest_dir,
+            DEFAULT_CHUNK_SIZE,
+            None,
+            None,
+            Some(1024),
+            || false,
+            || now_ms + 335,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(space_err, SharedSpaceTransferError::InsufficientDiskSpace);
+
+    let large = SharedSpaceTransferEngine::verify_large_offset_64bit_math(
+        cases.large_offset_case.virtual_size_bytes,
+        cases.large_offset_case.resume_offset,
+        DEFAULT_CHUNK_SIZE,
+    )
+    .unwrap();
+    assert_eq!(large.remaining_bytes, cases.large_offset_case.expected_remaining_bytes);
+    assert_eq!(large.tail_window_start, cases.large_offset_case.expected_tail_window_start);
+    assert_eq!(large.tail_window_length, cases.large_offset_case.expected_tail_window_length);
 }

@@ -202,6 +202,8 @@ pub struct SpaceLocalFileBinding {
     pub expected_modified_at_ms: i64,
     pub verified_content_version: String,
     #[serde(default)]
+    pub verified_sha256_hex: Option<String>,
+    #[serde(default)]
     pub bookmark_b64: Option<String>,
     pub readable: bool,
     pub last_checked_at_ms: i64,

@@ -113,6 +113,52 @@ struct VerifyStage7Spaces {
         }
     }
 
+    struct TransferCasesBundle: Codable {
+        struct SyntheticSpec: Codable {
+            let name: String
+            let relPath: String
+            let sizeBytes: Int
+            let seedByte: UInt8
+            let stride: UInt8
+
+            enum CodingKeys: String, CodingKey {
+                case name
+                case relPath = "rel_path"
+                case sizeBytes = "size_bytes"
+                case seedByte = "seed_byte"
+                case stride
+            }
+        }
+
+        struct LargeOffsetCase: Codable {
+            let virtualSizeBytes: UInt64
+            let resumeOffset: UInt64
+            let expectedRemainingBytes: UInt64
+            let expectedTailWindowStart: UInt64
+            let expectedTailWindowLength: UInt64
+
+            enum CodingKeys: String, CodingKey {
+                case virtualSizeBytes = "virtual_size_bytes"
+                case resumeOffset = "resume_offset"
+                case expectedRemainingBytes = "expected_remaining_bytes"
+                case expectedTailWindowStart = "expected_tail_window_start"
+                case expectedTailWindowLength = "expected_tail_window_length"
+            }
+        }
+
+        let files: [SyntheticSpec]
+        let interruptAfterBytes: UInt64
+        let sameSizeReplacementSeedByte: UInt8
+        let largeOffsetCase: LargeOffsetCase
+
+        enum CodingKeys: String, CodingKey {
+            case files
+            case interruptAfterBytes = "interrupt_after_bytes"
+            case sameSizeReplacementSeedByte = "same_size_replacement_seed_byte"
+            case largeOffsetCase = "large_offset_case"
+        }
+    }
+
     static func mapLinkError(_ error: SharedSpaceLinkError) -> String {
         switch error {
         case .invalidURL: "invalid_url"
@@ -793,6 +839,359 @@ struct VerifyStage7Spaces {
         check(
             totalPagedItems == 10_000 && maxPageBytes <= SharedSpaceLimits.current.maxSnapshotPageBytes,
             "10,000-card pagination keeps all \(benchPages.count) pages <= 512 KiB (maxPageBytes=\(maxPageBytes), totalWireBytes=\(totalWireBytes), elapsedMs=\(String(format: "%.1f", benchElapsedMs)))"
+        )
+
+        // 12. Stage 7.4 Direct Retrieval, Resume, Relink, Revocation, Lease Expiry, TOCTOU & >4 GiB Math
+        let transferCasesURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("fixtures/stage7/transfer-cases.json")
+        let transferCases = try JSONDecoder().decode(
+            TransferCasesBundle.self,
+            from: try Data(contentsOf: transferCasesURL)
+        )
+
+        let xferSpaceCreated = try access.createSpace(
+            title: "Transfer Space",
+            mode: .folder,
+            organizerIdentity: orgIdentity,
+            organizerDisplayName: "Org",
+            nowMs: baseNow
+        )
+        let xSpaceId = xferSpaceCreated.document.space.spaceId
+        try access.submitJoinRequest(
+            spaceId: xSpaceId,
+            inviteId: xferSpaceCreated.inviteLink.inviteId,
+            providedSecretHashHex: xferSpaceCreated.inviteLink.inviteSecretHashHex,
+            deviceId: m1Id.deviceId,
+            publicKeyB64: m1Id.publicKeyB64,
+            displayName: "Boris",
+            isTemporaryGuest: false,
+            nowMs: baseNow + 10
+        )
+        try access.admitPendingMember(
+            spaceId: xSpaceId,
+            actorDeviceId: orgIdentity.deviceId,
+            targetDeviceId: m1Id.deviceId,
+            assignedRole: .member,
+            nowMs: baseNow + 20
+        )
+        try access.submitJoinRequest(
+            spaceId: xSpaceId,
+            inviteId: xferSpaceCreated.inviteLink.inviteId,
+            providedSecretHashHex: xferSpaceCreated.inviteLink.inviteSecretHashHex,
+            deviceId: m2Id.deviceId,
+            publicKeyB64: m2Id.publicKeyB64,
+            displayName: "Anya",
+            isTemporaryGuest: false,
+            nowMs: baseNow + 30
+        )
+        try access.admitPendingMember(
+            spaceId: xSpaceId,
+            actorDeviceId: orgIdentity.deviceId,
+            targetDeviceId: m2Id.deviceId,
+            assignedRole: .member,
+            nowMs: baseNow + 40
+        )
+
+        let ownerSourceDir = accessDir.appendingPathComponent("xfer-owner-src", isDirectory: true)
+        let destDir = accessDir.appendingPathComponent("xfer-dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: ownerSourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        var fileURLs: [URL] = []
+        for spec in transferCases.files {
+            let fURL = ownerSourceDir.appendingPathComponent(spec.relPath)
+            try FileManager.default.createDirectory(at: fURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var bytes = Data(count: spec.sizeBytes)
+            for idx in 0..<spec.sizeBytes {
+                bytes[idx] = spec.seedByte &+ UInt8((idx * Int(spec.stride)) & 0xff)
+            }
+            try bytes.write(to: fURL)
+            fileURLs.append(fURL)
+        }
+
+        let (_, pubXferOps) = try syncEngine.prepareLocalPublish(
+            spaceId: xSpaceId,
+            identity: m1Id,
+            urls: [ownerSourceDir.appendingPathComponent("Проект", isDirectory: true)],
+            nowMs: baseNow + 100
+        )
+        for op in pubXferOps {
+            _ = try syncEngine.applySignedOperation(spaceId: xSpaceId, operation: op, nowMs: baseNow + 110)
+        }
+        let xEngine = SharedSpaceTransferEngine(store: accessStore)
+        let docX = try accessStore.loadSpaceDocument(spaceId: xSpaceId)!
+        let publishedFiles = docX.items.filter { $0.kind == .file }
+        check(publishedFiles.count == 3, "3 owner files published for selective retrieval")
+        for f in publishedFiles {
+            _ = try xEngine.cacheBindingSha256(spaceId: xSpaceId, itemId: f.itemId)
+        }
+        let bindingsMap = Dictionary(
+            uniqueKeysWithValues: (try accessStore.loadLocalBindings(spaceId: xSpaceId)).map { ($0.itemId, $0) }
+        )
+
+        // 12a. Download 1-of-3 with interruption + verified resume + zero extra bindings on recipient
+        let selectedItem = publishedFiles[0]
+        var selectedBinding = bindingsMap[selectedItem.itemId]!
+        let checkpointURL = accessDir.appendingPathComponent("xfer-cp-0.json")
+        let grant1 = try xEngine.issueTransferGrant(
+            spaceId: xSpaceId,
+            itemId: selectedItem.itemId,
+            requesterDeviceId: m2Id.deviceId,
+            organizerIdentity: orgIdentity,
+            nowMs: baseNow + 200
+        )
+
+        var interruptedAsExpected = false
+        do {
+            _ = try xEngine.executeDirectTransfer(
+                grant: grant1,
+                organizerPublicKeyB64: orgIdentity.publicKeyB64,
+                expectedSpaceId: xSpaceId,
+                expectedAccessGeneration: docX.space.accessGeneration,
+                expectedRequesterDeviceId: m2Id.deviceId,
+                ownerBinding: selectedBinding,
+                fileMetadata: selectedItem.file!,
+                destinationDirectory: destDir,
+                checkpointURL: checkpointURL,
+                nowProvider: { baseNow + 210 },
+                interruptAfterBytes: transferCases.interruptAfterBytes
+            )
+        } catch SharedSpaceTransferError.ioFailed("connection_interrupted") {
+            interruptedAsExpected = true
+        }
+        check(interruptedAsExpected && FileManager.default.fileExists(atPath: checkpointURL.path), "mid-transfer drop saves verified resume checkpoint")
+
+        let grant1Resume = try xEngine.issueTransferGrant(
+            spaceId: xSpaceId,
+            itemId: selectedItem.itemId,
+            requesterDeviceId: m2Id.deviceId,
+            organizerIdentity: orgIdentity,
+            nowMs: baseNow + 300
+        )
+        let metricsResumed = try xEngine.executeDirectTransfer(
+            grant: grant1Resume,
+            organizerPublicKeyB64: orgIdentity.publicKeyB64,
+            expectedSpaceId: xSpaceId,
+            expectedAccessGeneration: docX.space.accessGeneration,
+            expectedRequesterDeviceId: m2Id.deviceId,
+            ownerBinding: selectedBinding,
+            fileMetadata: selectedItem.file!,
+            destinationDirectory: destDir,
+            checkpointURL: checkpointURL,
+            nowProvider: { baseNow + 310 }
+        )
+        let expectedSha0 = try SharedSpaceTransferEngine.sha256HexOfFile(at: URL(fileURLWithPath: selectedBinding.localPath))
+        check(
+            metricsResumed.resumedFromOffset == transferCases.interruptAfterBytes
+                && metricsResumed.retransmittedBytes == 0
+                && metricsResumed.verifiedSha256Hex == expectedSha0,
+            "resumed 1-of-3 transfer matches SHA-256 cleanly (resumedFrom=\(metricsResumed.resumedFromOffset))"
+        )
+        check(!FileManager.default.fileExists(atPath: destDir.appendingPathComponent(publishedFiles[1].file!.relativePath).path), "unselected file 2 never transferred")
+
+        // Second download collision handling preserves first copy
+        let grantDup = try xEngine.issueTransferGrant(
+            spaceId: xSpaceId,
+            itemId: selectedItem.itemId,
+            requesterDeviceId: m2Id.deviceId,
+            organizerIdentity: orgIdentity,
+            nowMs: baseNow + 320
+        )
+        let dupMetrics = try xEngine.executeDirectTransfer(
+            grant: grantDup,
+            organizerPublicKeyB64: orgIdentity.publicKeyB64,
+            expectedSpaceId: xSpaceId,
+            expectedAccessGeneration: docX.space.accessGeneration,
+            expectedRequesterDeviceId: m2Id.deviceId,
+            ownerBinding: selectedBinding,
+            fileMetadata: selectedItem.file!,
+            destinationDirectory: destDir,
+            nowProvider: { baseNow + 330 }
+        )
+        check(dupMetrics.finalURL != metricsResumed.finalURL && dupMetrics.finalURL.lastPathComponent.contains("(2)"), "filename collision creates unique copy without overwriting")
+
+        // 12b. Mid-transfer revocation & organizer lease expiry (120s)
+        let item2 = publishedFiles[1]
+        let binding2 = bindingsMap[item2.itemId]!
+        let grantRevoke = try xEngine.issueTransferGrant(
+            spaceId: xSpaceId,
+            itemId: item2.itemId,
+            requesterDeviceId: m2Id.deviceId,
+            organizerIdentity: orgIdentity,
+            nowMs: baseNow + 400
+        )
+        var chunksSentRevoke = 0
+        var revokedLatency: Double? = nil
+        do {
+            _ = try xEngine.executeDirectTransfer(
+                grant: grantRevoke,
+                organizerPublicKeyB64: orgIdentity.publicKeyB64,
+                expectedSpaceId: xSpaceId,
+                expectedAccessGeneration: docX.space.accessGeneration,
+                expectedRequesterDeviceId: m2Id.deviceId,
+                ownerBinding: binding2,
+                fileMetadata: item2.file!,
+                destinationDirectory: destDir,
+                isRevoked: { chunksSentRevoke >= 1 },
+                nowProvider: { baseNow + 410 },
+                onChunkTransferred: { _, _ in chunksSentRevoke += 1 }
+            )
+        } catch SharedSpaceTransferError.revokedDuringTransfer(let latencyMs) {
+            revokedLatency = latencyMs
+        }
+        check(revokedLatency != nil, "mid-transfer revocation aborts immediately (latencyMs=\(String(format: "%.3f", revokedLatency ?? -1)))")
+
+        // Lease expiry > 120s pauses cleanly
+        var chunksLease = 0
+        var leasePaused = false
+        do {
+            _ = try xEngine.executeDirectTransfer(
+                grant: grantRevoke,
+                organizerPublicKeyB64: orgIdentity.publicKeyB64,
+                expectedSpaceId: xSpaceId,
+                expectedAccessGeneration: docX.space.accessGeneration,
+                expectedRequesterDeviceId: m2Id.deviceId,
+                ownerBinding: binding2,
+                fileMetadata: item2.file!,
+                destinationDirectory: destDir,
+                nowProvider: { chunksLease >= 1 ? grantRevoke.expiresAtMs + 1 : baseNow + 410 },
+                onChunkTransferred: { _, _ in chunksLease += 1 }
+            )
+        } catch SharedSpaceTransferError.leaseExpiredPaused {
+            leasePaused = true
+        }
+        check(leasePaused, "expired 120s organizer lease pauses transfer cleanly")
+
+        // 12c. Swapped SSD with identical volumeName -> .volumeDisconnected
+        check(
+            xEngine.inspectLocalBinding(selectedBinding, currentVolumeId: "different-uuid-same-label") == .volumeDisconnected,
+            "swapped volume with same name detected as .volumeDisconnected"
+        )
+
+        // 12d. Same-size replacement blocks stale resume & fails inspectLocalBinding with .versionChanged
+        let oldPart = destDir.appendingPathComponent(selectedItem.file!.relativePath + ".downdone-part")
+        try Data(repeating: 0x41, count: 65_536).write(to: oldPart)
+        try JSONEncoder().encode(
+            SharedSpaceResumeCheckpoint(
+                spaceId: xSpaceId,
+                itemId: selectedItem.itemId,
+                contentVersion: "v0-stale",
+                totalBytes: selectedItem.file!.sizeBytes,
+                receivedBytes: 65_536,
+                tailSha256Hex: String(repeating: "a", count: 64)
+            )
+        ).write(to: checkpointURL)
+        var cleanRestartTriggered = false
+        do {
+            _ = try xEngine.executeDirectTransfer(
+                grant: grant1Resume,
+                organizerPublicKeyB64: orgIdentity.publicKeyB64,
+                expectedSpaceId: xSpaceId,
+                expectedAccessGeneration: docX.space.accessGeneration,
+                expectedRequesterDeviceId: m2Id.deviceId,
+                ownerBinding: selectedBinding,
+                fileMetadata: selectedItem.file!,
+                destinationDirectory: destDir,
+                checkpointURL: checkpointURL,
+                nowProvider: { baseNow + 450 }
+            )
+        } catch SharedSpaceTransferError.cleanRestartRequired {
+            cleanRestartTriggered = true
+        }
+        check(cleanRestartTriggered, "version mismatch blocks stale resume with .cleanRestartRequired")
+
+        // Same-size overwrite on owner source file -> .versionChanged
+        let origData = try Data(contentsOf: URL(fileURLWithPath: selectedBinding.localPath))
+        try Data(repeating: transferCases.sameSizeReplacementSeedByte, count: origData.count).write(
+            to: URL(fileURLWithPath: selectedBinding.localPath)
+        )
+        check(xEngine.inspectLocalBinding(selectedBinding) == .versionChanged, "same-size content replacement detected as .versionChanged")
+        // Restore original bytes & test moved file + relink
+        try origData.write(to: URL(fileURLWithPath: selectedBinding.localPath))
+        let movedURL = accessDir.appendingPathComponent("moved-clip.bin")
+        try FileManager.default.moveItem(at: URL(fileURLWithPath: selectedBinding.localPath), to: movedURL)
+        check(xEngine.inspectLocalBinding(selectedBinding) == .fileMoved, "moved owner file detected as .fileMoved")
+        let relinkOk = try xEngine.relinkLocalFile(
+            spaceId: xSpaceId,
+            itemId: selectedItem.itemId,
+            candidateURL: movedURL,
+            candidateVolumeId: selectedBinding.volumeIdentifier,
+            candidateVolumeName: selectedBinding.volumeName,
+            nowMs: baseNow + 500
+        )
+        check({ if case .restored = relinkOk { return true } else { return false } }(), "relink with matching SHA-256 restores binding")
+        let wrongRelinkURL = accessDir.appendingPathComponent("different-clip.bin")
+        try Data(repeating: transferCases.sameSizeReplacementSeedByte, count: 1024).write(to: wrongRelinkURL)
+        let relinkDiff = try xEngine.relinkLocalFile(
+            spaceId: xSpaceId,
+            itemId: selectedItem.itemId,
+            candidateURL: wrongRelinkURL,
+            candidateVolumeId: selectedBinding.volumeIdentifier,
+            candidateVolumeName: selectedBinding.volumeName,
+            nowMs: baseNow + 510
+        )
+        check({ if case .differentContent = relinkDiff { return true } else { return false } }(), "relink with different content requires new version")
+
+        // Refresh binding3 and test owner file modified during read (TOCTOU) + >4 GiB math
+        let item3 = publishedFiles[2]
+        let binding3 = bindingsMap[item3.itemId]!
+        let grantToctou = try xEngine.issueTransferGrant(
+            spaceId: xSpaceId,
+            itemId: item3.itemId,
+            requesterDeviceId: m2Id.deviceId,
+            organizerIdentity: orgIdentity,
+            nowMs: baseNow + 600
+        )
+        var toctouCaught = false
+        do {
+            _ = try xEngine.executeDirectTransfer(
+                grant: grantToctou,
+                organizerPublicKeyB64: orgIdentity.publicKeyB64,
+                expectedSpaceId: xSpaceId,
+                expectedAccessGeneration: docX.space.accessGeneration,
+                expectedRequesterDeviceId: m2Id.deviceId,
+                ownerBinding: binding3,
+                fileMetadata: item3.file!,
+                destinationDirectory: destDir,
+                chunkSize: 16_384,
+                nowProvider: { baseNow + 610 },
+                mutateSourceMidReadAfterBytes: 16_384
+            )
+        } catch SharedSpaceTransferError.modifiedDuringRead {
+            toctouCaught = true
+        }
+        check(toctouCaught, "owner file mutated during read caught as .modifiedDuringRead")
+
+        // Insufficient disk space check
+        var noSpaceCaught = false
+        do {
+            _ = try xEngine.executeDirectTransfer(
+                grant: grantDup,
+                organizerPublicKeyB64: orgIdentity.publicKeyB64,
+                expectedSpaceId: xSpaceId,
+                expectedAccessGeneration: docX.space.accessGeneration,
+                expectedRequesterDeviceId: m2Id.deviceId,
+                ownerBinding: (try accessStore.loadLocalBindings(spaceId: xSpaceId)).first { $0.itemId == selectedItem.itemId }!,
+                fileMetadata: selectedItem.file!,
+                destinationDirectory: destDir,
+                availableDiskBytes: 1024,
+                nowProvider: { baseNow + 335 }
+            )
+        } catch SharedSpaceTransferError.insufficientDiskSpace {
+            noSpaceCaught = true
+        }
+        check(noSpaceCaught, "insufficient destination disk space rejected cleanly")
+
+        // >4 GiB 64-bit offset math verification
+        let largeCheck = try SharedSpaceTransferEngine.verifyLargeOffset64BitMath(
+            virtualSizeBytes: transferCases.largeOffsetCase.virtualSizeBytes,
+            resumeOffset: transferCases.largeOffsetCase.resumeOffset
+        )
+        check(
+            largeCheck.remainingBytes == transferCases.largeOffsetCase.expectedRemainingBytes
+                && largeCheck.tailWindowStart == transferCases.largeOffsetCase.expectedTailWindowStart
+                && largeCheck.tailWindowLength == transferCases.largeOffsetCase.expectedTailWindowLength,
+            ">4 GiB 64-bit resume/tail offset calculation verified cleanly"
         )
 
         if failures > 0 {

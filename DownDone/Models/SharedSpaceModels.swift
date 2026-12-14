@@ -290,6 +290,7 @@ struct SpaceLocalFileBinding: Codable, Equatable, Sendable {
     var expectedSizeBytes: UInt64
     var expectedModifiedAtMs: Int64
     var verifiedContentVersion: String
+    var verifiedSha256Hex: String? = nil
     var bookmarkB64: String?
     var readable: Bool
     var lastCheckedAtMs: Int64
@@ -303,6 +304,7 @@ struct SpaceLocalFileBinding: Codable, Equatable, Sendable {
         case expectedSizeBytes = "expected_size_bytes"
         case expectedModifiedAtMs = "expected_modified_at_ms"
         case verifiedContentVersion = "verified_content_version"
+        case verifiedSha256Hex = "verified_sha256_hex"
         case bookmarkB64 = "bookmark_b64"
         case readable
         case lastCheckedAtMs = "last_checked_at_ms"

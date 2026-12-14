@@ -1,0 +1,16 @@
+{
+  "files": [
+    { "name": "Дубль_01_камераA.bin", "rel_path": "Проект/Дубль_01_камераA.bin", "size_bytes": 262144, "seed_byte": 65, "stride": 17 },
+    { "name": "Материалы_02.bin", "rel_path": "Проект/Материалы_02.bin", "size_bytes": 131072, "seed_byte": 98, "stride": 23 },
+    { "name": "Фон_референс.bin", "rel_path": "Проект/Фон_референс.bin", "size_bytes": 65536, "seed_byte": 195, "stride": 31 }
+  ],
+  "interrupt_after_bytes": 131072,
+  "same_size_replacement_seed_byte": 77,
+  "large_offset_case": {
+    "virtual_size_bytes": 4295098368,
+    "resume_offset": 4294967296,
+    "expected_remaining_bytes": 131072,
+    "expected_tail_window_start": 4294901760,
+    "expected_tail_window_length": 65536
+  }
+}
