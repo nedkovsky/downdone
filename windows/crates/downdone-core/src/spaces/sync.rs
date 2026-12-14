@@ -1,0 +1,1156 @@
+use super::access::{SharedSpaceAccessController, SharedSpaceAccessError};
+use super::crypto::{verify_operation, SpaceCryptoError, SpaceDeviceIdentity};
+use super::limits::{SharedSpaceLimits, SPACE_LIMITS};
+use super::models::{
+    validate_link_url, validate_note_text, validate_relative_path, validate_title,
+    MembershipStatus, SharedSpace, SpaceBoardPosition, SpaceDeviceMember, SpaceFileAvailability,
+    SpaceFileMetadata, SpaceItem, SpaceItemKind, SpaceLocalFileBinding, SpaceOperation,
+    SpaceOperationAction, SpaceRole, SpaceSnapshotPage, SpaceState,
+};
+use super::store::SharedSpaceStore;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SharedSpaceCreateItemPayload {
+    pub item: SpaceItem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSpaceUpdateNotePayload {
+    pub note_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSpaceUpdateLinkPayload {
+    pub link_url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SharedSpaceMoveItemPayload {
+    #[serde(default)]
+    pub parent_folder_id: Option<String>,
+    #[serde(default)]
+    pub board_position: Option<SpaceBoardPosition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSpaceRenameItemPayload {
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSpaceUpdateFileStatePayload {
+    pub availability: SpaceFileAvailability,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSpaceUpdateFileVersionPayload {
+    pub size_bytes: u64,
+    pub content_version: String,
+    #[serde(default)]
+    pub sha256_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedSpacePublishReport {
+    pub published_items: Vec<SpaceItem>,
+    pub created_bindings: Vec<SpaceLocalFileBinding>,
+    pub skipped_paths: Vec<String>,
+    pub total_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SharedSpaceOpOutcome {
+    Applied {
+        sequence: u64,
+        catalog_revision: u64,
+    },
+    Duplicate {
+        existing_sequence: u64,
+    },
+    NoteConflict {
+        item_id: String,
+        server_revision: u64,
+        server_text: String,
+        rejected_draft_text: String,
+    },
+    PositionConflict {
+        item_id: String,
+        server_revision: u64,
+        accepted_position: Option<SpaceBoardPosition>,
+    },
+    VersionConflict {
+        item_id: String,
+        server_revision: u64,
+    },
+    RejectedDeleted {
+        item_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SharedSpaceDeltaResponse {
+    UpToDate {
+        catalog_revision: u64,
+    },
+    Delta {
+        ops: Vec<SpaceOperation>,
+        catalog_revision: u64,
+    },
+    SnapshotRequired {
+        catalog_revision: u64,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SharedSpaceSyncError {
+    #[error("item limit exceeded")]
+    ItemLimitExceeded,
+    #[error("invalid operation payload: {0}")]
+    InvalidOperationPayload(String),
+    #[error("item not found: {0}")]
+    ItemNotFound(String),
+    #[error("snapshot page exceeds byte limit")]
+    PageTooLarge,
+    #[error("access error: {0}")]
+    Access(#[from] SharedSpaceAccessError),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] SpaceCryptoError),
+    #[error("store error: {0}")]
+    Store(String),
+    #[error("validation error: {0}")]
+    Validation(#[from] super::models::SharedSpaceValidationError),
+}
+
+pub struct SharedSpaceSyncEngine<'a> {
+    store: &'a SharedSpaceStore,
+    access: &'a SharedSpaceAccessController<'a>,
+    limits: SharedSpaceLimits,
+    lock: Mutex<()>,
+}
+
+impl<'a> SharedSpaceSyncEngine<'a> {
+    pub fn new(store: &'a SharedSpaceStore, access: &'a SharedSpaceAccessController<'a>) -> Self {
+        Self {
+            store,
+            access,
+            limits: SPACE_LIMITS,
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn prepare_local_publish(
+        &self,
+        space_id: &str,
+        identity: &SpaceDeviceIdentity,
+        paths: &[&Path],
+        parent_folder_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(SharedSpacePublishReport, Vec<SpaceOperation>), SharedSpaceSyncError> {
+        let mut published_items = Vec::new();
+        let mut bindings = Vec::new();
+        let mut skipped_paths = Vec::new();
+        let mut total_size_bytes: u64 = 0;
+        let mut signed_ops = Vec::new();
+
+        let doc = self
+            .store
+            .load_space_document(space_id)
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
+        let access_gen = doc.map(|d| d.space.access_generation).unwrap_or(1);
+
+        let mut push_item = |item: SpaceItem| -> Result<(), SharedSpaceSyncError> {
+            published_items.push(item.clone());
+            let payload_json = serde_json::to_string(&SharedSpaceCreateItemPayload {
+                item: item.clone(),
+            })
+            .map_err(|e| SharedSpaceSyncError::InvalidOperationPayload(e.to_string()))?;
+            let op = SpaceOperation {
+                op_id: format!("op-{}", Uuid::new_v4()),
+                space_id: space_id.to_string(),
+                sequence: None,
+                author_device_id: identity.device_id.clone(),
+                base_item_revision: 0,
+                action: SpaceOperationAction::CreateItem,
+                target_item_id: Some(item.item_id),
+                access_generation: access_gen,
+                created_at_ms: now_ms,
+                payload_json,
+                signature_b64: String::new(),
+            };
+            signed_ops.push(identity.sign_operation(op)?);
+            Ok(())
+        };
+
+        for root in paths {
+            let Ok(canonical_root) = fs::canonicalize(root) else {
+                skipped_paths.push(root.to_string_lossy().to_string());
+                continue;
+            };
+            let Ok(root_sym) = fs::symlink_metadata(root) else {
+                skipped_paths.push(root.to_string_lossy().to_string());
+                continue;
+            };
+            if root_sym.file_type().is_symlink() {
+                skipped_paths.push(root.to_string_lossy().to_string());
+                continue;
+            }
+            let root_name = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Folder")
+                .to_string();
+
+            if root_sym.is_dir() {
+                let root_item_id = format!("itm-{}", Uuid::new_v4());
+                let clean_title =
+                    validate_title(&root_name, &self.limits).unwrap_or_else(|_| "Folder".into());
+                let root_folder = SpaceItem {
+                    item_id: root_item_id.clone(),
+                    space_id: space_id.to_string(),
+                    kind: SpaceItemKind::Folder,
+                    author_device_id: identity.device_id.clone(),
+                    parent_folder_id: parent_folder_id.map(|s| s.to_string()),
+                    title: clean_title,
+                    note_text: None,
+                    link_url: None,
+                    file: None,
+                    board_position: None,
+                    revision: 1,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    deleted: false,
+                };
+                push_item(root_folder)?;
+
+                let mut visited = HashSet::new();
+                visited.insert(canonical_root.clone());
+                self.walk_dir(
+                    root,
+                    &canonical_root,
+                    &root_name,
+                    "",
+                    &root_item_id,
+                    space_id,
+                    &identity.device_id,
+                    now_ms,
+                    &mut visited,
+                    &mut bindings,
+                    &mut skipped_paths,
+                    &mut total_size_bytes,
+                    &mut push_item,
+                )?;
+            } else {
+                if validate_relative_path(&root_name).is_err() {
+                    skipped_paths.push(root.to_string_lossy().to_string());
+                    continue;
+                }
+                let (item, binding) = make_file_entry(
+                    root,
+                    &canonical_root,
+                    &root_name,
+                    space_id,
+                    parent_folder_id,
+                    &identity.device_id,
+                    &root_sym,
+                    now_ms,
+                    &self.limits,
+                );
+                total_size_bytes = total_size_bytes
+                    .saturating_add(item.file.as_ref().map(|f| f.size_bytes).unwrap_or(0));
+                bindings.push(binding);
+                push_item(item)?;
+            }
+        }
+
+        if !bindings.is_empty() {
+            let mut existing = self
+                .store
+                .load_local_bindings(space_id)
+                .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
+            existing.extend(bindings.iter().cloned());
+            self.store
+                .save_local_bindings(space_id, &existing)
+                .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
+        }
+
+        Ok((
+            SharedSpacePublishReport {
+                published_items,
+                created_bindings: bindings,
+                skipped_paths,
+                total_size_bytes,
+            },
+            signed_ops,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_dir<F>(
+        &self,
+        dir: &Path,
+        canonical_root: &Path,
+        root_name: &str,
+        rel_prefix: &str,
+        parent_id: &str,
+        space_id: &str,
+        author_device_id: &str,
+        now_ms: i64,
+        visited: &mut HashSet<PathBuf>,
+        bindings: &mut Vec<SpaceLocalFileBinding>,
+        skipped_paths: &mut Vec<String>,
+        total_size_bytes: &mut u64,
+        push_item: &mut F,
+    ) -> Result<(), SharedSpaceSyncError>
+    where
+        F: FnMut(SpaceItem) -> Result<(), SharedSpaceSyncError>,
+    {
+        let Ok(entries) = fs::read_dir(dir) else {
+            skipped_paths.push(dir.to_string_lossy().to_string());
+            return Ok(());
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+
+        for child in children {
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                skipped_paths.push(child.to_string_lossy().to_string());
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(lstat) = fs::symlink_metadata(&child) else {
+                skipped_paths.push(child.to_string_lossy().to_string());
+                continue;
+            };
+            if lstat.file_type().is_symlink() {
+                skipped_paths.push(child.to_string_lossy().to_string());
+                continue;
+            }
+            let Ok(canonical_child) = fs::canonicalize(&child) else {
+                skipped_paths.push(child.to_string_lossy().to_string());
+                continue;
+            };
+            if canonical_child != canonical_root && !canonical_child.starts_with(canonical_root) {
+                skipped_paths.push(child.to_string_lossy().to_string());
+                continue;
+            }
+
+            let rel_path = if rel_prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+
+            if lstat.is_dir() {
+                if !visited.insert(canonical_child.clone()) {
+                    skipped_paths.push(child.to_string_lossy().to_string());
+                    continue;
+                }
+                let folder_id = format!("itm-{}", Uuid::new_v4());
+                let clean_title =
+                    validate_title(name, &self.limits).unwrap_or_else(|_| name.to_string());
+                let folder_item = SpaceItem {
+                    item_id: folder_id.clone(),
+                    space_id: space_id.to_string(),
+                    kind: SpaceItemKind::Folder,
+                    author_device_id: author_device_id.to_string(),
+                    parent_folder_id: Some(parent_id.to_string()),
+                    title: clean_title,
+                    note_text: None,
+                    link_url: None,
+                    file: None,
+                    board_position: None,
+                    revision: 1,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    deleted: false,
+                };
+                push_item(folder_item)?;
+                self.walk_dir(
+                    &child,
+                    canonical_root,
+                    root_name,
+                    &rel_path,
+                    &folder_id,
+                    space_id,
+                    author_device_id,
+                    now_ms,
+                    visited,
+                    bindings,
+                    skipped_paths,
+                    total_size_bytes,
+                    push_item,
+                )?;
+            } else {
+                let full_rel = format!("{root_name}/{rel_path}");
+                if validate_relative_path(&full_rel).is_err() {
+                    skipped_paths.push(child.to_string_lossy().to_string());
+                    continue;
+                }
+                let (item, binding) = make_file_entry(
+                    &child,
+                    &canonical_child,
+                    &full_rel,
+                    space_id,
+                    Some(parent_id),
+                    author_device_id,
+                    &lstat,
+                    now_ms,
+                    &self.limits,
+                );
+                *total_size_bytes = total_size_bytes
+                    .saturating_add(item.file.as_ref().map(|f| f.size_bytes).unwrap_or(0));
+                bindings.push(binding);
+                push_item(item)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_signed_operation(
+        &self,
+        space_id: &str,
+        op: &SpaceOperation,
+        now_ms: i64,
+    ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
+        let _guard = self.lock.lock().expect("sync lock");
+        if op.space_id != space_id {
+            return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
+        }
+        if self
+            .store
+            .is_closed_space(space_id)
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?
+        {
+            return Err(SharedSpaceAccessError::SpaceClosed.into());
+        }
+        let mut doc = self
+            .store
+            .load_space_document(space_id)
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?
+            .ok_or(SharedSpaceAccessError::SpaceNotFound)?;
+
+        match doc.space.state {
+            SpaceState::Closed => return Err(SharedSpaceAccessError::SpaceClosed.into()),
+            SpaceState::Expired => return Err(SharedSpaceAccessError::SpaceExpired.into()),
+            SpaceState::Active => {
+                if let Some(exp) = doc.space.expires_at_ms {
+                    if now_ms >= exp {
+                        doc.space.state = SpaceState::Expired;
+                        self.store
+                            .save_space_document(&doc)
+                            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
+                        return Err(SharedSpaceAccessError::SpaceExpired.into());
+                    }
+                }
+            }
+        }
+
+        if let Some(existing) = doc.op_log.iter().find(|o| o.op_id == op.op_id) {
+            return Ok(SharedSpaceOpOutcome::Duplicate {
+                existing_sequence: existing.sequence.unwrap_or(0),
+            });
+        }
+
+        if op.access_generation != doc.space.access_generation {
+            return Err(SharedSpaceAccessError::StaleAccessGeneration.into());
+        }
+        let author = doc
+            .members
+            .iter()
+            .find(|m| m.device_id == op.author_device_id)
+            .filter(|m| {
+                m.status == MembershipStatus::Approved
+                    && m.access_generation == doc.space.access_generation
+            })
+            .cloned()
+            .ok_or(SharedSpaceAccessError::NotAdmitted)?;
+
+        verify_operation(op, &author.public_key_b64)?;
+
+        let next_seq = doc
+            .op_log
+            .last()
+            .and_then(|o| o.sequence)
+            .or(doc.compacted_through_sequence)
+            .unwrap_or(0)
+            + 1;
+        let mut committed = op.clone();
+        committed.sequence = Some(next_seq);
+
+        match op.action {
+            SpaceOperationAction::CreateItem => {
+                if author.role == SpaceRole::Viewer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                if doc.items.len() >= self.limits.max_items_per_space {
+                    return Err(SharedSpaceSyncError::ItemLimitExceeded);
+                }
+                let payload: SharedSpaceCreateItemPayload = decode_payload(&op.payload_json)?;
+                let mut item = payload.item;
+                if item.space_id != space_id || item.author_device_id != op.author_device_id {
+                    return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                        "author or space mismatch".into(),
+                    ));
+                }
+                validate_title(&item.title, &self.limits)?;
+                if let Some(note) = item.note_text.as_deref() {
+                    validate_note_text(note, &self.limits)?;
+                }
+                if let Some(link) = item.link_url.as_deref() {
+                    validate_link_url(link, &self.limits)?;
+                }
+                if let Some(file) = item.file.as_ref() {
+                    validate_relative_path(&file.relative_path)?;
+                    if let Some(tb) = file.thumbnail_bytes {
+                        if tb > self.limits.max_thumbnail_bytes {
+                            return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                                "thumbnail exceeds limit".into(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(existing) = doc.items.iter().find(|i| i.item_id == item.item_id) {
+                    if existing.deleted {
+                        return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                            item_id: item.item_id,
+                        });
+                    }
+                    return Ok(SharedSpaceOpOutcome::Duplicate {
+                        existing_sequence: next_seq,
+                    });
+                }
+                item.revision = item.revision.max(1);
+                item.deleted = false;
+                doc.items.push(item);
+            }
+            SpaceOperationAction::UpdateNote => {
+                if author.role == SpaceRole::Viewer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let idx = doc
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                let payload: SharedSpaceUpdateNotePayload = decode_payload(&op.payload_json)?;
+                validate_note_text(&payload.note_text, &self.limits)?;
+                if op.base_item_revision != doc.items[idx].revision {
+                    return Ok(SharedSpaceOpOutcome::NoteConflict {
+                        item_id: target_id.to_string(),
+                        server_revision: doc.items[idx].revision,
+                        server_text: doc.items[idx].note_text.clone().unwrap_or_default(),
+                        rejected_draft_text: payload.note_text,
+                    });
+                }
+                doc.items[idx].note_text = Some(payload.note_text);
+                doc.items[idx].revision += 1;
+                doc.items[idx].updated_at_ms = op.created_at_ms;
+            }
+            SpaceOperationAction::UpdateLink => {
+                if author.role == SpaceRole::Viewer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let idx = doc
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                let payload: SharedSpaceUpdateLinkPayload = decode_payload(&op.payload_json)?;
+                let valid = validate_link_url(&payload.link_url, &self.limits)?;
+                if op.base_item_revision != doc.items[idx].revision {
+                    return Ok(SharedSpaceOpOutcome::VersionConflict {
+                        item_id: target_id.to_string(),
+                        server_revision: doc.items[idx].revision,
+                    });
+                }
+                doc.items[idx].link_url = Some(valid.to_string());
+                if let Some(t) = payload.title.as_deref() {
+                    doc.items[idx].title = validate_title(t, &self.limits)?;
+                }
+                doc.items[idx].revision += 1;
+                doc.items[idx].updated_at_ms = op.created_at_ms;
+            }
+            SpaceOperationAction::MoveItem => {
+                if author.role == SpaceRole::Viewer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let idx = doc
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                let payload: SharedSpaceMoveItemPayload = decode_payload(&op.payload_json)?;
+                if op.base_item_revision != doc.items[idx].revision {
+                    return Ok(SharedSpaceOpOutcome::PositionConflict {
+                        item_id: target_id.to_string(),
+                        server_revision: doc.items[idx].revision,
+                        accepted_position: doc.items[idx].board_position.clone(),
+                    });
+                }
+                if let Some(p) = payload.parent_folder_id {
+                    doc.items[idx].parent_folder_id = Some(p);
+                }
+                if let Some(pos) = payload.board_position {
+                    doc.items[idx].board_position = Some(pos);
+                }
+                doc.items[idx].revision += 1;
+                doc.items[idx].updated_at_ms = op.created_at_ms;
+            }
+            SpaceOperationAction::RenameItem => {
+                if author.role == SpaceRole::Viewer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let idx = doc
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                if doc.items[idx].author_device_id != op.author_device_id
+                    && author.role != SpaceRole::Organizer
+                {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                let payload: SharedSpaceRenameItemPayload = decode_payload(&op.payload_json)?;
+                doc.items[idx].title = validate_title(&payload.title, &self.limits)?;
+                doc.items[idx].revision += 1;
+                doc.items[idx].updated_at_ms = op.created_at_ms;
+            }
+            SpaceOperationAction::UnpublishItem | SpaceOperationAction::DeleteItem => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let idx = doc
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].deleted {
+                    return Ok(SharedSpaceOpOutcome::Duplicate {
+                        existing_sequence: next_seq,
+                    });
+                }
+                if author.role == SpaceRole::Viewer
+                    || (author.role == SpaceRole::Member
+                        && doc.items[idx].author_device_id != op.author_device_id)
+                {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                doc.items[idx].deleted = true;
+                if let Some(file) = doc.items[idx].file.as_mut() {
+                    file.availability = SpaceFileAvailability::Unpublished;
+                }
+                doc.items[idx].revision += 1;
+                doc.items[idx].updated_at_ms = op.created_at_ms;
+            }
+            SpaceOperationAction::UpdateFileState => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let idx = doc
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                let source_match = doc.items[idx]
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.source_device_id == op.author_device_id);
+                if !source_match && author.role != SpaceRole::Organizer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                let payload: SharedSpaceUpdateFileStatePayload = decode_payload(&op.payload_json)?;
+                if let Some(file) = doc.items[idx].file.as_mut() {
+                    file.availability = payload.availability;
+                }
+                doc.items[idx].revision += 1;
+                doc.items[idx].updated_at_ms = op.created_at_ms;
+            }
+            SpaceOperationAction::UpdateFileVersion => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let idx = doc
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                let source_match = doc.items[idx]
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.source_device_id == op.author_device_id);
+                if !source_match {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                if op.base_item_revision != doc.items[idx].revision {
+                    return Ok(SharedSpaceOpOutcome::VersionConflict {
+                        item_id: target_id.to_string(),
+                        server_revision: doc.items[idx].revision,
+                    });
+                }
+                let payload: SharedSpaceUpdateFileVersionPayload =
+                    decode_payload(&op.payload_json)?;
+                if let Some(file) = doc.items[idx].file.as_mut() {
+                    file.size_bytes = payload.size_bytes;
+                    file.content_version = payload.content_version;
+                    file.sha256_hex = payload.sha256_hex;
+                    file.availability = SpaceFileAvailability::Available;
+                }
+                doc.items[idx].revision += 1;
+                doc.items[idx].updated_at_ms = op.created_at_ms;
+            }
+            SpaceOperationAction::SetMemberRole
+            | SpaceOperationAction::RevokeMember
+            | SpaceOperationAction::SaveSpace
+            | SpaceOperationAction::ExtendExpiry
+            | SpaceOperationAction::CloseSpace => {
+                if author.role != SpaceRole::Organizer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+            }
+        }
+
+        doc.space.catalog_revision += 1;
+        doc.space.last_synced_at_ms = Some(now_ms);
+        doc.op_log.push(committed);
+        if doc.op_log.len() > self.limits.max_op_log_entries {
+            let overflow = doc.op_log.len() - self.limits.max_op_log_entries;
+            let last_dropped = doc.op_log[overflow - 1]
+                .sequence
+                .or(doc.compacted_through_sequence)
+                .unwrap_or(0);
+            doc.compacted_through_sequence = Some(last_dropped);
+            doc.op_log.drain(0..overflow);
+        }
+
+        self.store
+            .save_space_document(&doc)
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
+        Ok(SharedSpaceOpOutcome::Applied {
+            sequence: next_seq,
+            catalog_revision: doc.space.catalog_revision,
+        })
+    }
+
+    pub fn build_all_snapshot_pages(
+        &self,
+        space_id: &str,
+        requester_device_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<SpaceSnapshotPage>, SharedSpaceSyncError> {
+        let _ = self
+            .access
+            .authorized_snapshot(space_id, requester_device_id, 0, now_ms)?;
+        let doc = self
+            .store
+            .load_space_document(space_id)
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?
+            .ok_or(SharedSpaceAccessError::SpaceNotFound)?;
+
+        if doc.items.is_empty() {
+            return Ok(vec![SpaceSnapshotPage {
+                protocol_version: self.limits.protocol_version,
+                space: doc.space,
+                members: doc.members,
+                page_index: 0,
+                total_pages: 1,
+                items: Vec::new(),
+            }]);
+        }
+
+        let envelope = SpaceSnapshotPage {
+            protocol_version: self.limits.protocol_version,
+            space: doc.space.clone(),
+            members: doc.members.clone(),
+            page_index: 0,
+            total_pages: 1,
+            items: Vec::new(),
+        };
+        let base_overhead = serde_json::to_vec(&envelope).map(|v| v.len()).unwrap_or(4096);
+
+        let mut buckets: Vec<Vec<SpaceItem>> = Vec::new();
+        let mut current: Vec<SpaceItem> = Vec::new();
+        let mut current_bytes = base_overhead;
+
+        for item in doc.items {
+            let item_bytes = serde_json::to_vec(&item).map(|v| v.len()).unwrap_or(512);
+            if base_overhead + item_bytes > self.limits.max_snapshot_page_bytes {
+                return Err(SharedSpaceSyncError::PageTooLarge);
+            }
+            let exceeds_count = current.len() >= self.limits.snapshot_page_size;
+            let exceeds_bytes =
+                !current.is_empty() && (current_bytes + item_bytes + 4 > self.limits.max_snapshot_page_bytes);
+            if exceeds_count || exceeds_bytes {
+                buckets.push(current);
+                current = Vec::new();
+                current_bytes = base_overhead;
+            }
+            current.push(item);
+            current_bytes += item_bytes + 2;
+        }
+        if !current.is_empty() {
+            buckets.push(current);
+        }
+
+        let total = buckets.len();
+        Ok(buckets
+            .into_iter()
+            .enumerate()
+            .map(|(idx, items)| SpaceSnapshotPage {
+                protocol_version: self.limits.protocol_version,
+                space: doc.space.clone(),
+                members: doc.members.clone(),
+                page_index: idx,
+                total_pages: total,
+                items,
+            })
+            .collect())
+    }
+
+    pub fn fetch_delta(
+        &self,
+        space_id: &str,
+        requester_device_id: &str,
+        since_sequence: u64,
+        now_ms: i64,
+    ) -> Result<SharedSpaceDeltaResponse, SharedSpaceSyncError> {
+        let _ = self
+            .access
+            .authorized_snapshot(space_id, requester_device_id, 0, now_ms)?;
+        let doc = self
+            .store
+            .load_space_document(space_id)
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?
+            .ok_or(SharedSpaceAccessError::SpaceNotFound)?;
+
+        let gap_floor = doc.compacted_through_sequence.unwrap_or(0);
+        if since_sequence < gap_floor {
+            return Ok(SharedSpaceDeltaResponse::SnapshotRequired {
+                catalog_revision: doc.space.catalog_revision,
+            });
+        }
+        let latest = doc
+            .op_log
+            .last()
+            .and_then(|o| o.sequence)
+            .unwrap_or(gap_floor);
+        if since_sequence >= latest {
+            return Ok(SharedSpaceDeltaResponse::UpToDate {
+                catalog_revision: doc.space.catalog_revision,
+            });
+        }
+        let missing = doc
+            .op_log
+            .into_iter()
+            .filter(|o| o.sequence.unwrap_or(0) > since_sequence)
+            .collect();
+        Ok(SharedSpaceDeltaResponse::Delta {
+            ops: missing,
+            catalog_revision: doc.space.catalog_revision,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_file_entry(
+    file_path: &Path,
+    canonical_path: &Path,
+    relative_path: &str,
+    space_id: &str,
+    parent_folder_id: Option<&str>,
+    author_device_id: &str,
+    meta_fs: &fs::Metadata,
+    now_ms: i64,
+    limits: &SharedSpaceLimits,
+) -> (SpaceItem, SpaceLocalFileBinding) {
+    let size = meta_fs.len();
+    let mod_ms = meta_fs
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let content_version = format!("v1-{size}-{mod_ms}");
+    let item_id = format!("itm-{}", Uuid::new_v4());
+    let display_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("File")
+        .to_string();
+    let clean_title = validate_title(&display_name, limits).unwrap_or_else(|_| "File".into());
+
+    let meta = SpaceFileMetadata {
+        source_device_id: author_device_id.to_string(),
+        display_name: display_name.clone(),
+        relative_path: relative_path.to_string(),
+        size_bytes: size,
+        mime_type: mime_for_ext(file_path.extension().and_then(|e| e.to_str()).unwrap_or("")),
+        content_version: content_version.clone(),
+        sha256_hex: None,
+        availability: SpaceFileAvailability::Available,
+        thumbnail_ref: None,
+        thumbnail_width: None,
+        thumbnail_height: None,
+        thumbnail_bytes: None,
+    };
+    let item = SpaceItem {
+        item_id: item_id.clone(),
+        space_id: space_id.to_string(),
+        kind: SpaceItemKind::File,
+        author_device_id: author_device_id.to_string(),
+        parent_folder_id: parent_folder_id.map(|s| s.to_string()),
+        title: clean_title,
+        note_text: None,
+        link_url: None,
+        file: Some(meta),
+        board_position: None,
+        revision: 1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        deleted: false,
+    };
+    let binding = SpaceLocalFileBinding {
+        item_id,
+        space_id: space_id.to_string(),
+        local_path: canonical_path.to_string_lossy().to_string(),
+        volume_identifier: "local-volume".to_string(),
+        volume_name: "Local".to_string(),
+        expected_size_bytes: size,
+        expected_modified_at_ms: mod_ms,
+        verified_content_version: content_version,
+        bookmark_b64: None,
+        readable: true,
+        last_checked_at_ms: now_ms,
+    };
+    (item, binding)
+}
+
+fn decode_payload<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T, SharedSpaceSyncError> {
+    serde_json::from_str(json)
+        .map_err(|e| SharedSpaceSyncError::InvalidOperationPayload(e.to_string()))
+}
+
+fn mime_for_ext(ext: &str) -> String {
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg".to_string(),
+        "png" => "image/png".to_string(),
+        "webp" => "image/webp".to_string(),
+        "gif" => "image/gif".to_string(),
+        "heic" | "heif" => "image/heic".to_string(),
+        "pdf" => "application/pdf".to_string(),
+        "mov" => "video/quicktime".to_string(),
+        "mp4" => "video/mp4".to_string(),
+        _ => "application/octet-stream".to_string(),
+    }
+}
+
+#[derive(Default)]
+pub struct SharedSpaceClientReplica {
+    pub space: Option<SharedSpace>,
+    pub members: Vec<SpaceDeviceMember>,
+    pub items_by_id: HashMap<String, SpaceItem>,
+    pub deleted_item_ids: HashSet<String>,
+    pub applied_op_ids: HashSet<String>,
+    pub last_sequence: u64,
+}
+
+impl SharedSpaceClientReplica {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn replace_with_snapshot_pages(&mut self, pages: &[SpaceSnapshotPage], at_sequence: u64) {
+        let Some(first) = pages.first() else {
+            return;
+        };
+        let mut new_items = HashMap::new();
+        let mut new_deleted = HashSet::new();
+        for page in pages {
+            for item in &page.items {
+                new_items.insert(item.item_id.clone(), item.clone());
+                if item.deleted {
+                    new_deleted.insert(item.item_id.clone());
+                }
+            }
+        }
+        self.space = Some(first.space.clone());
+        self.members = first.members.clone();
+        self.items_by_id = new_items;
+        self.deleted_item_ids = new_deleted;
+        self.last_sequence = at_sequence;
+    }
+
+    pub fn apply_delta_operation(&mut self, op: &SpaceOperation) {
+        if !self.applied_op_ids.insert(op.op_id.clone()) {
+            return;
+        }
+        if let Some(seq) = op.sequence {
+            self.last_sequence = self.last_sequence.max(seq);
+        }
+        match op.action {
+            SpaceOperationAction::CreateItem => {
+                if let Ok(payload) = serde_json::from_str::<SharedSpaceCreateItemPayload>(&op.payload_json) {
+                    if self.deleted_item_ids.contains(&payload.item.item_id) {
+                        return;
+                    }
+                    self.items_by_id.insert(payload.item.item_id.clone(), payload.item);
+                }
+            }
+            SpaceOperationAction::UpdateNote => {
+                if let Some(target_id) = op.target_item_id.as_deref() {
+                    if self.deleted_item_ids.contains(target_id) {
+                        return;
+                    }
+                    if let (Some(item), Ok(payload)) = (
+                        self.items_by_id.get_mut(target_id),
+                        serde_json::from_str::<SharedSpaceUpdateNotePayload>(&op.payload_json),
+                    ) {
+                        item.note_text = Some(payload.note_text);
+                        item.revision += 1;
+                        item.updated_at_ms = op.created_at_ms;
+                    }
+                }
+            }
+            SpaceOperationAction::MoveItem => {
+                if let Some(target_id) = op.target_item_id.as_deref() {
+                    if self.deleted_item_ids.contains(target_id) {
+                        return;
+                    }
+                    if let (Some(item), Ok(payload)) = (
+                        self.items_by_id.get_mut(target_id),
+                        serde_json::from_str::<SharedSpaceMoveItemPayload>(&op.payload_json),
+                    ) {
+                        if let Some(p) = payload.parent_folder_id {
+                            item.parent_folder_id = Some(p);
+                        }
+                        if let Some(pos) = payload.board_position {
+                            item.board_position = Some(pos);
+                        }
+                        item.revision += 1;
+                        item.updated_at_ms = op.created_at_ms;
+                    }
+                }
+            }
+            SpaceOperationAction::UnpublishItem | SpaceOperationAction::DeleteItem => {
+                if let Some(target_id) = op.target_item_id.as_deref() {
+                    self.deleted_item_ids.insert(target_id.to_string());
+                    if let Some(item) = self.items_by_id.get_mut(target_id) {
+                        item.deleted = true;
+                        if let Some(file) = item.file.as_mut() {
+                            file.availability = SpaceFileAvailability::Unpublished;
+                        }
+                        item.revision += 1;
+                        item.updated_at_ms = op.created_at_ms;
+                    }
+                }
+            }
+            SpaceOperationAction::UpdateFileState => {
+                if let Some(target_id) = op.target_item_id.as_deref() {
+                    if self.deleted_item_ids.contains(target_id) {
+                        return;
+                    }
+                    if let (Some(item), Ok(payload)) = (
+                        self.items_by_id.get_mut(target_id),
+                        serde_json::from_str::<SharedSpaceUpdateFileStatePayload>(&op.payload_json),
+                    ) {
+                        if let Some(file) = item.file.as_mut() {
+                            file.availability = payload.availability;
+                        }
+                        item.revision += 1;
+                        item.updated_at_ms = op.created_at_ms;
+                    }
+                }
+            }
+            SpaceOperationAction::UpdateFileVersion => {
+                if let Some(target_id) = op.target_item_id.as_deref() {
+                    if self.deleted_item_ids.contains(target_id) {
+                        return;
+                    }
+                    if let (Some(item), Ok(payload)) = (
+                        self.items_by_id.get_mut(target_id),
+                        serde_json::from_str::<SharedSpaceUpdateFileVersionPayload>(&op.payload_json),
+                    ) {
+                        if let Some(file) = item.file.as_mut() {
+                            file.size_bytes = payload.size_bytes;
+                            file.content_version = payload.content_version;
+                            file.sha256_hex = payload.sha256_hex;
+                        }
+                        item.revision += 1;
+                        item.updated_at_ms = op.created_at_ms;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn visible_items(&self) -> Vec<SpaceItem> {
+        let mut out: Vec<SpaceItem> = self
+            .items_by_id
+            .values()
+            .filter(|i| !i.deleted)
+            .cloned()
+            .collect();
+        out.sort_by_key(|i| i.created_at_ms);
+        out
+    }
+}

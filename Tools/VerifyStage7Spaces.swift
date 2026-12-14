@@ -83,6 +83,36 @@ struct VerifyStage7Spaces {
         }
     }
 
+    struct SyncScenariosBundle: Codable {
+        struct SyntheticFile: Codable {
+            let relPath: String
+            let sizeBytes: Int
+
+            enum CodingKeys: String, CodingKey {
+                case relPath = "rel_path"
+                case sizeBytes = "size_bytes"
+            }
+        }
+
+        let initialNoteText: String
+        let winnerNoteText: String
+        let staleNoteText: String
+        let initialPosition: SpaceBoardPosition
+        let acceptedPosition: SpaceBoardPosition
+        let stalePosition: SpaceBoardPosition
+        let syntheticFiles: [SyntheticFile]
+
+        enum CodingKeys: String, CodingKey {
+            case initialNoteText = "initial_note_text"
+            case winnerNoteText = "winner_note_text"
+            case staleNoteText = "stale_note_text"
+            case initialPosition = "initial_position"
+            case acceptedPosition = "accepted_position"
+            case stalePosition = "stale_position"
+            case syntheticFiles = "synthetic_files"
+        }
+    }
+
     static func mapLinkError(_ error: SharedSpaceLinkError) -> String {
         switch error {
         case .invalidURL: "invalid_url"
@@ -510,6 +540,260 @@ struct VerifyStage7Spaces {
             )
             check(actualState == ec.expectState, "expiry case '\(ec.name)' after reopen")
         }
+
+        // 11. Stage 7.3 Publication, Op Log, Conflicts, Tombstone, Journal Gap & 10k Pagination
+        let syncURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("fixtures/stage7/sync-scenarios.json")
+        let syncData = try JSONDecoder().decode(SyncScenariosBundle.self, from: try Data(contentsOf: syncURL))
+
+        let syncEngine = SharedSpaceSyncEngine(store: accessStore, access: access)
+        let srcRoot = accessDir.appendingPathComponent("publish-src", isDirectory: true)
+        let outsideFile = accessDir.appendingPathComponent("outside-secret.txt")
+        try Data("do-not-leak".utf8).write(to: outsideFile)
+
+        for sf in syncData.syntheticFiles {
+            let fURL = srcRoot.appendingPathComponent(sf.relPath)
+            try FileManager.default.createDirectory(at: fURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0x42, count: sf.sizeBytes).write(to: fURL)
+        }
+        let evilSymlink = srcRoot.appendingPathComponent("evil-escape.txt")
+        try FileManager.default.createSymbolicLink(at: evilSymlink, withDestinationURL: outsideFile)
+
+        let (pubReport, pubOps) = try syncEngine.prepareLocalPublish(
+            spaceId: spaceId,
+            identity: orgIdentity,
+            urls: [srcRoot],
+            nowMs: baseNow + 600
+        )
+        check(pubReport.createdBindings.count == syncData.syntheticFiles.count, "published metadata for all 3 synthetic files")
+        check(pubReport.skippedPaths.count == 1, "skipped external symlink escape")
+        for op in pubOps {
+            _ = try syncEngine.applySignedOperation(spaceId: spaceId, operation: op, nowMs: baseNow + 610)
+        }
+        let docAfterPub = try accessStore.loadSpaceDocument(spaceId: spaceId)!
+        let rawDocAfterPub = try String(contentsOf: accessDir.appendingPathComponent("spaces/\(spaceId).json"), encoding: .utf8)
+        check(!rawDocAfterPub.contains(srcRoot.path), "published space catalog contains zero local filesystem paths")
+
+        // Create a shared note & test duplicate op + concurrent note/position conflicts + tombstone
+        let noteId = "itm-note-sync-1"
+        let jsonEnc = JSONEncoder()
+        let noteItem = SpaceItem(
+            itemId: noteId,
+            spaceId: spaceId,
+            kind: .note,
+            authorDeviceId: m1Id.deviceId,
+            parentFolderId: nil,
+            title: "Заметка площадки",
+            noteText: syncData.initialNoteText,
+            linkURL: nil,
+            file: nil,
+            boardPosition: syncData.initialPosition,
+            revision: 1,
+            createdAtMs: baseNow + 700,
+            updatedAtMs: baseNow + 700,
+            deleted: false
+        )
+        let createNoteOp = try m1Id.signOperation(
+            SpaceOperation(
+                opId: "op-create-note-1",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: m1Id.deviceId,
+                baseItemRevision: 0,
+                action: .createItem,
+                targetItemId: noteId,
+                accessGeneration: docAfterPub.space.accessGeneration,
+                createdAtMs: baseNow + 700,
+                payloadJson: String(decoding: try jsonEnc.encode(SharedSpaceCreateItemPayload(item: noteItem)), as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        let firstCreate = try syncEngine.applySignedOperation(spaceId: spaceId, operation: createNoteOp, nowMs: baseNow + 710)
+        let dupCreate = try syncEngine.applySignedOperation(spaceId: spaceId, operation: createNoteOp, nowMs: baseNow + 715)
+        check({ if case .applied = firstCreate, case .duplicate = dupCreate { return true } else { return false } }(),
+              "duplicate create_item op_id handled idempotently")
+
+        // Winner note update (rev 1 -> 2), then stale note update (base rev 1) -> .noteConflict
+        let winNoteOp = try m1Id.signOperation(
+            SpaceOperation(
+                opId: "op-note-win",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: m1Id.deviceId,
+                baseItemRevision: 1,
+                action: .updateNote,
+                targetItemId: noteId,
+                accessGeneration: docAfterPub.space.accessGeneration,
+                createdAtMs: baseNow + 720,
+                payloadJson: String(decoding: try jsonEnc.encode(SharedSpaceUpdateNotePayload(noteText: syncData.winnerNoteText)), as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        _ = try syncEngine.applySignedOperation(spaceId: spaceId, operation: winNoteOp, nowMs: baseNow + 725)
+
+        let staleNoteOp = try m1Id.signOperation(
+            SpaceOperation(
+                opId: "op-note-stale",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: m1Id.deviceId,
+                baseItemRevision: 1,
+                action: .updateNote,
+                targetItemId: noteId,
+                accessGeneration: docAfterPub.space.accessGeneration,
+                createdAtMs: baseNow + 730,
+                payloadJson: String(decoding: try jsonEnc.encode(SharedSpaceUpdateNotePayload(noteText: syncData.staleNoteText)), as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        let noteOutcome = try syncEngine.applySignedOperation(spaceId: spaceId, operation: staleNoteOp, nowMs: baseNow + 735)
+        check(
+            noteOutcome == .noteConflict(
+                itemId: noteId,
+                serverRevision: 2,
+                serverText: syncData.winnerNoteText,
+                rejectedDraftText: syncData.staleNoteText
+            ),
+            "concurrent note edit returns conflict preserving server text and rejected draft"
+        )
+
+        // Move item winner (rev 2 -> 3), then stale move -> .positionConflict
+        let winMoveOp = try m1Id.signOperation(
+            SpaceOperation(
+                opId: "op-move-win",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: m1Id.deviceId,
+                baseItemRevision: 2,
+                action: .moveItem,
+                targetItemId: noteId,
+                accessGeneration: docAfterPub.space.accessGeneration,
+                createdAtMs: baseNow + 740,
+                payloadJson: String(decoding: try jsonEnc.encode(SharedSpaceMoveItemPayload(parentFolderId: nil, boardPosition: syncData.acceptedPosition)), as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        _ = try syncEngine.applySignedOperation(spaceId: spaceId, operation: winMoveOp, nowMs: baseNow + 745)
+        let staleMoveOp = try m1Id.signOperation(
+            SpaceOperation(
+                opId: "op-move-stale",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: m1Id.deviceId,
+                baseItemRevision: 1,
+                action: .moveItem,
+                targetItemId: noteId,
+                accessGeneration: docAfterPub.space.accessGeneration,
+                createdAtMs: baseNow + 750,
+                payloadJson: String(decoding: try jsonEnc.encode(SharedSpaceMoveItemPayload(parentFolderId: nil, boardPosition: syncData.stalePosition)), as: UTF8.self),
+                signatureB64: ""
+            )
+        )
+        let moveOutcome = try syncEngine.applySignedOperation(spaceId: spaceId, operation: staleMoveOp, nowMs: baseNow + 755)
+        check(
+            moveOutcome == .positionConflict(itemId: noteId, serverRevision: 3, acceptedPosition: syncData.acceptedPosition),
+            "stale card drag returns position conflict with accepted position"
+        )
+
+        // Unpublish/delete item -> blocks stale update AND never resurrects in client replica
+        let delOp = try orgIdentity.signOperation(
+            SpaceOperation(
+                opId: "op-del-note",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: orgIdentity.deviceId,
+                baseItemRevision: 3,
+                action: .unpublishItem,
+                targetItemId: noteId,
+                accessGeneration: docAfterPub.space.accessGeneration,
+                createdAtMs: baseNow + 760,
+                payloadJson: "{}",
+                signatureB64: ""
+            )
+        )
+        _ = try syncEngine.applySignedOperation(spaceId: spaceId, operation: delOp, nowMs: baseNow + 765)
+        let afterDelOutcome = try syncEngine.applySignedOperation(spaceId: spaceId, operation: staleNoteOp, nowMs: baseNow + 770)
+        check(afterDelOutcome == .rejectedDeleted(itemId: noteId), "stale op rejected after item unpublished")
+
+        // Delta catch-up and journal gap recovery on ClientReplica
+        let replica = SharedSpaceClientReplica()
+        let initialPages = try syncEngine.buildAllSnapshotPages(spaceId: spaceId, requesterDeviceId: m1Id.deviceId, nowMs: baseNow + 780)
+        let currentDoc = try accessStore.loadSpaceDocument(spaceId: spaceId)!
+        replica.replaceWithSnapshotPages(initialPages, atSequence: currentDoc.opLog.last?.sequence ?? 0)
+        // Replaying old create_item into replica must NOT resurrect deleted note
+        replica.applyDeltaOperation(createNoteOp)
+        check(!replica.visibleItems.contains(where: { $0.itemId == noteId }), "unpublished card does not resurrect on replica")
+
+        // Simulate compacted journal gap -> fetchDelta returns .snapshotRequired
+        var gapDoc = currentDoc
+        gapDoc.compactedThroughSequence = 100
+        try accessStore.saveSpaceDocument(gapDoc)
+        let deltaCheck = try syncEngine.fetchDelta(spaceId: spaceId, requesterDeviceId: m1Id.deviceId, sinceSequence: 3, nowMs: baseNow + 790)
+        check({ if case .snapshotRequired = deltaCheck { return true } else { return false } }(),
+              "journal gap returns .snapshotRequired")
+
+        // 10,000-card catalog pagination benchmark (zero original bytes)
+        let benchCreated = try access.createSpace(
+            title: "Bench 10k",
+            mode: .folder,
+            organizerIdentity: orgIdentity,
+            organizerDisplayName: "BenchOrg",
+            nowMs: baseNow
+        )
+        let benchSpaceId = benchCreated.document.space.spaceId
+        var benchDoc = try accessStore.loadSpaceDocument(spaceId: benchSpaceId)!
+        benchDoc.items.reserveCapacity(10_000)
+        for i in 0..<10_000 {
+            benchDoc.items.append(
+                SpaceItem(
+                    itemId: "bench-itm-\(i)",
+                    spaceId: benchSpaceId,
+                    kind: .file,
+                    authorDeviceId: orgIdentity.deviceId,
+                    parentFolderId: nil,
+                    title: "Clip_\(i).mov",
+                    noteText: nil,
+                    linkURL: nil,
+                    file: SpaceFileMetadata(
+                        sourceDeviceId: orgIdentity.deviceId,
+                        displayName: "Clip_\(i).mov",
+                        relativePath: "Batch/Clip_\(i).mov",
+                        sizeBytes: 1_048_576,
+                        mimeType: "video/quicktime",
+                        contentVersion: "v1-1048576",
+                        sha256Hex: nil,
+                        availability: .available,
+                        thumbnailRef: nil,
+                        thumbnailWidth: nil,
+                        thumbnailHeight: nil,
+                        thumbnailBytes: nil
+                    ),
+                    boardPosition: nil,
+                    revision: 1,
+                    createdAtMs: baseNow + Int64(i),
+                    updatedAtMs: baseNow + Int64(i),
+                    deleted: false
+                )
+            )
+        }
+        try accessStore.saveSpaceDocument(benchDoc)
+
+        let benchStart = DispatchTime.now().uptimeNanoseconds
+        let benchPages = try syncEngine.buildAllSnapshotPages(spaceId: benchSpaceId, requesterDeviceId: orgIdentity.deviceId, nowMs: baseNow + 1000)
+        let benchElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - benchStart) / 1_000_000.0
+        var totalPagedItems = 0
+        var maxPageBytes = 0
+        var totalWireBytes = 0
+        for p in benchPages {
+            totalPagedItems += p.items.count
+            let bytes = try JSONEncoder().encode(p).count
+            maxPageBytes = max(maxPageBytes, bytes)
+            totalWireBytes += bytes
+        }
+        check(
+            totalPagedItems == 10_000 && maxPageBytes <= SharedSpaceLimits.current.maxSnapshotPageBytes,
+            "10,000-card pagination keeps all \(benchPages.count) pages <= 512 KiB (maxPageBytes=\(maxPageBytes), totalWireBytes=\(totalWireBytes), elapsedMs=\(String(format: "%.1f", benchElapsedMs)))"
+        )
 
         if failures > 0 {
             exit(1)

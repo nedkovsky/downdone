@@ -17,6 +17,7 @@ struct SharedSpaceDocument: Codable, Equatable, Sendable {
     var items: [SpaceItem]
     var opLog: [SpaceOperation]
     var invites: [SpaceInviteRecord]
+    var compactedThroughSequence: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
         case space
@@ -24,6 +25,7 @@ struct SharedSpaceDocument: Codable, Equatable, Sendable {
         case items
         case opLog = "op_log"
         case invites
+        case compactedThroughSequence = "compacted_through_sequence"
     }
 }
 

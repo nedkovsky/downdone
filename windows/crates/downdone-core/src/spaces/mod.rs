@@ -4,6 +4,7 @@ pub mod invite;
 pub mod limits;
 pub mod models;
 pub mod store;
+pub mod sync;
 
 pub use access::{CreatedSharedSpaceResult, SharedSpaceAccessAction, SharedSpaceAccessController, SharedSpaceAccessError};
 pub use crypto::{

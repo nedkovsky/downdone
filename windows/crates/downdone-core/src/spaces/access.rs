@@ -169,6 +169,7 @@ impl<'a> SharedSpaceAccessController<'a> {
             items: Vec::new(),
             op_log: Vec::new(),
             invites: vec![invite_record],
+            compacted_through_sequence: None,
         };
 
         self.store.save_space_document(&doc)?;

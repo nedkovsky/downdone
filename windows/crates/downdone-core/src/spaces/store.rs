@@ -23,6 +23,8 @@ pub struct SharedSpaceDocument {
     pub items: Vec<SpaceItem>,
     pub op_log: Vec<SpaceOperation>,
     pub invites: Vec<SpaceInviteRecord>,
+    #[serde(default)]
+    pub compacted_through_sequence: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]

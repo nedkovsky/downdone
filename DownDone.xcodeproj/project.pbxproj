@@ -160,6 +160,7 @@
 		BC00000000000000000E7003 /* SharedSpaceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7003 /* SharedSpaceStore.swift */; };
 		BC00000000000000000E7004 /* SharedSpaceLinkParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7004 /* SharedSpaceLinkParser.swift */; };
 		BC00000000000000000E7005 /* SharedSpaceAccessController.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7005 /* SharedSpaceAccessController.swift */; };
+		BC00000000000000000E7006 /* SharedSpaceSyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7006 /* SharedSpaceSyncEngine.swift */; };
 		BC00000000000000000000BA /* ShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BA /* ShareView.swift */; };
 		BC00000000000000000000C3 /* BentoNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C3 /* BentoNavigation.swift */; };
 		BC00000000000000000E2001 /* CloseBehavior.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E2001 /* CloseBehavior.swift */; };
@@ -359,6 +360,7 @@
 		FB00000000000000000E7003 /* SharedSpaceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceStore.swift; sourceTree = "<group>"; };
 		FB00000000000000000E7004 /* SharedSpaceLinkParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceLinkParser.swift; sourceTree = "<group>"; };
 		FB00000000000000000E7005 /* SharedSpaceAccessController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceAccessController.swift; sourceTree = "<group>"; };
+		FB00000000000000000E7006 /* SharedSpaceSyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceSyncEngine.swift; sourceTree = "<group>"; };
 		FB00000000000000000000BA /* ShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C3 /* BentoNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoNavigation.swift; sourceTree = "<group>"; };
 		FB00000000000000000E2001 /* CloseBehavior.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloseBehavior.swift; sourceTree = "<group>"; };
@@ -633,6 +635,7 @@
 				FB00000000000000000E7003 /* SharedSpaceStore.swift */,
 				FB00000000000000000E7004 /* SharedSpaceLinkParser.swift */,
 				FB00000000000000000E7005 /* SharedSpaceAccessController.swift */,
+				FB00000000000000000E7006 /* SharedSpaceSyncEngine.swift */,
 				FB00000000000000000D0001 /* LANWire.swift */,
 				FB00000000000000000D0002 /* LANStaging.swift */,
 				FB00000000000000000D1022 /* MobileTransferFiles.swift */,
@@ -1061,6 +1064,7 @@
 				BC00000000000000000E7003 /* SharedSpaceStore.swift in Sources */,
 				BC00000000000000000E7004 /* SharedSpaceLinkParser.swift in Sources */,
 				BC00000000000000000E7005 /* SharedSpaceAccessController.swift in Sources */,
+				BC00000000000000000E7006 /* SharedSpaceSyncEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -9,10 +9,17 @@ use downdone_core::spaces::invite::{SharedSpaceInviteLink, SharedSpaceLinkError}
 use downdone_core::spaces::limits::{SharedSpaceLimits, SPACE_LIMITS};
 use downdone_core::spaces::models::{
     validate_board_lifetime_default, validate_link_url, validate_note_text, validate_relative_path,
-    SharedSpace, SpaceClosedTombstone, SpaceDeviceMember, SpaceInviteRecord, SpaceItem,
-    SpaceLocalFileBinding, SpaceMode, SpaceOperation, SpaceRole, SpaceSnapshotPage, SpaceState,
-    SpaceTransferGrant,
+    SharedSpace, SpaceBoardPosition, SpaceClosedTombstone, SpaceDeviceMember,
+    SpaceFileAvailability, SpaceFileMetadata, SpaceInviteRecord, SpaceItem, SpaceItemKind,
+    SpaceLocalFileBinding, SpaceMode, SpaceOperation, SpaceOperationAction, SpaceRole,
+    SpaceSnapshotPage, SpaceState, SpaceTransferGrant,
 };
+use downdone_core::spaces::sync::{
+    SharedSpaceClientReplica, SharedSpaceCreateItemPayload, SharedSpaceDeltaResponse,
+    SharedSpaceMoveItemPayload, SharedSpaceOpOutcome, SharedSpaceSyncEngine,
+    SharedSpaceUpdateNotePayload,
+};
+use std::time::Instant;
 use downdone_core::spaces::store::{
     SharedSpaceDocument, SharedSpaceStore, SharedSpaceStoreError,
 };
@@ -253,6 +260,7 @@ fn store_persists_isolates_bindings_recovers_tmp_and_checks_schema() {
             expires_at_ms: Some(1_765_786_500_000),
             revoked: false,
         }],
+        compacted_through_sequence: None,
     };
 
     store.save_space_document(&doc).expect("save doc");
@@ -560,4 +568,329 @@ fn access_controller_admission_roles_rotation_and_expiry() {
             .expect("evaluate expiry");
         assert_eq!(actual, ec.expect_state, "expiry mismatch for {}", ec.name);
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncScenariosBundle {
+    initial_note_text: String,
+    winner_note_text: String,
+    stale_note_text: String,
+    initial_position: SpaceBoardPosition,
+    accepted_position: SpaceBoardPosition,
+    stale_position: SpaceBoardPosition,
+    synthetic_files: Vec<SyntheticSyncFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyntheticSyncFile {
+    rel_path: String,
+    size_bytes: usize,
+}
+
+#[test]
+fn sync_engine_publish_conflicts_tombstone_and_10k_pagination() {
+    let sync_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/stage7/sync-scenarios.json");
+    let scenarios: SyncScenariosBundle =
+        serde_json::from_str(&fs::read_to_string(sync_path).expect("read sync-scenarios.json"))
+            .expect("decode sync-scenarios.json");
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let store = SharedSpaceStore::open(temp_dir.path()).expect("open store");
+    let ctrl = SharedSpaceAccessController::new(&store);
+    let sync = SharedSpaceSyncEngine::new(&store, &ctrl);
+
+    let org = SpaceDeviceIdentity::generate().expect("org");
+    let member = SpaceDeviceIdentity::generate().expect("member");
+    let now_ms = 1_765_700_000_000_i64;
+
+    let created = ctrl
+        .create_space("Studio Sync", SpaceMode::Board, &org, "Org", None, Some(86_400), None, now_ms)
+        .expect("create space");
+    let space_id = created.document.space.space_id.clone();
+
+    ctrl.submit_join_request(
+        &space_id,
+        &created.invite_link.invite_id,
+        Some(&created.invite_link.invite_secret_hash_hex()),
+        &member.device_id,
+        &member.public_key_b64(),
+        "Member",
+        None,
+        false,
+        now_ms + 10,
+    )
+    .expect("join");
+    ctrl.admit_pending_member(&space_id, &org.device_id, &member.device_id, SpaceRole::Member, now_ms + 20)
+        .expect("admit");
+
+    let src_root = temp_dir.path().join("publish-src");
+    let outside = temp_dir.path().join("outside-secret.txt");
+    fs::write(&outside, b"do-not-leak").expect("outside");
+    for sf in &scenarios.synthetic_files {
+        let fpath = src_root.join(&sf.rel_path);
+        fs::create_dir_all(fpath.parent().unwrap()).expect("mkdir");
+        fs::write(&fpath, vec![0x42u8; sf.size_bytes]).expect("write");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, src_root.join("evil-escape.txt")).expect("symlink");
+    }
+
+    let (report, ops) = sync
+        .prepare_local_publish(&space_id, &org, &[src_root.as_path()], None, now_ms + 100)
+        .expect("prepare publish");
+    assert_eq!(report.created_bindings.len(), scenarios.synthetic_files.len());
+    #[cfg(unix)]
+    assert_eq!(report.skipped_paths.len(), 1);
+    for op in &ops {
+        sync.apply_signed_operation(&space_id, op, now_ms + 110)
+            .expect("apply publish op");
+    }
+    let raw_catalog = fs::read_to_string(temp_dir.path().join(format!("spaces/{space_id}.json")))
+        .expect("read catalog");
+    assert!(!raw_catalog.contains(&src_root.to_string_lossy().to_string()));
+
+    let doc = store.load_space_document(&space_id).unwrap().unwrap();
+    let gen = doc.space.access_generation;
+    let note_id = "itm-note-sync-1";
+    let note_item = SpaceItem {
+        item_id: note_id.to_string(),
+        space_id: space_id.clone(),
+        kind: SpaceItemKind::Note,
+        author_device_id: member.device_id.clone(),
+        parent_folder_id: None,
+        title: "Заметка".to_string(),
+        note_text: Some(scenarios.initial_note_text.clone()),
+        link_url: None,
+        file: None,
+        board_position: Some(scenarios.initial_position.clone()),
+        revision: 1,
+        created_at_ms: now_ms + 200,
+        updated_at_ms: now_ms + 200,
+        deleted: false,
+    };
+    let create_op = member
+        .sign_operation(SpaceOperation {
+            op_id: "op-create-note-1".to_string(),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: member.device_id.clone(),
+            base_item_revision: 0,
+            action: SpaceOperationAction::CreateItem,
+            target_item_id: Some(note_id.to_string()),
+            access_generation: gen,
+            created_at_ms: now_ms + 200,
+            payload_json: serde_json::to_string(&SharedSpaceCreateItemPayload { item: note_item }).unwrap(),
+            signature_b64: String::new(),
+        })
+        .unwrap();
+    assert!(matches!(
+        sync.apply_signed_operation(&space_id, &create_op, now_ms + 205).unwrap(),
+        SharedSpaceOpOutcome::Applied { .. }
+    ));
+    assert!(matches!(
+        sync.apply_signed_operation(&space_id, &create_op, now_ms + 210).unwrap(),
+        SharedSpaceOpOutcome::Duplicate { .. }
+    ));
+
+    let win_note = member
+        .sign_operation(SpaceOperation {
+            op_id: "op-note-win".to_string(),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: member.device_id.clone(),
+            base_item_revision: 1,
+            action: SpaceOperationAction::UpdateNote,
+            target_item_id: Some(note_id.to_string()),
+            access_generation: gen,
+            created_at_ms: now_ms + 220,
+            payload_json: serde_json::to_string(&SharedSpaceUpdateNotePayload {
+                note_text: scenarios.winner_note_text.clone(),
+            })
+            .unwrap(),
+            signature_b64: String::new(),
+        })
+        .unwrap();
+    sync.apply_signed_operation(&space_id, &win_note, now_ms + 225).unwrap();
+
+    let stale_note = member
+        .sign_operation(SpaceOperation {
+            op_id: "op-note-stale".to_string(),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: member.device_id.clone(),
+            base_item_revision: 1,
+            action: SpaceOperationAction::UpdateNote,
+            target_item_id: Some(note_id.to_string()),
+            access_generation: gen,
+            created_at_ms: now_ms + 230,
+            payload_json: serde_json::to_string(&SharedSpaceUpdateNotePayload {
+                note_text: scenarios.stale_note_text.clone(),
+            })
+            .unwrap(),
+            signature_b64: String::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        sync.apply_signed_operation(&space_id, &stale_note, now_ms + 235).unwrap(),
+        SharedSpaceOpOutcome::NoteConflict {
+            item_id: note_id.to_string(),
+            server_revision: 2,
+            server_text: scenarios.winner_note_text.clone(),
+            rejected_draft_text: scenarios.stale_note_text.clone(),
+        }
+    );
+
+    let win_move = member
+        .sign_operation(SpaceOperation {
+            op_id: "op-move-win".to_string(),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: member.device_id.clone(),
+            base_item_revision: 2,
+            action: SpaceOperationAction::MoveItem,
+            target_item_id: Some(note_id.to_string()),
+            access_generation: gen,
+            created_at_ms: now_ms + 240,
+            payload_json: serde_json::to_string(&SharedSpaceMoveItemPayload {
+                parent_folder_id: None,
+                board_position: Some(scenarios.accepted_position.clone()),
+            })
+            .unwrap(),
+            signature_b64: String::new(),
+        })
+        .unwrap();
+    sync.apply_signed_operation(&space_id, &win_move, now_ms + 245).unwrap();
+
+    let stale_move = member
+        .sign_operation(SpaceOperation {
+            op_id: "op-move-stale".to_string(),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: member.device_id.clone(),
+            base_item_revision: 1,
+            action: SpaceOperationAction::MoveItem,
+            target_item_id: Some(note_id.to_string()),
+            access_generation: gen,
+            created_at_ms: now_ms + 250,
+            payload_json: serde_json::to_string(&SharedSpaceMoveItemPayload {
+                parent_folder_id: None,
+                board_position: Some(scenarios.stale_position.clone()),
+            })
+            .unwrap(),
+            signature_b64: String::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        sync.apply_signed_operation(&space_id, &stale_move, now_ms + 255).unwrap(),
+        SharedSpaceOpOutcome::PositionConflict {
+            item_id: note_id.to_string(),
+            server_revision: 3,
+            accepted_position: Some(scenarios.accepted_position.clone()),
+        }
+    );
+
+    let del_op = org
+        .sign_operation(SpaceOperation {
+            op_id: "op-del-note".to_string(),
+            space_id: space_id.clone(),
+            sequence: None,
+            author_device_id: org.device_id.clone(),
+            base_item_revision: 3,
+            action: SpaceOperationAction::UnpublishItem,
+            target_item_id: Some(note_id.to_string()),
+            access_generation: gen,
+            created_at_ms: now_ms + 260,
+            payload_json: "{}".to_string(),
+            signature_b64: String::new(),
+        })
+        .unwrap();
+    sync.apply_signed_operation(&space_id, &del_op, now_ms + 265).unwrap();
+    assert_eq!(
+        sync.apply_signed_operation(&space_id, &stale_note, now_ms + 270).unwrap(),
+        SharedSpaceOpOutcome::RejectedDeleted {
+            item_id: note_id.to_string()
+        }
+    );
+
+    let pages = sync
+        .build_all_snapshot_pages(&space_id, &member.device_id, now_ms + 280)
+        .unwrap();
+    let cur_doc = store.load_space_document(&space_id).unwrap().unwrap();
+    let mut replica = SharedSpaceClientReplica::new();
+    replica.replace_with_snapshot_pages(&pages, cur_doc.op_log.last().and_then(|o| o.sequence).unwrap_or(0));
+    replica.apply_delta_operation(&create_op);
+    assert!(!replica.visible_items().iter().any(|i| i.item_id == note_id));
+
+    let mut gap_doc = cur_doc;
+    gap_doc.compacted_through_sequence = Some(100);
+    store.save_space_document(&gap_doc).unwrap();
+    assert!(matches!(
+        sync.fetch_delta(&space_id, &member.device_id, 3, now_ms + 290).unwrap(),
+        SharedSpaceDeltaResponse::SnapshotRequired { .. }
+    ));
+
+    // 10,000-card catalog pagination benchmark
+    let bench = ctrl
+        .create_space("Bench 10k", SpaceMode::Folder, &org, "BenchOrg", None, None, None, now_ms)
+        .unwrap();
+    let bench_id = bench.document.space.space_id.clone();
+    let mut bench_doc = store.load_space_document(&bench_id).unwrap().unwrap();
+    bench_doc.items.reserve(10_000);
+    for i in 0..10_000_usize {
+        bench_doc.items.push(SpaceItem {
+            item_id: format!("bench-itm-{i}"),
+            space_id: bench_id.clone(),
+            kind: SpaceItemKind::File,
+            author_device_id: org.device_id.clone(),
+            parent_folder_id: None,
+            title: format!("Clip_{i}.mov"),
+            note_text: None,
+            link_url: None,
+            file: Some(SpaceFileMetadata {
+                source_device_id: org.device_id.clone(),
+                display_name: format!("Clip_{i}.mov"),
+                relative_path: format!("Batch/Clip_{i}.mov"),
+                size_bytes: 1_048_576,
+                mime_type: "video/quicktime".to_string(),
+                content_version: "v1-1048576".to_string(),
+                sha256_hex: None,
+                availability: SpaceFileAvailability::Available,
+                thumbnail_ref: None,
+                thumbnail_width: None,
+                thumbnail_height: None,
+                thumbnail_bytes: None,
+            }),
+            board_position: None,
+            revision: 1,
+            created_at_ms: now_ms + i as i64,
+            updated_at_ms: now_ms + i as i64,
+            deleted: false,
+        });
+    }
+    store.save_space_document(&bench_doc).unwrap();
+
+    let t0 = Instant::now();
+    let bench_pages = sync
+        .build_all_snapshot_pages(&bench_id, &org.device_id, now_ms + 1000)
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let total_items: usize = bench_pages.iter().map(|p| p.items.len()).sum();
+    let mut max_bytes = 0usize;
+    let mut total_wire_bytes = 0usize;
+    for p in &bench_pages {
+        let len = serde_json::to_vec(p).unwrap().len();
+        max_bytes = max_bytes.max(len);
+        total_wire_bytes += len;
+    }
+    assert_eq!(total_items, 10_000);
+    assert!(max_bytes <= SPACE_LIMITS.max_snapshot_page_bytes);
+    println!(
+        "RUST BENCH 10k: pages={}, maxPageBytes={}, totalWireBytes={}, elapsedMs={:.1}",
+        bench_pages.len(),
+        max_bytes,
+        total_wire_bytes,
+        elapsed_ms
+    );
 }
