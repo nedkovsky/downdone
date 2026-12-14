@@ -29,6 +29,8 @@
 
     for (const candidate of navigator.languages ?? [navigator.language]) {
       const tag = candidate.toLowerCase();
+      const exact = [...languages].find(locale => locale.toLowerCase() === tag);
+      if (exact) return exact;
       const primary = tag.split('-')[0];
       const locale = primary === 'zh'
         ? (/^zh-(hant|tw|hk|mo)(-|$)/.test(tag) ? 'zh-Hant' : 'zh-Hans')
