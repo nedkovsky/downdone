@@ -3,7 +3,7 @@ import Foundation
 @main
 struct VerifyStage6CloudLinks {
     @MainActor
-    static func main() {
+    static func main() async {
         var failures = 0
 
         func check(_ condition: Bool, _ label: String) {
@@ -468,6 +468,7 @@ struct VerifyStage6CloudLinks {
         }
 
         VerifyStage6BrowserFixtures.run(check: check)
+        await VerifyStage6IdentityFixtures.run(check: check)
 
         print(failures == 0 ? "OK: verify-stage6-cloud-links" : "FAIL: verify-stage6-cloud-links (\(failures) failed)")
         exit(failures == 0 ? 0 : 1)

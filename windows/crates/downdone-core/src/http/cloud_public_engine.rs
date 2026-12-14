@@ -164,6 +164,13 @@ impl DownloadEngine for CloudPublicDownloadEngine {
                     {
                         exec_job.persisted.public_key = Some(resolved.original_url.clone());
                     }
+                    if let Some(sz) = resolved.size_bytes {
+                        exec_job
+                            .persisted
+                            .metadata
+                            .entry(crate::http::link_replacement::metadata_keys::EXPECTED_TOTAL_SIZE.to_string())
+                            .or_insert_with(|| sz.to_string());
+                    }
                     if exec_job.persisted.expected_size.is_none() {
                         exec_job.persisted.expected_size =
                             resolved.size_bytes.and_then(|s| i64::try_from(s).ok());

@@ -258,6 +258,7 @@ run_tool verify-stage5-archive \
 run_tool verify-stage6-cloud-links \
     Tools/VerifyStage6CloudLinks.swift \
     Tools/VerifyStage6BrowserFixtures.swift \
+    Tools/VerifyStage6IdentityFixtures.swift \
     "${ALL_CORE[@]}" \
     "${BROWSER_CORE[@]}"
 

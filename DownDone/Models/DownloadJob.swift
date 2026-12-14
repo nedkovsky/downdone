@@ -404,8 +404,14 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     /// Используется облачным публичным движком после повторного анализа
     /// исходной публичной ссылки: временный адрес живёт только в рамках
     /// запуска и не попадает в историю.
-    func withTransientSource(_ url: URL?) -> DownloadJob {
-        DownloadJob(
+    func withTransientSource(_ url: URL?, mergingMetadata extraMetadata: [String: String]? = nil) -> DownloadJob {
+        var merged = metadata
+        if let extraMetadata {
+            for (k, v) in extraMetadata {
+                merged[k] = v
+            }
+        }
+        return DownloadJob(
             id: id,
             accountID: accountID,
             remoteName: remoteName,
@@ -420,7 +426,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             expectedSize: expectedSize,
             allowOverwrite: allowOverwrite,
             addedAt: addedAt,
-            metadata: metadata,
+            metadata: merged,
             transientSourceURL: url,
             torrent: torrent,
             direction: direction,

@@ -266,7 +266,9 @@ struct PublicDownloadEngine: Sendable {
         let initialSidecar = PublicPartialSidecar(
             identity: identity,
             etag: existingSidecar?.etag,
-            lastModified: existingSidecar?.lastModified
+            lastModified: existingSidecar?.lastModified,
+            originHost: URL(string: publicKey)?.host?.lowercased() ?? existingSidecar?.originHost,
+            sha256: normalizedSHA256 ?? existingSidecar?.sha256
         )
         try Self.writeSidecar(initialSidecar, to: sidecarURL)
         let sidecarBox = SidecarStateBox(sidecar: initialSidecar, sidecarURL: sidecarURL)
@@ -445,6 +447,8 @@ struct PublicDownloadEngine: Sendable {
             return PublicDownloadError.writeFailed(message)
         case .cancelled:
             return CancellationError()
+        case .strictValidationFailed(let strictError):
+            return strictError
         }
     }
 
@@ -583,6 +587,8 @@ private struct PublicPartialSidecar: Codable, Sendable {
     let identity: String
     var etag: String?
     var lastModified: String?
+    var originHost: String? = nil
+    var sha256: String? = nil
 }
 
 private final class SidecarStateBox: @unchecked Sendable {
@@ -705,6 +711,7 @@ enum HTTPRangeDownloadError: Error, Sendable {
     case writeFailed(String)
     case rangeNotSatisfiable
     case htmlResponse(Int)
+    case strictValidationFailed(StrictResumeValidationError)
 }
 
 final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -713,6 +720,8 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     private let expectedFileName: String
     private let expectedTotal: Int64?
     private let ifRangeValidator: String?
+    private let strict206Resume: Bool
+    private let pinnedValidator: String?
     private let isAllowedDownloadURL: @Sendable (URL) -> Bool
     private let onValidators: (@Sendable (String?, String?, Bool) -> Void)?
     private let onProgress: @Sendable (Int64) -> Void
@@ -723,6 +732,7 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
     private var fileHandle: FileHandle?
     private var continuation: CheckedContinuation<Int64, Error>?
     private var currentOffset: Int64 = 0
+    private var networkBytesWritten: Int64 = 0
     private var expectedFinalSize: Int64?
     private var explicitlyReportedZeroLength = false
     private var completedBy416 = false
@@ -742,12 +752,20 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         return explicitlyReportedZeroLength
     }
 
+    var wireBytesReceived: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return networkBytesWritten
+    }
+
     init(
         url: URL,
         partialURL: URL,
         expectedFileName: String? = nil,
         expectedTotal: Int64?,
         ifRangeValidator: String? = nil,
+        strict206Resume: Bool = false,
+        pinnedValidator: String? = nil,
         isAllowedDownloadURL: @escaping @Sendable (URL) -> Bool = PublicURLPolicy.isAllowedDownloadURL,
         onValidators: (@Sendable (String?, String?, Bool) -> Void)? = nil,
         onProgress: @escaping @Sendable (Int64) -> Void
@@ -764,6 +782,8 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         }
         self.expectedTotal = expectedTotal
         self.ifRangeValidator = ifRangeValidator
+        self.strict206Resume = strict206Resume
+        self.pinnedValidator = pinnedValidator
         self.isAllowedDownloadURL = isAllowedDownloadURL
         self.onValidators = onValidators
         self.onProgress = onProgress
@@ -900,10 +920,17 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         let lastModified = (rawLastModified?.isEmpty == false) ? rawLastModified : nil
         let contentLength = Self.parseContentLength(http.value(forHTTPHeaderField: "Content-Length"))
         let contentType = http.value(forHTTPHeaderField: "Content-Type")
+        let contentEncoding = http.value(forHTTPHeaderField: "Content-Encoding")
         let disposition = ContentDisposition.parse(http.value(forHTTPHeaderField: "Content-Disposition"))
         isAttachmentResponse = disposition?.isAttachment == true
         checkedInitialBytes = false
         initialOffsetForAttempt = currentOffset
+
+        if let encError = DownloadLinkReplacementVerifier.validateContentEncoding(contentEncoding) {
+            failure = HTTPRangeDownloadError.strictValidationFailed(encError)
+            completionHandler(.cancel)
+            return
+        }
 
         if (200...299).contains(http.statusCode),
            CloudLinkErrorClassifier.isHTMLContentType(contentType),
@@ -916,6 +943,11 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
 
         switch http.statusCode {
         case 200:
+            if strict206Resume && currentOffset > 0 {
+                failure = HTTPRangeDownloadError.strictValidationFailed(.unexpectedHTTP200OnResume)
+                completionHandler(.cancel)
+                return
+            }
             if currentOffset > 0 {
                 do {
                     try fileHandle?.truncate(atOffset: 0)
@@ -937,23 +969,30 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
             completionHandler(.allow)
 
         case 206:
-            guard let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-                  let parsed = Self.parseContentRange(contentRange),
-                  parsed.start == currentOffset else {
+            do {
+                let resolvedTotal = try DownloadLinkReplacementVerifier.validateResumeHTTPResponse(
+                    statusCode: 206,
+                    currentOffset: currentOffset,
+                    contentRangeHeader: http.value(forHTTPHeaderField: "Content-Range"),
+                    contentLength: contentLength,
+                    contentEncoding: contentEncoding,
+                    responseRawETag: rawETag,
+                    responseLastModified: lastModified,
+                    pinnedValidator: pinnedValidator,
+                    expectedTotal: expectedTotal,
+                    strict206Only: strict206Resume
+                )
+                expectedFinalSize = resolvedTotal
+            } catch let validationError as StrictResumeValidationError {
+                failure = HTTPRangeDownloadError.strictValidationFailed(validationError)
+                completionHandler(.cancel)
+                return
+            } catch {
                 failure = HTTPRangeDownloadError.invalidResponse
                 completionHandler(.cancel)
                 return
             }
-            if let total = parsed.total {
-                expectedFinalSize = total
-            } else if let contentLength {
-                expectedFinalSize = currentOffset + contentLength
-            } else if let end = parsed.end {
-                expectedFinalSize = end + 1
-            } else {
-                expectedFinalSize = nil
-            }
-            if parsed.total == 0 {
+            if expectedFinalSize == 0 {
                 lock.lock()
                 explicitlyReportedZeroLength = true
                 lock.unlock()
@@ -1011,6 +1050,9 @@ final class HTTPRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         do {
             try fileHandle.write(contentsOf: data)
             currentOffset += Int64(data.count)
+            lock.lock()
+            networkBytesWritten += Int64(data.count)
+            lock.unlock()
             let now = Date()
             if now.timeIntervalSince(lastProgressAt) >= 0.2 {
                 lastProgressAt = now

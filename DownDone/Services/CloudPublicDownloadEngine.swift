@@ -140,7 +140,26 @@ final class CloudPublicDownloadEngine: PausableDownloadEngine {
                 throw CloudPublicEngineError.directUnavailable
             }
 
-            let executionJob = job.withTransientSource(direct)
+            var extraMeta: [String: String] = [:]
+            if let sha = DownloadIdentityEvidence.normalizedSHA256(
+                resolved.payload["sha256"] ?? resolved.metadata["sha256"]
+            ) {
+                extraMeta[DownloadIdentityEvidence.MetadataKey.contentSHA256] = sha
+            }
+            if let objID = DownloadIdentityEvidence.cleanedNonEmpty(
+                resolved.payload["providerObjectID"] ?? resolved.metadata["providerObjectID"]
+            ) {
+                extraMeta[DownloadIdentityEvidence.MetadataKey.providerObjectID] = objID
+            }
+            if let rev = DownloadIdentityEvidence.cleanedNonEmpty(
+                resolved.payload["providerRevision"] ?? resolved.metadata["providerRevision"]
+            ) {
+                extraMeta[DownloadIdentityEvidence.MetadataKey.providerRevision] = rev
+            }
+            if let size = resolved.size {
+                extraMeta[DownloadIdentityEvidence.MetadataKey.expectedTotalSize] = String(size)
+            }
+            let executionJob = job.withTransientSource(direct, mergingMetadata: extraMeta.isEmpty ? nil : extraMeta)
             do {
                 try await aria2.download(job: executionJob, progress: progress)
                 return

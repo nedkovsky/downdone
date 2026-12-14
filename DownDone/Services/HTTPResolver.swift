@@ -13,6 +13,30 @@ struct HTTPResourceInfo: Sendable {
     let acceptsRanges: Bool
     let kind: HTTPResourceKind
     let domain: String
+    let strongETag: String?
+    let lastModified: String?
+
+    init(
+        finalURL: URL,
+        name: String,
+        size: Int64?,
+        contentType: String?,
+        acceptsRanges: Bool,
+        kind: HTTPResourceKind,
+        domain: String,
+        strongETag: String? = nil,
+        lastModified: String? = nil
+    ) {
+        self.finalURL = finalURL
+        self.name = name
+        self.size = size
+        self.contentType = contentType
+        self.acceptsRanges = acceptsRanges
+        self.kind = kind
+        self.domain = domain
+        self.strongETag = strongETag
+        self.lastModified = lastModified
+    }
 
     var metadata: [String: String] {
         var result: [String: String] = [
@@ -21,6 +45,18 @@ struct HTTPResourceInfo: Sendable {
         ]
         if let contentType {
             result["contentType"] = contentType
+        }
+        if !domain.isEmpty {
+            result[DownloadIdentityEvidence.MetadataKey.originHost] = domain.lowercased()
+        }
+        if let strongETag {
+            result[DownloadIdentityEvidence.MetadataKey.strongETag] = strongETag
+        }
+        if let lastModified, !lastModified.isEmpty {
+            result[DownloadIdentityEvidence.MetadataKey.lastModified] = lastModified
+        }
+        if let size, size >= 0 {
+            result[DownloadIdentityEvidence.MetadataKey.expectedTotalSize] = String(size)
         }
         return result
     }
@@ -249,6 +285,8 @@ struct HTTPResolver: LinkResolver {
             || acceptRangesHeader.contains("bytes")
 
         let domain = finalURL.host ?? ""
+        let strongETag = DownloadIdentityEvidence.strongETag(from: response.header("etag"))
+        let lastModified = DownloadIdentityEvidence.cleanedNonEmpty(response.header("last-modified"))
 
         if isHTML && !isAttachment {
             return HTTPResourceInfo(
@@ -258,7 +296,9 @@ struct HTTPResolver: LinkResolver {
                 contentType: contentType,
                 acceptsRanges: acceptsRanges,
                 kind: .webPage,
-                domain: domain
+                domain: domain,
+                strongETag: strongETag,
+                lastModified: lastModified
             )
         }
 
@@ -278,7 +318,9 @@ struct HTTPResolver: LinkResolver {
             contentType: contentType,
             acceptsRanges: acceptsRanges,
             kind: .file,
-            domain: domain
+            domain: domain,
+            strongETag: strongETag,
+            lastModified: lastModified
         )
     }
 

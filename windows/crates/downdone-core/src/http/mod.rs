@@ -1,6 +1,7 @@
 pub mod aria2_engine;
 pub mod aria2_rpc;
 pub mod cloud_public_engine;
+pub mod link_replacement;
 pub mod policy;
 pub mod public_http_engine;
 pub mod resolvers;
@@ -9,6 +10,11 @@ pub mod safe_proxy;
 pub use aria2_engine::{Aria2DownloadEngine, Aria2PathResolver};
 pub use aria2_rpc::{Aria2Process, Aria2RpcClient, Aria2Status};
 pub use cloud_public_engine::CloudPublicDownloadEngine;
+pub use link_replacement::{
+    Aria2ControlStateSummary, DownloadIdentityEvidence, DownloadLinkReplacementVerifier,
+    HTTPRangeProbeResponse, LinkReplacementVerificationOutcome, LocalPartialInspection,
+    PartialFormatKind, StrictResumeValidationError,
+};
 pub use policy::{
     extract_clipboard_url, is_blocked_ip, parse_content_disposition_filename,
     resolve_and_validate_host, safe_local_name, validate_public_url, HttpError,

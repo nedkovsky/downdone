@@ -41,6 +41,7 @@ SERVICES_CORE=(
     DownDone/Services/RcloneRemoteConfig.swift
     DownDone/Services/CloudCredentialCoordinator.swift
     DownDone/Services/CloudLinkErrorClassifier.swift
+    DownDone/Services/DownloadLinkReplacementVerifier.swift
     DownDone/Services/CloudPublicResolvers.swift
     DownDone/Services/CloudPublicDownloadEngine.swift
     DownDone/Services/OneDriveDriveInfo.swift

@@ -1,6 +1,9 @@
 use crate::downloads::engine::{
     DownloadEngine, DownloadEngineProgress, DownloadExecutionOutcome, JobControl, ProgressSink,
 };
+use crate::http::link_replacement::{
+    strong_etag, DownloadLinkReplacementVerifier, StrictResumeValidationError,
+};
 use crate::http::policy::{
     is_attachment_disposition, safe_local_name, validate_url_with_policy, HttpError,
 };
@@ -13,7 +16,8 @@ use crate::models::download_job::{DownloadEngineKind, DownloadJob, DownloadStatu
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::header::{
-    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED,
+    CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    LAST_MODIFIED,
 };
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -656,6 +660,11 @@ impl PublicHttpDownloadEngine {
             let _ = tokio::fs::remove_file(sidecar_path).await;
         }
 
+        let origin_host = source_url
+            .as_deref()
+            .and_then(|s| Url::parse(s).ok())
+            .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+            .or_else(|| existing_sidecar.as_ref().and_then(|s| s.origin_host.clone()));
         let initial_sidecar = PublicPartialSidecar {
             identity: identity.to_string(),
             etag: existing_sidecar.as_ref().and_then(|s| s.etag.clone()),
@@ -665,6 +674,10 @@ impl PublicHttpDownloadEngine {
             expected_size: expected_size
                 .or_else(|| existing_sidecar.as_ref().and_then(|s| s.expected_size)),
             url: source_url.or_else(|| existing_sidecar.as_ref().and_then(|s| s.url.clone())),
+            origin_host,
+            sha256: expected_sha256
+                .map(str::to_string)
+                .or_else(|| existing_sidecar.as_ref().and_then(|s| s.sha256.clone())),
         };
         if let Err(e) = write_sidecar(&initial_sidecar, sidecar_path) {
             return PartialPrepResult::Failed(format!("failed to write download sidecar: {e}"));
@@ -816,6 +829,16 @@ impl PublicHttpDownloadEngine {
             return Err(StreamAttemptOutcome::Fatal(format!("HTTP error {status}")));
         }
 
+        let resp_encoding = resp
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok());
+        if let Err(enc_err) =
+            DownloadLinkReplacementVerifier::validate_content_encoding(resp_encoding)
+        {
+            return Err(StreamAttemptOutcome::Fatal(enc_err.to_string()));
+        }
+
         let resp_content_type = resp
             .headers()
             .get(CONTENT_TYPE)
@@ -849,6 +872,19 @@ impl PublicHttpDownloadEngine {
                     "HTTP 206 Content-Range start {} does not match current offset {}",
                     parsed.start, existing_bytes
                 )));
+            }
+            if let Some(pinned) = if_range.as_deref() {
+                if let Some(actual_strong) = etag.as_deref().and_then(strong_etag) {
+                    if actual_strong != pinned {
+                        return Err(StreamAttemptOutcome::Fatal(
+                            StrictResumeValidationError::ValidatorChangedBetweenVerifyAndResume {
+                                expected: pinned.to_string(),
+                                actual: Some(actual_strong),
+                            }
+                            .to_string(),
+                        ));
+                    }
+                }
             }
             let expected_total = parsed
                 .total
@@ -1312,6 +1348,10 @@ struct PublicPartialSidecar {
     expected_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
 }
 
 impl PublicPartialSidecar {

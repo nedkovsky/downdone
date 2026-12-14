@@ -186,7 +186,18 @@ impl Aria2DownloadEngine {
         }
 
         if !state_exists || !tokio::fs::try_exists(&sidecar_file).await.unwrap_or(false) {
-            write_http_sidecar(&PartialIdentitySidecar { identity }, &sidecar_file)
+            let meta = &job.persisted.metadata;
+            let sidecar_payload = PartialIdentitySidecar {
+                identity,
+                origin_host: meta.get("identityOriginHost").cloned(),
+                strong_etag: meta.get("identityStrongETag").cloned(),
+                last_modified: meta.get("identityLastModified").cloned(),
+                expected_size: job.persisted.expected_size.and_then(|v| u64::try_from(v).ok()),
+                provider_object_id: meta.get("identityProviderObjectID").cloned(),
+                provider_revision: meta.get("identityProviderRevision").cloned(),
+                sha256: meta.get("sha256").cloned(),
+            };
+            write_http_sidecar(&sidecar_payload, &sidecar_file)
                 .map_err(|e| format!("failed to write download identity sidecar: {e}"))?;
         }
 
@@ -720,8 +731,23 @@ impl DownloadEngine for Aria2DownloadEngine {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PartialIdentitySidecar {
     identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strong_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_object_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
 }
 
 fn emit_aria2_progress(

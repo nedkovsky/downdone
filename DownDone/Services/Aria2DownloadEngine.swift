@@ -381,7 +381,17 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
         }
 
         if !stateExists || !FileManager.default.fileExists(atPath: sidecarURL.path) {
-            let data = try JSONEncoder().encode(PartialIdentity(identity: identity))
+            let sidecarPayload = PartialIdentity(
+                identity: identity,
+                originHost: info.finalURL.host?.lowercased(),
+                strongETag: info.strongETag,
+                lastModified: info.lastModified,
+                expectedSize: info.size ?? job.expectedSize,
+                providerObjectID: job.metadata[DownloadIdentityEvidence.MetadataKey.providerObjectID],
+                providerRevision: job.metadata[DownloadIdentityEvidence.MetadataKey.providerRevision],
+                sha256: job.metadata[DownloadIdentityEvidence.MetadataKey.contentSHA256]
+            )
+            let data = try JSONEncoder().encode(sidecarPayload)
             do {
                 try data.write(to: sidecarURL, options: [.atomic])
                 try? FileManager.default.setAttributes(
@@ -594,6 +604,13 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
 
 private struct PartialIdentity: Codable, Sendable {
     let identity: String
+    var originHost: String? = nil
+    var strongETag: String? = nil
+    var lastModified: String? = nil
+    var expectedSize: Int64? = nil
+    var providerObjectID: String? = nil
+    var providerRevision: String? = nil
+    var sha256: String? = nil
 }
 
 /// Временный конфиг aria2 с секретом RPC. Файл 0600 в сессии 0700,
