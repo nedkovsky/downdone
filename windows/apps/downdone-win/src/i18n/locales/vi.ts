@@ -419,4 +419,6 @@ export const vi: TranslationDict = {
   confirmRestartFromScratch: 'Khởi động lại từ đầu',
   restartFromScratch: 'Khởi động lại từ đầu',
   verifyLink: 'Xác minh liên kết',
+  directP2p: "Truyền trực tiếp",
+  spaces: "Không gian",
 };

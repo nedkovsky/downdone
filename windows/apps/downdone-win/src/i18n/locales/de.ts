@@ -419,4 +419,6 @@ export const de: TranslationDict = {
   confirmRestartFromScratch: 'Von vorn neu starten',
   restartFromScratch: 'Von vorn neu starten',
   verifyLink: 'Link verifizieren',
+  directP2p: "Direktübertragung",
+  spaces: "Bereiche",
 };

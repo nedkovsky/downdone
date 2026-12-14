@@ -419,6 +419,8 @@ export const en = {
   confirmRestartFromScratch: 'Restart from Scratch',
   restartFromScratch: 'Restart from Scratch',
   verifyLink: 'Verify Link',
+  directP2p: "Direct Transfer",
+  spaces: "Spaces",
 } as const;
 
 export type TranslationKey = keyof typeof en;

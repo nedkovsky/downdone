@@ -419,4 +419,6 @@ export const zhHant: TranslationDict = {
   confirmRestartFromScratch: '從頭重新開始',
   restartFromScratch: '從頭重新開始',
   verifyLink: '驗證連結',
+  directP2p: "直接傳輸",
+  spaces: "空間",
 };

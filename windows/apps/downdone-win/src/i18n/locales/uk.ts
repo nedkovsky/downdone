@@ -419,4 +419,6 @@ export const uk: TranslationDict = {
   confirmRestartFromScratch: 'Почати заново',
   restartFromScratch: 'Почати заново',
   verifyLink: 'Перевірити посилання',
+  directP2p: "Пряме передавання",
+  spaces: "Простори",
 };

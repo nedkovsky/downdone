@@ -419,4 +419,6 @@ export const nl: TranslationDict = {
   confirmRestartFromScratch: 'Opnieuw starten vanaf het begin',
   restartFromScratch: 'Opnieuw starten vanaf het begin',
   verifyLink: 'Link verifiëren',
+  directP2p: "Directe overdracht",
+  spaces: "Ruimtes",
 };

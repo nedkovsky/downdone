@@ -108,6 +108,12 @@ export class WebSocketConnection extends EventEmitter {
     socket.setNoDelay(true);
 
     socket.on('data', (chunk) => this._onData(chunk));
+    socket.on('end', () => {
+      if (!this.socket.destroyed) {
+        this.socket.destroy();
+      }
+      this._finalizeClose(1006, 'SOCKET_ENDED');
+    });
     socket.on('error', () => {
       if (!this.socket.destroyed) {
         this.socket.destroy();

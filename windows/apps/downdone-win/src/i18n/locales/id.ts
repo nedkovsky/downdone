@@ -419,4 +419,6 @@ export const id: TranslationDict = {
   confirmRestartFromScratch: 'Mulai Ulang dari Awal',
   restartFromScratch: 'Mulai Ulang dari Awal',
   verifyLink: 'Verifikasi Tautan',
+  directP2p: "Transfer Langsung",
+  spaces: "Ruang",
 };

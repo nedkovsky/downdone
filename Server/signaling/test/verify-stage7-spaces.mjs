@@ -92,14 +92,14 @@ class SpaceWsClient {
     this.socket.write(Buffer.concat([header, mask, masked]));
   }
 
-  nextMessage(timeoutMs = 2500) {
+  nextMessage(timeoutMs = 2500, label = '') {
     if (this.messages.length > 0) {
       return Promise.resolve(this.messages.shift());
     }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.waiters = this.waiters.filter((w) => w.resolve !== resolve);
-        reject(new Error('Timed out waiting for WS message'));
+        reject(new Error(`Timed out waiting for WS message${label ? ` (${label})` : ''}`));
       }, timeoutMs);
       this.waiters.push({
         resolve: (msg) => {
@@ -477,7 +477,103 @@ async function main() {
     assert.ok(xssHits.length >= 1);
     assert.equal(renderSafeNoteText('<script>alert(1)</script>\0ok'), '<script>alert(1)</script>ok');
     console.log('PASS  8. Stage 7.6 web guest client CSP, STUN-only, safe links, notes, and board geometry verified');
-    console.log('\nStage 7.2 + 7.6 Signaling Verification Summary: 8 passed, 0 failed');
+
+    // 9. Stage 7.8 Multi-profile disconnect/reconnect + revoke isolation harness
+    fakeNow += 120_000;
+    const multiCreate = await httpRequest(port, 'POST', '/api/v1/spaces', {
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        spaceId: 'space-multi-78',
+        organizerDeviceId: 'dev-org-78',
+        organizerPublicKeyB64: fakePubOrg,
+        expiresAtMs: fakeNow + 3_600_000,
+      },
+    });
+    assert.equal(multiCreate.status, 201);
+    const mCreated = JSON.parse(multiCreate.text);
+
+    const orgWsA = await SpaceWsClient.connect(port);
+    const chA = await orgWsA.nextMessage(2500, 'orgWsA chA');
+    orgWsA.sendJson({
+      type: 'SPACE_AUTH_HOST',
+      spaceId: 'space-multi-78',
+      proof: makeHostProof(mCreated.hostToken, 'space-multi-78', chA.nonce),
+    });
+    assert.equal((await orgWsA.nextMessage(2500, 'orgWsA host ok')).type, 'SPACE_HOST_OK');
+
+    const permPeer = await SpaceWsClient.connect(port);
+    await permPeer.nextMessage(2500, 'permPeer challenge');
+    permPeer.sendJson({
+      type: 'SPACE_JOIN',
+      spaceId: 'space-multi-78',
+      deviceId: 'dev-perm-78',
+      publicKeyB64: fakePub1,
+      displayName: 'Studio Desktop',
+      inviteId: 'inv-m78',
+      isGuest: false,
+    });
+    assert.equal((await permPeer.nextMessage(2500, 'permPeer pending')).type, 'SPACE_JOIN_PENDING');
+    assert.equal((await orgWsA.nextMessage(2500, 'orgWsA join req 1')).type, 'SPACE_JOIN_REQUEST');
+
+    const guestPeer = await SpaceWsClient.connect(port);
+    await guestPeer.nextMessage(2500, 'guestPeer challenge');
+    guestPeer.sendJson({
+      type: 'SPACE_JOIN',
+      spaceId: 'space-multi-78',
+      deviceId: 'dev-guest-78',
+      publicKeyB64: fakePub2,
+      displayName: 'Safari Mobile',
+      inviteId: 'inv-m78',
+      isGuest: true,
+    });
+    assert.equal((await guestPeer.nextMessage(2500, 'guestPeer pending')).type, 'SPACE_JOIN_PENDING');
+    assert.equal((await orgWsA.nextMessage(2500, 'orgWsA join req 2')).type, 'SPACE_JOIN_REQUEST');
+
+    orgWsA.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-perm-78', role: 'member' });
+    assert.equal((await permPeer.nextMessage(2500, 'permPeer admitted')).type, 'SPACE_ADMITTED');
+    orgWsA.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-guest-78', role: 'viewer' });
+    assert.equal((await guestPeer.nextMessage(2500, 'guestPeer admitted')).type, 'SPACE_ADMITTED');
+    assert.equal((await permPeer.nextMessage(2500, 'permPeer peer joined')).type, 'SPACE_PEER_JOINED');
+
+    // Controlled organizer disconnect -> offline status broadcast to both peers
+    orgWsA.socket.destroy();
+    const permOffline = await permPeer.nextMessage(2500, 'permPeer offline');
+    const guestOffline = await guestPeer.nextMessage(2500, 'guestPeer offline');
+    assert.equal(permOffline.type, 'SPACE_ORGANIZER_STATUS');
+    assert.equal(permOffline.online, false);
+    assert.equal(guestOffline.type, 'SPACE_ORGANIZER_STATUS');
+    assert.equal(guestOffline.online, false);
+
+    // Organizer reconnect -> online status restored for both peers
+    const orgWsB = await SpaceWsClient.connect(port);
+    const chB = await orgWsB.nextMessage(2500, 'orgWsB chB');
+    orgWsB.sendJson({
+      type: 'SPACE_AUTH_HOST',
+      spaceId: 'space-multi-78',
+      proof: makeHostProof(mCreated.hostToken, 'space-multi-78', chB.nonce),
+    });
+    assert.equal((await orgWsB.nextMessage(2500, 'orgWsB host ok')).type, 'SPACE_HOST_OK');
+    assert.equal((await permPeer.nextMessage(2500, 'permPeer online')).online, true);
+    assert.equal((await guestPeer.nextMessage(2500, 'guestPeer online')).online, true);
+
+    // Organizer revokes temporary guest -> guest kicked immediately, permanent peer keeps working
+    orgWsB.sendJson({ type: 'SPACE_REVOKE_PEER', peerId: 'dev-guest-78', reason: 'space_saved' });
+    const gRevoked = await guestPeer.nextMessage(2500, 'guestPeer denied');
+    assert.equal(gRevoked.type, 'SPACE_ACCESS_DENIED');
+    await guestPeer.waitClose();
+    const pNotice = await permPeer.nextMessage(2500, 'permPeer revoked notice');
+    assert.equal(pNotice.type, 'SPACE_PEER_REVOKED');
+    assert.equal(pNotice.peerId, 'dev-guest-78');
+
+    // Permanent peer still relays signaling cleanly to organizer after reconnect
+    permPeer.sendJson({ type: 'SPACE_OFFER', toPeerId: 'dev-org-78', sdp: 'v=0\r\na=multi-ok' });
+    const orgGotOffer = await orgWsB.nextMessage(2500, 'orgWsB offer');
+    assert.equal(orgGotOffer.type, 'SPACE_OFFER');
+    assert.equal(orgGotOffer.fromPeerId, 'dev-perm-78');
+
+    assert.equal(logs.join('\n').includes(mCreated.hostToken), false);
+    console.log('PASS  9. Stage 7.8 multi-profile disconnect/reconnect, revoke isolation, and log redaction verified');
+    console.log('\nStage 7.2 + 7.6 + 7.8 Signaling Verification Summary: 9 passed, 0 failed');
   } finally {
     await srv.stop();
   }

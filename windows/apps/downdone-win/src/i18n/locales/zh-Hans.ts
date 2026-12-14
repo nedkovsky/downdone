@@ -419,4 +419,6 @@ export const zhHans: TranslationDict = {
   confirmRestartFromScratch: '从头重新开始',
   restartFromScratch: '从头重新开始',
   verifyLink: '验证链接',
+  directP2p: "直接传输",
+  spaces: "空间",
 };

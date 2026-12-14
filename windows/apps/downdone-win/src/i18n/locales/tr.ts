@@ -419,4 +419,6 @@ export const tr: TranslationDict = {
   confirmRestartFromScratch: 'Baştan Yeniden Başlat',
   restartFromScratch: 'Baştan Yeniden Başlat',
   verifyLink: 'Bağlantıyı Doğrula',
+  directP2p: "Doğrudan Aktarım",
+  spaces: "Alanlar",
 };

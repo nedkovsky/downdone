@@ -413,7 +413,7 @@ export function ShareView({
           className={sectionTab === 'direct' ? 'is-active' : ''}
           onClick={() => setSectionTab('direct')}
         >
-          Direct P2P
+          {t('directP2p')}
         </button>
         <button
           type="button"
@@ -422,7 +422,7 @@ export function ShareView({
           className={sectionTab === 'spaces' ? 'is-active' : ''}
           onClick={() => setSectionTab('spaces')}
         >
-          Spaces
+          {t('spaces')}
         </button>
       </div>
       {sectionTab === 'spaces' ? (

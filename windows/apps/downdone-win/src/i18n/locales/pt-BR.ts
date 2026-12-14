@@ -419,4 +419,6 @@ export const ptBR: TranslationDict = {
   confirmRestartFromScratch: 'Reiniciar do zero',
   restartFromScratch: 'Reiniciar do zero',
   verifyLink: 'Verificar link',
+  directP2p: "Transferência direta",
+  spaces: "Espaços",
 };

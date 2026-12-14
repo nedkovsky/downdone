@@ -419,4 +419,6 @@ export const ru: TranslationDict = {
   confirmRestartFromScratch: 'Начать заново',
   restartFromScratch: 'Начать заново',
   verifyLink: 'Проверить ссылку',
+  directP2p: "Прямая передача",
+  spaces: "Пространства",
 };

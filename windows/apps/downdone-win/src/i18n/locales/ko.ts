@@ -419,4 +419,6 @@ export const ko: TranslationDict = {
   confirmRestartFromScratch: '처음부터 다시 시작',
   restartFromScratch: '처음부터 다시 시작',
   verifyLink: '링크 확인',
+  directP2p: "직접 전송",
+  spaces: "스페이스",
 };

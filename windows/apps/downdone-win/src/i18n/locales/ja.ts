@@ -419,4 +419,6 @@ export const ja: TranslationDict = {
   confirmRestartFromScratch: '最初からやり直す',
   restartFromScratch: '最初からやり直す',
   verifyLink: 'リンクを検証',
+  directP2p: "直接転送",
+  spaces: "スペース",
 };
