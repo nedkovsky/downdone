@@ -408,4 +408,19 @@ export const api = {
     }),
   spacesGetItemThumbnail: (spaceId: string, itemId: string) =>
     invoke<SharedSpaceThumbnailDto | null>('spaces_get_item_thumbnail', { spaceId, itemId }),
+  spacesApproveMember: (spaceId: string, targetDeviceId: string, role: 'member' | 'viewer') =>
+    invoke<SharedSpaceDetailDto>('spaces_approve_member', { spaceId, targetDeviceId, role }),
+  spacesRevokeMember: (spaceId: string, targetDeviceId: string) =>
+    invoke<SharedSpaceDetailDto>('spaces_revoke_member', { spaceId, targetDeviceId }),
+  spacesChangeMemberRole: (
+    spaceId: string,
+    targetDeviceId: string,
+    newRole: 'member' | 'viewer',
+  ) => invoke<SharedSpaceDetailDto>('spaces_change_member_role', { spaceId, targetDeviceId, newRole }),
+  spacesSaveSpace: (spaceId: string, keepDeviceIds: string[] = []) =>
+    invoke<SharedSpaceDetailDto>('spaces_save_space', { spaceId, keepDeviceIds }),
+  spacesCloseSpace: (spaceId: string, reason: string | null = null) =>
+    invoke<void>('spaces_close_space', { spaceId, reason }),
+  spacesLeaveSpace: (spaceId: string) =>
+    invoke<void>('spaces_leave_space', { spaceId }),
 };

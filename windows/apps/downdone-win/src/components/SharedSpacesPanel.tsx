@@ -66,6 +66,9 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
     dy: number;
   } | null>(null);
   const [thumbs, setThumbs] = useState<Record<string, SharedSpaceThumbnailDto>>({});
+  const [showParticipants, setShowParticipants] = useState(false);
+  const [confirmSaveSpace, setConfirmSaveSpace] = useState(false);
+  const [confirmCloseSpace, setConfirmCloseSpace] = useState(false);
   const canvasRef = useRef<HTMLDivElement | null>(null);
 
   const loadList = useCallback(async () => {
@@ -382,8 +385,189 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
               >
                 Rotate Invite
               </button>
+              <button type="button" onClick={() => setShowParticipants((v) => !v)}>
+                Participants (
+                {detail.members.filter((m) => m.status === 'pending').length} pending)
+              </button>
+              {detail.summary.mode === 'board' && detail.summary.state === 'active' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmSaveSpace((v) => !v);
+                    setConfirmCloseSpace(false);
+                  }}
+                >
+                  Save Space
+                </button>
+              )}
+              {detail.summary.state === 'active' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmCloseSpace((v) => !v);
+                    setConfirmSaveSpace(false);
+                  }}
+                >
+                  Close for All
+                </button>
+              )}
             </div>
           </div>
+
+          {confirmSaveSpace && (
+            <div className="space-create-box">
+              <small className="muted">
+                Convert temporary board into a persistent Shared Folder, drop temporary invites and
+                browser guest sessions, and keep approved permanent members?
+              </small>
+              <div className="share-row-actions">
+                <button type="button" onClick={() => setConfirmSaveSpace(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void api
+                      .spacesSaveSpace(detail.summary.spaceId)
+                      .then((next) => {
+                        setDetail(next);
+                        setConfirmSaveSpace(false);
+                        setStatusMessage(
+                          'Space saved as persistent Shared Folder. Temporary invites dropped.',
+                        );
+                        return loadList();
+                      })
+                      .catch(onError)
+                  }
+                >
+                  Confirm Save Space
+                </button>
+              </div>
+            </div>
+          )}
+
+          {confirmCloseSpace && (
+            <div className="space-create-box">
+              <small className="muted">
+                Close this Shared Space for all participants? Invite links and shared catalog access
+                stop immediately; your local original files and downloads remain untouched.
+              </small>
+              <div className="share-row-actions">
+                <button type="button" onClick={() => setConfirmCloseSpace(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void api
+                      .spacesCloseSpace(detail.summary.spaceId, 'Organizer closed space')
+                      .then(() => {
+                        setConfirmCloseSpace(false);
+                        setDetail(null);
+                        setSelectedSpaceId(null);
+                        setStatusMessage(
+                          'Space closed for all participants. Local originals and downloads kept intact.',
+                        );
+                        return loadList();
+                      })
+                      .catch(onError)
+                  }
+                >
+                  Confirm Close for All
+                </button>
+              </div>
+            </div>
+          )}
+
+          {showParticipants && (
+            <div className="space-create-box">
+              <strong>Participants</strong>
+              <ul className="share-rows">
+                {detail.members.map((m) => (
+                  <li className="share-row" key={m.deviceId}>
+                    <div className="share-row-copy">
+                      <strong>{m.displayName}</strong>
+                      <small className="muted">
+                        {m.role} · {m.status}
+                        {m.isTemporaryGuest ? ' · Guest' : ''}
+                      </small>
+                    </div>
+                    {m.status === 'pending' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api
+                              .spacesApproveMember(detail.summary.spaceId, m.deviceId, 'viewer')
+                              .then(setDetail)
+                              .catch(onError)
+                          }
+                        >
+                          Approve (Viewer)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api
+                              .spacesApproveMember(detail.summary.spaceId, m.deviceId, 'member')
+                              .then(setDetail)
+                              .catch(onError)
+                          }
+                        >
+                          Approve (Member)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api
+                              .spacesRevokeMember(detail.summary.spaceId, m.deviceId)
+                              .then(setDetail)
+                              .catch(onError)
+                          }
+                        >
+                          Deny
+                        </button>
+                      </>
+                    ) : (
+                      m.deviceId !== detail.summary.organizerDeviceId &&
+                      m.status === 'approved' && (
+                        <>
+                          <select
+                            aria-label={`Role for ${m.displayName}`}
+                            value={m.role}
+                            onChange={(e) =>
+                              void api
+                                .spacesChangeMemberRole(
+                                  detail.summary.spaceId,
+                                  m.deviceId,
+                                  e.target.value as 'member' | 'viewer',
+                                )
+                                .then(setDetail)
+                                .catch(onError)
+                            }
+                          >
+                            <option value="member">Member</option>
+                            <option value="viewer">Viewer</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api
+                                .spacesRevokeMember(detail.summary.spaceId, m.deviceId)
+                                .then(setDetail)
+                                .catch(onError)
+                            }
+                          >
+                            Revoke
+                          </button>
+                        </>
+                      )
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {noteComposerOpen && (
             <div className="space-create-box">

@@ -25,6 +25,9 @@ struct SharedSpacesView: View {
     @State private var sortAscending = true
     @State private var copiedInvite = false
     @State private var statusBanner: String?
+    @State private var showSaveSpaceConfirm = false
+    @State private var showCloseSpaceConfirm = false
+    @State private var showParticipants = false
 
     private var palette: BentoPalette { BentoPalette(colorScheme: colorScheme) }
 
@@ -65,6 +68,34 @@ struct SharedSpacesView: View {
         }
         .sheet(isPresented: $showLinkSheet) {
             createLinkSheet
+        }
+        .alert(L10n.t("Save Shared Space"), isPresented: $showSaveSpaceConfirm) {
+            Button(L10n.t("Cancel"), role: .cancel) {}
+            Button(L10n.t("Save Space")) {
+                guard let spaceId = activeDocument?.space.spaceId else { return }
+                do {
+                    _ = try spacesManager.saveSpace(spaceId: spaceId)
+                    statusBanner = L10n.t("Space saved as a persistent Shared Folder. Temporary invites and browser guests were dropped.")
+                } catch {
+                    spacesManager.lastError = error.localizedDescription
+                }
+            }
+        } message: {
+            Text(L10n.t("Converts this temporary board into a persistent Shared Folder, drops temporary invites and guest sessions, and keeps approved permanent members."))
+        }
+        .alert(L10n.t("Close Space for All?"), isPresented: $showCloseSpaceConfirm) {
+            Button(L10n.t("Cancel"), role: .cancel) {}
+            Button(L10n.t("Close for All"), role: .destructive) {
+                guard let spaceId = activeDocument?.space.spaceId else { return }
+                do {
+                    _ = try spacesManager.closeSpaceForAll(spaceId: spaceId, reason: "Organizer closed space")
+                    statusBanner = L10n.t("Space closed for all participants. Your local original files and downloads were not modified.")
+                } catch {
+                    spacesManager.lastError = error.localizedDescription
+                }
+            }
+        } message: {
+            Text(L10n.t("All invite links and shared catalog access will stop immediately. Your original files, downloads, and Quick Notes remain untouched."))
         }
     }
 
@@ -218,9 +249,41 @@ struct SharedSpacesView: View {
                 } label: {
                     Label(L10n.t("Rotate Invite"), systemImage: "arrow.triangle.2.circlepath")
                 }
+
+                Button {
+                    showParticipants.toggle()
+                } label: {
+                    let pendingCount = doc.members.filter { $0.status == .pending }.count
+                    Label(
+                        pendingCount > 0
+                            ? L10n.f("Participants (%lld pending)", Int64(pendingCount))
+                            : L10n.t("Participants"),
+                        systemImage: "person.2"
+                    )
+                }
+
+                if doc.space.mode == .board && doc.space.state == .active {
+                    Button {
+                        showSaveSpaceConfirm = true
+                    } label: {
+                        Label(L10n.t("Save Space"), systemImage: "tray.and.arrow.down")
+                    }
+                }
+
+                if doc.space.state == .active {
+                    Button(role: .destructive) {
+                        showCloseSpaceConfirm = true
+                    } label: {
+                        Label(L10n.t("Close for All"), systemImage: "xmark.shield")
+                    }
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+
+            if showParticipants {
+                participantsSection(doc: doc)
+            }
 
             HStack(spacing: 8) {
                 if currentFolderId != nil {
@@ -748,5 +811,61 @@ struct SharedSpacesView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(palette.line, lineWidth: 1)
             )
+    }
+
+    private func participantsSection(doc: SharedSpaceDocument) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.t("Participants"))
+                .font(.subheadline.weight(.semibold))
+            ForEach(doc.members, id: \.deviceId) { member in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(member.displayName)
+                            .font(.subheadline)
+                        Text("\(member.role.rawValue) · \(member.status.rawValue)\(member.isTemporaryGuest ? " · Guest" : "")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if member.status == .pending {
+                        Button(L10n.t("Approve (Viewer)")) {
+                            _ = try? spacesManager.approvePendingMember(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId, role: .viewer)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button(L10n.t("Approve (Member)")) {
+                            _ = try? spacesManager.approvePendingMember(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId, role: .member)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button(L10n.t("Deny"), role: .destructive) {
+                            try? spacesManager.denyOrRevokeMember(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else if member.deviceId != doc.space.organizerDeviceId && member.status == .approved {
+                        Picker(L10n.t("Role"), selection: Binding(
+                            get: { member.role },
+                            set: { nextRole in
+                                _ = try? spacesManager.changeMemberRole(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId, newRole: nextRole)
+                            }
+                        )) {
+                            Text(L10n.t("Member")).tag(SpaceRole.member)
+                            Text(L10n.t("Viewer")).tag(SpaceRole.viewer)
+                        }
+                        .labelsHidden()
+                        .frame(width: 100)
+                        Button(L10n.t("Revoke"), role: .destructive) {
+                            try? spacesManager.denyOrRevokeMember(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(10)
+        .background(colorScheme == .dark ? Color.black.opacity(0.2) : Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 }

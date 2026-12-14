@@ -592,7 +592,13 @@ pub fn run() {
             spaces_commands::spaces_update_note,
             spaces_commands::spaces_create_link,
             spaces_commands::spaces_move_board_item,
-            spaces_commands::spaces_get_item_thumbnail
+            spaces_commands::spaces_get_item_thumbnail,
+            spaces_commands::spaces_approve_member,
+            spaces_commands::spaces_revoke_member,
+            spaces_commands::spaces_change_member_role,
+            spaces_commands::spaces_save_space,
+            spaces_commands::spaces_close_space,
+            spaces_commands::spaces_leave_space
         ])
         .build(tauri::generate_context!())
         .expect("error while building DownDone");

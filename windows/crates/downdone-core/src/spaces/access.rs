@@ -3,8 +3,9 @@ use super::invite::{SharedSpaceInviteLink, SharedSpaceLinkError};
 use super::limits::{SharedSpaceLimits, SPACE_LIMITS};
 use super::models::{
     validate_board_lifetime, validate_device_name, validate_identifier, validate_title,
-    MembershipStatus, SharedSpace, SharedSpaceValidationError, SpaceDeviceMember,
-    SpaceInviteRecord, SpaceMode, SpaceRole, SpaceSnapshotPage, SpaceState, SpaceViewMode,
+    MembershipStatus, SharedSpace, SharedSpaceValidationError, SpaceClosedTombstone,
+    SpaceDeviceMember, SpaceInviteRecord, SpaceMode, SpaceRole, SpaceSnapshotPage, SpaceState,
+    SpaceViewMode,
 };
 use super::store::{SharedSpaceDocument, SharedSpaceStore, SharedSpaceStoreError};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -383,6 +384,134 @@ impl<'a> SharedSpaceAccessController<'a> {
         member.last_seen_at_ms = now_ms;
         self.store.save_space_document(&doc)?;
         Ok(())
+    }
+
+    pub fn change_member_role(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        target_device_id: &str,
+        new_role: SpaceRole,
+        now_ms: i64,
+    ) -> Result<SpaceDeviceMember, SharedSpaceAccessError> {
+        let _guard = self.lock.lock().expect("access controller lock");
+        if new_role == SpaceRole::Organizer {
+            return Err(SharedSpaceAccessError::CannotAssignOrganizerRole);
+        }
+        let mut doc = self.load_active_document_locked(space_id, now_ms)?;
+        require_organizer(&doc, actor_device_id)?;
+        if target_device_id == doc.space.organizer_device_id {
+            return Err(SharedSpaceAccessError::UnauthorizedRole);
+        }
+        let member = doc
+            .members
+            .iter_mut()
+            .find(|m| m.device_id == target_device_id)
+            .ok_or(SharedSpaceAccessError::MemberNotFound)?;
+        member.role = new_role;
+        member.last_seen_at_ms = now_ms;
+        let updated = member.clone();
+        self.store.save_space_document(&doc)?;
+        Ok(updated)
+    }
+
+    pub fn leave_space(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        now_ms: i64,
+    ) -> Result<(), SharedSpaceAccessError> {
+        let _guard = self.lock.lock().expect("access controller lock");
+        let mut doc = self.load_active_document_locked(space_id, now_ms)?;
+        if actor_device_id == doc.space.organizer_device_id {
+            return Err(SharedSpaceAccessError::UnauthorizedRole);
+        }
+        let member = doc
+            .members
+            .iter_mut()
+            .find(|m| m.device_id == actor_device_id)
+            .ok_or(SharedSpaceAccessError::MemberNotFound)?;
+        member.status = MembershipStatus::Left;
+        member.last_seen_at_ms = now_ms;
+        self.store.save_space_document(&doc)?;
+        self.store.save_local_bindings(space_id, &[])?;
+        Ok(())
+    }
+
+    pub fn save_space(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        keep_device_ids: &[String],
+        now_ms: i64,
+    ) -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
+        let _guard = self.lock.lock().expect("access controller lock");
+        let mut doc = self.load_active_document_locked(space_id, now_ms)?;
+        require_organizer(&doc, actor_device_id)?;
+
+        let next_gen = doc.space.access_generation + 1;
+        doc.space.mode = SpaceMode::Folder;
+        doc.space.expires_at_ms = None;
+        doc.space.access_generation = next_gen;
+
+        {
+            let mut secrets = self.invite_secret_hashes.lock().expect("secret map");
+            for inv in &mut doc.invites {
+                inv.revoked = true;
+                secrets.remove(&invite_key(space_id, &inv.invite_id));
+            }
+        }
+
+        let org_id = doc.space.organizer_device_id.clone();
+        for member in &mut doc.members {
+            if member.device_id == org_id {
+                member.access_generation = next_gen;
+                member.last_seen_at_ms = now_ms;
+            } else if member.status == MembershipStatus::Approved
+                && (!member.is_temporary_guest || keep_device_ids.contains(&member.device_id))
+            {
+                member.access_generation = next_gen;
+                member.last_seen_at_ms = now_ms;
+            } else if matches!(
+                member.status,
+                MembershipStatus::Approved | MembershipStatus::Pending
+            ) {
+                member.status = MembershipStatus::Revoked;
+                member.last_seen_at_ms = now_ms;
+            }
+        }
+
+        self.store.save_space_document(&doc)?;
+        Ok(doc)
+    }
+
+    pub fn close_space_for_all(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        reason: Option<String>,
+        now_ms: i64,
+    ) -> Result<SpaceClosedTombstone, SharedSpaceAccessError> {
+        let _guard = self.lock.lock().expect("access controller lock");
+        let doc = self.load_active_document_locked(space_id, now_ms)?;
+        require_organizer(&doc, actor_device_id)?;
+
+        {
+            let mut secrets = self.invite_secret_hashes.lock().expect("secret map");
+            for inv in &doc.invites {
+                secrets.remove(&invite_key(space_id, &inv.invite_id));
+            }
+        }
+
+        let tombstone = SpaceClosedTombstone {
+            space_id: space_id.to_string(),
+            closed_at_ms: now_ms,
+            access_generation: doc.space.access_generation + 1,
+            reason: reason.unwrap_or_else(|| "Organizer closed space".to_string()),
+        };
+        self.store.record_tombstone(&tombstone)?;
+        self.store.delete_space_document(space_id)?;
+        Ok(tombstone)
     }
 
     pub fn evaluate_expiration(

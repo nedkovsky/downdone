@@ -295,6 +295,124 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         try store.saveSpaceDocument(doc)
     }
 
+    @discardableResult
+    func changeMemberRole(
+        spaceId: String,
+        actorDeviceId: String,
+        targetDeviceId: String,
+        newRole: SpaceRole,
+        nowMs: Int64
+    ) throws -> SpaceDeviceMember {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard newRole != .organizer else {
+            throw SharedSpaceAccessError.cannotAssignOrganizerRole
+        }
+        var doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        try requireOrganizerLocked(doc: doc, actorDeviceId: actorDeviceId)
+        guard targetDeviceId != doc.space.organizerDeviceId else {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        guard let idx = doc.members.firstIndex(where: { $0.deviceId == targetDeviceId }) else {
+            throw SharedSpaceAccessError.memberNotFound
+        }
+        doc.members[idx].role = newRole
+        doc.members[idx].lastSeenAtMs = nowMs
+        let updated = doc.members[idx]
+        try store.saveSpaceDocument(doc)
+        return updated
+    }
+
+    func leaveSpace(
+        spaceId: String,
+        actorDeviceId: String,
+        nowMs: Int64
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        guard actorDeviceId != doc.space.organizerDeviceId else {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        guard let idx = doc.members.firstIndex(where: { $0.deviceId == actorDeviceId }) else {
+            throw SharedSpaceAccessError.memberNotFound
+        }
+        doc.members[idx].status = .left
+        doc.members[idx].lastSeenAtMs = nowMs
+        try store.saveSpaceDocument(doc)
+        try store.saveLocalBindings([], spaceId: spaceId)
+    }
+
+    @discardableResult
+    func saveSpace(
+        spaceId: String,
+        actorDeviceId: String,
+        keepDeviceIds: Set<String> = [],
+        nowMs: Int64
+    ) throws -> SharedSpaceDocument {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        try requireOrganizerLocked(doc: doc, actorDeviceId: actorDeviceId)
+
+        let nextGeneration = doc.space.accessGeneration + 1
+        doc.space.mode = .folder
+        doc.space.expiresAtMs = nil
+        doc.space.accessGeneration = nextGeneration
+
+        for i in doc.invites.indices {
+            doc.invites[i].revoked = true
+            inviteSecretHashes.removeValue(forKey: Self.inviteKey(spaceId: spaceId, inviteId: doc.invites[i].inviteId))
+        }
+
+        for i in doc.members.indices {
+            let member = doc.members[i]
+            if member.deviceId == doc.space.organizerDeviceId {
+                doc.members[i].accessGeneration = nextGeneration
+                doc.members[i].lastSeenAtMs = nowMs
+            } else if member.status == .approved && (!member.isTemporaryGuest || keepDeviceIds.contains(member.deviceId)) {
+                doc.members[i].accessGeneration = nextGeneration
+                doc.members[i].lastSeenAtMs = nowMs
+            } else if member.status == .approved || member.status == .pending {
+                doc.members[i].status = .revoked
+                doc.members[i].lastSeenAtMs = nowMs
+            }
+        }
+
+        try store.saveSpaceDocument(doc)
+        return doc
+    }
+
+    @discardableResult
+    func closeSpaceForAll(
+        spaceId: String,
+        actorDeviceId: String,
+        reason: String? = nil,
+        nowMs: Int64
+    ) throws -> SpaceClosedTombstone {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        try requireOrganizerLocked(doc: doc, actorDeviceId: actorDeviceId)
+
+        for inv in doc.invites {
+            inviteSecretHashes.removeValue(forKey: Self.inviteKey(spaceId: spaceId, inviteId: inv.inviteId))
+        }
+        let tombstone = SpaceClosedTombstone(
+            spaceId: spaceId,
+            closedAtMs: nowMs,
+            accessGeneration: doc.space.accessGeneration + 1,
+            reason: reason ?? "Organizer closed space"
+        )
+        try store.recordTombstone(tombstone)
+        try store.deleteSpaceDocument(spaceId: spaceId)
+        return tombstone
+    }
+
     func evaluateExpiration(spaceId: String, nowMs: Int64) throws -> SpaceState {
         lock.lock()
         defer { lock.unlock() }

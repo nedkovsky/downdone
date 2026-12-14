@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "role_matrix": [
+    {
+      "role": "organizer",
+      "status": "approved",
+      "is_own_item": true,
+      "actions": {
+        "read_catalog": true,
+        "download_file": true,
+        "add_own_item": true,
+        "edit_own_item": true,
+        "unpublish_own_item": true,
+        "unpublish_other_item": true,
+        "change_roles": true,
+        "remove_member": true,
+        "save_space": true,
+        "close_space": true,
+        "replace_other_original": true
+      }
+    },
+    {
+      "role": "organizer",
+      "status": "approved",
+      "is_own_item": false,
+      "actions": {
+        "read_catalog": true,
+        "download_file": true,
+        "add_own_item": true,
+        "edit_own_item": false,
+        "unpublish_own_item": false,
+        "unpublish_other_item": true,
+        "change_roles": true,
+        "remove_member": true,
+        "save_space": true,
+        "close_space": true,
+        "replace_other_original": false
+      }
+    },
+    {
+      "role": "member",
+      "status": "approved",
+      "is_own_item": true,
+      "actions": {
+        "read_catalog": true,
+        "download_file": true,
+        "add_own_item": true,
+        "edit_own_item": true,
+        "unpublish_own_item": true,
+        "unpublish_other_item": false,
+        "change_roles": false,
+        "remove_member": false,
+        "save_space": false,
+        "close_space": false,
+        "replace_other_original": true
+      }
+    },
+    {
+      "role": "member",
+      "status": "approved",
+      "is_own_item": false,
+      "actions": {
+        "read_catalog": true,
+        "download_file": true,
+        "add_own_item": true,
+        "edit_own_item": false,
+        "unpublish_own_item": false,
+        "unpublish_other_item": false,
+        "change_roles": false,
+        "remove_member": false,
+        "save_space": false,
+        "close_space": false,
+        "replace_other_original": false
+      }
+    },
+    {
+      "role": "viewer",
+      "status": "approved",
+      "is_own_item": false,
+      "actions": {
+        "read_catalog": true,
+        "download_file": true,
+        "add_own_item": false,
+        "edit_own_item": false,
+        "unpublish_own_item": false,
+        "unpublish_other_item": false,
+        "change_roles": false,
+        "remove_member": false,
+        "save_space": false,
+        "close_space": false,
+        "replace_other_original": false
+      }
+    },
+    {
+      "role": "member",
+      "status": "pending",
+      "is_own_item": true,
+      "actions": {
+        "read_catalog": false,
+        "download_file": false,
+        "add_own_item": false,
+        "edit_own_item": false,
+        "unpublish_own_item": false,
+        "unpublish_other_item": false,
+        "change_roles": false,
+        "remove_member": false,
+        "save_space": false,
+        "close_space": false,
+        "replace_other_original": false
+      }
+    },
+    {
+      "role": "member",
+      "status": "revoked",
+      "is_own_item": true,
+      "actions": {
+        "read_catalog": false,
+        "download_file": false,
+        "add_own_item": false,
+        "edit_own_item": false,
+        "unpublish_own_item": false,
+        "unpublish_other_item": false,
+        "change_roles": false,
+        "remove_member": false,
+        "save_space": false,
+        "close_space": false,
+        "replace_other_original": false
+      }
+    },
+    {
+      "role": "member",
+      "status": "left",
+      "is_own_item": true,
+      "actions": {
+        "read_catalog": false,
+        "download_file": false,
+        "add_own_item": false,
+        "edit_own_item": false,
+        "unpublish_own_item": false,
+        "unpublish_other_item": false,
+        "change_roles": false,
+        "remove_member": false,
+        "save_space": false,
+        "close_space": false,
+        "replace_other_original": false
+      }
+    }
+  ],
+  "save_space_scenario": {
+    "initial_mode": "board",
+    "initial_access_generation": 1,
+    "organizer_device_id": "dev-org-77",
+    "permanent_member_device_id": "dev-mem-77",
+    "temporary_guest_device_id": "dev-guest-77",
+    "pending_guest_device_id": "dev-pend-77",
+    "expected_mode": "folder",
+    "expected_expires_at_ms": null,
+    "expected_access_generation": 2,
+    "expected_permanent_member_status": "approved",
+    "expected_temporary_guest_status": "revoked",
+    "expected_pending_guest_status": "revoked"
+  },
+  "close_space_scenario": {
+    "space_id": "spc-close-77",
+    "reason": "Organizer archived project",
+    "preserve_original_bytes_utf8": "Original studio audio stem must remain untouched on disk"
+  }
+}

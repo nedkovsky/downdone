@@ -759,3 +759,139 @@ pub fn spaces_get_item_thumbnail(
         sha256_hex: thumb.sha256_hex,
     }))
 }
+
+#[tauri::command]
+pub fn spaces_approve_member(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    target_device_id: String,
+    role: String,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let parsed_role = match role.as_str() {
+        "member" => SpaceRole::Member,
+        "viewer" => SpaceRole::Viewer,
+        _ => return Err(err("spaces", "Invalid assigned role")),
+    };
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    access
+        .admit_pending_member(
+            &space_id,
+            &state.shared_spaces_identity.device_id,
+            &target_device_id,
+            parsed_role,
+            now_ms,
+        )
+        .map_err(|e| err("spaces", e))?;
+    spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+#[tauri::command]
+pub fn spaces_revoke_member(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    target_device_id: String,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    access
+        .deny_or_revoke_member(
+            &space_id,
+            &state.shared_spaces_identity.device_id,
+            &target_device_id,
+            now_ms,
+        )
+        .map_err(|e| err("spaces", e))?;
+    spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+#[tauri::command]
+pub fn spaces_change_member_role(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    target_device_id: String,
+    new_role: String,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let parsed_role = match new_role.as_str() {
+        "member" => SpaceRole::Member,
+        "viewer" => SpaceRole::Viewer,
+        _ => return Err(err("spaces", "Invalid member role")),
+    };
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    access
+        .change_member_role(
+            &space_id,
+            &state.shared_spaces_identity.device_id,
+            &target_device_id,
+            parsed_role,
+            now_ms,
+        )
+        .map_err(|e| err("spaces", e))?;
+    spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+#[tauri::command]
+pub fn spaces_save_space(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    keep_device_ids: Option<Vec<String>>,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    access
+        .save_space(
+            &space_id,
+            &state.shared_spaces_identity.device_id,
+            &keep_device_ids.unwrap_or_default(),
+            now_ms,
+        )
+        .map_err(|e| err("spaces", e))?;
+    {
+        let mut invites = state
+            .shared_spaces_active_invites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        invites.remove(&space_id);
+    }
+    spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+#[tauri::command]
+pub fn spaces_close_space(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    reason: Option<String>,
+) -> Result<(), CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    access
+        .close_space_for_all(
+            &space_id,
+            &state.shared_spaces_identity.device_id,
+            reason,
+            now_ms,
+        )
+        .map_err(|e| err("spaces", e))?;
+    {
+        let mut invites = state
+            .shared_spaces_active_invites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        invites.remove(&space_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn spaces_leave_space(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+) -> Result<(), CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    access
+        .leave_space(&space_id, &state.shared_spaces_identity.device_id, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    Ok(())
+}

@@ -240,6 +240,113 @@ final class SharedSpacesManager: ObservableObject {
         reloadFromStore(nowMs: nowMs)
     }
 
+    @discardableResult
+    func approvePendingMember(
+        spaceId: String,
+        targetDeviceId: String,
+        role: SpaceRole = .viewer,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SpaceDeviceMember {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        let member = try access.admitPendingMember(
+            spaceId: spaceId,
+            actorDeviceId: identity.deviceId,
+            targetDeviceId: targetDeviceId,
+            assignedRole: role,
+            nowMs: nowMs
+        )
+        reloadFromStore(nowMs: nowMs)
+        return member
+    }
+
+    func denyOrRevokeMember(
+        spaceId: String,
+        targetDeviceId: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        try access.denyOrRevokeMember(
+            spaceId: spaceId,
+            actorDeviceId: identity.deviceId,
+            targetDeviceId: targetDeviceId,
+            nowMs: nowMs
+        )
+        reloadFromStore(nowMs: nowMs)
+    }
+
+    @discardableResult
+    func changeMemberRole(
+        spaceId: String,
+        targetDeviceId: String,
+        newRole: SpaceRole,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SpaceDeviceMember {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        let member = try access.changeMemberRole(
+            spaceId: spaceId,
+            actorDeviceId: identity.deviceId,
+            targetDeviceId: targetDeviceId,
+            newRole: newRole,
+            nowMs: nowMs
+        )
+        reloadFromStore(nowMs: nowMs)
+        return member
+    }
+
+    func leaveSpace(
+        spaceId: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        try access.leaveSpace(spaceId: spaceId, actorDeviceId: identity.deviceId, nowMs: nowMs)
+        reloadFromStore(nowMs: nowMs)
+    }
+
+    @discardableResult
+    func saveSpace(
+        spaceId: String,
+        keepDeviceIds: Set<String> = [],
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SharedSpaceDocument {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        let saved = try access.saveSpace(
+            spaceId: spaceId,
+            actorDeviceId: identity.deviceId,
+            keepDeviceIds: keepDeviceIds,
+            nowMs: nowMs
+        )
+        activeInviteLinks.removeValue(forKey: spaceId)
+        reloadFromStore(nowMs: nowMs)
+        return saved
+    }
+
+    @discardableResult
+    func closeSpaceForAll(
+        spaceId: String,
+        reason: String? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SpaceClosedTombstone {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        let tombstone = try access.closeSpaceForAll(
+            spaceId: spaceId,
+            actorDeviceId: identity.deviceId,
+            reason: reason,
+            nowMs: nowMs
+        )
+        activeInviteLinks.removeValue(forKey: spaceId)
+        if selectedSpaceId == spaceId {
+            selectedSpaceId = nil
+        }
+        reloadFromStore(nowMs: nowMs)
+        return tombstone
+    }
+
     /// Switches List/Board view mode without modifying `space.mode` or `space.expiresAtMs`.
     func setPreferredView(spaceId: String, view: SpaceViewMode) throws {
         let store = try ensureStore()

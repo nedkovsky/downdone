@@ -9,10 +9,10 @@ use downdone_core::spaces::invite::{SharedSpaceInviteLink, SharedSpaceLinkError}
 use downdone_core::spaces::limits::{SharedSpaceLimits, SPACE_LIMITS};
 use downdone_core::spaces::models::{
     validate_board_lifetime_default, validate_link_url, validate_note_text, validate_relative_path,
-    SharedSpace, SpaceBoardPosition, SpaceClosedTombstone, SpaceDeviceMember,
+    MembershipStatus, SharedSpace, SpaceBoardPosition, SpaceClosedTombstone, SpaceDeviceMember,
     SpaceFileAvailability, SpaceFileMetadata, SpaceInviteRecord, SpaceItem, SpaceItemKind,
     SpaceLocalFileBinding, SpaceMode, SpaceOperation, SpaceOperationAction, SpaceRole,
-    SpaceSnapshotPage, SpaceState, SpaceTransferGrant,
+    SpaceSnapshotPage, SpaceState, SpaceTransferGrant, SpaceViewMode,
 };
 use downdone_core::spaces::sync::{
     compute_board_bounds, sort_and_filter_items, SharedSpaceClientReplica,
@@ -1485,4 +1485,313 @@ fn board_bounds_safe_links_and_stripped_thumbnails_match_stage7_6() {
     assert!(!thumb.jpeg_bytes.windows(4).any(|w| w == b"Exif"));
     assert!(!thumb.jpeg_bytes.windows(3).any(|w| w == b"GPS"));
     assert!(image::load_from_memory(&thumb.jpeg_bytes).is_ok());
+}
+
+#[derive(Debug, Deserialize)]
+struct LifecycleRoleRow {
+    role: SpaceRole,
+    status: MembershipStatus,
+    is_own_item: bool,
+    actions: HashMap<String, bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveSpaceScenarioCase {
+    initial_mode: SpaceMode,
+    initial_access_generation: u64,
+    organizer_device_id: String,
+    permanent_member_device_id: String,
+    temporary_guest_device_id: String,
+    pending_guest_device_id: String,
+    expected_mode: SpaceMode,
+    expected_expires_at_ms: Option<i64>,
+    expected_access_generation: u64,
+    expected_permanent_member_status: MembershipStatus,
+    expected_temporary_guest_status: MembershipStatus,
+    expected_pending_guest_status: MembershipStatus,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloseSpaceScenarioCase {
+    space_id: String,
+    reason: String,
+    preserve_original_bytes_utf8: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LifecycleCasesBundle {
+    role_matrix: Vec<LifecycleRoleRow>,
+    save_space_scenario: SaveSpaceScenarioCase,
+    close_space_scenario: CloseSpaceScenarioCase,
+}
+
+#[test]
+fn role_matrix_save_space_leave_and_close_for_all_match_stage7_7() {
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/stage7/lifecycle-cases.json");
+    let bundle: LifecycleCasesBundle = serde_json::from_str(
+        &fs::read_to_string(fixture_path).expect("read lifecycle-cases.json"),
+    )
+    .expect("decode lifecycle-cases.json");
+
+    let dir = TempDir::new().expect("temp dir");
+    let store = SharedSpaceStore::open(dir.path().join("store")).expect("open store");
+    let access = SharedSpaceAccessController::new(&store);
+    let org_id_rec = SpaceDeviceIdentity::load_or_create(&InMemorySpaceKeyStore::new(None))
+        .expect("org identity");
+    let now = 1_700_000_000_000i64;
+
+    for (idx, row) in bundle.role_matrix.iter().enumerate() {
+        let sp_id = format!("spc-rust-matrix-{idx}");
+        let actor_id = format!("dev-actor-{idx}");
+        let org_id = if row.role == SpaceRole::Organizer {
+            actor_id.clone()
+        } else {
+            "dev-org-rust".to_string()
+        };
+        let target_author = if row.is_own_item {
+            actor_id.as_str()
+        } else {
+            "dev-someone-else"
+        };
+        let mut members = vec![SpaceDeviceMember {
+            device_id: actor_id.clone(),
+            public_key_b64: org_id_rec.public_key_b64().to_string(),
+            display_name: format!("Actor {idx}"),
+            device_label: Some("Windows".into()),
+            role: row.role,
+            status: row.status,
+            is_temporary_guest: false,
+            joined_at_ms: now,
+            last_seen_at_ms: now,
+            access_generation: 1,
+        }];
+        if org_id != actor_id {
+            members.push(SpaceDeviceMember {
+                device_id: org_id.clone(),
+                public_key_b64: org_id_rec.public_key_b64().to_string(),
+                display_name: "Org".into(),
+                device_label: Some("Windows".into()),
+                role: SpaceRole::Organizer,
+                status: MembershipStatus::Approved,
+                is_temporary_guest: false,
+                joined_at_ms: now,
+                last_seen_at_ms: now,
+                access_generation: 1,
+            });
+        }
+        store
+            .save_space_document(&SharedSpaceDocument {
+                space: SharedSpace {
+                    space_id: sp_id.clone(),
+                    title: format!("Matrix {idx}"),
+                    organizer_device_id: org_id,
+                    mode: SpaceMode::Folder,
+                    preferred_view: SpaceViewMode::List,
+                    state: SpaceState::Active,
+                    created_at_ms: now,
+                    expires_at_ms: None,
+                    access_generation: 1,
+                    catalog_revision: 1,
+                    last_synced_at_ms: None,
+                },
+                members,
+                items: Vec::new(),
+                op_log: Vec::new(),
+                invites: Vec::new(),
+                compacted_through_sequence: None,
+            })
+            .expect("save matrix doc");
+
+        let checks = [
+            ("read_catalog", SharedSpaceAccessAction::ReadCatalog),
+            ("download_file", SharedSpaceAccessAction::DownloadFile),
+            ("add_own_item", SharedSpaceAccessAction::AddOwnItem),
+            ("edit_own_item", SharedSpaceAccessAction::EditOwnItem),
+            ("unpublish_own_item", SharedSpaceAccessAction::UnpublishOwnItem),
+            (
+                "unpublish_other_item",
+                SharedSpaceAccessAction::UnpublishOtherItem,
+            ),
+            ("change_roles", SharedSpaceAccessAction::ChangeRoles),
+            ("remove_member", SharedSpaceAccessAction::RemoveMember),
+            ("save_space", SharedSpaceAccessAction::SaveSpace),
+            ("close_space", SharedSpaceAccessAction::CloseSpace),
+            (
+                "replace_other_original",
+                SharedSpaceAccessAction::ReplaceOtherOriginal,
+            ),
+        ];
+        for (key, act) in checks {
+            let expected = row.actions[key];
+            let actual = access
+                .can_perform(act, &actor_id, Some(target_author), &sp_id, now + 5)
+                .expect("can_perform");
+            assert_eq!(actual, expected, "row {idx} action {key}");
+        }
+    }
+
+    // Save Space, change_member_role, leave_space, close_space_for_all
+    let sc = &bundle.save_space_scenario;
+    let board_id = "spc-save-rust-77";
+    store
+        .save_space_document(&SharedSpaceDocument {
+            space: SharedSpace {
+                space_id: board_id.into(),
+                title: "Temp Board".into(),
+                organizer_device_id: sc.organizer_device_id.clone(),
+                mode: sc.initial_mode,
+                preferred_view: SpaceViewMode::Board,
+                state: SpaceState::Active,
+                created_at_ms: now,
+                expires_at_ms: Some(now + 86_400_000),
+                access_generation: sc.initial_access_generation,
+                catalog_revision: 1,
+                last_synced_at_ms: None,
+            },
+            members: vec![
+                SpaceDeviceMember {
+                    device_id: sc.organizer_device_id.clone(),
+                    public_key_b64: org_id_rec.public_key_b64().to_string(),
+                    display_name: "Org".into(),
+                    device_label: None,
+                    role: SpaceRole::Organizer,
+                    status: MembershipStatus::Approved,
+                    is_temporary_guest: false,
+                    joined_at_ms: now,
+                    last_seen_at_ms: now,
+                    access_generation: 1,
+                },
+                SpaceDeviceMember {
+                    device_id: sc.permanent_member_device_id.clone(),
+                    public_key_b64: org_id_rec.public_key_b64().to_string(),
+                    display_name: "Permanent Peer".into(),
+                    device_label: None,
+                    role: SpaceRole::Viewer,
+                    status: MembershipStatus::Approved,
+                    is_temporary_guest: false,
+                    joined_at_ms: now,
+                    last_seen_at_ms: now,
+                    access_generation: 1,
+                },
+                SpaceDeviceMember {
+                    device_id: sc.temporary_guest_device_id.clone(),
+                    public_key_b64: org_id_rec.public_key_b64().to_string(),
+                    display_name: "Temp Guest".into(),
+                    device_label: None,
+                    role: SpaceRole::Viewer,
+                    status: MembershipStatus::Approved,
+                    is_temporary_guest: true,
+                    joined_at_ms: now,
+                    last_seen_at_ms: now,
+                    access_generation: 1,
+                },
+                SpaceDeviceMember {
+                    device_id: sc.pending_guest_device_id.clone(),
+                    public_key_b64: org_id_rec.public_key_b64().to_string(),
+                    display_name: "Pending Guest".into(),
+                    device_label: None,
+                    role: SpaceRole::Viewer,
+                    status: MembershipStatus::Pending,
+                    is_temporary_guest: true,
+                    joined_at_ms: now,
+                    last_seen_at_ms: now,
+                    access_generation: 1,
+                },
+            ],
+            items: Vec::new(),
+            op_log: Vec::new(),
+            invites: vec![SpaceInviteRecord {
+                invite_id: "inv-rust-77".into(),
+                space_id: board_id.into(),
+                default_role: SpaceRole::Viewer,
+                created_at_ms: now,
+                expires_at_ms: Some(now + 86_400_000),
+                revoked: false,
+            }],
+            compacted_through_sequence: None,
+        })
+        .expect("save board doc");
+
+    let promoted = access
+        .change_member_role(
+            board_id,
+            &sc.organizer_device_id,
+            &sc.permanent_member_device_id,
+            SpaceRole::Member,
+            now + 10,
+        )
+        .expect("change role");
+    assert_eq!(promoted.role, SpaceRole::Member);
+
+    let saved = access
+        .save_space(board_id, &sc.organizer_device_id, &[], now + 20)
+        .expect("save_space");
+    assert_eq!(saved.space.mode, sc.expected_mode);
+    assert_eq!(saved.space.expires_at_ms, sc.expected_expires_at_ms);
+    assert_eq!(saved.space.access_generation, sc.expected_access_generation);
+    assert!(saved.invites.iter().all(|i| i.revoked));
+    assert_eq!(
+        saved
+            .members
+            .iter()
+            .find(|m| m.device_id == sc.permanent_member_device_id)
+            .unwrap()
+            .status,
+        sc.expected_permanent_member_status
+    );
+    assert_eq!(
+        saved
+            .members
+            .iter()
+            .find(|m| m.device_id == sc.temporary_guest_device_id)
+            .unwrap()
+            .status,
+        sc.expected_temporary_guest_status
+    );
+    assert_eq!(
+        saved
+            .members
+            .iter()
+            .find(|m| m.device_id == sc.pending_guest_device_id)
+            .unwrap()
+            .status,
+        sc.expected_pending_guest_status
+    );
+
+    access
+        .leave_space(board_id, &sc.permanent_member_device_id, now + 30)
+        .expect("leave_space");
+    let left_doc = store.load_space_document(board_id).unwrap().unwrap();
+    assert_eq!(
+        left_doc
+            .members
+            .iter()
+            .find(|m| m.device_id == sc.permanent_member_device_id)
+            .unwrap()
+            .status,
+        MembershipStatus::Left
+    );
+
+    let orig_file = dir.path().join("user-original-stem.wav");
+    fs::write(
+        &orig_file,
+        bundle.close_space_scenario.preserve_original_bytes_utf8.as_bytes(),
+    )
+    .expect("write original");
+    let tomb = access
+        .close_space_for_all(
+            board_id,
+            &sc.organizer_device_id,
+            Some(bundle.close_space_scenario.reason.clone()),
+            now + 40,
+        )
+        .expect("close_space_for_all");
+    assert_eq!(tomb.space_id, board_id);
+    assert!(store.is_closed_space(board_id).unwrap());
+    assert!(store.load_space_document(board_id).unwrap().is_none());
+    assert_eq!(
+        fs::read_to_string(&orig_file).unwrap(),
+        bundle.close_space_scenario.preserve_original_bytes_utf8
+    );
 }

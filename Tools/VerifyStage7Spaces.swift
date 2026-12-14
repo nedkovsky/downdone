@@ -1250,7 +1250,7 @@ struct VerifyStage7Spaces {
             "all 8 SpaceFileAvailability states covered"
         )
 
-        MainActor.assumeIsolated {
+        MainActor.assumeIsolated { () -> Void in
             do {
                 let mgrDir = accessDir.appendingPathComponent("mgr-75", isDirectory: true)
                 let mgrKeyStore = InMemorySharedSpaceKeyStore()
@@ -1464,6 +1464,336 @@ struct VerifyStage7Spaces {
                         && outProps[kCGImagePropertyGPSDictionary] == nil
                         && strippedThumb.jpegData.range(of: Data("CanonCameraSecret".utf8)) == nil,
                     "stripped thumbnail fits <=320px / <=128 KiB and contains zero EXIF or GPS metadata"
+                )
+            } catch {
+                check(false, "SharedSpacesManager lifecycle test threw unexpected error: \(error)")
+            }
+        }
+
+        MainActor.assumeIsolated { () -> Void in
+            do {
+                // 15. Stage 7.7 Role Matrix, Change Role, Save Space, Leave Space & Close for All
+                struct LifecycleBundle: Decodable {
+                    struct RoleRow: Decodable {
+                        let role: SpaceRole
+                        let status: MembershipStatus
+                        let isOwnItem: Bool
+                        let actions: [String: Bool]
+                        enum CodingKeys: String, CodingKey {
+                            case role, status
+                            case isOwnItem = "is_own_item"
+                            case actions
+                        }
+                    }
+                    struct SaveScenario: Decodable {
+                        let initialMode: SpaceMode
+                        let initialAccessGeneration: UInt64
+                        let organizerDeviceId: String
+                        let permanentMemberDeviceId: String
+                        let temporaryGuestDeviceId: String
+                        let pendingGuestDeviceId: String
+                        let expectedMode: SpaceMode
+                        let expectedExpiresAtMs: Int64?
+                        let expectedAccessGeneration: UInt64
+                        let expectedPermanentMemberStatus: MembershipStatus
+                        let expectedTemporaryGuestStatus: MembershipStatus
+                        let expectedPendingGuestStatus: MembershipStatus
+                        enum CodingKeys: String, CodingKey {
+                            case initialMode = "initial_mode"
+                            case initialAccessGeneration = "initial_access_generation"
+                            case organizerDeviceId = "organizer_device_id"
+                            case permanentMemberDeviceId = "permanent_member_device_id"
+                            case temporaryGuestDeviceId = "temporary_guest_device_id"
+                            case pendingGuestDeviceId = "pending_guest_device_id"
+                            case expectedMode = "expected_mode"
+                            case expectedExpiresAtMs = "expected_expires_at_ms"
+                            case expectedAccessGeneration = "expected_access_generation"
+                            case expectedPermanentMemberStatus = "expected_permanent_member_status"
+                            case expectedTemporaryGuestStatus = "expected_temporary_guest_status"
+                            case expectedPendingGuestStatus = "expected_pending_guest_status"
+                        }
+                    }
+                    struct CloseScenario: Decodable {
+                        let spaceId: String
+                        let reason: String
+                        let preserveOriginalBytesUtf8: String
+                        enum CodingKeys: String, CodingKey {
+                            case spaceId = "space_id"
+                            case reason
+                            case preserveOriginalBytesUtf8 = "preserve_original_bytes_utf8"
+                        }
+                    }
+                    let roleMatrix: [RoleRow]
+                    let saveSpaceScenario: SaveScenario
+                    let closeSpaceScenario: CloseScenario
+                    enum CodingKeys: String, CodingKey {
+                        case roleMatrix = "role_matrix"
+                        case saveSpaceScenario = "save_space_scenario"
+                        case closeSpaceScenario = "close_space_scenario"
+                    }
+                }
+
+                let lifecycleURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                    .appendingPathComponent("fixtures/stage7/lifecycle-cases.json")
+                let lifecycle = try JSONDecoder().decode(
+                    LifecycleBundle.self,
+                    from: try Data(contentsOf: lifecycleURL)
+                )
+                let lcDir = accessDir.appendingPathComponent("lifecycle-77", isDirectory: true)
+                let lcStore = try SharedSpaceStore(directoryURL: lcDir)
+                let lcAccess = SharedSpaceAccessController(store: lcStore)
+
+                // Check all 7 role matrix rows directly against SharedSpaceAccessController.canPerform
+                for (rowIdx, row) in lifecycle.roleMatrix.enumerated() {
+                    let rowSpaceId = "spc-matrix-\(rowIdx)"
+                    let actorId = "dev-actor-\(rowIdx)"
+                    let orgId = row.role == .organizer ? actorId : "dev-org-matrix"
+                    let otherAuthor = row.isOwnItem ? actorId : "dev-someone-else"
+                    var members = [
+                        SpaceDeviceMember(
+                            deviceId: actorId,
+                            publicKeyB64: orgIdentity.publicKeyB64,
+                            displayName: "Actor \(rowIdx)",
+                            deviceLabel: "macOS",
+                            role: row.role,
+                            status: row.status,
+                            isTemporaryGuest: false,
+                            joinedAtMs: baseNow,
+                            lastSeenAtMs: baseNow,
+                            accessGeneration: 1
+                        )
+                    ]
+                    if orgId != actorId {
+                        members.insert(
+                            SpaceDeviceMember(
+                                deviceId: orgId,
+                                publicKeyB64: orgIdentity.publicKeyB64,
+                                displayName: "Org",
+                                deviceLabel: "macOS",
+                                role: .organizer,
+                                status: .approved,
+                                isTemporaryGuest: false,
+                                joinedAtMs: baseNow,
+                                lastSeenAtMs: baseNow,
+                                accessGeneration: 1
+                            ),
+                            at: 0
+                        )
+                    }
+                    try lcStore.saveSpaceDocument(
+                        SharedSpaceDocument(
+                            space: SharedSpace(
+                                spaceId: rowSpaceId,
+                                title: "Matrix \(rowIdx)",
+                                organizerDeviceId: orgId,
+                                mode: .folder,
+                                preferredView: .list,
+                                state: .active,
+                                createdAtMs: baseNow,
+                                expiresAtMs: nil,
+                                catalogRevision: 1,
+                                accessGeneration: 1,
+                                lastSyncedAtMs: nil
+                            ),
+                            members: members,
+                            items: [],
+                            opLog: [],
+                            invites: []
+                        )
+                    )
+                    let actionMap: [(String, SharedSpaceAccessAction)] = [
+                        ("read_catalog", .readCatalog),
+                        ("download_file", .downloadFile),
+                        ("add_own_item", .addOwnItem),
+                        ("edit_own_item", .editOwnItem),
+                        ("unpublish_own_item", .unpublishOwnItem),
+                        ("unpublish_other_item", .unpublishOtherItem),
+                        ("change_roles", .changeRoles),
+                        ("remove_member", .removeMember),
+                        ("save_space", .saveSpace),
+                        ("close_space", .closeSpace),
+                        ("replace_other_original", .replaceOtherOriginal),
+                    ]
+                    for (key, act) in actionMap {
+                        let expected = row.actions[key]!
+                        let actual = try lcAccess.canPerform(
+                            act,
+                            actorDeviceId: actorId,
+                            targetItemAuthorId: otherAuthor,
+                            spaceId: rowSpaceId,
+                            nowMs: baseNow + 5
+                        )
+                        check(
+                            actual == expected,
+                            "role matrix [\(row.role.rawValue)/\(row.status.rawValue)/own=\(row.isOwnItem)] action \(key) == \(expected)"
+                        )
+                    }
+                }
+
+                // Save Space + Change Role + Leave + Close for All
+                let permIdentity = try SharedSpaceDeviceIdentity.loadOrCreate(using: InMemorySharedSpaceKeyStore())
+                let guestIdentity = try SharedSpaceDeviceIdentity.loadOrCreate(using: InMemorySharedSpaceKeyStore())
+                let s77 = lifecycle.saveSpaceScenario
+                let boardSpaceId = "spc-save-77"
+                try lcStore.saveSpaceDocument(
+                    SharedSpaceDocument(
+                        space: SharedSpace(
+                            spaceId: boardSpaceId,
+                            title: "Temporarily Shared Board",
+                            organizerDeviceId: s77.organizerDeviceId,
+                            mode: s77.initialMode,
+                            preferredView: .board,
+                            state: .active,
+                            createdAtMs: baseNow,
+                            expiresAtMs: baseNow + 86_400_000,
+                            catalogRevision: 1,
+                            accessGeneration: s77.initialAccessGeneration,
+                            lastSyncedAtMs: nil
+                        ),
+                        members: [
+                            SpaceDeviceMember(
+                                deviceId: s77.organizerDeviceId,
+                                publicKeyB64: orgIdentity.publicKeyB64,
+                                displayName: "Org",
+                                deviceLabel: "macOS",
+                                role: .organizer,
+                                status: .approved,
+                                isTemporaryGuest: false,
+                                joinedAtMs: baseNow,
+                                lastSeenAtMs: baseNow,
+                                accessGeneration: 1
+                            ),
+                            SpaceDeviceMember(
+                                deviceId: s77.permanentMemberDeviceId,
+                                publicKeyB64: permIdentity.publicKeyB64,
+                                displayName: "Permanent Peer",
+                                deviceLabel: "Windows",
+                                role: .viewer,
+                                status: .approved,
+                                isTemporaryGuest: false,
+                                joinedAtMs: baseNow,
+                                lastSeenAtMs: baseNow,
+                                accessGeneration: 1
+                            ),
+                            SpaceDeviceMember(
+                                deviceId: s77.temporaryGuestDeviceId,
+                                publicKeyB64: guestIdentity.publicKeyB64,
+                                displayName: "Temp Browser Guest",
+                                deviceLabel: "Safari",
+                                role: .viewer,
+                                status: .approved,
+                                isTemporaryGuest: true,
+                                joinedAtMs: baseNow,
+                                lastSeenAtMs: baseNow,
+                                accessGeneration: 1
+                            ),
+                            SpaceDeviceMember(
+                                deviceId: s77.pendingGuestDeviceId,
+                                publicKeyB64: guestIdentity.publicKeyB64,
+                                displayName: "Pending Guest",
+                                deviceLabel: "Chrome",
+                                role: .viewer,
+                                status: .pending,
+                                isTemporaryGuest: true,
+                                joinedAtMs: baseNow,
+                                lastSeenAtMs: baseNow,
+                                accessGeneration: 1
+                            ),
+                        ],
+                        items: [],
+                        opLog: [],
+                        invites: [
+                            SpaceInviteRecord(
+                                inviteId: "inv-temp-77",
+                                spaceId: boardSpaceId,
+                                defaultRole: .viewer,
+                                createdAtMs: baseNow,
+                                expiresAtMs: baseNow + 86_400_000,
+                                revoked: false
+                            )
+                        ]
+                    )
+                )
+
+                // Role change before saveSpace: viewer -> member
+                let promoted = try lcAccess.changeMemberRole(
+                    spaceId: boardSpaceId,
+                    actorDeviceId: s77.organizerDeviceId,
+                    targetDeviceId: s77.permanentMemberDeviceId,
+                    newRole: .member,
+                    nowMs: baseNow + 10
+                )
+                check(promoted.role == .member, "organizer promoted permanent peer from viewer to member")
+
+                let savedDoc = try lcAccess.saveSpace(
+                    spaceId: boardSpaceId,
+                    actorDeviceId: s77.organizerDeviceId,
+                    nowMs: baseNow + 20
+                )
+                check(
+                    savedDoc.space.mode == s77.expectedMode
+                        && savedDoc.space.expiresAtMs == s77.expectedExpiresAtMs
+                        && savedDoc.space.accessGeneration == s77.expectedAccessGeneration
+                        && savedDoc.invites.allSatisfy(\.revoked),
+                    "saveSpace converts board -> folder, clears expiry, rotates accessGeneration, and revokes temp invites"
+                )
+                let permAfter = savedDoc.members.first { $0.deviceId == s77.permanentMemberDeviceId }
+                let guestAfter = savedDoc.members.first { $0.deviceId == s77.temporaryGuestDeviceId }
+                let pendAfter = savedDoc.members.first { $0.deviceId == s77.pendingGuestDeviceId }
+                check(
+                    permAfter?.status == s77.expectedPermanentMemberStatus
+                        && permAfter?.accessGeneration == s77.expectedAccessGeneration
+                        && guestAfter?.status == s77.expectedTemporaryGuestStatus
+                        && pendAfter?.status == s77.expectedPendingGuestStatus,
+                    "saveSpace preserves permanent member at new generation and revokes temp/pending guests"
+                )
+
+                // Permanent member leaves cleanly
+                try lcAccess.leaveSpace(
+                    spaceId: boardSpaceId,
+                    actorDeviceId: s77.permanentMemberDeviceId,
+                    nowMs: baseNow + 30
+                )
+                let docAfterLeave = try lcStore.loadSpaceDocument(spaceId: boardSpaceId)!
+                check(
+                    docAfterLeave.members.first { $0.deviceId == s77.permanentMemberDeviceId }?.status == .left,
+                    "leaveSpace marks non-organizer member .left cleanly"
+                )
+
+                // Close for All preserves user original files on disk and blocks reopening via tombstone
+                let origDir = accessDir.appendingPathComponent("originals-untouched", isDirectory: true)
+                try FileManager.default.createDirectory(at: origDir, withIntermediateDirectories: true)
+                let origFile = origDir.appendingPathComponent("stem-master.wav")
+                try Data(lifecycle.closeSpaceScenario.preserveOriginalBytesUtf8.utf8).write(to: origFile)
+                let closeMgrKeyStore = InMemorySharedSpaceKeyStore()
+                let closeMgr = SharedSpacesManager(storeDirectoryURL: lcDir, keyStore: closeMgrKeyStore)
+                let createdClose = try closeMgr.createSpace(
+                    title: "Project To Close",
+                    mode: .folder,
+                    organizerDisplayName: "Org",
+                    nowMs: baseNow + 40
+                )
+                let closeId = createdClose.document.space.spaceId
+                _ = try closeMgr.publishLocalURLs(spaceId: closeId, urls: [origFile], nowMs: baseNow + 45)
+                let tomb = try closeMgr.closeSpaceForAll(
+                    spaceId: closeId,
+                    reason: lifecycle.closeSpaceScenario.reason,
+                    nowMs: baseNow + 50
+                )
+                let closedFlag = try lcStore.isClosedSpace(spaceId: closeId)
+                let docAfterClose = try lcStore.loadSpaceDocument(spaceId: closeId)
+                let bindingsAfterClose = try lcStore.loadLocalBindings(spaceId: closeId)
+                check(
+                    tomb.spaceId == closeId
+                        && closedFlag
+                        && docAfterClose == nil
+                        && bindingsAfterClose.isEmpty,
+                    "closeSpaceForAll records tombstone and removes catalog document and local bindings"
+                )
+                let preservedBytes = try String(contentsOf: origFile, encoding: .utf8)
+                check(
+                    preservedBytes == lifecycle.closeSpaceScenario.preserveOriginalBytesUtf8,
+                    "closeSpaceForAll leaves original user file on disk completely untouched"
                 )
             } catch {
                 check(false, "SharedSpacesManager lifecycle test threw unexpected error: \(error)")
