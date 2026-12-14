@@ -51,6 +51,9 @@ use downdone_core::{
         PreviewError,
     },
     rclone::{RcloneConfigMode, RcloneService, StorageItem},
+    spaces::{
+        SecretStoreSpaceKeyStore, SharedSpaceInviteLink, SharedSpaceStore, SpaceDeviceIdentity,
+    },
     stores::{AccountStore, DownloadHistoryStore},
     torrent::{TorrentDownloadEngine, TorrentRuntimeConfig},
 };
@@ -754,6 +757,9 @@ pub struct AppState {
     pub p2p_receives: Mutex<HashMap<String, ActiveP2pReceive>>,
     pub p2p_receive_offsets: Mutex<HashMap<String, HashMap<u32, u64>>>,
     pub p2p_resume_store: P2pResumeStore,
+    pub shared_spaces_store: Arc<SharedSpaceStore>,
+    pub shared_spaces_identity: Arc<SpaceDeviceIdentity>,
+    pub shared_spaces_active_invites: Mutex<HashMap<String, SharedSpaceInviteLink>>,
     pub open_targets: Arc<OpenTargetInbox>,
     pub system_remotes: Arc<RwLock<Vec<RemoteConnection>>>,
     pub cached_account_names: RwLock<HashMap<String, String>>,
@@ -1023,6 +1029,15 @@ impl AppState {
             temp_dir.join("mobile-transfer"),
         );
         let ftp_receiver = downdone_core::lan::ftp::FtpReceiver::new(secrets.clone());
+        let shared_spaces_store = Arc::new(
+            SharedSpaceStore::open(dir.join("spaces"))
+                .map_err(|e| CommandError::new("spaces", e.to_string()))?,
+        );
+        let space_key_store = SecretStoreSpaceKeyStore::new(secrets.clone());
+        let shared_spaces_identity = Arc::new(
+            SpaceDeviceIdentity::load_or_create(&space_key_store)
+                .map_err(|e| CommandError::new("spaces", e.to_string()))?,
+        );
         let state = Self {
             paths,
             app_support_dir: dir,
@@ -1055,6 +1070,9 @@ impl AppState {
             p2p_receives: Mutex::new(HashMap::new()),
             p2p_receive_offsets: Mutex::new(HashMap::new()),
             p2p_resume_store,
+            shared_spaces_store,
+            shared_spaces_identity,
+            shared_spaces_active_invites: Mutex::new(HashMap::new()),
             open_targets: Arc::new(OpenTargetInbox::default()),
             system_remotes,
             cached_account_names: RwLock::new(HashMap::new()),

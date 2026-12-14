@@ -45,6 +45,11 @@ import type {
   PreviewOpenDto,
   PreviewTargetDto,
   ResolvedAnyLinkDto,
+  SharedSpaceDetailDto,
+  SharedSpaceInviteParsedDto,
+  SharedSpaceRelinkDto,
+  SharedSpaceSortOrder,
+  SharedSpaceSummaryDto,
   TorrentAssociationStatusDto,
   TorrentInspectionDto,
   YtdlpUpdateInfoDto,
@@ -319,4 +324,33 @@ export const api = {
     invoke<string>('open_browser_for_replace_link', { jobId, url }),
   onReplaceLinkCaptured: (callback: (dto: ReplaceLinkVerificationDto) => void) =>
     listen<ReplaceLinkVerificationDto>('replace-link:captured', (event) => callback(event.payload)),
+  spacesList: () => invoke<SharedSpaceSummaryDto[]>('spaces_list'),
+  spacesCreate: (title: string, mode: 'folder' | 'board', lifetimeSeconds: number | null = null) =>
+    invoke<SharedSpaceDetailDto>('spaces_create', { title, mode, lifetimeSeconds }),
+  spacesGetDetail: (
+    spaceId: string,
+    parentFolderId: string | null = null,
+    searchQuery = '',
+    sortOrder: SharedSpaceSortOrder = 'name',
+    ascending = true,
+  ) =>
+    invoke<SharedSpaceDetailDto>('spaces_get_detail', {
+      spaceId,
+      parentFolderId,
+      searchQuery,
+      sortOrder,
+      ascending,
+    }),
+  spacesPublishPaths: (spaceId: string, paths: string[], parentFolderId: string | null = null) =>
+    invoke<SharedSpaceDetailDto>('spaces_publish_paths', { spaceId, paths, parentFolderId }),
+  spacesRelinkItem: (spaceId: string, itemId: string, candidatePath: string) =>
+    invoke<SharedSpaceRelinkDto>('spaces_relink_item', { spaceId, itemId, candidatePath }),
+  spacesUnpublishItem: (spaceId: string, itemId: string) =>
+    invoke<SharedSpaceDetailDto>('spaces_unpublish_item', { spaceId, itemId }),
+  spacesRotateInvite: (spaceId: string) =>
+    invoke<SharedSpaceDetailDto>('spaces_rotate_invite', { spaceId }),
+  spacesSetViewMode: (spaceId: string, view: 'list' | 'board') =>
+    invoke<SharedSpaceDetailDto>('spaces_set_view_mode', { spaceId, view }),
+  spacesParseInviteLink: (rawUrl: string) =>
+    invoke<SharedSpaceInviteParsedDto>('spaces_parse_invite_link', { rawUrl }),
 };

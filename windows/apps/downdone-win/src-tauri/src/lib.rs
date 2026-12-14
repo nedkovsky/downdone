@@ -7,6 +7,7 @@ mod mobile_transfer;
 #[cfg(not(windows))]
 pub mod platform_fallback;
 pub mod settings;
+pub mod spaces_commands;
 pub mod state;
 
 use std::sync::{atomic::Ordering, Arc};
@@ -577,7 +578,16 @@ pub fn run() {
             commands::update_all_components,
             commands::hide_to_tray,
             commands::quit_app,
-            commands::update_tray_labels
+            commands::update_tray_labels,
+            spaces_commands::spaces_list,
+            spaces_commands::spaces_create,
+            spaces_commands::spaces_get_detail,
+            spaces_commands::spaces_publish_paths,
+            spaces_commands::spaces_relink_item,
+            spaces_commands::spaces_unpublish_item,
+            spaces_commands::spaces_rotate_invite,
+            spaces_commands::spaces_set_view_mode,
+            spaces_commands::spaces_parse_invite_link
         ])
         .build(tauri::generate_context!())
         .expect("error while building DownDone");

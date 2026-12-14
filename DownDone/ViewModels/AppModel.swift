@@ -249,6 +249,7 @@ final class AppModel: ObservableObject {
     let browserManager: BrowserSessionManager
     let downloads: DownloadManager
     let shareManager: P2PShareSessionManager
+    let sharedSpacesManager: SharedSpacesManager
     let lanShareManager: LANShareManager
     let torrentShareManager: TorrentShareSessionManager
     let dependencyManager: DependencyManager
@@ -307,6 +308,7 @@ final class AppModel: ObservableObject {
             }
         )
         self.shareManager = P2PShareSessionManager()
+        self.sharedSpacesManager = SharedSpacesManager()
         let lanShareManager = LANShareManager()
         self.lanShareManager = lanShareManager
         let torrentShareManager = TorrentShareSessionManager()

@@ -15,6 +15,7 @@ struct ShareView: View {
 
     var isCompact: Bool = false
 
+    @State private var activeSectionTab: SharedSpaceSectionTab = .directTransfer
     @State private var selectedItems: [SelectedShareEntry] = []
     @State private var isDropTargeted = false
     @State private var recipientSlots = DropRecipientSlots()
@@ -102,37 +103,48 @@ struct ShareView: View {
 
     private var shareMainColumn: some View {
         VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
-            dropZoneCard
-
-            nearbyDevicesCard
-            ftpCard
-            internetCard
-
-            if let err = activeError {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(err)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                    Spacer()
-                    Button {
-                        localError = nil
-                        shareManager.lastError = nil
-                        torrentShareManager.lastError = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(12)
-                .background(cardBackground)
+            Picker(L10n.t("Share Mode"), selection: $activeSectionTab) {
+                Text(L10n.t("Direct Transfer")).tag(SharedSpaceSectionTab.directTransfer)
+                Text(L10n.t("Spaces")).tag(SharedSpaceSectionTab.spaces)
             }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 320)
 
-            shareFooter
+            if activeSectionTab == .spaces {
+                SharedSpacesView()
+            } else {
+                dropZoneCard
+
+                nearbyDevicesCard
+                ftpCard
+                internetCard
+
+                if let err = activeError {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button {
+                            localError = nil
+                            shareManager.lastError = nil
+                            torrentShareManager.lastError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(12)
+                    .background(cardBackground)
+                }
+
+                shareFooter
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

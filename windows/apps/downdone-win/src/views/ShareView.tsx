@@ -11,6 +11,7 @@ import type { DropRecipientInfo, DropRecipientSlot } from '../utils/dropRecipien
 import { createAsyncActionGuard } from '../utils/asyncActionGuard';
 import { parseNoteLinks, requestOpenNoteLink } from '../utils/noteLinks';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
+import { SharedSpacesPanel } from '../components/SharedSpacesPanel';
 import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpPhotoPreview, LanFtpSettings, LanMobileSnapshot, LanNote, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
 
@@ -93,6 +94,7 @@ export function ShareView({
   onError,
 }: ShareViewProps) {
   const t = createTranslator(language);
+  const [sectionTab, setSectionTab] = useState<'direct' | 'spaces'>('direct');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mobile, setMobile] = useState<LanMobileSnapshot | null>(null);
   const [mobileAction, setMobileAction] = useState<'start' | 'send' | 'stop' | null>(null);
@@ -403,6 +405,30 @@ export function ShareView({
   return (
     <main className={phoneRequestPending ? 'page share-page share-request-pending' : 'page share-page'}>
       <div className="share-main-column">
+      <div className="share-row-actions" role="tablist" aria-label={t('share')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sectionTab === 'direct'}
+          className={sectionTab === 'direct' ? 'is-active' : ''}
+          onClick={() => setSectionTab('direct')}
+        >
+          Direct P2P
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sectionTab === 'spaces'}
+          className={sectionTab === 'spaces' ? 'is-active' : ''}
+          onClick={() => setSectionTab('spaces')}
+        >
+          Spaces
+        </button>
+      </div>
+      {sectionTab === 'spaces' ? (
+        <SharedSpacesPanel onError={onError} />
+      ) : (
+      <>
       <section className={isZoneHighlighted ? 'share-drop-zone is-targeted' : 'share-drop-zone'} aria-label={t('shareSelectedFiles')}>
         {recipientSlots.length > 0 && (
           <div className="share-drop-recipients-block">
@@ -618,6 +644,8 @@ export function ShareView({
         <summary><Shield size={15} aria-hidden="true" /> P2P · {t('shareTrust')}</summary>
         <p>{t('keepOpenNotice')}</p>
       </details>
+      </>
+      )}
       </div>
 
       <div className="share-side-column">

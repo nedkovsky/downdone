@@ -9,6 +9,7 @@ use super::models::{
 };
 use super::store::SharedSpaceStore;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1154,4 +1155,100 @@ impl SharedSpaceClientReplica {
         out.sort_by_key(|i| i.created_at_ms);
         out
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedSpaceSortOrder {
+    Name,
+    Size,
+    UpdatedAt,
+    Owner,
+}
+
+/// Deterministic cross-platform sort & filter matching Swift `SharedSpacesManager.sortAndFilterItems`
+/// and TypeScript `sortAndFilterSpaceItems`: folders first, then primary key + case-folded tie-breaking.
+pub fn sort_and_filter_items(
+    items: &[SpaceItem],
+    members_by_id: &HashMap<String, SpaceDeviceMember>,
+    parent_folder_id: Option<&str>,
+    search_query: &str,
+    sort_order: SharedSpaceSortOrder,
+    ascending: bool,
+) -> Vec<SpaceItem> {
+    let query = search_query.trim().to_lowercase();
+    let mut filtered: Vec<SpaceItem> = items
+        .iter()
+        .filter(|item| {
+            if item.deleted || item.parent_folder_id.as_deref() != parent_folder_id {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            if item.title.to_lowercase().contains(&query) {
+                return true;
+            }
+            if item
+                .file
+                .as_ref()
+                .is_some_and(|f| f.display_name.to_lowercase().contains(&query))
+            {
+                return true;
+            }
+            if members_by_id
+                .get(&item.author_device_id)
+                .is_some_and(|m| m.display_name.to_lowercase().contains(&query))
+            {
+                return true;
+            }
+            false
+        })
+        .cloned()
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        let a_folder = a.kind == SpaceItemKind::Folder;
+        let b_folder = b.kind == SpaceItemKind::Folder;
+        if a_folder != b_folder {
+            return if a_folder {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+
+        let primary = match sort_order {
+            SharedSpaceSortOrder::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            SharedSpaceSortOrder::Size => {
+                let sa = a.file.as_ref().map(|f| f.size_bytes).unwrap_or(0);
+                let sb = b.file.as_ref().map(|f| f.size_bytes).unwrap_or(0);
+                sa.cmp(&sb)
+            }
+            SharedSpaceSortOrder::UpdatedAt => a.updated_at_ms.cmp(&b.updated_at_ms),
+            SharedSpaceSortOrder::Owner => {
+                let oa = members_by_id
+                    .get(&a.author_device_id)
+                    .map(|m| m.display_name.as_str())
+                    .unwrap_or(&a.author_device_id);
+                let ob = members_by_id
+                    .get(&b.author_device_id)
+                    .map(|m| m.display_name.as_str())
+                    .unwrap_or(&b.author_device_id);
+                oa.to_lowercase().cmp(&ob.to_lowercase())
+            }
+        };
+
+        let ordered = if ascending {
+            primary
+        } else {
+            primary.reverse()
+        };
+
+        ordered
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            .then_with(|| a.item_id.cmp(&b.item_id))
+    });
+
+    filtered
 }

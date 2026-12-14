@@ -794,3 +794,84 @@ export interface ReplaceLinkCommitDto {
   usedSeparateRestartStaging: boolean;
   stagingFilePath: string | null;
 }
+
+export type SharedSpaceAvailability =
+  | 'available'
+  | 'owner_offline'
+  | 'organizer_offline'
+  | 'volume_disconnected'
+  | 'file_moved'
+  | 'version_changed'
+  | 'access_denied'
+  | 'unpublished';
+
+export type SharedSpaceSortOrder = 'name' | 'size' | 'updated_at' | 'owner';
+
+export interface SharedSpaceSummaryDto {
+  spaceId: string;
+  title: string;
+  organizerDeviceId: string;
+  mode: 'folder' | 'board';
+  preferredView: 'list' | 'board';
+  state: 'active' | 'expired' | 'closed';
+  createdAtMs: number;
+  expiresAtMs: number | null;
+  catalogRevision: number;
+  itemCount: number;
+  memberCount: number;
+  activeInviteUrl: string | null;
+  activeInviteId: string | null;
+}
+
+export interface SharedSpaceMemberDto {
+  deviceId: string;
+  displayName: string;
+  deviceLabel: string | null;
+  role: 'organizer' | 'member' | 'viewer';
+  status: 'pending' | 'approved' | 'revoked' | 'left';
+  isTemporaryGuest: boolean;
+  lastSeenAtMs: number;
+}
+
+export interface SharedSpaceItemDto {
+  itemId: string;
+  spaceId: string;
+  kind: 'file' | 'folder' | 'note' | 'link' | 'reference';
+  authorDeviceId: string;
+  ownerDisplayName: string;
+  parentFolderId: string | null;
+  title: string;
+  noteText: string | null;
+  linkUrl: string | null;
+  fileDisplayName: string | null;
+  fileRelativePath: string | null;
+  sizeBytes: number | null;
+  mimeType: string | null;
+  contentVersion: string | null;
+  availability: SharedSpaceAvailability;
+  boardX: number | null;
+  boardY: number | null;
+  boardWidth: number | null;
+  boardHeight: number | null;
+  boardZIndex: number | null;
+  revision: number;
+  updatedAtMs: number;
+}
+
+export interface SharedSpaceDetailDto {
+  summary: SharedSpaceSummaryDto;
+  members: SharedSpaceMemberDto[];
+  items: SharedSpaceItemDto[];
+}
+
+export interface SharedSpaceRelinkDto {
+  outcome: 'restored' | 'different_content';
+  candidateContentVersion: string | null;
+  candidateSizeBytes: number | null;
+}
+
+export interface SharedSpaceInviteParsedDto {
+  spaceId: string;
+  inviteId: string;
+  redactedUrl: string;
+}

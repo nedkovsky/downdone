@@ -524,3 +524,84 @@ pub struct ArchiveExtractRequest {
     pub archive_path: String,
     pub archive_parent_path: String,
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSpaceSummaryDto {
+    pub space_id: String,
+    pub title: String,
+    pub organizer_device_id: String,
+    pub mode: String,
+    pub preferred_view: String,
+    pub state: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: Option<i64>,
+    pub catalog_revision: u64,
+    pub item_count: usize,
+    pub member_count: usize,
+    pub active_invite_url: Option<String>,
+    pub active_invite_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSpaceMemberDto {
+    pub device_id: String,
+    pub display_name: String,
+    pub device_label: Option<String>,
+    pub role: String,
+    pub status: String,
+    pub is_temporary_guest: bool,
+    pub last_seen_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSpaceItemDto {
+    pub item_id: String,
+    pub space_id: String,
+    pub kind: String,
+    pub author_device_id: String,
+    pub owner_display_name: String,
+    pub parent_folder_id: Option<String>,
+    pub title: String,
+    pub note_text: Option<String>,
+    pub link_url: Option<String>,
+    pub file_display_name: Option<String>,
+    pub file_relative_path: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub mime_type: Option<String>,
+    pub content_version: Option<String>,
+    pub availability: String,
+    pub board_x: Option<f64>,
+    pub board_y: Option<f64>,
+    pub board_width: Option<f64>,
+    pub board_height: Option<f64>,
+    pub board_z_index: Option<i64>,
+    pub revision: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSpaceDetailDto {
+    pub summary: SharedSpaceSummaryDto,
+    pub members: Vec<SharedSpaceMemberDto>,
+    pub items: Vec<SharedSpaceItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSpaceRelinkDto {
+    pub outcome: String,
+    pub candidate_content_version: Option<String>,
+    pub candidate_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSpaceInviteParsedDto {
+    pub space_id: String,
+    pub invite_id: String,
+    pub redacted_url: String,
+}

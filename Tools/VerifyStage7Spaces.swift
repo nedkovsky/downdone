@@ -159,6 +159,22 @@ struct VerifyStage7Spaces {
         }
     }
 
+    struct UISortingCasesBundle: Codable {
+        let members: [SpaceDeviceMember]
+        let items: [SpaceItem]
+        let expectedNameAscIds: [String]
+        let expectedSizeDescIds: [String]
+        let allAvailabilities: [SpaceFileAvailability]
+
+        enum CodingKeys: String, CodingKey {
+            case members
+            case items
+            case expectedNameAscIds = "expected_name_asc_ids"
+            case expectedSizeDescIds = "expected_size_desc_ids"
+            case allAvailabilities = "all_availabilities"
+        }
+    }
+
     static func mapLinkError(_ error: SharedSpaceLinkError) -> String {
         switch error {
         case .invalidURL: "invalid_url"
@@ -1193,6 +1209,97 @@ struct VerifyStage7Spaces {
                 && largeCheck.tailWindowLength == transferCases.largeOffsetCase.expectedTailWindowLength,
             ">4 GiB 64-bit resume/tail offset calculation verified cleanly"
         )
+
+        // 13. Stage 7.5 UI Sorting Fixture Parity & SharedSpacesManager Restart/Relink Flow
+        let uiSortingURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("fixtures/stage7/ui-sorting-cases.json")
+        let uiSorting = try JSONDecoder().decode(
+            UISortingCasesBundle.self,
+            from: try Data(contentsOf: uiSortingURL)
+        )
+        let sortMembersMap = Dictionary(uniqueKeysWithValues: uiSorting.members.map { ($0.deviceId, $0) })
+        let sortedByName = SharedSpacesManager.sortAndFilterItems(
+            uiSorting.items,
+            membersById: sortMembersMap,
+            parentFolderId: nil,
+            searchQuery: "",
+            sortOrder: .name,
+            ascending: true
+        )
+        check(
+            sortedByName.map(\.itemId) == uiSorting.expectedNameAscIds,
+            "Swift UI sorting matches cross-platform name ascending fixture"
+        )
+        let sortedBySizeDesc = SharedSpacesManager.sortAndFilterItems(
+            uiSorting.items,
+            membersById: sortMembersMap,
+            parentFolderId: nil,
+            searchQuery: "",
+            sortOrder: .size,
+            ascending: false
+        )
+        check(
+            sortedBySizeDesc.map(\.itemId) == uiSorting.expectedSizeDescIds,
+            "Swift UI sorting matches cross-platform size descending fixture"
+        )
+        check(
+            uiSorting.allAvailabilities.count == SpaceFileAvailability.allCases.count,
+            "all 8 SpaceFileAvailability states covered"
+        )
+
+        MainActor.assumeIsolated {
+            do {
+                let mgrDir = accessDir.appendingPathComponent("mgr-75", isDirectory: true)
+                let mgrKeyStore = InMemorySharedSpaceKeyStore()
+                let mgr = SharedSpacesManager(storeDirectoryURL: mgrDir, keyStore: mgrKeyStore)
+                let folderCreated = try mgr.createSpace(
+                    title: "Материалы студии",
+                    mode: .folder,
+                    organizerDisplayName: "Аня · Mac",
+                    nowMs: baseNow
+                )
+                let fid = folderCreated.document.space.spaceId
+                let pubURL = accessDir.appendingPathComponent("studio-sample.txt")
+                try Data("studio-sample-bytes".utf8).write(to: pubURL)
+                _ = try mgr.publishLocalURLs(spaceId: fid, urls: [pubURL], nowMs: baseNow + 10)
+                try mgr.setPreferredView(spaceId: fid, view: .board)
+
+                // Simulate app restart with fresh manager pointing at same directory + keystore
+                let restartedMgr = SharedSpacesManager(storeDirectoryURL: mgrDir, keyStore: mgrKeyStore)
+                restartedMgr.reloadFromStore(nowMs: baseNow + 20)
+                let reloadedDoc = restartedMgr.spaces.first { $0.space.spaceId == fid }
+                check(
+                    reloadedDoc?.space.mode == .folder
+                        && reloadedDoc?.space.preferredView == .board
+                        && reloadedDoc?.space.expiresAtMs == nil,
+                    "view toggle (List -> Board) preserves persistent folder mode and persists across restart"
+                )
+                if let itemId = reloadedDoc?.items.first?.itemId {
+                    let movedPath = accessDir.appendingPathComponent("studio-sample-moved.txt")
+                    try FileManager.default.moveItem(at: pubURL, to: movedPath)
+                    restartedMgr.refreshLocalBindingsHealth(spaceId: fid)
+                    check(
+                        restartedMgr.bindingHealthByItemId[itemId] == .fileMoved,
+                        "restarted SharedSpacesManager detects moved file on reconnect"
+                    )
+                    let relinkRes = try restartedMgr.relinkItem(
+                        spaceId: fid,
+                        itemId: itemId,
+                        candidateURL: movedPath,
+                        nowMs: baseNow + 30
+                    )
+                    check(
+                        { if case .restored = relinkRes { return true } else { return false } }()
+                            && restartedMgr.bindingHealthByItemId[itemId] == .available,
+                        "SharedSpacesManager relinks moved file and restores .available health"
+                    )
+                } else {
+                    check(false, "expected published item after restart")
+                }
+            } catch {
+                check(false, "SharedSpacesManager lifecycle test threw unexpected error: \(error)")
+            }
+        }
 
         if failures > 0 {
             exit(1)

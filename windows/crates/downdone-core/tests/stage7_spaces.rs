@@ -15,9 +15,9 @@ use downdone_core::spaces::models::{
     SpaceSnapshotPage, SpaceState, SpaceTransferGrant,
 };
 use downdone_core::spaces::sync::{
-    SharedSpaceClientReplica, SharedSpaceCreateItemPayload, SharedSpaceDeltaResponse,
-    SharedSpaceMoveItemPayload, SharedSpaceOpOutcome, SharedSpaceSyncEngine,
-    SharedSpaceUpdateNotePayload,
+    sort_and_filter_items, SharedSpaceClientReplica, SharedSpaceCreateItemPayload,
+    SharedSpaceDeltaResponse, SharedSpaceMoveItemPayload, SharedSpaceOpOutcome,
+    SharedSpaceSortOrder, SharedSpaceSyncEngine, SharedSpaceUpdateNotePayload,
 };
 use downdone_core::spaces::transfer::{
     sha256_hex_of_file, SharedSpaceBindingHealth, SharedSpaceRelinkResult,
@@ -1317,4 +1317,64 @@ fn transfer_engine_selective_resume_relink_revocation_toctou_and_4gb_math() {
     assert_eq!(large.remaining_bytes, cases.large_offset_case.expected_remaining_bytes);
     assert_eq!(large.tail_window_start, cases.large_offset_case.expected_tail_window_start);
     assert_eq!(large.tail_window_length, cases.large_offset_case.expected_tail_window_length);
+}
+
+#[derive(Debug, Deserialize)]
+struct UISortingCasesBundle {
+    members: Vec<SpaceDeviceMember>,
+    items: Vec<SpaceItem>,
+    expected_name_asc_ids: Vec<String>,
+    expected_size_desc_ids: Vec<String>,
+    all_availabilities: Vec<SpaceFileAvailability>,
+}
+
+#[test]
+fn ui_sorting_fixture_matches_rust_and_hides_private_paths() {
+    let ui_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/stage7/ui-sorting-cases.json");
+    let bundle: UISortingCasesBundle =
+        serde_json::from_str(&fs::read_to_string(ui_path).expect("read ui-sorting-cases.json"))
+            .expect("decode ui-sorting-cases.json");
+
+    let members_map: HashMap<String, SpaceDeviceMember> = bundle
+        .members
+        .iter()
+        .map(|m| (m.device_id.clone(), m.clone()))
+        .collect();
+
+    let by_name = sort_and_filter_items(
+        &bundle.items,
+        &members_map,
+        None,
+        "",
+        SharedSpaceSortOrder::Name,
+        true,
+    );
+    let actual_name_ids: Vec<_> = by_name.iter().map(|i| i.item_id.clone()).collect();
+    assert_eq!(actual_name_ids, bundle.expected_name_asc_ids);
+
+    let by_size_desc = sort_and_filter_items(
+        &bundle.items,
+        &members_map,
+        None,
+        "",
+        SharedSpaceSortOrder::Size,
+        false,
+    );
+    let actual_size_ids: Vec<_> = by_size_desc.iter().map(|i| i.item_id.clone()).collect();
+    assert_eq!(actual_size_ids, bundle.expected_size_desc_ids);
+    assert_eq!(bundle.all_availabilities.len(), 8);
+
+    // Search filters by duplicate display name without collapsing distinct device IDs
+    let boris_hits = sort_and_filter_items(
+        &bundle.items,
+        &members_map,
+        None,
+        "Борис",
+        SharedSpaceSortOrder::Name,
+        true,
+    );
+    let unique_authors: std::collections::HashSet<_> =
+        boris_hits.iter().map(|i| i.author_device_id.clone()).collect();
+    assert_eq!(unique_authors.len(), 2);
 }

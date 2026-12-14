@@ -1,0 +1,389 @@
+import Combine
+import Foundation
+
+enum SharedSpaceSortOrder: String, Codable, Equatable, Sendable, CaseIterable {
+    case name
+    case size
+    case updatedAt = "updated_at"
+    case owner
+}
+
+enum SharedSpaceSectionTab: String, Equatable, Sendable {
+    case directTransfer
+    case spaces
+}
+
+@MainActor
+final class SharedSpacesManager: ObservableObject {
+    @Published private(set) var spaces: [SharedSpaceDocument] = []
+    @Published var selectedSpaceId: String?
+    @Published private(set) var bindingHealthByItemId: [String: SharedSpaceBindingHealth] = [:]
+    @Published private(set) var activeInviteLinks: [String: SharedSpaceInviteLink] = [:]
+    @Published var lastError: String?
+
+    private let storeDirectoryURL: URL?
+    private let keyStore: any SharedSpaceKeyStore
+    private var cachedStore: SharedSpaceStore?
+    private var cachedIdentity: SharedSpaceDeviceIdentity?
+    private var accessController: SharedSpaceAccessController?
+    private var syncEngine: SharedSpaceSyncEngine?
+    private var transferEngine: SharedSpaceTransferEngine?
+
+    init(
+        storeDirectoryURL: URL? = nil,
+        keyStore: any SharedSpaceKeyStore = KeychainSharedSpaceKeyStore()
+    ) {
+        self.storeDirectoryURL = storeDirectoryURL
+        self.keyStore = keyStore
+    }
+
+    var organizerNoticeText: String {
+        L10n.t("The organizer's device stores the authoritative catalog and approves new participants. When the organizer is offline, saved snapshots remain readable, while changes and new transfers are paused.")
+    }
+
+    func reloadFromStore(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        do {
+            let store = try ensureStore()
+            let (_, access, _, _) = try ensureEngines()
+            let docs = try store.listSpaceDocuments()
+            var updated: [SharedSpaceDocument] = []
+            for var doc in docs {
+                if let state = try? access.evaluateExpiration(spaceId: doc.space.spaceId, nowMs: nowMs) {
+                    doc.space.state = state
+                }
+                updated.append(doc)
+            }
+            self.spaces = updated
+            if selectedSpaceId == nil || !updated.contains(where: { $0.space.spaceId == selectedSpaceId }) {
+                self.selectedSpaceId = updated.first?.space.spaceId
+            }
+            if let currentId = selectedSpaceId {
+                refreshLocalBindingsHealth(spaceId: currentId)
+            }
+            self.lastError = nil
+        } catch {
+            self.lastError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func createSpace(
+        title: String,
+        mode: SpaceMode,
+        organizerDisplayName: String = Host.current().localizedName ?? "Mac",
+        deviceLabel: String? = "macOS",
+        lifetimeSeconds: Int64? = nil,
+        originURL: URL = P2PShareConstants.defaultBaseURL,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> CreatedSharedSpaceResult {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        let created = try access.createSpace(
+            title: title,
+            mode: mode,
+            organizerIdentity: identity,
+            organizerDisplayName: organizerDisplayName,
+            deviceLabel: deviceLabel,
+            lifetimeSeconds: lifetimeSeconds,
+            originURL: originURL,
+            nowMs: nowMs
+        )
+        activeInviteLinks[created.document.space.spaceId] = created.inviteLink
+        selectedSpaceId = created.document.space.spaceId
+        reloadFromStore(nowMs: nowMs)
+        return created
+    }
+
+    @discardableResult
+    func publishLocalURLs(
+        spaceId: String,
+        urls: [URL],
+        parentFolderId: String? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SharedSpacePublishReport {
+        let (_, _, sync, transfer) = try ensureEngines()
+        let identity = try ensureIdentity()
+        let (report, ops) = try sync.prepareLocalPublish(
+            spaceId: spaceId,
+            identity: identity,
+            urls: urls,
+            parentFolderId: parentFolderId,
+            nowMs: nowMs
+        )
+        for op in ops {
+            _ = try sync.applySignedOperation(spaceId: spaceId, operation: op, nowMs: nowMs)
+        }
+        for binding in report.createdBindings {
+            _ = try? transfer.cacheBindingSha256(spaceId: spaceId, itemId: binding.itemId)
+        }
+        reloadFromStore(nowMs: nowMs)
+        refreshLocalBindingsHealth(spaceId: spaceId)
+        return report
+    }
+
+    func refreshLocalBindingsHealth(
+        spaceId: String,
+        volumeIdByItemId: [String: String] = [:]
+    ) {
+        do {
+            let store = try ensureStore()
+            let (_, _, _, transfer) = try ensureEngines()
+            let bindings = try store.loadLocalBindings(spaceId: spaceId)
+            var next: [String: SharedSpaceBindingHealth] = bindingHealthByItemId
+            for binding in bindings {
+                next[binding.itemId] = transfer.inspectLocalBinding(
+                    binding,
+                    currentVolumeId: volumeIdByItemId[binding.itemId]
+                )
+            }
+            bindingHealthByItemId = next
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func relinkItem(
+        spaceId: String,
+        itemId: String,
+        candidateURL: URL,
+        candidateVolumeId: String = "local-volume",
+        candidateVolumeName: String = "Local",
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SharedSpaceRelinkResult {
+        let (_, _, _, transfer) = try ensureEngines()
+        let result = try transfer.relinkLocalFile(
+            spaceId: spaceId,
+            itemId: itemId,
+            candidateURL: candidateURL,
+            candidateVolumeId: candidateVolumeId,
+            candidateVolumeName: candidateVolumeName,
+            nowMs: nowMs
+        )
+        refreshLocalBindingsHealth(spaceId: spaceId)
+        return result
+    }
+
+    func unpublishItem(
+        spaceId: String,
+        itemId: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let store = try ensureStore()
+        let (_, _, sync, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId),
+              let item = doc.items.first(where: { $0.itemId == itemId }) else {
+            return
+        }
+        let op = try identity.signOperation(
+            SpaceOperation(
+                opId: "op-\(UUID().uuidString.lowercased())",
+                spaceId: spaceId,
+                sequence: nil,
+                authorDeviceId: identity.deviceId,
+                baseItemRevision: item.revision,
+                action: .unpublishItem,
+                targetItemId: itemId,
+                accessGeneration: doc.space.accessGeneration,
+                createdAtMs: nowMs,
+                payloadJson: "{}",
+                signatureB64: ""
+            )
+        )
+        _ = try sync.applySignedOperation(spaceId: spaceId, operation: op, nowMs: nowMs)
+        reloadFromStore(nowMs: nowMs)
+    }
+
+    @discardableResult
+    func rotateInvite(
+        spaceId: String,
+        originURL: URL = P2PShareConstants.defaultBaseURL,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SharedSpaceInviteLink {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        let link = try access.rotateInvite(
+            spaceId: spaceId,
+            actorDeviceId: identity.deviceId,
+            originURL: originURL,
+            nowMs: nowMs
+        )
+        activeInviteLinks[spaceId] = link
+        reloadFromStore(nowMs: nowMs)
+        return link
+    }
+
+    func revokeInvite(
+        spaceId: String,
+        inviteId: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        try access.revokeInvite(
+            spaceId: spaceId,
+            inviteId: inviteId,
+            actorDeviceId: identity.deviceId,
+            nowMs: nowMs
+        )
+        if activeInviteLinks[spaceId]?.inviteId == inviteId {
+            activeInviteLinks.removeValue(forKey: spaceId)
+        }
+        reloadFromStore(nowMs: nowMs)
+    }
+
+    /// Switches List/Board view mode without modifying `space.mode` or `space.expiresAtMs`.
+    func setPreferredView(spaceId: String, view: SpaceViewMode) throws {
+        let store = try ensureStore()
+        guard var doc = try store.loadSpaceDocument(spaceId: spaceId) else {
+            throw SharedSpaceAccessError.spaceNotFound
+        }
+        doc.space.preferredView = view
+        try store.saveSpaceDocument(doc)
+        reloadFromStore()
+    }
+
+    func effectiveAvailability(for item: SpaceItem, in doc: SharedSpaceDocument) -> SpaceFileAvailability {
+        guard let file = item.file else {
+            return .available
+        }
+        if item.deleted {
+            return .unpublished
+        }
+        if let localHealth = bindingHealthByItemId[item.itemId] {
+            switch localHealth {
+            case .available: break
+            case .volumeDisconnected: return .volumeDisconnected
+            case .fileMoved: return .fileMoved
+            case .versionChanged: return .versionChanged
+            case .accessDenied: return .accessDenied
+            }
+        }
+        if doc.space.state == .expired {
+            return .organizerOffline
+        }
+        return file.availability
+    }
+
+    func sortedFilteredItems(
+        spaceId: String,
+        parentFolderId: String?,
+        searchQuery: String = "",
+        sortOrder: SharedSpaceSortOrder = .name,
+        ascending: Bool = true
+    ) -> [SpaceItem] {
+        guard let doc = spaces.first(where: { $0.space.spaceId == spaceId }) else {
+            return []
+        }
+        let membersById = Dictionary(uniqueKeysWithValues: doc.members.map { ($0.deviceId, $0) })
+        return Self.sortAndFilterItems(
+            doc.items,
+            membersById: membersById,
+            parentFolderId: parentFolderId,
+            searchQuery: searchQuery,
+            sortOrder: sortOrder,
+            ascending: ascending
+        )
+    }
+
+    /// Deterministic cross-platform sort & filter matching Rust `sort_and_filter_items`
+    /// and TypeScript `sortAndFilterSpaceItems`: folders first, then case-folded tie-breaking.
+    static func sortAndFilterItems(
+        _ items: [SpaceItem],
+        membersById: [String: SpaceDeviceMember],
+        parentFolderId: String?,
+        searchQuery: String = "",
+        sortOrder: SharedSpaceSortOrder = .name,
+        ascending: Bool = true
+    ) -> [SpaceItem] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = items.filter { item in
+            guard !item.deleted else { return false }
+            guard item.parentFolderId == parentFolderId else { return false }
+            if query.isEmpty { return true }
+            if item.title.lowercased().contains(query) { return true }
+            if let display = item.file?.displayName.lowercased(), display.contains(query) { return true }
+            if let owner = membersById[item.authorDeviceId]?.displayName.lowercased(), owner.contains(query) {
+                return true
+            }
+            return false
+        }
+
+        return filtered.sorted { a, b in
+            let aIsFolder = a.kind == .folder
+            let bIsFolder = b.kind == .folder
+            if aIsFolder != bIsFolder {
+                return aIsFolder && !bIsFolder
+            }
+
+            let primaryResult: ComparisonResult
+            switch sortOrder {
+            case .name:
+                primaryResult = compareLower(a.title, b.title)
+            case .size:
+                let sa = a.file?.sizeBytes ?? 0
+                let sb = b.file?.sizeBytes ?? 0
+                primaryResult = sa < sb ? .orderedAscending : (sa > sb ? .orderedDescending : .orderedSame)
+            case .updatedAt:
+                primaryResult = a.updatedAtMs < b.updatedAtMs
+                    ? .orderedAscending
+                    : (a.updatedAtMs > b.updatedAtMs ? .orderedDescending : .orderedSame)
+            case .owner:
+                let oa = membersById[a.authorDeviceId]?.displayName ?? a.authorDeviceId
+                let ob = membersById[b.authorDeviceId]?.displayName ?? b.authorDeviceId
+                primaryResult = compareLower(oa, ob)
+            }
+
+            if primaryResult != .orderedSame {
+                return ascending
+                    ? (primaryResult == .orderedAscending)
+                    : (primaryResult == .orderedDescending)
+            }
+
+            let titleTie = compareLower(a.title, b.title)
+            if titleTie != .orderedSame {
+                return titleTie == .orderedAscending
+            }
+            return a.itemId < b.itemId
+        }
+    }
+
+    private static func compareLower(_ a: String, _ b: String) -> ComparisonResult {
+        let la = a.lowercased()
+        let lb = b.lowercased()
+        if la < lb { return .orderedAscending }
+        if la > lb { return .orderedDescending }
+        return .orderedSame
+    }
+
+    private func ensureStore() throws -> SharedSpaceStore {
+        if let cachedStore { return cachedStore }
+        let store = try SharedSpaceStore(directoryURL: storeDirectoryURL)
+        self.cachedStore = store
+        return store
+    }
+
+    private func ensureIdentity() throws -> SharedSpaceDeviceIdentity {
+        if let cachedIdentity { return cachedIdentity }
+        let identity = try SharedSpaceDeviceIdentity.loadOrCreate(using: keyStore)
+        self.cachedIdentity = identity
+        return identity
+    }
+
+    private func ensureEngines() throws -> (
+        SharedSpaceStore,
+        SharedSpaceAccessController,
+        SharedSpaceSyncEngine,
+        SharedSpaceTransferEngine
+    ) {
+        let store = try ensureStore()
+        let access = accessController ?? SharedSpaceAccessController(store: store)
+        let sync = syncEngine ?? SharedSpaceSyncEngine(store: store, access: access)
+        let transfer = transferEngine ?? SharedSpaceTransferEngine(store: store)
+        self.accessController = access
+        self.syncEngine = sync
+        self.transferEngine = transfer
+        return (store, access, sync, transfer)
+    }
+}
