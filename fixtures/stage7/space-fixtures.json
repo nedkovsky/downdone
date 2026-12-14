@@ -1,0 +1,551 @@
+{
+  "closed_space" : {
+    "access_generation" : 3,
+    "catalog_revision" : 3,
+    "created_at_ms" : 1765600000000,
+    "expires_at_ms" : 1765686400000,
+    "last_synced_at_ms" : 1765650000000,
+    "mode" : "board",
+    "organizer_device_id" : "dev-org-001",
+    "preferred_view" : "list",
+    "space_id" : "space-closed-003",
+    "state" : "closed",
+    "title" : "Архивный проект"
+  },
+  "items" : [
+    {
+      "author_device_id" : "dev-org-001",
+      "board_position" : {
+        "height" : 1,
+        "width" : 1,
+        "x" : 0,
+        "y" : 0,
+        "z_index" : 0
+      },
+      "created_at_ms" : 1765700105000,
+      "deleted" : false,
+      "item_id" : "item-folder-001",
+      "kind" : "folder",
+      "revision" : 1,
+      "space_id" : "space-board-002",
+      "title" : "Съёмка 14 декабря",
+      "updated_at_ms" : 1765700105000
+    },
+    {
+      "author_device_id" : "dev-win-001",
+      "board_position" : {
+        "height" : 160,
+        "width" : 240,
+        "x" : 120,
+        "y" : 80,
+        "z_index" : 1
+      },
+      "created_at_ms" : 1765700110000,
+      "deleted" : false,
+      "file" : {
+        "availability" : "available",
+        "content_version" : "v1-104857600",
+        "display_name" : "Сцена 14 декабря.mov",
+        "mime_type" : "video\/quicktime",
+        "relative_path" : "Съёмка\/14 декабря\/Сцена 14 декабря.mov",
+        "sha256_hex" : "a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718",
+        "size_bytes" : 104857600,
+        "source_device_id" : "dev-win-001",
+        "thumbnail_bytes" : 32768,
+        "thumbnail_height" : 180,
+        "thumbnail_ref" : "thumb-item-file-002",
+        "thumbnail_width" : 320
+      },
+      "item_id" : "item-file-002",
+      "kind" : "file",
+      "parent_folder_id" : "item-folder-001",
+      "revision" : 2,
+      "space_id" : "space-board-002",
+      "title" : "Сцена 14 декабря",
+      "updated_at_ms" : 1765700300000
+    },
+    {
+      "author_device_id" : "dev-org-001",
+      "board_position" : {
+        "height" : 140,
+        "width" : 220,
+        "x" : 400,
+        "y" : 80,
+        "z_index" : 2
+      },
+      "created_at_ms" : 1765700120000,
+      "deleted" : false,
+      "item_id" : "item-note-003",
+      "kind" : "note",
+      "note_text" : "Свет мягкий, дубль 3 — лучший. Не забыть про цветокоррекцию.",
+      "revision" : 1,
+      "space_id" : "space-board-002",
+      "title" : "Заметка по кадру 051",
+      "updated_at_ms" : 1765700120000
+    },
+    {
+      "author_device_id" : "dev-win-001",
+      "board_position" : {
+        "height" : 140,
+        "width" : 220,
+        "x" : 640,
+        "y" : 80,
+        "z_index" : 3
+      },
+      "created_at_ms" : 1765700130000,
+      "deleted" : false,
+      "item_id" : "item-link-004",
+      "kind" : "link",
+      "link_url" : "https:\/\/example.test\/refs",
+      "revision" : 1,
+      "space_id" : "space-board-002",
+      "title" : "Референсы проекта",
+      "updated_at_ms" : 1765700130000
+    },
+    {
+      "author_device_id" : "dev-org-001",
+      "board_position" : {
+        "height" : 160,
+        "width" : 240,
+        "x" : 120,
+        "y" : 280,
+        "z_index" : 4
+      },
+      "created_at_ms" : 1765700140000,
+      "deleted" : false,
+      "file" : {
+        "availability" : "available",
+        "content_version" : "v1-184320",
+        "display_name" : "Референс кадра 051.jpg",
+        "mime_type" : "image\/jpeg",
+        "relative_path" : "Референсы\/кадр-051.jpg",
+        "sha256_hex" : "c0ffee12c0ffee12c0ffee12c0ffee12c0ffee12c0ffee12c0ffee12c0ffee12",
+        "size_bytes" : 184320,
+        "source_device_id" : "dev-org-001",
+        "thumbnail_bytes" : 24576,
+        "thumbnail_height" : 180,
+        "thumbnail_ref" : "thumb-item-ref-005",
+        "thumbnail_width" : 320
+      },
+      "item_id" : "item-ref-005",
+      "kind" : "reference",
+      "parent_folder_id" : "item-folder-001",
+      "revision" : 1,
+      "space_id" : "space-board-002",
+      "title" : "Референс кадра 051",
+      "updated_at_ms" : 1765700140000
+    },
+    {
+      "author_device_id" : "dev-mac-002",
+      "board_position" : {
+        "height" : 160,
+        "width" : 240,
+        "x" : 400,
+        "y" : 280,
+        "z_index" : 5
+      },
+      "created_at_ms" : 1765700160000,
+      "deleted" : true,
+      "file" : {
+        "availability" : "unpublished",
+        "content_version" : "v2-20971520",
+        "display_name" : "Дубль удалён.mp4",
+        "mime_type" : "video\/mp4",
+        "relative_path" : "Съёмка\/14 декабря\/Дубль удалён.mp4",
+        "sha256_hex" : "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "size_bytes" : 20971520,
+        "source_device_id" : "dev-mac-002"
+      },
+      "item_id" : "item-file-006",
+      "kind" : "file",
+      "parent_folder_id" : "item-folder-001",
+      "revision" : 3,
+      "space_id" : "space-board-002",
+      "title" : "Дубль удалён",
+      "updated_at_ms" : 1765700450000
+    }
+  ],
+  "limits" : {
+    "default_board_lifetime_seconds" : 86400,
+    "invite_rate_limit_max_attempts" : 10,
+    "invite_rate_limit_window_seconds" : 60,
+    "max_board_lifetime_seconds" : 604800,
+    "max_concurrent_transfers_per_peer" : 2,
+    "max_concurrent_transfers_total" : 6,
+    "max_device_name_bytes" : 128,
+    "max_items_per_space" : 20000,
+    "max_message_bytes" : 262144,
+    "max_note_bytes" : 32768,
+    "max_op_log_entries" : 50000,
+    "max_participants" : 32,
+    "max_snapshot_page_bytes" : 524288,
+    "max_thumbnail_bytes" : 131072,
+    "max_thumbnail_side_px" : 320,
+    "max_title_bytes" : 256,
+    "max_url_bytes" : 2048,
+    "min_board_lifetime_seconds" : 3600,
+    "presence_timeout_seconds" : 30,
+    "protocol_version" : 1,
+    "schema_version" : 1,
+    "snapshot_page_size" : 250,
+    "transfer_lease_ttl_seconds" : 120
+  },
+  "local_binding" : {
+    "expected_modified_at_ms" : 1765700200000,
+    "expected_size_bytes" : 104857600,
+    "item_id" : "item-file-002",
+    "last_checked_at_ms" : 1765700600000,
+    "local_path" : "\/Volumes\/SyntheticSSD\/clip.mov",
+    "readable" : true,
+    "space_id" : "space-board-002",
+    "verified_content_version" : "v1-104857600",
+    "volume_identifier" : "vol-synth-01",
+    "volume_name" : "SyntheticSSD"
+  },
+  "member_public_key_b64" : "BEUi1ehX0I_svSgw1JUO9B6xd6o7p1sCwibjZrql8mAO8eUZpKdmg4YiPThjw-4YAAEsuHfVp8zTQfFAXuRXMpM",
+  "members" : [
+    {
+      "access_generation" : 2,
+      "device_id" : "dev-org-001",
+      "device_label" : "Mac Studio (студия)",
+      "display_name" : "Организатор проекта",
+      "is_temporary_guest" : false,
+      "joined_at_ms" : 1765700000000,
+      "last_seen_at_ms" : 1765700600000,
+      "public_key_b64" : "BDj0REWa62pi0m6HQ4lQCpQefmZKIh12uu9Y34ebIHTDAP75Mnh-adYUhi2YsWPCm_KJ3LeSfPyM_VTbBVIrCJ4",
+      "role" : "organizer",
+      "status" : "approved"
+    },
+    {
+      "access_generation" : 2,
+      "device_id" : "dev-win-001",
+      "device_label" : "Windows 11 · монтажный стол",
+      "display_name" : "Рабочий ПК",
+      "is_temporary_guest" : false,
+      "joined_at_ms" : 1765700150000,
+      "last_seen_at_ms" : 1765700590000,
+      "public_key_b64" : "BEUi1ehX0I_svSgw1JUO9B6xd6o7p1sCwibjZrql8mAO8eUZpKdmg4YiPThjw-4YAAEsuHfVp8zTQfFAXuRXMpM",
+      "role" : "member",
+      "status" : "approved"
+    },
+    {
+      "access_generation" : 2,
+      "device_id" : "dev-mac-002",
+      "device_label" : "MacBook Pro · M4",
+      "display_name" : "Рабочий ПК",
+      "is_temporary_guest" : false,
+      "joined_at_ms" : 1765700180000,
+      "last_seen_at_ms" : 1765700585000,
+      "public_key_b64" : "BHHfKjauManf11srzqmWRr61kItAvWGWqGUat1QzkhKeV8F8dS5gL_3cvfn1ukCkI3HLTuyQNHABbFldVL5ruv0",
+      "role" : "member",
+      "status" : "approved"
+    },
+    {
+      "access_generation" : 2,
+      "device_id" : "dev-guest-004",
+      "device_label" : "iPad (гостевой доступ)",
+      "display_name" : "Гость-клиент",
+      "is_temporary_guest" : true,
+      "joined_at_ms" : 1765700400000,
+      "last_seen_at_ms" : 1765700400000,
+      "public_key_b64" : "BL1XFLnCBABBHx5R2_9jZH8F0dcLVfwgDGytEML0YU3B5QSFYvcx9UVzwEIk2XOpFqWfUmqCaAdvwc-pKl8UPxk",
+      "role" : "viewer",
+      "status" : "pending"
+    }
+  ],
+  "operations" : [
+    {
+      "access_generation" : 2,
+      "action" : "create_item",
+      "author_device_id" : "dev-org-001",
+      "base_item_revision" : 0,
+      "created_at_ms" : 1765700110000,
+      "op_id" : "op-0001",
+      "payload_json" : "{\"kind\":\"file\",\"title\":\"Сцена 14 декабря\",\"display_name\":\"Сцена 14 декабря.mov\"}",
+      "sequence" : 1,
+      "signature_b64" : "3V4GLvjj1qGBzX5l7SonR3e5nBUtby3-lan3iEOY5BAdwmMGshxocZozjLLGW5R150DNFeVlx7_vBkJXtCEyUA",
+      "space_id" : "space-board-002",
+      "target_item_id" : "item-file-002"
+    },
+    {
+      "access_generation" : 2,
+      "action" : "update_note",
+      "author_device_id" : "dev-win-001",
+      "base_item_revision" : 1,
+      "created_at_ms" : 1765700350000,
+      "op_id" : "op-0002",
+      "payload_json" : "{\"note_text\":\"Свет мягкий, дубль 3 — лучший.\"}",
+      "sequence" : 2,
+      "signature_b64" : "MvGFUj_j4vxnRsT8RV6xzvd5cJQbLicQPln6kFlQIsK-bKQQOmzF9QVCrQw01pcAqsHWFzcqTVZlWu5cnxfskQ",
+      "space_id" : "space-board-002",
+      "target_item_id" : "item-note-003"
+    }
+  ],
+  "organizer_public_key_b64" : "BDj0REWa62pi0m6HQ4lQCpQefmZKIh12uu9Y34ebIHTDAP75Mnh-adYUhi2YsWPCm_KJ3LeSfPyM_VTbBVIrCJ4",
+  "snapshot_page" : {
+    "items" : [
+      {
+        "author_device_id" : "dev-org-001",
+        "board_position" : {
+          "height" : 1,
+          "width" : 1,
+          "x" : 0,
+          "y" : 0,
+          "z_index" : 0
+        },
+        "created_at_ms" : 1765700105000,
+        "deleted" : false,
+        "item_id" : "item-folder-001",
+        "kind" : "folder",
+        "revision" : 1,
+        "space_id" : "space-board-002",
+        "title" : "Съёмка 14 декабря",
+        "updated_at_ms" : 1765700105000
+      },
+      {
+        "author_device_id" : "dev-win-001",
+        "board_position" : {
+          "height" : 160,
+          "width" : 240,
+          "x" : 120,
+          "y" : 80,
+          "z_index" : 1
+        },
+        "created_at_ms" : 1765700110000,
+        "deleted" : false,
+        "file" : {
+          "availability" : "available",
+          "content_version" : "v1-104857600",
+          "display_name" : "Сцена 14 декабря.mov",
+          "mime_type" : "video\/quicktime",
+          "relative_path" : "Съёмка\/14 декабря\/Сцена 14 декабря.mov",
+          "sha256_hex" : "a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718",
+          "size_bytes" : 104857600,
+          "source_device_id" : "dev-win-001",
+          "thumbnail_bytes" : 32768,
+          "thumbnail_height" : 180,
+          "thumbnail_ref" : "thumb-item-file-002",
+          "thumbnail_width" : 320
+        },
+        "item_id" : "item-file-002",
+        "kind" : "file",
+        "parent_folder_id" : "item-folder-001",
+        "revision" : 2,
+        "space_id" : "space-board-002",
+        "title" : "Сцена 14 декабря",
+        "updated_at_ms" : 1765700300000
+      },
+      {
+        "author_device_id" : "dev-org-001",
+        "board_position" : {
+          "height" : 140,
+          "width" : 220,
+          "x" : 400,
+          "y" : 80,
+          "z_index" : 2
+        },
+        "created_at_ms" : 1765700120000,
+        "deleted" : false,
+        "item_id" : "item-note-003",
+        "kind" : "note",
+        "note_text" : "Свет мягкий, дубль 3 — лучший. Не забыть про цветокоррекцию.",
+        "revision" : 1,
+        "space_id" : "space-board-002",
+        "title" : "Заметка по кадру 051",
+        "updated_at_ms" : 1765700120000
+      },
+      {
+        "author_device_id" : "dev-win-001",
+        "board_position" : {
+          "height" : 140,
+          "width" : 220,
+          "x" : 640,
+          "y" : 80,
+          "z_index" : 3
+        },
+        "created_at_ms" : 1765700130000,
+        "deleted" : false,
+        "item_id" : "item-link-004",
+        "kind" : "link",
+        "link_url" : "https:\/\/example.test\/refs",
+        "revision" : 1,
+        "space_id" : "space-board-002",
+        "title" : "Референсы проекта",
+        "updated_at_ms" : 1765700130000
+      },
+      {
+        "author_device_id" : "dev-org-001",
+        "board_position" : {
+          "height" : 160,
+          "width" : 240,
+          "x" : 120,
+          "y" : 280,
+          "z_index" : 4
+        },
+        "created_at_ms" : 1765700140000,
+        "deleted" : false,
+        "file" : {
+          "availability" : "available",
+          "content_version" : "v1-184320",
+          "display_name" : "Референс кадра 051.jpg",
+          "mime_type" : "image\/jpeg",
+          "relative_path" : "Референсы\/кадр-051.jpg",
+          "sha256_hex" : "c0ffee12c0ffee12c0ffee12c0ffee12c0ffee12c0ffee12c0ffee12c0ffee12",
+          "size_bytes" : 184320,
+          "source_device_id" : "dev-org-001",
+          "thumbnail_bytes" : 24576,
+          "thumbnail_height" : 180,
+          "thumbnail_ref" : "thumb-item-ref-005",
+          "thumbnail_width" : 320
+        },
+        "item_id" : "item-ref-005",
+        "kind" : "reference",
+        "parent_folder_id" : "item-folder-001",
+        "revision" : 1,
+        "space_id" : "space-board-002",
+        "title" : "Референс кадра 051",
+        "updated_at_ms" : 1765700140000
+      },
+      {
+        "author_device_id" : "dev-mac-002",
+        "board_position" : {
+          "height" : 160,
+          "width" : 240,
+          "x" : 400,
+          "y" : 280,
+          "z_index" : 5
+        },
+        "created_at_ms" : 1765700160000,
+        "deleted" : true,
+        "file" : {
+          "availability" : "unpublished",
+          "content_version" : "v2-20971520",
+          "display_name" : "Дубль удалён.mp4",
+          "mime_type" : "video\/mp4",
+          "relative_path" : "Съёмка\/14 декабря\/Дубль удалён.mp4",
+          "sha256_hex" : "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+          "size_bytes" : 20971520,
+          "source_device_id" : "dev-mac-002"
+        },
+        "item_id" : "item-file-006",
+        "kind" : "file",
+        "parent_folder_id" : "item-folder-001",
+        "revision" : 3,
+        "space_id" : "space-board-002",
+        "title" : "Дубль удалён",
+        "updated_at_ms" : 1765700450000
+      }
+    ],
+    "members" : [
+      {
+        "access_generation" : 2,
+        "device_id" : "dev-org-001",
+        "device_label" : "Mac Studio (студия)",
+        "display_name" : "Организатор проекта",
+        "is_temporary_guest" : false,
+        "joined_at_ms" : 1765700000000,
+        "last_seen_at_ms" : 1765700600000,
+        "public_key_b64" : "BDj0REWa62pi0m6HQ4lQCpQefmZKIh12uu9Y34ebIHTDAP75Mnh-adYUhi2YsWPCm_KJ3LeSfPyM_VTbBVIrCJ4",
+        "role" : "organizer",
+        "status" : "approved"
+      },
+      {
+        "access_generation" : 2,
+        "device_id" : "dev-win-001",
+        "device_label" : "Windows 11 · монтажный стол",
+        "display_name" : "Рабочий ПК",
+        "is_temporary_guest" : false,
+        "joined_at_ms" : 1765700150000,
+        "last_seen_at_ms" : 1765700590000,
+        "public_key_b64" : "BEUi1ehX0I_svSgw1JUO9B6xd6o7p1sCwibjZrql8mAO8eUZpKdmg4YiPThjw-4YAAEsuHfVp8zTQfFAXuRXMpM",
+        "role" : "member",
+        "status" : "approved"
+      },
+      {
+        "access_generation" : 2,
+        "device_id" : "dev-mac-002",
+        "device_label" : "MacBook Pro · M4",
+        "display_name" : "Рабочий ПК",
+        "is_temporary_guest" : false,
+        "joined_at_ms" : 1765700180000,
+        "last_seen_at_ms" : 1765700585000,
+        "public_key_b64" : "BHHfKjauManf11srzqmWRr61kItAvWGWqGUat1QzkhKeV8F8dS5gL_3cvfn1ukCkI3HLTuyQNHABbFldVL5ruv0",
+        "role" : "member",
+        "status" : "approved"
+      },
+      {
+        "access_generation" : 2,
+        "device_id" : "dev-guest-004",
+        "device_label" : "iPad (гостевой доступ)",
+        "display_name" : "Гость-клиент",
+        "is_temporary_guest" : true,
+        "joined_at_ms" : 1765700400000,
+        "last_seen_at_ms" : 1765700400000,
+        "public_key_b64" : "BL1XFLnCBABBHx5R2_9jZH8F0dcLVfwgDGytEML0YU3B5QSFYvcx9UVzwEIk2XOpFqWfUmqCaAdvwc-pKl8UPxk",
+        "role" : "viewer",
+        "status" : "pending"
+      }
+    ],
+    "page_index" : 0,
+    "protocol_version" : 1,
+    "space" : {
+      "access_generation" : 2,
+      "catalog_revision" : 7,
+      "created_at_ms" : 1765700100000,
+      "expires_at_ms" : 1765786500000,
+      "last_synced_at_ms" : 1765700600000,
+      "mode" : "board",
+      "organizer_device_id" : "dev-org-001",
+      "preferred_view" : "board",
+      "space_id" : "space-board-002",
+      "state" : "active",
+      "title" : "Съёмка 14 декабря"
+    },
+    "total_pages" : 1
+  },
+  "space_board" : {
+    "access_generation" : 2,
+    "catalog_revision" : 7,
+    "created_at_ms" : 1765700100000,
+    "expires_at_ms" : 1765786500000,
+    "last_synced_at_ms" : 1765700600000,
+    "mode" : "board",
+    "organizer_device_id" : "dev-org-001",
+    "preferred_view" : "board",
+    "space_id" : "space-board-002",
+    "state" : "active",
+    "title" : "Съёмка 14 декабря"
+  },
+  "space_folder" : {
+    "access_generation" : 1,
+    "catalog_revision" : 4,
+    "created_at_ms" : 1765700000000,
+    "last_synced_at_ms" : 1765700500000,
+    "mode" : "folder",
+    "organizer_device_id" : "dev-org-001",
+    "preferred_view" : "list",
+    "space_id" : "space-folder-001",
+    "state" : "active",
+    "title" : "Материалы студии"
+  },
+  "tombstone" : {
+    "access_generation" : 3,
+    "closed_at_ms" : 1765650000000,
+    "reason" : "closed_by_organizer",
+    "space_id" : "space-closed-003"
+  },
+  "transfer_grant" : {
+    "access_generation" : 2,
+    "content_version" : "v1-104857600",
+    "expires_at_ms" : 1765700720000,
+    "grant_id" : "grant-001",
+    "issued_at_ms" : 1765700600000,
+    "item_id" : "item-file-002",
+    "organizer_device_id" : "dev-org-001",
+    "owner_device_id" : "dev-win-001",
+    "requester_device_id" : "dev-mac-002",
+    "signature_b64" : "E29hK2PzHPyL7tAfOV0yHrL80k1kEQixFtdEXRxlv55DAfwWWG2ag_Hs3Wx2mQ7wmdHHdO0wLGxnWN7vaz8EGg",
+    "space_id" : "space-board-002",
+    "transfer_id" : "xfer-001"
+  }
+}

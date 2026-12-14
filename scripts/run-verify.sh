@@ -10,7 +10,11 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
-mkdir -p build/verify
+verify_dir="$(mktemp -d "${TMPDIR:-/tmp}/downdone-verify.XXXXXXXX")" || exit 1
+trap 'rm -rf -- "$verify_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 source scripts/verify-core-sources.sh
 
@@ -49,8 +53,8 @@ run_tool() {
     echo "== $name"
     echo "================================================================"
     local compile_log
-    compile_log="$(mktemp)"
-    if ! swiftc -swift-version 6 -O -o "build/verify/$name" "${tool_sources[@]}" >"$compile_log" 2>&1; then
+    compile_log="$verify_dir/$name.log"
+    if ! swiftc -swift-version 6 -O -o "$verify_dir/$name" "${tool_sources[@]}" >"$compile_log" 2>&1; then
         echo "FAIL: компиляция $name"
         grep -nm 30 'error:' "$compile_log" || head -30 "$compile_log"
         rm -f "$compile_log"
@@ -61,7 +65,7 @@ run_tool() {
         head -20 "$compile_log"
     fi
     rm -f "$compile_log"
-    if ! "./build/verify/$name"; then
+    if ! "$verify_dir/$name"; then
         echo "FAIL: $name"
         finish=1
     else
@@ -263,6 +267,11 @@ run_tool verify-stage6-cloud-links \
     Tools/VerifyStage6BenchmarkFixtures.swift \
     "${ALL_CORE[@]}" \
     "${BROWSER_CORE[@]}"
+
+# 25в. Этап 7: Общие пространства — модели, крипто-подписи, хранилище и совместимость фикстур
+run_tool verify-stage7-spaces \
+    Tools/VerifyStage7Spaces.swift \
+    "${ALL_CORE[@]}"
 
 # 26. Локализация: Localizable.xcstrings, мгновенное переключение en/ru, плюрализация
 run_tool verify-l10n \

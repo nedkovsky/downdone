@@ -155,6 +155,9 @@
 		BC00000000000000000000B7 /* P2PShareSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B7 /* P2PShareSessionManager.swift */; };
 		BC00000000000000000000B8 /* P2PShareLinkResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B8 /* P2PShareLinkResolver.swift */; };
 		BC00000000000000000000B9 /* P2PDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B9 /* P2PDownloadEngine.swift */; };
+		BC00000000000000000E7001 /* SharedSpaceModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7001 /* SharedSpaceModels.swift */; };
+		BC00000000000000000E7002 /* SharedSpaceCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7002 /* SharedSpaceCrypto.swift */; };
+		BC00000000000000000E7003 /* SharedSpaceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7003 /* SharedSpaceStore.swift */; };
 		BC00000000000000000000BA /* ShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000BA /* ShareView.swift */; };
 		BC00000000000000000000C3 /* BentoNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000C3 /* BentoNavigation.swift */; };
 		BC00000000000000000E2001 /* CloseBehavior.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E2001 /* CloseBehavior.swift */; };
@@ -349,6 +352,9 @@
 		FB00000000000000000000B7 /* P2PShareSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PShareSessionManager.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B8 /* P2PShareLinkResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PShareLinkResolver.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B9 /* P2PDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PDownloadEngine.swift; sourceTree = "<group>"; };
+		FB00000000000000000E7001 /* SharedSpaceModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceModels.swift; sourceTree = "<group>"; };
+		FB00000000000000000E7002 /* SharedSpaceCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceCrypto.swift; sourceTree = "<group>"; };
+		FB00000000000000000E7003 /* SharedSpaceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceStore.swift; sourceTree = "<group>"; };
 		FB00000000000000000000BA /* ShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000C3 /* BentoNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BentoNavigation.swift; sourceTree = "<group>"; };
 		FB00000000000000000E2001 /* CloseBehavior.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloseBehavior.swift; sourceTree = "<group>"; };
@@ -531,6 +537,7 @@
 				FB00000000000000000E3001 /* PreviewModels.swift */,
 				FB00000000000000000E3009 /* ArchiveModels.swift */,
 				FB00000000000000000E3017 /* ArchiveExtractionPlan.swift */,
+				FB00000000000000000E7001 /* SharedSpaceModels.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -618,6 +625,8 @@
 				FB00000000000000000000B7 /* P2PShareSessionManager.swift */,
 				FB00000000000000000000B8 /* P2PShareLinkResolver.swift */,
 				FB00000000000000000000B9 /* P2PDownloadEngine.swift */,
+				FB00000000000000000E7002 /* SharedSpaceCrypto.swift */,
+				FB00000000000000000E7003 /* SharedSpaceStore.swift */,
 				FB00000000000000000D0001 /* LANWire.swift */,
 				FB00000000000000000D0002 /* LANStaging.swift */,
 				FB00000000000000000D1022 /* MobileTransferFiles.swift */,
@@ -1041,6 +1050,9 @@
 				BC00000000000000000D1053 /* LocalFilesView.swift in Sources */,
 				BC00000000000000000000C7 /* AppUpdater.swift in Sources */,
 				BC00000000000000000000C9 /* Localization.swift in Sources */,
+				BC00000000000000000E7001 /* SharedSpaceModels.swift in Sources */,
+				BC00000000000000000E7002 /* SharedSpaceCrypto.swift in Sources */,
+				BC00000000000000000E7003 /* SharedSpaceStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

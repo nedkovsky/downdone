@@ -19,6 +19,7 @@ MODELS=(
     DownDone/Models/PreviewModels.swift
     DownDone/Models/ArchiveModels.swift
     DownDone/Models/ArchiveExtractionPlan.swift
+    DownDone/Models/SharedSpaceModels.swift
 )
 
 SERVICES_CORE=(
@@ -107,6 +108,8 @@ SERVICES_CORE=(
     DownDone/Services/P2PShareSessionManager.swift
     DownDone/Services/P2PShareLinkResolver.swift
     DownDone/Services/P2PDownloadEngine.swift
+    DownDone/Services/SharedSpaceCrypto.swift
+    DownDone/Services/SharedSpaceStore.swift
     DownDone/Services/LANWire.swift
     DownDone/Services/LANStaging.swift
     DownDone/Services/LANTransfer.swift
