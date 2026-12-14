@@ -260,6 +260,7 @@ run_tool verify-stage6-cloud-links \
     Tools/VerifyStage6BrowserFixtures.swift \
     Tools/VerifyStage6IdentityFixtures.swift \
     Tools/VerifyStage6RecoveryFixtures.swift \
+    Tools/VerifyStage6BenchmarkFixtures.swift \
     "${ALL_CORE[@]}" \
     "${BROWSER_CORE[@]}"
 
