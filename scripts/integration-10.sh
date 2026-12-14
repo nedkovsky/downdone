@@ -6,9 +6,8 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
-mkdir -p build/verify
 
-LAB="$(mktemp -d "${TMPDIR:-/tmp}/DownDone-integration10.XXXXXX")"
+LAB="$(mktemp -d "${TMPDIR:-/tmp}/DownDone-integration10.XXXXXX")" || exit 1
 TRACKER_PID=""
 SMALL_SEED_PID=""
 BIG_SEED_PID=""
@@ -72,14 +71,14 @@ SOURCES=(
     DownDone/Services/Platform/*.swift
     DownDone/Utilities/*.swift
 )
-if ! swiftc -swift-version 6 -Onone -o build/verify/integration-10 \
+if ! swiftc -swift-version 6 -Onone -o "$LAB/integration-10" \
     Tools/Integration10.swift "${SOURCES[@]}"; then
     echo "FAIL: компиляция integration-10"
     exit 1
 fi
 
 echo "== Реальная проверка (локальный сидер, HTTP-трекер, HTTP-сервер)"
-./build/verify/integration-10 "$LAB" "$PORT" "$HTTP_SHA"
+"$LAB/integration-10" "$LAB" "$PORT" "$HTTP_SHA"
 status=$?
 if [[ $status -ne 0 ]]; then
     echo "--- small seed log"; tail -20 "$LAB/small-seed.log"

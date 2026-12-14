@@ -30,8 +30,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p build/verify
-SENDER_BIN="$REPO_ROOT/build/verify/integration-11c-sender"
+SENDER_BIN="$TMP_DIR/integration-11c-sender"
 MAIN_SWIFT="$TMP_DIR/Integration11CSenderMain.swift"
 
 cat > "$MAIN_SWIFT" <<'SWIFT'
