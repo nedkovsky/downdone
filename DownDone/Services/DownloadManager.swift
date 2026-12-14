@@ -2059,6 +2059,20 @@ final class DownloadManager: ObservableObject {
 
     // MARK: - Managed Link Replacement & Crash-Safe Recovery (Stage 6.4)
 
+    func canReplaceLink(_ job: DownloadJob) -> Bool {
+        guard !job.isUpload,
+              !job.isDirectory,
+              job.status != .completed,
+              job.status != .cancelled,
+              job.engineID != .p2pShare,
+              job.engineID != .lanShare,
+              job.engineID != .torrent,
+              job.engineID != .archiveExtract else {
+            return false
+        }
+        return job.status == .paused || job.status.isProblem || job.status == .waitingForDrive
+    }
+
     enum LinkReplacementOperationError: LocalizedError, Equatable {
         case jobNotFound
         case concurrentReplacementInProgress

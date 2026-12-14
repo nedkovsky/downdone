@@ -400,6 +400,7 @@ private struct ActiveDownloadCard: View {
 private struct PausedDownloadCard: View {
     @EnvironmentObject private var downloads: DownloadManager
     let job: DownloadJob
+    @State private var showingReplaceLink = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -431,12 +432,22 @@ private struct PausedDownloadCard: View {
                 }
                 .controlSize(.small)
 
+                if downloads.canReplaceLink(job) {
+                    Button(L10n.t("Replace Link")) {
+                        showingReplaceLink = true
+                    }
+                    .controlSize(.small)
+                }
+
                 Button {
                     Task { await downloads.cancel(jobID: job.id) }
                 } label: {
                     Label(L10n.t("Cancel"), systemImage: "stop.circle")
                 }
                 .controlSize(.small)
+            }
+            .sheet(isPresented: $showingReplaceLink) {
+                ReplaceLinkSheet(job: job)
             }
 
             if let progress = job.progress {
@@ -651,6 +662,7 @@ private struct AttentionDownloadCard: View {
     @EnvironmentObject private var accountManager: AccountManager
     @EnvironmentObject private var downloads: DownloadManager
     let job: DownloadJob
+    @State private var showingReplaceLink = false
 
     private var backoff: CloudPreflightBackoffState? {
         guard job.status == .failed, job.engineID == .rclone else { return nil }
@@ -715,6 +727,13 @@ private struct AttentionDownloadCard: View {
                     .controlSize(.small)
                 }
 
+                if downloads.canReplaceLink(job) {
+                    Button(L10n.t("Replace Link")) {
+                        showingReplaceLink = true
+                    }
+                    .controlSize(.small)
+                }
+
                 if downloads.canRetry(job) {
                     if let activeBackoff {
                         let remaining = activeBackoff.remainingSeconds(at: now)
@@ -761,6 +780,9 @@ private struct AttentionDownloadCard: View {
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+        }
+        .sheet(isPresented: $showingReplaceLink) {
+            ReplaceLinkSheet(job: job)
         }
     }
 }

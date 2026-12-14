@@ -233,6 +233,20 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
 
     // MARK: - Confirmation
 
+    func consumeProposalForLinkReplacement() -> (candidateURL: URL, suggestedName: String, sourcePage: URL?)? {
+        guard let pending = pendingDownload,
+              !pending.confirmed,
+              let proposal,
+              pending.id == proposal.id,
+              let directURL = pending.resolvedDirectURL ?? pending.directURL else {
+            return nil
+        }
+        let source = pending.sourcePage ?? URL(string: addressText)
+        let name = PublicURLPolicy.safeLocalName(pending.suggestedName)
+        cancelPendingForAria2Handoff()
+        return (directURL, name, source)
+    }
+
     func confirmPending(destination: URL, allowOverwrite: Bool) -> DownloadRequest? {
         guard let pending = pendingDownload,
               !pending.confirmed,

@@ -12,6 +12,8 @@ import type {
   ArchiveOpenDto,
   ArchiveSelectionSummaryDto,
   ArchiveTargetDto,
+  ReplaceLinkCommitDto,
+  ReplaceLinkVerificationDto,
   BrowserDownloadStartedDto,
   CloudProvider,
   ComponentDownloadProgressDto,
@@ -278,4 +280,43 @@ export const api = {
     invoke<number>('archive_check_conflicts', { sessionId, selectedIds, destinationDir }),
   archiveExtract: (request: ArchiveExtractRequest) =>
     invoke<string[]>('archive_extract', { request }),
+
+  verifyReplaceDownloadLink: (
+    jobId: string,
+    candidateUrl: string,
+    allowFullPrefixRead = false,
+    sourcePageUrl: string | null = null,
+    isCapabilitySecret = false,
+  ) =>
+    invoke<ReplaceLinkVerificationDto>('verify_replace_download_link', {
+      jobId,
+      candidateUrl,
+      allowFullPrefixRead,
+      sourcePageUrl,
+      isCapabilitySecret,
+    }),
+  commitReplaceDownloadLink: (sessionId: string) =>
+    invoke<ReplaceLinkCommitDto>('commit_replace_download_link', { sessionId }),
+  restartDownloadWithNewLink: (
+    jobId: string,
+    candidateUrl: string,
+    confirmed: boolean,
+    sourcePageUrl: string | null = null,
+    isCapabilitySecret = false,
+  ) =>
+    invoke<ReplaceLinkCommitDto>('restart_download_with_new_link', {
+      jobId,
+      candidateUrl,
+      confirmed,
+      sourcePageUrl,
+      isCapabilitySecret,
+    }),
+  cancelReplaceDownloadLink: (
+    sessionId: string | null,
+    browserSessionId: string | null,
+  ) => invoke<void>('cancel_replace_download_link', { sessionId, browserSessionId }),
+  openBrowserForReplaceLink: (jobId: string, url: string) =>
+    invoke<string>('open_browser_for_replace_link', { jobId, url }),
+  onReplaceLinkCaptured: (callback: (dto: ReplaceLinkVerificationDto) => void) =>
+    listen<ReplaceLinkVerificationDto>('replace-link:captured', (event) => callback(event.payload)),
 };

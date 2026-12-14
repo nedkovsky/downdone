@@ -113,6 +113,7 @@ pub struct DownloadJobDto {
     pub can_pause: bool,
     pub can_resume: bool,
     pub can_cancel: bool,
+    pub can_replace_link: bool,
     pub provider_label: Option<String>,
     pub torrent_peers: Option<u32>,
     pub torrent_seeders: Option<u32>,
@@ -422,6 +423,32 @@ pub enum ArchiveTargetDto {
         #[serde(default)]
         size_bytes: Option<u64>,
     },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLinkVerificationDto {
+    pub session_id: Option<String>,
+    pub job_id: String,
+    pub outcome_kind: String,
+    pub message: String,
+    pub resume_offset: Option<u64>,
+    pub verification_wire_bytes: Option<u64>,
+    pub prefix_length: Option<u64>,
+    pub page_url: Option<String>,
+    pub candidate_url: String,
+    pub is_ambiguous_filename: bool,
+    pub suggested_filename: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLinkCommitDto {
+    pub job_id: String,
+    pub resume_offset: u64,
+    pub verification_wire_bytes: u64,
+    pub used_separate_restart_staging: bool,
+    pub staging_file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

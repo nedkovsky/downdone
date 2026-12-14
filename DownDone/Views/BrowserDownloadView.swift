@@ -8,6 +8,7 @@ struct BrowserDownloadView: View {
     var preferredDestinationDirectory: URL? = nil
     let onDismiss: () -> Void
     var onDownloadStarted: (() -> Void)? = nil
+    var onReplacementCaptured: ((URL, String, URL?) -> Void)? = nil
 
     @StateObject private var viewModel = BrowserDownloadViewModel()
     @State private var showingCloseConfirmation = false
@@ -197,7 +198,20 @@ struct BrowserDownloadView: View {
                 Button(L10n.t("Cancel")) {
                     viewModel.cancel(manager: manager)
                 }
-                if let preferredDestinationDirectory {
+                if let onReplacementCaptured {
+                    Button {
+                        if let captured = manager.consumeProposalForLinkReplacement() {
+                            onDismiss()
+                            onReplacementCaptured(captured.candidateURL, captured.suggestedName, captured.sourcePage)
+                        } else {
+                            viewModel.localError = L10n.t("This browser download did not provide a direct URL compatible with link replacement verification.")
+                        }
+                    } label: {
+                        Label(L10n.t("Use for Link Replacement"), systemImage: "link.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                } else if let preferredDestinationDirectory {
                     Button(L10n.t("Choose Folder…")) {
                         viewModel.confirm(
                             manager: manager,

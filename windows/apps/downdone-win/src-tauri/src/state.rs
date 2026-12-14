@@ -24,11 +24,12 @@ use downdone_core::{
     downloads::{
         cleanup_rclone_job_partials, is_resumable_rclone_job,
         prepare_rclone_session_for_termination, DownloadEngine, DownloadExecutionOutcome,
-        DownloadManager, DownloadManagerConfig, JobControl, ProgressSink, RcloneDownloadEngine,
+        DownloadManager, DownloadManagerConfig, JobControl, LinkReplacementVerifySession,
+        ProgressSink, RcloneDownloadEngine,
     },
     http::{
-        Aria2DownloadEngine, Aria2PathResolver, CloudPublicDownloadEngine,
-        PublicHttpDownloadEngine, SafeHttpProxy,
+        link_replacement::DownloadLinkReplacementVerifier, Aria2DownloadEngine, Aria2PathResolver,
+        CloudPublicDownloadEngine, PublicHttpDownloadEngine, SafeHttpProxy,
     },
     lan::manager::{LanIdentity, LanShareManager},
     media::{
@@ -758,6 +759,7 @@ pub struct AppState {
     pub cached_account_names: RwLock<HashMap<String, String>>,
     pub account_statuses: RwLock<HashMap<String, AccountUiStatus>>,
     pub pending_oauth_sessions: Mutex<HashMap<String, PendingOAuthSession>>,
+    pub replace_link_sessions: Mutex<HashMap<String, LinkReplacementVerifySession>>,
     pub active_oauth_abort: Mutex<Option<tokio::task::AbortHandle>>,
     pub manual_sleep_enabled: Mutex<bool>,
     pub force_quit: std::sync::atomic::AtomicBool,
@@ -1058,6 +1060,7 @@ impl AppState {
             cached_account_names: RwLock::new(HashMap::new()),
             account_statuses: RwLock::new(HashMap::new()),
             pending_oauth_sessions: Mutex::new(HashMap::new()),
+            replace_link_sessions: Mutex::new(HashMap::new()),
             active_oauth_abort: Mutex::new(None),
             manual_sleep_enabled: Mutex::new(false),
             force_quit: std::sync::atomic::AtomicBool::new(false),
@@ -1065,6 +1068,23 @@ impl AppState {
         };
         state.refresh_account_name_cache();
         Ok(state)
+    }
+
+    pub fn account_exists(&self, account_id: &str) -> bool {
+        self.account_manager
+            .store
+            .load()
+            .is_ok_and(|recs| recs.iter().any(|r| r.id.to_string() == account_id))
+            || self
+                .system_remotes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|rem| format!("rclone:{}", rem.name) == account_id)
+    }
+
+    pub fn link_replacement_verifier(&self) -> DownloadLinkReplacementVerifier {
+        DownloadLinkReplacementVerifier::new(false)
     }
 
     pub fn effective_download_dir(&self) -> PathBuf {

@@ -111,7 +111,7 @@ enum VerifyStage6RecoveryFixtures {
             }
 
             await gateEntered.wait()
-            check(await stubEngine.didStopWriting, "6.4 quiesce: active writer stopped before verifier probe ran")
+            check(stubEngine.didStopWriting, "6.4 quiesce: active writer stopped before verifier probe ran")
 
             var secondRejectedAsConcurrent = false
             do {

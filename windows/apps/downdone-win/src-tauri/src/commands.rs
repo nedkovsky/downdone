@@ -218,6 +218,22 @@ pub(crate) fn job_dto_with_accounts(
                 | DownloadStatus::Downloading
                 | DownloadStatus::Paused
         ),
+        can_replace_link: !j.is_upload()
+            && !p.is_directory
+            && matches!(
+                p.status,
+                DownloadStatus::Paused
+                    | DownloadStatus::Failed
+                    | DownloadStatus::Interrupted
+                    | DownloadStatus::WaitingForDisk
+            )
+            && !matches!(
+                p.engine_id,
+                DownloadEngineKind::P2pShare
+                    | DownloadEngineKind::LanShare
+                    | DownloadEngineKind::Torrent
+                    | DownloadEngineKind::ArchiveExtract
+            ),
         provider_label: p.provider_label.clone(),
         torrent_peers: j.peer_count.and_then(|v| u32::try_from(v).ok()),
         torrent_seeders: j.seeder_count.and_then(|v| u32::try_from(v).ok()),
@@ -4139,6 +4155,409 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         out.push((c << 6) | d);
     }
     Ok(out)
+}
+
+fn verification_outcome_to_dto(
+    session_id: String,
+    job_id: &str,
+    candidate_url: &str,
+    outcome: &downdone_core::http::link_replacement::LinkReplacementVerificationOutcome,
+    is_ambiguous_filename: bool,
+    suggested_filename: Option<String>,
+) -> ReplaceLinkVerificationDto {
+    use downdone_core::http::link_replacement::LinkReplacementVerificationOutcome as O;
+    match outcome {
+        O::VerifiedDirectResume {
+            resume_offset,
+            verification_wire_bytes,
+            ..
+        } => ReplaceLinkVerificationDto {
+            session_id: Some(session_id),
+            job_id: job_id.to_string(),
+            outcome_kind: "verifiedDirectResume".into(),
+            message: String::new(),
+            resume_offset: Some(*resume_offset),
+            verification_wire_bytes: Some(*verification_wire_bytes),
+            prefix_length: None,
+            page_url: None,
+            candidate_url: candidate_url.to_string(),
+            is_ambiguous_filename,
+            suggested_filename,
+        },
+        O::RequiresPrefixVerification {
+            prefix_length,
+            verification_wire_bytes,
+            ..
+        } => ReplaceLinkVerificationDto {
+            session_id: None,
+            job_id: job_id.to_string(),
+            outcome_kind: "requiresPrefixVerification".into(),
+            message: String::new(),
+            resume_offset: None,
+            verification_wire_bytes: Some(*verification_wire_bytes),
+            prefix_length: Some(*prefix_length),
+            page_url: None,
+            candidate_url: candidate_url.to_string(),
+            is_ambiguous_filename,
+            suggested_filename,
+        },
+        O::Mismatch(msg) => ReplaceLinkVerificationDto {
+            session_id: None,
+            job_id: job_id.to_string(),
+            outcome_kind: "mismatch".into(),
+            message: msg.clone(),
+            resume_offset: None,
+            verification_wire_bytes: None,
+            prefix_length: None,
+            page_url: None,
+            candidate_url: candidate_url.to_string(),
+            is_ambiguous_filename,
+            suggested_filename,
+        },
+        O::RangeUnsupported(msg) => ReplaceLinkVerificationDto {
+            session_id: None,
+            job_id: job_id.to_string(),
+            outcome_kind: "rangeUnsupported".into(),
+            message: msg.clone(),
+            resume_offset: None,
+            verification_wire_bytes: None,
+            prefix_length: None,
+            page_url: None,
+            candidate_url: candidate_url.to_string(),
+            is_ambiguous_filename,
+            suggested_filename,
+        },
+        O::IncompatiblePartialState(msg) => ReplaceLinkVerificationDto {
+            session_id: None,
+            job_id: job_id.to_string(),
+            outcome_kind: "incompatiblePartialState".into(),
+            message: msg.clone(),
+            resume_offset: None,
+            verification_wire_bytes: None,
+            prefix_length: None,
+            page_url: None,
+            candidate_url: candidate_url.to_string(),
+            is_ambiguous_filename,
+            suggested_filename,
+        },
+        O::BrowserRequired {
+            page_url, message, ..
+        } => ReplaceLinkVerificationDto {
+            session_id: None,
+            job_id: job_id.to_string(),
+            outcome_kind: "browserRequired".into(),
+            message: message.clone(),
+            resume_offset: None,
+            verification_wire_bytes: None,
+            prefix_length: None,
+            page_url: page_url.clone(),
+            candidate_url: candidate_url.to_string(),
+            is_ambiguous_filename,
+            suggested_filename,
+        },
+        O::PolicyBlocked(msg) => ReplaceLinkVerificationDto {
+            session_id: None,
+            job_id: job_id.to_string(),
+            outcome_kind: "policyBlocked".into(),
+            message: msg.clone(),
+            resume_offset: None,
+            verification_wire_bytes: None,
+            prefix_length: None,
+            page_url: None,
+            candidate_url: candidate_url.to_string(),
+            is_ambiguous_filename,
+            suggested_filename,
+        },
+        O::NetworkUnavailable(msg) => ReplaceLinkVerificationDto {
+            session_id: None,
+            job_id: job_id.to_string(),
+            outcome_kind: "networkUnavailable".into(),
+            message: msg.clone(),
+            resume_offset: None,
+            verification_wire_bytes: None,
+            prefix_length: None,
+            page_url: None,
+            candidate_url: candidate_url.to_string(),
+            is_ambiguous_filename,
+            suggested_filename,
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn verify_replace_download_link(
+    state: Shared<'_>,
+    job_id: String,
+    candidate_url: String,
+    allow_full_prefix_read: bool,
+    source_page_url: Option<String>,
+    is_capability_secret: Option<bool>,
+) -> Result<ReplaceLinkVerificationDto, CommandError> {
+    let job_uuid = Uuid::parse_str(&job_id).map_err(|_| err("downloads", "invalid job id"))?;
+    let verifier = state.link_replacement_verifier();
+    let state_for_acc = state.inner().clone();
+    let account_check = move |acc_id: &str| state_for_acc.account_exists(acc_id);
+    let session = state
+        .download_manager
+        .verify_replacement_link(
+            job_uuid,
+            &candidate_url,
+            None,
+            source_page_url.as_deref(),
+            is_capability_secret.unwrap_or(false),
+            allow_full_prefix_read,
+            &verifier,
+            Some(&account_check),
+        )
+        .await
+        .map_err(|e| err("replaceLink", e))?;
+
+    let session_id = Uuid::new_v4().to_string();
+    let dto = verification_outcome_to_dto(
+        session_id.clone(),
+        &job_id,
+        &candidate_url,
+        &session.outcome,
+        false,
+        None,
+    );
+    if dto.session_id.is_some() {
+        state
+            .replace_link_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id, session);
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn commit_replace_download_link(
+    state: Shared<'_>,
+    session_id: String,
+) -> Result<ReplaceLinkCommitDto, CommandError> {
+    let session = state
+        .replace_link_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&session_id)
+        .ok_or_else(|| err("replaceLink", "verification session expired or not found"))?;
+    let state_for_acc = state.inner().clone();
+    let account_check = move |acc_id: &str| state_for_acc.account_exists(acc_id);
+    let report = state
+        .download_manager
+        .commit_verified_replacement(&session, true, Some(&account_check))
+        .await
+        .map_err(|e| err("replaceLink", e))?;
+    Ok(ReplaceLinkCommitDto {
+        job_id: report.job_id.to_string(),
+        resume_offset: report.resume_offset,
+        verification_wire_bytes: report.verification_wire_bytes,
+        used_separate_restart_staging: report.used_separate_restart_staging,
+        staging_file_path: report.staging_file_path,
+    })
+}
+
+#[tauri::command]
+pub async fn restart_download_with_new_link(
+    state: Shared<'_>,
+    job_id: String,
+    candidate_url: String,
+    confirmed: bool,
+    source_page_url: Option<String>,
+    is_capability_secret: Option<bool>,
+) -> Result<ReplaceLinkCommitDto, CommandError> {
+    let job_uuid = Uuid::parse_str(&job_id).map_err(|_| err("downloads", "invalid job id"))?;
+    let state_for_acc = state.inner().clone();
+    let account_check = move |acc_id: &str| state_for_acc.account_exists(acc_id);
+    let report = state
+        .download_manager
+        .restart_job_with_new_link(
+            job_uuid,
+            &candidate_url,
+            confirmed,
+            None,
+            source_page_url.as_deref(),
+            is_capability_secret.unwrap_or(false),
+            None,
+            true,
+            false,
+            Some(&account_check),
+        )
+        .await
+        .map_err(|e| err("replaceLink", e))?;
+    Ok(ReplaceLinkCommitDto {
+        job_id: report.job_id.to_string(),
+        resume_offset: report.resume_offset,
+        verification_wire_bytes: report.verification_wire_bytes,
+        used_separate_restart_staging: report.used_separate_restart_staging,
+        staging_file_path: report.staging_file_path,
+    })
+}
+
+#[tauri::command]
+pub fn cancel_replace_download_link(
+    state: Shared<'_>,
+    session_id: Option<String>,
+    browser_session_id: Option<String>,
+) {
+    if let Some(sid) = session_id {
+        state
+            .replace_link_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sid);
+    }
+    if let Some(bsid) = browser_session_id.and_then(|s| Uuid::parse_str(&s).ok()) {
+        state
+            .download_manager
+            .cancel_browser_replacement_session(bsid);
+    }
+}
+
+#[tauri::command]
+pub async fn open_browser_for_replace_link(
+    app: AppHandle,
+    state: Shared<'_>,
+    job_id: String,
+    url: String,
+) -> Result<String, CommandError> {
+    let job_uuid = Uuid::parse_str(&job_id).map_err(|_| err("downloads", "invalid job id"))?;
+    let validated = validate_public_url(&url).map_err(|e| err("browser", e))?;
+    let parsed_url = tauri::Url::parse(validated.as_str()).map_err(|e| err("browser", e))?;
+
+    let browser_session_id = Uuid::new_v4();
+    state
+        .download_manager
+        .register_browser_replacement_session(browser_session_id, job_uuid)
+        .await
+        .map_err(|e| err("replaceLink", e))?;
+
+    let label = format!("browser-replace-{}", browser_session_id.simple());
+    #[cfg(windows)]
+    let browser_network = BrowserNetwork::start(&state.temp_dir, &label).await?;
+    let deduplicator: Arc<Mutex<downdone_core::http::BrowserDownloadDeduplicator>> =
+        Arc::new(Mutex::new(downdone_core::http::BrowserDownloadDeduplicator::default()));
+
+    let state_for_dl = state.inner().clone();
+    let app_for_dl = app.clone();
+    #[cfg(windows)]
+    let app_for_new_window = app.clone();
+    #[cfg(windows)]
+    let label_for_new_window = label.clone();
+
+    let builder =
+        tauri::webview::WebviewWindowBuilder::new(&app, label.clone(), tauri::WebviewUrl::External(parsed_url))
+            .title("DownDone Browser")
+            .inner_size(1040.0, 720.0)
+            .resizable(true)
+            .incognito(true)
+            .on_navigation(|nav_url| validate_public_url(nav_url.as_str()).is_ok());
+    #[cfg(windows)]
+    let builder = builder
+        .data_directory(browser_network.profile.clone())
+        .additional_browser_args(&browser_network.browser_arguments())
+        .on_new_window(move |nav_url, _features| {
+            if validate_public_url(nav_url.as_str()).is_ok() {
+                if let Some(win) = app_for_new_window.get_webview_window(&label_for_new_window) {
+                    let _ = win.navigate(nav_url);
+                }
+            }
+            tauri::webview::NewWindowResponse::Deny
+        });
+
+    let label_for_close = label.clone();
+    let state_for_close = state.inner().clone();
+    let window = builder
+        .on_download(move |webview, event| {
+            #[cfg(windows)]
+            let _network = &browser_network;
+            if let tauri::webview::DownloadEvent::Requested {
+                url: dl_url,
+                destination,
+            } = event
+            {
+                if validate_public_url(dl_url.as_str()).is_err() {
+                    return false;
+                }
+                let raw_name = destination
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| "download".into());
+                let safe_name = safe_local_name(&raw_name, "download");
+                let dl_url_str = dl_url.as_str().to_string();
+                let decision = deduplicator
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .should_accept_at(&dl_url_str, &safe_name, std::time::Instant::now());
+                if decision != downdone_core::http::BrowserDownloadDedupDecision::Accept {
+                    return false;
+                }
+                let page_url = webview.url().ok().map(|u| u.to_string());
+                let state_task = state_for_dl.clone();
+                let app_task = app_for_dl.clone();
+                let job_id_str = job_id.clone();
+                let label_done = label.clone();
+                tauri::async_runtime::spawn(async move {
+                    let verifier = state_task.link_replacement_verifier();
+                    let state_acc = state_task.clone();
+                    let acc_check = move |acc_id: &str| state_acc.account_exists(acc_id);
+                    if let Ok(result) = state_task
+                        .download_manager
+                        .evaluate_browser_replacement_download(
+                            browser_session_id,
+                            &safe_name,
+                            &dl_url_str,
+                            page_url.as_deref(),
+                            None,
+                            false,
+                            &verifier,
+                            Some(&acc_check),
+                        )
+                        .await
+                    {
+                        let sid = Uuid::new_v4().to_string();
+                        let dto = verification_outcome_to_dto(
+                            sid.clone(),
+                            &job_id_str,
+                            &dl_url_str,
+                            &result.session.outcome,
+                            result.is_ambiguous_filename,
+                            Some(result.suggested_filename),
+                        );
+                        if dto.session_id.is_some() {
+                            state_task
+                                .replace_link_sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(sid, result.session);
+                        }
+                        let _ = app_task.emit("replace-link:captured", dto);
+                    }
+                    if let Some(win) = app_task.get_webview_window(&label_done) {
+                        let _ = win.close();
+                    }
+                });
+                // Cancel native WebView disk save; verification runs safely in core.
+                return false;
+            }
+            false
+        })
+        .build()
+        .map_err(|e| err("browser", e))?;
+
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+            state_for_close
+                .download_manager
+                .cancel_browser_replacement_session(browser_session_id);
+            let _ = label_for_close;
+        }
+    });
+
+    Ok(browser_session_id.to_string())
 }
 
 #[cfg(test)]

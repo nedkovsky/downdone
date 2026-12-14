@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/tauri';
+import { ReplaceLinkModal } from '../components/ReplaceLinkModal';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatEta, formatSpeed } from '../utils/format';
@@ -27,6 +28,7 @@ export function DownloadsView({
 }) {
   const t = createTranslator(language);
   const [filter, setFilter] = useState<'all' | 'active' | 'completed' | 'attention'>(mode);
+  const [replaceJob, setReplaceJob] = useState<DownloadJobDto | null>(null);
   useEffect(() => setFilter(mode), [mode]);
 
   const statusLabel = (j: DownloadJobDto): string => {
@@ -225,6 +227,9 @@ export function DownloadsView({
                 {j.canResume && !j.isUpload && (
                   <button onClick={() => run(() => api.resumeDownload(j.id))}>{t('resume')}</button>
                 )}
+                {j.canReplaceLink && (
+                  <button onClick={() => setReplaceJob(j)}>{t('replaceLink')}</button>
+                )}
                 {j.canCancel && !j.isSeeding && (
                   <button onClick={() => run(() => api.cancelDownload(j.id))}>{t('cancel')}</button>
                 )}
@@ -267,6 +272,13 @@ export function DownloadsView({
           );
         })}
       </section>
+      {replaceJob && (
+        <ReplaceLinkModal
+          job={replaceJob}
+          language={language}
+          onClose={() => setReplaceJob(null)}
+        />
+      )}
     </main>
   );
 }

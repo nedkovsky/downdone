@@ -100,6 +100,7 @@
 		BC0000000000000000000064 /* LinkClipboardExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000064 /* LinkClipboardExtractor.swift */; };
 		BC0000000000000000000065 /* LinkDownloadViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000065 /* LinkDownloadViewModel.swift */; };
 		BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000066 /* LinkDownloadSheet.swift */; };
+		BC00000000000000000651 /* ReplaceLinkSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000651 /* ReplaceLinkSheet.swift */; };
 		BC00000000000000000009A4 /* MediaExportOptionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000009A4 /* MediaExportOptionsView.swift */; };
 		BC0000000000000000000090 /* MediaMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000090 /* MediaMetadata.swift */; };
 		BC00000000000000000000AD /* TorrentControlFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000AD /* TorrentControlFile.swift */; };
@@ -284,6 +285,7 @@
 		FB0000000000000000000064 /* LinkClipboardExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkClipboardExtractor.swift; sourceTree = "<group>"; };
 		FB0000000000000000000065 /* LinkDownloadViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkDownloadViewModel.swift; sourceTree = "<group>"; };
 		FB0000000000000000000066 /* LinkDownloadSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkDownloadSheet.swift; sourceTree = "<group>"; };
+		FB00000000000000000651 /* ReplaceLinkSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplaceLinkSheet.swift; sourceTree = "<group>"; };
 		FB00000000000000000009A4 /* MediaExportOptionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaExportOptionsView.swift; sourceTree = "<group>"; };
 		VB0000000000000000000001 /* rclone */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = rclone; sourceTree = "<group>"; };
 		VB0000000000000000000002 /* aria2c */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = aria2c; sourceTree = "<group>"; };
@@ -677,6 +679,7 @@
 				FB000000000000000000003F /* BrowserDownloadView.swift */,
 				FB000000000000000000005F /* AddCloudAccountView.swift */,
 				FB0000000000000000000066 /* LinkDownloadSheet.swift */,
+				FB00000000000000000651 /* ReplaceLinkSheet.swift */,
 				FB00000000000000000009A4 /* MediaExportOptionsView.swift */,
 				FB00000000000000000000AB /* TorrentSelectionView.swift */,
 				FB00000000000000000000AC /* TorrentSettingsSection.swift */,
@@ -987,6 +990,7 @@
 				BC00000000000000000000AB /* TorrentSelectionView.swift in Sources */,
 				BC00000000000000000000AC /* TorrentSettingsSection.swift in Sources */,
 				BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */,
+				BC00000000000000000651 /* ReplaceLinkSheet.swift in Sources */,
 				BC00000000000000000009A4 /* MediaExportOptionsView.swift in Sources */,
 				BC00000000000000000000B0 /* P2PShareModels.swift in Sources */,
 				BC00000000000000000E3001 /* PreviewModels.swift in Sources */,

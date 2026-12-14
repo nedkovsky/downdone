@@ -92,6 +92,7 @@ export interface DownloadJobDto {
   canPause: boolean;
   canResume: boolean;
   canCancel: boolean;
+  canReplaceLink?: boolean;
   providerLabel: string | null;
   torrentPeers: number | null;
   torrentSeeders: number | null;
@@ -762,4 +763,34 @@ export interface ArchiveCacheStatsDto {
   totalBytes: number;
   itemCount: number;
   maxBytes: number;
+}
+
+export interface ReplaceLinkVerificationDto {
+  sessionId: string | null;
+  jobId: string;
+  outcomeKind:
+    | 'verifiedDirectResume'
+    | 'requiresPrefixVerification'
+    | 'mismatch'
+    | 'rangeUnsupported'
+    | 'incompatiblePartialState'
+    | 'browserRequired'
+    | 'policyBlocked'
+    | 'networkUnavailable';
+  message: string;
+  resumeOffset: number | null;
+  verificationWireBytes: number | null;
+  prefixLength: number | null;
+  pageUrl: string | null;
+  candidateUrl: string;
+  isAmbiguousFilename: boolean;
+  suggestedFilename: string | null;
+}
+
+export interface ReplaceLinkCommitDto {
+  jobId: string;
+  resumeOffset: number;
+  verificationWireBytes: number;
+  usedSeparateRestartStaging: boolean;
+  stagingFilePath: string | null;
 }
