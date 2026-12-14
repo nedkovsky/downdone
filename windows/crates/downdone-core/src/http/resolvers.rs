@@ -2129,6 +2129,124 @@ impl HttpResolverClient {
     }
 }
 
+pub fn sanitize_browser_source_path(
+    source_page: Option<&str>,
+    download_url: &str,
+    allow_private: bool,
+) -> String {
+    if let Some(page) = source_page.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(safe) = crate::models::download_job::history_website_url(
+            page,
+            Some(crate::models::download_job::DownloadEngineKind::CloudPublic),
+        )
+        .or_else(|| crate::models::download_job::history_website_url(page, None))
+        {
+            return safe.to_string();
+        }
+        if let Ok(mut parsed) = validate_url_with_policy(page, allow_private) {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            return parsed.to_string();
+        }
+    }
+    if let Some(safe_dl) = crate::models::download_job::history_website_url(
+        download_url,
+        Some(crate::models::download_job::DownloadEngineKind::CloudPublic),
+    )
+    .or_else(|| crate::models::download_job::history_website_url(download_url, None))
+    {
+        return safe_dl.to_string();
+    }
+    if let Ok(mut parsed) = validate_url_with_policy(download_url, allow_private) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    String::new()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserDownloadDedupDecision {
+    Accept,
+    DuplicateIgnored,
+    BusyWithOtherDownload,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserDownloadDeduplicator {
+    debounce_window: std::time::Duration,
+    active_key: Option<String>,
+    recent_events: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl Default for BrowserDownloadDeduplicator {
+    fn default() -> Self {
+        Self::new(std::time::Duration::from_secs(2))
+    }
+}
+
+impl BrowserDownloadDeduplicator {
+    pub fn new(debounce_window: std::time::Duration) -> Self {
+        Self {
+            debounce_window,
+            active_key: None,
+            recent_events: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn fingerprint(url: &str, suggested_filename: &str) -> String {
+        let trimmed_url = url.trim();
+        let safe_name = safe_local_name(suggested_filename, "download").to_ascii_lowercase();
+        format!("{trimmed_url}|{safe_name}")
+    }
+
+    pub fn should_accept_at(
+        &mut self,
+        url: &str,
+        suggested_filename: &str,
+        now: std::time::Instant,
+    ) -> BrowserDownloadDedupDecision {
+        let window = self.debounce_window;
+        self.recent_events
+            .retain(|_, seen| now.saturating_duration_since(*seen) < window);
+
+        let key = Self::fingerprint(url, suggested_filename);
+        if let Some(active) = &self.active_key {
+            return if active == &key {
+                BrowserDownloadDedupDecision::DuplicateIgnored
+            } else {
+                BrowserDownloadDedupDecision::BusyWithOtherDownload
+            };
+        }
+        if let Some(seen) = self.recent_events.get(&key) {
+            if now.saturating_duration_since(*seen) < window {
+                return BrowserDownloadDedupDecision::DuplicateIgnored;
+            }
+        }
+        self.recent_events.insert(key.clone(), now);
+        self.active_key = Some(key);
+        BrowserDownloadDedupDecision::Accept
+    }
+
+    pub fn mark_released_at(
+        &mut self,
+        url: &str,
+        suggested_filename: &str,
+        now: std::time::Instant,
+    ) {
+        let key = Self::fingerprint(url, suggested_filename);
+        if self.active_key.as_deref() == Some(&key) {
+            self.active_key = None;
+        }
+        self.recent_events.insert(key, now);
+    }
+
+    pub fn reset(&mut self) {
+        self.active_key = None;
+        self.recent_events.clear();
+    }
+}
+
 /// Resolves a public link using strict SSRF protection and no cookies/credentials.
 pub async fn resolve_link(raw_url: &str) -> Result<ResolvedLink, HttpError> {
     HttpResolverClient::new().resolve_link(raw_url).await

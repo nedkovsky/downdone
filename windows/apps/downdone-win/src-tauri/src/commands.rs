@@ -2978,15 +2978,22 @@ pub async fn open_browser_download(
     std::fs::create_dir_all(&target_dir).map_err(|e| err("path", e))?;
 
     let label = format!("browser-{}", Uuid::new_v4().simple());
+    let overwrite_behavior = get_settings(state.clone()).overwrite_behavior;
     #[cfg(windows)]
     let browser_network = BrowserNetwork::start(&state.temp_dir, &label).await?;
-    let in_flight: Arc<Mutex<HashMap<String, (Uuid, PathBuf)>>> =
+    let in_flight: Arc<Mutex<HashMap<String, (Uuid, PathBuf, String)>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let deduplicator: Arc<Mutex<downdone_core::http::BrowserDownloadDeduplicator>> =
+        Arc::new(Mutex::new(downdone_core::http::BrowserDownloadDeduplicator::default()));
     let state_for_dl = state.inner().clone();
     let app_for_dl = app.clone();
+    #[cfg(windows)]
+    let app_for_new_window = app.clone();
+    #[cfg(windows)]
+    let label_for_new_window = label.clone();
 
     let builder =
-        tauri::webview::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed_url))
+        tauri::webview::WebviewWindowBuilder::new(&app, label.clone(), tauri::WebviewUrl::External(parsed_url))
             .title("DownDone Browser")
             .inner_size(1040.0, 720.0)
             .resizable(true)
@@ -2996,8 +3003,18 @@ pub async fn open_browser_download(
     let builder = builder
         .data_directory(browser_network.profile.clone())
         .additional_browser_args(&browser_network.browser_arguments())
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
-    builder
+        .on_new_window(move |nav_url, _features| {
+            if validate_public_url(nav_url.as_str()).is_ok() {
+                if let Some(win) = app_for_new_window.get_webview_window(&label_for_new_window) {
+                    let _ = win.navigate(nav_url);
+                }
+            }
+            tauri::webview::NewWindowResponse::Deny
+        });
+    let deduplicator_for_dl = deduplicator.clone();
+    let in_flight_for_close = in_flight.clone();
+    let state_for_close = state.inner().clone();
+    let window = builder
         .on_download(move |webview, event| match event {
             tauri::webview::DownloadEvent::Requested {
                 url: dl_url,
@@ -3022,7 +3039,36 @@ pub async fn open_browser_download(
                     })
                     .unwrap_or_else(|| "download".into());
                 let safe_name = safe_local_name(&raw_name, "download");
-                let final_path = unique_target_path(&target_dir, &safe_name);
+
+                let dl_url_str = dl_url.as_str().to_string();
+                let decision = deduplicator_for_dl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .should_accept_at(&dl_url_str, &safe_name, std::time::Instant::now());
+                if decision != downdone_core::http::BrowserDownloadDedupDecision::Accept {
+                    return false;
+                }
+
+                let initial_target = target_dir.join(&safe_name);
+                let final_path = match overwrite_behavior {
+                    OverwriteBehavior::Replace => {
+                        if initial_target.exists() {
+                            let _ = std::fs::remove_file(&initial_target);
+                        }
+                        initial_target
+                    }
+                    OverwriteBehavior::Skip => {
+                        if initial_target.exists() {
+                            deduplicator_for_dl
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .mark_released_at(&dl_url_str, &safe_name, std::time::Instant::now());
+                            return false;
+                        }
+                        initial_target
+                    }
+                    OverwriteBehavior::Ask => unique_target_path(&target_dir, &safe_name),
+                };
                 let final_file_name = final_path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -3031,16 +3077,21 @@ pub async fn open_browser_download(
                 *destination = final_path.clone();
 
                 let job_id = Uuid::new_v4();
-                let dl_url_str = dl_url.as_str().to_string();
                 let source_page = webview
                     .url()
                     .ok()
                     .filter(|page| page != &dl_url)
                     .and_then(|page| history_website_url(page.as_str(), None));
+                let source_page_str = source_page.as_ref().map(|u| u.to_string());
+                let safe_source_path = downdone_core::http::sanitize_browser_source_path(
+                    source_page_str.as_deref(),
+                    &dl_url_str,
+                    false,
+                );
                 let final_path_str = final_path.to_string_lossy().into_owned();
                 state_for_dl.download_manager.update_external_job(job_id, |j| {
                     j.persisted.name = final_file_name.clone();
-                    j.persisted.source_path = dl_url_str.clone();
+                    j.persisted.source_path = safe_source_path;
                     j.persisted.local_path = final_path_str;
                     j.persisted.is_directory = false;
                     j.persisted.resource_type = LinkResourceType::File;
@@ -3057,18 +3108,29 @@ pub async fn open_browser_download(
                     j.persisted
                         .metadata
                         .insert("browserDownload".into(), "true".into());
-                    if let Some(page) = source_page {
-                        j.persisted
-                            .metadata
-                            .insert("sourcePage".into(), page.to_string());
+                    if let Some(page) = source_page_str {
+                        j.persisted.metadata.insert("sourcePage".into(), page);
                     }
                     j.stage = Some("downloading".into());
                 });
+                if let Err(bind_err) = state_for_dl.download_manager.bind_external_job_destination(job_id) {
+                    deduplicator_for_dl
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_released_at(&dl_url_str, &safe_name, std::time::Instant::now());
+                    state_for_dl.download_manager.update_external_job(job_id, |j| {
+                        j.persisted.status = DownloadStatus::Failed;
+                        j.persisted.completed_at = Some(state_for_dl.clock.now());
+                        j.persisted.error_message = Some(bind_err);
+                        j.stage = None;
+                    });
+                    return false;
+                }
 
                 in_flight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(dl_url_str.clone(), (job_id, final_path));
+                    .insert(dl_url_str.clone(), (job_id, final_path, safe_name));
 
                 let _ = app_for_dl.emit(
                     "browser:download-started",
@@ -3090,7 +3152,11 @@ pub async fn open_browser_download(
                     let entry = map.remove(dl_url.as_str());
                     (entry, !map.is_empty())
                 };
-                if let Some((job_id, fallback_path)) = entry {
+                if let Some((job_id, fallback_path, raw_safe_name)) = entry {
+                    deduplicator_for_dl
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_released_at(dl_url.as_str(), &raw_safe_name, std::time::Instant::now());
                     let actual_path = path.unwrap_or(fallback_path);
                     let actual_path_str = actual_path.to_string_lossy().into_owned();
                     let final_name = actual_path
@@ -3149,6 +3215,36 @@ pub async fn open_browser_download(
         })
         .build()
         .map_err(|e| err("browser", e))?;
+    let win_handle = window.clone();
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            let active = !in_flight_for_close
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if active {
+                api.prevent_close();
+                let _ = win_handle.hide();
+            }
+        }
+        tauri::WindowEvent::Destroyed => {
+            let abandoned: Vec<(Uuid, PathBuf, String)> = {
+                let mut map = in_flight_for_close.lock().unwrap_or_else(|e| e.into_inner());
+                map.drain().map(|(_, v)| v).collect()
+            };
+            for (job_id, _, _) in abandoned {
+                state_for_close.download_manager.update_external_job(job_id, |j| {
+                    j.persisted.status = DownloadStatus::Cancelled;
+                    j.persisted.completed_at = Some(state_for_close.clock.now());
+                    j.persisted.error_message = Some("Browser window was closed.".to_string());
+                    j.speed = None;
+                    j.eta = None;
+                    j.stage = None;
+                });
+            }
+        }
+        _ => {}
+    });
     Ok(())
 }
 

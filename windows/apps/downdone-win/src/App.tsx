@@ -323,6 +323,31 @@ export default function App() {
     };
   }, [notify]);
 
+  // Built-in browser download started -> transition user cleanly to active queue
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void api
+      .onBrowserDownloadStarted((event) => {
+        const t = createTranslator(languageRef.current);
+        setToast(`${t('browserDownloadStarted')}: ${event.fileName}`);
+        setHistory((h) => {
+          const last = h[h.length - 1];
+          if (last && last.name === 'activeDownloads') return h;
+          return [...h, { name: 'activeDownloads' }];
+        });
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   // Downloads events + initial refresh
   useEffect(() => {
     void refresh();

@@ -20,6 +20,7 @@ pub use resolvers::{
     extract_html_title, google_drive_download_url, is_html_content_type, is_html_expected_file,
     is_onedrive_folder_url, is_onedrive_public_url, is_yandex_public_url, looks_like_html_payload,
     normalize_yandex_public_url, parse_dropbox_url, parse_google_drive_url, resolve_link,
+    sanitize_browser_source_path, BrowserDownloadDedupDecision, BrowserDownloadDeduplicator,
     CloudBrowserRequiredReason, CloudLinkDisposition, DropboxUrlKind, GoogleDocKind,
     GoogleDriveHtmlClassification, GoogleDriveUrlKind, HttpResolverClient, PublicFolderItem,
     ResolvedLink, ResolvedLinkKind, YandexPublicApiClient, DEFAULT_BROWSER_GUIDANCE,

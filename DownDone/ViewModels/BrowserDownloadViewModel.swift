@@ -5,16 +5,23 @@ import Foundation
 @MainActor
 final class BrowserDownloadViewModel: ObservableObject {
     @Published var localError: String?
+    private var isConfirming = false
 
     func confirm(
         manager: BrowserSessionManager,
         downloads: DownloadManager,
+        preferredDirectory: URL? = nil,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
+        guard !isConfirming else {
+            completion(false)
+            return
+        }
         guard let proposal = manager.proposal else {
             completion(false)
             return
         }
+        isConfirming = true
         localError = nil
 
         let panel = NSOpenPanel()
@@ -27,12 +34,19 @@ final class BrowserDownloadViewModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.treatsFilePackagesAsDirectories = false
 
-        if let downloadsDirectory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+        if let preferredDirectory {
+            panel.directoryURL = preferredDirectory
+        } else if let downloadsDirectory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
             panel.directoryURL = downloadsDirectory
         }
 
         let handler: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak manager] response in
-            guard let self, let manager else {
+            guard let self else {
+                completion(false)
+                return
+            }
+            defer { self.isConfirming = false }
+            guard let manager else {
                 completion(false)
                 return
             }
@@ -77,6 +91,50 @@ final class BrowserDownloadViewModel: ObservableObject {
         } else {
             panel.begin(completionHandler: handler)
         }
+    }
+
+    func confirmToDirectory(
+        _ destinationDirectory: URL,
+        manager: BrowserSessionManager,
+        downloads: DownloadManager,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard !isConfirming else {
+            completion(false)
+            return
+        }
+        guard let proposal = manager.proposal else {
+            completion(false)
+            return
+        }
+        isConfirming = true
+        defer { isConfirming = false }
+        localError = nil
+
+        let destination = destinationDirectory.appendingPathComponent(proposal.name, isDirectory: false)
+        var allowOverwrite = false
+
+        if FileManager.default.fileExists(atPath: destination.path) {
+            switch resolveConflict(name: proposal.name, destination: destination) {
+            case .cancel, .skip:
+                completion(false)
+                return
+            case .replace:
+                allowOverwrite = true
+            }
+        }
+
+        guard let request = manager.confirmPending(
+            destination: destination,
+            allowOverwrite: allowOverwrite
+        ) else {
+            localError = L10n.t("Failed to prepare download. Open the page and try again.")
+            completion(false)
+            return
+        }
+
+        downloads.enqueue([request])
+        completion(true)
     }
 
     func cancel(manager: BrowserSessionManager) {

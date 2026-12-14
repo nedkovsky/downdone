@@ -2,6 +2,7 @@ import Foundation
 
 @main
 struct VerifyStage6CloudLinks {
+    @MainActor
     static func main() {
         var failures = 0
 
@@ -465,6 +466,8 @@ struct VerifyStage6CloudLinks {
                 "isHTMLExpectedFile: \(fileName)"
             )
         }
+
+        VerifyStage6BrowserFixtures.run(check: check)
 
         print(failures == 0 ? "OK: verify-stage6-cloud-links" : "FAIL: verify-stage6-cloud-links (\(failures) failed)")
         exit(failures == 0 ? 0 : 1)

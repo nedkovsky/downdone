@@ -5,10 +5,12 @@ import WebKit
 struct BrowserDownloadView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @ObservedObject var manager: BrowserSessionManager
+    var preferredDestinationDirectory: URL? = nil
     let onDismiss: () -> Void
     var onDownloadStarted: (() -> Void)? = nil
 
     @StateObject private var viewModel = BrowserDownloadViewModel()
+    @State private var showingCloseConfirmation = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,6 +35,16 @@ struct BrowserDownloadView: View {
         .frame(minWidth: 900, minHeight: 620)
         .onDisappear {
             manager.browserViewDidDisappear()
+        }
+        .alert(L10n.t("Download detected"), isPresented: $showingCloseConfirmation) {
+            Button(L10n.t("Keep Open"), role: .cancel) {}
+            Button(L10n.t("Cancel"), role: .destructive) {
+                manager.cancelPendingDownload()
+                manager.closeBrowser()
+                onDismiss()
+            }
+        } message: {
+            Text(L10n.t("Close the built-in browser and cancel the detected download?"))
         }
     }
 
@@ -81,8 +93,12 @@ struct BrowserDownloadView: View {
                 .foregroundStyle(.tertiary)
 
             Button(L10n.t("Close")) {
-                manager.closeBrowser()
-                onDismiss()
+                if manager.proposal != nil {
+                    showingCloseConfirmation = true
+                } else {
+                    manager.closeBrowser()
+                    onDismiss()
+                }
             }
             .keyboardShortcut(.cancelAction)
             .help(L10n.t("Close browser and destroy session"))
@@ -181,18 +197,53 @@ struct BrowserDownloadView: View {
                 Button(L10n.t("Cancel")) {
                     viewModel.cancel(manager: manager)
                 }
-                Button {
-                    viewModel.confirm(manager: manager, downloads: downloads) { started in
-                        if started {
-                            onDismiss()
-                            onDownloadStarted?()
+                if let preferredDestinationDirectory {
+                    Button(L10n.t("Choose Folder…")) {
+                        viewModel.confirm(
+                            manager: manager,
+                            downloads: downloads,
+                            preferredDirectory: preferredDestinationDirectory
+                        ) { started in
+                            if started {
+                                onDismiss()
+                                onDownloadStarted?()
+                            }
                         }
                     }
-                } label: {
-                    Label(L10n.t("Download"), systemImage: "arrow.down.circle")
+                    Button {
+                        viewModel.confirmToDirectory(
+                            preferredDestinationDirectory,
+                            manager: manager,
+                            downloads: downloads
+                        ) { started in
+                            if started {
+                                onDismiss()
+                                onDownloadStarted?()
+                            }
+                        }
+                    } label: {
+                        Label(L10n.t("Download"), systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                } else {
+                    Button {
+                        viewModel.confirm(
+                            manager: manager,
+                            downloads: downloads,
+                            preferredDirectory: nil
+                        ) { started in
+                            if started {
+                                onDismiss()
+                                onDownloadStarted?()
+                            }
+                        }
+                    } label: {
+                        Label(L10n.t("Download"), systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(18)

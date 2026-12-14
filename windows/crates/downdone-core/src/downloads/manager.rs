@@ -850,6 +850,29 @@ impl DownloadManager {
         };
         self.update(&mut s, force);
     }
+
+    pub fn bind_external_job_destination(&self, job_id: Uuid) -> Result<(), String> {
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(idx) = s.jobs.iter().position(|j| j.persisted.id == job_id) else {
+            return Ok(());
+        };
+        let (source_path, engine_id, mut local_path, mut metadata) = {
+            let p = &s.jobs[idx].persisted;
+            (
+                p.source_path.clone(),
+                p.engine_id,
+                p.local_path.clone(),
+                p.metadata.clone(),
+            )
+        };
+        self.bind_destination(&source_path, engine_id, &mut local_path, &mut metadata)?;
+        if let Some(j) = s.jobs.iter_mut().find(|j| j.persisted.id == job_id) {
+            j.persisted.local_path = local_path;
+            j.persisted.metadata = metadata;
+        }
+        self.update(&mut s, false);
+        Ok(())
+    }
     pub fn stop_seeding(&self, job_id: Uuid) {
         let action = {
             let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());

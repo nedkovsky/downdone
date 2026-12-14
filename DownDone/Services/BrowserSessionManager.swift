@@ -108,6 +108,7 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
     private var session: Session?
     private var pendingDownload: PendingWebKitDownload?
     private var classificationTask: Task<Void, Never>?
+    private var eventDeduplicator = BrowserDownloadEventDeduplicator()
 
     override init() {
         super.init()
@@ -217,6 +218,7 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
         classificationTask = nil
         guard let pending = pendingDownload else { return }
 
+        eventDeduplicator.markReleased(url: pending.directURL, suggestedFilename: pending.suggestedName)
         pending.download.cancel { _ in
             try? FileManager.default.removeItem(at: pending.stagingDirectory)
         }
@@ -233,14 +235,17 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
 
     func confirmPending(destination: URL, allowOverwrite: Bool) -> DownloadRequest? {
         guard let pending = pendingDownload,
+              !pending.confirmed,
               let proposal,
               pending.id == proposal.id else {
             return nil
         }
 
-        let source = pending.sourcePage?.absoluteString
-            ?? pending.directURL?.absoluteString
-            ?? addressText
+        let source = Self.sanitizeHistorySourcePage(
+            pending.sourcePage,
+            directURL: pending.directURL,
+            fallbackAddress: addressText
+        ) ?? (pending.directURL.flatMap { Self.isStaticPublicDirectURL($0) ? $0.absoluteString : nil } ?? addressText)
         let safeName = PublicURLPolicy.safeLocalName(pending.suggestedName)
 
         if pending.recommendedEngine == .aria2 {
@@ -304,14 +309,36 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
             "browserDownload": "true",
             "domain": pending.domain
         ]
-        if let page = pending.sourcePage, page != pending.directURL,
-           let safePage = DownloadHistorySource.websiteURL(page.absoluteString) {
-            metadata["sourcePage"] = safePage.absoluteString
+        if let safeSource = Self.sanitizeHistorySourcePage(
+            pending.sourcePage,
+            directURL: pending.directURL,
+            fallbackAddress: addressText
+        ) {
+            metadata["sourcePage"] = safeSource
         }
         if let contentType = pending.contentType {
             metadata["contentType"] = contentType
         }
         return metadata
+    }
+
+    static func sanitizeHistorySourcePage(
+        _ sourcePage: URL?,
+        directURL: URL?,
+        fallbackAddress: String
+    ) -> String? {
+        let candidates: [URL?] = [sourcePage, URL(string: fallbackAddress)]
+        for candidate in candidates {
+            guard let page = candidate else { continue }
+            if let directURL, page == directURL && !Self.isStaticPublicDirectURL(directURL) {
+                continue
+            }
+            if let safe = DownloadHistorySource.websiteURL(page.absoluteString, engine: .cloudPublic)
+                ?? DownloadHistorySource.websiteURL(page.absoluteString, engine: nil) {
+                return safe.absoluteString
+            }
+        }
+        return nil
     }
 
     private func cancelPendingForAria2Handoff() {
@@ -499,6 +526,7 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
         classificationTask = nil
         pendingDownload = nil
         proposal = nil
+        eventDeduplicator.reset()
         if session != nil {
             await cleanupSession()
         }
@@ -523,6 +551,7 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
         session.pending = nil
         pendingDownload = nil
         proposal = nil
+        eventDeduplicator.reset()
 
         let webView = session.webView
         webView.stopLoading()
@@ -716,12 +745,13 @@ extension BrowserSessionManager: WKNavigationDelegate {
             decisionHandler(.cancel)
             return
         }
-        if navigationAction.targetFrame == nil, webView.url != nil {
-            errorMessage = BrowserNavigationError.popupBlocked.localizedDescription
+        guard let url = navigationAction.request.url else {
             decisionHandler(.cancel)
             return
         }
-        guard let url = navigationAction.request.url else {
+        let isPopupTarget = navigationAction.targetFrame == nil && webView.url != nil
+        if isPopupTarget && navigationAction.navigationType != .linkActivated {
+            errorMessage = BrowserNavigationError.popupBlocked.localizedDescription
             decisionHandler(.cancel)
             return
         }
@@ -739,6 +769,10 @@ extension BrowserSessionManager: WKNavigationDelegate {
             }
             if navigationAction.shouldPerformDownload {
                 decisionHandler(.download)
+            } else if isPopupTarget {
+                // Keep user-initiated new windows inside the isolated session.
+                webView.load(navigationAction.request)
+                decisionHandler(.cancel)
             } else {
                 decisionHandler(.allow)
             }
@@ -791,7 +825,19 @@ extension BrowserSessionManager: WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        errorMessage = BrowserNavigationError.popupBlocked.localizedDescription
+        guard let session,
+              let url = navigationAction.request.url else {
+            errorMessage = BrowserNavigationError.popupBlocked.localizedDescription
+            return nil
+        }
+        Task { @MainActor in
+            do {
+                try await validateNavigationURL(url, allowInsecureHTTP: session.allowInsecureHTTP)
+                webView.load(navigationAction.request)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
         return nil
     }
 
@@ -835,6 +881,35 @@ extension BrowserSessionManager: WKDownloadDelegate {
         suggestedFilename: String,
         completionHandler: @escaping @MainActor @Sendable (URL?) -> Void
     ) {
+        let httpResponse = response as? HTTPURLResponse
+        let disposition = ContentDisposition.parse(httpResponse?.value(forHTTPHeaderField: "Content-Disposition"))
+        let isAttachment = disposition?.isAttachment == true
+        let safeName = PublicURLPolicy.safeLocalName(suggestedFilename.isEmpty ? "download" : suggestedFilename)
+
+        if CloudLinkErrorClassifier.isHTMLContentType(response.mimeType),
+           !isAttachment,
+           !CloudLinkErrorClassifier.isHTMLExpectedFile(fileName: safeName) {
+            errorMessage = L10n.t("The site returned a web page instead of a file. Sign in or click the direct download button.")
+            completionHandler(nil)
+            download.cancel { _ in }
+            return
+        }
+
+        let directURL = download.originalRequest?.url ?? response.url
+        switch eventDeduplicator.shouldAccept(url: directURL, suggestedFilename: safeName) {
+        case .accept:
+            break
+        case .duplicateIgnored:
+            completionHandler(nil)
+            download.cancel { _ in }
+            return
+        case .busyWithOtherDownload:
+            errorMessage = L10n.t("Only one browser download is supported at a time.")
+            completionHandler(nil)
+            download.cancel { _ in }
+            return
+        }
+
         guard pendingDownload == nil else {
             errorMessage = L10n.t("Only one browser download is supported at a time.")
             completionHandler(nil)
@@ -842,9 +917,7 @@ extension BrowserSessionManager: WKDownloadDelegate {
             return
         }
 
-        let directURL = download.originalRequest?.url ?? response.url
         let domain = directURL?.host ?? response.url?.host ?? ""
-        let safeName = PublicURLPolicy.safeLocalName(suggestedFilename.isEmpty ? "download" : suggestedFilename)
         let expectedSize = response.expectedContentLength > 0 ? response.expectedContentLength : nil
 
         let staging: (fileURL: URL, directoryURL: URL)

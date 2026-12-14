@@ -33,6 +33,68 @@ protocol BrowserDownloadResolving: Sendable {
     ) async throws -> DownloadRequest
 }
 
+/// Deduplicates rapid/duplicate browser download triggers and prevents concurrent
+/// confirmations from spawning multiple queue jobs for one user click.
+struct BrowserDownloadEventDeduplicator: Sendable {
+    enum Decision: Equatable, Sendable {
+        case accept
+        case duplicateIgnored
+        case busyWithOtherDownload
+    }
+
+    private let debounceWindow: TimeInterval
+    private var activeKey: String?
+    private var recentEvents: [String: Date] = [:]
+
+    init(debounceWindow: TimeInterval = 2.0) {
+        self.debounceWindow = max(0, debounceWindow)
+    }
+
+    mutating func shouldAccept(
+        url: URL?,
+        suggestedFilename: String?,
+        now: Date = Date()
+    ) -> Decision {
+        pruneExpired(now: now)
+        let key = Self.fingerprint(url: url, suggestedFilename: suggestedFilename)
+
+        if let activeKey {
+            return activeKey == key ? .duplicateIgnored : .busyWithOtherDownload
+        }
+        if let lastSeen = recentEvents[key], now.timeIntervalSince(lastSeen) < debounceWindow {
+            return .duplicateIgnored
+        }
+
+        recentEvents[key] = now
+        activeKey = key
+        return .accept
+    }
+
+    mutating func markReleased(url: URL?, suggestedFilename: String?, now: Date = Date()) {
+        let key = Self.fingerprint(url: url, suggestedFilename: suggestedFilename)
+        if activeKey == key {
+            activeKey = nil
+        }
+        recentEvents[key] = now
+    }
+
+    mutating func reset() {
+        activeKey = nil
+        recentEvents.removeAll()
+    }
+
+    private mutating func pruneExpired(now: Date) {
+        let window = debounceWindow
+        recentEvents = recentEvents.filter { now.timeIntervalSince($0.value) < window }
+    }
+
+    static func fingerprint(url: URL?, suggestedFilename: String?) -> String {
+        let rawURL = url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let safeName = PublicURLPolicy.safeLocalName(suggestedFilename ?? "download").lowercased()
+        return "\(rawURL)|\(safeName)"
+    }
+}
+
 /// Заготовка для этапа 6. Компонент уже умеет превратить обнаруженную
 /// HTTP-ссылку в обычный DownloadRequest, но не запускает WKWebView и
 /// не передаёт cookies в aria2.

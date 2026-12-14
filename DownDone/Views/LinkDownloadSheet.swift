@@ -94,6 +94,7 @@ struct LinkDownloadSheet: View {
         .sheet(isPresented: $showingBrowser) {
             BrowserDownloadView(
                 manager: appModel.browserManager,
+                preferredDestinationDirectory: viewModel.destinationDirectory,
                 onDismiss: {
                     showingBrowser = false
                 },
@@ -101,6 +102,7 @@ struct LinkDownloadSheet: View {
                     showingBrowser = false
                     viewModel.reset(clearText: false)
                     appModel.showingLinkSheet = false
+                    appModel.navigate(to: .activeDownloads)
                     dismiss()
                 }
             )

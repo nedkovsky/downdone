@@ -257,7 +257,9 @@ run_tool verify-stage5-archive \
 # 25б. Этап 6: Облачные ссылки, классификатор ошибок и восстановление загрузок
 run_tool verify-stage6-cloud-links \
     Tools/VerifyStage6CloudLinks.swift \
-    "${ALL_CORE[@]}"
+    Tools/VerifyStage6BrowserFixtures.swift \
+    "${ALL_CORE[@]}" \
+    "${BROWSER_CORE[@]}"
 
 # 26. Локализация: Localizable.xcstrings, мгновенное переключение en/ru, плюрализация
 run_tool verify-l10n \
