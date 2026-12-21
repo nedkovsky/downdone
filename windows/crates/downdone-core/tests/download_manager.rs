@@ -1703,3 +1703,19 @@ async fn target_disk_binding_survives_disconnect_drive_reuse_restart_and_cancel(
     assert_eq!(std::fs::read(disks.stable.join("photo.jpg")).unwrap(), b"complete");
     assert_eq!(std::fs::read_dir(&disks.letter).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn browser_output_cannot_publish_after_cancellation_or_removal() {
+    let f = Fixture::new(1);
+    let id = Uuid::new_v4();
+    f.manager.update_external_job(id, |j| {
+        j.persisted.engine_id = Kind::Webkit;
+        j.persisted.status = Status::Downloading;
+    });
+    f.manager.cancel(id).await;
+    assert!(f.manager.finish_browser_job(id, || panic!("cancelled publication")).is_err());
+    assert_eq!(status(&f.manager, id), Status::Cancelled);
+    f.manager.remove_job(id);
+    assert!(f.manager.finish_browser_job(id, || panic!("removed publication")).is_err());
+    assert!(!f.manager.jobs().iter().any(|j| j.persisted.id == id));
+}

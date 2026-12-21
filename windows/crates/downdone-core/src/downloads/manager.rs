@@ -872,6 +872,37 @@ impl DownloadManager {
         self.update(&mut s, force);
     }
 
+    /// Serialize final publication with cancellation. A late WebView event must
+    /// never recreate a removed job or publish an already cancelled download.
+    pub fn finish_browser_job(
+        &self,
+        id: Uuid,
+        publish: impl FnOnce() -> std::io::Result<u64>,
+    ) -> Result<(), String> {
+        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let job = s.jobs.iter_mut().find(|j| j.persisted.id == id &&
+            j.persisted.status == Status::Downloading &&
+            j.persisted.engine_id == Kind::Webkit)
+            .ok_or_else(|| "Browser download is no longer active.".to_string())?;
+        let result = publish().map_err(|e| e.to_string());
+        match &result {
+            Ok(bytes) => {
+                job.persisted.status = Status::Completed;
+                job.persisted.bytes_downloaded = *bytes as i64;
+                job.persisted.total_bytes = Some(*bytes as i64);
+                job.persisted.error_message = None;
+            }
+            Err(error) => {
+                job.persisted.status = Status::Failed;
+                job.persisted.error_message = Some(error.clone());
+            }
+        }
+        job.persisted.completed_at = Some(self.inner.clock.now());
+        clear_live(job);
+        self.update(&mut s, true);
+        result.map(|_| ())
+    }
+
     pub fn bind_external_job_destination(&self, job_id: Uuid) -> Result<(), String> {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(idx) = s.jobs.iter().position(|j| j.persisted.id == job_id) else {

@@ -1,5 +1,6 @@
 pub mod aria2_engine;
 pub mod aria2_rpc;
+pub mod browser_output;
 pub mod cloud_public_engine;
 pub mod link_replacement;
 pub mod policy;

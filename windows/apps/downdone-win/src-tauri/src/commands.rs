@@ -5,6 +5,7 @@ use crate::{
         default_hostname, AccountUiStatus, ActiveP2pReceive, AppState, PendingOAuthSession,
     },
 };
+use downdone_core::http::browser_output::BrowserOutput;
 use downdone_core::{
     cloud::{
         account_manager::{validate_yandex_token, Account},
@@ -2991,13 +2992,20 @@ pub async fn open_browser_download(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| state.effective_download_dir());
+    // Pin an external disk before the browser opens, even when the caller
+    // supplied a drive letter rather than a path returned by the picker.
+    use downdone_core::downloads::volume::{DestinationVolumes, SystemVolumes};
+    let target_dir = SystemVolumes.bind(&target_dir)
+        .map_err(|e| err("path", e))?
+        .map(|bound| bound.path)
+        .unwrap_or(target_dir);
     std::fs::create_dir_all(&target_dir).map_err(|e| err("path", e))?;
 
     let label = format!("browser-{}", Uuid::new_v4().simple());
     let overwrite_behavior = get_settings(state.clone()).overwrite_behavior;
     #[cfg(windows)]
     let browser_network = BrowserNetwork::start(&state.temp_dir, &label).await?;
-    let in_flight: Arc<Mutex<HashMap<String, (Uuid, PathBuf, String)>>> =
+    let in_flight: Arc<Mutex<HashMap<String, (Uuid, BrowserOutput, String)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let deduplicator: Arc<Mutex<downdone_core::http::BrowserDownloadDeduplicator>> =
         Arc::new(Mutex::new(downdone_core::http::BrowserDownloadDeduplicator::default()));
@@ -3067,12 +3075,7 @@ pub async fn open_browser_download(
 
                 let initial_target = target_dir.join(&safe_name);
                 let final_path = match overwrite_behavior {
-                    OverwriteBehavior::Replace => {
-                        if initial_target.exists() {
-                            let _ = std::fs::remove_file(&initial_target);
-                        }
-                        initial_target
-                    }
+                    OverwriteBehavior::Replace => initial_target,
                     OverwriteBehavior::Skip => {
                         if initial_target.exists() {
                             deduplicator_for_dl
@@ -3090,7 +3093,6 @@ pub async fn open_browser_download(
                     .and_then(|n| n.to_str())
                     .unwrap_or(&safe_name)
                     .to_string();
-                *destination = final_path.clone();
 
                 let job_id = Uuid::new_v4();
                 let source_page = webview
@@ -3129,24 +3131,31 @@ pub async fn open_browser_download(
                     }
                     j.stage = Some("downloading".into());
                 });
-                if let Err(bind_err) = state_for_dl.download_manager.bind_external_job_destination(job_id) {
-                    deduplicator_for_dl
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .mark_released_at(&dl_url_str, &safe_name, std::time::Instant::now());
-                    state_for_dl.download_manager.update_external_job(job_id, |j| {
-                        j.persisted.status = DownloadStatus::Failed;
-                        j.persisted.completed_at = Some(state_for_dl.clock.now());
-                        j.persisted.error_message = Some(bind_err);
-                        j.stage = None;
-                    });
-                    return false;
-                }
+                let prepared = state_for_dl.download_manager.bind_external_job_destination(job_id)
+                    .and_then(|_| BrowserOutput::new(final_path, matches!(overwrite_behavior, OverwriteBehavior::Replace))
+                        .map_err(|e| e.to_string()));
+                let output = match prepared {
+                    Ok(output) => output,
+                    Err(bind_err) => {
+                        deduplicator_for_dl
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_released_at(&dl_url_str, &safe_name, std::time::Instant::now());
+                        state_for_dl.download_manager.update_external_job(job_id, |j| {
+                            j.persisted.status = DownloadStatus::Failed;
+                            j.persisted.completed_at = Some(state_for_dl.clock.now());
+                            j.persisted.error_message = Some(bind_err);
+                            j.stage = None;
+                        });
+                        return false;
+                    }
+                };
+                *destination = output.staging_path().to_path_buf();
 
                 in_flight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(dl_url_str.clone(), (job_id, final_path, safe_name));
+                    .insert(dl_url_str.clone(), (job_id, output, safe_name));
 
                 let _ = app_for_dl.emit(
                     "browser:download-started",
@@ -3168,49 +3177,23 @@ pub async fn open_browser_download(
                     let entry = map.remove(dl_url.as_str());
                     (entry, !map.is_empty())
                 };
-                if let Some((job_id, fallback_path, raw_safe_name)) = entry {
+                if let Some((job_id, output, raw_safe_name)) = entry {
                     deduplicator_for_dl
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .mark_released_at(dl_url.as_str(), &raw_safe_name, std::time::Instant::now());
-                    let actual_path = path.unwrap_or(fallback_path);
+                    let actual_path = output.target();
                     let actual_path_str = actual_path.to_string_lossy().into_owned();
                     let final_name = actual_path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("download")
                         .to_string();
-                    let error_msg = if success {
-                        None
-                    } else {
-                        Some("Browser download failed or was cancelled.".to_string())
-                    };
-                    let file_size = if success {
-                        std::fs::metadata(&actual_path)
-                            .ok()
-                            .and_then(|m| i64::try_from(m.len()).ok())
-                    } else {
-                        None
-                    };
-                    state_for_dl.download_manager.update_external_job(job_id, |j| {
-                        j.persisted.name = final_name.clone();
-                        j.persisted.local_path = actual_path_str.clone();
-                        if success {
-                            if let Some(bytes) = file_size {
-                                j.persisted.bytes_downloaded = bytes;
-                                j.persisted.total_bytes = Some(bytes);
-                            }
-                            j.persisted.status = DownloadStatus::Completed;
-                            j.persisted.error_message = None;
-                        } else {
-                            j.persisted.status = DownloadStatus::Failed;
-                            j.persisted.error_message = error_msg.clone();
-                        }
-                        j.persisted.completed_at = Some(state_for_dl.clock.now());
-                        j.speed = None;
-                        j.eta = None;
-                        j.stage = None;
+                    let result = state_for_dl.download_manager.finish_browser_job(job_id, || {
+                        output.finish(success, path.as_deref())
                     });
+                    let success = result.is_ok();
+                    let error_msg = result.err();
                     let _ = app_for_dl.emit(
                         "browser:download-finished",
                         BrowserDownloadFinishedDto {
@@ -3244,7 +3227,7 @@ pub async fn open_browser_download(
             }
         }
         tauri::WindowEvent::Destroyed => {
-            let abandoned: Vec<(Uuid, PathBuf, String)> = {
+            let abandoned: Vec<(Uuid, BrowserOutput, String)> = {
                 let mut map = in_flight_for_close.lock().unwrap_or_else(|e| e.into_inner());
                 map.drain().map(|(_, v)| v).collect()
             };
