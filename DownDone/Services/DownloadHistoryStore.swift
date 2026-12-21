@@ -64,6 +64,25 @@ struct PersistedDownloadJob: Codable, Sendable {
         case archiveExtractedFiles, archiveTotalFiles, archiveUncompressedWritten, archiveUncompressedTotal, archiveEntryPaths
     }
 
+    /// Protect the persistence boundary as well as the browser handoff. Old
+    /// records may carry the entire address bar in either field.
+    private static func safeSources(
+        id: UUID, engine: DownloadEngineKind, source: String, metadata: [String: String]
+    ) -> (String, [String: String]) {
+        guard engine == .webkit || metadata["browserDownload"] == "true" else {
+            return (source, metadata)
+        }
+        var safe = metadata
+        safe["sourcePage"] = metadata["sourcePage"].flatMap(DownloadHistorySource.browserPageURL)?.absoluteString
+        if metadata["browserStaticDirectURL"] == "true" {
+            // Never turn a filtered landing page into a retryable direct URL.
+            if DownloadHistorySource.websiteURL(source) != nil { return (source, safe) }
+            safe.removeValue(forKey: "browserStaticDirectURL")
+        }
+        let safePath = DownloadHistorySource.browserPageURL(source)?.absoluteString
+        return (safePath ?? "browser-session:\(id.uuidString)", safe)
+    }
+
     init(job: DownloadJob) {
         self.id = job.id
         self.accountID = job.accountID
@@ -74,14 +93,15 @@ struct PersistedDownloadJob: Codable, Sendable {
         self.resourceType = job.resourceType
         self.direction = job.direction
         self.destinationRemotePath = job.destinationRemotePath
-        self.sourcePath = job.sourcePath
+        (sourcePath, metadata) = Self.safeSources(
+            id: job.id, engine: job.engineID, source: job.sourcePath, metadata: job.metadata
+        )
         self.name = job.name
         self.isDirectory = job.isDirectory
         self.localPath = job.destinationURL.path
         self.externalDestination = job.externalDestination
         self.expectedSize = job.expectedSize
         self.allowOverwrite = job.allowOverwrite
-        self.metadata = job.metadata
         self.status = job.status
         self.addedAt = job.addedAt
         self.startedAt = job.startedAt
@@ -118,13 +138,16 @@ struct PersistedDownloadJob: Codable, Sendable {
             ?? (isDirectory ? .folder : .file)
         direction = try container.decodeIfPresent(JobDirection.self, forKey: .direction) ?? .download
         destinationRemotePath = try container.decodeIfPresent(String.self, forKey: .destinationRemotePath) ?? ""
-        sourcePath = try container.decodeIfPresent(String.self, forKey: .sourcePath) ?? ""
+        (sourcePath, metadata) = Self.safeSources(
+            id: id, engine: engineID,
+            source: try container.decodeIfPresent(String.self, forKey: .sourcePath) ?? "",
+            metadata: try container.decodeIfPresent([String: String].self, forKey: .metadata) ?? [:]
+        )
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
         localPath = try container.decode(String.self, forKey: .localPath)
         externalDestination = try container.decodeIfPresent(ExternalDownloadDestination.self, forKey: .externalDestination)
         expectedSize = try container.decodeIfPresent(Int64.self, forKey: .expectedSize)
         allowOverwrite = try container.decodeIfPresent(Bool.self, forKey: .allowOverwrite) ?? true
-        metadata = try container.decodeIfPresent([String: String].self, forKey: .metadata) ?? [:]
         status = try container.decode(DownloadStatus.self, forKey: .status)
         addedAt = try container.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
         startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)

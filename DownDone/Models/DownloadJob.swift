@@ -88,6 +88,12 @@ enum DownloadHistorySource: Equatable {
     case storageFolder(String)
     case website(URL)
 
+    /// Use the same public-page policy when capturing a browser link, storing
+    /// it and reopening it. Unknown signed URLs must stay transient.
+    static func browserPageURL(_ raw: String) -> URL? {
+        websiteURL(raw, engine: .cloudPublic) ?? websiteURL(raw)
+    }
+
     static func websiteURL(_ raw: String, engine: DownloadEngineKind? = nil) -> URL? {
         guard var parts = URLComponents(string: raw),
               let url = parts.url, HTTPURLPolicy.isPotentiallyAllowed(url) else { return nil }
@@ -290,12 +296,12 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
             guard let canonical = try? PublicURLPolicy.normalizePublicLink(publicKey ?? sourcePath),
                   let url = URL(string: canonical) else { return nil }
             return .website(url)
-        case .aria2:
-            let original = metadata["browserDownload"] == "true" ? metadata["sourcePage"] : sourcePath
-            return original.flatMap { DownloadHistorySource.websiteURL($0) }.map(DownloadHistorySource.website)
-        case .webkit:
-            return metadata["sourcePage"].flatMap { DownloadHistorySource.websiteURL($0) }
-                .map(DownloadHistorySource.website)
+        case .aria2, .webkit:
+            if engineID == .webkit || metadata["browserDownload"] == "true" {
+                return metadata["sourcePage"].flatMap(DownloadHistorySource.browserPageURL)
+                    .map(DownloadHistorySource.website)
+            }
+            return DownloadHistorySource.websiteURL(sourcePath).map(DownloadHistorySource.website)
         case .cloudPublic, .ytdlp:
             return DownloadHistorySource.websiteURL(sourcePath, engine: engineID)
                 .map(DownloadHistorySource.website)

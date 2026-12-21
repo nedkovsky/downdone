@@ -56,6 +56,62 @@ struct VerifyBrowser {
             check(false, "история transient URL: \(error.localizedDescription)")
         }
 
+        // MARK: - Source privacy across capture, persistence and legacy reload
+        let signedPage = "https://unknown.example.test/share?id=123&token=pageMarker"
+        let signedAddress = "https://unknown.example.test/file?signature=addressMarker"
+        let direct = URL(string: "https://cdn.example.test/file?token=directMarker")!
+        check(BrowserSessionManager.sanitizeHistorySourcePage(
+            URL(string: signedPage), directURL: direct, fallbackAddress: signedAddress
+        ) == nil, "unknown signed pages and fallback addresses stay transient")
+
+        let dropbox = "https://www.dropbox.com/scl/fi/x/y?rlkey=publicKey"
+        let providerPage = dropbox + "&dl=1&token=providerMarker#fragmentMarker"
+        check(BrowserSessionManager.sanitizeHistorySourcePage(
+            URL(string: providerPage), directURL: direct, fallbackAddress: signedAddress
+        ) == dropbox, "recognized public page keeps only supported parameters")
+
+        for engine in [DownloadEngineKind.aria2, .webkit] {
+            let store = DownloadHistoryStore(fileURL: root.appendingPathComponent("browser-privacy.json"))
+            func browserJob(_ page: String) -> DownloadJob {
+                var item = DownloadJob(
+                    accountID: "browser", remoteName: "", providerID: engine == .webkit ? .browser : .http,
+                    engineID: engine, resourceType: .file, sourcePath: signedAddress,
+                    name: "test.bin", isDirectory: false, destinationURL: root.appendingPathComponent("test.bin"),
+                    expectedSize: 1, allowOverwrite: false,
+                    metadata: ["browserDownload": "true", "sourcePage": page],
+                    transientSourceURL: direct
+                )
+                item.status = .completed
+                return item
+            }
+            do {
+                try store.save([browserJob(signedPage), browserJob(providerPage)])
+                let bytes = try Data(contentsOf: store.fileURL)
+                let json = String(decoding: bytes, as: UTF8.self)
+                for marker in ["addressMarker", "pageMarker", "directMarker", "providerMarker", "fragmentMarker"] {
+                    check(!json.contains(marker), "\(engine): JSON excludes \(marker)")
+                }
+                let loaded = store.load()
+                check(loaded.count == 2, "\(engine): both history records restored")
+                guard loaded.count == 2 else { continue }
+                check(loaded[0].metadata["sourcePage"] == nil && loaded[0].historySource == nil,
+                      "\(engine): unknown signed page cannot be reopened")
+                check(loaded[1].historySource == .website(URL(string: dropbox)!),
+                      "\(engine): safe provider page opens after restart")
+                var legacy = try JSONSerialization.jsonObject(with: bytes) as! [[String: Any]]
+                legacy[0]["sourcePath"] = signedAddress
+                legacy[0]["metadata"] = ["browserDownload": "true", "sourcePage": signedPage,
+                                         "browserStaticDirectURL": "true"]
+                try JSONSerialization.data(withJSONObject: legacy).write(to: store.fileURL)
+                let restored = store.load().first
+                check(restored?.sourcePath.contains("addressMarker") == false &&
+                      restored?.metadata["sourcePage"] == nil && restored?.metadata["browserStaticDirectURL"] == nil,
+                      "\(engine): old signed addresses are filtered on read and cannot be retried as static")
+            } catch {
+                check(false, "\(engine): browser history privacy: \(error)")
+            }
+        }
+
         // MARK: - Retry policy for WebKit
 
         var webkitJob = DownloadJob(

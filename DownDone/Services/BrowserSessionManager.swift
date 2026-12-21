@@ -259,7 +259,7 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
             pending.sourcePage,
             directURL: pending.directURL,
             fallbackAddress: addressText
-        ) ?? (pending.directURL.flatMap { Self.isStaticPublicDirectURL($0) ? $0.absoluteString : nil } ?? addressText)
+        ) ?? "browser-session:\(pending.id)"
         let safeName = PublicURLPolicy.safeLocalName(pending.suggestedName)
 
         if pending.recommendedEngine == .aria2 {
@@ -347,8 +347,7 @@ final class BrowserSessionManager: NSObject, ObservableObject, WebKitDownloadCoo
             if let directURL, page == directURL && !Self.isStaticPublicDirectURL(directURL) {
                 continue
             }
-            if let safe = DownloadHistorySource.websiteURL(page.absoluteString, engine: .cloudPublic)
-                ?? DownloadHistorySource.websiteURL(page.absoluteString, engine: nil) {
+            if let safe = DownloadHistorySource.browserPageURL(page.absoluteString) {
                 return safe.absoluteString
             }
         }
