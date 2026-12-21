@@ -73,42 +73,70 @@ jobs:
           Add-Type @"
           using System;
           using System.Runtime.InteropServices;
+          using System.Text;
           public static class Win32Window {
+            private delegate bool Visitor(IntPtr hwnd, IntPtr state);
+            [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor callback, IntPtr state);
+            [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder title, int capacity);
             [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
             [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
             [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+            public static IntPtr MainWindow(uint pid) {
+              IntPtr result = IntPtr.Zero;
+              EnumWindows((hwnd, state) => {
+                uint owner;
+                GetWindowThreadProcessId(hwnd, out owner);
+                if (owner != pid) return true;
+                var title = new StringBuilder(256);
+                GetWindowText(hwnd, title, title.Capacity);
+                if (title.ToString() != "DownDone") return true;
+                result = hwnd;
+                return false;
+              }, IntPtr.Zero);
+              return result;
+            }
           }
           "@
+          function Wait-DownDoneWindow([bool]$visible, [bool]$minimized, [string]$phase) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            do {
+              $app.Refresh()
+              if ($app.HasExited) { throw "Primary exited during $phase with code $($app.ExitCode)" }
+              $current = [Win32Window]::MainWindow($app.Id)
+              if ($current -ne [IntPtr]::Zero) {
+                $shown = [Win32Window]::IsWindowVisible($current)
+                $iconic = [Win32Window]::IsIconic($current)
+                if ($shown -eq $visible -and $iconic -eq $minimized) {
+                  Write-Host "$phase hwnd=$current visible=$shown minimized=$iconic after $($timer.ElapsedMilliseconds)ms"
+                  return $current
+                }
+              }
+              Start-Sleep -Milliseconds 100
+            } while ($timer.Elapsed.TotalSeconds -lt 20)
+            throw "Window timeout during $phase hwnd=$current visible=$shown minimized=$iconic"
+          }
           $exe = (Resolve-Path windows/target/release/downdone-win.exe).Path
           $app = Start-Process $exe -PassThru
           $second = $null
           try {
-            Start-Sleep -Seconds 5
-            if ($app.HasExited) { throw "DownDone exited at startup: $($app.ExitCode)" }
+            $hwnd = Wait-DownDoneWindow $true $false 'startup'
             $app.Refresh()
-            $hwnd = $app.MainWindowHandle
-            if ($hwnd -eq [IntPtr]::Zero) { throw "DownDone has no main window handle" }
-            [Win32Window]::ShowWindow($hwnd, 6) | Out-Null
-            Start-Sleep -Seconds 1
-            if (-not [Win32Window]::IsIconic($hwnd)) { throw "DownDone did not minimize for the smoke test" }
-            $second = Start-Process $exe -PassThru
-            if (-not $second.WaitForExit(10000)) { throw "Second DownDone instance stayed alive" }
-            if ($second.ExitCode -ne 0) { throw "Second DownDone instance failed: $($second.ExitCode)" }
-            Start-Sleep -Seconds 1
-            $app.Refresh()
-            if ($app.HasExited) { throw "Primary DownDone exited after second launch" }
-            if ([Win32Window]::IsIconic($hwnd)) { throw "Primary DownDone stayed minimized after second launch" }
-            if (-not [Win32Window]::IsWindowVisible($hwnd)) { throw "Primary DownDone stayed hidden after second launch" }
-            $count = @(Get-Process -Name downdone-win -ErrorAction SilentlyContinue).Count
-            if ($count -ne 1) { throw "Expected one DownDone process, found $count" }
-            [Win32Window]::ShowWindow($hwnd, 0) | Out-Null
-            Start-Sleep -Seconds 1
-            if ([Win32Window]::IsWindowVisible($hwnd)) { throw "DownDone did not hide for the smoke test" }
-            $second = Start-Process $exe -PassThru
-            if (-not $second.WaitForExit(10000)) { throw "Second DownDone instance stayed alive while primary was hidden" }
-            Start-Sleep -Seconds 1
-            $app.Refresh()
-            if (-not [Win32Window]::IsWindowVisible($hwnd)) { throw "Primary DownDone stayed hidden after second launch" }
+            Write-Host "Selected DownDone window $hwnd, process default handle $($app.MainWindowHandle)"
+            foreach ($mode in @('minimized', 'hidden')) {
+              $minimize = $mode -eq 'minimized'
+              $cmd = if ($minimize) { 6 } else { 0 }
+              [Win32Window]::ShowWindow($hwnd, $cmd) | Out-Null
+              $before = Wait-DownDoneWindow $minimize $minimize $mode
+              if ($before -ne $hwnd) { throw "Primary window changed during $mode" }
+              $second = Start-Process $exe -PassThru
+              if (!$second.WaitForExit(15000)) { throw "Second instance stayed alive during $mode" }
+              if ($second.ExitCode -ne 0) { throw "Second instance failed with $($second.ExitCode)" }
+              $after = Wait-DownDoneWindow $true $false "restore from $mode"
+              if ($after -ne $hwnd) { throw "Primary window replaced during $mode" }
+              $count = @(Get-Process -Name downdone-win -ErrorAction SilentlyContinue).Count
+              if ($count -ne 1) { throw "Expected one DownDone process, found $count" }
+            }
           } finally {
             if ($second -and !$second.HasExited) { Stop-Process -Id $second.Id -Force }
             if (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
