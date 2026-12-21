@@ -33,6 +33,23 @@ pub(crate) fn build_tray_menu(
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        if let Ok(handle) = window.hwnd() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            };
+            // The tray and a second launch can see native visibility changes
+            // before Tauri has updated its cached state. Preserve maximized windows.
+            // SAFETY: this is the live main window owned by the current app.
+            unsafe {
+                let hwnd = handle.0 as windows_sys::Win32::Foundation::HWND;
+                let action = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
+                ShowWindow(hwnd, action);
+                SetForegroundWindow(hwnd);
+            }
+            let _ = window.set_focus();
+            return;
+        }
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
