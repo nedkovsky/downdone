@@ -7568,7 +7568,7 @@
               "many": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld pobierń"
+                  "value": "%lld pobrań"
                 }
               },
               "one": {

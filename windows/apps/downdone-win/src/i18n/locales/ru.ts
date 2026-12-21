@@ -86,7 +86,7 @@ export const ru: TranslationDict = {
   cloudPlanError: "Не удалось составить полный план загрузки.",
   openDownloadSource: 'Открыть источник',
   revealInExplorer: 'Показать в проводнике',
-  remove: 'Удалить',
+  remove: 'Убрать из списка',
   clearAttention: 'Очистить ошибки',
   clearHistory: 'Очистить историю',
   peers: 'Пиры',

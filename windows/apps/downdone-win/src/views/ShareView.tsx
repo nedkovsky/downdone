@@ -4,7 +4,7 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { Check, Copy, File, FileDown, Folder, Link, Monitor, QrCode, Shield, Smartphone, StickyNote, Upload, Wifi, X } from 'lucide-react';
 import { api } from '../api/tauri';
 import { usePhonePairingCode } from '../components/PhonePairingCode';
-import { createTranslator } from '../i18n/translations';
+import { createTranslator, fileCountNoun } from '../i18n/translations';
 import { formatBytes, formatSpeed } from '../utils/format';
 import { updateDropRecipientSlots } from '../utils/dropRecipientSlots';
 import type { DropRecipientInfo, DropRecipientSlot } from '../utils/dropRecipientSlots';
@@ -696,7 +696,7 @@ export function ShareView({
                 </span>
                 {p2pSender.fileCount > 0 && (
                   <span className="badge">
-                    {p2pSender.fileCount} {p2pSender.fileCount === 1 ? t('file') : t('files')} ·{' '}
+                    {p2pSender.fileCount} {fileCountNoun(language, p2pSender.fileCount)} ·{' '}
                     {formatBytes(p2pSender.totalBytes)}
                   </span>
                 )}
@@ -802,7 +802,7 @@ export function ShareView({
                 <span className="badge green-badge">{t('seeding')}</span>
                 <span className="badge">
                   {formatBytes(createdTorrent.totalSizeBytes)} · {createdTorrent.fileCount}{' '}
-                  {createdTorrent.fileCount === 1 ? t('file') : t('files')}
+                  {fileCountNoun(language, createdTorrent.fileCount)}
                 </span>
               </div>
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { FileDown, FolderOpen, Lock, Magnet, ShieldAlert, X } from 'lucide-react';
 import { api } from '../api/tauri';
-import { createTranslator } from '../i18n/translations';
+import { createTranslator, fileCountNoun } from '../i18n/translations';
 import { errorMessage } from './RenameAccountModal';
 import { formatBytes } from '../utils/format';
 import { isComponentUsable } from '../types/ipc';
@@ -302,7 +302,7 @@ export function TorrentModal({
                     )}
                     <span>
                       {formatBytes(inspection.metadata.totalSizeBytes)} · {inspection.metadata.files.length}{' '}
-                      {inspection.metadata.files.length === 1 ? t('file') : t('files')}
+                      {fileCountNoun(settings.language, inspection.metadata.files.length)}
                     </span>
                   </div>
                   <h3>{inspection.metadata.name}</h3>

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { CircleCheck, Folder, Monitor, Smartphone, X } from 'lucide-react';
 import { api } from '../api/tauri';
-import { createTranslator } from '../i18n/translations';
+import { createTranslator, fileCountNoun } from '../i18n/translations';
 import { formatBytes } from '../utils/format';
 import type { LanIncomingRequestInfo, LanReceivedInfo, Language } from '../types/ipc';
 
@@ -39,7 +39,7 @@ export function LanIncomingBanner({
           <div className="share-incoming-sender" role="status">
             <Icon size={18} aria-hidden="true" />
             <strong>{o.senderName}</strong>
-            <small>{o.fileCount} {o.fileCount === 1 ? t('file') : t('files')} · {formatBytes(o.totalBytes)}</small>
+            <small>{o.fileCount} {fileCountNoun(language, o.fileCount)} · {formatBytes(o.totalBytes)}</small>
           </div>
           <span className="badge green-badge">LAN</span>
         </div>
@@ -77,7 +77,7 @@ export function LanIncomingBanner({
           <strong>{o.senderName}</strong>{' '}
           {!isPhone && <span className="badge">{device}</span>}
           <p className="lan-incoming-details">
-            {o.shareName} · {o.fileCount} {o.fileCount === 1 ? t('file') : t('files')} ·{' '}
+            {o.shareName} · {o.fileCount} {fileCountNoun(language, o.fileCount)} ·{' '}
             {formatBytes(o.totalBytes)}
           </p>
           <div className="toolbar lan-incoming-actions">

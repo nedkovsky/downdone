@@ -23,7 +23,7 @@ import {
 import { api } from '../api/tauri';
 import { ProviderIcon } from '../components/ProviderIcon';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
-import { createTranslator } from '../i18n/translations';
+import { createTranslator, fileCountNoun } from '../i18n/translations';
 import { formatBytes, formatEta, formatRelativeDate, formatSpeed } from '../utils/format';
 import type { AccountDto, DownloadJobDto, Language, LanSnapshot } from '../types/ipc';
 import type { P2pSessionSnapshot } from '../p2p/session';
@@ -263,7 +263,7 @@ export function BentoHomeView({
 
   const shareStatusText = () => {
     if (p2pSenderActive) {
-      return `${t('shareInternetTab')} · ${p2pSender.fileCount} ${p2pSender.fileCount === 1 ? t('file') : t('files')}`;
+      return `${t('shareInternetTab')} · ${p2pSender.fileCount} ${fileCountNoun(language, p2pSender.fileCount)}`;
     }
     if (p2pReceiverActive) {
       return `${t('shareInternetTab')} · ${t('transferActive')}`;

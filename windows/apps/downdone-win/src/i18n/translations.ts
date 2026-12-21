@@ -166,3 +166,15 @@ export function createTranslator(language: string) {
   return (key: TranslationKey, params?: Record<string, string | number>) =>
     translate(language, key, params);
 }
+
+const fewFiles = { ru: 'файла', uk: 'файли', pl: 'pliki' } as const;
+
+export function fileCountNoun(language: string, count: number): string {
+  const locale = resolveLanguage(language);
+  if (locale === 'ru' || locale === 'uk' || locale === 'pl') {
+    const form = new Intl.PluralRules(locale).select(count);
+    if (form === 'few') return fewFiles[locale];
+    return translate(locale, form === 'one' ? 'file' : 'files');
+  }
+  return translate(locale, count === 1 ? 'file' : 'files');
+}
