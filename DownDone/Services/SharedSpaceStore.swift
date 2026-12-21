@@ -45,6 +45,9 @@ final class SharedSpaceStore: @unchecked Sendable {
     private let bindingsDirectory: URL
     private let metaURL: URL
     private let tombstonesURL: URL
+    // Serializes access checks and catalog mutations across controllers sharing this store.
+    // Always acquire this before the private file I/O lock.
+    let catalogLock = NSLock()
     private let lock = NSLock()
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder

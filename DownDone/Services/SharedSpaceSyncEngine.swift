@@ -90,7 +90,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
     private let store: SharedSpaceStore
     private let access: SharedSpaceAccessController
     private let limits: SharedSpaceLimits
-    private let lock = NSLock()
+    private var lock: NSLock { store.catalogLock }
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -389,7 +389,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
             }
             let payload = try decodePayload(SharedSpaceCreateItemPayload.self, from: op.payloadJson)
             var item = payload.item
-            guard item.spaceId == spaceId, item.authorDeviceId == op.authorDeviceId else {
+            guard item.spaceId == spaceId, item.authorDeviceId == op.authorDeviceId, item.file.map({ $0.sourceDeviceId == op.authorDeviceId }) ?? true else {
                 throw SharedSpaceSyncError.invalidOperationPayload("author or space mismatch")
             }
             _ = try SharedSpaceValidator.validateTitle(item.title, limits: limits)
@@ -423,6 +423,9 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
                   let idx = doc.items.firstIndex(where: { $0.itemId == targetId }) else {
                 throw SharedSpaceSyncError.itemNotFound(op.targetItemId ?? "")
             }
+            guard doc.items[idx].authorDeviceId == op.authorDeviceId else {
+                throw SharedSpaceAccessError.unauthorizedRole
+            }
             if doc.items[idx].deleted {
                 return .rejectedDeleted(itemId: targetId)
             }
@@ -449,6 +452,9 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
                   let idx = doc.items.firstIndex(where: { $0.itemId == targetId }) else {
                 throw SharedSpaceSyncError.itemNotFound(op.targetItemId ?? "")
             }
+            guard doc.items[idx].authorDeviceId == op.authorDeviceId else {
+                throw SharedSpaceAccessError.unauthorizedRole
+            }
             if doc.items[idx].deleted {
                 return .rejectedDeleted(itemId: targetId)
             }
@@ -471,6 +477,9 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
             guard let targetId = op.targetItemId,
                   let idx = doc.items.firstIndex(where: { $0.itemId == targetId }) else {
                 throw SharedSpaceSyncError.itemNotFound(op.targetItemId ?? "")
+            }
+            guard doc.items[idx].authorDeviceId == op.authorDeviceId else {
+                throw SharedSpaceAccessError.unauthorizedRole
             }
             if doc.items[idx].deleted {
                 return .rejectedDeleted(itemId: targetId)
@@ -596,10 +605,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> [SpaceSnapshotPage] {
         // Gate authorization through accessController first.
-        _ = try access.authorizedSnapshot(spaceId: spaceId, requesterDeviceId: requesterDeviceId, pageIndex: 0, nowMs: nowMs)
-        guard let doc = try store.loadSpaceDocument(spaceId: spaceId) else {
-            throw SharedSpaceAccessError.spaceNotFound
-        }
+        let doc = try access.authorizedDocument(spaceId: spaceId, requesterDeviceId: requesterDeviceId, nowMs: nowMs)
 
         if doc.items.isEmpty {
             return [
@@ -667,10 +673,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         sinceSequence: UInt64,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> SharedSpaceDeltaResponse {
-        _ = try access.authorizedSnapshot(spaceId: spaceId, requesterDeviceId: requesterDeviceId, pageIndex: 0, nowMs: nowMs)
-        guard let doc = try store.loadSpaceDocument(spaceId: spaceId) else {
-            throw SharedSpaceAccessError.spaceNotFound
-        }
+        let doc = try access.authorizedDocument(spaceId: spaceId, requesterDeviceId: requesterDeviceId, nowMs: nowMs)
 
         let gapFloor = doc.compactedThroughSequence ?? 0
         if sinceSequence < gapFloor {

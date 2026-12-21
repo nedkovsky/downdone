@@ -309,7 +309,7 @@ final class SharedSpacesManager: ObservableObject {
     @discardableResult
     func saveSpace(
         spaceId: String,
-        keepDeviceIds: Set<String> = [],
+        keepDeviceIds: Set<String>? = nil,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> SharedSpaceDocument {
         let (_, access, _, _) = try ensureEngines()

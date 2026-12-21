@@ -135,7 +135,7 @@ pub struct SharedSpaceSyncEngine<'a> {
     store: &'a SharedSpaceStore,
     access: &'a SharedSpaceAccessController<'a>,
     limits: SharedSpaceLimits,
-    lock: Mutex<()>,
+    lock: &'a Mutex<()>,
 }
 
 impl<'a> SharedSpaceSyncEngine<'a> {
@@ -144,7 +144,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             store,
             access,
             limits: SPACE_LIMITS,
-            lock: Mutex::new(()),
+            lock: &store.catalog_lock,
         }
     }
 
@@ -499,7 +499,8 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                 }
                 let payload: SharedSpaceCreateItemPayload = decode_payload(&op.payload_json)?;
                 let mut item = payload.item;
-                if item.space_id != space_id || item.author_device_id != op.author_device_id {
+                if item.space_id != space_id || item.author_device_id != op.author_device_id ||
+                    item.file.as_ref().is_some_and(|file| file.source_device_id != op.author_device_id) {
                     return Err(SharedSpaceSyncError::InvalidOperationPayload(
                         "author or space mismatch".into(),
                     ));
@@ -548,6 +549,9 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                     .iter()
                     .position(|i| i.item_id == target_id)
                     .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].author_device_id != op.author_device_id {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
                 if doc.items[idx].deleted {
                     return Ok(SharedSpaceOpOutcome::RejectedDeleted {
                         item_id: target_id.to_string(),
@@ -580,6 +584,9 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                     .iter()
                     .position(|i| i.item_id == target_id)
                     .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].author_device_id != op.author_device_id {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
                 if doc.items[idx].deleted {
                     return Ok(SharedSpaceOpOutcome::RejectedDeleted {
                         item_id: target_id.to_string(),
@@ -613,6 +620,9 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                     .iter()
                     .position(|i| i.item_id == target_id)
                     .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if doc.items[idx].author_device_id != op.author_device_id {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
                 if doc.items[idx].deleted {
                     return Ok(SharedSpaceOpOutcome::RejectedDeleted {
                         item_id: target_id.to_string(),
@@ -798,14 +808,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         requester_device_id: &str,
         now_ms: i64,
     ) -> Result<Vec<SpaceSnapshotPage>, SharedSpaceSyncError> {
-        let _ = self
-            .access
-            .authorized_snapshot(space_id, requester_device_id, 0, now_ms)?;
-        let doc = self
-            .store
-            .load_space_document(space_id)
-            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?
-            .ok_or(SharedSpaceAccessError::SpaceNotFound)?;
+        let doc = self.access.authorized_document(space_id, requester_device_id, now_ms)?;
 
         if doc.items.is_empty() {
             return Ok(vec![SpaceSnapshotPage {
@@ -874,14 +877,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         since_sequence: u64,
         now_ms: i64,
     ) -> Result<SharedSpaceDeltaResponse, SharedSpaceSyncError> {
-        let _ = self
-            .access
-            .authorized_snapshot(space_id, requester_device_id, 0, now_ms)?;
-        let doc = self
-            .store
-            .load_space_document(space_id)
-            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?
-            .ok_or(SharedSpaceAccessError::SpaceNotFound)?;
+        let doc = self.access.authorized_document(space_id, requester_device_id, now_ms)?;
 
         let gap_floor = doc.compacted_through_sequence.unwrap_or(0);
         if since_sequence < gap_floor {

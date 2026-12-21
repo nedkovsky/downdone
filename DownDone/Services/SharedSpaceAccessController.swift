@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum SharedSpaceAccessError: Error, Equatable, Sendable {
@@ -40,7 +41,7 @@ struct CreatedSharedSpaceResult: Sendable {
 final class SharedSpaceAccessController: @unchecked Sendable {
     private let store: SharedSpaceStore
     private let limits: SharedSpaceLimits
-    private let lock = NSLock()
+    private var lock: NSLock { store.catalogLock }
     /// In-memory map of `(spaceId, inviteId) -> sha256Hex(secret)` for organizer verification.
     private var inviteSecretHashes: [String: String] = [:]
 
@@ -129,7 +130,9 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         return CreatedSharedSpaceResult(document: doc, inviteLink: inviteLink)
     }
 
+    /// Restore only from trusted local storage, never from a joining peer.
     func registerInviteSecretHash(_ hashHex: String, spaceId: String, inviteId: String) {
+        guard hashHex.utf8.count == 64, hashHex.allSatisfy({ $0.isHexDigit }) else { return }
         lock.lock()
         defer { lock.unlock() }
         inviteSecretHashes[Self.inviteKey(spaceId: spaceId, inviteId: inviteId)] = hashHex
@@ -211,14 +214,30 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         if let invExp = invite.expiresAtMs, nowMs >= invExp {
             throw SharedSpaceAccessError.inviteExpired
         }
-        if let expectedHash = inviteSecretHashes[Self.inviteKey(spaceId: spaceId, inviteId: inviteId)] {
-            guard let provided = providedSecretHashHex, constantTimeEqualHex(expectedHash, provided) else {
-                throw SharedSpaceAccessError.invalidInviteSecret
-            }
+        guard let expectedHash = inviteSecretHashes[Self.inviteKey(spaceId: spaceId, inviteId: inviteId)],
+              let provided = providedSecretHashHex,
+              constantTimeEqualHex(expectedHash, provided) else {
+            throw SharedSpaceAccessError.invalidInviteSecret
         }
 
+        // This entry point only creates pending applications. Restoring a trusted
+        // session requires separate proof of possession of its pinned signing key.
+        guard deviceId != doc.space.organizerDeviceId,
+              let bytes = try? P2PCrypto.base64UrlDecode(publicKeyB64),
+              P2PCrypto.base64UrlEncode(bytes) == publicKeyB64,
+              (try? P256.Signing.PublicKey(x963Representation: bytes)) != nil,
+              !doc.members.contains(where: { $0.publicKeyB64 == publicKeyB64 && $0.deviceId != deviceId }) else {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        if let existing = doc.members.first(where: { $0.deviceId == deviceId }) {
+            guard existing.status == .pending, existing.publicKeyB64 == publicKeyB64,
+                  existing.accessGeneration == doc.space.accessGeneration else {
+                throw SharedSpaceAccessError.unauthorizedRole
+            }
+            return existing
+        }
         let activeMembersCount = doc.members.filter { $0.status == .approved || $0.status == .pending }.count
-        if !doc.members.contains(where: { $0.deviceId == deviceId }) && activeMembersCount >= limits.maxParticipants {
+        guard activeMembersCount < limits.maxParticipants else {
             throw SharedSpaceAccessError.participantLimitReached
         }
 
@@ -235,11 +254,7 @@ final class SharedSpaceAccessController: @unchecked Sendable {
             lastSeenAtMs: nowMs,
             accessGeneration: doc.space.accessGeneration
         )
-        if let idx = doc.members.firstIndex(where: { $0.deviceId == deviceId }) {
-            doc.members[idx] = member
-        } else {
-            doc.members.append(member)
-        }
+        doc.members.append(member)
         try store.saveSpaceDocument(doc)
         return member
     }
@@ -263,6 +278,10 @@ final class SharedSpaceAccessController: @unchecked Sendable {
 
         guard let idx = doc.members.firstIndex(where: { $0.deviceId == targetDeviceId }) else {
             throw SharedSpaceAccessError.memberNotFound
+        }
+        guard targetDeviceId != doc.space.organizerDeviceId, doc.members[idx].status == .pending,
+              doc.members[idx].accessGeneration == doc.space.accessGeneration else {
+            throw SharedSpaceAccessError.unauthorizedRole
         }
         doc.members[idx].status = .approved
         doc.members[idx].role = assignedRole
@@ -290,8 +309,10 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         guard let idx = doc.members.firstIndex(where: { $0.deviceId == targetDeviceId }) else {
             throw SharedSpaceAccessError.memberNotFound
         }
+        let wasApproved = doc.members[idx].status == .approved
         doc.members[idx].status = .revoked
         doc.members[idx].lastSeenAtMs = nowMs
+        if wasApproved { try invalidateAccess(&doc, removed: [targetDeviceId]) }
         try store.saveSpaceDocument(doc)
     }
 
@@ -317,6 +338,13 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         guard let idx = doc.members.firstIndex(where: { $0.deviceId == targetDeviceId }) else {
             throw SharedSpaceAccessError.memberNotFound
         }
+        guard doc.members[idx].status == .approved,
+              doc.members[idx].accessGeneration == doc.space.accessGeneration else {
+            throw SharedSpaceAccessError.notAdmitted
+        }
+        if doc.members[idx].role == .member && newRole == .viewer {
+            try invalidateAccess(&doc, removed: [])
+        }
         doc.members[idx].role = newRole
         doc.members[idx].lastSeenAtMs = nowMs
         let updated = doc.members[idx]
@@ -339,17 +367,21 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         guard let idx = doc.members.firstIndex(where: { $0.deviceId == actorDeviceId }) else {
             throw SharedSpaceAccessError.memberNotFound
         }
+        guard doc.members[idx].status == .approved else { throw SharedSpaceAccessError.notAdmitted }
         doc.members[idx].status = .left
         doc.members[idx].lastSeenAtMs = nowMs
+        try invalidateAccess(&doc, removed: [actorDeviceId])
         try store.saveSpaceDocument(doc)
-        try store.saveLocalBindings([], spaceId: spaceId)
+        let owned = Set(doc.items.filter { $0.file?.sourceDeviceId == actorDeviceId }.map(\.itemId))
+        let bindings = try store.loadLocalBindings(spaceId: spaceId)
+        try store.saveLocalBindings(bindings.filter { !owned.contains($0.itemId) }, spaceId: spaceId)
     }
 
     @discardableResult
     func saveSpace(
         spaceId: String,
         actorDeviceId: String,
-        keepDeviceIds: Set<String> = [],
+        keepDeviceIds: Set<String>? = nil,
         nowMs: Int64
     ) throws -> SharedSpaceDocument {
         lock.lock()
@@ -358,32 +390,54 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         var doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
         try requireOrganizerLocked(doc: doc, actorDeviceId: actorDeviceId)
 
-        let nextGeneration = doc.space.accessGeneration + 1
         doc.space.mode = .folder
         doc.space.expiresAtMs = nil
-        doc.space.accessGeneration = nextGeneration
 
         for i in doc.invites.indices {
             doc.invites[i].revoked = true
             inviteSecretHashes.removeValue(forKey: Self.inviteKey(spaceId: spaceId, inviteId: doc.invites[i].inviteId))
         }
 
+        var removed: Set<String> = []
         for i in doc.members.indices {
             let member = doc.members[i]
-            if member.deviceId == doc.space.organizerDeviceId {
-                doc.members[i].accessGeneration = nextGeneration
-                doc.members[i].lastSeenAtMs = nowMs
-            } else if member.status == .approved && (!member.isTemporaryGuest || keepDeviceIds.contains(member.deviceId)) {
-                doc.members[i].accessGeneration = nextGeneration
-                doc.members[i].lastSeenAtMs = nowMs
-            } else if member.status == .approved || member.status == .pending {
+            guard member.deviceId != doc.space.organizerDeviceId,
+                  member.status == .approved || member.status == .pending else { continue }
+            // nil keeps trusted members. An explicit empty selection retains only the host.
+            if member.status == .pending || member.isTemporaryGuest ||
+                member.accessGeneration != doc.space.accessGeneration ||
+                keepDeviceIds?.contains(member.deviceId) == false {
                 doc.members[i].status = .revoked
                 doc.members[i].lastSeenAtMs = nowMs
+                removed.insert(member.deviceId)
             }
         }
-
+        try invalidateAccess(&doc, removed: removed)
         try store.saveSpaceDocument(doc)
         return doc
+    }
+
+    // Invalidate outstanding grants and force replicas to refresh membership.
+    // Preserve notes/links, and remove only the departed devices' file publications.
+    private func invalidateAccess(_ doc: inout SharedSpaceDocument, removed: Set<String>) throws {
+        let previous = doc.space.accessGeneration
+        guard previous < UInt64.max, doc.space.catalogRevision < UInt64.max else {
+            throw SharedSpaceAccessError.staleAccessGeneration
+        }
+        doc.space.accessGeneration += 1
+        doc.space.catalogRevision += 1
+        for i in doc.members.indices {
+            let member = doc.members[i]
+            if member.accessGeneration == previous && (member.status == .approved || member.status == .pending) {
+                doc.members[i].accessGeneration = doc.space.accessGeneration
+            }
+        }
+        for i in doc.items.indices where !doc.items[i].deleted {
+            if let file = doc.items[i].file, removed.contains(file.sourceDeviceId) {
+                doc.items[i].deleted = true
+                doc.items[i].file?.availability = .unpublished
+            }
+        }
     }
 
     @discardableResult
@@ -476,18 +530,7 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         pageIndex: Int = 0,
         nowMs: Int64
     ) throws -> SpaceSnapshotPage {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
-        guard let member = doc.members.first(where: { $0.deviceId == requesterDeviceId }),
-              member.status == .approved else {
-            throw SharedSpaceAccessError.notAdmitted
-        }
-        guard member.accessGeneration == doc.space.accessGeneration else {
-            throw SharedSpaceAccessError.staleAccessGeneration
-        }
-
+        let doc = try authorizedDocument(spaceId: spaceId, requesterDeviceId: requesterDeviceId, nowMs: nowMs)
         let pageSize = max(1, limits.snapshotPageSize)
         let totalPages = max(1, (doc.items.count + pageSize - 1) / pageSize)
         let safePage = min(max(0, pageIndex), totalPages - 1)
@@ -503,6 +546,21 @@ final class SharedSpaceAccessController: @unchecked Sendable {
             totalPages: totalPages,
             items: slice
         )
+    }
+
+    /// Internal use only. Send the public projection, never the full local document.
+    func authorizedDocument(spaceId: String, requesterDeviceId: String, nowMs: Int64) throws -> SharedSpaceDocument {
+        lock.lock()
+        defer { lock.unlock() }
+        let doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        guard let member = doc.members.first(where: { $0.deviceId == requesterDeviceId }),
+              member.status == .approved else {
+            throw SharedSpaceAccessError.notAdmitted
+        }
+        guard member.accessGeneration == doc.space.accessGeneration else {
+            throw SharedSpaceAccessError.staleAccessGeneration
+        }
+        return doc
     }
 
     private func loadActiveDocumentLocked(spaceId: String, nowMs: Int64) throws -> SharedSpaceDocument {
@@ -530,6 +588,7 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         guard actorDeviceId == doc.space.organizerDeviceId,
               let actor = doc.members.first(where: { $0.deviceId == actorDeviceId }),
               actor.status == .approved,
+              actor.accessGeneration == doc.space.accessGeneration,
               actor.role == .organizer else {
             throw SharedSpaceAccessError.unauthorizedRole
         }

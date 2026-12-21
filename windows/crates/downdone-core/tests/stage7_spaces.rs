@@ -553,6 +553,29 @@ fn access_controller_admission_roles_rotation_and_expiry() {
         .expect("approved peers stay admitted");
     assert_eq!(snap.members.len(), 3);
 
+    let recreated = SharedSpaceAccessController::new(&store);
+    let restarted_store = SharedSpaceStore::open(temp_dir.path()).unwrap();
+    let restarted = SharedSpaceAccessController::new(&restarted_store);
+    let join = |controller: &SharedSpaceAccessController, id: &str, key: &str| {
+        controller.submit_join_request(
+            &space_id, &inv2.invite_id, Some(&inv2.invite_secret_hash_hex()),
+            id, key, "Guest", None, true, base_now + 530,
+        )
+    };
+    assert_eq!(join(&restarted, &outsider.device_id, &outsider.public_key_b64()).unwrap_err(),
+        SharedSpaceAccessError::InvalidInviteSecret);
+    for id in [&org.device_id, &m1.device_id] {
+        assert_eq!(join(&recreated, id, &outsider.public_key_b64()).unwrap_err(),
+            SharedSpaceAccessError::UnauthorizedRole);
+    }
+    assert_eq!(join(&recreated, &outsider.device_id, &m1.public_key_b64()).unwrap_err(),
+        SharedSpaceAccessError::UnauthorizedRole);
+    recreated.deny_or_revoke_member(&space_id, &org.device_id, &m1.device_id, base_now + 525).unwrap();
+    assert_eq!(join(&recreated, &m1.device_id, &m1.public_key_b64()).unwrap_err(),
+        SharedSpaceAccessError::UnauthorizedRole);
+    let refreshed = ctrl.authorized_snapshot(&space_id, &m2.device_id, 0, base_now + 540).unwrap();
+    assert_eq!(refreshed.space.access_generation, snap.space.access_generation + 1);
+
     for ec in &cases.expiry_cases {
         let sub_dir = temp_dir.path().join(format!("exp-{}", ec.name));
         let exp_store = SharedSpaceStore::open(&sub_dir).expect("open exp store");
@@ -722,6 +745,16 @@ fn sync_engine_publish_conflicts_tombstone_and_10k_pagination() {
             signature_b64: String::new(),
         })
         .unwrap();
+    let foreign_note = org.sign_operation(SpaceOperation {
+        op_id: "op-foreign-edit".into(),
+        author_device_id: org.device_id.clone(),
+        signature_b64: String::new(),
+        ..win_note.clone()
+    }).unwrap();
+    assert!(matches!(
+        sync.apply_signed_operation(&space_id, &foreign_note, now_ms + 222),
+        Err(downdone_core::spaces::sync::SharedSpaceSyncError::Access(SharedSpaceAccessError::UnauthorizedRole))
+    ));
     sync.apply_signed_operation(&space_id, &win_note, now_ms + 225).unwrap();
 
     let stale_note = member

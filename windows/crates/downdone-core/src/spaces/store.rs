@@ -6,6 +6,7 @@ use super::models::{
 use crate::stores::{save_json, StoreError};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -49,6 +50,10 @@ pub struct SharedSpaceStore {
     bindings_dir: PathBuf,
     meta_path: PathBuf,
     tombstones_path: PathBuf,
+    // Across short-lived Tauri controllers, serialize catalog transactions before file I/O.
+    pub(super) catalog_lock: Mutex<()>,
+    // Never serialize invitation verifiers with the public document.
+    pub(super) invite_secret_hashes: Mutex<HashMap<String, String>>,
     lock: Mutex<()>,
 }
 
@@ -66,6 +71,8 @@ impl SharedSpaceStore {
             bindings_dir,
             meta_path,
             tombstones_path,
+            catalog_lock: Mutex::new(()),
+            invite_secret_hashes: Mutex::new(HashMap::new()),
             lock: Mutex::new(()),
         };
         store.prepare()?;

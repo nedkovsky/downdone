@@ -80,8 +80,8 @@ pub struct CreatedSharedSpaceResult {
 pub struct SharedSpaceAccessController<'a> {
     store: &'a SharedSpaceStore,
     limits: SharedSpaceLimits,
-    lock: Mutex<()>,
-    invite_secret_hashes: Mutex<HashMap<String, String>>,
+    lock: &'a Mutex<()>,
+    invite_secret_hashes: &'a Mutex<HashMap<String, String>>,
 }
 
 impl<'a> SharedSpaceAccessController<'a> {
@@ -89,8 +89,8 @@ impl<'a> SharedSpaceAccessController<'a> {
         Self {
             store,
             limits: SPACE_LIMITS,
-            lock: Mutex::new(()),
-            invite_secret_hashes: Mutex::new(HashMap::new()),
+            lock: &store.catalog_lock,
+            invite_secret_hashes: &store.invite_secret_hashes,
         }
     }
 
@@ -286,17 +286,28 @@ impl<'a> SharedSpaceAccessController<'a> {
                 return Err(SharedSpaceAccessError::InviteExpired);
             }
         }
-        if let Some(expected_hash) = self
-            .invite_secret_hashes
-            .lock()
-            .expect("secret map")
-            .get(&invite_key(space_id, invite_id))
-            .cloned()
+        let expected = self.invite_secret_hashes.lock().expect("secret map")
+            .get(&invite_key(space_id, invite_id)).cloned()
+            .ok_or(SharedSpaceAccessError::InvalidInviteSecret)?;
+        let provided = provided_secret_hash_hex.ok_or(SharedSpaceAccessError::InvalidInviteSecret)?;
+        if !constant_time_eq_hex(&expected, provided) {
+            return Err(SharedSpaceAccessError::InvalidInviteSecret);
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(public_key_b64)
+            .map_err(|_| SharedSpaceAccessError::UnauthorizedRole)?;
+        if device_id == doc.space.organizer_device_id || bytes.len() != 65
+            || p256::PublicKey::from_sec1_bytes(&bytes).is_err()
+            || doc.members.iter().any(|m| m.public_key_b64 == public_key_b64 && m.device_id != device_id)
         {
-            let provided = provided_secret_hash_hex.ok_or(SharedSpaceAccessError::InvalidInviteSecret)?;
-            if !constant_time_eq_hex(&expected_hash, provided) {
-                return Err(SharedSpaceAccessError::InvalidInviteSecret);
+            return Err(SharedSpaceAccessError::UnauthorizedRole);
+        }
+        if let Some(existing) = doc.members.iter().find(|m| m.device_id == device_id) {
+            if existing.status != MembershipStatus::Pending || existing.public_key_b64 != public_key_b64
+                || existing.access_generation != doc.space.access_generation
+            {
+                return Err(SharedSpaceAccessError::UnauthorizedRole);
             }
+            return Ok(existing.clone());
         }
 
         let active_count = doc
@@ -306,8 +317,7 @@ impl<'a> SharedSpaceAccessController<'a> {
                 m.status == MembershipStatus::Approved || m.status == MembershipStatus::Pending
             })
             .count();
-        if !doc.members.iter().any(|m| m.device_id == device_id)
-            && active_count >= self.limits.max_participants
+        if active_count >= self.limits.max_participants
         {
             return Err(SharedSpaceAccessError::ParticipantLimitReached);
         }
@@ -324,11 +334,7 @@ impl<'a> SharedSpaceAccessController<'a> {
             last_seen_at_ms: now_ms,
             access_generation: doc.space.access_generation,
         };
-        if let Some(existing) = doc.members.iter_mut().find(|m| m.device_id == device_id) {
-            *existing = member.clone();
-        } else {
-            doc.members.push(member.clone());
-        }
+        doc.members.push(member.clone());
         self.store.save_space_document(&doc)?;
         Ok(member)
     }
@@ -353,6 +359,11 @@ impl<'a> SharedSpaceAccessController<'a> {
             .iter()
             .position(|m| m.device_id == target_device_id)
             .ok_or(SharedSpaceAccessError::MemberNotFound)?;
+        if target_device_id == doc.space.organizer_device_id
+            || doc.members[idx].status != MembershipStatus::Pending
+            || doc.members[idx].access_generation != gen {
+            return Err(SharedSpaceAccessError::UnauthorizedRole);
+        }
         doc.members[idx].status = MembershipStatus::Approved;
         doc.members[idx].role = assigned_role;
         doc.members[idx].last_seen_at_ms = now_ms;
@@ -380,8 +391,10 @@ impl<'a> SharedSpaceAccessController<'a> {
             .iter_mut()
             .find(|m| m.device_id == target_device_id)
             .ok_or(SharedSpaceAccessError::MemberNotFound)?;
+        let was_approved = member.status == MembershipStatus::Approved;
         member.status = MembershipStatus::Revoked;
         member.last_seen_at_ms = now_ms;
+        if was_approved { invalidate_access(&mut doc, &[target_device_id.to_string()])?; }
         self.store.save_space_document(&doc)?;
         Ok(())
     }
@@ -408,9 +421,17 @@ impl<'a> SharedSpaceAccessController<'a> {
             .iter_mut()
             .find(|m| m.device_id == target_device_id)
             .ok_or(SharedSpaceAccessError::MemberNotFound)?;
+        if member.status != MembershipStatus::Approved || member.access_generation != doc.space.access_generation {
+            return Err(SharedSpaceAccessError::NotAdmitted);
+        }
+        let downgrade = member.role == SpaceRole::Member && new_role == SpaceRole::Viewer;
         member.role = new_role;
         member.last_seen_at_ms = now_ms;
-        let updated = member.clone();
+        let mut updated = member.clone();
+        if downgrade {
+            invalidate_access(&mut doc, &[])?;
+            updated.access_generation = doc.space.access_generation;
+        }
         self.store.save_space_document(&doc)?;
         Ok(updated)
     }
@@ -431,10 +452,15 @@ impl<'a> SharedSpaceAccessController<'a> {
             .iter_mut()
             .find(|m| m.device_id == actor_device_id)
             .ok_or(SharedSpaceAccessError::MemberNotFound)?;
+        if member.status != MembershipStatus::Approved { return Err(SharedSpaceAccessError::NotAdmitted); }
         member.status = MembershipStatus::Left;
         member.last_seen_at_ms = now_ms;
+        invalidate_access(&mut doc, &[actor_device_id.to_string()])?;
         self.store.save_space_document(&doc)?;
-        self.store.save_local_bindings(space_id, &[])?;
+        let mut bindings = self.store.load_local_bindings(space_id)?;
+        bindings.retain(|binding| !doc.items.iter().any(|item| item.item_id == binding.item_id &&
+            item.file.as_ref().is_some_and(|f| f.source_device_id == actor_device_id)));
+        self.store.save_local_bindings(space_id, &bindings)?;
         Ok(())
     }
 
@@ -449,11 +475,8 @@ impl<'a> SharedSpaceAccessController<'a> {
         let mut doc = self.load_active_document_locked(space_id, now_ms)?;
         require_organizer(&doc, actor_device_id)?;
 
-        let next_gen = doc.space.access_generation + 1;
         doc.space.mode = SpaceMode::Folder;
         doc.space.expires_at_ms = None;
-        doc.space.access_generation = next_gen;
-
         {
             let mut secrets = self.invite_secret_hashes.lock().expect("secret map");
             for inv in &mut doc.invites {
@@ -462,25 +485,19 @@ impl<'a> SharedSpaceAccessController<'a> {
             }
         }
 
-        let org_id = doc.space.organizer_device_id.clone();
+        let mut removed = Vec::new();
         for member in &mut doc.members {
-            if member.device_id == org_id {
-                member.access_generation = next_gen;
-                member.last_seen_at_ms = now_ms;
-            } else if member.status == MembershipStatus::Approved
-                && (!member.is_temporary_guest || keep_device_ids.contains(&member.device_id))
-            {
-                member.access_generation = next_gen;
-                member.last_seen_at_ms = now_ms;
-            } else if matches!(
-                member.status,
-                MembershipStatus::Approved | MembershipStatus::Pending
-            ) {
+            if member.device_id != doc.space.organizer_device_id &&
+                (member.status == MembershipStatus::Pending ||
+                (member.status == MembershipStatus::Approved && (member.is_temporary_guest ||
+                member.access_generation != doc.space.access_generation ||
+                (!keep_device_ids.is_empty() && !keep_device_ids.contains(&member.device_id))))) {
                 member.status = MembershipStatus::Revoked;
                 member.last_seen_at_ms = now_ms;
+                removed.push(member.device_id.clone());
             }
         }
-
+        invalidate_access(&mut doc, &removed)?;
         self.store.save_space_document(&doc)?;
         Ok(doc)
     }
@@ -583,6 +600,18 @@ impl<'a> SharedSpaceAccessController<'a> {
         })
     }
 
+    pub(super) fn authorized_document(&self, space_id: &str, requester_device_id: &str, now_ms: i64)
+        -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
+        let _guard = self.lock.lock().expect("access controller lock");
+        let doc = self.load_active_document_locked(space_id, now_ms)?;
+        let member = doc.members.iter().find(|m| m.device_id == requester_device_id && m.status == MembershipStatus::Approved)
+            .ok_or(SharedSpaceAccessError::NotAdmitted)?;
+        if member.access_generation != doc.space.access_generation {
+            return Err(SharedSpaceAccessError::StaleAccessGeneration);
+        }
+        Ok(doc)
+    }
+
     pub fn authorized_snapshot(
         &self,
         space_id: &str,
@@ -590,18 +619,7 @@ impl<'a> SharedSpaceAccessController<'a> {
         page_index: usize,
         now_ms: i64,
     ) -> Result<SpaceSnapshotPage, SharedSpaceAccessError> {
-        let _guard = self.lock.lock().expect("access controller lock");
-        let doc = self.load_active_document_locked(space_id, now_ms)?;
-        let member = doc
-            .members
-            .iter()
-            .find(|m| m.device_id == requester_device_id)
-            .filter(|m| m.status == MembershipStatus::Approved)
-            .ok_or(SharedSpaceAccessError::NotAdmitted)?;
-        if member.access_generation != doc.space.access_generation {
-            return Err(SharedSpaceAccessError::StaleAccessGeneration);
-        }
-
+        let doc = self.authorized_document(space_id, requester_device_id, now_ms)?;
         let page_size = self.limits.snapshot_page_size.max(1);
         let total_pages = doc.items.len().div_ceil(page_size).max(1);
         let safe_page = page_index.min(total_pages - 1);
@@ -691,4 +709,24 @@ fn constant_time_eq_hex(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn invalidate_access(doc: &mut SharedSpaceDocument, removed: &[String]) -> Result<(), SharedSpaceAccessError> {
+    let previous = doc.space.access_generation;
+    doc.space.access_generation = previous.checked_add(1).ok_or(SharedSpaceAccessError::StaleAccessGeneration)?;
+    doc.space.catalog_revision = doc.space.catalog_revision.checked_add(1).ok_or(SharedSpaceAccessError::StaleAccessGeneration)?;
+    for member in &mut doc.members {
+        if member.access_generation == previous && matches!(member.status, MembershipStatus::Approved | MembershipStatus::Pending) {
+            member.access_generation = doc.space.access_generation;
+        }
+    }
+    for item in &mut doc.items {
+        if let Some(file) = item.file.as_mut() {
+            if removed.contains(&file.source_device_id) {
+                item.deleted = true;
+                file.availability = super::models::SpaceFileAvailability::Unpublished;
+            }
+        }
+    }
+    Ok(())
 }

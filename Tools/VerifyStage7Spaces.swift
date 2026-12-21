@@ -561,6 +561,20 @@ struct VerifyStage7Spaces {
         check(try access.canPerform(.unpublishOtherItem, actorDeviceId: orgIdentity.deviceId, targetItemAuthorId: m1Id.deviceId, spaceId: spaceId, nowMs: baseNow + 400), "organizer can unpublish others item")
         check(!(try access.canPerform(.replaceOtherOriginal, actorDeviceId: orgIdentity.deviceId, targetItemAuthorId: m1Id.deviceId, spaceId: spaceId, nowMs: baseNow + 400)), "organizer cannot replace another peers original")
 
+        let restartedAccess = SharedSpaceAccessController(store: try SharedSpaceStore(directoryURL: accessDir))
+        for (controller, device, key, reason) in [
+            (restartedAccess, outsiderId.deviceId, outsiderId.publicKeyB64, "unknown invite verifier"),
+            (access, orgIdentity.deviceId, outsiderId.publicKeyB64, "organizer impersonation"),
+            (access, m1Id.deviceId, outsiderId.publicKeyB64, "approved key replacement"),
+            (access, outsiderId.deviceId, m1Id.publicKeyB64, "duplicate approved key")
+        ] {
+            let joined = try? controller.submitJoinRequest(
+                spaceId: spaceId, inviteId: inv1.inviteId, providedSecretHashHex: inv1.inviteSecretHashHex,
+                deviceId: device, publicKeyB64: key, displayName: "Guest", isTemporaryGuest: true,
+                nowMs: baseNow + 420)
+            check(joined == nil, "reject " + reason)
+        }
+
         // Invite rotation revokes old link without kicking approved peers
         let inv2 = try access.rotateInvite(spaceId: spaceId, actorDeviceId: orgIdentity.deviceId, nowMs: baseNow + 500)
         do {
