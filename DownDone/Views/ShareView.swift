@@ -103,12 +103,14 @@ struct ShareView: View {
 
     private var shareMainColumn: some View {
         VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
+            #if DEBUG
             Picker(L10n.t("Share Mode"), selection: $activeSectionTab) {
                 Text(L10n.t("Direct Transfer")).tag(SharedSpaceSectionTab.directTransfer)
                 Text(L10n.t("Spaces")).tag(SharedSpaceSectionTab.spaces)
             }
             .pickerStyle(.segmented)
             .frame(maxWidth: 320)
+            #endif
 
             if activeSectionTab == .spaces {
                 SharedSpacesView()

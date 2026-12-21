@@ -405,7 +405,7 @@ export function ShareView({
   return (
     <main className={phoneRequestPending ? 'page share-page share-request-pending' : 'page share-page'}>
       <div className="share-main-column">
-      <div className="share-row-actions" role="tablist" aria-label={t('share')}>
+      {import.meta.env.DEV && <div className="share-row-actions" role="tablist" aria-label={t('share')}>
         <button
           type="button"
           role="tab"
@@ -424,8 +424,8 @@ export function ShareView({
         >
           {t('spaces')}
         </button>
-      </div>
-      {sectionTab === 'spaces' ? (
+      </div>}
+      {import.meta.env.DEV && sectionTab === 'spaces' ? (
         <SharedSpacesPanel onError={onError} />
       ) : (
       <>

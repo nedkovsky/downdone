@@ -757,8 +757,11 @@ pub struct AppState {
     pub p2p_receives: Mutex<HashMap<String, ActiveP2pReceive>>,
     pub p2p_receive_offsets: Mutex<HashMap<String, HashMap<u32, u64>>>,
     pub p2p_resume_store: P2pResumeStore,
+    #[cfg(debug_assertions)]
     pub shared_spaces_store: Arc<SharedSpaceStore>,
+    #[cfg(debug_assertions)]
     pub shared_spaces_identity: Arc<SpaceDeviceIdentity>,
+    #[cfg(debug_assertions)]
     pub shared_spaces_active_invites: Mutex<HashMap<String, SharedSpaceInviteLink>>,
     pub open_targets: Arc<OpenTargetInbox>,
     pub system_remotes: Arc<RwLock<Vec<RemoteConnection>>>,
@@ -1029,11 +1032,14 @@ impl AppState {
             temp_dir.join("mobile-transfer"),
         );
         let ftp_receiver = downdone_core::lan::ftp::FtpReceiver::new(secrets.clone());
+        #[cfg(debug_assertions)]
         let shared_spaces_store = Arc::new(
             SharedSpaceStore::open(dir.join("spaces"))
                 .map_err(|e| CommandError::new("spaces", e.to_string()))?,
         );
+        #[cfg(debug_assertions)]
         let space_key_store = SecretStoreSpaceKeyStore::new(secrets.clone());
+        #[cfg(debug_assertions)]
         let shared_spaces_identity = Arc::new(
             SpaceDeviceIdentity::load_or_create(&space_key_store)
                 .map_err(|e| CommandError::new("spaces", e.to_string()))?,
@@ -1070,8 +1076,11 @@ impl AppState {
             p2p_receives: Mutex::new(HashMap::new()),
             p2p_receive_offsets: Mutex::new(HashMap::new()),
             p2p_resume_store,
+            #[cfg(debug_assertions)]
             shared_spaces_store,
+            #[cfg(debug_assertions)]
             shared_spaces_identity,
+            #[cfg(debug_assertions)]
             shared_spaces_active_invites: Mutex::new(HashMap::new()),
             open_targets: Arc::new(OpenTargetInbox::default()),
             system_remotes,

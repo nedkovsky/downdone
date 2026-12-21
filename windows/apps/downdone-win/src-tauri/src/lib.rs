@@ -7,6 +7,7 @@ mod mobile_transfer;
 #[cfg(not(windows))]
 pub mod platform_fallback;
 pub mod settings;
+#[cfg(debug_assertions)]
 pub mod spaces_commands;
 pub mod state;
 
@@ -579,25 +580,45 @@ pub fn run() {
             commands::hide_to_tray,
             commands::quit_app,
             commands::update_tray_labels,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_list,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_create,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_get_detail,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_publish_paths,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_relink_item,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_unpublish_item,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_rotate_invite,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_set_view_mode,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_parse_invite_link,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_create_note,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_update_note,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_create_link,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_move_board_item,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_get_item_thumbnail,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_approve_member,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_revoke_member,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_change_member_role,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_save_space,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_close_space,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_leave_space
         ])
         .build(tauri::generate_context!())
