@@ -319,6 +319,10 @@ final class PreviewService: ObservableObject {
                 guard !Task.isCancelled, let self, self.activeRequestID == requestID else { return }
                 self.state = .loaded(loaded)
                 if loaded.format.kind != .pdf {
+                    // Keep the foreground version check immediate. Only speculate
+                    // about neighbors once the selection has settled.
+                    try await Task.sleep(for: .milliseconds(150))
+                    guard self.activeRequestID == requestID, !Task.isCancelled else { return }
                     self.scheduleNeighborPrefetch(around: index)
                 }
             } catch is CancellationError {

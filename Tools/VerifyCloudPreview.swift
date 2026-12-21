@@ -318,6 +318,7 @@ struct VerifyCloudPreview {
     static func testPreviewServiceLargeFileGateAndRapidSwitch() async throws {
         let listener = try NWListener(using: .tcp, on: .any)
         let queue = DispatchQueue(label: "verify-2gb-gate")
+        let headCount = CounterBox()
         let fullGetCountBox = CounterBox()
         let jpeg = makeSolidJPEG(width: 120, height: 80)
 
@@ -339,6 +340,7 @@ struct VerifyCloudPreview {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
                     let req = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
                     if req.hasPrefix("HEAD ") {
+                        headCount.increment()
                         let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\nAccept-Ranges: none\r\nETag: \"huge-v1\"\r\nConnection: close\r\n\r\n"
                         conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
                     } else if req.contains("/huge") {
@@ -417,6 +419,26 @@ struct VerifyCloudPreview {
         } else {
             try expect(false, "Expected item-5 loaded, got \(service.state)")
         }
+        // The visible item is local. Only a speculative neighbor can contact the server.
+        let initialHeads = headCount.value
+        service.open(item: list[0], in: [list[0], hugeItem])
+        for _ in 0..<100 {
+            if case .loaded = service.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .loaded = service.state else {
+            try expect(false, "Local foreground preview did not settle")
+            return
+        }
+        service.close()
+        try await Task.sleep(for: .milliseconds(250))
+        try expect(headCount.value == initialHeads, "Closing a preview cancels deferred neighbor requests")
+        service.open(item: list[0], in: [list[0], hugeItem])
+        for _ in 0..<100 where headCount.value == initialHeads {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try expect(headCount.value > initialHeads, "A settled preview still checks its neighbor")
+        service.close()
         print("OK: PreviewService 2 GB confirmation gate & rapid switch")
     }
 
