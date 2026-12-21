@@ -6,6 +6,11 @@ struct MediaComponentUpdater: Sendable {
     static let releasesAPI = URL(string: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")!
     static let maximumBinarySize = 96 * 1_024 * 1_024
 
+    enum ProgressStage: Sendable, Equatable {
+        case downloading(fraction: Double?)
+        case verifying
+    }
+
     enum UpdateError: LocalizedError {
         case response
         case signature
@@ -40,8 +45,13 @@ struct MediaComponentUpdater: Sendable {
         return tag
     }
 
-    func install(version: String, in store: YTDLPUpdateStore) async throws {
+    func install(
+        version: String,
+        in store: YTDLPUpdateStore,
+        onProgress: (@Sendable (ProgressStage) -> Void)? = nil
+    ) async throws {
         guard Self.isReleaseVersion(version) else { throw UpdateError.response }
+        onProgress?(.downloading(fraction: nil))
         let base = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/download/\(version)/")!
         async let checksums = fetch(base.appendingPathComponent("SHA2-256SUMS"), limit: 65_536)
         async let signature = fetch(base.appendingPathComponent("SHA2-256SUMS.sig"), limit: 8_192)
@@ -59,9 +69,13 @@ struct MediaComponentUpdater: Sendable {
         _ = try await fetch(
             base.appendingPathComponent(YTDLPReleaseSignature.assetName),
             limit: Self.maximumBinarySize,
-            output: file
+            output: file,
+            onProgress: { fraction in
+                onProgress?(.downloading(fraction: fraction))
+            }
         )
         try file.close()
+        onProgress?(.verifying)
         guard await DependencyManager.sha256Hex(ofFileAt: binary) == digest else {
             throw UpdateError.integrity
         }
@@ -81,13 +95,22 @@ struct MediaComponentUpdater: Sendable {
         try store.activate(release, stagedBinary: binary, digest: digest)
     }
 
-    private func fetch(_ url: URL, limit: Int, output: FileHandle? = nil) async throws -> Data {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+    private func fetch(
+        _ url: URL,
+        limit: Int,
+        output: FileHandle? = nil,
+        onProgress: ((Double?) -> Void)? = nil
+    ) async throws -> Data {
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: output == nil ? 30 : 120
+        )
         request.setValue("DownDone/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               let finalURL = http.url, finalURL.scheme == "https",
-              ["api.github.com", "github.com", "release-assets.githubusercontent.com"].contains(finalURL.host ?? ""),
+              ["api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"].contains(finalURL.host ?? ""),
               response.expectedContentLength <= Int64(limit) else {
             throw UpdateError.response
         }
@@ -100,6 +123,10 @@ struct MediaComponentUpdater: Sendable {
             if let output, data.count == 64 * 1_024 {
                 try output.write(contentsOf: data)
                 data.removeAll(keepingCapacity: true)
+                let fraction = response.expectedContentLength > 0
+                    ? min(1.0, Double(count) / Double(response.expectedContentLength))
+                    : nil
+                onProgress?(fraction)
             }
         }
         guard count > 0 else { throw UpdateError.response }

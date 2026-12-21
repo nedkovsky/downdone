@@ -151,10 +151,11 @@ struct ContentView: View {
             }
         }
         .ignoresSafeArea(.container, edges: .top)
-        .task {
+        .onAppear {
             AppTrayController.shared?.downloadManager = downloads
-            await appModel.start()
-            updater.start()
+            appModel.startInBackground {
+                updater.start()
+            }
         }
         .onChange(of: appModel.activeRoute, initial: true) { _, route in
             appModel.lanShareManager.setSharingVisible(route == .share, browsingFromHome: route == .home)

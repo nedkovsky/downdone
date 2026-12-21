@@ -177,7 +177,7 @@ final class Aria2DownloadEngine: PausableDownloadEngine {
                 executableURL: aria2URL,
                 arguments: arguments,
                 timeout: 24 * 60 * 60,
-                environment: Aria2RuntimeEnvironment.values()
+                environment: Aria2RuntimeEnvironment.values(for: aria2URL)
             )
         }
         defer { processTask.cancel() }

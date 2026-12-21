@@ -3,17 +3,22 @@ import Foundation
 /// aria2 loads the OpenSSL legacy provider unconditionally for BitTorrent RC4.
 /// The provider module travels with the app; point aria2 at it when present.
 enum Aria2RuntimeEnvironment {
-    static func values() -> [String: String] {
-        let modules = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Frameworks/ossl-modules", isDirectory: true)
+    static func values(for executableURL: URL) -> [String: String] {
+        let standardized = executableURL.standardizedFileURL
+        let helpersDir = standardized.deletingLastPathComponent()
+        guard helpersDir.lastPathComponent == "Helpers" else { return [:] }
+        let contentsDir = helpersDir.deletingLastPathComponent()
+        guard contentsDir.lastPathComponent == "Contents" else { return [:] }
+        let modules = contentsDir
+            .appendingPathComponent("Frameworks/ossl-modules", isDirectory: true)
         guard FileManager.default.fileExists(
             atPath: modules.appendingPathComponent("legacy.dylib").path
         ) else { return [:] }
         return ["OPENSSL_MODULES": modules.path]
     }
 
-    static func merging(_ base: [String: String]) -> [String: String] {
-        values().merging(base) { current, _ in current }
+    static func merging(_ base: [String: String], for executableURL: URL) -> [String: String] {
+        values(for: executableURL).merging(base) { current, _ in current }
     }
 }
 
@@ -73,7 +78,7 @@ enum Aria2Locator {
                 executableURL: url,
                 arguments: ["--version"],
                 timeout: 10,
-                environment: Aria2RuntimeEnvironment.values()
+                environment: Aria2RuntimeEnvironment.values(for: url)
             )
         } catch {
             throw Aria2LocatorError.versionFailed(error.localizedDescription)

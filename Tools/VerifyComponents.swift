@@ -240,6 +240,54 @@ struct VerifyComponents {
             "для незнакомых компонентов системные пути не выдумываются"
         )
 
+        // --- 10a. Область действия OPENSSL_MODULES для aria2 -----------------
+
+        print("— Aria2RuntimeEnvironment: только для встроенного aria2c")
+        let osslModulesDir = frameworks.appendingPathComponent("ossl-modules", isDirectory: true)
+        try? fm.createDirectory(at: osslModulesDir, withIntermediateDirectories: true)
+        try? fm.copyItem(
+            at: URL(fileURLWithPath: "Vendor/Modules/legacy.dylib"),
+            to: osslModulesDir.appendingPathComponent("legacy.dylib")
+        )
+        let bundledAria2URL = helpers.appendingPathComponent("aria2c")
+        let bundledEnv = Aria2RuntimeEnvironment.values(for: bundledAria2URL)
+        check(
+            bundledEnv["OPENSSL_MODULES"] == osslModulesDir.standardizedFileURL.path,
+            "для встроенного aria2c задаётся OPENSSL_MODULES на Frameworks/ossl-modules"
+        )
+        let brewAria2URL = URL(fileURLWithPath: "/opt/homebrew/bin/aria2c")
+        check(
+            Aria2RuntimeEnvironment.values(for: brewAria2URL).isEmpty,
+            "для системного Homebrew aria2c OPENSSL_MODULES не передаётся"
+        )
+        check(
+            Aria2RuntimeEnvironment.merging(["NO_PROXY": ""], for: brewAria2URL) == ["NO_PROXY": ""],
+            "merging сохраняет пользовательские переменные для внешнего aria2c"
+        )
+
+        // --- 10b. Отменённая валидация не отравляет DependencyManager --------
+
+        print("— Отмена валидации не записывает Not found")
+        let cancelledManager = DependencyManager(
+            locator: noSystem,
+            bundleURLProvider: { goodBundle },
+            defaults: makeDefaults()
+        )
+        let cancelledTask = Task {
+            await cancelledManager.validateAll()
+        }
+        cancelledTask.cancel()
+        await cancelledTask.value
+        check(
+            cancelledManager.syncCandidateURL(for: .aria2)?.standardizedFileURL == bundledAria2URL.standardizedFileURL,
+            "отменённый validateAll не сбрасывает syncCandidateURL(for: .aria2) в nil"
+        )
+        let recoveredAria2 = await cancelledManager.validate(.aria2)
+        check(
+            recoveredAria2.isAvailable && recoveredAria2.source == .bundled && recoveredAria2.state == .ready,
+            "повторная валидация aria2 после отмены возвращает bundled/ready"
+        )
+
         // --- Итог ------------------------------------------------------------
 
         try? fm.removeItem(at: fixtureRoot)

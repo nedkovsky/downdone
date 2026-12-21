@@ -516,7 +516,7 @@ final class RcloneDownloadEngine: PausableDownloadEngine {
                         executableURL: aria2URL,
                         arguments: aria2Arguments,
                         timeout: Self.downloadTimeout,
-                        environment: Aria2RuntimeEnvironment.values()
+                        environment: Aria2RuntimeEnvironment.values(for: aria2URL)
                     )
                     aria2Monitor.markFinished(result: result)
                     return result

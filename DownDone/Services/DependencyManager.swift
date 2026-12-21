@@ -250,6 +250,7 @@ final class DependencyManager: @unchecked Sendable {
     /// выполняются вне главного потока.
     @discardableResult
     func validate(_ id: DependencyComponentID, waitForCurrent: Bool = false) async -> ComponentStatus {
+        guard !Task.isCancelled else { return status(for: id) }
         while !state.withLock({ $0.isValidating.insert(id).inserted }) {
             guard waitForCurrent, !Task.isCancelled else { return status(for: id) }
             try? await Task.sleep(for: .milliseconds(50))
@@ -257,6 +258,7 @@ final class DependencyManager: @unchecked Sendable {
         defer {
             _ = state.withLock { $0.isValidating.remove(id) }
         }
+        guard !Task.isCancelled else { return status(for: id) }
 
         guard let descriptor = descriptor(for: id) else {
             let missing = ComponentStatus.unavailable(
@@ -268,7 +270,9 @@ final class DependencyManager: @unchecked Sendable {
             return missing
         }
 
-        let outcome = await validateDescriptor(descriptor)
+        guard let outcome = await validateDescriptor(descriptor) else {
+            return status(for: id)
+        }
         store(outcome.status, resolved: outcome.url, for: id)
         return outcome.status
     }
@@ -276,6 +280,7 @@ final class DependencyManager: @unchecked Sendable {
     /// Проверяет все зарегистрированные компоненты последовательно.
     func validateAll() async {
         for id in componentIDs() {
+            guard !Task.isCancelled else { break }
             // Если другой вызов уже проверяет этот компонент, ждём его результат:
             // иначе статус остаётся «ещё не проверен» и приложение ложно считает
             // компонент отсутствующим.
@@ -283,14 +288,17 @@ final class DependencyManager: @unchecked Sendable {
         }
     }
 
-    func installYTDLPUpdate(version: String) async throws {
+    func installYTDLPUpdate(
+        version: String,
+        onProgress: (@Sendable (MediaComponentUpdater.ProgressStage) -> Void)? = nil
+    ) async throws {
         guard let ytdlpUpdates,
               let descriptor = descriptor(for: .ytDlp),
               userPath(for: .ytDlp) == nil,
               MediaComponentUpdater.compare(version, descriptor.pinnedVersion) == .orderedDescending else {
             throw MediaComponentUpdater.UpdateError.response
         }
-        try await MediaComponentUpdater(runner: runner).install(version: version, in: ytdlpUpdates)
+        try await MediaComponentUpdater(runner: runner).install(version: version, in: ytdlpUpdates, onProgress: onProgress)
         let status = await validate(.ytDlp, waitForCurrent: true)
         guard status.source == .verifiedUpdate, status.version == version else {
             throw MediaComponentUpdater.UpdateError.executable
@@ -321,7 +329,8 @@ final class DependencyManager: @unchecked Sendable {
         let url: URL?
     }
 
-    private func validateDescriptor(_ descriptor: DependencyDescriptor) async -> ValidationOutcome {
+    private func validateDescriptor(_ descriptor: DependencyDescriptor) async -> ValidationOutcome? {
+        guard !Task.isCancelled else { return nil }
         var notes: [String] = []
         var lastFailure: String?
 
@@ -335,6 +344,8 @@ final class DependencyManager: @unchecked Sendable {
             case .failure(let message):
                 lastFailure = message
                 notes.append(L10n.f("Selected custom file could not be used: %@", message))
+            case .cancelled:
+                return nil
             }
         }
 
@@ -356,6 +367,8 @@ final class DependencyManager: @unchecked Sendable {
                     return ValidationOutcome(status: status, url: candidate.url)
                 case .failure(let message):
                     notes.append(message)
+                case .cancelled:
+                    return nil
                 }
             }
         }
@@ -369,6 +382,7 @@ final class DependencyManager: @unchecked Sendable {
             switch await validateExecutable(downloaded.url, descriptor: descriptor, source: .downloaded, integrityVerified: true, additionalWarning: nil) {
             case .success(let status): return ValidationOutcome(status: status, url: downloaded.url)
             case .failure(let message): notes.append(message)
+            case .cancelled: return nil
             }
         }
 
@@ -380,6 +394,8 @@ final class DependencyManager: @unchecked Sendable {
             case .failure(let message):
                 lastFailure = message
                 notes.append(L10n.f("Bundled: %@", message))
+            case .cancelled:
+                return nil
             }
         }
 
@@ -387,11 +403,13 @@ final class DependencyManager: @unchecked Sendable {
             switch await validateExecutable(downloaded.url, descriptor: descriptor, source: .downloaded, integrityVerified: true, additionalWarning: nil) {
             case .success(let status): return ValidationOutcome(status: status, url: downloaded.url)
             case .failure(let message): notes.append(message)
+            case .cancelled: return nil
             }
         }
 
         // 3. Системные пути.
         for path in locator.systemCandidatePaths(executableName: descriptor.executableName) {
+            guard !Task.isCancelled else { return nil }
             let url = URL(fileURLWithPath: path)
             switch await validateExternal(url, descriptor: descriptor, source: .system) {
             case .success(let status):
@@ -414,9 +432,12 @@ final class DependencyManager: @unchecked Sendable {
                 return ValidationOutcome(status: status, url: url)
             case .failure(let message):
                 lastFailure = message
+            case .cancelled:
+                return nil
             }
         }
 
+        guard !Task.isCancelled else { return nil }
         let message: String
         if let lastFailure {
             message = "\(descriptor.purposeDescription) \(lastFailure)"
@@ -437,12 +458,14 @@ final class DependencyManager: @unchecked Sendable {
     private enum ValidationStep {
         case success(ComponentStatus)
         case failure(String)
+        case cancelled
     }
 
     private func validateBundled(
         _ url: URL,
         descriptor: DependencyDescriptor
     ) async -> ValidationStep {
+        guard !Task.isCancelled else { return .cancelled }
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .failure(L10n.t("Bundled file is missing."))
         }
@@ -451,6 +474,7 @@ final class DependencyManager: @unchecked Sendable {
         }
 
         let actualHash = await Self.sha256Hex(ofFileAt: url)
+        guard !Task.isCancelled else { return .cancelled }
         guard let actualHash, actualHash == descriptor.bundledSHA256.lowercased() else {
             return .failure(
                 L10n.t("Bundled file integrity check failed (SHA-256 mismatch).")
@@ -468,8 +492,10 @@ final class DependencyManager: @unchecked Sendable {
             additionalWarning: nil
         )
         for _ in 0..<2 {
+            if case .cancelled = result { return .cancelled }
             guard case .failure = result, !Task.isCancelled else { break }
             try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return .cancelled }
             result = await validateExecutable(
                 url,
                 descriptor: descriptor,
@@ -486,6 +512,7 @@ final class DependencyManager: @unchecked Sendable {
         descriptor: DependencyDescriptor,
         source: DependencyComponentSource
     ) async -> ValidationStep {
+        guard !Task.isCancelled else { return .cancelled }
         guard FileManager.default.isExecutableFile(atPath: url.path) else {
             return .failure(L10n.t("File not found or not executable."))
         }
@@ -512,6 +539,7 @@ final class DependencyManager: @unchecked Sendable {
         additionalWarning additional: String?,
         expectedVersion: String? = nil
     ) async -> ValidationStep {
+        guard !Task.isCancelled else { return .cancelled }
         let architectures = MachOArchitecture.architectures(ofFileAt: url)
         if architectures.isEmpty {
             return .failure(L10n.t("File is not a Mach-O executable."))
@@ -529,10 +557,13 @@ final class DependencyManager: @unchecked Sendable {
                 executableURL: url,
                 arguments: expectedVersion == nil ? descriptor.versionArguments : ["--ignore-config", "--version"],
                 timeout: 15,
-                environment: descriptor.id == .aria2 ? Aria2RuntimeEnvironment.values() : nil,
+                environment: descriptor.id == .aria2 ? Aria2RuntimeEnvironment.values(for: url) : nil,
                 onOutput: nil
             )
         } catch {
+            if error is CancellationError || Task.isCancelled {
+                return .cancelled
+            }
             return .failure(L10n.f("Failed to launch: %@", error.localizedDescription))
         }
 

@@ -67,8 +67,15 @@ private struct ComponentsSectionContent: View {
                     Text(L10n.f("Component updates available: %lld", appModel.availableComponentUpdates.count))
                         .font(.callout.weight(.medium))
                     Spacer(minLength: 6)
-                    Button(L10n.t("Update all")) {
+                    Button {
                         Task { await appModel.installAllComponentUpdates() }
+                    } label: {
+                        if appModel.isUpdatingComponents {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Text(L10n.t("Update all"))
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -77,10 +84,14 @@ private struct ComponentsSectionContent: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            } else if let message = appModel.componentUpdatesMessage {
+            }
+
+            if let message = appModel.componentUpdatesMessage {
                 Text(message)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(appModel.availableComponentUpdates.isEmpty ? Color.secondary : Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
 
             headerRow
@@ -162,10 +173,17 @@ private struct ComponentsSectionContent: View {
             .buttonStyle(.plain)
 
             if let progress = installer.progress[status.id] {
-                if progress.running {
-                    ProgressView(value: progress.fraction)
+                VStack(alignment: .leading, spacing: 4) {
+                    if progress.running {
+                        ProgressView(value: progress.fraction)
+                            .progressViewStyle(.linear)
+                    }
+                    Text(progress.message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
-                Text(progress.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                .padding(.leading, 20)
             }
             if let offer = appModel.availableComponentUpdates[status.id] {
                 HStack(spacing: 8) {
@@ -173,8 +191,15 @@ private struct ComponentsSectionContent: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Color.accentColor)
                     Spacer(minLength: 4)
-                    Button(L10n.t("Update")) {
+                    Button {
                         Task { await appModel.installComponentUpdate(status.id) }
+                    } label: {
+                        if installer.progress[status.id]?.running == true {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Text(L10n.t("Update"))
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)

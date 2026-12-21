@@ -73,6 +73,10 @@ enum InstallError: LocalizedError {
         isInstallingMissing || progress.values.contains(where: { $0.running })
     }
 
+    func setProgress(_ id: DependencyComponentID, fraction: Double?, message: String, running: Bool) {
+        progress[id] = Progress(fraction: fraction, message: message, running: running)
+    }
+
     private struct Release {
         let url: String; let archiveHash: String; let member: String?
     }

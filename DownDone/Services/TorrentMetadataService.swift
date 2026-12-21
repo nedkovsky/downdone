@@ -154,7 +154,7 @@ struct TorrentMetadataService: TorrentMetadataFetching {
                 executableURL: executable,
                 arguments: arguments,
                 timeout: max(timeout + 15, 30),
-                environment: Aria2RuntimeEnvironment.merging(["NO_PROXY": "", "no_proxy": ""]),
+                environment: Aria2RuntimeEnvironment.merging(["NO_PROXY": "", "no_proxy": ""], for: executable),
                 onOutput: nil
             )
         }

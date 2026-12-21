@@ -258,6 +258,7 @@ final class AppModel: ObservableObject {
 
     private let browsers: BrowserStore
     private var hasStarted = false
+    private var startTask: Task<Void, Never>?
     private var startupFinished = false
     private var startupPromptsTask: Task<Void, Never>?
     private var presentLinkSheetTask: Task<Void, Never>?
@@ -546,6 +547,15 @@ final class AppModel: ObservableObject {
 
     // MARK: - Lifecycle
 
+    func startInBackground(onComplete: (@MainActor () -> Void)? = nil) {
+        guard startTask == nil, !hasStarted else { return }
+        startTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.start()
+            onComplete?()
+        }
+    }
+
     func start() async {
         guard !hasStarted else { return }
         hasStarted = true
@@ -613,19 +623,21 @@ final class AppModel: ObservableObject {
         hasEvaluatedComponentPrompt = true
 
         let dismissed = UserDefaults.standard.bool(forKey: Self.componentSetupPromptDismissedKey)
-        guard !missingDownloadableComponents.isEmpty, !dismissed else {
+        let unavailableComponents = components.filter { !$0.isAvailable }
+        guard !unavailableComponents.isEmpty else {
             evaluateTorrentAssociationPromptIfNeeded()
             return
         }
-        // Прежде чем просить скачать компоненты, ещё раз проверяем отсутствующие:
-        // первая проверка могла споткнуться о временный сбой при холодном запуске.
+        // Прежде чем объявлять компоненты отсутствующими или просить скачать их,
+        // ещё раз проверяем все недоступные (включая aria2): первая проверка могла
+        // споткнуться о временный сбой при холодном запуске.
         Task { @MainActor [weak self] in
             guard let self else { return }
-            for status in self.missingDownloadableComponents {
+            for status in unavailableComponents {
                 await self.dependencyManager.validate(status.id, waitForCurrent: true)
             }
             self.syncPublishersFromDependencies()
-            if self.missingDownloadableComponents.isEmpty {
+            if self.missingDownloadableComponents.isEmpty || dismissed {
                 self.evaluateTorrentAssociationPromptIfNeeded()
             } else if self.showingLinkSheet {
                 self.hasEvaluatedComponentPrompt = false
@@ -832,13 +844,31 @@ final class AppModel: ObservableObject {
     private func applyComponentUpdate(_ offer: ComponentUpdateOffer) async {
         switch offer.source {
         case .ytdlpOfficial:
+            let installer = componentInstaller
+            installer.setProgress(.ytDlp, fraction: nil, message: L10n.t("Downloading…"), running: true)
+            ytdlpUpdateStatus = L10n.t("Downloading update…")
             do {
-                try await dependencyManager.installYTDLPUpdate(version: offer.availableVersion)
+                try await dependencyManager.installYTDLPUpdate(
+                    version: offer.availableVersion,
+                    onProgress: { stage in
+                        Task { @MainActor in
+                            switch stage {
+                            case .downloading(let fraction):
+                                installer.setProgress(.ytDlp, fraction: fraction, message: L10n.t("Downloading…"), running: true)
+                            case .verifying:
+                                installer.setProgress(.ytDlp, fraction: nil, message: L10n.t("Verifying…"), running: true)
+                            }
+                        }
+                    }
+                )
                 availableComponentUpdates.removeValue(forKey: offer.id)
                 availableYTDLPVersion = nil
+                installer.setProgress(.ytDlp, fraction: 1, message: L10n.t("Updated"), running: false)
                 ytdlpUpdateStatus = L10n.f("yt-dlp is up to date (%@).", offer.availableVersion)
             } catch {
+                installer.setProgress(.ytDlp, fraction: nil, message: error.localizedDescription, running: false)
                 componentUpdatesMessage = error.localizedDescription
+                ytdlpUpdateStatus = error.localizedDescription
             }
         case .signedManifest(let entry):
             let ok = await componentInstaller.installManifestUpdate(offer.id, entry: entry)
@@ -879,13 +909,30 @@ final class AppModel: ObservableObject {
     func installYTDLPUpdate() async {
         guard !isCheckingYTDLPUpdate, let version = availableYTDLPVersion else { return }
         isCheckingYTDLPUpdate = true
+        let installer = componentInstaller
+        installer.setProgress(.ytDlp, fraction: nil, message: L10n.t("Downloading…"), running: true)
         ytdlpUpdateStatus = L10n.t("Downloading update…")
         defer { isCheckingYTDLPUpdate = false }
         do {
-            try await dependencyManager.installYTDLPUpdate(version: version)
+            try await dependencyManager.installYTDLPUpdate(
+                version: version,
+                onProgress: { stage in
+                    Task { @MainActor in
+                        switch stage {
+                        case .downloading(let fraction):
+                            installer.setProgress(.ytDlp, fraction: fraction, message: L10n.t("Downloading…"), running: true)
+                        case .verifying:
+                            installer.setProgress(.ytDlp, fraction: nil, message: L10n.t("Verifying…"), running: true)
+                        }
+                    }
+                }
+            )
+            availableComponentUpdates.removeValue(forKey: .ytDlp)
             availableYTDLPVersion = nil
+            installer.setProgress(.ytDlp, fraction: 1, message: L10n.t("Updated"), running: false)
             ytdlpUpdateStatus = L10n.f("yt-dlp is up to date (%@).", version)
         } catch {
+            installer.setProgress(.ytDlp, fraction: nil, message: error.localizedDescription, running: false)
             ytdlpUpdateStatus = error.localizedDescription
         }
         syncPublishersFromDependencies()
