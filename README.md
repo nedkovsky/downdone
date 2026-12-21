@@ -54,7 +54,7 @@ Follow progress in one queue, retry failed downloads, and revisit completed down
 
 ## Getting started
 
-- **macOS:** requires macOS 15+ on Apple Silicon. Open the DMG and drag DownDone to Applications. The interface supports 17 languages.
+- **macOS:** requires macOS 15+ on Apple Silicon or Intel. [Intel builds](https://github.com/nedkovsky/downdone/releases/latest/download/DownDone-macOS-x86_64.dmg) require manual updates. Open the DMG and drag DownDone to Applications. The interface supports 17 languages.
 - **Windows:** launch the application and install missing tools from **Settings → Components**. Updates are available in **Settings → Updates**.
 
 The macOS app includes its download engines; Homebrew and Python setup are not required. Open **Storages → Add Storage** to connect a cloud account, or **Share** to transfer files to nearby devices.

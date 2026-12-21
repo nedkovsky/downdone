@@ -23,11 +23,9 @@
 #   CODESIGN_IDENTITY="Developer ID Application: ..." scripts/build-dist.sh
 #   NOTARIZE_PROFILE=notarytool-profile KEYCHAIN_PROFILE=... (см. SIGNING)
 #
-# По умолчанию собирается лёгкий бандл (BUNDLE_COMPONENTS=none): встраиваются
-# только OpenSSL.framework (для libdatachannel) и Contents/Resources/LICENSES/,
-# а CLI-компоненты (rclone, yt-dlp, ffmpeg, ffprobe, qjs) скачиваются по
-# требованию из приложения. С флагом --bundled-components (BUNDLE_COMPONENTS=full)
-# встраиваются бинарники из Vendor/Binaries (см. Vendor/bundled-components.json).
+# По умолчанию BUNDLE_COMPONENTS=full включает все шесть CLI-компонентов,
+# библиотеки и WebRTC. Для выпусков сохранять полную поставку.
+# --no-bundled-components предназначен только для разработки.
 
 set -euo pipefail
 
