@@ -262,6 +262,9 @@ export class P2pSenderSession {
   private bufferWaiters: Array<() => void> = [];
   private streamingAbort = false;
   private bytesSentByFile = new Map<number, number>();
+  // Completion of one file is scoped to a channel. Hashes for the final
+  // transfer acknowledgement must survive a reconnect, unlike this set.
+  private completedOnChannel = new Set<number>();
   private verifiedSentHashes = new Map<number, string>();
   private selectedFileIds: Set<number> | null = null;
   private transferStartMs = 0;
@@ -589,6 +592,7 @@ export class P2pSenderSession {
 
       const authSender = await computeAuthMessage(authKey, this.transcriptHash, 'sender');
       if (!this.dc || this.dc.readyState !== 'open') return;
+      this.completedOnChannel.clear();
       this.dc.send(authSender);
 
       const wireManifest: Record<string, unknown> = {
@@ -905,12 +909,13 @@ export class P2pSenderSession {
     tailHash?: string | null;
   }): Promise<void> {
     if (!this.manifest || !this.sendId) throw new Error('Missing send manifest');
-    if (this.selectedFileIds !== null && !this.selectedFileIds.has(req.fileId)) {
+    const alreadySent = this.completedOnChannel.has(req.fileId);
+    if (alreadySent || (this.selectedFileIds !== null && !this.selectedFileIds.has(req.fileId))) {
       await this.sendEncrypted(
         encodeJsonInner(INNER_RANGE_ACK, {
           fileId: req.fileId,
           ok: false,
-          reason: 'Requested file is not in selected subset',
+          reason: alreadySent ? 'File already sent on this channel' : 'Requested file is not in selected subset',
           acceptedOffset: 0,
           chunkSize: SENDER_CHUNK_SIZE,
         }),
@@ -991,17 +996,19 @@ export class P2pSenderSession {
 
   private async streamFile(fileId: number, totalSize: number, startOffset: number): Promise<void> {
     if (!this.sendId) return;
+    const channel = this.dc;
     let offset = startOffset;
 
     while (offset < totalSize) {
-      if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+      if (channel !== this.dc || this.streamingAbort || isTerminal(this.snapshot.status)) return;
       const toRead = Math.min(SENDER_CHUNK_SIZE, totalSize - offset);
       await this.waitForCredit(toRead);
-      if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+      if (channel !== this.dc || this.streamingAbort || isTerminal(this.snapshot.status)) return;
       await this.waitForBufferDrain();
-      if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+      if (channel !== this.dc || this.streamingAbort || isTerminal(this.snapshot.status)) return;
 
       const chunkB64 = await this.p2pApi.p2pReadChunk(this.sendId, fileId, offset, toRead);
+      if (channel !== this.dc || this.streamingAbort) return;
       const chunkBytes = base64ToBytes(chunkB64);
       if (chunkBytes.byteLength === 0) {
         throw new Error('Unexpected EOF reading file chunk');
@@ -1009,15 +1016,17 @@ export class P2pSenderSession {
 
       this.availableCredit = Math.max(0, this.availableCredit - chunkBytes.byteLength);
       await this.sendEncrypted(encodeChunkInner(fileId, offset, chunkBytes));
+      if (channel !== this.dc) return;
       offset += chunkBytes.byteLength;
       this.bytesSentByFile.set(fileId, offset);
       this.reportProgress(false);
     }
 
-    if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+    if (channel !== this.dc || this.streamingAbort || isTerminal(this.snapshot.status)) return;
     const sha256 = await this.p2pApi.p2pFileSha256(this.sendId, fileId);
-    if (this.streamingAbort || isTerminal(this.snapshot.status)) return;
+    if (channel !== this.dc || this.streamingAbort || isTerminal(this.snapshot.status)) return;
     this.verifiedSentHashes.set(fileId, sha256);
+    this.completedOnChannel.add(fileId);
 
     await this.sendEncrypted(
       encodeJsonInner(INNER_FILE_COMPLETE, {
@@ -1027,6 +1036,7 @@ export class P2pSenderSession {
       }),
     );
 
+    if (channel !== this.dc) return;
     this.phase = 'ready';
     this.reportProgress(true);
   }

@@ -422,3 +422,88 @@ test('Windows P2pSenderSession: old receiver backward compatibility (no SELECT_F
   assert.equal(h.getCompleteCalls(), 1);
   assert.equal(h.session.getSnapshot().status, 'completed');
 });
+
+test('Stage 8.4: non-sequential selection is order-independent and duplicate/unknown ids are rejected', async () => {
+  const h = await setupSenderHarness(100);
+  const conn = await h.connectReceiver(MODE_INITIAL);
+
+  // Duplicate card must not silently collapse into a smaller set.
+  await conn.sendToSender(encodeJsonInner(INNER_SELECT_FILES, { fileIds: [3, 3, 98] }));
+  const dupAck = decodeJsonInner(await conn.recvFromSender(), INNER_SELECT_ACK);
+  assert.equal(dupAck.ok, false);
+  assert.match(String(dupAck.reason), /duplicate/i);
+  assert.equal(dupAck.selectedCount, 0);
+
+  // An id that is not in the manifest must not be ignored.
+  await conn.sendToSender(encodeJsonInner(INNER_SELECT_FILES, { fileIds: [3, 999] }));
+  const unknownAck = decodeJsonInner(await conn.recvFromSender(), INNER_SELECT_ACK);
+  assert.equal(unknownAck.ok, false);
+  assert.match(String(unknownAck.reason), /unknown/i);
+
+  // The same three cards in reverse click order are one and the same set.
+  const selectedIds = [98, 3, 47];
+  const expectedTotal = selectedIds.reduce((s, id) => s + h.files[id].data.byteLength, 0);
+  await conn.sendToSender(encodeJsonInner(INNER_SELECT_FILES, { fileIds: selectedIds }));
+  const ack = decodeJsonInner(await conn.recvFromSender(), INNER_SELECT_ACK);
+  assert.equal(ack.ok, true);
+  assert.equal(ack.selectedCount, 3);
+  assert.equal(ack.totalSize, expectedTotal);
+  assert.equal(h.session.getSnapshot().fileCount, 3);
+  assert.equal(h.session.getSnapshot().totalBytes, expectedTotal);
+});
+
+test('Stage 8.4: replayed REQUEST_RANGE after FILE_COMPLETE must not send the file twice', async () => {
+  const h = await setupSenderHarness(100);
+  const conn = await h.connectReceiver(MODE_INITIAL);
+  await conn.sendToSender(encodeJsonInner(INNER_SELECT_FILES, { fileIds: [3] }));
+  decodeJsonInner(await conn.recvFromSender(), INNER_SELECT_ACK);
+
+  const request = encodeJsonInner(INNER_REQUEST_RANGE, {
+    fileId: 3,
+    offset: 0,
+    creditBytes: 1024 * 1024,
+  });
+  await conn.sendToSender(request);
+  const firstAck = decodeJsonInner(await conn.recvFromSender(), INNER_RANGE_ACK);
+  assert.equal(firstAck.ok, true);
+  decodeChunkInner(await conn.recvFromSender());
+  decodeJsonInner(await conn.recvFromSender(), INNER_FILE_COMPLETE);
+  const readsAfterFirst = h.getReadCalls().filter((id) => id === 3).length;
+  assert.equal(readsAfterFirst, 1);
+
+  // The same channel can replay the exact same request. It must be
+  // idempotent: no second ACK with ok:true and no second file body on the wire.
+  await conn.sendToSender(request);
+  const secondAck = decodeJsonInner(await conn.recvFromSender(), INNER_RANGE_ACK);
+  assert.equal(h.getReadCalls().filter((id) => id === 3).length, readsAfterFirst);
+  assert.equal(secondAck.ok, false);
+  assert.equal(h.getCompleteCalls(), 0);
+  assert.equal(h.session.getSnapshot().status, 'transferring');
+
+  // A disconnected receiver may not have persisted the last chunk. Reauthenticate
+  // and allow a verified tail on a fresh channel even after FILE_COMPLETE.
+  const resumed = await h.connectReceiver(MODE_RESUME);
+  await resumed.sendToSender(encodeJsonInner(INNER_SELECT_FILES, { fileIds: [3] }));
+  assert.equal(decodeJsonInner(await resumed.recvFromSender(), INNER_SELECT_ACK).ok, true);
+  const data = h.files[3].data;
+  const offset = 128;
+  await resumed.sendToSender(encodeJsonInner(INNER_REQUEST_RANGE, {
+    fileId: 3, offset, creditBytes: 1024 * 1024, tailHash: sha256Hex(data.subarray(0, offset)),
+  }));
+  const ack = decodeJsonInner(await resumed.recvFromSender(), INNER_RANGE_ACK);
+  assert.equal(ack.ok, true);
+  assert.equal(ack.acceptedOffset, offset);
+  const chunk = decodeChunkInner(await resumed.recvFromSender());
+  assert.deepEqual(Buffer.from(chunk.payload), Buffer.from(data.subarray(offset)));
+  const completed = decodeJsonInner(await resumed.recvFromSender(), INNER_FILE_COMPLETE);
+  assert.equal(completed.sha256, sha256Hex(data));
+  await resumed.sendToSender(request);
+  assert.equal(decodeJsonInner(await resumed.recvFromSender(), INNER_RANGE_ACK).ok, false);
+  assert.equal(h.getReadCalls().filter((id) => id === 3).length, 2);
+  await resumed.sendToSender(encodeJsonInner(INNER_TRANSFER_COMPLETE_ACK, {
+    mode: 'disk_saved',
+    verifiedFiles: [{ fileId: 3, size: data.byteLength, sha256: sha256Hex(data) }],
+  }));
+  assert.equal(h.getCompleteCalls(), 1);
+  assert.equal(h.session.getSnapshot().status, 'completed');
+});
