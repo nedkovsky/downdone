@@ -122,6 +122,7 @@ enum ArchivePathPolicy {
         components: [String],
         inside destinationRoot: URL
     ) throws -> URL {
+        guard !components.isEmpty else { throw ArchiveError.unsafePath(destinationRoot.path) }
         let canonicalRoot = try SecureFiles.canonicalPath(destinationRoot.path)
         let rootURL = URL(fileURLWithPath: canonicalRoot, isDirectory: true)
         var current = rootURL
@@ -129,6 +130,7 @@ enum ArchivePathPolicy {
         var sawMissing = false
 
         for (index, comp) in components.enumerated() {
+            try validateComponent(comp, rawPath: comp)
             current.appendPathComponent(comp, isDirectory: index < components.count - 1)
             var lst = Darwin.stat()
             if lstat(current.path, &lst) == 0 {
@@ -138,20 +140,21 @@ enum ArchivePathPolicy {
                 if (lst.st_mode & S_IFMT) == S_IFLNK {
                     throw ArchiveError.symlinkUnsupported(current.path)
                 }
-                if index < components.count - 1 {
-                    deepestExisting = current
+                guard index == components.count - 1 || (lst.st_mode & S_IFMT) == S_IFDIR else {
+                    throw ArchiveError.unsafePath(current.path)
                 }
+                deepestExisting = current
             } else {
+                guard errno == ENOENT else { throw ArchiveError.unsafePath(current.path) }
                 sawMissing = true
             }
         }
-        let resolvedAncestor = try SecureFiles.canonicalPath(deepestExisting.path)
+        // Compare realpath on both sides, including an existing overwrite target.
+        // Foundation may shorten /private/var to /var only for an existing file.
+        // Any missing suffix consists solely of validated single path components.
+        let resolved = try SecureFiles.canonicalPath(deepestExisting.path)
         let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-        guard resolvedAncestor == canonicalRoot || resolvedAncestor.hasPrefix(prefix) else {
-            throw ArchiveError.unsafePath(current.path)
-        }
-        let standardized = current.standardizedFileURL.path
-        guard standardized == canonicalRoot || standardized.hasPrefix(prefix) else {
+        guard resolved == canonicalRoot || resolved.hasPrefix(prefix) else {
             throw ArchiveError.unsafePath(current.path)
         }
         return current

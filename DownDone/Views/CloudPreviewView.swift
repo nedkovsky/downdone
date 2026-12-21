@@ -180,7 +180,7 @@ struct CloudPreviewView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(previewService.currentItem?.storageItem == nil && previewService.currentItem?.localURL == nil)
+                .disabled(!previewService.canDownloadCurrentOriginal)
 
                 Button {
                     previewService.close()
@@ -231,7 +231,7 @@ struct CloudPreviewView: View {
                     }
                     .buttonStyle(.borderedProminent)
 
-                    if previewService.currentItem?.storageItem != nil {
+                    if previewService.canDownloadCurrentOriginal {
                         Button(L10n.t("Download Original")) {
                             previewService.downloadCurrentOriginal()
                         }
@@ -282,7 +282,7 @@ struct CloudPreviewView: View {
                 }
                 .buttonStyle(.borderedProminent)
 
-                if item.storageItem != nil {
+                if previewService.canDownloadCurrentOriginal {
                     Button(L10n.t("Download Original")) {
                         previewService.downloadCurrentOriginal()
                     }

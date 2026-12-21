@@ -451,6 +451,9 @@ final class ArchiveExtractionEngine: @unchecked Sendable {
                 try await destinationVerifier()
             }
 
+            // The last chunk or destination check can coincide with cancellation.
+            try Task.checkCancellation()
+
             // Atomic destination publish on the same filesystem
             if FileManager.default.fileExists(atPath: item.destinationURL.path) {
                 if allowOverwrite {

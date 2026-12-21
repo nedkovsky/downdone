@@ -754,6 +754,13 @@ struct VerifyStage5Archive {
         print("OK: Stage 5.2 ZIP/ZIP64 (30 GiB >4 GiB, 100k entries, CP866, 0x7075, symlinks, cache)")
     }
 
+    private static func stagingFiles(under root: URL) throws -> [String] {
+        try FileManager.default.subpathsOfDirectory(atPath: root.path).filter { subpath in
+            let name = (subpath as NSString).lastPathComponent
+            return name.hasPrefix(".downdone-part-") && name.hasSuffix(".tmp")
+        }
+    }
+
     static func testStage54ExtractionAndSecurity() async throws {
         // 1. ArchivePathPolicy security checks: Zip Slip, symlinks, Windows reserved, trailing dots/spaces, ADS
         let badPaths: [(String, Bool, Bool)] = [
@@ -938,6 +945,41 @@ struct VerifyStage5Archive {
         let storeEntry = selectedEntries.first { $0.rawDecodedPath == "media/first.bin" }!
         try expect(ArchiveExtractionEngine.verifyExistingFile(at: destSingle.appendingPathComponent("media/first.bin"), entry: storeEntry), "verifyExistingFile true for matching CRC32")
 
+        // Existing targets under /var and /tmp can have different realpath and Foundation spellings.
+        let alias = tempRoot.appendingPathComponent("output-alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: destSingle)
+        let original = destSingle.appendingPathComponent("media/first.bin")
+        try Data("old bytes".utf8).write(to: original)
+        let overwrite = try await engine.extract(
+            index: index, entries: [storeEntry], target: target, destinationRoot: alias,
+            allowOverwrite: true, indexCache: cache
+        )
+        try expect(overwrite.extractedFiles.count == 1, "Overwrite through selected root alias")
+        try expect(try Data(contentsOf: original) == storePayload, "Overwrite publishes verified bytes")
+
+        // A link *inside* the selected root is still forbidden, including the final component.
+        let unsafeRoot = tempRoot.appendingPathComponent("blocked", isDirectory: true)
+        let nested = unsafeRoot.appendingPathComponent("media", isDirectory: true)
+        try FileManager.default.createDirectory(at: unsafeRoot, withIntermediateDirectories: true)
+        for finalLink in [false, true] {
+            if finalLink {
+                try FileManager.default.removeItem(at: nested)
+                try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+                try FileManager.default.createSymbolicLink(at: nested.appendingPathComponent("first.bin"), withDestinationURL: original)
+            } else {
+                try FileManager.default.createSymbolicLink(at: nested, withDestinationURL: original.deletingLastPathComponent())
+            }
+            do {
+                _ = try await engine.extract(
+                    index: index, entries: [storeEntry], target: target, destinationRoot: unsafeRoot,
+                    allowOverwrite: true, indexCache: cache
+                )
+                try expect(false, "Nested symlink must be rejected")
+            } catch ArchiveError.symlinkUnsupported {
+                try expect(try Data(contentsOf: original) == storePayload, "Symlink target preserved")
+            }
+        }
+
         // 3. Corrupt CRC32 test & ZIP bomb test (declared uncompressed size < actual DEFLATE output)
         let baseBomb = try buildSyntheticZip(specs: [
             ZipEntrySpec(rawName: Data("bomb.txt".utf8), payload: deflatePayload, method: 8, flags: 0x0800, extraCD: Data(), externalAttr: 0, versionMadeBy: 0x031E)
@@ -970,13 +1012,23 @@ struct VerifyStage5Archive {
         try crcBytes.write(to: crcURL)
         let crcTarget = RemoteFileTarget.local(url: crcURL)
         let crcIndex = try await zipReader.openIndex(target: crcTarget, archiveName: "badcrc.zip", encoding: .auto, cache: nil).index
-        do {
-            let crcOut = tempRoot.appendingPathComponent("out-crc", isDirectory: true)
-            try FileManager.default.createDirectory(at: crcOut, withIntermediateDirectories: true)
-            _ = try await engine.extract(index: crcIndex, entries: crcIndex.entries, target: crcTarget, destinationRoot: crcOut, allowOverwrite: true, indexCache: nil)
-            throw NSError(domain: "VerifyStage5Archive", code: 4, userInfo: [NSLocalizedDescriptionKey: "Expected CRC32 mismatch"])
-        } catch ArchiveError.crcMismatch {
-            // expected
+        let crcOut = tempRoot.appendingPathComponent("out-crc", isDirectory: true)
+        try FileManager.default.createDirectory(at: crcOut, withIntermediateDirectories: true)
+        let crcDestination = crcOut.appendingPathComponent("bomb.txt")
+        let oldContent = Data("original must survive failed extraction".utf8)
+        for existing in [false, true] {
+            if existing { try oldContent.write(to: crcDestination) }
+            do {
+                _ = try await engine.extract(index: crcIndex, entries: crcIndex.entries, target: crcTarget, destinationRoot: crcOut, allowOverwrite: true, indexCache: nil)
+                try expect(false, "Expected CRC32 mismatch")
+            } catch ArchiveError.crcMismatch {
+                if existing {
+                    try expect(try Data(contentsOf: crcDestination) == oldContent, "CRC failure preserves existing file")
+                } else {
+                    try expect(!FileManager.default.fileExists(atPath: crcDestination.path), "CRC failure publishes nothing")
+                }
+                try expect(try stagingFiles(under: crcOut).isEmpty, "CRC failure removes staging files")
+            }
         }
 
         // 4. Mid-extraction version change (same byte length, changed ETag) invalidates cache
@@ -997,25 +1049,44 @@ struct VerifyStage5Archive {
         let cachedAfterMismatch = await cache.get(target: target, versionToken: index.versionToken, encoding: .auto)
         try expect(cachedAfterMismatch == nil, "ArchiveIndexCache invalidated after versionMismatch")
 
-        // 5. Cancellation cleanup leaves zero .downdone.part temp files
+        try expect(try Data(contentsOf: original) == storePayload, "Version change preserves existing file")
+        try expect(try stagingFiles(under: destSingle).isEmpty, "Version change removes staging files")
+
+        // 5. Force cancellation after writing the last chunk but before publishing the file.
         state.setETag("\"strong-v2\"")
         let openV2 = try await zipReader.openIndex(target: target, archiveName: "stage54-test.zip", encoding: .auto, cache: cache).index
         let cancelOut = tempRoot.appendingPathComponent("out-cancel", isDirectory: true)
         try FileManager.default.createDirectory(at: cancelOut, withIntermediateDirectories: true)
+        let cancelDestination = cancelOut.appendingPathComponent("media/first.bin")
+        try FileManager.default.createDirectory(at: cancelDestination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try oldContent.write(to: cancelDestination)
+        let sentinel = cancelDestination.deletingLastPathComponent()
+            .appendingPathComponent(".downdone-part-\(UUID().uuidString).tmp")
+        try Data().write(to: sentinel)
+        try expect(try stagingFiles(under: cancelOut) == ["media/" + sentinel.lastPathComponent], "Detect nested staging file")
+        try FileManager.default.removeItem(at: sentinel)
         let cancelTask = Task {
             try await engine.extract(
                 index: openV2,
-                entries: openV2.entries.filter { !$0.isDirectory },
+                entries: openV2.entries.filter { $0.path == "media/first.bin" },
                 target: target,
                 destinationRoot: cancelOut,
                 allowOverwrite: true,
-                indexCache: cache
+                indexCache: cache,
+                onProgress: { progress in
+                    if progress.decompressedBytesWritten > 0 && progress.completedFiles == 0 {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                }
             )
         }
-        cancelTask.cancel()
-        _ = try? await cancelTask.value
-        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: cancelOut.path)) ?? []
-        try expect(!leftovers.contains(where: { $0.contains(".downdone.part") }), "Zero temp .part files after cancellation")
+        do {
+            _ = try await cancelTask.value
+            try expect(false, "Expected cancellation after last chunk")
+        } catch is CancellationError {
+            try expect(try Data(contentsOf: cancelDestination) == oldContent, "Cancellation preserves existing file")
+            try expect(try stagingFiles(under: cancelOut).isEmpty, "Zero staging files after cancellation")
+        }
 
         print("OK: Stage 5.4 extraction & security (path policy, DEFLATE+STORE, 0-byte+dir, ZIP bomb, CRC32, versionMismatch, cancel cleanup)")
     }
@@ -1419,6 +1490,23 @@ struct VerifyStage5Archive {
         let historyStore = DownloadHistoryStore(fileURL: historyFile)
         try expect(historyStore.load().isEmpty, "Preview never pollutes download history")
 
+        try await MainActor.run {
+            let service = PreviewService(reader: reader, cache: previewCache)
+            defer { service.close() }
+            var requestedPaths: [String] = []
+            service.open(item: jpgItem, in: [jpgItem, pdfItem]) { selected in
+                if let entry = selected.archiveContext?.entry { requestedPaths.append(entry.path) }
+            }
+            try expect(service.canDownloadCurrentOriginal, "ZIP original action enabled with extraction callback")
+            service.next()
+            service.downloadCurrentOriginal()
+            try expect(requestedPaths == [pdfEntry.path], "Only current ZIP entry sent for extraction")
+            service.close()
+            try expect(!service.canDownloadCurrentOriginal, "No original action after closing")
+            service.open(item: jpgItem, in: [jpgItem])
+            try expect(!service.canDownloadCurrentOriginal, "No original action without callback")
+        }
+
         print("OK: Stage 5.6 in-archive image/PDF preview, cache hit/version invalidation, size confirmation gate & cache clear")
     }
 
@@ -1690,9 +1778,7 @@ struct VerifyStage5Archive {
         try expect(gotMidSha == midSha && gotEndSha == endSha, "SHA-256 matches for both ~20 MiB >4 GiB entries")
         try expect(extractWire < 45 * 1024 * 1024, "Extraction wire traffic strictly ~40 MiB (actual=\(extractWire))")
 
-        // Verify zero leftover temp files (.part)
-        let leftoverParts = (try? FileManager.default.subpathsOfDirectory(atPath: tempRoot.path))?.filter { $0.contains(".downdone.part") } ?? []
-        try expect(leftoverParts.isEmpty, "Zero 30 GiB or .part temp files left")
+        try expect(try stagingFiles(under: tempRoot).isEmpty, "Zero staging files after ZIP64 extraction")
 
         // Phase 3: Cache reopen must transfer 0 range body bytes
         let reopen = try await zipReader.openIndex(target: target, archiveName: "sparse-30gb.zip", encoding: .auto, cache: cache)

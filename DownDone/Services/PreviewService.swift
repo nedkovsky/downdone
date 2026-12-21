@@ -222,6 +222,7 @@ final class PreviewService: ObservableObject {
         return items[currentIndex]
     }
 
+    var canDownloadCurrentOriginal: Bool { currentItem != nil && onDownloadOriginal != nil }
     var canGoPrevious: Bool { currentIndex > 0 }
     var canGoNext: Bool { currentIndex + 1 < items.count }
 
