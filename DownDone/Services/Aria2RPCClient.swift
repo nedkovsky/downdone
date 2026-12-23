@@ -137,6 +137,31 @@ struct Aria2TorrentFileStatus: Sendable, Equatable {
     let selected: Bool
 }
 
+struct Aria2PeerInfo: Sendable, Equatable {
+    let peerId: String
+    let ip: String
+    let port: Int
+    let amChoking: Bool
+    let peerChoking: Bool
+    let downloadSpeed: Double
+    let uploadSpeed: Double
+    let isSeeder: Bool
+
+    var isUploading: Bool { uploadSpeed > 0 }
+
+    init?(dictionary: [String: Any]) {
+        guard let ip = Aria2ValueParser.string(dictionary["ip"]), !ip.isEmpty else { return nil }
+        self.peerId = Aria2ValueParser.string(dictionary["peerId"]) ?? ""
+        self.ip = ip
+        self.port = max(0, Aria2ValueParser.int(dictionary["port"]) ?? 0)
+        self.amChoking = Aria2ValueParser.bool(dictionary["amChoking"]) ?? false
+        self.peerChoking = Aria2ValueParser.bool(dictionary["peerChoking"]) ?? false
+        self.downloadSpeed = max(0, Aria2ValueParser.double(dictionary["downloadSpeed"]) ?? 0)
+        self.uploadSpeed = max(0, Aria2ValueParser.double(dictionary["uploadSpeed"]) ?? 0)
+        self.isSeeder = Aria2ValueParser.bool(dictionary["seeder"]) ?? false
+    }
+}
+
 private enum Aria2ValueParser {
     static func string(_ value: Any?) -> String? {
         if let string = value as? String { return string }
@@ -299,6 +324,14 @@ final class Aria2RPCClient: @unchecked Sendable {
             return nil
         }
         return Aria2TorrentStatus(dictionary: result)
+    }
+
+    func getPeers(gid: String) async throws -> [Aria2PeerInfo] {
+        let result = try await callRaw(method: "aria2.getPeers", params: [token, gid])
+        guard let entries = result as? [[String: Any]] else {
+            return []
+        }
+        return entries.compactMap(Aria2PeerInfo.init(dictionary:))
     }
 
     private var token: String { "token:\(endpoint.secret)" }

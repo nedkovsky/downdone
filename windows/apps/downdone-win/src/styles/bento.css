@@ -1099,6 +1099,9 @@ svg.provider-icon { color: var(--muted); }
   gap: 14px;
   min-width: 0;
 }
+.share-transfers-panel {
+  grid-column: 1 / -1;
+}
 .share-notes-panel {
   display: flex;
   flex-direction: column;

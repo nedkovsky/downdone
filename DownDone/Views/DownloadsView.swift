@@ -567,7 +567,7 @@ struct TorrentPrivacyIcons: View {
         let status = enabled ? L10n.t("On") : L10n.t("Off")
         return Image(systemName: systemName)
             .foregroundStyle(enabled ? .primary : .tertiary)
-            .help("\(title) · \(status)")
+            .hoverTooltip("\(title) · \(status)", alignment: .topLeading)
             .accessibilityLabel(Text(title))
             .accessibilityValue(Text(status))
     }

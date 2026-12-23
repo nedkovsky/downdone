@@ -33,6 +33,7 @@ struct Verify11G {
         await testMultiSelectionCommonAncestor()
         await testOptimalPieceLengths()
         await testValidationAndSymlinkRejection()
+        await testPeerParsingActivityPhaseAndConfig()
         await testLiveLocalSeeding()
 
         print("")
@@ -361,11 +362,150 @@ struct Verify11G {
         }
     }
 
-    // MARK: - 7. Real local loopback seeding with aria2c
+    // MARK: - 7. Peer parsing, activity phase & config options
+
+    static func testPeerParsingActivityPhaseAndConfig() async {
+        print("\n[7] Aria2PeerInfo, TorrentShareActivityPhase и опции конфигурации")
+
+        // Aria2PeerInfo parsing
+        let uploading = Aria2PeerInfo(dictionary: [
+            "peerId": "abcd",
+            "ip": "203.0.113.10",
+            "port": "51413",
+            "amChoking": "false",
+            "peerChoking": "true",
+            "downloadSpeed": "0",
+            "uploadSpeed": "1048576",
+            "seeder": "false"
+        ])
+        check(
+            uploading != nil
+                && uploading?.ip == "203.0.113.10"
+                && uploading?.port == 51413
+                && uploading?.isUploading == true
+                && uploading?.isSeeder == false
+                && uploading?.amChoking == false
+                && uploading?.peerChoking == true,
+            "Aria2PeerInfo распознаёт активного получателя (uploadSpeed > 0)"
+        )
+
+        let idlePeer = Aria2PeerInfo(dictionary: [
+            "peerId": "idle",
+            "ip": "198.51.100.5",
+            "port": 6881,
+            "downloadSpeed": 0,
+            "uploadSpeed": 0,
+            "seeder": false
+        ])
+        check(
+            idlePeer != nil && idlePeer?.isUploading == false && idlePeer?.isSeeder == false,
+            "Aria2PeerInfo распознаёт простаивающего пира (uploadSpeed == 0)"
+        )
+
+        let seederPeer = Aria2PeerInfo(dictionary: [
+            "ip": "192.0.2.8",
+            "port": "6882",
+            "seeder": "true"
+        ])
+        check(
+            seederPeer != nil && seederPeer?.isSeeder == true && seederPeer?.isUploading == false,
+            "Aria2PeerInfo распознаёт сидера"
+        )
+
+        let missingIP = Aria2PeerInfo(dictionary: [
+            "peerId": "noip",
+            "port": "6881",
+            "uploadSpeed": "512"
+        ])
+        check(missingIP == nil, "Aria2PeerInfo отклоняет запись без IP")
+
+        // Activity phase checks
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        func makeItem(
+            isSeederConfirmed: Bool = true,
+            uploadedBytes: Int64 = 0,
+            uploadSpeed: Double? = nil,
+            peerCount: Int = 0,
+            activeUploadPeers: Int = 0,
+            lastUploadActivityAt: Date? = nil
+        ) -> TorrentShareSessionItem {
+            TorrentShareSessionItem(
+                id: UUID(),
+                displayName: "sample.mov",
+                infoHash: "0123456789abcdef0123456789abcdef01234567",
+                magnetURI: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                torrentFileURL: URL(fileURLWithPath: "/tmp/sample.torrent"),
+                totalSize: 1_000_000,
+                fileCount: 1,
+                autoStopAfterOneCopy: true,
+                listenPort: 51413,
+                privacy: TorrentPrivacyModes(requireEncryption: true, anonymousMode: true),
+                state: .seeding,
+                uploadedBytes: uploadedBytes,
+                uploadSpeedBytesPerSec: uploadSpeed,
+                peerCount: peerCount,
+                isSeederConfirmed: isSeederConfirmed,
+                createdAt: baseDate,
+                errorMessage: nil,
+                activeUploadPeerCount: activeUploadPeers,
+                seederPeerCount: 0,
+                lastUploadActivityAt: lastUploadActivityAt,
+                aria2Status: "active"
+            )
+        }
+
+        check(makeItem(isSeederConfirmed: false).activityPhase(at: baseDate) == .preparing,
+              "activityPhase == .preparing пока isSeederConfirmed == false")
+        check(makeItem(peerCount: 0).activityPhase(at: baseDate) == .waitingForPeers,
+              "activityPhase == .waitingForPeers когда пиров нет")
+        check(makeItem(peerCount: 2).activityPhase(at: baseDate) == .peersIdle,
+              "activityPhase == .peersIdle когда есть пиры без отдачи")
+        check(makeItem(uploadSpeed: 500_000, peerCount: 1).activityPhase(at: baseDate) == .uploading,
+              "activityPhase == .uploading при uploadSpeed > 0")
+        check(makeItem(peerCount: 1, activeUploadPeers: 1).activityPhase(at: baseDate) == .uploading,
+              "activityPhase == .uploading при activeUploadPeerCount > 0")
+        check(
+            makeItem(uploadedBytes: 100_000, peerCount: 1, lastUploadActivityAt: baseDate)
+                .activityPhase(at: baseDate.addingTimeInterval(5)) == .uploading,
+            "activityPhase == .uploading если с последней отдачи прошло < 10с"
+        )
+        check(
+            makeItem(uploadedBytes: 100_000, peerCount: 1, lastUploadActivityAt: baseDate)
+                .activityPhase(at: baseDate.addingTimeInterval(10)) == .stalled,
+            "activityPhase == .stalled если с последней отдачи прошло >= 10с"
+        )
+
+        // Configuration options (DHT6 + upload limit + privacy invariant)
+        guard let endpoint = Aria2RPCEndpoint.make() else {
+            check(false, "не удалось выделить тестовый RPC-порт")
+            return
+        }
+        let lines = TorrentShareSessionManager.configurationLines(
+            endpoint: endpoint,
+            listenPort: 51413,
+            dhtPort: 51414,
+            dhtFilePath: "/tmp/dht.dat",
+            autoStopAfterOneCopy: true,
+            privacy: TorrentPrivacyModes(requireEncryption: true, anonymousMode: true),
+            enableDHT6: true,
+            dht6FilePath: "/tmp/dht6.dat",
+            uploadLimitBytesPerSecond: 2_097_152
+        )
+        check(
+            lines.contains("enable-dht6=true")
+                && lines.contains("dht-entry-point6=router.bittorrent.com:6881")
+                && lines.contains("dht-file-path6=/tmp/dht6.dat")
+                && lines.contains("max-overall-upload-limit=2097152")
+                && lines.contains("bt-enable-lpd=false"),
+            "configurationLines включает DHT6, лимит отдачи и сохраняет bt-enable-lpd=false"
+        )
+    }
+
+    // MARK: - 8. Real local loopback seeding with aria2c
 
     @MainActor
     static func testLiveLocalSeeding() async {
-        print("\n[7] Реальная локальная раздача через aria2c (RPC + isSeeder + чистая остановка)")
+        print("\n[8] Реальная локальная раздача через aria2c (RPC + isSeeder + чистая остановка)")
 
         let aria2URL = locateAria2()
         guard let aria2URL else {

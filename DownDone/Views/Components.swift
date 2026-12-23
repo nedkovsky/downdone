@@ -468,6 +468,85 @@ extension View {
     func cardStyle() -> some View {
         modifier(CardModifier())
     }
+
+    func hoverTooltip(_ text: String, alignment: Alignment = .top) -> some View {
+        modifier(HoverTooltipModifier(text: text, alignment: alignment))
+    }
+}
+
+private struct HoverTooltipModifier: ViewModifier {
+    let text: String
+    let alignment: Alignment
+
+    @State private var showTooltip = false
+    @State private var hoverTask: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                hoverTask?.cancel()
+                hoverTask = nil
+                if hovering, !text.isEmpty {
+                    hoverTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            showTooltip = true
+                        }
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.08)) {
+                        showTooltip = false
+                    }
+                }
+            }
+            .onDisappear {
+                hoverTask?.cancel()
+                hoverTask = nil
+                showTooltip = false
+            }
+            .overlay(alignment: alignment) {
+                if showTooltip, !text.isEmpty {
+                    HoverTooltipBubble(text: text)
+                        .offset(y: tooltipOffsetY)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        .allowsHitTesting(false)
+                }
+            }
+            .zIndex(showTooltip ? 200 : 0)
+    }
+
+    private var tooltipOffsetY: CGFloat {
+        switch alignment {
+        case .bottom, .bottomLeading, .bottomTrailing:
+            return 32
+        default:
+            return -32
+        }
+    }
+}
+
+private struct HoverTooltipBubble: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.primary)
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(colorScheme == .dark ? Color(white: 0.22) : Color(nsColor: .windowBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.14), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16), radius: 6, y: 2)
+    }
 }
 
 struct P2PRouteBadge: View {

@@ -182300,6 +182300,1702 @@
           }
         }
       }
+    },
+    "Connected, no upload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected, no upload"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Есть пиры, но нет отдачи"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已连接，无上传"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已連線，無上傳"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conectado, sin subida"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verbunden, kein Upload"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecté, aucun envoi"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続済み（アップロードなし）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결됨, 업로드 없음"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conectado, sem envio"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connesso, nessun upload"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bağlı, yükleme yok"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Połączono, brak wysyłania"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Є піри, але немає віддачі"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verbonden, geen upload"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terhubung, tidak ada unggahan"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đã kết nối, không tải lên"
+          }
+        }
+      }
+    },
+    "Create a .torrent file and start seeding locally": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a .torrent file and start seeding locally"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Создать файл .torrent и начать локальную раздачу"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建 .torrent 文件并开始本地做种"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "建立 .torrent 檔案並開始本機做種"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crear un archivo .torrent e iniciar la siembra local"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine .torrent-Datei erstellen und lokal seeden"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Créer un fichier .torrent et démarrer le partage local"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".torrent ファイルを作成してローカルシードを開始"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".torrent 파일을 만들고 로컬 시딩 시작"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Criar um arquivo .torrent e iniciar o seeding local"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crea un file .torrent e avvia il seeding locale"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".torrent dosyası oluştur ve yerel olarak paylaşmaya başla"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Utwórz plik .torrent i rozpocznij lokalne udostępnianie"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Створити файл .torrent і почати локальну роздачу"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maak een .torrent-bestand en start lokaal seeden"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buat file .torrent dan mulai seeding secara lokal"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tạo tệp .torrent và bắt đầu chia sẻ cục bộ"
+          }
+        }
+      }
+    },
+    "Create a one-time direct P2P link for the selected files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a one-time direct P2P link for the selected files"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Создать одноразовую прямую P2P-ссылку для выбранных файлов"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为所选文件创建一次性直接 P2P 链接"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "為所選檔案建立一次性直接 P2P 連結"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crear un enlace P2P directo de un solo uso para los archivos seleccionados"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einen einmaligen direkten P2P-Link für die ausgewählten Dateien erstellen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Créer un lien P2P direct à usage unique pour les fichiers sélectionnés"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選択したファイル用の1回限りの直接P2Pリンクを作成"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선택한 파일에 대한 일회성 직접 P2P 링크 만들기"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Criar um link P2P direto de uso único para os arquivos selecionados"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crea un link P2P diretto monouso per i file selezionati"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seçili dosyalar için tek kullanımlık doğrudan P2P bağlantısı oluştur"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Utwórz jednorazowy bezpośredni link P2P dla wybranych plików"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Створити одноразове пряме P2P-посилання для вибраних файлів"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maak een eenmalige directe P2P-link voor de geselecteerde bestanden"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buat tautan P2P langsung sekali pakai untuk file yang dipilih"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tạo liên kết P2P trực tiếp dùng một lần cho các tệp đã chọn"
+          }
+        }
+      }
+    },
+    "Dismiss": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закрыть"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cerrar"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schließen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fermer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "閉じる"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "닫기"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispensar"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chiudi"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kapat"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zamknij"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закрити"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sluiten"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tutup"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đóng"
+          }
+        }
+      }
+    },
+    "Encrypted peer connections are required in BitTorrent settings; disable if the recipient's client does not support encryption.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted peer connections are required in BitTorrent settings; disable if the recipient's client does not support encryption."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В настройках BitTorrent включено обязательное шифрование пиров; отключите его, если клиент получателя не поддерживает шифрование."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BitTorrent 设置中要求加密节点连接；如果接收端客户端不支持加密，请关闭此选项。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BitTorrent 設定中要求加密節點連線；若接收端用戶端不支援加密，請關閉此選項。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las conexiones cifradas entre pares son obligatorias en la configuración de BitTorrent; desactívalo si el cliente del receptor no admite cifrado."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In den BitTorrent-Einstellungen sind verschlüsselte Peer-Verbindungen erforderlich; deaktiviere dies, falls der Client des Empfängers keine Verschlüsselung unterstützt."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les connexions chiffrées entre pairs sont exigées dans les réglages BitTorrent ; désactivez-les si le client du destinataire ne prend pas en charge le chiffrement."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BitTorrent 設定で暗号化されたピア接続が必須になっています。受信側のクライアントが暗号化に対応していない場合は無効にしてください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BitTorrent 설정에서 암호화된 피어 연결이 필수로 되어 있습니다. 수신자 클라이언트가 암호화를 지원하지 않으면 비활성화하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conexões criptografadas entre pares são obrigatórias nas configurações do BitTorrent; desative se o cliente do destinatário não suportar criptografia."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le connessioni peer crittografate sono obbligatorie nelle impostazioni BitTorrent; disattivale se il client del destinatario non supporta la crittografia."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BitTorrent ayarlarında şifreli eş bağlantıları zorunludur; alıcının istemcisi şifrelemeyi desteklemiyorsa devre dışı bırakın."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "W ustawieniach BitTorrent wymagane są szyfrowane połączenia z peerami; wyłącz tę opcję, jeśli klient odbiorcy nie obsługuje szyfrowania."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "У налаштуваннях BitTorrent увімкнено обов’язкове шифрування пірів; вимкніть його, якщо клієнт отримувача не підтримує шифрування."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versleutelde peer-verbindingen zijn vereist in de BitTorrent-instellingen; schakel dit uit als de client van de ontvanger geen versleuteling ondersteunt."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Koneksi peer terenkripsi diwajibkan di pengaturan BitTorrent; nonaktifkan jika klien penerima tidak mendukung enkripsi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kết nối ngang hàng được mã hóa đang bắt buộc trong cài đặt BitTorrent; hãy tắt nếu ứng dụng của người nhận không hỗ trợ mã hóa."
+          }
+        }
+      }
+    },
+    "No peers connected yet. Keep DownDone open while the recipient downloads. If both devices are behind NAT without port forwarding, try a Direct P2P link or set a forwarded port in BitTorrent settings.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No peers connected yet. Keep DownDone open while the recipient downloads. If both devices are behind NAT without port forwarding, try a Direct P2P link or set a forwarded port in BitTorrent settings."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пиры пока не подключены. Не закрывайте DownDone, пока получатель скачивает. Если оба устройства за NAT без проброса портов, попробуйте прямую P2P-ссылку или укажите проброшенный порт в настройках BitTorrent."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未连接任何节点。在接收端下载期间请保持 DownDone 打开。如果双方设备都位于未配置端口转发的 NAT 后，请尝试直接 P2P 链接或在 BitTorrent 设置中指定已转发端口。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未連線任何節點。接收端下載期間請保持 DownDone 開啟。若雙方裝置都位於未設定連接埠轉發的 NAT 後，請嘗試直接 P2P 連結或在 BitTorrent 設定中指定已轉發的連接埠。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aún no hay pares conectados. Mantén DownDone abierto mientras el receptor descarga. Si ambos dispositivos están tras NAT sin redirección de puertos, prueba un enlace P2P directo o configura un puerto redirigido en los ajustes de BitTorrent."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Noch keine Peers verbunden. Lass DownDone geöffnet, während der Empfänger herunterlädt. Wenn sich beide Geräte ohne Portweiterleitung hinter NAT befinden, versuche einen direkten P2P-Link oder lege in den BitTorrent-Einstellungen einen weitergeleiteten Port fest."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucun pair connecté pour l’instant. Gardez DownDone ouvert pendant le téléchargement du destinataire. Si les deux appareils sont derrière un NAT sans redirection de port, essayez un lien P2P direct ou configurez un port redirigé dans les réglages BitTorrent."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだピアが接続されていません。受信側のダウンロード中は DownDone を開いたままにしてください。両方のデバイスがポートフォワーディングなしの NAT 配下にある場合は、直接 P2P リンクを試すか、BitTorrent 設定で転送済みポートを指定してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아직 연결된 피어가 없습니다. 수신자가 다운로드하는 동안 DownDone을 열어 두세요. 두 기기가 모두 포트 포워딩 없는 NAT 뒤에 있다면 직접 P2P 링크를 사용하거나 BitTorrent 설정에서 포워딩된 포트를 지정하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nenhum par conectado ainda. Mantenha o DownDone aberto enquanto o destinatário baixa. Se ambos os dispositivos estiverem atrás de NAT sem redirecionamento de portas, tente um link P2P direto ou defina uma porta redirecionada nas configurações do BitTorrent."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nessun peer ancora connesso. Tieni aperto DownDone mentre il destinatario scarica. Se entrambi i dispositivi sono dietro NAT senza inoltro delle porte, prova un link P2P diretto o imposta una porta inoltrata nelle impostazioni BitTorrent."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Henüz eş bağlanmadı. Alıcı indirirken DownDone'u açık tutun. Her iki cihaz da port yönlendirmesi olmayan NAT arkasındaysa doğrudan P2P bağlantısını deneyin veya BitTorrent ayarlarında yönlendirilmiş bir port belirleyin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Brak połączonych peerów. Pozostaw DownDone otwarty podczas pobierania przez odbiorcę. Jeśli oba urządzenia są za NAT bez przekierowania portów, wypróbuj bezpośredni link P2P lub ustaw przekierowany port w ustawieniach BitTorrent."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Піри ще не підключені. Не закривайте DownDone, поки отримувач завантажує. Якщо обидва пристрої за NAT без прокидання портів, спробуйте пряме P2P-посилання або вкажіть прокинутий порт у налаштуваннях BitTorrent."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nog geen peers verbonden. Houd DownDone open terwijl de ontvanger downloadt. Als beide apparaten achter NAT zonder port forwarding staan, probeer dan een directe P2P-link of stel een doorgestuurde poort in bij de BitTorrent-instellingen."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Belum ada peer yang terhubung. Biarkan DownDone tetap terbuka saat penerima mengunduh. Jika kedua perangkat berada di belakang NAT tanpa port forwarding, coba tautan P2P langsung atau atur port yang diteruskan di pengaturan BitTorrent."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chưa có peer nào kết nối. Hãy giữ DownDone mở trong khi người nhận tải xuống. Nếu cả hai thiết bị đều đứng sau NAT không có chuyển tiếp cổng, hãy thử liên kết P2P trực tiếp hoặc đặt cổng đã chuyển tiếp trong cài đặt BitTorrent."
+          }
+        }
+      }
+    },
+    "Peers are connected, but none are downloading. Public trackers and DHT often connect temporary discovery peers. If the recipient cannot start downloading, NAT/firewall may be blocking a direct BitTorrent connection — try a Direct P2P link or set a forwarded port in BitTorrent settings.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peers are connected, but none are downloading. Public trackers and DHT often connect temporary discovery peers. If the recipient cannot start downloading, NAT/firewall may be blocking a direct BitTorrent connection — try a Direct P2P link or set a forwarded port in BitTorrent settings."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пиры подключены, но никто не скачивает. Публичные трекеры и DHT часто временно подключают служебные узлы обнаружения. Если получатель не может начать загрузку, прямому BitTorrent-соединению может мешать NAT/файрвол — попробуйте прямую P2P-ссылку или укажите проброшенный порт в настройках BitTorrent."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已连接节点，但没有节点正在下载。公共 Tracker 和 DHT 经常会临时连接用于发现的节点。如果接收端无法开始下载，可能是 NAT/防火墙阻止了直接 BitTorrent 连接——请尝试直接 P2P 链接或在 BitTorrent 设置中指定已转发端口。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已連線節點，但沒有節點正在下載。公共 Tracker 與 DHT 經常會暫時連線探索用節點。若接收端無法開始下載，可能是 NAT/防火牆阻擋了直接 BitTorrent 連線——請嘗試直接 P2P 連結或在 BitTorrent 設定中指定已轉發的連接埠。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hay pares conectados, pero ninguno está descargando. Los rastreadores públicos y DHT suelen conectar temporalmente pares de descubrimiento. Si el receptor no puede iniciar la descarga, NAT/firewall puede estar bloqueando la conexión BitTorrent directa; prueba un enlace P2P directo o configura un puerto redirigido en los ajustes de BitTorrent."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peers sind verbunden, aber keiner lädt herunter. Öffentliche Tracker und DHT verbinden häufig vorübergehend Discovery-Peers. Wenn der Empfänger den Download nicht starten kann, blockiert möglicherweise NAT/Firewall eine direkte BitTorrent-Verbindung — versuche einen direkten P2P-Link oder lege in den BitTorrent-Einstellungen einen weitergeleiteten Port fest."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Des pairs sont connectés, mais aucun ne télécharge. Les trackers publics et DHT connectent souvent temporairement des pairs de découverte. Si le destinataire ne parvient pas à démarrer le téléchargement, le NAT ou le pare-feu bloque peut-être la connexion BitTorrent directe — essayez un lien P2P direct ou configurez un port redirigé dans les réglages BitTorrent."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピアは接続されていますが、ダウンロードしているピアはありません。パブリックトラッカーや DHT では一時的な探索用ピアが接続されることがよくあります。受信側がダウンロードを開始できない場合は、NAT やファイアウォールが直接の BitTorrent 接続をブロックしている可能性があります。直接 P2P リンクを試すか、BitTorrent 設定で転送済みポートを指定してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "피어가 연결되어 있지만 다운로드 중인 피어가 없습니다. 공개 트래커와 DHT는 탐색용 피어를 일시적으로 연결하는 경우가 많습니다. 수신자가 다운로드를 시작할 수 없다면 NAT/방화벽이 직접 BitTorrent 연결을 차단하고 있을 수 있습니다. 직접 P2P 링크를 사용하거나 BitTorrent 설정에서 포워딩된 포트를 지정하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Há pares conectados, mas nenhum está baixando. Trackers públicos e DHT costumam conectar temporariamente pares de descoberta. Se o destinatário não conseguir iniciar o download, o NAT/firewall pode estar bloqueando a conexão BitTorrent direta — tente um link P2P direto ou defina uma porta redirecionada nas configurações do BitTorrent."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ci sono peer connessi, ma nessuno sta scaricando. I tracker pubblici e DHT collegano spesso temporaneamente peer di rilevamento. Se il destinatario non riesce ad avviare il download, NAT o firewall potrebbero bloccare la connessione BitTorrent diretta: prova un link P2P diretto o imposta una porta inoltrata nelle impostazioni BitTorrent."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eşler bağlı ancak hiçbiri indirmiyor. Genel izleyiciler ve DHT genellikle geçici keşif eşlerini bağlar. Alıcı indirmeyi başlatamıyorsa NAT/güvenlik duvarı doğrudan BitTorrent bağlantısını engelliyor olabilir — doğrudan P2P bağlantısını deneyin veya BitTorrent ayarlarında yönlendirilmiş bir port belirleyin."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peery są połączone, ale żaden nie pobiera. Publiczne trackery i DHT często tymczasowo łączą peery wykrywające. Jeśli odbiorca nie może rozpocząć pobierania, NAT/zapora mogą blokować bezpośrednie połączenie BitTorrent — wypróbuj bezpośredni link P2P lub ustaw przekierowany port w ustawieniach BitTorrent."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Піри підключені, але ніхто не завантажує. Публічні трекери та DHT часто тимчасово підключають службові вузли виявлення. Якщо отримувач не може почати завантаження, прямому BitTorrent-з’єднанню може заважати NAT/брандмауер — спробуйте пряме P2P-посилання або вкажіть прокинутий порт у налаштуваннях BitTorrent."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Er zijn peers verbonden, maar geen van hen downloadt. Openbare trackers en DHT verbinden vaak tijdelijk discovery-peers. Als de ontvanger de download niet kan starten, blokkeert NAT/firewall mogelijk een directe BitTorrent-verbinding — probeer een directe P2P-link of stel een doorgestuurde poort in bij de BitTorrent-instellingen."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer terhubung, tetapi tidak ada yang mengunduh. Tracker publik dan DHT sering menghubungkan peer penemuan sementara. Jika penerima tidak dapat memulai unduhan, NAT/firewall mungkin memblokir koneksi BitTorrent langsung — coba tautan P2P langsung atau atur port yang diteruskan di pengaturan BitTorrent."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Có peer đang kết nối nhưng không ai đang tải xuống. Tracker công khai và DHT thường tạm thời kết nối các peer khám phá. Nếu người nhận không thể bắt đầu tải xuống, NAT/tường lửa có thể đang chặn kết nối BitTorrent trực tiếp — hãy thử liên kết P2P trực tiếp hoặc đặt cổng đã chuyển tiếp trong cài đặt BitTorrent."
+          }
+        }
+      }
+    },
+    "Peers: %lld (%lld receiving)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peers: %lld (%lld receiving)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пиры: %lld (качают: %lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "节点：%lld（下载中：%lld）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "節點：%lld（接收中：%lld）"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pares: %lld (%lld recibiendo)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peers: %lld (%lld empfangen)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairs : %lld (%lld en réception)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピア: %lld（受信中: %lld）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "피어: %lld (수신 중: %lld)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pares: %lld (%lld recebendo)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer: %lld (%lld in ricezione)"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eşler: %lld (%lld indiriyor)"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peery: %lld (pobiera: %lld)"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Піри: %lld (завантажують: %lld)"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peers: %lld (%lld ontvangend)"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer: %lld (%lld menerima)"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer: %lld (%lld đang nhận)"
+          }
+        }
+      }
+    },
+    "Peers: %lld (0 receiving)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peers: %lld (0 receiving)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пиры: %lld (качают: 0)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "节点：%lld（下载中：0）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "節點：%lld（接收中：0）"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pares: %lld (0 recibiendo)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peers: %lld (0 empfangen)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairs : %lld (0 en réception)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピア: %lld（受信中: 0）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "피어: %lld (수신 중: 0)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pares: %lld (0 recebendo)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer: %lld (0 in ricezione)"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eşler: %lld (0 indiriyor)"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peery: %lld (pobiera: 0)"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Піри: %lld (завантажують: 0)"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peers: %lld (0 ontvangend)"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer: %lld (0 menerima)"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer: %lld (0 đang nhận)"
+          }
+        }
+      }
+    },
+    "Preparing local file for seeding…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing local file for seeding…"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Подготовка локального файла к раздаче…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备本地文件以做种…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在準備本機檔案以做種…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparando el archivo local para sembrar…"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lokale Datei wird zum Seeden vorbereitet…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Préparation du fichier local pour le partage…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "シード用にローカルファイルを準備中…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "시딩을 위해 로컬 파일 준비 중…"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparando o arquivo local para seeding…"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparazione del file locale per il seeding…"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yerel dosya paylaşım için hazırlanıyor…"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Przygotowywanie lokalnego pliku do udostępniania…"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Підготовка локального файлу до роздачі…"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lokaal bestand voorbereiden voor seeden…"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menyiapkan file lokal untuk seeding…"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đang chuẩn bị tệp cục bộ để chia sẻ…"
+          }
+        }
+      }
+    },
+    "Public trackers and DHT can temporarily connect discovery peers that do not download.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Public trackers and DHT can temporarily connect discovery peers that do not download."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Публичные трекеры и DHT временно подключают узлы обнаружения, которые ничего не скачивают."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公共 Tracker 和 DHT 可能会临时连接不进行下载的发现节点。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公共 Tracker 與 DHT 可能會暫時連線不會下載的探索節點。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los rastreadores públicos y DHT pueden conectar temporalmente pares de descubrimiento que no descargan."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Öffentliche Tracker und DHT können vorübergehend Discovery-Peers verbinden, die nichts herunterladen."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les trackers publics et DHT peuvent connecter temporairement des pairs de découverte qui ne téléchargent pas."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パブリックトラッカーや DHT は、ダウンロードしない探索用ピアを一時的に接続することがあります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "공개 트래커와 DHT는 다운로드하지 않는 탐색용 피어를 일시적으로 연결할 수 있습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trackers públicos e DHT podem conectar temporariamente pares de descoberta que não baixam."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I tracker pubblici e DHT possono collegare temporaneamente peer di rilevamento che non scaricano."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Genel izleyiciler ve DHT, indirme yapmayan keşif eşlerini geçici olarak bağlayabilir."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Publiczne trackery i DHT mogą tymczasowo łączyć peery wykrywające, które nie pobierają."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Публічні трекери та DHT тимчасово підключають вузли виявлення, які нічого не завантажують."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Openbare trackers en DHT kunnen tijdelijk discovery-peers verbinden die niets downloaden."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tracker publik dan DHT dapat menghubungkan sementara peer penemuan yang tidak mengunduh."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tracker công khai và DHT có thể tạm thời kết nối các peer khám phá không tải xuống."
+          }
+        }
+      }
+    },
+    "Stalled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stalled"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зависла"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已停滞"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已停滯"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detenido"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stockt"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bloquée"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정체됨"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parado"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In stallo"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Durakladı"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zatrzymano"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зупинилася"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stagneert"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terhenti"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bị đình trệ"
+          }
+        }
+      }
+    },
+    "Transfer stalled — waiting for the recipient's connection to respond.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfer stalled — waiting for the recipient's connection to respond."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Передача приостановилась — ожидаем ответа от подключения получателя."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "传输已停滞 — 正在等待接收端连接响应。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "傳輸已停滯 — 正在等待接收端連線回應。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transferencia detenida: esperando respuesta de la conexión del receptor."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Übertragung stockt — warte auf Antwort der Empfängerverbindung."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfert bloqué — en attente de réponse de la connexion du destinataire."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "転送が停滞しています — 受信側の接続からの応答を待機しています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전송이 정체되었습니다 — 수신자 연결 응답을 기다리는 중입니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transferência parada — aguardando resposta da conexão do destinatário."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trasferimento in stallo — in attesa della risposta della connessione del destinatario."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aktarım durakladı — alıcının bağlantısından yanıt bekleniyor."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfer utknął — oczekiwanie na odpowiedź połączenia odbiorcy."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Передача призупинилася — очікуємо відповіді від підключення отримувача."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overdracht stagneert — wachten op reactie van de verbinding van de ontvanger."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfer terhenti — menunggu respons koneksi penerima."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Truyền tải bị đình trệ — đang chờ phản hồi từ kết nối của người nhận."
+          }
+        }
+      }
+    },
+    "Upload stalled — the recipient is not requesting data right now. Transfer will resume automatically when the recipient reconnects.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload stalled — the recipient is not requesting data right now. Transfer will resume automatically when the recipient reconnects."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Отдача приостановилась — получатель сейчас не запрашивает данные. Передача продолжится автоматически при переподключении получателя."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上传已停滞 — 接收端当前未请求数据。接收端重新连接后将自动恢复传输。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上傳已停滯 — 接收端目前未要求資料。接收端重新連線後將自動恢復傳輸。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subida detenida: el receptor no está solicitando datos ahora mismo. La transferencia se reanudará automáticamente cuando el receptor vuelva a conectarse."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload stockt — der Empfänger fordert gerade keine Daten an. Die Übertragung wird automatisch fortgesetzt, sobald sich der Empfänger wieder verbindet."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Envoi bloqué — le destinataire ne demande pas de données pour le moment. Le transfert reprendra automatiquement dès sa reconnexion."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップロードが停滞しています — 受信側が現在データを要求していません。受信側が再接続すると自動的に再開されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업로드가 정체되었습니다 — 수신자가 현재 데이터를 요청하지 않고 있습니다. 수신자가 다시 연결되면 전송이 자동으로 재개됩니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Envio parado — o destinatário não está solicitando dados no momento. A transferência será retomada automaticamente quando ele se reconectar."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload in stallo — il destinatario non sta richiedendo dati al momento. Il trasferimento riprenderà automaticamente quando si riconnetterà."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yükleme durakladı — alıcı şu anda veri istemiyor. Alıcı yeniden bağlandığında aktarım otomatik olarak devam edecektir."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wysyłanie zatrzymane — odbiorca nie żąda teraz danych. Transfer zostanie wznowiony automatycznie po ponownym połączeniu odbiorcy."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Віддача призупинилася — отримувач зараз не запитує дані. Передача продовжиться автоматично після повторного підключення отримувача."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload stagneert — de ontvanger vraagt momenteel geen gegevens aan. De overdracht wordt automatisch hervat zodra de ontvanger opnieuw verbindt."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unggahan terhenti — penerima saat ini tidak meminta data. Transfer akan dilanjutkan secara otomatis saat penerima terhubung kembali."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tải lên bị đình trệ — người nhận hiện không yêu cầu dữ liệu. Quá trình truyền sẽ tự động tiếp tục khi người nhận kết nối lại."
+          }
+        }
+      }
+    },
+    "Waiting for recipient": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for recipient"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ожидание получателя"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待接收端"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待接收端"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esperando al receptor"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Warten auf Empfänger"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "En attente du destinataire"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受信者を待機中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수신자 대기 중"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aguardando destinatário"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In attesa del destinatario"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alıcı bekleniyor"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oczekiwanie na odbiorcę"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Очікування отримувача"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wachten op ontvanger"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menunggu penerima"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đang chờ người nhận"
+          }
+        }
+      }
+    },
+    "aria2 has not confirmed the local file is ready for seeding. Check that the source file still exists and has not changed.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 has not confirmed the local file is ready for seeding. Check that the source file still exists and has not changed."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 не подтвердил готовность локального файла к раздаче. Проверьте, что исходный файл существует и не был изменён."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 尚未确认本地文件已准备好做种。请检查源文件是否仍然存在且未被修改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 尚未確認本機檔案已準備好做種。請檢查來源檔案是否仍然存在且未被修改。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 no ha confirmado que el archivo local esté listo para sembrar. Comprueba que el archivo de origen siga existiendo y no haya cambiado."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 hat nicht bestätigt, dass die lokale Datei zum Seeden bereit ist. Prüfe, ob die Quelldatei noch existiert und nicht geändert wurde."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 n’a pas confirmé que le fichier local est prêt pour le partage. Vérifiez que le fichier source existe toujours et n’a pas été modifié."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 はローカルファイルのシード準備完了を確認できていません。元のファイルが存在し、変更されていないことを確認してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2가 로컬 파일의 시딩 준비 완료를 확인하지 못했습니다. 원본 파일이 아직 존재하고 변경되지 않았는지 확인하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O aria2 não confirmou que o arquivo local está pronto para seeding. Verifique se o arquivo de origem ainda existe e não foi alterado."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 non ha confermato che il file locale sia pronto per il seeding. Verifica che il file sorgente esista ancora e non sia stato modificato."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 yerel dosyanın paylaşıma hazır olduğunu doğrulamadı. Kaynak dosyanın hâlâ mevcut olduğundan ve değiştirilmediğinden emin olun."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 nie potwierdził gotowości lokalnego pliku do udostępniania. Sprawdź, czy plik źródłowy nadal istnieje i nie został zmieniony."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 не підтвердив готовність локального файлу до роздачі. Перевірте, що вихідний файл існує та не був змінений."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 heeft niet bevestigd dat het lokale bestand klaar is voor seeden. Controleer of het bronbestand nog bestaat en niet is gewijzigd."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 belum mengonfirmasi file lokal siap untuk seeding. Periksa apakah file sumber masih ada dan belum diubah."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aria2 chưa xác nhận tệp cục bộ đã sẵn sàng để chia sẻ. Hãy kiểm tra xem tệp nguồn vẫn còn tồn tại và chưa bị thay đổi."
+          }
+        }
+      }
     }
   }
 }

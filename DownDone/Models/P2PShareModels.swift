@@ -315,6 +315,7 @@ struct P2PShareSessionItem: Identifiable, Equatable, Sendable, CustomStringConve
     var errorMessage: String?
     var sourceURLs: [URL] = []
     var route: P2PTransportRoute? = nil
+    var lastProgressAt: Date? = nil
 
     var progress: Double {
         if case .completed = state { return 1.0 }

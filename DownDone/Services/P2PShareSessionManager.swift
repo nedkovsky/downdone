@@ -168,6 +168,9 @@ final class P2PShareSessionManager: ObservableObject {
             case .state(let newState, let errorMessage):
                 item.state = newState
                 item.errorMessage = errorMessage
+                if case .transferring = newState {
+                    item.lastProgressAt = Date()
+                }
                 if case .interrupted(let exp) = newState {
                     item.resumeExpiresAt = exp
                     item.speedBytesPerSec = nil
@@ -182,6 +185,9 @@ final class P2PShareSessionManager: ObservableObject {
                     }
                 }
             case .progress(let bytesSent, let speed):
+                if bytesSent > item.bytesSent || (speed ?? 0) > 0 {
+                    item.lastProgressAt = Date()
+                }
                 item.bytesSent = bytesSent
                 item.speedBytesPerSec = speed
             case .selection(let fileCount, let totalBytes):
@@ -201,7 +207,9 @@ final class P2PShareSessionManager: ObservableObject {
         guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
         var item = sessions[idx]
         mutate(&item)
-        sessions[idx] = item
+        if item != sessions[idx] {
+            sessions[idx] = item
+        }
     }
 
     private func updateSleepAssertion() {
@@ -285,6 +293,7 @@ private actor SenderSessionRunner {
     private var activeProtocol: P2PSenderProtocolSession?
     private var transportTask: Task<Void, Never>?
     private var connectTimeoutTask: Task<Void, Never>?
+    private var speedWatchdogTask: Task<Void, Never>?
 
     private var iceServers: [String] = []
     private var isClaimed = false
@@ -294,6 +303,7 @@ private actor SenderSessionRunner {
     private var didTerminate = false
 
     private var lastProgressDate: Date = .distantPast
+    private var lastBytesSent: UInt64 = 0
     private var speedAnchorDate: Date?
     private var speedAnchorBytes: UInt64 = 0
     private var smoothedSpeed: Double?
@@ -750,12 +760,35 @@ private actor SenderSessionRunner {
         isClaimed = true
         speedAnchorDate = nil
         smoothedSpeed = nil
+        lastProgressDate = Date()
+        startSpeedWatchdog()
         onUpdate(.state(.transferring, errorMessage: nil))
     }
 
     private func markCompleted() {
         didComplete = true
+        speedWatchdogTask?.cancel()
+        speedWatchdogTask = nil
         onUpdate(.state(.completed, errorMessage: nil))
+    }
+
+    private func startSpeedWatchdog() {
+        speedWatchdogTask?.cancel()
+        speedWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { break }
+                await self?.checkSpeedStall()
+            }
+        }
+    }
+
+    private func checkSpeedStall() {
+        guard !didComplete, !didTerminate else { return }
+        if Date().timeIntervalSince(lastProgressDate) >= 3.0, smoothedSpeed != nil {
+            smoothedSpeed = nil
+            onUpdate(.progress(bytesSent: max(speedAnchorBytes, lastBytesSent), speedBytesPerSec: nil))
+        }
     }
 
     private func handleSelectionChanged(fileCount: Int, totalBytes: UInt64) {
@@ -764,6 +797,7 @@ private actor SenderSessionRunner {
 
     private func handleProgress(bytesSent: UInt64, totalBytes: UInt64) {
         let now = Date()
+        lastBytesSent = max(lastBytesSent, bytesSent)
         if bytesSent < totalBytes && now.timeIntervalSince(lastProgressDate) < 0.1 {
             return
         }
@@ -786,6 +820,8 @@ private actor SenderSessionRunner {
     }
 
     private func teardownPeerTransport() async {
+        speedWatchdogTask?.cancel()
+        speedWatchdogTask = nil
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
         if let proto = activeProtocol {

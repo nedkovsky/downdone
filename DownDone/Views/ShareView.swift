@@ -52,17 +52,29 @@ struct ShareView: View {
                 ScrollView {
                     Group {
                         if isSplitLayout {
-                            HStack(alignment: .top, spacing: columnSpacing) {
-                                shareMainColumn
-                                    .frame(width: mainWidth, alignment: .leading)
-                                notesColumn
-                                    .frame(width: notesWidth, alignment: .leading)
+                            VStack(alignment: .leading, spacing: columnSpacing) {
+                                HStack(alignment: .top, spacing: columnSpacing) {
+                                    shareMainColumn
+                                        .frame(width: mainWidth, alignment: .leading)
+                                    notesColumn
+                                        .frame(width: notesWidth, alignment: .leading)
+                                }
+                                .frame(width: availableWidth, alignment: .leading)
+
+                                if hasSessions {
+                                    sessionsSection
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                             .frame(width: availableWidth, alignment: .leading)
                         } else {
                             VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
                                 shareMainColumn
                                 notesColumn
+                                if hasSessions {
+                                    sessionsSection
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                             .frame(maxWidth: 900, alignment: .leading)
                         }
@@ -95,9 +107,6 @@ struct ShareView: View {
     private var notesColumn: some View {
         VStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
             LANQuickNotesCard()
-            if hasSessions {
-                sessionsSection
-            }
         }
     }
 
@@ -140,6 +149,8 @@ struct ShareView: View {
                                 .foregroundStyle(.tertiary)
                         }
                         .buttonStyle(.plain)
+                        .help(L10n.t("Dismiss"))
+                        .accessibilityLabel(L10n.t("Dismiss"))
                     }
                     .padding(12)
                     .background(cardBackground)
@@ -168,6 +179,7 @@ struct ShareView: View {
                 Image(systemName: "info.circle")
             }
             .buttonStyle(.borderless)
+            .help(L10n.t("Secure Direct P2P Transfer"))
             .accessibilityLabel(L10n.t("Secure Direct P2P Transfer"))
             .popover(isPresented: $showShareInfo) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -535,6 +547,7 @@ struct ShareView: View {
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
+        .help(L10n.t("Create a one-time direct P2P link for the selected files"))
         .disabled(selectedItems.isEmpty || shareManager.isCreating)
     }
 
@@ -549,6 +562,7 @@ struct ShareView: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.large)
+        .help(L10n.t("Create a .torrent file and start seeding locally"))
         .disabled(selectedItems.isEmpty || torrentShareManager.isCreating)
     }
 
@@ -1249,6 +1263,8 @@ private struct LANShareTransferCard: View {
     let onResume: () -> Void
     let onRemove: () -> Void
 
+    @State private var isCardHovering = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
@@ -1266,12 +1282,15 @@ private struct LANShareTransferCard: View {
                             .lineLimit(1)
                         Text("·")
                         Text(transfer.lanShareTitle)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
 
                 P2PRouteBadge(route: .lan)
+                    .fixedSize()
                 Spacer(minLength: 0)
 
                 if transfer.isActiveLANShare {
@@ -1310,6 +1329,8 @@ private struct LANShareTransferCard: View {
             }
         }
         .cardStyle()
+        .onHover { isCardHovering = $0 }
+        .zIndex(isCardHovering ? 50 : 0)
     }
 
     private var progressRow: some View {
@@ -1347,8 +1368,29 @@ private struct TorrentShareSessionCard: View {
     let onStop: () -> Void
     let onRemove: () -> Void
 
+    @State private var isCardHovering = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        Group {
+            if session.state.isActive {
+                TimelineView(.periodic(from: .now, by: 2)) { context in
+                    cardBody(now: context.date)
+                }
+            } else {
+                cardBody(now: Date())
+            }
+        }
+        .onHover { isCardHovering = $0 }
+        .zIndex(isCardHovering ? 50 : 0)
+    }
+
+    private func cardBody(now: Date) -> some View {
+        let phase = session.activityPhase(at: now)
+        let idle = session.idleDuration(at: now)
+        let isWarningPhase = session.state == .seeding
+            && (phase == .stalled || (phase == .peersIdle && idle >= 8))
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 Image(nsImage: FileIconProvider.icon(forName: session.displayName, isDirectory: session.fileCount > 1))
                     .resizable()
@@ -1368,19 +1410,27 @@ private struct TorrentShareSessionCard: View {
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color.accentColor.opacity(0.14)))
                             .foregroundStyle(Color.accentColor)
+                            .fixedSize()
                         if session.state.isActive {
                             TorrentPrivacyIcons(privacy: session.privacy)
+                                .fixedSize()
                         }
                     }
 
                     HStack(spacing: 6) {
                         Text(ItemCountFormatter.string(session.fileCount))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text("·")
-                        Text(FileSizeFormatter.string(for: session.totalSize))
+                        Text(DownloadFormatter.bytes(session.totalSize) ?? FileSizeFormatter.string(for: session.totalSize))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text("·")
-                        Text(session.state.title)
+                        Text(statusTitle(phase: phase, idle: idle))
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(statusColor)
+                            .foregroundStyle(statusColor(phase: phase, idle: idle))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1440,6 +1490,7 @@ private struct TorrentShareSessionCard: View {
                     if session.autoStopAfterOneCopy || session.state == .completed {
                         ProgressView(value: session.uploadProgress, total: 1.0)
                             .progressViewStyle(.linear)
+                            .tint(progressTint(isWarningPhase: isWarningPhase))
                     }
 
                     HStack(spacing: 8) {
@@ -1447,20 +1498,28 @@ private struct TorrentShareSessionCard: View {
                         let totalStr = DownloadFormatter.bytes(session.totalSize) ?? "0 B"
                         Text(L10n.f("Uploaded %@ / %@", uploadedStr, totalStr))
                             .monospacedDigit()
+                            .lineLimit(1)
                         Spacer()
                         if session.state.isActive {
-                            Text(L10n.f("Peers: %lld", session.peerCount))
+                            peersLabel
+                            Text("·")
+                            let speedText = DownloadFormatter.speed(session.uploadSpeedBytesPerSec) ?? "0 B/s"
+                            Text("↑ \(speedText)")
                                 .monospacedDigit()
-                            if let speed = DownloadFormatter.speed(session.uploadSpeedBytesPerSec) {
-                                Text("·")
-                                Text("↑ \(speed)")
-                                    .monospacedDigit()
-                            }
+                                .lineLimit(1)
                         }
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
+            }
+
+            if session.state == .seeding, session.errorMessage == nil,
+               let hint = diagnosticHint(phase: phase, idle: idle) {
+                Label(hint, systemImage: isWarningPhase ? "exclamationmark.triangle.fill" : "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(isWarningPhase ? .orange : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let errorMessage = session.errorMessage, !errorMessage.isEmpty {
@@ -1482,18 +1541,89 @@ private struct TorrentShareSessionCard: View {
         )
     }
 
-    private var statusColor: Color {
+    @ViewBuilder
+    private var peersLabel: some View {
+        if session.activeUploadPeerCount > 0 {
+            Text(L10n.f("Peers: %lld (%lld receiving)", session.peerCount, session.activeUploadPeerCount))
+                .monospacedDigit()
+                .lineLimit(1)
+        } else if session.peerCount > 0 {
+            Text(L10n.f("Peers: %lld (0 receiving)", session.peerCount))
+                .monospacedDigit()
+                .lineLimit(1)
+                .hoverTooltip(
+                    L10n.t("Public trackers and DHT can temporarily connect discovery peers that do not download."),
+                    alignment: .topTrailing
+                )
+        } else {
+            Text(L10n.f("Peers: %lld", session.peerCount))
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+    }
+
+    private func progressTint(isWarningPhase: Bool) -> Color? {
+        if session.state == .completed { return .green }
+        if isWarningPhase { return .orange }
+        return nil
+    }
+
+    private func statusTitle(phase: TorrentShareActivityPhase, idle: TimeInterval) -> String {
+        guard session.state == .seeding else { return session.state.title }
+        switch phase {
+        case .preparing:
+            return L10n.t("Starting seeding…")
+        case .uploading:
+            return L10n.t("Seeding")
+        case .waitingForPeers:
+            return L10n.t("Waiting for recipient")
+        case .peersIdle:
+            return idle >= 8 ? L10n.t("Connected, no upload") : L10n.t("Waiting for recipient")
+        case .stalled:
+            return L10n.t("Stalled")
+        }
+    }
+
+    private func statusColor(phase: TorrentShareActivityPhase, idle: TimeInterval) -> Color {
         switch session.state {
         case .starting:
-            .secondary
+            return .secondary
         case .seeding:
-            .accentColor
+            switch phase {
+            case .preparing, .waitingForPeers:
+                return .secondary
+            case .uploading:
+                return .accentColor
+            case .peersIdle:
+                return idle >= 8 ? .orange : .secondary
+            case .stalled:
+                return .orange
+            }
         case .completed:
-            .green
+            return .green
         case .stopped:
-            .secondary
+            return .secondary
         case .failed:
-            .red
+            return .red
+        }
+    }
+
+    private func diagnosticHint(phase: TorrentShareActivityPhase, idle: TimeInterval) -> String? {
+        switch phase {
+        case .peersIdle where idle >= 8:
+            let base = L10n.t("Peers are connected, but none are downloading. Public trackers and DHT often connect temporary discovery peers. If the recipient cannot start downloading, NAT/firewall may be blocking a direct BitTorrent connection — try a Direct P2P link or set a forwarded port in BitTorrent settings.")
+            if session.privacy.requireEncryption {
+                return base + " " + L10n.t("Encrypted peer connections are required in BitTorrent settings; disable if the recipient's client does not support encryption.")
+            }
+            return base
+        case .waitingForPeers where idle >= 15:
+            return L10n.t("No peers connected yet. Keep DownDone open while the recipient downloads. If both devices are behind NAT without port forwarding, try a Direct P2P link or set a forwarded port in BitTorrent settings.")
+        case .stalled where idle >= 12:
+            return L10n.t("Upload stalled — the recipient is not requesting data right now. Transfer will resume automatically when the recipient reconnects.")
+        case .preparing where idle >= 8:
+            return L10n.t("Preparing local file for seeding…")
+        default:
+            return nil
         }
     }
 }
@@ -1507,8 +1637,28 @@ private struct ShareSessionCard: View {
     let onRevoke: () -> Void
     let onRemove: () -> Void
 
+    @State private var isCardHovering = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        Group {
+            if session.state == .transferring {
+                TimelineView(.periodic(from: .now, by: 2)) { context in
+                    cardBody(now: context.date)
+                }
+            } else {
+                cardBody(now: Date())
+            }
+        }
+        .onHover { isCardHovering = $0 }
+        .zIndex(isCardHovering ? 50 : 0)
+    }
+
+    private func cardBody(now: Date) -> some View {
+        let isStalled = session.state == .transferring
+            && session.speedBytesPerSec == nil
+            && now.timeIntervalSince(session.lastProgressAt ?? session.createdAt) >= 12
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 Image(nsImage: FileIconProvider.icon(forName: session.shareName, isDirectory: session.fileCount > 1))
                     .resizable()
@@ -1524,12 +1674,19 @@ private struct ShareSessionCard: View {
 
                     HStack(spacing: 6) {
                         Text(ItemCountFormatter.string(session.fileCount))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text("·")
-                        Text(FileSizeFormatter.string(for: Int64(min(session.totalSize, UInt64(Int64.max)))))
+                        let totalBytes = Int64(min(session.totalSize, UInt64(Int64.max)))
+                        Text(DownloadFormatter.bytes(totalBytes) ?? FileSizeFormatter.string(for: totalBytes))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text("·")
                         statusPill
+                            .fixedSize(horizontal: true, vertical: false)
                         if let route = session.route {
                             P2PRouteBadge(route: route)
+                                .fixedSize()
                         }
                     }
                     .font(.caption)
@@ -1584,6 +1741,7 @@ private struct ShareSessionCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: session.progress, total: 1.0)
                         .progressViewStyle(.linear)
+                        .tint(isStalled ? .orange : nil)
 
                     HStack(spacing: 8) {
                         let sentStr = DownloadFormatter.bytes(Int64(min(session.bytesSent, UInt64(Int64.max)))) ?? "0 B"
@@ -1595,7 +1753,10 @@ private struct ShareSessionCard: View {
                                 .monospacedDigit()
                         }
                         Spacer()
-                        if let speed = DownloadFormatter.speed(session.speedBytesPerSec) {
+                        if session.state == .transferring {
+                            Text(DownloadFormatter.speed(session.speedBytesPerSec) ?? "0 B/s")
+                                .monospacedDigit()
+                        } else if let speed = DownloadFormatter.speed(session.speedBytesPerSec) {
                             Text(speed)
                                 .monospacedDigit()
                         }
@@ -1603,6 +1764,16 @@ private struct ShareSessionCard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
+            }
+
+            if isStalled, session.errorMessage == nil {
+                Label(
+                    L10n.t("Transfer stalled — waiting for the recipient's connection to respond."),
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if case .interrupted(let resumeExp) = session.state {
@@ -1676,6 +1847,7 @@ private struct ShareActionIconButton: View {
     let accessibilityLabel: String
     var tint: Color? = nil
     var disabled: Bool = false
+    var tooltipAlignment: Alignment = .topTrailing
     let action: () -> Void
 
     @State private var isHovering = false
@@ -1695,8 +1867,9 @@ private struct ShareActionIconButton: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .onHover { isHovering = $0 }
-        .help(help)
+        .hoverTooltip(help, alignment: tooltipAlignment)
         .accessibilityLabel(accessibilityLabel)
+        .accessibilityHint(help)
     }
 
     private var foregroundColor: Color {

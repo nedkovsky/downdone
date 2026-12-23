@@ -56,6 +56,14 @@ enum TorrentShareState: Equatable, Sendable {
     }
 }
 
+enum TorrentShareActivityPhase: Equatable, Sendable {
+    case preparing
+    case uploading
+    case waitingForPeers
+    case peersIdle
+    case stalled
+}
+
 struct TorrentShareSessionItem: Identifiable, Equatable, Sendable {
     let id: UUID
     let displayName: String
@@ -74,10 +82,33 @@ struct TorrentShareSessionItem: Identifiable, Equatable, Sendable {
     var isSeederConfirmed: Bool
     let createdAt: Date
     var errorMessage: String?
+    var activeUploadPeerCount: Int = 0
+    var seederPeerCount: Int = 0
+    var lastUploadActivityAt: Date? = nil
+    var aria2Status: String? = nil
 
     var uploadProgress: Double {
         guard totalSize > 0 else { return 0 }
         return min(1.0, Double(uploadedBytes) / Double(totalSize))
+    }
+
+    func activityPhase(at now: Date = Date()) -> TorrentShareActivityPhase {
+        guard isSeederConfirmed else { return .preparing }
+        if (uploadSpeedBytesPerSec ?? 0) > 0 || activeUploadPeerCount > 0 {
+            return .uploading
+        }
+        if uploadedBytes > 0 {
+            let ref = lastUploadActivityAt ?? createdAt
+            return now.timeIntervalSince(ref) >= 10 ? .stalled : .uploading
+        }
+        if peerCount > 0 {
+            return .peersIdle
+        }
+        return .waitingForPeers
+    }
+
+    func idleDuration(at now: Date = Date()) -> TimeInterval {
+        max(0, now.timeIntervalSince(lastUploadActivityAt ?? createdAt))
     }
 }
 
@@ -171,7 +202,8 @@ final class TorrentShareSessionManager: ObservableObject {
         lastError = nil
         defer { isCreating = false }
 
-        let privacy = TorrentSettings.load().privacyModes
+        let settings = TorrentSettings.load()
+        let privacy = settings.privacyModes
         let created = try await TorrentCreator.create(
             from: urls,
             name: name,
@@ -215,8 +247,21 @@ final class TorrentShareSessionManager: ObservableObject {
             try? FileManager.default.removeItem(at: sessionDirectory)
             throw TorrentShareError.rpcFailed(L10n.t("failed to allocate local RPC port"))
         }
-        guard let listenPort = TorrentPortAllocator.allocateTCP(),
-              let dhtPort = TorrentPortAllocator.allocateUDP() else {
+        let usedListenPorts = Set(sessions.filter { $0.state.isActive }.map(\.listenPort))
+        let allocatedListenPort: UInt16?
+        if let preferredListen = settings.manualListenPort, !usedListenPorts.contains(preferredListen) {
+            allocatedListenPort = TorrentPortAllocator.resolveTCP(preferred: preferredListen)
+        } else {
+            allocatedListenPort = TorrentPortAllocator.allocateTCP()
+        }
+        let allocatedDHTPort: UInt16?
+        if let preferredDHT = settings.manualDHTPort, sessions.filter({ $0.state.isActive }).isEmpty {
+            allocatedDHTPort = TorrentPortAllocator.resolveUDP(preferred: preferredDHT)
+        } else {
+            allocatedDHTPort = TorrentPortAllocator.allocateUDP()
+        }
+        guard let listenPort = allocatedListenPort,
+              let dhtPort = allocatedDHTPort else {
             try? FileManager.default.removeItem(at: sessionDirectory)
             throw TorrentShareError.startupFailed(L10n.t("failed to allocate BitTorrent ports"))
         }
@@ -235,6 +280,16 @@ final class TorrentShareSessionManager: ObservableObject {
             try? SecureFiles.createPrivateFile(at: sessionDHTURL, contents: seedDHTData)
         }
 
+        var sessionDHT6Path: String? = nil
+        if settings.enableDHT6 {
+            let sessionDHT6URL = runtimeDirectory.appendingPathComponent("dht6.dat", isDirectory: false)
+            let baseDHT6URL = TorrentSessionStore().dht6FileURL
+            if let seedDHT6Data = try? Data(contentsOf: baseDHT6URL), !seedDHT6Data.isEmpty {
+                try? SecureFiles.createPrivateFile(at: sessionDHT6URL, contents: seedDHT6Data)
+            }
+            sessionDHT6Path = sessionDHT6URL.path
+        }
+
         let configURL = runtimeDirectory.appendingPathComponent("aria2.conf", isDirectory: false)
         let configLines = Self.configurationLines(
             endpoint: endpoint,
@@ -242,7 +297,10 @@ final class TorrentShareSessionManager: ObservableObject {
             dhtPort: dhtPort,
             dhtFilePath: sessionDHTURL.path,
             autoStopAfterOneCopy: autoStopAfterOneCopy,
-            privacy: privacy
+            privacy: privacy,
+            enableDHT6: settings.enableDHT6,
+            dht6FilePath: sessionDHT6Path,
+            uploadLimitBytesPerSecond: settings.uploadLimitBytesPerSecond
         )
         do {
             try SecureFiles.createPrivateFile(
@@ -444,18 +502,55 @@ final class TorrentShareSessionManager: ObservableObject {
 
     private func pollLoop(sessionID: UUID, handle: ActiveSeedHandle) async {
         var consecutiveRPCFailures = 0
+        var unconfirmedSeederPolls = 0
 
         while !Task.isCancelled {
             do {
                 if let status = try await handle.rpc.torrentStatus(gid: handle.gid) {
                     consecutiveRPCFailures = 0
 
+                    if status.status == "removed" {
+                        await finishFromPoll(
+                            sessionID: sessionID,
+                            handle: handle,
+                            finalState: .stopped,
+                            errorMessage: nil
+                        )
+                        return
+                    }
+
+                    let peers = (try? await handle.rpc.getPeers(gid: handle.gid)) ?? []
+                    let activeUploading = peers.filter(\.isUploading).count
+                    let seeders = peers.filter(\.isSeeder).count
+                    let effectivePeers = max(status.connections, peers.count)
+
+                    if status.isSeeder {
+                        unconfirmedSeederPolls = 0
+                    } else {
+                        unconfirmedSeederPolls += 1
+                    }
+                    let shouldWarnUnverified = unconfirmedSeederPolls >= 15
+                        && status.completedLength < (status.totalLength ?? 0)
+
                     updateSession(sessionID) { item in
+                        let previousUploaded = item.uploadedBytes
                         item.uploadedBytes = max(item.uploadedBytes, status.uploadLength)
                         item.uploadSpeedBytesPerSec = status.uploadSpeed
-                        item.peerCount = status.connections
+                        item.peerCount = effectivePeers
+                        item.activeUploadPeerCount = activeUploading
+                        item.seederPeerCount = seeders
+                        item.aria2Status = status.status
                         if status.isSeeder {
                             item.isSeederConfirmed = true
+                            item.errorMessage = nil
+                        } else if shouldWarnUnverified, item.errorMessage == nil {
+                            item.errorMessage = L10n.t("aria2 has not confirmed the local file is ready for seeding. Check that the source file still exists and has not changed.")
+                        }
+                        if status.uploadLength > previousUploaded || (status.uploadSpeed ?? 0) > 0 {
+                            item.lastUploadActivityAt = Date()
+                            if !shouldWarnUnverified {
+                                item.errorMessage = nil
+                            }
                         }
                         if item.state == .starting {
                             item.state = .seeding
@@ -569,7 +664,9 @@ final class TorrentShareSessionManager: ObservableObject {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         var copy = sessions[index]
         mutate(&copy)
-        sessions[index] = copy
+        if copy != sessions[index] {
+            sessions[index] = copy
+        }
     }
 
     private func updateSleepAssertion() {
@@ -617,7 +714,10 @@ final class TorrentShareSessionManager: ObservableObject {
         dhtPort: UInt16,
         dhtFilePath: String?,
         autoStopAfterOneCopy: Bool,
-        privacy: TorrentPrivacyModes
+        privacy: TorrentPrivacyModes,
+        enableDHT6: Bool = false,
+        dht6FilePath: String? = nil,
+        uploadLimitBytesPerSecond: Int64? = nil
     ) -> [String] {
         var lines: [String] = [
             "enable-rpc=true",
@@ -628,7 +728,7 @@ final class TorrentShareSessionManager: ObservableObject {
             "listen-port=\(listenPort)",
             "dht-listen-port=\(dhtPort)",
             "enable-dht=true",
-            "enable-dht6=false",
+            "enable-dht6=\(enableDHT6 ? "true" : "false")",
             "enable-peer-exchange=true",
             "dht-entry-point=router.bittorrent.com:6881",
             "bt-enable-lpd=false",
@@ -646,6 +746,15 @@ final class TorrentShareSessionManager: ObservableObject {
         lines.append(contentsOf: privacy.aria2Options)
         if let dhtFilePath, !dhtFilePath.isEmpty {
             lines.append("dht-file-path=\(dhtFilePath)")
+        }
+        if enableDHT6 {
+            lines.append("dht-entry-point6=router.bittorrent.com:6881")
+            if let dht6FilePath, !dht6FilePath.isEmpty {
+                lines.append("dht-file-path6=\(dht6FilePath)")
+            }
+        }
+        if let limit = uploadLimitBytesPerSecond, limit > 0 {
+            lines.append("max-overall-upload-limit=\(limit)")
         }
         if autoStopAfterOneCopy {
             // При seed-ratio=1.0 НЕ задаём seed-time=0, иначе aria2 завершится

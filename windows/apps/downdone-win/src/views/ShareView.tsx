@@ -521,7 +521,7 @@ export function ShareView({
                       <small className="muted" title={parent}>{parent}</small>
                     </div>
                     {detail?.sizeBytes != null && <small className="muted">{formatBytes(detail.sizeBytes)}</small>}
-                    <button type="button" aria-label={`${t('remove')} ${name}`}
+                    <button type="button" title={`${t('remove')} ${name}`} aria-label={`${t('remove')} ${name}`}
                       onClick={() => onChangeStagedPaths((previous) => previous.filter((item) => item !== filePath))}>
                       <X size={15} aria-hidden="true" />
                     </button>
@@ -655,8 +655,10 @@ export function ShareView({
           language={language}
           onError={onError}
         />
+      </div>
+
       {hasTransfers && (
-        <section className="bento-card share-panel" aria-label={t('transfers')}>
+        <section className="bento-card share-panel share-transfers-panel" aria-label={t('transfers')}>
           <div className="share-section-heading"><h2>{t('transfers')}</h2></div>
           {transfers.slice().reverse().map((tr) => (
             <div className="share-transfer-row" key={tr.id}>
@@ -672,11 +674,11 @@ export function ShareView({
                 </div>
                 <span className="badge green-badge">LAN</span>
                 {tr.status === 'interrupted' && tr.canResume && (
-                  <button type="button" className="primary"
+                  <button type="button" className="primary" title={t('lanContinue')}
                     onClick={() => run(() => api.lanResumeTransfer(tr.id))}>{t('lanContinue')}</button>
                 )}
                 {!['completed', 'failed', 'cancelled', 'declined'].includes(tr.status) && (
-                  <button type="button" onClick={() => run(() => api.lanCancelTransfer(tr.id))}>{t('cancel')}</button>
+                  <button type="button" title={t('cancel')} onClick={() => run(() => api.lanCancelTransfer(tr.id))}>{t('cancel')}</button>
                 )}
               </div>
               {['preparing', 'transferring', 'interrupted'].includes(tr.status) && (
@@ -708,6 +710,7 @@ export function ShareView({
                   <button
                     type="button"
                     className="primary"
+                    title={copiedKey === 'p2p-link' ? t('copied') : t('copyLink')}
                     onClick={() => void copyText('p2p-link', p2pSender.shareUrl!)}
                   >
                     {copiedKey === 'p2p-link' ? (
@@ -748,7 +751,7 @@ export function ShareView({
 
               {senderActive && (
                 <div className="toolbar" style={{ marginBottom: 0 }}>
-                  <button className="danger" onClick={() => void onCancelP2pSend()}>
+                  <button className="danger" title={t('stopSharing')} onClick={() => void onCancelP2pSend()}>
                     {t('stopSharing')}
                   </button>
                 </div>
@@ -782,12 +785,12 @@ export function ShareView({
               {p2pReceiver.error && <p className="error-text selectable">{p2pReceiver.error}</p>}
               <div className="toolbar" style={{ marginBottom: 0 }}>
                 {receiverActive && (
-                  <button className="danger" onClick={() => void onCancelP2pReceive()}>
+                  <button className="danger" title={t('cancel')} onClick={() => void onCancelP2pReceive()}>
                     {t('cancel')}
                   </button>
                 )}
                 {p2pReceiver.publishedPath && (
-                  <button onClick={() => run(() => api.revealInExplorer(p2pReceiver.publishedPath!))}>
+                  <button title={t('revealInExplorer')} onClick={() => run(() => api.revealInExplorer(p2pReceiver.publishedPath!))}>
                     {t('revealInExplorer')}
                   </button>
                 )}
@@ -811,6 +814,7 @@ export function ShareView({
                 <button
                   type="button"
                   className="primary"
+                  title={copiedKey === 'magnet' ? t('copied') : t('copyMagnet')}
                   onClick={() => void copyText('magnet', createdTorrent.magnetUri)}
                 >
                   {copiedKey === 'magnet' ? (
@@ -831,7 +835,7 @@ export function ShareView({
                 <span className="badge">
                   {t('infoHash')}: {createdTorrent.infoHash}
                 </span>
-                <button onClick={() => run(() => api.revealInExplorer(createdTorrent.torrentPath))}>
+                <button title={t('revealTorrentFile')} onClick={() => run(() => api.revealInExplorer(createdTorrent.torrentPath))}>
                   {t('revealTorrentFile')}
                 </button>
               </div>
@@ -839,8 +843,6 @@ export function ShareView({
           )}
         </section>
       )}
-
-      </div>
     </main>
   );
 }
