@@ -1,0 +1,16 @@
+DownDone — Panduan Pemasangan macOS
+===================================
+
+Pemasangan
+----------
+1. Buka DMG yang telah diunduh, seret DownDone ke folder Applications, lalu buka dari folder itu.
+
+2. Jika macOS tidak dapat memverifikasi DownDone, tutup peringatannya. Buka Pengaturan Sistem → Privasi & Keamanan → Tetap Buka, lalu konfirmasi di dialog macOS. Izin ini hanya berlaku untuk salinan DownDone tersebut.
+   Panduan resmi Apple: https://support.apple.com/en-us/102445
+
+3. Jika macOS meminta akses ke rantai kunci masuk, masukkan kata sandi yang Anda gunakan untuk masuk ke Mac pada dialog macOS, lalu pilih Izinkan. DownDone dapat mengakses kredensial koneksi yang tersimpan.
+
+Persyaratan & pembaruan
+-----------------------
+Memerlukan macOS 15 atau lebih baru (Apple Silicon atau Intel). Gatekeeper tetap aktif. Build Apple Silicon diperbarui otomatis di Pengaturan → Pembaruan. Build Intel diperbarui secara manual dari:
+https://github.com/nedkovsky/downdone/releases

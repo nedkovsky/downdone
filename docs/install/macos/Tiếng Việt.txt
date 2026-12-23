@@ -1,0 +1,16 @@
+DownDone — Hướng dẫn cài đặt cho macOS
+======================================
+
+Cài đặt
+-------
+1. Mở tệp DMG đã tải, kéo DownDone vào thư mục Ứng dụng, rồi mở từ thư mục đó.
+
+2. Nếu macOS báo không thể xác minh DownDone, hãy đóng cảnh báo. Mở Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Vẫn mở và xác nhận trong hộp thoại macOS. Quyền này chỉ áp dụng cho bản sao DownDone đó.
+   Hướng dẫn chính thức của Apple: https://support.apple.com/en-us/102445
+
+3. Nếu macOS yêu cầu quyền truy cập chuỗi khóa đăng nhập, hãy nhập mật khẩu đăng nhập Mac vào hộp thoại hệ thống rồi chọn Cho phép. DownDone sẽ đọc được thông tin xác thực đã lưu.
+
+Yêu cầu và cập nhật
+-------------------
+Yêu cầu macOS 15 trở lên (Apple Silicon hoặc Intel). Gatekeeper vẫn được bật. Bản Apple Silicon tự động cập nhật trong Cài đặt → Cập nhật. Bản Intel được cập nhật thủ công tại:
+https://github.com/nedkovsky/downdone/releases

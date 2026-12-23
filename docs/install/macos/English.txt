@@ -1,0 +1,16 @@
+DownDone — macOS Installation Guide
+===================================
+
+Installation
+------------
+1. Open the downloaded DMG, drag DownDone into Applications, then open it from there.
+
+2. If macOS says it can’t verify DownDone, dismiss the alert. Go to System Settings → Privacy & Security → Open Anyway and confirm in the macOS dialog. This approves just this copy of DownDone.
+   Apple’s official guide: https://support.apple.com/en-us/102445
+
+3. If the system asks for access to the login keychain, enter the password you use to sign in to your Mac in that macOS dialog and select Allow. This gives DownDone access to its saved connection credentials.
+
+Requirements & Updates
+----------------------
+Requires macOS 15 or newer (Apple Silicon or Intel). Gatekeeper stays enabled. Apple Silicon builds update automatically in Settings → Updates. Intel builds are updated manually from GitHub Releases:
+https://github.com/nedkovsky/downdone/releases

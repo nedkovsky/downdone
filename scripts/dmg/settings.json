@@ -6,10 +6,11 @@
   "window": {
     "size": { "width": 600, "height": 400 }
   },
-  "icon-size": 128,
+  "icon-size": 96,
   "text-size": 14,
   "contents": [
     { "type": "file", "path": "dist/DownDone.app", "x": 186, "y": 196, "hide_extension": true },
-    { "type": "link", "path": "/Applications", "x": 414, "y": 196 }
+    { "type": "link", "path": "/Applications", "x": 414, "y": 196 },
+    { "type": "file", "path": "docs/install/macos", "name": "README", "x": 300, "y": 322 }
   ]
 }

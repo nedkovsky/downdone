@@ -1,0 +1,16 @@
+DownDone — Installatiehandleiding voor macOS
+============================================
+
+Installatie
+-----------
+1. Open de gedownloade DMG, sleep DownDone naar de map Apps en open het daar.
+
+2. Als macOS DownDone niet kan verifiëren, sluit je de waarschuwing. Ga naar Systeeminstellingen → Privacy en beveiliging → Open toch en bevestig in het macOS-venster. De toestemming geldt voor dit exemplaar van DownDone.
+   Officiële handleiding van Apple: https://support.apple.com/en-us/102445
+
+3. Vraagt macOS om toegang tot de sleutelhanger inloggen, voer dan in het systeemvenster je Mac-inlogwachtwoord in en kies Sta toe. Zo kan DownDone de opgeslagen inloggegevens voor verbindingen lezen.
+
+Vereisten en updates
+--------------------
+Vereist macOS 15 of nieuwer (Apple Silicon of Intel). Gatekeeper blijft ingeschakeld. Apple Silicon-versies werken automatisch bij via Instellingen → Updates. Intel-versies werk je handmatig bij via:
+https://github.com/nedkovsky/downdone/releases

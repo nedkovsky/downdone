@@ -1,0 +1,21 @@
+DownDone — Windows Kurulum Kılavuzu
+===================================
+
+Kurulum
+-------
+1. İndirdiğiniz DownDone EXE kurulum dosyasını açın.
+
+2. Microsoft Defender SmartScreen Windows bilgisayarınızı korudu uyarısını gösterirse Daha fazla bilgi → Yine de çalıştır seçeneğini seçin ve kurulum sihirbazını izleyin.
+
+İlk açılış ve bileşenler
+------------------------
+DownDone’u açtıktan sonra isteğe bağlı indirme motorlarını (rclone, aria2, yt-dlp, FFmpeg) Ayarlar → Bileşenler bölümünden yükleyin.
+
+Windows Defender Güvenlik Duvarı
+--------------------------------
+Yakındaki Cihazlar (LAN), Telefon QR, FTP veya BitTorrent kullanırken güvenlik duvarı sorarsa özel/ev ağınızda erişime izin verin.
+
+Güncellemeler ve sürümler
+-------------------------
+İmzalı otomatik güncellemeler Ayarlar → Güncellemeler bölümündedir. En son sürümü elle de indirebilirsiniz:
+https://github.com/nedkovsky/downdone/releases

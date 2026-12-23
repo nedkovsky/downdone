@@ -1,0 +1,21 @@
+DownDone — Hướng dẫn cài đặt cho Windows
+========================================
+
+Cài đặt
+-------
+1. Mở trình cài đặt DownDone định dạng EXE mà bạn vừa tải.
+
+2. Nếu Microsoft Defender SmartScreen hiển thị Windows đã bảo vệ PC của bạn, hãy chọn Thông tin thêm → Vẫn chạy và làm theo hướng dẫn cài đặt.
+
+Khởi chạy lần đầu và thành phần
+-------------------------------
+Sau khi mở DownDone, hãy cài đặt các công cụ tải xuống tùy chọn (rclone, aria2, yt-dlp, FFmpeg) trong Cài đặt → Thành phần.
+
+Tường lửa Windows Defender
+--------------------------
+Nếu tường lửa hỏi quyền khi dùng Thiết bị gần đây (LAN), QR điện thoại, FTP hoặc BitTorrent, hãy cho phép truy cập trên mạng riêng/gia đình.
+
+Cập nhật và bản phát hành
+-------------------------
+Bản cập nhật tự động đã ký có trong Cài đặt → Cập nhật. Bạn cũng có thể tải thủ công phiên bản mới nhất tại:
+https://github.com/nedkovsky/downdone/releases

@@ -1,0 +1,16 @@
+DownDone — Instrukcja instalacji dla macOS
+==========================================
+
+Instalacja
+----------
+1. Otwórz pobrany plik DMG, przeciągnij DownDone do folderu Aplikacje i uruchom go z tego folderu.
+
+2. Jeśli macOS nie może zweryfikować DownDone, zamknij komunikat. Otwórz Ustawienia systemowe → Prywatność i ochrona → Otwórz mimo to i potwierdź w oknie macOS. Zgoda dotyczy tej kopii DownDone.
+   Oficjalny poradnik Apple: https://support.apple.com/en-us/102445
+
+3. Jeśli macOS prosi o dostęp do pęku kluczy logowanie, wpisz w oknie systemowym hasło logowania do Maca i wybierz Pozwól. DownDone uzyska dostęp do zapisanych danych połączeń.
+
+Wymagania i aktualizacje
+------------------------
+Wymaga macOS 15 lub nowszego (Apple Silicon lub Intel). Ochrona Gatekeeper pozostaje włączona. Wersje Apple Silicon aktualizują się automatycznie w Ustawienia → Aktualizacje. Wersje Intel aktualizuj ręcznie na stronie:
+https://github.com/nedkovsky/downdone/releases

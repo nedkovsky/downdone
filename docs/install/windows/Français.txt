@@ -1,0 +1,21 @@
+DownDone — Guide d’installation Windows
+=======================================
+
+Installation
+------------
+1. Ouvrez le programme d’installation EXE de DownDone que vous avez téléchargé.
+
+2. Si Microsoft Defender SmartScreen indique Windows a protégé votre ordinateur, choisissez Informations complémentaires → Exécuter quand même, puis suivez les étapes de l’assistant.
+
+Premier lancement et composants
+-------------------------------
+Après l’ouverture de DownDone, installez les moteurs de téléchargement optionnels (rclone, aria2, yt-dlp, FFmpeg) dans Paramètres → Composants.
+
+Pare-feu Windows Defender
+-------------------------
+Si le pare-feu vous invite à autoriser l’accès pour Appareils à proximité (LAN), QR téléphone, FTP ou BitTorrent, autorisez l’accès sur votre réseau privé/domestique.
+
+Mises à jour et versions
+------------------------
+Les mises à jour automatiques signées sont disponibles dans Paramètres → Mises à jour. Vous pouvez aussi télécharger la dernière version manuellement :
+https://github.com/nedkovsky/downdone/releases

@@ -1,0 +1,16 @@
+DownDone — macOS 安装指南
+=====================
+
+安装步骤
+----
+1. 打开下载的 DMG，将 DownDone 拖到 应用程序 文件夹，然后从该文件夹打开。
+
+2. 如果 macOS 提示无法验证 DownDone，请关闭提示。前往 系统设置 → 隐私与安全性 → 仍要打开，然后在系统对话框中确认。这只会授权当前这份 DownDone。
+   Apple 官方说明： https://support.apple.com/en-us/102445
+
+3. 如果 macOS 询问是否允许访问 登录 钥匙串，请在系统对话框中输入登录 Mac 的密码，然后选择 允许。DownDone 便可访问为连接保存的凭据。
+
+系统要求与更新
+-------
+需要 macOS 15 或更高版本（Apple Silicon 或 Intel）。Gatekeeper 保护会保持开启。Apple Silicon 版本可在“设置 → 更新”中自动更新；Intel 版本请从发布页面手动更新：
+https://github.com/nedkovsky/downdone/releases

@@ -1,0 +1,21 @@
+DownDone — Installatiehandleiding voor Windows
+==============================================
+
+Installatie
+-----------
+1. Open het gedownloade EXE-installatieprogramma van DownDone.
+
+2. Als Microsoft Defender SmartScreen meldt Uw pc wordt beschermd door Windows, kies je Meer informatie → Toch uitvoeren en volg je de installatiestappen.
+
+Eerste keer starten en componenten
+----------------------------------
+Installeer na het openen van DownDone optionele downloadengines (rclone, aria2, yt-dlp, FFmpeg) via Instellingen → Componenten.
+
+Windows Defender Firewall
+-------------------------
+Als Windows Defender Firewall om toestemming vraagt bij Apparaten in de buurt (LAN), Telefoon-QR, FTP of BitTorrent, sta dan toegang toe op je privé- of thuisnetwerk.
+
+Updates en releases
+-------------------
+Ondertekende automatische updates zijn beschikbaar via Instellingen → Updates. Je kunt de nieuwste versie ook handmatig downloaden:
+https://github.com/nedkovsky/downdone/releases

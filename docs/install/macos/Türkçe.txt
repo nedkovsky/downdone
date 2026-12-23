@@ -1,0 +1,16 @@
+DownDone — macOS Kurulum Kılavuzu
+=================================
+
+Kurulum
+-------
+1. İndirdiğiniz DMG’yi açın, DownDone’ı Uygulamalar klasörüne sürükleyin ve oradan açın.
+
+2. macOS DownDone’ı doğrulayamadığını bildirirse uyarıyı kapatın. Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç yolunu izleyip macOS penceresinde onay verin. İzin bu DownDone kopyası için geçerlidir.
+   Resmi Apple kılavuzu: https://support.apple.com/en-us/102445
+
+3. macOS oturum açma anahtar zincirine erişim isterse sistem penceresine Mac’inizde oturum açmak için kullandığınız parolayı girin ve İzin Ver’i seçin. DownDone böylece kayıtlı bağlantı bilgilerine erişebilir.
+
+Gereksinimler ve güncellemeler
+------------------------------
+macOS 15 veya üzerini gerektirir (Apple Silicon veya Intel). Gatekeeper etkin kalır. Apple Silicon sürümleri Ayarlar → Güncellemeler bölümünden otomatik olarak güncellenir. Intel sürümleri şu sayfadan elle güncellenir:
+https://github.com/nedkovsky/downdone/releases

@@ -4,6 +4,7 @@
 # Содержимое образа:
 #   - DownDone.app
 #   - символическая ссылка на /Applications
+#   - папка README с инструкциями по установке для macOS на 17 языках
 #
 # Установщик .pkg не используется: пользователь копирует приложение перетаскиванием.
 # Для локальной сборки нужны dist/DownDone.app (scripts/build-dist.sh) и dmgbuild:
@@ -39,6 +40,11 @@ else
 fi
 
 codesign --verify --strict "$APP" || die "Подпись .app не прошла проверку"
+
+README_DIR="$REPO_ROOT/docs/install/macos"
+[[ -d "$README_DIR" ]] || die "Папка с инструкциями по установке не найдена: $README_DIR"
+README_COUNT="$(find "$README_DIR" -maxdepth 1 -type f -name '*.txt' | wc -l | tr -d ' ')"
+[[ "$README_COUNT" -ge 17 ]] || die "Ожидалось минимум 17 файлов инструкций в $README_DIR, найдено: $README_COUNT"
 
 [[ -x "$DMGBUILD" ]] || die "Установите dmgbuild:
   python3 -m venv build/dmg-tools

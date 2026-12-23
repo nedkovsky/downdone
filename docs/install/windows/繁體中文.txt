@@ -1,0 +1,21 @@
+DownDone — Windows 安裝指南
+=======================
+
+安裝步驟
+----
+1. 開啟下載的 DownDone EXE 安裝程式。
+
+2. 如果 Microsoft Defender SmartScreen 顯示 Windows 已保護您的電腦，請選擇 其他資訊 → 仍要執行，然後依照安裝精靈操作。
+
+首次啟動與元件
+-------
+啟動 DownDone 後，請在「設定 → 元件」依需求安裝下載引擎（rclone、aria2、yt-dlp、FFmpeg）。
+
+Windows Defender 防火牆
+--------------------
+如果在使用「附近裝置」（LAN）、手機 QR、FTP 或 BitTorrent 時防火牆跳出提示，請允許在私人（家用）網路中存取。
+
+更新與發佈
+-----
+可在「設定 → 更新」取得已簽署的自動更新，也可從以下頁面手動下載最新版本：
+https://github.com/nedkovsky/downdone/releases

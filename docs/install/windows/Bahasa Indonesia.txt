@@ -1,0 +1,21 @@
+DownDone — Panduan Pemasangan Windows
+=====================================
+
+Pemasangan
+----------
+1. Buka penginstal EXE DownDone yang telah diunduh.
+
+2. Jika Microsoft Defender SmartScreen menampilkan Windows melindungi PC Anda, pilih Info selengkapnya → Tetap jalankan, lalu ikuti langkah penginstalan.
+
+Peluncuran pertama & komponen
+-----------------------------
+Setelah membuka DownDone, pasang mesin unduhan opsional (rclone, aria2, yt-dlp, FFmpeg) melalui Pengaturan → Komponen.
+
+Windows Defender Firewall
+-------------------------
+Jika firewall meminta izin saat menggunakan Perangkat Sekitar (LAN), QR Ponsel, FTP, atau BitTorrent, izinkan akses di jaringan pribadi/rumah Anda.
+
+Pembaruan & rilis
+-----------------
+Pembaruan otomatis bertanda tangan tersedia di Pengaturan → Pembaruan. Anda juga dapat mengunduh rilis terbaru secara manual dari:
+https://github.com/nedkovsky/downdone/releases

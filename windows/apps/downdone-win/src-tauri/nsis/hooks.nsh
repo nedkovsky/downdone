@@ -1,3 +1,8 @@
+!macro NSIS_HOOK_PREFINISHPAGE
+  !define MUI_FINISHPAGE_LINK "README (Install & Setup Guide)"
+  !define MUI_FINISHPAGE_LINK_LOCATION "$INSTDIR\README"
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   ; Register downdone:// custom URL protocol (per-user HKCU)
   WriteRegStr HKCU "Software\Classes\downdone" "" "URL:DownDone Share Protocol"

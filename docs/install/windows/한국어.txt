@@ -1,0 +1,21 @@
+DownDone — Windows 설치 안내
+========================
+
+설치 방법
+-----
+1. 다운로드한 DownDone EXE 설치 프로그램을 엽니다.
+
+2. Microsoft Defender SmartScreen에 Windows의 PC 보호가 표시되면 추가 정보 → 실행을 선택하고 설치 마법사의 안내를 따릅니다.
+
+첫 실행 및 구성 요소
+------------
+DownDone을 실행한 후 설정 → 구성 요소에서 필요한 다운로드 엔진(rclone, aria2, yt-dlp, FFmpeg)을 설치하세요.
+
+Windows Defender 방화벽
+--------------------
+주변 기기(LAN), 휴대전화 QR, FTP 또는 BitTorrent 사용 시 방화벽 알림이 표시되면 개인/홈 네트워크에서 액세스를 허용하세요.
+
+업데이트 및 릴리스
+----------
+서명된 자동 업데이트는 설정 → 업데이트에서 이용할 수 있습니다. 최신 버전을 수동으로 다운로드할 수도 있습니다:
+https://github.com/nedkovsky/downdone/releases
