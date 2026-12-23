@@ -20,4 +20,4 @@ pub use process::WindowsProcessRunner;
 #[cfg(windows)]
 pub use secrets::WindowsSecretStore;
 #[cfg(windows)]
-pub use sleep::WindowsSleepProtector;
+pub use sleep::{suspend_system, WindowsSleepProtector};

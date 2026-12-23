@@ -20,7 +20,15 @@ import { StorageBrowserView } from './views/StorageBrowserView';
 import { DownloadsView } from './views/DownloadsView';
 import { ShareView } from './views/ShareView';
 import { SettingsView } from './views/SettingsView';
+import { Moon, Power } from 'lucide-react';
 import { createOpenTargetPump } from './utils/openTargetPump';
+import {
+  evaluatePostDownloadTransition,
+  isJobOngoing,
+  isP2pReceiverOngoing,
+  resolvePostDownloadAction,
+} from './utils/postDownloadPower';
+import type { PostDownloadActionKind } from './utils/postDownloadPower';
 import { createTranslator, resolveLanguage } from './i18n/translations';
 import { P2pReceiverSession, P2pSenderSession } from './p2p/session';
 import type { P2pSessionSnapshot } from './p2p/session';
@@ -96,7 +104,28 @@ export default function App() {
   const [componentUpdates, setComponentUpdates] = useState<ComponentUpdateOfferDto[]>([]);
   const [checkingComponentUpdates, setCheckingComponentUpdates] = useState(false);
   const [componentUpdatesStatus, setComponentUpdatesStatus] = useState<string | null>(null);
-  const [noSleep, setNoSleep] = useState(false);
+  const [sleepAfterDownloads, setSleepAfterDownloads] = useState(false);
+  const [pendingPostAction, setPendingPostAction] = useState<{
+    kind: PostDownloadActionKind;
+    secondsRemaining: number;
+  } | null>(null);
+  const [jobsLoaded, setJobsLoaded] = useState(false);
+  const postEvalRef = useRef<{
+    initialized: boolean;
+    wasOngoing: boolean;
+    completedJobIds: Set<string>;
+    p2pReceiverStatus: string | null;
+    batchHadCompletion: boolean;
+  }>({
+    initialized: false,
+    wasOngoing: false,
+    completedJobIds: new Set(),
+    p2pReceiverStatus: null,
+    batchHadCompletion: false,
+  });
+  const pendingPostActionRef = useRef(pendingPostAction);
+  pendingPostActionRef.current = pendingPostAction;
+  const executePostActionRef = useRef<((kind: PostDownloadActionKind) => Promise<void>) | null>(null);
   const [history, setHistory] = useState<Route[]>([{ name: 'home' }]);
   const [toast, setToast] = useState('');
   const [modal, setModal] = useState<AppModal>(null);
@@ -357,7 +386,6 @@ export default function App() {
   // Downloads events + initial refresh
   useEffect(() => {
     void refresh();
-    void api.getNoSleep().then(setNoSleep).catch(notify);
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let snapshotBuf: DownloadJobDto[] = [];
@@ -369,6 +397,7 @@ export default function App() {
           const next = snapshotBuf;
           snapshotBuf = [];
           setJobs(next);
+          setJobsLoaded(true);
         } else if (event.job) {
           const job = event.job;
           setJobs((current) =>
@@ -376,8 +405,15 @@ export default function App() {
               ? current.map((j) => (j.id === job.id ? job : j))
               : [...current, job],
           );
+          setJobsLoaded(true);
         } else {
-          void api.listDownloads().then(setJobs).catch(notify);
+          void api
+            .listDownloads()
+            .then((list) => {
+              setJobs(list);
+              setJobsLoaded(true);
+            })
+            .catch(notify);
         }
       })
       .then((fn) => {
@@ -390,6 +426,110 @@ export default function App() {
       unlisten?.();
     };
   }, [notify, refresh]);
+
+  const hasOngoingDownloads =
+    jobs.some(isJobOngoing) || isP2pReceiverOngoing(p2pReceiverSnap);
+
+  // Hold manual sleep lock when one-shot sleepAfterDownloads is armed during active downloads.
+  useEffect(() => {
+    const shouldHold = sleepAfterDownloads && hasOngoingDownloads && pendingPostAction === null;
+    void api.setNoSleep(shouldHold).catch(() => {});
+  }, [sleepAfterDownloads, hasOngoingDownloads, pendingPostAction]);
+
+  const executePostAction = useCallback(
+    async (kind: PostDownloadActionKind) => {
+      setPendingPostAction(null);
+      if (kind === 'sleep' || kind === 'sleepAndQuit') {
+        setSleepAfterDownloads(false);
+        await api.setNoSleep(false).catch(() => {});
+      }
+      try {
+        if (kind === 'sleep') {
+          await api.sleepComputer();
+        } else if (kind === 'quit') {
+          await api.quitApp();
+        } else {
+          await api.sleepComputer();
+          await api.quitApp();
+        }
+      } catch (e) {
+        notify(e);
+      }
+    },
+    [notify],
+  );
+  executePostActionRef.current = executePostAction;
+
+  // Evaluate post-download transitions (sleep / quit) safely.
+  useEffect(() => {
+    if (!jobsLoaded && jobs.length === 0) return;
+    const completedJobIds = new Set(
+      jobs.filter((job) => job.status === 'completed').map((job) => job.id),
+    );
+    const evalState = postEvalRef.current;
+    const result = evaluatePostDownloadTransition({
+      initialized: evalState.initialized,
+      wasOngoing: evalState.wasOngoing,
+      isOngoing: hasOngoingDownloads,
+      prevCompletedJobIds: evalState.completedJobIds,
+      completedJobIds,
+      prevP2pReceiverStatus: evalState.p2pReceiverStatus,
+      p2pReceiverStatus: p2pReceiverSnap?.status ?? null,
+      batchHadCompletion: evalState.batchHadCompletion,
+      sleepAfterDownloads,
+      quitAfterDownloads: settings.quitAfterDownloads,
+      hasPendingAction: pendingPostActionRef.current !== null,
+    });
+    postEvalRef.current = {
+      initialized: result.initialized,
+      wasOngoing: hasOngoingDownloads,
+      completedJobIds: result.nextCompletedJobIds,
+      p2pReceiverStatus: result.nextP2pReceiverStatus,
+      batchHadCompletion: result.batchHadCompletion,
+    };
+    if (result.cancelPending) {
+      setPendingPostAction(null);
+    } else if (result.triggerAction) {
+      setPendingPostAction({ kind: result.triggerAction, secondsRemaining: 15 });
+    }
+  }, [
+    jobs,
+    jobsLoaded,
+    hasOngoingDownloads,
+    p2pReceiverSnap?.status,
+    sleepAfterDownloads,
+    settings.quitAfterDownloads,
+  ]);
+
+  // Reconcile an active countdown when toggles change.
+  useEffect(() => {
+    setPendingPostAction((current) => {
+      if (!current) return null;
+      const desired = resolvePostDownloadAction(
+        sleepAfterDownloads,
+        settings.quitAfterDownloads,
+      );
+      if (!desired) return null;
+      return desired === current.kind ? current : { ...current, kind: desired };
+    });
+  }, [sleepAfterDownloads, settings.quitAfterDownloads]);
+
+  // Tick the 15-second post-download countdown.
+  useEffect(() => {
+    if (!pendingPostAction) return;
+    const timer = window.setTimeout(() => {
+      if (pendingPostAction.secondsRemaining <= 1) {
+        void executePostActionRef.current?.(pendingPostAction.kind);
+      } else {
+        setPendingPostAction((current) =>
+          current
+            ? { ...current, secondsRemaining: current.secondsRemaining - 1 }
+            : null,
+        );
+      }
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [pendingPostAction]);
 
   // Built-in browser download-started events
   useEffect(() => {
@@ -780,14 +920,65 @@ export default function App() {
         title={title}
         showLogo={route.name === 'home'}
         canGoBack={history.length > 1}
-        noSleep={noSleep}
+        preventSleep={settings.preventSleep}
+        sleepAfterDownloads={sleepAfterDownloads}
+        quitAfterDownloads={settings.quitAfterDownloads}
         mini={mini}
         language={settings.language}
         onBack={back}
         onSettings={() => go({ name: 'settings' })}
         onToggleMini={() => void toggleMini()}
-        onToggleNoSleep={() => void api.toggleNoSleep().then(setNoSleep).catch(notify)}
+        onTogglePreventSleep={() =>
+          void update({ ...settings, preventSleep: !settings.preventSleep })
+        }
+        onToggleSleepAfterDownloads={() =>
+          setSleepAfterDownloads((enabled) => !enabled)
+        }
+        onToggleQuitAfterDownloads={() =>
+          void update({ ...settings, quitAfterDownloads: !settings.quitAfterDownloads })
+        }
       />
+
+      {pendingPostAction && (
+        <div
+          className={`post-download-banner ${pendingPostAction.kind === 'quit' ? 'quit' : 'sleep'}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="post-download-banner-icon" aria-hidden="true">
+            {pendingPostAction.kind === 'quit' ? <Power size={15} /> : <Moon size={15} />}
+          </span>
+          <span className="post-download-banner-text">
+            {pendingPostAction.kind === 'sleep'
+              ? t('postDownloadSleepCountdown', { seconds: pendingPostAction.secondsRemaining })
+              : pendingPostAction.kind === 'quit'
+                ? t('postDownloadQuitCountdown', { seconds: pendingPostAction.secondsRemaining })
+                : t('postDownloadSleepQuitCountdown', { seconds: pendingPostAction.secondsRemaining })}
+          </span>
+          <div className="post-download-banner-actions">
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void executePostAction(pendingPostAction.kind)}
+            >
+              {pendingPostAction.kind === 'sleep'
+                ? t('sleepNow')
+                : pendingPostAction.kind === 'quit'
+                  ? t('quitNow')
+                  : t('sleepAndQuitNow')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPendingPostAction(null);
+                setSleepAfterDownloads(false);
+              }}
+            >
+              {t('cancel')}
+            </button>
+          </div>
+        </div>
+      )}
 
       {route.name === 'share' && incoming && (
         <LanIncomingBanner key={incoming.id} request={incoming} language={settings.language}

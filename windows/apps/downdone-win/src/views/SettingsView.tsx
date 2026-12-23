@@ -362,6 +362,19 @@ export function SettingsView({
               <option value="quit">{t('closeBehaviorQuit')}</option>
             </select>
           </SettingsField>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              role="switch"
+              className="settings-switch"
+              checked={settings.quitAfterDownloads}
+              onChange={(e) => patch({ quitAfterDownloads: e.target.checked })}
+            />
+            <span className="settings-field-copy">
+              <span>{t('quitAfterDownloadsTitle')}</span>
+              <small className="muted">{t('quitAfterDownloadsDesc')}</small>
+            </span>
+          </label>
         </section>
 
         <section className="settings-card" aria-labelledby="language-heading">

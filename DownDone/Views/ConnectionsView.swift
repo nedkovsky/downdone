@@ -445,6 +445,24 @@ struct ConnectionsView: View {
                         .frame(width: 220, alignment: .trailing)
                 }
             }
+
+            Divider()
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("Quit after all downloads finish"))
+                        .font(.callout.weight(.medium))
+                    Text(L10n.t("Automatically close DownDone once all active downloads complete."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Toggle(L10n.t("Quit after all downloads finish"), isOn: $downloads.quitAfterDownloads)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
         }
         .cardStyle()
     }

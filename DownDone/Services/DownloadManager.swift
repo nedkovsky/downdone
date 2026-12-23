@@ -248,6 +248,17 @@ enum TorrentExistingSessionMatch: Equatable, Sendable {
     case conflictingControlFile(URL)
 }
 
+enum PostDownloadAction: Equatable, Sendable {
+    case sleep
+    case quit
+    case sleepAndQuit
+}
+
+struct PendingPostDownloadAction: Equatable, Sendable {
+    let action: PostDownloadAction
+    let secondsRemaining: Int
+}
+
 @MainActor
 final class DownloadManager: ObservableObject {
     typealias ServiceProvider = (String) async throws -> RcloneService
@@ -261,8 +272,31 @@ final class DownloadManager: ObservableObject {
             updateSleepAssertion()
         }
     }
+    @Published var sleepAfterDownloads: Bool = false {
+        didSet {
+            if sleepAfterDownloads {
+                postDownloadActionError = nil
+            }
+            updateSleepAssertion()
+            reconcilePendingPostDownloadAction()
+        }
+    }
+    @Published var quitAfterDownloads: Bool {
+        didSet {
+            UserDefaults.standard.set(quitAfterDownloads, forKey: Self.quitAfterDownloadsDefaultsKey)
+            if quitAfterDownloads {
+                postDownloadActionError = nil
+            }
+            reconcilePendingPostDownloadAction()
+        }
+    }
+    @Published private(set) var pendingPostDownloadAction: PendingPostDownloadAction?
+    @Published var postDownloadActionError: String?
+
+    var onPostDownloadQuit: (@MainActor () -> Void)?
 
     private static let preventSleepDefaultsKey = "DownDone.preventSleepDuringDownloads"
+    private static let quitAfterDownloadsDefaultsKey = "DownDone.quitAfterDownloads"
     static let maxNetworkAutoRetries = 3
 
     let maxConcurrentDownloads: Int
@@ -287,6 +321,11 @@ final class DownloadManager: ObservableObject {
     private var lastHistorySave: Date = .distantPast
     private var speedSamples: [UUID: SpeedSample] = [:]
     private var isShuttingDown = false
+    private var batchHadCompletion = false
+    private var postDownloadCountdownTask: Task<Void, Never>?
+    private let postDownloadCountdownSeconds: Int
+    private let systemSleepHandler: @MainActor () -> Bool
+    private let appQuitHandler: (@MainActor () -> Void)?
     private let historySaveHook: (([DownloadJob]) throws -> Void)?
     private var activeReplacementGenerations: [UUID: UInt64] = [:]
     private var jobReplacementGenerations: [UUID: UInt64] = [:]
@@ -321,16 +360,23 @@ final class DownloadManager: ObservableObject {
         networkRetryDebounceSeconds: TimeInterval = 2.0,
         mountedDisks: @escaping () -> [LocalDisk] = LocalStorage.mountedDisks,
         historySaveHook: (([DownloadJob]) throws -> Void)? = nil,
+        postDownloadCountdownSeconds: Int = 15,
+        systemSleepHandler: @escaping @MainActor () -> Bool = { SystemPowerControl.sleepSystem() },
+        appQuitHandler: (@MainActor () -> Void)? = nil,
         serviceProvider: @escaping ServiceProvider
     ) {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.historyStore = historyStore
         self.historySaveHook = historySaveHook
+        self.postDownloadCountdownSeconds = max(0, postDownloadCountdownSeconds)
+        self.systemSleepHandler = systemSleepHandler
+        self.appQuitHandler = appQuitHandler
         self.torrentStore = torrentStore
         self.archivePlanStore = archivePlanStore
         self.mountedDisks = mountedDisks
         self.networkRetryDebounceSeconds = max(0, networkRetryDebounceSeconds)
         self.preventSleepDuringDownloads = (UserDefaults.standard.object(forKey: Self.preventSleepDefaultsKey) as? Bool) ?? true
+        self.quitAfterDownloads = UserDefaults.standard.bool(forKey: Self.quitAfterDownloadsDefaultsKey)
         self.maxConcurrentTorrentDownloads = TorrentSettings.clampConcurrency(
             maxConcurrentTorrentDownloads ?? TorrentSettings.load().maxConcurrentDownloads
         )
@@ -618,6 +664,9 @@ final class DownloadManager: ObservableObject {
         if !newJobs.isEmpty {
             jobs.append(contentsOf: newJobs)
         }
+        if !resultingIDs.isEmpty {
+            cancelPendingPostDownloadAction(disarmSleep: false)
+        }
         persistHistory(force: true)
         startNextIfNeeded()
         return resultingIDs
@@ -706,6 +755,7 @@ final class DownloadManager: ObservableObject {
               job.status == .paused else {
             return
         }
+        cancelPendingPostDownloadAction(disarmSleep: false)
         preparePausedJobForResume(jobID)
         persistHistory(force: true)
         startNextIfNeeded()
@@ -723,6 +773,7 @@ final class DownloadManager: ObservableObject {
     func resumeAll() {
         let pausedIDs = pausedJobs.map(\.id)
         guard !pausedIDs.isEmpty else { return }
+        cancelPendingPostDownloadAction(disarmSleep: false)
         for id in pausedIDs {
             preparePausedJobForResume(id)
         }
@@ -778,6 +829,7 @@ final class DownloadManager: ObservableObject {
             persistHistory(force: true)
             startNextIfNeeded()
             updateSleepAssertion()
+            evaluatePostDownloadActionIfIdle()
 
         case .preparing, .downloading:
             cancellationRequested.insert(jobID)
@@ -815,6 +867,7 @@ final class DownloadManager: ObservableObject {
             persistHistory(force: true)
             startNextIfNeeded()
             updateSleepAssertion()
+            evaluatePostDownloadActionIfIdle()
 
         case .completed, .failed, .cancelled, .interrupted:
             break
@@ -970,6 +1023,7 @@ final class DownloadManager: ObservableObject {
         if resetAutoRetryCount {
             networkAutoRetryCounts.removeValue(forKey: job.id)
         }
+        cancelPendingPostDownloadAction(disarmSleep: false)
         resumedFromPauseJobIDs.insert(job.id)
         updateJob(job.id) { current in
             current.status = .queued
@@ -1159,6 +1213,9 @@ final class DownloadManager: ObservableObject {
         networkRetryDebounceTask?.cancel()
         networkRetryDebounceTask = nil
         pendingNetworkRetryJobIDs.removeAll()
+        postDownloadCountdownTask?.cancel()
+        postDownloadCountdownTask = nil
+        pendingPostDownloadAction = nil
         networkMonitor.stop()
         persistHistory(force: true)
         for engine in engines.values {
@@ -1177,6 +1234,9 @@ final class DownloadManager: ObservableObject {
         networkRetryDebounceTask?.cancel()
         networkRetryDebounceTask = nil
         pendingNetworkRetryJobIDs.removeAll()
+        postDownloadCountdownTask?.cancel()
+        postDownloadCountdownTask = nil
+        pendingPostDownloadAction = nil
         networkMonitor.stop()
         persistHistory(force: true)
         (engines[.p2pShare] as? P2PDownloadEngine)?.markTerminating()
@@ -1203,6 +1263,7 @@ final class DownloadManager: ObservableObject {
         job.totalBytes = job.expectedSize
         lanCancellations[id] = cancel
         jobs.append(job)
+        cancelPendingPostDownloadAction(disarmSleep: false)
         persistHistory(force: true)
         updateSleepAssertion()
     }
@@ -1350,6 +1411,7 @@ final class DownloadManager: ObservableObject {
         }
 
         let wasResumedFromPause = resumedFromPauseJobIDs.remove(jobID) != nil
+        cancelPendingPostDownloadAction(disarmSleep: false)
         updateJob(jobID) { job in
             job.status = .preparing
             job.startedAt = Date()
@@ -1694,12 +1756,16 @@ final class DownloadManager: ObservableObject {
         if status != .failed {
             pendingNetworkRetryJobIDs.remove(jobID)
         }
+        if status == .completed {
+            batchHadCompletion = true
+        }
         if status == .completed || status == .cancelled {
             networkAutoRetryCounts.removeValue(forKey: jobID)
         }
         persistHistory(force: true)
         startNextIfNeeded()
         updateSleepAssertion()
+        evaluatePostDownloadActionIfIdle()
     }
 
     // MARK: - Launch recovery & network-recovery auto-resume
@@ -2743,10 +2809,132 @@ final class DownloadManager: ObservableObject {
     }
 
     private func updateSleepAssertion() {
-        if preventSleepDuringDownloads && jobs.contains(where: { $0.status.isActive }) {
+        if (preventSleepDuringDownloads || sleepAfterDownloads)
+            && pendingPostDownloadAction == nil
+            && jobs.contains(where: { $0.status.isActive }) {
             sleepPreventer.acquire()
         } else {
             sleepPreventer.release()
+        }
+    }
+
+    private func resolvedPostDownloadAction() -> PostDownloadAction? {
+        if sleepAfterDownloads && quitAfterDownloads { return .sleepAndQuit }
+        if sleepAfterDownloads { return .sleep }
+        if quitAfterDownloads { return .quit }
+        return nil
+    }
+
+    private var hasPendingDownloadWork: Bool {
+        jobs.contains(where: {
+            $0.status.isActive || $0.status == .queued || $0.status == .waitingForDrive
+        }) || !pendingNetworkRetryJobIDs.isEmpty
+    }
+
+    private func evaluatePostDownloadActionIfIdle() {
+        guard !isShuttingDown, !hasPendingDownloadWork else { return }
+        let hadCompletion = batchHadCompletion
+        batchHadCompletion = false
+        guard hadCompletion, let action = resolvedPostDownloadAction() else { return }
+        startPostDownloadCountdown(for: action)
+    }
+
+    private func startPostDownloadCountdown(for action: PostDownloadAction) {
+        postDownloadCountdownTask?.cancel()
+        postDownloadActionError = nil
+        guard postDownloadCountdownSeconds > 0 else {
+            pendingPostDownloadAction = PendingPostDownloadAction(action: action, secondsRemaining: 0)
+            executePendingPostDownloadActionNow()
+            return
+        }
+        pendingPostDownloadAction = PendingPostDownloadAction(
+            action: action,
+            secondsRemaining: postDownloadCountdownSeconds
+        )
+        updateSleepAssertion()
+        postDownloadCountdownTask = Task { @MainActor [weak self] in
+            var remaining = self?.postDownloadCountdownSeconds ?? 0
+            while remaining > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                remaining -= 1
+                if remaining <= 0 {
+                    self.executePendingPostDownloadActionNow()
+                    return
+                }
+                if let current = self.pendingPostDownloadAction {
+                    self.pendingPostDownloadAction = PendingPostDownloadAction(
+                        action: current.action,
+                        secondsRemaining: remaining
+                    )
+                } else {
+                    return
+                }
+            }
+        }
+    }
+
+    private func reconcilePendingPostDownloadAction() {
+        guard let current = pendingPostDownloadAction else { return }
+        guard let desired = resolvedPostDownloadAction() else {
+            postDownloadCountdownTask?.cancel()
+            postDownloadCountdownTask = nil
+            pendingPostDownloadAction = nil
+            updateSleepAssertion()
+            return
+        }
+        if desired != current.action {
+            pendingPostDownloadAction = PendingPostDownloadAction(
+                action: desired,
+                secondsRemaining: current.secondsRemaining
+            )
+        }
+    }
+
+    func cancelPendingPostDownloadAction(disarmSleep: Bool = true) {
+        let hadPending = pendingPostDownloadAction != nil
+        postDownloadCountdownTask?.cancel()
+        postDownloadCountdownTask = nil
+        pendingPostDownloadAction = nil
+        if disarmSleep && sleepAfterDownloads {
+            sleepAfterDownloads = false
+        }
+        if hadPending {
+            updateSleepAssertion()
+        }
+    }
+
+    func executePendingPostDownloadActionNow() {
+        guard let pending = pendingPostDownloadAction else { return }
+        postDownloadCountdownTask?.cancel()
+        postDownloadCountdownTask = nil
+        pendingPostDownloadAction = nil
+        postDownloadActionError = nil
+        if pending.action == .sleep || pending.action == .sleepAndQuit {
+            sleepAfterDownloads = false
+        }
+        sleepPreventer.release()
+        persistHistory(force: true)
+
+        switch pending.action {
+        case .sleep:
+            if !systemSleepHandler() {
+                postDownloadActionError = L10n.t("Could not put your Mac to sleep.")
+            }
+        case .quit:
+            if let appQuitHandler {
+                appQuitHandler()
+            } else {
+                onPostDownloadQuit?()
+            }
+        case .sleepAndQuit:
+            if !systemSleepHandler() {
+                postDownloadActionError = L10n.t("Could not put your Mac to sleep.")
+            } else if let appQuitHandler {
+                appQuitHandler()
+            } else {
+                onPostDownloadQuit?()
+            }
         }
     }
 

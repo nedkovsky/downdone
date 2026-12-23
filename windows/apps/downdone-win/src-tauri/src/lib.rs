@@ -487,6 +487,8 @@ pub fn run() {
             commands::update_settings,
             commands::get_no_sleep,
             commands::toggle_no_sleep,
+            commands::set_no_sleep,
+            commands::sleep_computer,
             commands::pick_folder,
             commands::pick_download_folder,
             commands::pick_executable,

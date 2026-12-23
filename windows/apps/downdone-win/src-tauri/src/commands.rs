@@ -284,6 +284,28 @@ pub fn toggle_no_sleep(state: Shared<'_>) -> bool {
     state.set_no_sleep(enabled);
     enabled
 }
+#[tauri::command]
+pub fn set_no_sleep(state: Shared<'_>, enabled: bool) -> bool {
+    state.set_no_sleep(enabled);
+    enabled
+}
+#[tauri::command]
+pub async fn sleep_computer(state: Shared<'_>) -> Result<(), CommandError> {
+    state.set_no_sleep(false);
+    state.download_manager.update_sleep_assertion();
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(downdone_platform_win::suspend_system)
+            .await
+            .map_err(|e| err("power", e))?
+            .map_err(|e| err("power", e))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(err("power", "System sleep is only supported on Windows"))
+    }
+}
 async fn pick(
     app: AppHandle,
     initial_dir: Option<String>,

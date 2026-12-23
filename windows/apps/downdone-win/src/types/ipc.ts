@@ -200,6 +200,7 @@ export interface AppSettings {
   overwriteBehavior: OverwriteBehavior;
   closeBehavior: CloseBehavior;
   preventSleep: boolean;
+  quitAfterDownloads: boolean;
   automaticallyCheckForUpdates: boolean;
   lanReceivingEnabled: boolean;
   lanDeviceId: string | null;
@@ -219,6 +220,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   overwriteBehavior: 'ask',
   closeBehavior: 'ask',
   preventSleep: false,
+  quitAfterDownloads: false,
   automaticallyCheckForUpdates: true,
   lanReceivingEnabled: false,
   lanDeviceId: null,

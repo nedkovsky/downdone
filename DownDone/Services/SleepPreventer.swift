@@ -34,3 +34,27 @@ final class SleepPreventer {
         assertionID = 0
     }
 }
+
+enum SystemPowerControl {
+    @discardableResult
+    static func sleepSystem() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        process.arguments = ["sleepnow"]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            return false
+        }
+        let deadline = Date().addingTimeInterval(2.0)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            return true
+        }
+        return process.terminationStatus == 0
+    }
+}

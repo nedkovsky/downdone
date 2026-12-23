@@ -95,6 +95,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub close_behavior: CloseBehavior,
     pub prevent_sleep: bool,
+    #[serde(default)]
+    pub quit_after_downloads: bool,
     pub automatically_check_for_updates: bool,
     pub lan_receiving_enabled: bool,
     pub lan_device_id: Option<String>,
@@ -121,6 +123,7 @@ impl Default for AppSettings {
             overwrite_behavior: OverwriteBehavior::Ask,
             close_behavior: CloseBehavior::Ask,
             prevent_sleep: true,
+            quit_after_downloads: false,
             automatically_check_for_updates: true,
             lan_receiving_enabled: false,
             lan_device_id: None,
@@ -401,5 +404,22 @@ mod tests {
             assert!(raw.contains(&format!("\"closeBehavior\": {expected_json}")));
             assert_eq!(store.load().close_behavior, variant);
         }
+    }
+
+    #[test]
+    fn quit_after_downloads_defaults_false_and_roundtrips() {
+        assert!(!AppSettings::default().quit_after_downloads);
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), br#"{"language":"en"}"#).unwrap();
+        let store = AppSettingsStore::new(dir.path());
+        let mut settings = store.load();
+        assert!(!settings.quit_after_downloads);
+
+        settings.quit_after_downloads = true;
+        store.save(&settings).unwrap();
+        let raw = fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(raw.contains("\"quitAfterDownloads\": true"));
+        assert!(store.load().quit_after_downloads);
     }
 }

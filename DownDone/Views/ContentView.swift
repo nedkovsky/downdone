@@ -44,6 +44,23 @@ struct ContentView: View {
                 headerBar(isMini: isMini)
                     .zIndex(1)
 
+                if let pending = downloads.pendingPostDownloadAction {
+                    PostDownloadCountdownBanner(
+                        pending: pending,
+                        palette: palette,
+                        onRunNow: { downloads.executePendingPostDownloadActionNow() },
+                        onCancel: { downloads.cancelPendingPostDownloadAction(disarmSleep: true) }
+                    )
+                    .zIndex(3)
+                } else if let powerError = downloads.postDownloadActionError {
+                    PostDownloadErrorBanner(
+                        message: powerError,
+                        palette: palette,
+                        onDismiss: { downloads.postDownloadActionError = nil }
+                    )
+                    .zIndex(3)
+                }
+
                 if !appModel.showingLinkSheet {
                     LANIncomingBannerHost()
                         .zIndex(2)
@@ -153,6 +170,13 @@ struct ContentView: View {
         .ignoresSafeArea(.container, edges: .top)
         .onAppear {
             AppTrayController.shared?.downloadManager = downloads
+            downloads.onPostDownloadQuit = {
+                if let tray = AppTrayController.shared {
+                    tray.quitCompletely()
+                } else {
+                    NSApp.terminate(nil)
+                }
+            }
             appModel.startInBackground {
                 updater.start()
             }
@@ -256,15 +280,15 @@ struct ContentView: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: isMini ? 2 : 4) {
-                    BentoSleepToggleButton(
-                        isEnabled: downloads.preventSleepDuringDownloads,
-                        isActivelyPreventing: downloads.isSleepPrevented,
+                    BentoPowerMenuButton(
+                        preventSleep: $downloads.preventSleepDuringDownloads,
+                        sleepAfterDownloads: $downloads.sleepAfterDownloads,
+                        quitAfterDownloads: $downloads.quitAfterDownloads,
+                        isActivelyPreventingSleep: downloads.isSleepPrevented,
                         isMini: isMini,
                         palette: palette,
-                        help: sleepToggleHelpText
-                    ) {
-                        downloads.preventSleepDuringDownloads.toggle()
-                    }
+                        help: powerMenuHelpText
+                    )
 
                     BentoHeaderButton(
                         palette: palette,
@@ -330,11 +354,21 @@ struct ContentView: View {
         }
     }
 
-    private var sleepToggleHelpText: String {
+    private var powerMenuHelpText: String {
+        var active: [String] = []
         if downloads.preventSleepDuringDownloads {
-            return L10n.t("Your computer will stay awake while downloads are in progress. Click to disable.")
+            active.append(L10n.t("Keep Mac awake"))
         }
-        return L10n.t("Enable to prevent your computer from sleeping while downloads are in progress.")
+        if downloads.sleepAfterDownloads {
+            active.append(L10n.t("Put Mac to sleep"))
+        }
+        if downloads.quitAfterDownloads {
+            active.append(L10n.t("Quit DownDone"))
+        }
+        if active.isEmpty {
+            return L10n.t("Power and post-download actions")
+        }
+        return L10n.f("Power: %@", active.joined(separator: " · "))
     }
 
     private func showMainWindowForIncomingURL() {
@@ -665,60 +699,286 @@ private struct LANIncomingBanner: View {
     }
 }
 
-private struct BentoSleepToggleButton: View {
-    let isEnabled: Bool
-    let isActivelyPreventing: Bool
+private struct BentoPowerMenuButton: View {
+    @Binding var preventSleep: Bool
+    @Binding var sleepAfterDownloads: Bool
+    @Binding var quitAfterDownloads: Bool
+    let isActivelyPreventingSleep: Bool
     let isMini: Bool
     let palette: BentoPalette
     let help: String
-    let action: () -> Void
 
     @State private var isHovering = false
+    @State private var isMenuOpen = false
+
+    private static let sleepAccent = Color(red: 0x5E / 255, green: 0x5C / 255, blue: 0xE6 / 255)
+    private static let quitAccent = Color(red: 0x0A / 255, green: 0x84 / 255, blue: 0xFF / 255)
+
+    private var activeTint: Color? {
+        if sleepAfterDownloads { return Self.sleepAccent }
+        if quitAfterDownloads { return Self.quitAccent }
+        if preventSleep { return palette.orange }
+        return nil
+    }
+
+    private var activeIcon: String {
+        if sleepAfterDownloads { return "moon.zzz.fill" }
+        if quitAfterDownloads { return "power" }
+        if preventSleep { return "cup.and.heat.waves.fill" }
+        return "cup.and.saucer"
+    }
+
+    private var activeLabel: String {
+        if sleepAfterDownloads { return L10n.t("Sleep after") }
+        if quitAfterDownloads { return L10n.t("Quit after") }
+        if preventSleep { return L10n.t("Keep Mac awake") }
+        return L10n.t("Power")
+    }
 
     var body: some View {
-        let label = L10n.t("Keep Mac awake")
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: isEnabled ? "cup.and.heat.waves.fill" : "cup.and.saucer")
-                    .font(.system(size: isMini ? 13 : 13.5, weight: .medium))
-                    .foregroundStyle(isEnabled ? palette.orange : palette.headerText.opacity(isHovering ? 0.85 : 0.55))
+        let tint = activeTint
+        let fg = tint ?? palette.headerText.opacity((isHovering || isMenuOpen) ? 0.85 : 0.65)
+        Button {
+            isMenuOpen.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: activeIcon)
+                    .font(.system(size: isMini ? 12.5 : 13, weight: .medium))
+                    .foregroundStyle(fg)
 
                 if !isMini {
-                    Text(label)
+                    Text(activeLabel)
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(isEnabled ? palette.orange : palette.headerText.opacity(isHovering ? 0.85 : 0.55))
+                        .foregroundStyle(fg)
+                        .lineLimit(1)
                 }
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(fg.opacity(0.8))
             }
             .padding(.horizontal, isMini ? 7 : 9)
             .padding(.vertical, 3.5)
-            .background(
-                Capsule()
-                    .fill(backgroundColor)
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(borderColor, lineWidth: 1)
-            )
+            .background(Capsule().fill(backgroundColor))
+            .overlay(Capsule().strokeBorder(borderColor, lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .help(help)
-        .accessibilityLabel(Text(label))
-        .accessibilityValue(Text(isEnabled ? L10n.t("On") : L10n.t("Off")))
+        .accessibilityLabel(Text(L10n.t("Power and post-download actions")))
+        .popover(isPresented: $isMenuOpen, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L10n.t("During downloads"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+
+                    powerToggleRow(
+                        icon: preventSleep ? "cup.and.heat.waves.fill" : "cup.and.saucer",
+                        iconColor: preventSleep ? palette.orange : .secondary,
+                        title: L10n.t("Keep Mac awake"),
+                        subtitle: L10n.t("Prevent sleep while downloads are active"),
+                        isOn: $preventSleep
+                    )
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L10n.t("After all downloads finish"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+
+                    powerToggleRow(
+                        icon: "moon.zzz.fill",
+                        iconColor: sleepAfterDownloads ? Self.sleepAccent : .secondary,
+                        title: L10n.t("Put Mac to sleep"),
+                        subtitle: L10n.t("Once, after the current queue finishes"),
+                        isOn: $sleepAfterDownloads
+                    )
+
+                    powerToggleRow(
+                        icon: "power",
+                        iconColor: quitAfterDownloads ? Self.quitAccent : .secondary,
+                        title: L10n.t("Quit DownDone"),
+                        subtitle: L10n.t("Close the app completely"),
+                        isOn: $quitAfterDownloads
+                    )
+                }
+            }
+            .padding(12)
+            .frame(width: 280)
+        }
+    }
+
+    private func powerToggleRow(
+        icon: String,
+        iconColor: Color,
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(iconColor)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 6)
+
+            Toggle(title, isOn: isOn)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            isOn.wrappedValue.toggle()
+        }
     }
 
     private var backgroundColor: Color {
-        if isEnabled {
-            let base: Double = isActivelyPreventing ? 0.22 : 0.14
-            return palette.orange.opacity(isHovering ? base + 0.06 : base)
+        if let tint = activeTint {
+            let isStrong = sleepAfterDownloads || quitAfterDownloads || isActivelyPreventingSleep
+            let base: Double = isStrong ? 0.22 : 0.14
+            return tint.opacity((isHovering || isMenuOpen) ? base + 0.06 : base)
         }
-        return isHovering ? palette.headerHover : Color.clear
+        return (isHovering || isMenuOpen) ? palette.headerHover : Color.clear
     }
 
     private var borderColor: Color {
-        guard isEnabled else { return Color.clear }
-        return palette.orange.opacity(isActivelyPreventing ? 0.55 : 0.30)
+        guard let tint = activeTint else { return Color.clear }
+        let isStrong = sleepAfterDownloads || quitAfterDownloads || isActivelyPreventingSleep
+        return tint.opacity(isStrong ? 0.55 : 0.30)
+    }
+}
+
+private struct PostDownloadCountdownBanner: View {
+    let pending: PendingPostDownloadAction
+    let palette: BentoPalette
+    let onRunNow: () -> Void
+    let onCancel: () -> Void
+
+    private var iconName: String {
+        switch pending.action {
+        case .sleep, .sleepAndQuit: "moon.zzz.fill"
+        case .quit: "power"
+        }
+    }
+
+    private var tint: Color {
+        switch pending.action {
+        case .sleep, .sleepAndQuit: Color(red: 0x5E / 255, green: 0x5C / 255, blue: 0xE6 / 255)
+        case .quit: Color(red: 0x0A / 255, green: 0x84 / 255, blue: 0xFF / 255)
+        }
+    }
+
+    private var messageText: String {
+        switch pending.action {
+        case .sleep:
+            L10n.f("All downloads finished. Putting Mac to sleep in %d s…", pending.secondsRemaining)
+        case .quit:
+            L10n.f("All downloads finished. Quitting DownDone in %d s…", pending.secondsRemaining)
+        case .sleepAndQuit:
+            L10n.f("All downloads finished. Sleeping and quitting in %d s…", pending.secondsRemaining)
+        }
+    }
+
+    private var runNowTitle: String {
+        switch pending.action {
+        case .sleep: L10n.t("Sleep now")
+        case .quit: L10n.t("Quit now")
+        case .sleepAndQuit: L10n.t("Sleep & Quit")
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: iconName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(tint)
+
+            Text(messageText)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .monospacedDigit()
+                .lineLimit(2)
+
+            Spacer(minLength: 8)
+
+            Button(runNowTitle, action: onRunNow)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+            Button(L10n.t("Cancel"), action: onCancel)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(tint.opacity(0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(tint.opacity(0.4), lineWidth: 1)
+        )
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
+    }
+}
+
+private struct PostDownloadErrorBanner: View {
+    let message: String
+    let palette: BentoPalette
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(palette.orange)
+
+            Text(message)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(2)
+
+            Spacer(minLength: 8)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(palette.muted)
+            .accessibilityLabel(Text(L10n.t("Dismiss")))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(palette.orange.opacity(0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(palette.orange.opacity(0.38), lineWidth: 1)
+        )
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
     }
 }
 

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Power::{
     PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest,
+    SetSuspendState,
 };
 use windows_sys::Win32::System::Threading::{
     POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
@@ -84,5 +85,15 @@ impl SleepProtecting for WindowsSleepProtector {
     fn is_active(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.count > 0 && state.request_active
+    }
+}
+
+pub fn suspend_system() -> Result<(), String> {
+    // SAFETY: SetSuspendState takes three BOOLEAN values (sleep, non-forced, wakeup events enabled).
+    let ok = unsafe { SetSuspendState(0, 0, 0) != 0 };
+    if ok {
+        Ok(())
+    } else {
+        Err("SetSuspendState failed".to_string())
     }
 }

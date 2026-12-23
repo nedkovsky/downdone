@@ -102,6 +102,8 @@ export const api = {
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
   getNoSleep: () => invoke<boolean>('get_no_sleep'),
   toggleNoSleep: () => invoke<boolean>('toggle_no_sleep'),
+  setNoSleep: (enabled: boolean) => invoke<boolean>('set_no_sleep', { enabled }),
+  sleepComputer: () => invoke<void>('sleep_computer'),
 
   pickDownloadFolder: (initialDir: string | null = null) => invoke<string | null>('pick_download_folder', { initialDir }),
   pickFolder: (initialDir: string | null = null) => invoke<string | null>('pick_folder', { initialDir }),

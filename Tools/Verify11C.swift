@@ -2327,6 +2327,95 @@ struct Verify11C {
             check(false, "Тест P2PConnectivitySettings/RouterPortMapper/STUN упал: \(error.localizedDescription)")
         }
 
+        // Post-download power actions (sleep / quit / cancel / new-work-cancels-countdown)
+        do {
+            let defaultsKey = "DownDone.quitAfterDownloads"
+            let savedQuitPref = UserDefaults.standard.object(forKey: defaultsKey)
+            defer {
+                if let savedQuitPref {
+                    UserDefaults.standard.set(savedQuitPref, forKey: defaultsKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: defaultsKey)
+                }
+            }
+            UserDefaults.standard.set(false, forKey: defaultsKey)
+
+            let powerRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("downdone-power-verify-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: powerRoot, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: powerRoot) }
+
+            var sleepCalls = 0
+            var quitCalls = 0
+            let sampleOffer = LANOffer(
+                senderID: "peer-1",
+                senderName: "Peer",
+                os: "mac",
+                shareName: "power.bin",
+                fileCount: 1,
+                totalBytes: 128,
+                preview: [],
+                isMultiFile: false
+            )
+
+            // Countdown + cancel + new-work-cancels-countdown
+            let countdownManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: powerRoot.appendingPathComponent("h1.json")),
+                postDownloadCountdownSeconds: 5,
+                systemSleepHandler: { sleepCalls += 1; return true },
+                appQuitHandler: { quitCalls += 1 },
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+            countdownManager.sleepAfterDownloads = true
+            countdownManager.quitAfterDownloads = true
+
+            let failID = UUID()
+            countdownManager.beginLANReceive(id: failID, offer: sampleOffer, directory: powerRoot, cancel: {})
+            countdownManager.finishLANReceive(id: failID, result: .failure(CancellationError()))
+            check(countdownManager.pendingPostDownloadAction == nil, "PostDownload: отмена без завершённых загрузок не запускает отсчёт")
+
+            let okID1 = UUID()
+            countdownManager.beginLANReceive(id: okID1, offer: sampleOffer, directory: powerRoot, cancel: {})
+            countdownManager.finishLANReceive(id: okID1, result: .success(powerRoot.appendingPathComponent("power.bin")))
+            check(countdownManager.pendingPostDownloadAction?.action == .sleepAndQuit, "PostDownload: завершение запускает отсчёт sleepAndQuit")
+            check(countdownManager.pendingPostDownloadAction?.secondsRemaining == 5, "PostDownload: стартовое время отсчёта == 5")
+
+            let newWorkID = UUID()
+            countdownManager.beginLANReceive(id: newWorkID, offer: sampleOffer, directory: powerRoot, cancel: {})
+            check(countdownManager.pendingPostDownloadAction == nil, "PostDownload: новая загрузка отменяет активный отсчёт")
+            check(countdownManager.sleepAfterDownloads && countdownManager.quitAfterDownloads, "PostDownload: новая загрузка сохраняет включённые опции")
+            countdownManager.finishLANReceive(id: newWorkID, result: .success(powerRoot.appendingPathComponent("power.bin")))
+            check(countdownManager.pendingPostDownloadAction?.action == .sleepAndQuit, "PostDownload: после новой загрузки отсчёт снова запускается")
+
+            countdownManager.cancelPendingPostDownloadAction(disarmSleep: true)
+            check(countdownManager.pendingPostDownloadAction == nil, "PostDownload: Cancel снимает отсчёт")
+            check(!countdownManager.sleepAfterDownloads, "PostDownload: Cancel сбрасывает разовую опцию сна")
+            check(countdownManager.quitAfterDownloads, "PostDownload: Cancel не сбрасывает постоянную настройку выхода")
+            check(sleepCalls == 0 && quitCalls == 0, "PostDownload: при отмене sleep/quit не вызываются")
+
+            // Immediate execution when countdown == 0
+            let instantManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: powerRoot.appendingPathComponent("h2.json")),
+                postDownloadCountdownSeconds: 0,
+                systemSleepHandler: { sleepCalls += 1; return true },
+                appQuitHandler: { quitCalls += 1 },
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+            instantManager.sleepAfterDownloads = true
+            instantManager.quitAfterDownloads = true
+            let instantID = UUID()
+            instantManager.beginLANReceive(id: instantID, offer: sampleOffer, directory: powerRoot, cancel: {})
+            instantManager.finishLANReceive(id: instantID, result: .success(powerRoot.appendingPathComponent("power.bin")))
+            check(sleepCalls == 1 && quitCalls == 1, "PostDownload: sleepAndQuit вызывает sleep и quit по разу")
+            check(!instantManager.sleepAfterDownloads, "PostDownload: sleepAfterDownloads сбрасывается после срабатывания")
+            instantManager.cancelAllImmediately()
+            countdownManager.cancelAllImmediately()
+        } catch {
+            check(false, "Тест PostDownload power actions упал: \(error.localizedDescription)")
+        }
+
         print("----------------------------------------------------------------")
         if failures == 0 {
             print("ВСЕ ПРОВЕРКИ ЭТАПА 11C ПРОЙДЕНЫ")
