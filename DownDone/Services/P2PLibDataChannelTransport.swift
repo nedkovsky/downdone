@@ -208,14 +208,13 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
                 guard !acquired.isEmpty else { return }
                 let shouldReleaseImmediately: Bool
                 if let self {
-                    self.lock.lock()
-                    if self._isClosed || self._isDeleted {
-                        shouldReleaseImmediately = true
-                    } else {
+                    shouldReleaseImmediately = self.lock.withLock {
+                        if self._isClosed || self._isDeleted {
+                            return true
+                        }
                         self.portLeases.append(contentsOf: acquired)
-                        shouldReleaseImmediately = false
+                        return false
                     }
-                    self.lock.unlock()
                 } else {
                     shouldReleaseImmediately = true
                 }
