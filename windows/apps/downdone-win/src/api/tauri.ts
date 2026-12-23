@@ -51,6 +51,7 @@ import type {
   SharedSpaceSortOrder,
   SharedSpaceSummaryDto,
   SharedSpaceThumbnailDto,
+  P2pConnectivityTestDto,
   TorrentAssociationStatusDto,
   TorrentInspectionDto,
   YtdlpUpdateInfoDto,
@@ -423,4 +424,6 @@ export const api = {
     invoke<void>('spaces_close_space', { spaceId, reason }),
   spacesLeaveSpace: (spaceId: string) =>
     invoke<void>('spaces_leave_space', { spaceId }),
+  testP2pConnectivity: (checkBackupStun: boolean, checkRouter: boolean) =>
+    invoke<P2pConnectivityTestDto>('test_p2p_connectivity', { checkBackupStun, checkRouter }),
 };

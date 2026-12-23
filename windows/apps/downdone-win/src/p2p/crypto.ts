@@ -354,6 +354,77 @@ export function validateStunOnlyIceServers(rawList: unknown): StunIceServer[] {
   return normalized;
 }
 
+export const BACKUP_STUN_SERVERS: ReadonlyArray<string> = [
+  'stun:stun.cloudflare.com:3478',
+  'stun:stun.l.google.com:19302',
+  'stun:stun1.l.google.com:19302',
+];
+
+/**
+ * Builds the effective STUN-only ICE server list, optionally appending public
+ * backup STUN servers on alternative ports.
+ */
+export function buildEffectiveIceServers(
+  rawSignalingServers: unknown,
+  enableExtraStunServers: boolean,
+): StunIceServer[] {
+  const base = validateStunOnlyIceServers(rawSignalingServers);
+  if (!enableExtraStunServers) {
+    return base;
+  }
+  const seen = new Set<string>();
+  const combined: StunIceServer[] = [];
+  for (const entry of base) {
+    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    for (const u of urls) {
+      const key = u.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        combined.push({ urls: u });
+      }
+    }
+  }
+  for (const backup of BACKUP_STUN_SERVERS) {
+    const key = backup.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      combined.push({ urls: backup });
+    }
+  }
+  return validateStunOnlyIceServers(combined);
+}
+
+/**
+ * Returns true if an SDP ICE candidate string uses TCP transport.
+ * RFC 5245 format: candidate:<foundation> <component> <protocol> <priority> ...
+ */
+export function isTcpIceCandidate(candidate: string | null | undefined): boolean {
+  if (!candidate) return false;
+  const normalized = candidate.trim().replace(/^a=/i, '');
+  const tokens = normalized.split(/\s+/);
+  return tokens.length >= 3 && tokens[0].toLowerCase().startsWith('candidate:') && tokens[2].toLowerCase() === 'tcp';
+}
+
+export function needsP2pConnectivityHint(
+  connectivity: {
+    enableIceTcp: boolean;
+    enableExtraStunServers: boolean;
+    enablePortMapping: boolean;
+    enableIpv6: boolean;
+  },
+  mode: 'p2p' | 'torrent',
+): boolean {
+  if (mode === 'torrent') {
+    return !(connectivity.enablePortMapping && connectivity.enableIpv6);
+  }
+  return !(
+    connectivity.enableIceTcp &&
+    connectivity.enableExtraStunServers &&
+    connectivity.enablePortMapping &&
+    connectivity.enableIpv6
+  );
+}
+
 /**
  * Sanitize untrusted ICE servers from signaling into strictly STUN-only entries,
  * rejecting any TURN/credentialed entry and falling back to DEFAULT_ICE_SERVERS.

@@ -24,6 +24,9 @@ final class AppModel: ObservableObject {
     /// Файлы и папки, перетащенные или выбранные на главном экране в карточке «Поделиться».
     @Published var pendingShareURLs: [URL] = []
 
+    /// Целевой раздел при программном переходе в «Настройки».
+    @Published var pendingSettingsFocusSection: String? = nil
+
     /// Настройка темы оформления (перенесена в раздел «Настройки»).
     @Published var themePreference: AppThemePreference {
         didSet {
@@ -443,6 +446,11 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func openP2PConnectivitySettings() {
+        pendingSettingsFocusSection = "p2pConnectivity"
+        navigate(to: .settings)
     }
 
     func goBack() {

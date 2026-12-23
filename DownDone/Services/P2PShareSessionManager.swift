@@ -38,7 +38,7 @@ final class P2PShareSessionManager: ObservableObject {
     /// Создаёт новую одноразовую P2P-ссылку для выбранных файлов/папок и запускает
     /// фоновое ожидание получателя на сервере сигналинга.
     @discardableResult
-    func createShare(from urls: [URL]) async throws -> P2PShareSessionItem {
+    func createShare(from urls: [URL], durationHours: Int? = nil) async throws -> P2PShareSessionItem {
         guard !urls.isEmpty else {
             throw P2PShareError.ioError(L10n.t("Select at least one file or folder."))
         }
@@ -53,7 +53,7 @@ final class P2PShareSessionManager: ObservableObject {
 
         let restClient = P2PSignalingClient(baseURL: baseURL, urlSession: urlSession)
         let secretBytes = P2PCrypto.randomBytes(count: 32)
-        let created = try await restClient.createSession(secretBytes: secretBytes)
+        let created = try await restClient.createSession(secretBytes: secretBytes, durationHours: durationHours)
         let sessionIdBytes = try P2PCrypto.base64UrlDecode(created.sessionId)
         guard sessionIdBytes.count == 16 else {
             throw P2PShareError.signalingFailed(
@@ -88,7 +88,9 @@ final class P2PShareSessionManager: ObservableObject {
             idleExpiresAt: created.idleExpiresAt,
             resumeExpiresAt: nil,
             errorMessage: nil,
-            sourceURLs: urls
+            sourceURLs: urls,
+            durationHours: durationHours,
+            isUnlimited: created.isUnlimited
         )
 
         sessions.insert(item, at: 0)
@@ -100,7 +102,8 @@ final class P2PShareSessionManager: ObservableObject {
             link: link,
             senderToken: created.senderToken,
             resumeTokenBytes: resumeTokenBytes,
-            resumeWindowSeconds: TimeInterval(created.resumeWindowSeconds),
+            resumeWindowSeconds: created.resumeWindowSeconds.map(TimeInterval.init),
+            isUnlimited: created.isUnlimited,
             baseURL: baseURL,
             transportFactory: transportFactory,
             urlSession: urlSession,
@@ -137,6 +140,31 @@ final class P2PShareSessionManager: ObservableObject {
         await runner.revoke()
     }
 
+    /// Продлевает окно возобновления (+6 ч) на сервере для прерванной/занятой раздачи, сохраняя ту же ссылку.
+    @discardableResult
+    func extendResumeWindow(sessionID: UUID) async -> Bool {
+        guard let runner = runners[sessionID] else { return false }
+        return await runner.extendResumeWindow()
+    }
+
+    /// Пересоздаёт раздачу для тех же исходных файлов с новой одноразовой ссылкой.
+    @discardableResult
+    func restartShare(sessionID: UUID) async throws -> P2PShareSessionItem {
+        guard let existing = sessions.first(where: { $0.id == sessionID }),
+              !existing.sourceURLs.isEmpty else {
+            throw P2PShareError.ioError(L10n.t("Source files are no longer available."))
+        }
+        let urls = existing.sourceURLs
+        let durationHours = existing.durationHours
+        if existing.state.isActive {
+            await revoke(sessionID: sessionID)
+        }
+        sessions.removeAll { $0.id == sessionID }
+        runners.removeValue(forKey: sessionID)
+        updateSleepAssertion()
+        return try await createShare(from: urls, durationHours: durationHours)
+    }
+
     /// Удаляет завершённую/отозванную/просроченную карточку из списка.
     @discardableResult
     func removeSession(sessionID: UUID) -> Bool {
@@ -165,9 +193,10 @@ final class P2PShareSessionManager: ObservableObject {
     private func apply(_ update: SenderSessionUpdate, to id: UUID) {
         updateSession(id) { item in
             switch update {
-            case .state(let newState, let errorMessage):
+            case .state(let newState, let errorMessage, let isConnectivityError):
                 item.state = newState
                 item.errorMessage = errorMessage
+                item.isConnectivityError = isConnectivityError
                 if case .transferring = newState {
                     item.lastProgressAt = Date()
                 }
@@ -222,7 +251,7 @@ final class P2PShareSessionManager: ObservableObject {
 }
 
 private enum SenderSessionUpdate: Sendable {
-    case state(P2PShareSessionState, errorMessage: String?)
+    case state(P2PShareSessionState, errorMessage: String?, isConnectivityError: Bool = false)
     case progress(bytesSent: UInt64, speedBytesPerSec: Double?)
     case selection(fileCount: Int, totalBytes: UInt64)
     case route(P2PTransportRoute?)
@@ -279,7 +308,8 @@ private actor SenderSessionRunner {
     private let link: P2PShareLink
     private var senderToken: String
     private var resumeTokenBytes: Data
-    private let resumeWindowSeconds: TimeInterval
+    private let resumeWindowSeconds: TimeInterval?
+    private let isUnlimited: Bool
     private let baseURL: URL
     private let transportFactory: P2PTransportFactory
     private let urlSession: URLSession?
@@ -314,7 +344,8 @@ private actor SenderSessionRunner {
         link: P2PShareLink,
         senderToken: String,
         resumeTokenBytes: Data,
-        resumeWindowSeconds: TimeInterval,
+        resumeWindowSeconds: TimeInterval?,
+        isUnlimited: Bool = false,
         baseURL: URL,
         transportFactory: @escaping P2PTransportFactory,
         urlSession: URLSession?,
@@ -326,6 +357,7 @@ private actor SenderSessionRunner {
         self.senderToken = senderToken
         self.resumeTokenBytes = resumeTokenBytes
         self.resumeWindowSeconds = resumeWindowSeconds
+        self.isUnlimited = isUnlimited
         self.baseURL = baseURL
         self.transportFactory = transportFactory
         self.urlSession = urlSession
@@ -362,6 +394,18 @@ private actor SenderSessionRunner {
         signaling?.close()
         signaling = nil
         scrubSecrets()
+    }
+
+    func extendResumeWindow() async -> Bool {
+        guard !didComplete, !didTerminate, isClaimed else { return false }
+        guard let client = signaling else { return false }
+        do {
+            try await client.sendTransferInterrupted()
+            return true
+        } catch {
+            client.close()
+            return false
+        }
     }
 
     private func scrubSecrets() {
@@ -452,11 +496,17 @@ private actor SenderSessionRunner {
                         await claimWaiter.cancel(with: P2PShareError.cancelled)
                         await teardownPeerTransport()
                         if isClaimed || state == "interrupted" {
-                            let exp = resumeExp ?? Date().addingTimeInterval(resumeWindowSeconds)
+                            let exp = resolvedResumeExpiry(from: resumeExp)
                             onUpdate(.state(.interrupted(resumeExpiresAt: exp), errorMessage: nil))
                         } else {
                             onUpdate(.state(.waitingForReceiver, errorMessage: nil))
                         }
+                    }
+
+                case .stateChanged(let state, let resumeExp):
+                    if state == "interrupted" && !didComplete && !didTerminate {
+                        let exp = resolvedResumeExpiry(from: resumeExp)
+                        onUpdate(.state(.interrupted(resumeExpiresAt: exp), errorMessage: nil))
                     }
 
                 case .bye:
@@ -464,7 +514,7 @@ private actor SenderSessionRunner {
                         await claimWaiter.cancel(with: P2PShareError.cancelled)
                         await teardownPeerTransport()
                         if isClaimed {
-                            let exp = Date().addingTimeInterval(resumeWindowSeconds)
+                            let exp = resolvedResumeExpiry(from: nil)
                             onUpdate(.state(.interrupted(resumeExpiresAt: exp), errorMessage: nil))
                         } else {
                             onUpdate(.state(.waitingForReceiver, errorMessage: nil))
@@ -687,7 +737,8 @@ private actor SenderSessionRunner {
                         await handlePeerAttemptFailed(
                             message: P2PShareConstants.natFailureMessage,
                             notifyInterrupted: isClaimed,
-                            client: client
+                            client: client,
+                            isConnectivityError: true
                         )
                         return
                     }
@@ -697,7 +748,8 @@ private actor SenderSessionRunner {
                         await handlePeerAttemptFailed(
                             message: P2PShareConstants.natFailureMessage,
                             notifyInterrupted: isClaimed,
-                            client: client
+                            client: client,
+                            isConnectivityError: true
                         )
                         return
                     }
@@ -739,21 +791,37 @@ private actor SenderSessionRunner {
             await handlePeerAttemptFailed(
                 message: P2PShareConstants.natFailureMessage,
                 notifyInterrupted: isClaimed,
-                client: client
+                client: client,
+                isConnectivityError: true
             )
         }
     }
 
-    private func handlePeerAttemptFailed(message: String?, notifyInterrupted: Bool, client: P2PSignalingClient) async {
+    private func handlePeerAttemptFailed(
+        message: String?,
+        notifyInterrupted: Bool,
+        client: P2PSignalingClient,
+        isConnectivityError: Bool = false
+    ) async {
         await claimWaiter.cancel(with: P2PShareError.cancelled)
         await teardownPeerTransport()
         if notifyInterrupted {
             try? await client.sendTransferInterrupted()
-            let exp = Date().addingTimeInterval(resumeWindowSeconds)
-            onUpdate(.state(.interrupted(resumeExpiresAt: exp), errorMessage: message))
+            let exp = resolvedResumeExpiry(from: nil)
+            onUpdate(.state(.interrupted(resumeExpiresAt: exp), errorMessage: message, isConnectivityError: isConnectivityError))
         } else {
-            onUpdate(.state(.waitingForReceiver, errorMessage: message))
+            onUpdate(.state(.waitingForReceiver, errorMessage: message, isConnectivityError: isConnectivityError))
         }
+    }
+
+    private func resolvedResumeExpiry(from serverDate: Date?) -> Date? {
+        if let serverDate {
+            return serverDate
+        }
+        if isUnlimited {
+            return nil
+        }
+        return resumeWindowSeconds.map { Date().addingTimeInterval($0) }
     }
 
     private func markTransferring() {

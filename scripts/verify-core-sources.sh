@@ -102,6 +102,8 @@ SERVICES_CORE=(
     DownDone/Services/P2PCryptoProtocol.swift
     DownDone/Services/P2PFileManifest.swift
     DownDone/Services/P2PTransport.swift
+    DownDone/Services/P2PConnectivitySettings.swift
+    DownDone/Services/RouterPortMapper.swift
     DownDone/Services/P2PLibDataChannelTransport.swift
     DownDone/Services/P2PSignalingClient.swift
     DownDone/Services/P2PTransferCore.swift

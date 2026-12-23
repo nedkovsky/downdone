@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 export const DEFAULT_IDLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const DEFAULT_RESUME_WINDOW_MS = 6 * 60 * 60 * 1000; // 6 hours (21_600_000 ms)
 export const DEFAULT_MAX_LIFETIME_MS = 48 * 60 * 60 * 1000; // 48 hours absolute ceiling
+export const MAX_CUSTOM_DURATION_HOURS = 87_600; // 10 years
 export const DEFAULT_MAX_SESSIONS = 1000;
 export const DEFAULT_MAX_SESSIONS_PER_IP = 32;
 export const DEFAULT_PENDING_TTL_MS = 60_000;
@@ -95,7 +96,7 @@ export class SessionStore {
    * Create a new one-time session.
    * Returns plaintext senderToken ONCE; stores only SHA-256(senderToken).
    */
-  createSession({ clientIp, initialReceiverKey } = {}) {
+  createSession({ clientIp, initialReceiverKey, durationHours } = {}) {
     const now = this.now();
     const ipCount = () => this._activeByIp.get(clientIp) ?? 0;
     if (this._activeCount >= this.maxSessions || ipCount() >= this.maxSessionsPerIp) {
@@ -108,11 +109,35 @@ export class SessionStore {
       }
     }
 
+    let idleExpiresAt;
+    let hardExpiresAt;
+    let resumeWindowMs;
+    let unlimited = false;
+    if (durationHours === undefined) {
+      idleExpiresAt = now + this.idleTTLMs;
+      hardExpiresAt = now + this.maxLifetimeMs;
+      resumeWindowMs = this.resumeWindowMs;
+    } else if (durationHours === null) {
+      idleExpiresAt = null;
+      hardExpiresAt = null;
+      resumeWindowMs = null;
+      unlimited = true;
+    } else if (
+      Number.isInteger(durationHours) &&
+      durationHours >= 1 &&
+      durationHours <= MAX_CUSTOM_DURATION_HOURS
+    ) {
+      const durationMs = durationHours * 60 * 60 * 1000;
+      idleExpiresAt = now + durationMs;
+      hardExpiresAt = now + durationMs;
+      resumeWindowMs = durationMs;
+    } else {
+      return { ok: false, code: 'INVALID_DURATION_HOURS' };
+    }
+
     const sessionId = crypto.randomBytes(16).toString('base64url'); // 128-bit
     const senderToken = crypto.randomBytes(32).toString('base64url'); // 256-bit
     const senderTokenHash = sha256Buffer(senderToken);
-    const idleExpiresAt = now + this.idleTTLMs;
-    const hardExpiresAt = now + this.maxLifetimeMs;
     const sessionTag = makeSessionTag(sessionId);
 
     const session = {
@@ -124,7 +149,8 @@ export class SessionStore {
       pendingExpiresAt: now + this.pendingTTLMs,
       idleExpiresAt,
       hardExpiresAt,
-      resumeWindowMs: this.resumeWindowMs,
+      resumeWindowMs,
+      unlimited,
       resumeExpiresAt: null,
       claimedAt: null,
       terminalAt: null,
@@ -151,8 +177,9 @@ export class SessionStore {
       response: {
         sessionId,
         senderToken,
-        idleExpiresAt: new Date(idleExpiresAt).toISOString(),
-        resumeWindowSeconds: Math.floor(this.resumeWindowMs / 1000),
+        idleExpiresAt: idleExpiresAt !== null ? new Date(idleExpiresAt).toISOString() : null,
+        resumeWindowSeconds: resumeWindowMs !== null ? Math.floor(resumeWindowMs / 1000) : null,
+        unlimited,
         ...(initialReceiverKey ? { initialReceiverAuth: true } : {}),
       },
     };
@@ -499,7 +526,14 @@ export class SessionStore {
     }
 
     session.state = 'interrupted';
-    session.resumeExpiresAt = now + session.resumeWindowMs;
+    if (session.resumeWindowMs !== null) {
+      const nextResume = now + session.resumeWindowMs;
+      session.resumeExpiresAt = session.hardExpiresAt !== null
+        ? Math.min(nextResume, session.hardExpiresAt)
+        : nextResume;
+    } else {
+      session.resumeExpiresAt = null;
+    }
 
     const oldReceiver = session.receiverSocket;
     session.receiverSocket = null;
@@ -645,7 +679,14 @@ export class SessionStore {
       session.receiverHandshakeExpiresAt = null;
       if (session.state === 'claimed' || session.state === 'transferring') {
         session.state = 'interrupted';
-        session.resumeExpiresAt = now + session.resumeWindowMs;
+        if (session.resumeWindowMs !== null) {
+          const nextResume = now + session.resumeWindowMs;
+          session.resumeExpiresAt = session.hardExpiresAt !== null
+            ? Math.min(nextResume, session.hardExpiresAt)
+            : nextResume;
+        } else {
+          session.resumeExpiresAt = null;
+        }
         this.onEvent('session_interrupted', { sessionTag: session.sessionTag });
         return {
           sessionTag: session.sessionTag,
@@ -654,7 +695,9 @@ export class SessionStore {
             type: 'PEER_DISCONNECTED',
             role: 'receiver',
             state: 'interrupted',
-            resumeExpiresAt: new Date(session.resumeExpiresAt).toISOString(),
+            resumeExpiresAt: session.resumeExpiresAt !== null
+              ? new Date(session.resumeExpiresAt).toISOString()
+              : null,
           },
         };
       }
@@ -730,7 +773,7 @@ export class SessionStore {
     }
 
     // Absolute lifetime ceiling applies across ALL non-terminal states
-    if (now >= session.hardExpiresAt) {
+    if (session.hardExpiresAt !== null && now >= session.hardExpiresAt) {
       this._transitionTerminal(session, 'expired', 4008, 'SESSION_EXPIRED', now, {
         reason: 'MAX_LIFETIME_EXCEEDED',
       });
@@ -744,7 +787,7 @@ export class SessionStore {
       return;
     }
 
-    if (session.state === 'created' && now >= session.idleExpiresAt) {
+    if (session.state === 'created' && session.idleExpiresAt !== null && now >= session.idleExpiresAt) {
       this._transitionTerminal(session, 'expired', 4008, 'SESSION_EXPIRED', now, {
         reason: 'IDLE_TTL_EXPIRED',
       });

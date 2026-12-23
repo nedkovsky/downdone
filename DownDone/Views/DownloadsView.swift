@@ -771,6 +771,13 @@ private struct AttentionDownloadCard: View {
                     .textSelection(.enabled)
             }
 
+            if job.p2pNeedsConnectivityHelp && (job.status == .failed || job.status == .interrupted) {
+                P2PConnectivitySuggestionBanner(
+                    mode: .p2p,
+                    onOpenSettings: { appModel.openP2PConnectivitySettings() }
+                )
+            }
+
             if let activeBackoff {
                 PreflightBackoffNotice(state: activeBackoff, compact: true, referenceDate: now)
             }
@@ -844,6 +851,13 @@ private struct HistoryDownloadCard: View {
                     .foregroundStyle(job.status == .failed ? Color.red : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+            }
+
+            if job.p2pNeedsConnectivityHelp && (job.status == .failed || job.status == .interrupted) {
+                P2PConnectivitySuggestionBanner(
+                    mode: .p2p,
+                    onOpenSettings: { appModel.openP2PConnectivitySettings() }
+                )
             }
 
             if job.engineID == .archiveExtract {

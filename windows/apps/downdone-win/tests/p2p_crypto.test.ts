@@ -433,3 +433,85 @@ test('DownDone-P2P-v1 MODE_RESUME byte-for-byte interop with share-crypto.js', a
   const decAck = refCrypto.decodeJsonInner(await receiverCipher.decrypt(ackFrame), refCrypto.INNER_RANGE_ACK);
   assert.equal(decAck.acceptedOffset, 65536);
 });
+
+test('buildEffectiveIceServers appends backup STUN servers only when enabled and stays strictly STUN-only', () => {
+  const baseOnly = tsCrypto.buildEffectiveIceServers([{ urls: 'stun:dd.denbych.com:3478' }], false);
+  assert.deepEqual(baseOnly, [{ urls: 'stun:dd.denbych.com:3478' }]);
+
+  const withBackup = tsCrypto.buildEffectiveIceServers(
+    [{ urls: 'stun:dd.denbych.com:3478' }, { urls: 'stun:stun.cloudflare.com:3478' }],
+    true,
+  );
+  assert.equal(withBackup.length, 4);
+  assert.deepEqual(withBackup, [
+    { urls: 'stun:dd.denbych.com:3478' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ]);
+
+  assert.throws(
+    () => tsCrypto.buildEffectiveIceServers([{ urls: 'turn:relay.example.com:3478' }], false),
+    /STUN-only/,
+  );
+  assert.throws(
+    () => tsCrypto.buildEffectiveIceServers([{ urls: 'turn:relay.example.com:3478' }], true),
+    /STUN-only/,
+  );
+});
+
+test('isTcpIceCandidate distinguishes TCP and UDP ICE candidates', () => {
+  assert.equal(
+    tsCrypto.isTcpIceCandidate('candidate:1 1 tcp 1518280447 192.168.1.2 9 typ host tcptype active'),
+    true,
+  );
+  assert.equal(
+    tsCrypto.isTcpIceCandidate('a=candidate:2 1 TCP 1518280447 192.168.1.2 50000 typ host tcptype passive'),
+    true,
+  );
+  assert.equal(
+    tsCrypto.isTcpIceCandidate('candidate:3 1 udp 2122260223 192.168.1.2 54321 typ host'),
+    false,
+  );
+  assert.equal(tsCrypto.isTcpIceCandidate(''), false);
+  assert.equal(tsCrypto.isTcpIceCandidate(null), false);
+  assert.equal(tsCrypto.isTcpIceCandidate(undefined), false);
+});
+
+test('needsP2pConnectivityHint checks P2P and torrent methods accurately', () => {
+  const allOff = {
+    enableIceTcp: false,
+    enableExtraStunServers: false,
+    enablePortMapping: false,
+    enableIpv6: false,
+  };
+  assert.equal(tsCrypto.needsP2pConnectivityHint(allOff, 'p2p'), true);
+  assert.equal(tsCrypto.needsP2pConnectivityHint(allOff, 'torrent'), true);
+
+  const partial = {
+    enableIceTcp: true,
+    enableExtraStunServers: false,
+    enablePortMapping: true,
+    enableIpv6: false,
+  };
+  assert.equal(tsCrypto.needsP2pConnectivityHint(partial, 'p2p'), true);
+  assert.equal(tsCrypto.needsP2pConnectivityHint(partial, 'torrent'), true);
+
+  const torrentOnlyOn = {
+    enableIceTcp: false,
+    enableExtraStunServers: false,
+    enablePortMapping: true,
+    enableIpv6: true,
+  };
+  assert.equal(tsCrypto.needsP2pConnectivityHint(torrentOnlyOn, 'p2p'), true);
+  assert.equal(tsCrypto.needsP2pConnectivityHint(torrentOnlyOn, 'torrent'), false);
+
+  const allOn = {
+    enableIceTcp: true,
+    enableExtraStunServers: true,
+    enablePortMapping: true,
+    enableIpv6: true,
+  };
+  assert.equal(tsCrypto.needsP2pConnectivityHint(allOn, 'p2p'), false);
+  assert.equal(tsCrypto.needsP2pConnectivityHint(allOn, 'torrent'), false);
+});

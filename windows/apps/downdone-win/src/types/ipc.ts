@@ -168,6 +168,30 @@ export const DEFAULT_TORRENT_SETTINGS: TorrentSettings = {
   dhtListenPort: 0,
 };
 
+export interface P2pConnectivitySettings {
+  enableIceTcp: boolean;
+  enableExtraStunServers: boolean;
+  enablePortMapping: boolean;
+  enableIpv6: boolean;
+}
+
+export const DEFAULT_P2P_CONNECTIVITY_SETTINGS: P2pConnectivitySettings = {
+  enableIceTcp: false,
+  enableExtraStunServers: false,
+  enablePortMapping: false,
+  enableIpv6: false,
+};
+
+export interface P2pConnectivityTestDto {
+  primaryStunOk: boolean;
+  primaryStunMapped: string | null;
+  backupStunChecked: boolean;
+  backupStunOk: boolean;
+  backupStunMapped: string | null;
+  routerChecked: boolean;
+  routerKind: string | null;
+}
+
 export interface AppSettings {
   themePreference: ThemePreference;
   language: Language;
@@ -181,6 +205,7 @@ export interface AppSettings {
   lanDeviceId: string | null;
   lanDeviceName: string | null;
   torrentSettings: TorrentSettings;
+  p2pConnectivity: P2pConnectivitySettings;
   torrentNoticeAccepted: boolean;
   torrentAssociationPromptDismissed: boolean;
   customComponentPaths: Record<string, string>;
@@ -199,6 +224,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lanDeviceId: null,
   lanDeviceName: null,
   torrentSettings: { ...DEFAULT_TORRENT_SETTINGS },
+  p2pConnectivity: { ...DEFAULT_P2P_CONNECTIVITY_SETTINGS },
   torrentNoticeAccepted: false,
   torrentAssociationPromptDismissed: false,
   customComponentPaths: {},

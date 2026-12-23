@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/tauri';
 import { ReplaceLinkModal } from '../components/ReplaceLinkModal';
+import { P2pConnectivityHintBanner } from '../components/P2pConnectivityHintBanner';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
 import { createTranslator } from '../i18n/translations';
 import { formatBytes, formatEta, formatSpeed } from '../utils/format';
-import type { DownloadJobDto, Language } from '../types/ipc';
+import type { DownloadJobDto, Language, P2pConnectivitySettings } from '../types/ipc';
 
 const isActiveJob = (j: DownloadJobDto) =>
   ['queued', 'preparing', 'downloading', 'paused', 'waitingForDisk'].includes(j.status) || j.isSeeding;
@@ -13,6 +14,9 @@ export function DownloadsView({
   jobs,
   mode,
   language,
+  p2pConnectivity,
+  onEnableP2pMethods,
+  onOpenP2pSettings,
   run,
   confirmHistory,
   onSettings,
@@ -21,6 +25,9 @@ export function DownloadsView({
   jobs: DownloadJobDto[];
   mode: 'active' | 'completed';
   language: Language;
+  p2pConnectivity: P2pConnectivitySettings;
+  onEnableP2pMethods: (mode: 'p2p' | 'torrent') => Promise<void>;
+  onOpenP2pSettings: () => void;
   run: (action: () => Promise<unknown>) => void;
   confirmHistory: () => void;
   onSettings: () => void;
@@ -214,6 +221,16 @@ export function DownloadsView({
               )}
 
               {j.errorMessage && <p className="error-text selectable">{j.errorMessage}</p>}
+
+              {j.engineKind === 'torrent' && j.status === 'failed' && (
+                <P2pConnectivityHintBanner
+                  mode="torrent"
+                  language={language}
+                  connectivity={p2pConnectivity}
+                  onEnableMethods={onEnableP2pMethods}
+                  onOpenSettings={onOpenP2pSettings}
+                />
+              )}
 
               <div className="toolbar">
                 {j.canStopSeeding && (

@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 /// Maximum validity window for a P2P resume checkpoint (6 hours).
 pub const P2P_RESUME_WINDOW_SECS: u64 = 6 * 3600;
+/// Local retention window for persisted P2P resume checkpoints (30 days).
+pub const P2P_LOCAL_RESUME_RETENTION_SECS: u64 = 30 * 24 * 3600;
 /// Maximum number of trailing bytes hashed when validating a resume offset (64 KiB).
 pub const P2P_TAIL_HASH_LEN: usize = 65_536;
 /// Tightened receiver checkpoint byte interval (512 KiB).

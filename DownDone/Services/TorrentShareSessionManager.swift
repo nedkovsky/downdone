@@ -138,6 +138,9 @@ final class TorrentShareSessionManager: ObservableObject {
         let processState: SeedProcessState
         let runtimeDirectory: URL
         var pollTask: Task<Void, Never>?
+        var portMappingTask: Task<Void, Never>?
+        var portLeases: [RouterPortMappingLease] = []
+        var isStopped = false
 
         init(
             gid: String,
@@ -280,8 +283,10 @@ final class TorrentShareSessionManager: ObservableObject {
             try? SecureFiles.createPrivateFile(at: sessionDHTURL, contents: seedDHTData)
         }
 
+        let p2pSettings = P2PConnectivitySettings.load()
+        let effectiveEnableDHT6 = settings.enableDHT6 || p2pSettings.enableIpv6
         var sessionDHT6Path: String? = nil
-        if settings.enableDHT6 {
+        if effectiveEnableDHT6 {
             let sessionDHT6URL = runtimeDirectory.appendingPathComponent("dht6.dat", isDirectory: false)
             let baseDHT6URL = TorrentSessionStore().dht6FileURL
             if let seedDHT6Data = try? Data(contentsOf: baseDHT6URL), !seedDHT6Data.isEmpty {
@@ -298,7 +303,7 @@ final class TorrentShareSessionManager: ObservableObject {
             dhtFilePath: sessionDHTURL.path,
             autoStopAfterOneCopy: autoStopAfterOneCopy,
             privacy: privacy,
-            enableDHT6: settings.enableDHT6,
+            enableDHT6: effectiveEnableDHT6,
             dht6FilePath: sessionDHT6Path,
             uploadLimitBytesPerSecond: settings.uploadLimitBytesPerSecond
         )
@@ -382,6 +387,26 @@ final class TorrentShareSessionManager: ObservableObject {
             await self?.pollLoop(sessionID: sessionID, handle: handle)
         }
 
+        if p2pSettings.enablePortMapping {
+            handle.portMappingTask = Task { [weak handle] in
+                var acquired: [RouterPortMappingLease] = []
+                if let tcpLease = await RouterPortMapper.map(port: listenPort, protocolKind: .tcp) {
+                    acquired.append(tcpLease)
+                }
+                if let udpLease = await RouterPortMapper.map(port: dhtPort, protocolKind: .udp) {
+                    acquired.append(udpLease)
+                }
+                guard !acquired.isEmpty else { return }
+                guard let handle, !handle.isStopped, !Task.isCancelled else {
+                    for lease in acquired {
+                        await lease.release()
+                    }
+                    return
+                }
+                handle.portLeases.append(contentsOf: acquired)
+            }
+        }
+
         return item
     }
 
@@ -399,12 +424,19 @@ final class TorrentShareSessionManager: ObservableObject {
             return
         }
 
+        handle.isStopped = true
         handle.pollTask?.cancel()
+        handle.portMappingTask?.cancel()
+        let leasesToRelease = handle.portLeases
+        handle.portLeases.removeAll()
         await Self.stopProcess(
             processTask: handle.processTask,
             rpc: handle.rpc,
             graceful: true
         )
+        for lease in leasesToRelease {
+            await lease.release()
+        }
         try? FileManager.default.removeItem(at: handle.runtimeDirectory)
 
         updateSession(sessionID) { item in
@@ -434,7 +466,18 @@ final class TorrentShareSessionManager: ObservableObject {
         let handles = Array(activeHandles.values)
         activeHandles.removeAll()
         for handle in handles {
+            handle.isStopped = true
             handle.pollTask?.cancel()
+            handle.portMappingTask?.cancel()
+            let leases = handle.portLeases
+            handle.portLeases.removeAll()
+            if !leases.isEmpty {
+                Task.detached(priority: .utility) {
+                    for lease in leases {
+                        await lease.release()
+                    }
+                }
+            }
             handle.processTask.cancel()
             try? FileManager.default.removeItem(at: handle.runtimeDirectory)
         }
@@ -639,11 +682,18 @@ final class TorrentShareSessionManager: ObservableObject {
     ) async {
         guard activeHandles[sessionID] === handle, !Task.isCancelled else { return }
         activeHandles.removeValue(forKey: sessionID)
+        handle.isStopped = true
+        handle.portMappingTask?.cancel()
+        let leasesToRelease = handle.portLeases
+        handle.portLeases.removeAll()
         await Self.stopProcess(
             processTask: handle.processTask,
             rpc: handle.rpc,
             graceful: finalState != .failed
         )
+        for lease in leasesToRelease {
+            await lease.release()
+        }
         try? FileManager.default.removeItem(at: handle.runtimeDirectory)
 
         updateSession(sessionID) { item in

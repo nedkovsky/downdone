@@ -1447,6 +1447,108 @@ try {
       await stun.stop();
     }
   });
+
+  await runTest('19. Custom durationHours (null=unlimited, N hours, invalid rejected)', async () => {
+    const t0 = Date.now();
+    let fakeNow = t0;
+    const customApp = createSignalingServer({
+      now: () => fakeNow,
+      pingIntervalMs: 0,
+      sweepIntervalMs: 0,
+      logger: () => {},
+    });
+    await customApp.start(0, '127.0.0.1');
+    const customPort = customApp.address().port;
+    try {
+      // Invalid durationHours -> 400 INVALID_DURATION_HOURS
+      for (const bad of [0, -5, 1.5, 'abc', 100_000]) {
+        const badRes = await httpRequest(customPort, 'POST', '/api/v1/sessions', {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ durationHours: bad }),
+        });
+        assert.equal(badRes.status, 400, `Expected 400 for durationHours=${JSON.stringify(bad)}`);
+        assert.equal(JSON.parse(badRes.body).error, 'INVALID_DURATION_HOURS');
+      }
+
+      // Unlimited session (durationHours: null) survives > 10 days until sender revokes
+      const unlimRes = await httpRequest(customPort, 'POST', '/api/v1/sessions', {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ durationHours: null }),
+      });
+      assert.equal(unlimRes.status, 201);
+      const unlim = JSON.parse(unlimRes.body);
+      assert.equal(unlim.unlimited, true);
+      assert.equal(unlim.idleExpiresAt, null);
+      assert.equal(unlim.resumeWindowSeconds, null);
+
+      const sUnlim = await TestWsClient.connect(customPort);
+      const chS = await sUnlim.nextJson();
+      sUnlim.sendJson({ type: 'AUTH_SENDER', sessionId: unlim.sessionId, proof: senderProof(unlim.senderToken, chS.nonce) });
+      const okS = await sUnlim.nextJson();
+      assert.equal(okS.role, 'sender');
+
+      const r1 = await TestWsClient.connect(customPort);
+      await r1.nextJson();
+      r1.sendJson({ type: 'AUTH_RECEIVER', sessionId: unlim.sessionId, mode: 'initial' });
+      await r1.nextJson();
+      const joined = await sUnlim.nextJson();
+      const rKey = crypto.randomBytes(32).toString('hex');
+      sUnlim.sendJson({ type: 'CLAIM', resumeAuthKey: rKey, peerId: joined.peerId });
+      await sUnlim.nextJson();
+      r1.close();
+      await sUnlim.nextJson();
+
+      // Advance clock 10 days — unlimited session MUST still resume
+      fakeNow += 10 * 24 * 60 * 60 * 1000;
+      const r2 = await TestWsClient.connect(customPort);
+      const chR2 = await r2.nextJson();
+      r2.sendJson({
+        type: 'AUTH_RECEIVER',
+        sessionId: unlim.sessionId,
+        mode: 'resume',
+        proof: resumeProof(rKey, chR2.nonce),
+      });
+      const okR2 = await r2.nextJson();
+      assert.equal(okR2.role, 'receiver');
+      r2.close();
+      sUnlim.close();
+
+      // Custom 72h session survives 48h, expires at 72h
+      fakeNow = t0;
+      const c72Res = await httpRequest(customPort, 'POST', '/api/v1/sessions', {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ durationHours: 72 }),
+      });
+      assert.equal(c72Res.status, 201);
+      const c72 = JSON.parse(c72Res.body);
+      assert.equal(c72.unlimited, false);
+      assert.equal(c72.resumeWindowSeconds, 72 * 3600);
+
+      const s72 = await TestWsClient.connect(customPort);
+      const ch72 = await s72.nextJson();
+      s72.sendJson({ type: 'AUTH_SENDER', sessionId: c72.sessionId, proof: senderProof(c72.senderToken, ch72.nonce) });
+      await s72.nextJson();
+
+      fakeNow = t0 + 50 * 3600 * 1000;
+      const s72b = await TestWsClient.connect(customPort);
+      const ch72b = await s72b.nextJson();
+      s72b.sendJson({ type: 'AUTH_SENDER', sessionId: c72.sessionId, proof: senderProof(c72.senderToken, ch72b.nonce) });
+      const ok72b = await s72b.nextJson();
+      assert.equal(ok72b.role, 'sender');
+      s72b.close();
+
+      fakeNow = t0 + 73 * 3600 * 1000;
+      const s72c = await TestWsClient.connect(customPort);
+      const ch72c = await s72c.nextJson();
+      s72c.sendJson({ type: 'AUTH_SENDER', sessionId: c72.sessionId, proof: senderProof(c72.senderToken, ch72c.nonce) });
+      const err72c = await s72c.nextJson();
+      assert.equal(err72c.code, 'SESSION_EXPIRED');
+      s72c.close();
+      s72.close();
+    } finally {
+      await customApp.stop();
+    }
+  });
 } finally {
   await app.stop();
 }

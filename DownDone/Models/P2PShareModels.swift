@@ -19,6 +19,8 @@ enum P2PShareConstants {
     static let bufferedLowThreshold = 256 * 1024
     static let bufferedHighWater = 1024 * 1024
     static let defaultResumeWindowSeconds: TimeInterval = 6 * 60 * 60
+    static let localResumeRetentionSeconds: TimeInterval = 30 * 24 * 60 * 60
+    static let maxShareDurationHours = 87_600
     static let connectTimeoutSeconds: TimeInterval = 25.0
     static let iceDisconnectGraceSeconds: TimeInterval = 6.0
 
@@ -316,6 +318,9 @@ struct P2PShareSessionItem: Identifiable, Equatable, Sendable, CustomStringConve
     var sourceURLs: [URL] = []
     var route: P2PTransportRoute? = nil
     var lastProgressAt: Date? = nil
+    var isConnectivityError: Bool = false
+    var durationHours: Int? = nil
+    var isUnlimited: Bool = false
 
     var progress: Double {
         if case .completed = state { return 1.0 }

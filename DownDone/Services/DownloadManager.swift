@@ -552,6 +552,26 @@ final class DownloadManager: ObservableObject {
                 continue
             }
 
+            if request.engineID == .p2pShare,
+               let p2p = engines[.p2pShare] as? any P2PResumableEngine,
+               let existingP2P = jobs.last(where: {
+                   $0.engineID == .p2pShare
+                       && $0.sourcePath == request.sourcePath
+                       && ($0.status == .failed || $0.status == .interrupted || $0.status == .paused)
+                       && p2p.hasResumableState(jobID: $0.id)
+               }) {
+                if let freshURL = request.transientSourceURL {
+                    p2p.storeSecret(from: freshURL, for: existingP2P.id)
+                }
+                if existingP2P.status == .paused {
+                    preparePausedJobForResume(existingP2P.id)
+                } else {
+                    _ = performRetry(jobID: existingP2P.id, resetAutoRetryCount: true)
+                }
+                resultingIDs.append(existingP2P.id)
+                continue
+            }
+
             let job = DownloadJob(request: request)
             if job.engineID == .archiveExtract, let plan = request.archivePlan {
                 let boundPlan = plan.jobID == job.id
@@ -1345,6 +1365,7 @@ final class DownloadManager: ObservableObject {
             job.uploadedBytes = nil
             job.seedRatio = nil
             job.errorMessage = nil
+            job.metadata.removeValue(forKey: "p2pConnectivityFailure")
             job.stage = job.engineID == .ytdlp ? .preparing : nil
             job.torrentPrivacy = nil
             if !job.isDirectory {
@@ -1438,6 +1459,18 @@ final class DownloadManager: ObservableObject {
                case .uploadPermissionDenied = engineError {
                 updateJob(jobID) { current in
                     current.metadata["uploadNeedsReconnect"] = "true"
+                }
+            }
+            if let p2pError = error as? P2PShareError, case .natFailure = p2pError {
+                updateJob(jobID) { current in
+                    current.metadata["p2pConnectivityFailure"] = "true"
+                }
+            }
+            if let p2pError = error as? P2PShareError,
+               case .signalingFailed(let code, _) = p2pError,
+               ["SESSION_ALREADY_CLAIMED", "SESSION_EXPIRED", "SESSION_REVOKED", "SESSION_COMPLETED", "SESSION_NOT_FOUND"].contains(code.uppercased()) {
+                updateJob(jobID) { current in
+                    current.transientSourceURL = nil
                 }
             }
             finishJob(jobID, status: .failed, errorMessage: message)

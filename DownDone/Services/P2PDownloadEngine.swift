@@ -73,6 +73,76 @@ struct P2PResumeStore: Sendable {
         return state
     }
 
+    /// Ищет активное (непросроченное) состояние resume по `sessionId`,
+    /// чтобы повторная вставка той же ссылки не запускала `mode=initial`.
+    func load(sessionId: String, now: Date = Date()) -> P2PReceiverResumeState? {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: baseDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var bestMatch: P2PReceiverResumeState?
+        for url in items where url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let state = try? decoder.decode(P2PReceiverResumeState.self, from: data),
+                  state.sessionId == sessionId,
+                  state.expiresAt > now else {
+                continue
+            }
+            if let current = bestMatch {
+                if state.expiresAt > current.expiresAt {
+                    bestMatch = state
+                }
+            } else {
+                bestMatch = state
+            }
+        }
+        return bestMatch
+    }
+
+    /// Перепривязывает существующее состояние resume (и каталог staging) к новому `jobID`.
+    func adopt(state: P2PReceiverResumeState, toJobID newJobID: UUID) throws -> P2PReceiverResumeState {
+        if state.jobID == newJobID {
+            return state
+        }
+        let fm = FileManager.default
+        let oldStaging = stagingDirectory(for: state.jobID)
+        let newStaging = stagingDirectory(for: newJobID)
+        if fm.fileExists(atPath: oldStaging.path) {
+            if fm.fileExists(atPath: newStaging.path) {
+                if let entries = try? fm.contentsOfDirectory(atPath: newStaging.path), entries.isEmpty {
+                    try fm.removeItem(at: newStaging)
+                }
+            }
+            if !fm.fileExists(atPath: newStaging.path) {
+                try fm.moveItem(at: oldStaging, to: newStaging)
+            }
+        }
+        let updated = P2PReceiverResumeState(
+            jobID: newJobID,
+            sessionId: state.sessionId,
+            baseURLString: state.baseURLString,
+            secretString: state.secretString,
+            resumeTokenHex: state.resumeTokenHex,
+            manifest: state.manifest,
+            currentFileIndex: state.currentFileIndex,
+            currentFileOffset: state.currentFileOffset,
+            completedFiles: state.completedFiles,
+            stagingRootPath: newStaging.path,
+            destinationDirectoryPath: state.destinationDirectoryPath,
+            allowOverwrite: state.allowOverwrite,
+            expiresAt: Date().addingTimeInterval(P2PShareConstants.localResumeRetentionSeconds)
+        )
+        try save(updated)
+        try? fm.removeItem(at: stateFileURL(for: state.jobID))
+        return updated
+    }
+
     func delete(jobID: UUID) {
         let fm = FileManager.default
         try? fm.removeItem(at: stateFileURL(for: jobID))
@@ -235,19 +305,42 @@ final class P2PDownloadEngine: P2PResumableEngine {
             existingResumeState = saved
             mode = P2PWire.modeResume
         } else {
+            let parsedLink: P2PShareLink
             if let transient = job.transientSourceURL {
                 let parsed = try P2PShareLink.parse(transient, allowLoopback: allowLoopback)
                 secretVault.store(parsed, for: jobID)
-                link = parsed
+                parsedLink = parsed
             } else if let vaulted = secretVault.load(jobID: jobID) {
-                link = vaulted
+                parsedLink = vaulted
             } else {
                 throw P2PShareError.missingSecret
             }
-            resumeTokenBytes = nil
-            stagingRootURL = resumeStore.stagingDirectory(for: jobID)
-            existingResumeState = nil
-            mode = P2PWire.modeInitial
+            if let matchedBySession = resumeStore.load(sessionId: parsedLink.sessionId),
+               let adopted = try? resumeStore.adopt(state: matchedBySession, toJobID: jobID),
+               let baseURL = URL(string: adopted.baseURLString),
+               let sessionIdBytes = try? P2PCrypto.base64UrlDecode(adopted.sessionId),
+               let secretBytes = try? P2PCrypto.base64UrlDecode(adopted.secretString),
+               let tokenBytes = try? P2PCrypto.hexToBytes(adopted.resumeTokenHex) {
+                let resumedLink = P2PShareLink(
+                    sessionId: adopted.sessionId,
+                    sessionIdBytes: sessionIdBytes,
+                    secretString: adopted.secretString,
+                    secretBytes: secretBytes,
+                    baseURL: baseURL
+                )
+                secretVault.store(resumedLink, for: jobID)
+                link = resumedLink
+                resumeTokenBytes = tokenBytes
+                stagingRootURL = URL(fileURLWithPath: adopted.stagingRootPath, isDirectory: true)
+                existingResumeState = adopted
+                mode = P2PWire.modeResume
+            } else {
+                link = parsedLink
+                resumeTokenBytes = nil
+                stagingRootURL = resumeStore.stagingDirectory(for: jobID)
+                existingResumeState = nil
+                mode = P2PWire.modeInitial
+            }
         }
 
         try SecureFiles.ensurePrivateDirectory(stagingRootURL)
@@ -326,7 +419,7 @@ final class P2PDownloadEngine: P2PResumableEngine {
     private static func isTerminalSignalingError(_ error: Error) -> Bool {
         if case P2PShareError.resumeExpired = error { return true }
         if case P2PShareError.signalingFailed(let code, _) = error {
-            return ["SESSION_REVOKED", "SESSION_EXPIRED", "SESSION_COMPLETED", "SESSION_NOT_FOUND"].contains(code)
+            return ["SESSION_REVOKED", "SESSION_EXPIRED", "SESSION_COMPLETED", "SESSION_NOT_FOUND", "SESSION_ALREADY_CLAIMED"].contains(code)
         }
         return false
     }
@@ -490,6 +583,8 @@ private actor ReceiverRunCoordinator {
     private var finished = false
     private var didCompleteProtocol = false
     private var isPaused = false
+    private var senderWasOffline = false
+    private var didReceiveOffer = false
 
     private var lastProgressEmit: Date = .distantPast
     private var speedAnchorDate: Date?
@@ -576,6 +671,7 @@ private actor ReceiverRunCoordinator {
         state.currentFileIndex = snap.fileIndex
         state.currentFileOffset = snap.offset
         state.completedFiles = snap.completedFiles
+        state.expiresAt = Date().addingTimeInterval(P2PShareConstants.localResumeRetentionSeconds)
         self.resumeState = state
         try? resumeStore.save(state)
     }
@@ -583,7 +679,7 @@ private actor ReceiverRunCoordinator {
     private func consumeSignaling(stream: AsyncStream<P2PSignalingEvent>, client: P2PSignalingClient) async {
         var didReceiveChallenge = false
         var didAuthOK = false
-        var didReceiveOffer = false
+        self.didReceiveOffer = false
 
         for await event in stream {
             if finished { break }
@@ -610,18 +706,25 @@ private actor ReceiverRunCoordinator {
                         )
                     }
 
-                case .authOK(let role, _, _, _, _, _, let servers):
+                case .authOK(let role, _, _, _, _, let senderOnline, let servers):
                     guard !didAuthOK, role == "receiver" else {
                         throw P2PShareError.protocolError(L10n.t("Invalid AUTH_OK response."))
                     }
                     didAuthOK = true
+                    senderWasOffline = (senderOnline == false)
                     try startTransport(iceServers: servers, client: client)
+
+                case .peerConnected(let role, _):
+                    if role == "sender" {
+                        senderWasOffline = false
+                    }
 
                 case .offer(let sdp):
                     guard didAuthOK, !didReceiveOffer, let transport, let protocolSession else {
                         throw P2PShareError.protocolError(L10n.t("Unexpected OFFER message."))
                     }
                     didReceiveOffer = true
+                    senderWasOffline = false
                     try await protocolSession.setFingerprints(localSDP: nil, remoteSDP: sdp)
                     try transport.setRemoteDescription(sdp: sdp, type: "offer")
 
@@ -864,7 +967,11 @@ private actor ReceiverRunCoordinator {
     private func handleConnectTimeout() {
         guard !finished, !didCompleteProtocol else { return }
         if transport?.isOpen != true {
-            finish(with: .failure(P2PShareError.natFailure))
+            if senderWasOffline && !didReceiveOffer {
+                finish(with: .failure(P2PShareError.signalingFailed(code: "SENDER_OFFLINE", message: "")))
+            } else {
+                finish(with: .failure(P2PShareError.natFailure))
+            }
         }
     }
 
@@ -905,7 +1012,7 @@ private actor ReceiverRunCoordinator {
                 stagingRootPath: stagingRootURL.path,
                 destinationDirectoryPath: destinationDirectory.path,
                 allowOverwrite: allowOverwrite,
-                expiresAt: Date().addingTimeInterval(P2PShareConstants.defaultResumeWindowSeconds)
+                expiresAt: Date().addingTimeInterval(P2PShareConstants.localResumeRetentionSeconds)
             )
             try resumeStore.save(state)
             self.resumeState = state
@@ -926,6 +1033,7 @@ private actor ReceiverRunCoordinator {
         state.currentFileIndex = fileIndex
         state.currentFileOffset = offset
         state.completedFiles = completedFiles
+        state.expiresAt = Date().addingTimeInterval(P2PShareConstants.localResumeRetentionSeconds)
         self.resumeState = state
         try? resumeStore.save(state)
     }

@@ -25,26 +25,47 @@ struct ConnectionsView: View {
     @State private var isClearingArchiveCache = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                updatesCard
-                appearanceCard
-                languageCard
-                localNetworkCard
-                TorrentSettingsSection(isCompact: isCompact)
-                ComponentsSection()
-                previewCacheCard
-                archiveCacheCard
-                accountsCard
-                privacyCard
-                if let migrationWarning = accountManager.keychainMigrationWarning {
-                    migrationWarningCard(migrationWarning)
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    updatesCard
+                    appearanceCard
+                    languageCard
+                    localNetworkCard
+                    P2PConnectivitySettingsSection(isCompact: isCompact)
+                        .id("p2pConnectivity")
+                    TorrentSettingsSection(isCompact: isCompact)
+                    ComponentsSection()
+                    previewCacheCard
+                    archiveCacheCard
+                    accountsCard
+                    privacyCard
+                    if let migrationWarning = accountManager.keychainMigrationWarning {
+                        migrationWarningCard(migrationWarning)
+                    }
+                    projectFooter
                 }
-                projectFooter
+                .frame(maxWidth: 860, alignment: .leading)
+                .padding(isCompact ? 16 : 24)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: 860, alignment: .leading)
-            .padding(isCompact ? 16 : 24)
-            .frame(maxWidth: .infinity)
+            .onAppear {
+                if appModel.pendingSettingsFocusSection == "p2pConnectivity" {
+                    DispatchQueue.main.async {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            scrollProxy.scrollTo("p2pConnectivity", anchor: .top)
+                        }
+                        appModel.pendingSettingsFocusSection = nil
+                    }
+                }
+            }
+            .onChange(of: appModel.pendingSettingsFocusSection) { _, section in
+                guard section == "p2pConnectivity" else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("p2pConnectivity", anchor: .top)
+                }
+                appModel.pendingSettingsFocusSection = nil
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .navigationTitle(L10n.t("Settings"))

@@ -427,6 +427,7 @@ async fn torrent_engine_config_and_metadata_cache_work() {
         listen_port: Some(51413),
         dht_listen_port: Some(51414),
         proxy_url: Some("http://127.0.0.1:8118".into()),
+        enable_port_mapping: false,
     };
     let engine = TorrentDownloadEngine::new(PathBuf::from("aria2c"), cfg.clone());
     assert_eq!(engine.kind(), DownloadEngineKind::Torrent);

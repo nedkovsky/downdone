@@ -840,7 +840,7 @@ struct P2PReceiverResumeState: Codable, Equatable, Sendable {
     let stagingRootPath: String
     let destinationDirectoryPath: String
     let allowOverwrite: Bool
-    let expiresAt: Date
+    var expiresAt: Date
 }
 
 struct P2PReceiverHooks: Sendable {

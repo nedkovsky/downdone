@@ -1977,6 +1977,356 @@ struct Verify11C {
             check(false, "Stage 3 showcase suite failed: \(error.localizedDescription)")
         }
 
+        // MARK: - 11. Direct P2P Connectivity settings, RouterPortMapper & STUN probe
+
+        print("— 11. P2PConnectivitySettings, RouterPortMapper и STUN-зонд")
+        do {
+            // Defaults
+            let defaultsSuiteName = "downdone-verify-11c-p2p-\(UUID().uuidString)"
+            guard let isoDefaults = UserDefaults(suiteName: defaultsSuiteName) else {
+                throw P2PShareError.protocolError("Failed to create isolated UserDefaults suite")
+            }
+            defer { isoDefaults.removePersistentDomain(forName: defaultsSuiteName) }
+
+            var conn = P2PConnectivitySettings.load(defaults: isoDefaults)
+            check(
+                !conn.enableIceTcp
+                    && !conn.enableExtraStunServers
+                    && !conn.enablePortMapping
+                    && !conn.enableIceUdpMux
+                    && !conn.enableIpv6
+                    && conn.enabledCount == 0
+                    && !conn.allEnabled,
+                "P2PConnectivitySettings: по умолчанию все 5 методов выключены"
+            )
+
+            // setAll & UserDefaults round-trip
+            conn.setAll(true)
+            check(
+                conn.enabledCount == P2PConnectivitySettings.totalMethodCount && conn.allEnabled,
+                "P2PConnectivitySettings: setAll(true) включает все 5 методов"
+            )
+            conn.save(defaults: isoDefaults)
+            let reloaded = P2PConnectivitySettings.load(defaults: isoDefaults)
+            check(reloaded == conn && reloaded.allEnabled, "P2PConnectivitySettings: round-trip через UserDefaults (allEnabled)")
+
+            conn.enableIceUdpMux = false
+            conn.save(defaults: isoDefaults)
+            let partial = P2PConnectivitySettings.load(defaults: isoDefaults)
+            check(partial.enabledCount == 4 && !partial.allEnabled, "P2PConnectivitySettings: частичное отключение обновляет enabledCount")
+
+            conn.setAll(false)
+            conn.save(defaults: isoDefaults)
+            let cleared = P2PConnectivitySettings.load(defaults: isoDefaults)
+            check(cleared.enabledCount == 0 && !cleared.allEnabled, "P2PConnectivitySettings: setAll(false) выключает все методы")
+
+            // effectiveIceServers (strictly STUN-only)
+            let rawServers = [
+                "stun:dd.denbych.com:3478",
+                "turn:relay.example.com:3478",
+                "turns:relay.example.com:5349"
+            ]
+            let baseEffective = cleared.effectiveIceServers(from: rawServers)
+            check(
+                baseEffective == ["stun:dd.denbych.com:3478"],
+                "P2PConnectivitySettings: effectiveIceServers без резервных возвращает только STUN (отбрасывает turn/turns)"
+            )
+
+            var withExtra = cleared
+            withExtra.enableExtraStunServers = true
+            let extraEffective = withExtra.effectiveIceServers(from: rawServers)
+            check(
+                extraEffective.contains("stun:dd.denbych.com:3478")
+                    && P2PConnectivitySettings.backupStunServers.allSatisfy { extraEffective.contains($0) }
+                    && extraEffective.allSatisfy { $0.lowercased().hasPrefix("stun:") },
+                "P2PConnectivitySettings: effectiveIceServers добавляет резервные STUN и не пропускает TURN"
+            )
+
+            // RouterPortMapper: RFC1918 LAN IPv4 validation
+            for okIP in ["10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1"] {
+                check(RouterPortMapper.isPrivateLANIPv4(okIP), "RouterPortMapper: принимает RFC1918 \(okIP)")
+            }
+            for badIP in ["127.0.0.1", "169.254.169.254", "100.64.0.1", "8.8.8.8", "172.15.0.1", "172.32.0.1", "010.0.0.1", "192.168.1.256"] {
+                check(!RouterPortMapper.isPrivateLANIPv4(badIP), "RouterPortMapper: отклоняет не-LAN \(badIP)")
+            }
+
+            // NAT-PMP packet build & response parse
+            let natReq = RouterPortMapper.buildNatPmpMappingPacket(
+                protocolKind: .udp,
+                internalPort: 51234,
+                externalPort: 51234,
+                lifetimeSeconds: 3600
+            )
+            check(
+                natReq.count == 12 && natReq[0] == 0 && natReq[1] == 1 && natReq[4] == 0xC8 && natReq[5] == 0x22,
+                "RouterPortMapper: NAT-PMP UDP пакет сформирован корректно"
+            )
+            var natResp = Data([
+                0x00, 129,       // version 0, opcode 128 + 1 (UDP)
+                0x00, 0x00,      // result code = 0
+                0x00, 0x00, 0x00, 0x10, // epoch
+                0xC8, 0x22,      // internal port 51234
+                0xC8, 0x23,      // external port 51235
+                0x00, 0x00, 0x0E, 0x10  // lifetime 3600
+            ])
+            if let parsed = RouterPortMapper.parseNatPmpMappingResponse(natResp) {
+                check(
+                    parsed.resultCode == 0 && parsed.internalPort == 51234 && parsed.externalPort == 51235 && parsed.lifetime == 3600,
+                    "RouterPortMapper: NAT-PMP ответ распарсен корректно"
+                )
+            } else {
+                check(false, "RouterPortMapper: NAT-PMP ответ не распарсен")
+            }
+            natResp[1] = 130 // TCP response opcode
+            check(RouterPortMapper.parseNatPmpMappingResponse(natResp) != nil, "RouterPortMapper: NAT-PMP TCP ответ принимается")
+            natResp[0] = 1 // wrong version
+            check(RouterPortMapper.parseNatPmpMappingResponse(natResp) == nil, "RouterPortMapper: NAT-PMP неверная версия отклоняется")
+
+            // UPnP IGD control URL extraction & SSRF guard
+            let baseURL = URL(string: "http://192.168.1.1:5000/rootDesc.xml")!
+            let validXML = """
+            <root><device><serviceList><service>
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+            <controlURL>/ctl/IPConn</controlURL>
+            </service></serviceList></device></root>
+            """
+            if let info = RouterPortMapper.extractUPnPControlInfo(xml: validXML, baseURL: baseURL) {
+                check(
+                    info.controlURL.absoluteString == "http://192.168.1.1:5000/ctl/IPConn"
+                        && info.serviceType == "urn:schemas-upnp-org:service:WANIPConnection:1",
+                    "RouterPortMapper: UPnP relative LAN controlURL извлечён корректно"
+                )
+            } else {
+                check(false, "RouterPortMapper: валидный UPnP XML не распарсен")
+            }
+            let ssrfLoopbackXML = """
+            <service>
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+            <controlURL>http://127.0.0.1/ctl/IPConn</controlURL>
+            </service>
+            """
+            check(
+                RouterPortMapper.extractUPnPControlInfo(xml: ssrfLoopbackXML, baseURL: baseURL) == nil,
+                "RouterPortMapper: UPnP SSRF на 127.0.0.1 отклонён"
+            )
+            let ssrfPublicXML = """
+            <service>
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+            <controlURL>http://8.8.8.8/ctl/IPConn</controlURL>
+            </service>
+            """
+            check(
+                RouterPortMapper.extractUPnPControlInfo(xml: ssrfPublicXML, baseURL: baseURL) == nil,
+                "RouterPortMapper: UPnP SSRF на публичный IP отклонён"
+            )
+
+            // STUN Binding Request & XOR-MAPPED-ADDRESS IPv4 round-trip
+            let txID = Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+            let stunReq = P2PConnectivityProbe.buildStunBindingRequest(transactionID: txID)
+            check(
+                stunReq.count == 20
+                    && stunReq[0] == 0x00 && stunReq[1] == 0x01
+                    && stunReq[4] == 0x21 && stunReq[5] == 0x12 && stunReq[6] == 0xA4 && stunReq[7] == 0x42
+                    && Data(stunReq[8..<20]) == txID,
+                "P2PConnectivityProbe: STUN Binding Request сформирован по RFC 5389"
+            )
+            // IP 203.0.113.42, port 45678 (0xB26E) XOR magic cookie (0x2112A442)
+            let targetPort: UInt16 = 45678
+            let xPort = targetPort ^ 0x2112
+            var stunResp = Data([
+                0x01, 0x01,       // Binding Success Response
+                0x00, 0x0C,       // Message length = 12 bytes (1 attribute)
+                0x21, 0x12, 0xA4, 0x42 // Magic Cookie
+            ])
+            stunResp.append(txID)
+            let xPortHi = UInt8((xPort >> 8) & 0xFF)
+            let xPortLo = UInt8(xPort & 0xFF)
+            let attrBytes: [UInt8] = [
+                0x00, 0x20,       // XOR-MAPPED-ADDRESS
+                0x00, 0x08,       // Attribute length = 8
+                0x00, 0x01,       // Reserved, Family IPv4
+                xPortHi, xPortLo,
+                203 ^ 0x21, 0 ^ 0x12, 113 ^ 0xA4, 42 ^ 0x42
+            ]
+            stunResp.append(contentsOf: attrBytes)
+            check(
+                P2PConnectivityProbe.parseStunXorMappedAddress(response: stunResp, expectedTransactionID: txID) == "203.0.113.42:45678",
+                "P2PConnectivityProbe: STUN XOR-MAPPED-ADDRESS IPv4 декодирован корректно"
+            )
+            let wrongTx = Data([12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
+            check(
+                P2PConnectivityProbe.parseStunXorMappedAddress(response: stunResp, expectedTransactionID: wrongTx) == nil,
+                "P2PConnectivityProbe: STUN ответ с чужим transactionID отклонён"
+            )
+
+            // Contextual connectivity hints metadata & helpers
+            var torrentConn = P2PConnectivitySettings()
+            check(!torrentConn.torrentMethodsEnabled, "P2PConnectivitySettings: torrentMethodsEnabled=false по умолчанию")
+            torrentConn.enablePortMapping = true
+            check(!torrentConn.torrentMethodsEnabled, "P2PConnectivitySettings: torrentMethodsEnabled=false при одном включённом методе")
+            torrentConn.enableIpv6 = true
+            check(torrentConn.torrentMethodsEnabled, "P2PConnectivitySettings: torrentMethodsEnabled=true при UPnP/NAT-PMP + IPv6")
+
+            let defaultShareItem = P2PShareSessionItem(
+                id: UUID(),
+                sessionId: "test-session",
+                shareName: "file.bin",
+                fileCount: 1,
+                totalSize: 100,
+                bytesSent: 0,
+                speedBytesPerSec: nil,
+                shareableURL: URL(string: "https://dd.denbych.com/s/test#sec")!,
+                redactedURL: URL(string: "https://dd.denbych.com/s/test")!,
+                state: .waitingForReceiver,
+                createdAt: Date(),
+                idleExpiresAt: nil,
+                resumeExpiresAt: nil,
+                errorMessage: nil
+            )
+            check(!defaultShareItem.isConnectivityError, "P2PShareSessionItem: isConnectivityError=false по умолчанию")
+
+            var p2pJob = DownloadJob(
+                accountID: "p2p",
+                remoteName: "DownDone P2P",
+                providerID: .p2pShare,
+                engineID: .p2pShare,
+                sourcePath: "https://dd.denbych.com/s/abc",
+                name: "shared.zip",
+                isDirectory: false,
+                destinationURL: testRoot.appendingPathComponent("shared.zip"),
+                expectedSize: 100,
+                allowOverwrite: false
+            )
+            check(!p2pJob.p2pNeedsConnectivityHelp, "DownloadJob: p2pNeedsConnectivityHelp=false без сетевой ошибки")
+            p2pJob.metadata["p2pConnectivityFailure"] = "true"
+            check(p2pJob.p2pNeedsConnectivityHelp, "DownloadJob: p2pNeedsConnectivityHelp=true при флаге p2pConnectivityFailure")
+            p2pJob.metadata.removeValue(forKey: "p2pConnectivityFailure")
+            p2pJob.errorMessage = P2PShareConstants.natFailureMessage
+            check(p2pJob.p2pNeedsConnectivityHelp, "DownloadJob: p2pNeedsConnectivityHelp=true при natFailureMessage")
+
+            var nonP2pJob = DownloadJob(
+                accountID: "http",
+                remoteName: "HTTP",
+                providerID: .http,
+                engineID: .aria2,
+                sourcePath: "https://example.com/archive.zip",
+                name: "archive.zip",
+                isDirectory: false,
+                destinationURL: testRoot.appendingPathComponent("archive.zip"),
+                expectedSize: 100,
+                allowOverwrite: false
+            )
+            nonP2pJob.metadata["p2pConnectivityFailure"] = "true"
+            check(!nonP2pJob.p2pNeedsConnectivityHelp, "DownloadJob: p2pNeedsConnectivityHelp=false для non-P2P движка")
+
+            // Resume store lookup by sessionId & adopt to new jobID
+            let adoptDir = testRoot.appendingPathComponent("p2p-adopt", isDirectory: true)
+            let adoptStore = P2PResumeStore(baseDirectory: adoptDir)
+            let oldJobID = UUID()
+            let newJobID = UUID()
+            let adoptSid = P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 16))
+            let adoptSecret = P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 32))
+            let adoptTokenHex = P2PCrypto.bytesToHex(P2PCrypto.randomBytes(count: 32))
+            let oldStaging = adoptStore.stagingDirectory(for: oldJobID)
+            try FileManager.default.createDirectory(at: oldStaging, withIntermediateDirectories: true)
+            let partialData = Data("partial-bytes-123".utf8)
+            try partialData.write(to: oldStaging.appendingPathComponent("movie.mp4"))
+
+            let adoptManifest = P2PManifest(
+                shareName: "movie.mp4",
+                totalSize: 1000,
+                isMultiFile: false,
+                files: [P2PFileEntry(id: 0, relPath: "movie.mp4", size: 1000)]
+            )
+            let oldState = P2PReceiverResumeState(
+                jobID: oldJobID,
+                sessionId: adoptSid,
+                baseURLString: "https://dd.denbych.com",
+                secretString: adoptSecret,
+                resumeTokenHex: adoptTokenHex,
+                manifest: adoptManifest,
+                currentFileIndex: 0,
+                currentFileOffset: UInt64(partialData.count),
+                completedFiles: [],
+                stagingRootPath: oldStaging.path,
+                destinationDirectoryPath: testRoot.path,
+                allowOverwrite: false,
+                expiresAt: Date().addingTimeInterval(600)
+            )
+            try adoptStore.save(oldState)
+
+            let foundBySession = adoptStore.load(sessionId: adoptSid)
+            check(foundBySession?.jobID == oldJobID, "P2PResumeStore.load(sessionId:) находит активное resume-состояние")
+
+            if let foundBySession {
+                let adopted = try adoptStore.adopt(state: foundBySession, toJobID: newJobID)
+                let newStagingFile = adoptStore.stagingDirectory(for: newJobID).appendingPathComponent("movie.mp4")
+                check(adopted.jobID == newJobID, "P2PResumeStore.adopt меняет jobID на новый")
+                check(!FileManager.default.fileExists(atPath: adoptStore.stateFileURL(for: oldJobID).path), "P2PResumeStore.adopt удаляет старый state-файл")
+                check((try? Data(contentsOf: newStagingFile)) == partialData, "P2PResumeStore.adopt переносит staging-данные без потерь")
+                check(adopted.expiresAt > Date().addingTimeInterval(3600), "P2PResumeStore.adopt продлевает expiresAt")
+            } else {
+                check(false, "P2PResumeStore.adopt пропущен: не найдено состояние по sessionId")
+            }
+
+            // DownloadManager.enqueue reuses existing failed P2P job when resumable state exists
+            let reuseDir = testRoot.appendingPathComponent("p2p-reuse-resume", isDirectory: true)
+            let reuseStore = P2PResumeStore(baseDirectory: reuseDir)
+            let reuseEngine = MockResumableP2PEngine(
+                resumeStore: reuseStore,
+                deliveredURL: testRoot.appendingPathComponent("reuse.bin")
+            )
+            reuseEngine.forceFailAll = true
+            let reuseManager = DownloadManager(
+                maxConcurrentDownloads: 1,
+                historyStore: DownloadHistoryStore(fileURL: testRoot.appendingPathComponent("reuse-history.json")),
+                p2pEngine: reuseEngine,
+                serviceProvider: { _ in throw DownloadEngineError.unsupportedEngine }
+            )
+            let reuseSid = P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 16))
+            let reuseSecret = P2PCrypto.base64UrlEncode(P2PCrypto.randomBytes(count: 32))
+            let reuseFullURL = URL(string: "https://dd.denbych.com/s/\(reuseSid)#\(reuseSecret)")!
+            let reuseReq = DownloadRequest(
+                accountID: "p2p-share",
+                remoteName: "DownDone P2P",
+                providerID: .p2pShare,
+                engineID: .p2pShare,
+                resourceType: .file,
+                sourcePath: "https://dd.denbych.com/s/\(reuseSid)",
+                name: "reuse.bin",
+                isDirectory: false,
+                expectedSize: nil,
+                destinationURL: testRoot.appendingPathComponent("reuse.bin"),
+                allowOverwrite: false,
+                transientSourceURL: reuseFullURL
+            )
+            let firstID = reuseManager.enqueue([reuseReq])[0]
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            let secondID = reuseManager.enqueue([reuseReq])[0]
+            check(firstID == secondID, "DownloadManager.enqueue переиспользует failed P2P job с живым resume вместо создания дубликата")
+            reuseManager.saveHistoryNow()
+
+            // Signaling STATE_CHANGED parsing
+            let scJSON = #"{"type":"STATE_CHANGED","state":"interrupted","resumeExpiresAt":"2026-12-24T03:00:00.000Z"}"#
+            if case .stateChanged(let scState, let scExp)? = P2PSignalingClient.parseEvent(from: scJSON) {
+                check(scState == "interrupted" && scExp != nil, "P2PSignalingClient.parseEvent разбирает STATE_CHANGED(interrupted) с resumeExpiresAt")
+            } else {
+                check(false, "P2PSignalingClient.parseEvent не разобрал STATE_CHANGED")
+            }
+
+            // Unlimited / custom duration defaults & local 30-day retention constant
+            check(
+                P2PShareConstants.localResumeRetentionSeconds == 30 * 24 * 60 * 60,
+                "P2PShareConstants.localResumeRetentionSeconds == 30 дней"
+            )
+            check(
+                defaultShareItem.durationHours == nil && !defaultShareItem.isUnlimited,
+                "P2PShareSessionItem: durationHours=nil и isUnlimited=false по умолчанию"
+            )
+        } catch {
+            check(false, "Тест P2PConnectivitySettings/RouterPortMapper/STUN упал: \(error.localizedDescription)")
+        }
+
         print("----------------------------------------------------------------")
         if failures == 0 {
             print("ВСЕ ПРОВЕРКИ ЭТАПА 11C ПРОЙДЕНЫ")

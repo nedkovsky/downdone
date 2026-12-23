@@ -24,7 +24,7 @@ import { createOpenTargetPump } from './utils/openTargetPump';
 import { createTranslator, resolveLanguage } from './i18n/translations';
 import { P2pReceiverSession, P2pSenderSession } from './p2p/session';
 import type { P2pSessionSnapshot } from './p2p/session';
-import { DEFAULT_SETTINGS, DEFAULT_TORRENT_SETTINGS } from './types/ipc';
+import { DEFAULT_P2P_CONNECTIVITY_SETTINGS, DEFAULT_SETTINGS, DEFAULT_TORRENT_SETTINGS } from './types/ipc';
 import type {
   AccountDto,
   AppSettings,
@@ -50,6 +50,10 @@ function normalizeSettings(raw: AppSettings): AppSettings {
       ...DEFAULT_TORRENT_SETTINGS,
       ...(raw.torrentSettings ?? {}),
     },
+    p2pConnectivity: {
+      ...DEFAULT_P2P_CONNECTIVITY_SETTINGS,
+      ...(raw.p2pConnectivity ?? {}),
+    },
     customComponentPaths: raw.customComponentPaths ?? {},
   };
 }
@@ -62,9 +66,9 @@ type Route =
         | 'addStorage'
         | 'activeDownloads'
         | 'completedDownloads'
-        | 'settings'
         | 'share';
     }
+  | { name: 'settings'; focusSection?: 'p2p' }
   | { name: 'storage'; accountId: string; initialPath?: string };
 
 type AppModal =
@@ -134,6 +138,8 @@ export default function App() {
   const [stagedSharePaths, setStagedSharePaths] = useState<string[]>([]);
   const lanWorkspaceUpdate = useRef(Promise.resolve());
   const [p2pSenderSnap, setP2pSenderSnap] = useState<P2pSessionSnapshot | null>(null);
+  const [lastP2pSendPaths, setLastP2pSendPaths] = useState<string[]>([]);
+  const [lastP2pSendDurationHours, setLastP2pSendDurationHours] = useState<number | null>(null);
   const [p2pReceiverSnap, setP2pReceiverSnap] = useState<P2pSessionSnapshot | null>(null);
   const p2pSenderRef = useRef<P2pSenderSession | null>(null);
   const p2pReceiverRef = useRef<P2pReceiverSession | null>(null);
@@ -623,14 +629,57 @@ export default function App() {
     [notify],
   );
 
-  const handleStartP2pSend = useCallback(async (paths: string[]) => {
+  const handleEnableP2pMethods = useCallback(
+    async (mode: 'p2p' | 'torrent') => {
+      const next =
+        mode === 'p2p'
+          ? {
+              enableIceTcp: true,
+              enableExtraStunServers: true,
+              enablePortMapping: true,
+              enableIpv6: true,
+            }
+          : {
+              ...settings.p2pConnectivity,
+              enablePortMapping: true,
+              enableIpv6: true,
+            };
+      await update({
+        ...settings,
+        p2pConnectivity: next,
+      });
+    },
+    [settings, update],
+  );
+
+  const openP2pSettings = useCallback(() => {
+    go({ name: 'settings', focusSection: 'p2p' });
+  }, [go]);
+
+  const handleStartP2pSend = useCallback(async (paths: string[], durationHours: number | null = null) => {
+    setLastP2pSendPaths(paths);
+    setLastP2pSendDurationHours(durationHours);
     if (p2pSenderRef.current) {
       await p2pSenderRef.current.cancel();
     }
-    const session = new P2pSenderSession((snap) => setP2pSenderSnap(snap));
+    const session = new P2pSenderSession(
+      (snap) => setP2pSenderSnap(snap),
+      undefined,
+      { connectivity: settings.p2pConnectivity },
+    );
     p2pSenderRef.current = session;
-    await session.start(paths);
+    await session.start(paths, durationHours);
+  }, [settings.p2pConnectivity]);
+
+  const handleExtendP2pSend = useCallback(() => {
+    p2pSenderRef.current?.extendResumeWindow();
   }, []);
+
+  const handleRestartP2pSend = useCallback(async () => {
+    if (lastP2pSendPaths.length) {
+      await handleStartP2pSend(lastP2pSendPaths, lastP2pSendDurationHours);
+    }
+  }, [lastP2pSendPaths, lastP2pSendDurationHours, handleStartP2pSend]);
 
   const handleCancelP2pSend = useCallback(async () => {
     await p2pSenderRef.current?.cancel();
@@ -645,17 +694,20 @@ export default function App() {
         if (p2pReceiverRef.current) {
           await p2pReceiverRef.current.cancel();
         }
-        const session = new P2pReceiverSession((snap) => {
-          setP2pReceiverSnap(snap);
-          if (snap.status === 'completed' || snap.status === 'failed') {
-            void api.listDownloads().then(setJobs).catch(() => {});
-          }
-        });
+        const session = new P2pReceiverSession(
+          (snap) => {
+            setP2pReceiverSnap(snap);
+            if (snap.status === 'completed' || snap.status === 'failed') {
+              void api.listDownloads().then(setJobs).catch(() => {});
+            }
+          },
+          settings.p2pConnectivity,
+        );
         p2pReceiverRef.current = session;
         await session.start(link, destinationDir);
       })();
     },
-    [],
+    [settings.p2pConnectivity],
   );
 
   const handleCancelP2pReceive = useCallback(async () => {
@@ -813,6 +865,9 @@ export default function App() {
           jobs={jobs}
           mode={route.name === 'activeDownloads' ? 'active' : 'completed'}
           language={settings.language}
+          p2pConnectivity={settings.p2pConnectivity}
+          onEnableP2pMethods={handleEnableP2pMethods}
+          onOpenP2pSettings={openP2pSettings}
           run={run}
           confirmHistory={() => setModal({ kind: 'history' })}
           onSettings={() => go({ name: 'settings' })}
@@ -832,7 +887,13 @@ export default function App() {
           onChangeStagedPaths={setStagedSharePaths}
           p2pSender={p2pSenderSnap}
           p2pReceiver={p2pReceiverSnap}
+          p2pConnectivity={settings.p2pConnectivity}
+          onEnableP2pMethods={handleEnableP2pMethods}
+          onOpenP2pSettings={openP2pSettings}
           onStartP2pSend={handleStartP2pSend}
+          canRestartP2pSend={lastP2pSendPaths.length > 0}
+          onExtendP2pSend={handleExtendP2pSend}
+          onRestartP2pSend={handleRestartP2pSend}
           onCancelP2pSend={handleCancelP2pSend}
           onCancelP2pReceive={handleCancelP2pReceive}
           onError={notify}
@@ -845,6 +906,7 @@ export default function App() {
           lan={lan}
           onLanError={notify}
           settings={settings}
+          focusSection={route.focusSection}
           accounts={accounts}
           components={components}
           componentProgress={componentProgress}

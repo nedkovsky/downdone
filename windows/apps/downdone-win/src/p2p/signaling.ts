@@ -19,8 +19,9 @@ import type { PeerRole, StunIceServer } from './crypto';
 export interface CreatedSignalingSession {
   sessionId: string;
   senderToken: string;
-  idleExpiresAt: string;
-  resumeWindowSeconds: number;
+  idleExpiresAt: string | null;
+  resumeWindowSeconds: number | null;
+  unlimited: boolean;
 }
 
 export interface SignalingEvents {
@@ -33,7 +34,8 @@ export interface SignalingEvents {
     senderOnline?: boolean;
   }) => void;
   onPeerJoined?: (info: { mode: 'initial' | 'resume'; peerId?: string }) => void;
-  onPeerDisconnected?: () => void;
+  onPeerDisconnected?: (payload?: { state?: string; resumeExpiresAt?: string | null }) => void;
+  onStateChanged?: (payload: { state: string; resumeExpiresAt?: string | null }) => void;
   onOffer?: (sdp: string) => void;
   onAnswer?: (sdp: string) => void;
   onIceCandidate?: (init: RTCIceCandidateInit) => void;
@@ -77,10 +79,15 @@ function toWsUrl(origin: string): string {
 export async function createSignalingSession(
   secretBytes: Uint8Array,
   origin: string = DEFAULT_SIGNALING_ORIGIN,
+  durationHours?: number | null,
 ): Promise<CreatedSignalingSession> {
   const base = normalizeOrigin(origin);
   const key = await deriveInitialReceiverKey(secretBytes);
-  const body = JSON.stringify({ initialReceiverKey: bytesToHex(key) });
+  const payload: Record<string, unknown> = { initialReceiverKey: bytesToHex(key) };
+  if (durationHours !== undefined) {
+    payload.durationHours = durationHours;
+  }
+  const body = JSON.stringify(payload);
   zeroize(key);
   const res = await fetch(`${base}/api/v1/sessions`, {
     method: 'POST',
@@ -99,8 +106,9 @@ export async function createSignalingSession(
   return {
     sessionId: data.sessionId,
     senderToken: data.senderToken,
-    idleExpiresAt: typeof data.idleExpiresAt === 'string' ? data.idleExpiresAt : '',
-    resumeWindowSeconds: typeof data.resumeWindowSeconds === 'number' ? data.resumeWindowSeconds : 0,
+    idleExpiresAt: typeof data.idleExpiresAt === 'string' ? data.idleExpiresAt : null,
+    resumeWindowSeconds: typeof data.resumeWindowSeconds === 'number' ? data.resumeWindowSeconds : null,
+    unlimited: data.unlimited === true,
   };
 }
 
@@ -270,7 +278,18 @@ export class SignalingClient {
       }
 
       case 'PEER_DISCONNECTED': {
-        this.events.onPeerDisconnected?.();
+        this.events.onPeerDisconnected?.({
+          state: typeof msg.state === 'string' ? msg.state : undefined,
+          resumeExpiresAt: typeof msg.resumeExpiresAt === 'string' ? msg.resumeExpiresAt : null,
+        });
+        break;
+      }
+
+      case 'STATE_CHANGED': {
+        this.events.onStateChanged?.({
+          state: typeof msg.state === 'string' ? msg.state : '',
+          resumeExpiresAt: typeof msg.resumeExpiresAt === 'string' ? msg.resumeExpiresAt : null,
+        });
         break;
       }
 
@@ -377,6 +396,12 @@ export class SignalingClient {
   sendTransferStarted(): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.sendJson({ type: 'TRANSFER_STARTED' });
+    }
+  }
+
+  sendTransferInterrupted(): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.sendJson({ type: 'TRANSFER_INTERRUPTED' });
     }
   }
 

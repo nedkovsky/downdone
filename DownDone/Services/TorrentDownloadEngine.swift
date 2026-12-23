@@ -292,7 +292,12 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             }
         }
 
-        let allowDiscovery = !metadata.isPrivate && !settings.disablePeerDiscovery
+        let p2pSettings = P2PConnectivitySettings.load()
+        var effectiveSettings = settings
+        if p2pSettings.enableIpv6 {
+            effectiveSettings.enableDHT6 = true
+        }
+        let allowDiscovery = !metadata.isPrivate && !effectiveSettings.disablePeerDiscovery
         let configuration = try TorrentRuntimeConfiguration.create(
             directory: runtimeDirectory,
             endpoint: endpoint,
@@ -300,12 +305,30 @@ final class TorrentDownloadEngine: PausableDownloadEngine, SeedingStoppableEngin
             listenPort: listenPort,
             dhtPort: dhtPort,
             isPrivate: metadata.isPrivate,
-            settings: settings,
+            settings: effectiveSettings,
             dhtFilePath: allowDiscovery ? store.dhtFileURL.path : nil,
-            dht6FilePath: (allowDiscovery && settings.enableDHT6) ? store.dht6FileURL.path : nil,
+            dht6FilePath: (allowDiscovery && effectiveSettings.enableDHT6) ? store.dht6FileURL.path : nil,
             proxyURL: proxy.proxyURL,
             extraTrackers: extraTrackers
         )
+
+        let portLeaseHolder = TorrentPortLeaseHolder()
+        let portMappingTask: Task<Void, Never>? = p2pSettings.enablePortMapping ? Task {
+            var acquired: [RouterPortMappingLease] = []
+            if let tcpLease = await RouterPortMapper.map(port: listenPort, protocolKind: .tcp) {
+                acquired.append(tcpLease)
+            }
+            if allowDiscovery, let udpLease = await RouterPortMapper.map(port: dhtPort, protocolKind: .udp) {
+                acquired.append(udpLease)
+            }
+            await portLeaseHolder.storeOrRelease(acquired)
+        } : nil
+        defer {
+            portMappingTask?.cancel()
+            Task.detached(priority: .utility) {
+                await portLeaseHolder.releaseAll()
+            }
+        }
 
         let selection = torrentInfo.selectedIndices.sorted()
         let arguments = Self.arguments(
@@ -1222,5 +1245,29 @@ struct TorrentRuntimeConfiguration {
             lines.append("max-overall-upload-limit=\(limit)")
         }
         return lines
+    }
+}
+
+private actor TorrentPortLeaseHolder {
+    private var leases: [RouterPortMappingLease] = []
+    private var released = false
+
+    func storeOrRelease(_ incoming: [RouterPortMappingLease]) async {
+        if released {
+            for lease in incoming {
+                await lease.release()
+            }
+            return
+        }
+        leases.append(contentsOf: incoming)
+    }
+
+    func releaseAll() async {
+        released = true
+        let pending = leases
+        leases.removeAll()
+        for lease in pending {
+            await lease.release()
+        }
     }
 }

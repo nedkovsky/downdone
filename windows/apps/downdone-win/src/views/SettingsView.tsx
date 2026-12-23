@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { Archive, ChevronRight, Cloud, Cookie, Download, Eye, Globe, Network, Package, Paintbrush, Shield } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Archive, ChevronRight, Cloud, Cookie, Download, Eye, Globe, Network, Package, Paintbrush, Radio, Shield } from 'lucide-react';
 import { AppUpdatesSection } from '../updates/AppUpdatesSection';
 import type { AppUpdater } from '../updates/useAppUpdater';
 import { AppFooter } from '../components/AppFooter';
@@ -19,6 +19,8 @@ import type {
   ComponentStatusDto,
   ComponentUpdateOfferDto,
   LanSnapshot,
+  P2pConnectivitySettings,
+  P2pConnectivityTestDto,
   PreviewCacheStatsDto,
   TorrentAssociationStatusDto,
   TorrentSettings,
@@ -54,6 +56,7 @@ export function SettingsView({
   lan,
   onLanError,
   settings,
+  focusSection,
   accounts,
   components,
   componentProgress,
@@ -78,6 +81,7 @@ export function SettingsView({
   lan: LanSnapshot | null;
   onLanError: (e: unknown) => void;
   settings: AppSettings;
+  focusSection?: 'p2p';
   accounts: AccountDto[];
   components: ComponentStatusDto[];
   componentProgress: Record<string, ComponentDownloadProgressDto>;
@@ -117,6 +121,15 @@ export function SettingsView({
   const [clearingPreviewCache, setClearingPreviewCache] = useState(false);
   const [archiveCacheStats, setArchiveCacheStats] = useState<ArchiveCacheStatsDto | null>(null);
   const [clearingArchiveCache, setClearingArchiveCache] = useState(false);
+  const [testingP2p, setTestingP2p] = useState(false);
+  const [p2pReport, setP2pReport] = useState<P2pConnectivityTestDto | null>(null);
+  const p2pCardRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (focusSection === 'p2p') {
+      p2pCardRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    }
+  }, [focusSection]);
 
   useEffect(() => {
     setDeviceNameInput(settings.lanDeviceName ?? lan?.deviceName ?? '');
@@ -162,6 +175,34 @@ export function SettingsView({
       ...settings,
       torrentSettings: { ...settings.torrentSettings, ...p },
     });
+  };
+
+  const p2p = settings.p2pConnectivity;
+  const p2pEnabledCount = [
+    p2p.enableIceTcp,
+    p2p.enableExtraStunServers,
+    p2p.enablePortMapping,
+    p2p.enableIpv6,
+  ].filter(Boolean).length;
+  const p2pAllEnabled = p2pEnabledCount === 4;
+
+  const patchP2p = (p: Partial<P2pConnectivitySettings>) => {
+    void update({
+      ...settings,
+      p2pConnectivity: { ...p2p, ...p },
+    });
+  };
+
+  const handleTestP2pConnectivity = async () => {
+    setTestingP2p(true);
+    try {
+      const res = await api.testP2pConnectivity(p2p.enableExtraStunServers, p2p.enablePortMapping);
+      setP2pReport(res);
+    } catch (e) {
+      onLanError(e);
+    } finally {
+      setTestingP2p(false);
+    }
   };
 
   const handleSaveDeviceName = async () => {
@@ -366,6 +407,119 @@ export function SettingsView({
             </div>
           </form>
           {lan?.discoveryError && <p className="warning-text" role="alert">{lan.discoveryError}</p>}
+        </section>
+
+        <section
+          ref={p2pCardRef}
+          id="p2p-connectivity-card"
+          className="settings-card"
+          aria-labelledby="p2p-connectivity-heading"
+        >
+          <div className="settings-field">
+            <div className="settings-field-copy">
+              <h3 id="p2p-connectivity-heading">
+                <Radio size={18} aria-hidden="true" />
+                {t('p2pConnectivityTitle')}
+                {p2pEnabledCount > 0 && <span className="badge">{p2pEnabledCount} / 4</span>}
+              </h3>
+              <small className="muted">{t('p2pConnectivityDesc')}</small>
+            </div>
+            <label className="settings-toggle" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                role="switch"
+                className="settings-switch"
+                checked={p2pAllEnabled}
+                onChange={(e) => {
+                  const v = e.target.checked;
+                  patchP2p({
+                    enableIceTcp: v,
+                    enableExtraStunServers: v,
+                    enablePortMapping: v,
+                    enableIpv6: v,
+                  });
+                }}
+              />
+              <span>{t('p2pEnableAll')}</span>
+            </label>
+          </div>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={p2p.enableIceTcp}
+              onChange={(e) => patchP2p({ enableIceTcp: e.target.checked })}
+            />
+            <span>
+              <span>{t('p2pIceTcpTitle')}</span>
+              <br />
+              <small className="muted">{t('p2pIceTcpDesc')}</small>
+            </span>
+          </label>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={p2p.enableExtraStunServers}
+              onChange={(e) => patchP2p({ enableExtraStunServers: e.target.checked })}
+            />
+            <span>
+              <span>{t('p2pExtraStunTitle')}</span>
+              <br />
+              <small className="muted">{t('p2pExtraStunDesc')}</small>
+            </span>
+          </label>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={p2p.enablePortMapping}
+              onChange={(e) => patchP2p({ enablePortMapping: e.target.checked })}
+            />
+            <span>
+              <span>{t('p2pPortMappingTitle')}</span>
+              <br />
+              <small className="muted">{t('p2pPortMappingDesc')}</small>
+            </span>
+          </label>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={p2p.enableIpv6}
+              onChange={(e) => patchP2p({ enableIpv6: e.target.checked })}
+            />
+            <span>
+              <span>{t('p2pIpv6Title')}</span>
+              <br />
+              <small className="muted">{t('p2pIpv6Desc')}</small>
+            </span>
+          </label>
+          <div className="settings-actions" style={{ marginTop: 10 }}>
+            <button type="button" disabled={testingP2p} onClick={() => void handleTestP2pConnectivity()}>
+              {testingP2p ? t('p2pTesting') : t('p2pTestConnectivity')}
+            </button>
+            <small className="muted">{t('p2pApplyHint')}</small>
+          </div>
+          {p2pReport && (
+            <div style={{ marginTop: 10, display: 'grid', gap: 4 }}>
+              <small className={p2pReport.primaryStunOk ? 'muted' : 'warning-text'}>
+                {p2pReport.primaryStunOk
+                  ? t('p2pPrimaryStunOk', { addr: p2pReport.primaryStunMapped ?? '' })
+                  : t('p2pPrimaryStunFail')}
+              </small>
+              {p2pReport.backupStunChecked && (
+                <small className={p2pReport.backupStunOk ? 'muted' : 'warning-text'}>
+                  {p2pReport.backupStunOk
+                    ? t('p2pBackupStunOk', { addr: p2pReport.backupStunMapped ?? '' })
+                    : t('p2pBackupStunFail')}
+                </small>
+              )}
+              {p2pReport.routerChecked && (
+                <small className={p2pReport.routerKind ? 'muted' : 'warning-text'}>
+                  {p2pReport.routerKind
+                    ? t('p2pRouterOk', { kind: p2pReport.routerKind })
+                    : t('p2pRouterFail')}
+                </small>
+              )}
+            </div>
+          )}
         </section>
 
         <TorrentSettingsSection

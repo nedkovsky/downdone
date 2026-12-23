@@ -158,7 +158,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     /// Здесь не должно быть cookies, Authorization и временных URL.
     var metadata: [String: String]
     /// URL только для текущего выполнения. Не попадает в историю.
-    let transientSourceURL: URL?
+    var transientSourceURL: URL?
 
     var status: DownloadStatus
     var startedAt: Date?
@@ -328,6 +328,13 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
     /// UI can offer a direct reconnect action without affecting downloads.
     var uploadNeedsReconnect: Bool {
         isUpload && metadata["uploadNeedsReconnect"] == "true"
+    }
+
+    var p2pNeedsConnectivityHelp: Bool {
+        engineID == .p2pShare && (
+            metadata["p2pConnectivityFailure"] == "true"
+                || errorMessage == P2PShareConstants.natFailureMessage
+        )
     }
 
     var localUploadSourceURL: URL { destinationURL }
@@ -556,7 +563,7 @@ struct DownloadRequest: Equatable, Sendable {
     var externalDestination: ExternalDownloadDestination?
     let allowOverwrite: Bool
     let metadata: [String: String]
-    let transientSourceURL: URL?
+    var transientSourceURL: URL?
     let torrent: TorrentJobInfo?
     /// Исходные байты .torrent для первого сохранения в приватный каталог.
     /// Не попадают в историю и не передаются в аргументы процессов.

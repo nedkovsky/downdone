@@ -149,6 +149,18 @@ pub struct OAuthPendingResultDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pConnectivityTestDto {
+    pub primary_stun_ok: bool,
+    pub primary_stun_mapped: Option<String>,
+    pub backup_stun_checked: bool,
+    pub backup_stun_ok: bool,
+    pub backup_stun_mapped: Option<String>,
+    pub router_checked: bool,
+    pub router_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",

@@ -52,6 +52,8 @@ pub struct TorrentRuntimeConfig {
     pub listen_port: Option<u16>,
     pub dht_listen_port: Option<u16>,
     pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub enable_port_mapping: bool,
 }
 
 impl Default for TorrentRuntimeConfig {
@@ -69,6 +71,7 @@ impl Default for TorrentRuntimeConfig {
             listen_port: None,
             dht_listen_port: None,
             proxy_url: None,
+            enable_port_mapping: false,
         }
     }
 }
@@ -629,10 +632,42 @@ impl DownloadEngine for TorrentDownloadEngine {
                 .insert(job_id, stop_tx);
         }
 
+        let cfg = self.current_config();
+        let port_leases = if cfg.enable_port_mapping {
+            let mut leases = Vec::new();
+            if let Some(p) = cfg.listen_port.filter(|&p| p >= 1024) {
+                if let Some(lease) =
+                    super::port_mapper::map_port(p, super::port_mapper::PortProtocol::Tcp, 3600)
+                        .await
+                {
+                    leases.push(lease);
+                }
+            }
+            if !cfg.trackers_only {
+                if let Some(p) = cfg.dht_listen_port.filter(|&p| p >= 1024) {
+                    if let Some(lease) = super::port_mapper::map_port(
+                        p,
+                        super::port_mapper::PortProtocol::Udp,
+                        3600,
+                    )
+                    .await
+                    {
+                        leases.push(lease);
+                    }
+                }
+            }
+            leases
+        } else {
+            Vec::new()
+        };
+
         let outcome = self
             .execute_inner(job, control, &mut stop_rx, on_progress)
             .await;
 
+        for lease in port_leases {
+            lease.release().await;
+        }
         self.active_rpc_clients.lock().await.remove(&job_id);
         self.stop_seeding_senders.lock().await.remove(&job_id);
         outcome

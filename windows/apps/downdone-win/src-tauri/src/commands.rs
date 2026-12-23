@@ -41,7 +41,7 @@ use downdone_core::{
         compute_file_sha256, parse_p2p_share_link, prepare_send_manifest,
         read_image_for_thumbnail, read_verified_chunk, verify_sender_tail_hash, P2pManifest,
         P2pReceiveSession, P2pResumeCheckpoint, MAX_THUMBNAIL_SOURCE_BYTES,
-        P2P_RESUME_WINDOW_SECS,
+        P2P_LOCAL_RESUME_RETENTION_SECS,
     },
     preview::{
         service::{ArchivePreviewContext, PreviewOpenOutcome, PreviewOpenRequest},
@@ -2028,6 +2028,35 @@ pub fn enqueue_torrent_download(
 }
 
 #[tauri::command]
+pub async fn test_p2p_connectivity(
+    check_backup_stun: bool,
+    check_router: bool,
+) -> Result<P2pConnectivityTestDto, CommandError> {
+    use downdone_core::torrent::port_mapper::{probe_router, probe_stun};
+    let timeout = Duration::from_millis(2500);
+    let primary_mapped = probe_stun("stun:dd.denbych.com:3478", timeout).await;
+    let backup_mapped = if check_backup_stun {
+        probe_stun("stun:stun.cloudflare.com:3478", timeout).await
+    } else {
+        None
+    };
+    let router_kind = if check_router {
+        probe_router().await.map(|k| k.label().to_string())
+    } else {
+        None
+    };
+    Ok(P2pConnectivityTestDto {
+        primary_stun_ok: primary_mapped.is_some(),
+        primary_stun_mapped: primary_mapped,
+        backup_stun_checked: check_backup_stun,
+        backup_stun_ok: backup_mapped.is_some(),
+        backup_stun_mapped: backup_mapped,
+        router_checked: check_router,
+        router_kind,
+    })
+}
+
+#[tauri::command]
 pub async fn create_torrent_share(
     state: Shared<'_>,
     source_path: String,
@@ -2860,7 +2889,7 @@ pub fn p2p_pause_receive_for_resume(
         current_file_id,
         current_file_offset,
         created_at_unix: now_unix,
-        expires_at_unix: now_unix.saturating_add(P2P_RESUME_WINDOW_SECS),
+        expires_at_unix: now_unix.saturating_add(P2P_LOCAL_RESUME_RETENTION_SECS),
     };
     state
         .p2p_resume_store

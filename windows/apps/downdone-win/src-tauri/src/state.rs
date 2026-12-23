@@ -1,6 +1,6 @@
 use crate::{
     dto::{CommandError, OAuthPendingResultDto, PendingOpenTargetDto},
-    settings::{AppSettings, AppSettingsStore},
+    settings::{AppSettings, AppSettingsStore, P2pConnectivitySettings},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -488,6 +488,7 @@ impl DownloadEngine for DynamicYtdlpDownloadEngine {
 
 pub fn torrent_runtime_config(
     settings: &TorrentSettings,
+    p2p_connectivity: P2pConnectivitySettings,
     proxy_url: Option<String>,
     force_indefinite_seed: bool,
 ) -> TorrentRuntimeConfig {
@@ -508,16 +509,18 @@ pub fn torrent_runtime_config(
         require_encryption: settings.require_encryption,
         anonymous_mode: settings.anonymous_mode,
         trackers_only: settings.trackers_only,
-        enable_ipv6_dht: settings.enable_ipv6_dht,
+        enable_ipv6_dht: settings.enable_ipv6_dht || p2p_connectivity.enable_ipv6,
         listen_port: (settings.listen_port >= 1024).then_some(settings.listen_port),
         dht_listen_port: (settings.dht_listen_port >= 1024).then_some(settings.dht_listen_port),
         proxy_url,
+        enable_port_mapping: p2p_connectivity.enable_port_mapping,
     }
 }
 
 pub struct DynamicTorrentDownloadEngine {
     pub dependencies: Arc<DependencyManager>,
     pub torrent_settings: Arc<RwLock<TorrentSettings>>,
+    pub p2p_connectivity: Arc<RwLock<P2pConnectivitySettings>>,
     pub active_engines: tokio::sync::Mutex<HashMap<Uuid, Arc<TorrentDownloadEngine>>>,
 }
 
@@ -584,7 +587,11 @@ impl DownloadEngine for DynamicTorrentDownloadEngine {
                 .torrent_settings
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            torrent_runtime_config(&settings, Some(_proxy.proxy_url()), force_indefinite_seed)
+            let p2p = *self
+                .p2p_connectivity
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            torrent_runtime_config(&settings, p2p, Some(_proxy.proxy_url()), force_indefinite_seed)
         };
         let engine = Arc::new(TorrentDownloadEngine::new(aria2_path, runtime_config));
         self.active_engines
@@ -744,6 +751,7 @@ pub struct AppState {
     pub settings_store: Arc<AppSettingsStore>,
     pub settings: Arc<RwLock<AppSettings>>,
     pub torrent_settings: Arc<RwLock<TorrentSettings>>,
+    pub p2p_connectivity: Arc<RwLock<P2pConnectivitySettings>>,
     pub user_paths: Arc<SettingsUserPathStore>,
     pub media_cache: Arc<MediaMetadataCache>,
     pub media_cookies: Arc<MediaCookieStore>,
@@ -852,6 +860,7 @@ impl AppState {
             })
             .map_err(|e| CommandError::new("lan", e))?;
         let torrent_settings = Arc::new(RwLock::new(initial_settings.torrent_settings.clone()));
+        let p2p_connectivity = Arc::new(RwLock::new(initial_settings.p2p_connectivity));
         let settings = Arc::new(RwLock::new(initial_settings));
         let user_paths = Arc::new(SettingsUserPathStore {
             settings: settings.clone(),
@@ -956,6 +965,7 @@ impl AppState {
         let torrent_engine = DynamicTorrentDownloadEngine {
             dependencies: dependencies.clone(),
             torrent_settings: torrent_settings.clone(),
+            p2p_connectivity: p2p_connectivity.clone(),
             active_engines: tokio::sync::Mutex::new(HashMap::new()),
         };
 
@@ -1063,6 +1073,7 @@ impl AppState {
             settings_store,
             settings,
             torrent_settings,
+            p2p_connectivity,
             user_paths,
             media_cache,
             media_cookies,
@@ -1233,6 +1244,10 @@ impl AppState {
             .torrent_settings
             .write()
             .unwrap_or_else(|e| e.into_inner()) = value.torrent_settings.clone();
+        *self
+            .p2p_connectivity
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = value.p2p_connectivity;
         let mut dm_config = self.download_manager.config();
         dm_config.max_concurrent_downloads = value.max_concurrent_downloads;
         dm_config.max_concurrent_torrent_downloads = value.torrent_settings.max_concurrent_torrents;

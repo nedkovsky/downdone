@@ -78,6 +78,8 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
     private var _localSDP: String?
     private var _remoteSDP: String?
     private var pendingRemoteCandidates: [(candidate: String, mid: String)] = []
+    private var portMappingTask: Task<Void, Never>?
+    private var portLeases: [RouterPortMappingLease] = []
 
     var isOpen: Bool {
         lock.lock()
@@ -149,7 +151,7 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
         return P2PTransportRoute.classify(localCandidate: localCand, remoteCandidate: remoteCand)
     }
 
-    init(iceServers: [String]) throws {
+    init(iceServers: [String], connectivity: P2PConnectivitySettings = .load()) throws {
         _ = P2PRtcGlobalLogger.initializeOnce
 
         var cont: AsyncStream<P2PTransportEvent>.Continuation!
@@ -157,7 +159,8 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
         self.continuation = cont
 
         // Строгая STUN-only фильтрация перед передачей в libdatachannel
-        let safeStun = P2PIceServerPolicy.filterStunOnly(iceServers)
+        let safeStun = connectivity.effectiveIceServers(from: iceServers)
+        let mappedPort: UInt16? = connectivity.enablePortMapping ? TorrentPortAllocator.allocateUDP() : nil
         let cStrings: [UnsafeMutablePointer<CChar>?] = safeStun.map { strdup($0) }
         defer {
             for ptr in cStrings {
@@ -172,6 +175,12 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
             config.iceServersCount = Int32(buf.count)
             config.iceTransportPolicy = RTC_TRANSPORT_POLICY_ALL
             config.certificateType = RTC_CERTIFICATE_ECDSA
+            config.enableIceTcp = connectivity.enableIceTcp
+            config.enableIceUdpMux = connectivity.enableIceUdpMux
+            if let mappedPort {
+                config.portRangeBegin = mappedPort
+                config.portRangeEnd = mappedPort
+            }
             config.maxMessageSize = Self.configuredMaxMessageSize
             return rtcCreatePeerConnection(&config)
         }
@@ -185,6 +194,38 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
 
         self.pc = pcId
         P2PRtcHandleTable.shared.register(handle: pcId, transport: self)
+
+        if let mappedPort {
+            let mapTCP = connectivity.enableIceTcp
+            self.portMappingTask = Task.detached(priority: .utility) { [weak self] in
+                var acquired: [RouterPortMappingLease] = []
+                if let udpLease = await RouterPortMapper.map(port: mappedPort, protocolKind: .udp) {
+                    acquired.append(udpLease)
+                }
+                if mapTCP, let tcpLease = await RouterPortMapper.map(port: mappedPort, protocolKind: .tcp) {
+                    acquired.append(tcpLease)
+                }
+                guard !acquired.isEmpty else { return }
+                let shouldReleaseImmediately: Bool
+                if let self {
+                    self.lock.lock()
+                    if self._isClosed || self._isDeleted {
+                        shouldReleaseImmediately = true
+                    } else {
+                        self.portLeases.append(contentsOf: acquired)
+                        shouldReleaseImmediately = false
+                    }
+                    self.lock.unlock()
+                } else {
+                    shouldReleaseImmediately = true
+                }
+                if shouldReleaseImmediately {
+                    for lease in acquired {
+                        await lease.release()
+                    }
+                }
+            }
+        }
 
         _ = rtcSetLocalDescriptionCallback(pcId) { pcHandle, sdpPtr, typePtr, _ in
             guard let sdpPtr, let typePtr,
@@ -542,10 +583,23 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
         _isDeleted = true
         let dcId = dc
         let pcId = pc
+        let mappingTask = portMappingTask
+        let leasesToRelease = portLeases
         dc = -1
         pc = -1
+        portMappingTask = nil
+        portLeases.removeAll()
         pendingRemoteCandidates.removeAll()
         lock.unlock()
+
+        mappingTask?.cancel()
+        if !leasesToRelease.isEmpty {
+            Task.detached(priority: .utility) {
+                for lease in leasesToRelease {
+                    await lease.release()
+                }
+            }
+        }
 
         // Сначала убираем хендлы из таблицы, чтобы поздние C-коллбэки не могли вызвать transport
         if dcId >= 0 {

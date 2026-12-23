@@ -7,6 +7,7 @@ pub mod engine;
 mod network;
 pub mod parser;
 pub mod path_policy;
+pub mod port_mapper;
 pub mod sha1;
 
 use thiserror::Error;

@@ -11,8 +11,9 @@ import type { DropRecipientInfo, DropRecipientSlot } from '../utils/dropRecipien
 import { createAsyncActionGuard } from '../utils/asyncActionGuard';
 import { parseNoteLinks, requestOpenNoteLink } from '../utils/noteLinks';
 import { TorrentPrivacyIcons } from '../components/TorrentPrivacyIcons';
+import { P2pConnectivityHintBanner } from '../components/P2pConnectivityHintBanner';
 import { SharedSpacesPanel } from '../components/SharedSpacesPanel';
-import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpPhotoPreview, LanFtpSettings, LanMobileSnapshot, LanNote, LanSnapshot, Language, ShareFileDetails } from '../types/ipc';
+import type { CreatedTorrentShareDto, DownloadJobDto, LanFtpPhotoPreview, LanFtpSettings, LanMobileSnapshot, LanNote, LanSnapshot, Language, P2pConnectivitySettings, ShareFileDetails } from '../types/ipc';
 import type { P2pSessionSnapshot, P2pSessionStatus } from '../p2p/session';
 
 const MOBILE_RECIPIENT_ID = 'mobile';
@@ -71,7 +72,13 @@ export interface ShareViewProps {
   onChangeStagedPaths: (next: string[] | ((prev: string[]) => string[])) => void;
   p2pSender: P2pSessionSnapshot | null;
   p2pReceiver: P2pSessionSnapshot | null;
-  onStartP2pSend: (paths: string[]) => Promise<void>;
+  p2pConnectivity: P2pConnectivitySettings;
+  onEnableP2pMethods: (mode: 'p2p' | 'torrent') => Promise<void>;
+  onOpenP2pSettings: () => void;
+  onStartP2pSend: (paths: string[], durationHours?: number | null) => Promise<void>;
+  canRestartP2pSend: boolean;
+  onExtendP2pSend: () => void;
+  onRestartP2pSend: () => Promise<void>;
   onCancelP2pSend: () => Promise<void>;
   onCancelP2pReceive: () => Promise<void>;
   onError: (e: unknown) => void;
@@ -88,7 +95,13 @@ export function ShareView({
   onChangeStagedPaths,
   p2pSender,
   p2pReceiver,
+  p2pConnectivity,
+  onEnableP2pMethods,
+  onOpenP2pSettings,
   onStartP2pSend,
+  canRestartP2pSend,
+  onExtendP2pSend,
+  onRestartP2pSend,
   onCancelP2pSend,
   onCancelP2pReceive,
   onError,
@@ -98,6 +111,25 @@ export function ShareView({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mobile, setMobile] = useState<LanMobileSnapshot | null>(null);
   const [mobileAction, setMobileAction] = useState<'start' | 'send' | 'stop' | null>(null);
+  const [limitShareDuration, setLimitShareDuration] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('downdone_p2p_limit_duration') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [shareDurationHours, setShareDurationHours] = useState<string>(() => {
+    try {
+      return localStorage.getItem('downdone_p2p_duration_hours') || '24';
+    } catch {
+      return '24';
+    }
+  });
+  const clampDurationHours = (raw: string): number => {
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) return 24;
+    return Math.min(87_600, parsed);
+  };
   const zipActionGuard = useRef(createAsyncActionGuard()).current;
   const mobileRevision = useRef(0);
   const pairingPanel = useRef<HTMLDivElement>(null);
@@ -615,9 +647,57 @@ export function ShareView({
           <h2>{t('shareViaInternet')}</h2>
           <small className="muted">P2P</small>
         </div>
+        <div className="share-duration-row">
+          <label>
+            <input
+              type="checkbox"
+              checked={limitShareDuration}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setLimitShareDuration(checked);
+                try {
+                  localStorage.setItem('downdone_p2p_limit_duration', String(checked));
+                } catch {
+                  // ignore storage errors
+                }
+              }}
+            />
+            <span>{t('p2pLimitDuration')}</span>
+          </label>
+          {limitShareDuration ? (
+            <>
+              <input
+                type="number"
+                min={1}
+                max={87600}
+                step={1}
+                className="share-duration-input"
+                value={shareDurationHours}
+                onChange={(e) => {
+                  const val = e.target.value.replace(/[^0-9]/g, '');
+                  setShareDurationHours(val);
+                  try {
+                    localStorage.setItem('downdone_p2p_duration_hours', val || '24');
+                  } catch {
+                    // ignore storage errors
+                  }
+                }}
+              />
+              <span className="muted">{t('p2pHoursUnit')}</span>
+            </>
+          ) : (
+            <small className="muted">{t('p2pUnlimitedHint')}</small>
+          )}
+        </div>
         <div className="share-internet-actions">
           <button type="button" className="primary" disabled={!stagedPaths.length || senderActive}
-            onClick={() => run(() => onStartP2pSend(stagedPaths))}>
+            onClick={() => {
+              const duration = limitShareDuration ? clampDurationHours(shareDurationHours) : null;
+              if (limitShareDuration) {
+                setShareDurationHours(String(duration));
+              }
+              run(() => onStartP2pSend(stagedPaths, duration));
+            }}>
             <Link size={16} aria-hidden="true" /> {t('startSharing')}
           </button>
           <button type="button" disabled={!stagedPaths.length || creatingTorrent}
@@ -749,10 +829,79 @@ export function ShareView({
 
               {p2pSender.error && <p className="error-text selectable">{p2pSender.error}</p>}
 
+              {p2pSender.isConnectivityError && (
+                <P2pConnectivityHintBanner
+                  mode="p2p"
+                  language={language}
+                  connectivity={p2pConnectivity}
+                  onEnableMethods={onEnableP2pMethods}
+                  onOpenSettings={onOpenP2pSettings}
+                />
+              )}
+
+              {p2pSender.isUnlimited && p2pSender.status === 'waiting' && p2pSender.bytesTransferred > 0 && (
+                <div className="toolbar" style={{ marginBottom: 0 }}>
+                  <small className="muted">{t('p2pInterruptedUnlimited')}</small>
+                  {canRestartP2pSend && (
+                    <button
+                      type="button"
+                      title={t('p2pNewLinkHelp')}
+                      onClick={() => void onRestartP2pSend()}
+                    >
+                      {t('p2pNewLink')}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {p2pSender.canExtendResume && senderActive && (
+                <div className="toolbar" style={{ marginBottom: 0 }}>
+                  {p2pSender.resumeExpiresAt && (
+                    <small className="muted">
+                      {t('p2pResumeExtended', {
+                        time: new Date(p2pSender.resumeExpiresAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        }),
+                      })}
+                    </small>
+                  )}
+                  <button
+                    type="button"
+                    title={t('p2pExtendHelp')}
+                    onClick={onExtendP2pSend}
+                  >
+                    {t('p2pExtendResume')}
+                  </button>
+                  {canRestartP2pSend && (
+                    <button
+                      type="button"
+                      title={t('p2pNewLinkHelp')}
+                      onClick={() => void onRestartP2pSend()}
+                    >
+                      {t('p2pNewLink')}
+                    </button>
+                  )}
+                </div>
+              )}
+
               {senderActive && (
                 <div className="toolbar" style={{ marginBottom: 0 }}>
                   <button className="danger" title={t('stopSharing')} onClick={() => void onCancelP2pSend()}>
                     {t('stopSharing')}
+                  </button>
+                </div>
+              )}
+
+              {['failed', 'cancelled'].includes(p2pSender.status) && canRestartP2pSend && (
+                <div className="toolbar" style={{ marginBottom: 0 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    title={t('p2pNewLinkHelp')}
+                    onClick={() => void onRestartP2pSend()}
+                  >
+                    {t('p2pShareAgain')}
                   </button>
                 </div>
               )}
@@ -783,6 +932,15 @@ export function ShareView({
                 </>
               )}
               {p2pReceiver.error && <p className="error-text selectable">{p2pReceiver.error}</p>}
+              {p2pReceiver.isConnectivityError && (
+                <P2pConnectivityHintBanner
+                  mode="p2p"
+                  language={language}
+                  connectivity={p2pConnectivity}
+                  onEnableMethods={onEnableP2pMethods}
+                  onOpenSettings={onOpenP2pSettings}
+                />
+              )}
               <div className="toolbar" style={{ marginBottom: 0 }}>
                 {receiverActive && (
                   <button className="danger" title={t('cancel')} onClick={() => void onCancelP2pReceive()}>

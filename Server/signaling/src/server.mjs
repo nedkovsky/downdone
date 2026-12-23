@@ -4,7 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RateLimiter, extractClientIp } from './rate-limiter.mjs';
-import { SessionStore } from './session-store.mjs';
+import { SessionStore, MAX_CUSTOM_DURATION_HOURS } from './session-store.mjs';
 import { SpaceStore } from './space-store.mjs';
 import { WebSocketServer, DEFAULT_MAX_MESSAGE_BYTES } from './ws-server.mjs';
 
@@ -791,6 +791,7 @@ export function createSignalingServer(options = {}) {
       }
 
       let initialReceiverKey;
+      let durationHours;
       try {
         const rawBody = await readBoundedBody(req, MAX_HTTP_BODY_BYTES);
         if (rawBody.length > 0) {
@@ -812,6 +813,20 @@ export function createSignalingServer(options = {}) {
             }
             initialReceiverKey = Buffer.from(parsed.initialReceiverKey, 'hex');
           }
+          if (Object.hasOwn(parsed, 'durationHours')) {
+            if (parsed.durationHours === null) {
+              durationHours = null;
+            } else if (
+              Number.isInteger(parsed.durationHours) &&
+              parsed.durationHours >= 1 &&
+              parsed.durationHours <= MAX_CUSTOM_DURATION_HOURS
+            ) {
+              durationHours = parsed.durationHours;
+            } else {
+              sendJson(res, 400, { error: 'INVALID_DURATION_HOURS' });
+              return;
+            }
+          }
         }
       } catch (err) {
         if (err?.code === 'REQUEST_ABORTED') {
@@ -830,7 +845,7 @@ export function createSignalingServer(options = {}) {
         sendJson(res, 400, { error: 'INITIAL_RECEIVER_AUTH_REQUIRED' });
         return;
       }
-      const created = sessionStore.createSession({ clientIp, initialReceiverKey });
+      const created = sessionStore.createSession({ clientIp, initialReceiverKey, durationHours });
       if (!created.ok) {
         initialReceiverKey?.fill(0);
         if (created.code === 'SESSION_QUOTA_EXCEEDED') {
@@ -1140,6 +1155,9 @@ export function createSignalingServer(options = {}) {
             role: 'sender',
             sessionId: res.session.sessionId,
             state: res.session.state,
+            ...(res.session.resumeExpiresAt !== null
+              ? { resumeExpiresAt: new Date(res.session.resumeExpiresAt).toISOString() }
+              : {}),
             iceServers,
           });
           if (res.session.receiverSocket) {
@@ -1274,7 +1292,9 @@ export function createSignalingServer(options = {}) {
         ws.sendJson({
           type: 'STATE_CHANGED',
           state: res.session.state,
-          resumeExpiresAt: new Date(res.session.resumeExpiresAt).toISOString(),
+          resumeExpiresAt: res.session.resumeExpiresAt !== null
+            ? new Date(res.session.resumeExpiresAt).toISOString()
+            : null,
         });
         return;
       }

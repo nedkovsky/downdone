@@ -98,7 +98,8 @@ struct P2PSignalingSessionCreated: Sendable, Equatable {
     let sessionId: String
     let senderToken: String
     let idleExpiresAt: Date?
-    let resumeWindowSeconds: Int
+    let resumeWindowSeconds: Int?
+    let isUnlimited: Bool
 }
 
 enum P2PSignalingEvent: Sendable {
@@ -116,6 +117,7 @@ enum P2PSignalingEvent: Sendable {
     case peerResumed(peerId: String)
     case peerConnected(role: String, peerId: String?)
     case peerDisconnected(role: String, state: String, resumeExpiresAt: Date?)
+    case stateChanged(state: String, resumeExpiresAt: Date?)
     case claimed(state: String)
     case offer(sdp: String)
     case answer(sdp: String)
@@ -136,6 +138,7 @@ final class P2PSignalingClient: @unchecked Sendable {
     private let lock = NSLock()
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
     private var eventContinuation: AsyncStream<P2PSignalingEvent>.Continuation?
     private var isClosed = false
 
@@ -159,7 +162,7 @@ final class P2PSignalingClient: @unchecked Sendable {
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 20
-            config.timeoutIntervalForResource = 60 * 60 * 6
+            config.timeoutIntervalForResource = 60 * 60 * 24 * 365
             config.httpShouldSetCookies = false
             config.httpCookieAcceptPolicy = .never
             config.urlCache = nil
@@ -173,16 +176,22 @@ final class P2PSignalingClient: @unchecked Sendable {
 
     // MARK: - REST API
 
-    func createSession(secretBytes: Data) async throws -> P2PSignalingSessionCreated {
+    func createSession(secretBytes: Data, durationHours: Int? = nil) async throws -> P2PSignalingSessionCreated {
         let url = baseURL.appendingPathComponent("api/v1/sessions")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var key = try P2PCrypto.deriveInitialReceiverKey(secretBytes: secretBytes)
         defer { P2PCrypto.zeroize(&key) }
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             "initialReceiverKey": P2PCrypto.bytesToHex(key)
-        ])
+        ]
+        if let durationHours {
+            body["durationHours"] = max(1, min(P2PShareConstants.maxShareDurationHours, durationHours))
+        } else {
+            body["durationHours"] = NSNull()
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -214,13 +223,17 @@ final class P2PSignalingClient: @unchecked Sendable {
             )
         }
         let idleExpiresAt = (obj["idleExpiresAt"] as? String).flatMap(Self.parseISO8601)
-        let resumeWindowSeconds = obj["resumeWindowSeconds"] as? Int ?? Int(P2PShareConstants.defaultResumeWindowSeconds)
+        let isUnlimited = (obj["unlimited"] as? Bool) == true
+        let resumeWindowSeconds: Int? = isUnlimited
+            ? nil
+            : (obj["resumeWindowSeconds"] as? Int ?? Int(P2PShareConstants.defaultResumeWindowSeconds))
 
         return P2PSignalingSessionCreated(
             sessionId: sessionId,
             senderToken: senderToken,
             idleExpiresAt: idleExpiresAt,
-            resumeWindowSeconds: resumeWindowSeconds
+            resumeWindowSeconds: resumeWindowSeconds,
+            isUnlimited: isUnlimited
         )
     }
 
@@ -291,8 +304,13 @@ final class P2PSignalingClient: @unchecked Sendable {
             guard let self else { return }
             await self.readLoop(task: task, continuation: continuation)
         }
+        let pinger: Task<Void, Never> = Task { [weak self] in
+            guard let self else { return }
+            await self.pingLoop(task: task)
+        }
         lock.lock()
         self.receiveTask = reader
+        self.pingTask = pinger
         lock.unlock()
 
         return stream
@@ -400,15 +418,38 @@ final class P2PSignalingClient: @unchecked Sendable {
         isClosed = true
         let task = wsTask
         let reader = receiveTask
+        let pinger = pingTask
         let cont = eventContinuation
         wsTask = nil
         receiveTask = nil
+        pingTask = nil
         eventContinuation = nil
         lock.unlock()
 
+        pinger?.cancel()
         reader?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
         cont?.finish()
+    }
+
+    private func pingLoop(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            if Task.isCancelled { break }
+            let stillActive: Bool = lock.withLock {
+                !self.isClosed && self.wsTask === task
+            }
+            guard stillActive else { break }
+            let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                task.sendPing { error in
+                    cont.resume(returning: error == nil)
+                }
+            }
+            if !ok {
+                task.cancel(with: .goingAway, reason: nil)
+                break
+            }
+        }
     }
 
     private func readLoop(
@@ -440,7 +481,7 @@ final class P2PSignalingClient: @unchecked Sendable {
         continuation.finish()
     }
 
-    private static func parseEvent(from text: String) -> P2PSignalingEvent? {
+    static func parseEvent(from text: String) -> P2PSignalingEvent? {
         guard let data = text.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else {
@@ -489,6 +530,11 @@ final class P2PSignalingClient: @unchecked Sendable {
             let state = obj["state"] as? String ?? ""
             let resumeExp = (obj["resumeExpiresAt"] as? String).flatMap(parseISO8601)
             return .peerDisconnected(role: role, state: state, resumeExpiresAt: resumeExp)
+
+        case "STATE_CHANGED":
+            let state = obj["state"] as? String ?? ""
+            let resumeExp = (obj["resumeExpiresAt"] as? String).flatMap(parseISO8601)
+            return .stateChanged(state: state, resumeExpiresAt: resumeExp)
 
         case "CLAIMED":
             let state = obj["state"] as? String ?? "claimed"

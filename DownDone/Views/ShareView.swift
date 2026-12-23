@@ -28,6 +28,9 @@ struct ShareView: View {
     @State private var editingFTPPassword = false
     @State private var ftpPasswordDraft = ""
     @State private var ftpSettingsError: String?
+    @AppStorage("p2pShareLimitDuration") private var limitShareDuration = false
+    @AppStorage("p2pShareDurationHours") private var shareDurationHours = 24
+    @State private var shareDurationHoursText = ""
 
     private var palette: BentoPalette { BentoPalette(colorScheme: colorScheme) }
 
@@ -527,6 +530,36 @@ struct ShareView: View {
                 Spacer()
                 Text(L10n.t("Direct P2P")).font(.caption).foregroundStyle(.secondary)
             }
+            HStack(spacing: 8) {
+                Toggle(L10n.t("Limit sharing duration"), isOn: $limitShareDuration)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                if limitShareDuration {
+                    TextField("24", text: $shareDurationHoursText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 60)
+                        .monospacedDigit()
+                        .onChange(of: shareDurationHoursText) { _, newValue in
+                            let filtered = newValue.filter(\.isNumber)
+                            if filtered != newValue {
+                                shareDurationHoursText = filtered
+                                return
+                            }
+                            if let parsed = Int(filtered), parsed >= 1 {
+                                shareDurationHours = min(P2PShareConstants.maxShareDurationHours, parsed)
+                            }
+                        }
+                    Text(L10n.t("hr"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            if !limitShareDuration {
+                Text(L10n.t("Unlimited — stays active until you stop or delete the share."))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { createLinkButton; saveTorrentButton }
                 VStack(spacing: 8) { createLinkButton; saveTorrentButton }
@@ -536,6 +569,11 @@ struct ShareView: View {
         .padding(16)
         .background(cardBackground)
         .overlay(cardBorder)
+        .onAppear {
+            if shareDurationHoursText.isEmpty {
+                shareDurationHoursText = String(max(1, min(P2PShareConstants.maxShareDurationHours, shareDurationHours)))
+            }
+        }
     }
 
     private var createLinkButton: some View {
@@ -808,6 +846,9 @@ struct ShareView: View {
                         },
                         onRemove: {
                             _ = torrentShareManager.removeSession(sessionID: session.id)
+                        },
+                        onOpenP2PSettings: {
+                            appModel.openP2PConnectivitySettings()
                         }
                     )
                 }
@@ -830,6 +871,22 @@ struct ShareView: View {
                         },
                         onRemove: {
                             _ = shareManager.removeSession(sessionID: session.id)
+                        },
+                        onExtend: {
+                            Task { _ = await shareManager.extendResumeWindow(sessionID: session.id) }
+                        },
+                        onRestartShare: {
+                            Task {
+                                do {
+                                    let newSession = try await shareManager.restartShare(sessionID: session.id)
+                                    copyLink(for: newSession)
+                                } catch {
+                                    localError = error.localizedDescription
+                                }
+                            }
+                        },
+                        onOpenP2PSettings: {
+                            appModel.openP2PConnectivitySettings()
                         }
                     )
                 }
@@ -927,9 +984,19 @@ struct ShareView: View {
         let urls = submitted.map(\.url)
         guard !urls.isEmpty else { return }
         localError = nil
+        let durationHours: Int?
+        if limitShareDuration {
+            let parsed = Int(shareDurationHoursText) ?? shareDurationHours
+            let clamped = max(1, min(P2PShareConstants.maxShareDurationHours, parsed))
+            shareDurationHours = clamped
+            shareDurationHoursText = String(clamped)
+            durationHours = clamped
+        } else {
+            durationHours = nil
+        }
         Task {
             do {
-                let item = try await shareManager.createShare(from: urls)
+                let item = try await shareManager.createShare(from: urls, durationHours: durationHours)
                 let submittedIDs = Set(submitted.map(\.id))
                 selectedItems.removeAll { submittedIDs.contains($0.id) }
                 copyLink(for: item)
@@ -1367,6 +1434,7 @@ private struct TorrentShareSessionCard: View {
     let onCopyMagnet: () -> Void
     let onStop: () -> Void
     let onRemove: () -> Void
+    let onOpenP2PSettings: () -> Void
 
     @State private var isCardHovering = false
 
@@ -1529,6 +1597,10 @@ private struct TorrentShareSessionCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
+
+            if isWarningPhase {
+                P2PConnectivitySuggestionBanner(mode: .torrent, onOpenSettings: onOpenP2PSettings)
+            }
         }
         .padding(14)
         .background(
@@ -1636,6 +1708,9 @@ private struct ShareSessionCard: View {
     let onSaveTorrent: () -> Void
     let onRevoke: () -> Void
     let onRemove: () -> Void
+    let onExtend: () -> Void
+    let onRestartShare: () -> Void
+    let onOpenP2PSettings: () -> Void
 
     @State private var isCardHovering = false
 
@@ -1643,6 +1718,10 @@ private struct ShareSessionCard: View {
         Group {
             if session.state == .transferring {
                 TimelineView(.periodic(from: .now, by: 2)) { context in
+                    cardBody(now: context.date)
+                }
+            } else if case .interrupted = session.state {
+                TimelineView(.periodic(from: .now, by: 15)) { context in
                     cardBody(now: context.date)
                 }
             } else {
@@ -1726,6 +1805,15 @@ private struct ShareSessionCard: View {
                             onRevoke()
                         }
                     } else {
+                        if !session.sourceURLs.isEmpty, session.state != .completed {
+                            ShareActionIconButton(
+                                systemImage: "arrow.clockwise",
+                                help: L10n.t("Create a new one-time link for these files"),
+                                accessibilityLabel: L10n.t("Share again")
+                            ) {
+                                onRestartShare()
+                            }
+                        }
                         ShareActionIconButton(
                             systemImage: "xmark",
                             help: L10n.t("Remove from list"),
@@ -1777,16 +1865,81 @@ private struct ShareSessionCard: View {
             }
 
             if case .interrupted(let resumeExp) = session.state {
-                let expText = resumeExp.map {
-                    L10n.f("until %@", $0.formatted(date: .omitted, time: .shortened))
-                } ?? L10n.t("for up to 6 hours")
-                Label(
-                    L10n.f("Connection interrupted. The recipient can resume the download using the same link %@ while DownDone remains open.", expText),
-                    systemImage: "arrow.clockwise.circle"
-                )
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                let isUnlimitedOpen = session.isUnlimited && resumeExp == nil
+                let isResumeWindowExpired = !isUnlimitedOpen && (resumeExp.map { $0 <= now } ?? false)
+                if isUnlimitedOpen {
+                    Label(
+                        L10n.t("Connection interrupted. The recipient can resume the download using the same link at any time while DownDone remains open."),
+                        systemImage: "arrow.clockwise.circle"
+                    )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !session.sourceURLs.isEmpty {
+                        HStack(spacing: 8) {
+                            Button {
+                                onRestartShare()
+                            } label: {
+                                Label(L10n.t("New link"), systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .hoverTooltip(L10n.t("Create a new one-time link for these files"))
+                        }
+                    }
+                } else if isResumeWindowExpired {
+                    Label(
+                        L10n.t("Resume window expired. Create a new link to share these files again."),
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !session.sourceURLs.isEmpty {
+                        HStack(spacing: 8) {
+                            Button {
+                                onRestartShare()
+                            } label: {
+                                Label(L10n.t("New link"), systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .hoverTooltip(L10n.t("Create a new one-time link for these files"))
+                        }
+                    }
+                } else {
+                    let expText = resumeExp.map {
+                        L10n.f("until %@", $0.formatted(date: .omitted, time: .shortened))
+                    } ?? L10n.t("for up to 6 hours")
+                    Label(
+                        L10n.f("Connection interrupted. The recipient can resume the download using the same link %@ while DownDone remains open.", expText),
+                        systemImage: "arrow.clockwise.circle"
+                    )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button {
+                            onExtend()
+                        } label: {
+                            Label(L10n.t("Extend (+6 h)"), systemImage: "clock.arrow.circlepath")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .hoverTooltip(L10n.t("Extend the resume window by 6 hours (keeps the same link)"))
+
+                        if !session.sourceURLs.isEmpty {
+                            Button {
+                                onRestartShare()
+                            } label: {
+                                Label(L10n.t("New link"), systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .hoverTooltip(L10n.t("Create a new one-time link for these files"))
+                        }
+                    }
+                }
             }
 
             if let errorMessage = session.errorMessage, !errorMessage.isEmpty {
@@ -1795,6 +1948,10 @@ private struct ShareSessionCard: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+            }
+
+            if session.isConnectivityError || (isStalled && session.errorMessage == nil) {
+                P2PConnectivitySuggestionBanner(mode: .p2p, onOpenSettings: onOpenP2PSettings)
             }
         }
         .padding(14)

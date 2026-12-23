@@ -75,6 +75,15 @@ pub enum CloseBehavior {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct P2pConnectivitySettings {
+    pub enable_ice_tcp: bool,
+    pub enable_extra_stun_servers: bool,
+    pub enable_port_mapping: bool,
+    pub enable_ipv6: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -93,6 +102,8 @@ pub struct AppSettings {
     pub lan_device_name: Option<String>,
     #[serde(default)]
     pub torrent_settings: TorrentSettings,
+    #[serde(default)]
+    pub p2p_connectivity: P2pConnectivitySettings,
     #[serde(default)]
     pub torrent_notice_accepted: bool,
     #[serde(default)]
@@ -115,6 +126,7 @@ impl Default for AppSettings {
             lan_device_id: None,
             lan_device_name: None,
             torrent_settings: TorrentSettings::default(),
+            p2p_connectivity: P2pConnectivitySettings::default(),
             torrent_notice_accepted: false,
             torrent_association_prompt_dismissed: false,
             custom_component_paths: BTreeMap::new(),

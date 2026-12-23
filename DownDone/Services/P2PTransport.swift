@@ -157,7 +157,11 @@ enum P2PDefaultTransport {
 
     static func makeTransport(iceServers: [String]) throws -> any P2PDataChannelTransport {
         #if DOWNDONE_WEBRTC_LINKED
-        return try P2PLibDataChannelTransport(iceServers: iceServers)
+        let connectivity = P2PConnectivitySettings.load()
+        return try P2PLibDataChannelTransport(
+            iceServers: connectivity.effectiveIceServers(from: iceServers),
+            connectivity: connectivity
+        )
         #else
         throw P2PShareError.transportUnavailable
         #endif

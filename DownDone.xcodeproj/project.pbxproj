@@ -105,6 +105,7 @@
 		BC0000000000000000000090 /* MediaMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000090 /* MediaMetadata.swift */; };
 		BC00000000000000000000AD /* TorrentControlFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000AD /* TorrentControlFile.swift */; };
 		BC00000000000000000000AC /* TorrentSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000AC /* TorrentSettingsSection.swift */; };
+		BC00000000000000000E7013 /* P2PConnectivitySettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7013 /* P2PConnectivitySettingsSection.swift */; };
 		BC00000000000000000000AB /* TorrentSelectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000AB /* TorrentSelectionView.swift */; };
 		BC00000000000000000000A1 /* TorrentMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A1 /* TorrentMetadata.swift */; };
 		BC00000000000000000000A2 /* TorrentBencode.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000A2 /* TorrentBencode.swift */; };
@@ -150,6 +151,8 @@
 		BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B2 /* P2PFileManifest.swift */; };
 		BC00000000000000000000B3 /* P2PTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B3 /* P2PTransport.swift */; };
 		BC00000000000000000000B4 /* P2PLibDataChannelTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B4 /* P2PLibDataChannelTransport.swift */; };
+		BC00000000000000000E7011 /* P2PConnectivitySettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7011 /* P2PConnectivitySettings.swift */; };
+		BC00000000000000000E7012 /* RouterPortMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7012 /* RouterPortMapper.swift */; };
 		BC00000000000000000000B5 /* P2PSignalingClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B5 /* P2PSignalingClient.swift */; };
 		BC00000000000000000000B6 /* P2PTransferCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B6 /* P2PTransferCore.swift */; };
 		BC00000000000000000000B7 /* P2PShareSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000B7 /* P2PShareSessionManager.swift */; };
@@ -309,6 +312,7 @@
 		FB0000000000000000000090 /* MediaMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaMetadata.swift; sourceTree = "<group>"; };
 		FB00000000000000000000AD /* TorrentControlFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentControlFile.swift; sourceTree = "<group>"; };
 		FB00000000000000000000AC /* TorrentSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentSettingsSection.swift; sourceTree = "<group>"; };
+		FB00000000000000000E7013 /* P2PConnectivitySettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PConnectivitySettingsSection.swift; sourceTree = "<group>"; };
 		FB00000000000000000000AB /* TorrentSelectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentSelectionView.swift; sourceTree = "<group>"; };
 		FB00000000000000000000A1 /* TorrentMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentMetadata.swift; sourceTree = "<group>"; };
 		FB00000000000000000000A2 /* TorrentBencode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TorrentBencode.swift; sourceTree = "<group>"; };
@@ -354,6 +358,8 @@
 		FB00000000000000000000B2 /* P2PFileManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PFileManifest.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B3 /* P2PTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PTransport.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B4 /* P2PLibDataChannelTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PLibDataChannelTransport.swift; sourceTree = "<group>"; };
+		FB00000000000000000E7011 /* P2PConnectivitySettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PConnectivitySettings.swift; sourceTree = "<group>"; };
+		FB00000000000000000E7012 /* RouterPortMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouterPortMapper.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B5 /* P2PSignalingClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PSignalingClient.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B6 /* P2PTransferCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PTransferCore.swift; sourceTree = "<group>"; };
 		FB00000000000000000000B7 /* P2PShareSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PShareSessionManager.swift; sourceTree = "<group>"; };
@@ -634,6 +640,8 @@
 				FB00000000000000000000B2 /* P2PFileManifest.swift */,
 				FB00000000000000000000B3 /* P2PTransport.swift */,
 				FB00000000000000000000B4 /* P2PLibDataChannelTransport.swift */,
+				FB00000000000000000E7011 /* P2PConnectivitySettings.swift */,
+				FB00000000000000000E7012 /* RouterPortMapper.swift */,
 				FB00000000000000000000B5 /* P2PSignalingClient.swift */,
 				FB00000000000000000000B6 /* P2PTransferCore.swift */,
 				FB00000000000000000000B7 /* P2PShareSessionManager.swift */,
@@ -712,6 +720,7 @@
 				FB00000000000000000009A4 /* MediaExportOptionsView.swift */,
 				FB00000000000000000000AB /* TorrentSelectionView.swift */,
 				FB00000000000000000000AC /* TorrentSettingsSection.swift */,
+				FB00000000000000000E7013 /* P2PConnectivitySettingsSection.swift */,
 				FB00000000000000000000BA /* ShareView.swift */,
 				FB00000000000000000E7009 /* SharedSpacesView.swift */,
 				FB00000000000000000000C4 /* BentoTheme.swift */,
@@ -1019,6 +1028,7 @@
 				BC00000000000000000D0012 /* AppTrayController.swift in Sources */,
 				BC00000000000000000000AB /* TorrentSelectionView.swift in Sources */,
 				BC00000000000000000000AC /* TorrentSettingsSection.swift in Sources */,
+				BC00000000000000000E7013 /* P2PConnectivitySettingsSection.swift in Sources */,
 				BC0000000000000000000066 /* LinkDownloadSheet.swift in Sources */,
 				BC00000000000000000651 /* ReplaceLinkSheet.swift in Sources */,
 				BC00000000000000000009A4 /* MediaExportOptionsView.swift in Sources */,
@@ -1045,6 +1055,8 @@
 				BC00000000000000000000B2 /* P2PFileManifest.swift in Sources */,
 				BC00000000000000000000B3 /* P2PTransport.swift in Sources */,
 				BC00000000000000000000B4 /* P2PLibDataChannelTransport.swift in Sources */,
+				BC00000000000000000E7011 /* P2PConnectivitySettings.swift in Sources */,
+				BC00000000000000000E7012 /* RouterPortMapper.swift in Sources */,
 				BC00000000000000000000B5 /* P2PSignalingClient.swift in Sources */,
 				BC00000000000000000000B6 /* P2PTransferCore.swift in Sources */,
 				BC00000000000000000000B7 /* P2PShareSessionManager.swift in Sources */,

@@ -5,7 +5,8 @@
  */
 
 import { api } from '../api/tauri';
-import type { P2pManifest, P2pResumeCheckpoint } from '../types/ipc';
+import type { P2pConnectivitySettings, P2pManifest, P2pResumeCheckpoint } from '../types/ipc';
+import { DEFAULT_P2P_CONNECTIVITY_SETTINGS } from '../types/ipc';
 import {
   DATA_CHANNEL_LABEL,
   DEFAULT_SIGNALING_ORIGIN,
@@ -28,6 +29,7 @@ import {
   SessionCipher,
   base64UrlDecode,
   base64UrlEncode,
+  buildEffectiveIceServers,
   bytesToHex,
   computeAuthMessage,
   computeTranscriptHash,
@@ -43,6 +45,7 @@ import {
   extractDtlsFingerprint,
   generateEphemeralKeyPair,
   hexToBytes,
+  isTcpIceCandidate,
   randomBytes,
   validateManifest,
   validateStunOnlyIceServers,
@@ -61,7 +64,7 @@ const CONNECT_TIMEOUT_MS = 30_000;
 const PROGRESS_INTERVAL_MS = 150;
 const CHECKPOINT_SAVE_INTERVAL_MS = 2_000;
 const CHECKPOINT_SAVE_BYTE_THRESHOLD = 512 * 1024;
-const P2P_RESUME_WINDOW_SECS = 6 * 3600;
+const P2P_LOCAL_RESUME_RETENTION_SECS = 30 * 24 * 3600;
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 const THUMBNAIL_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'ico', 'avif']);
 
@@ -174,6 +177,10 @@ export interface P2pSessionSnapshot {
   speedBytesPerSec: number | null;
   currentFile: string;
   error: string | null;
+  isConnectivityError?: boolean;
+  resumeExpiresAt?: string | null;
+  canExtendResume?: boolean;
+  isUnlimited?: boolean;
   publishedPath: string | null;
   jobId: string | null;
   isResuming?: boolean;
@@ -224,6 +231,10 @@ export class P2pSenderSession {
     speedBytesPerSec: null,
     currentFile: '',
     error: null,
+    isConnectivityError: false,
+    resumeExpiresAt: null,
+    canExtendResume: false,
+    isUnlimited: false,
     publishedPath: null,
     jobId: null,
   };
@@ -245,6 +256,8 @@ export class P2pSenderSession {
   private dc: RTCDataChannel | null = null;
   private iceServers: StunIceServer[] = [];
   private pendingIce: RTCIceCandidateInit[] = [];
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private isUnlimited = false;
 
   private phase: 'idle' | 'wait_hello' | 'wait_auth' | 'ready' | 'streaming' | 'done' = 'idle';
   private localFp: string | null = null;
@@ -271,15 +284,17 @@ export class P2pSenderSession {
   private lastProgressEmitMs = 0;
 
   private readonly p2pApi: typeof api;
+  private readonly connectivity: P2pConnectivitySettings;
 
   constructor(
     onUpdate: SnapshotListener,
     origin: string = DEFAULT_SIGNALING_ORIGIN,
-    deps?: { api?: typeof api },
+    deps?: { api?: typeof api; connectivity?: P2pConnectivitySettings },
   ) {
     this.onUpdate = onUpdate;
     this.origin = origin;
     this.p2pApi = deps?.api ?? api;
+    this.connectivity = deps?.connectivity ?? DEFAULT_P2P_CONNECTIVITY_SETTINGS;
   }
 
   getSnapshot(): P2pSessionSnapshot {
@@ -291,11 +306,17 @@ export class P2pSenderSession {
     this.onUpdate(this.getSnapshot());
   }
 
-  async start(paths: string[]): Promise<void> {
+  async start(paths: string[], durationHours: number | null = null): Promise<void> {
     if (!paths.length) {
       throw new Error('Select at least one file or folder to share');
     }
-    this.emit({ status: 'preparing', error: null, bytesTransferred: 0, speedBytesPerSec: null });
+    this.emit({
+      status: 'preparing',
+      error: null,
+      bytesTransferred: 0,
+      speedBytesPerSec: null,
+      isUnlimited: false,
+    });
 
     try {
       const prepared = await this.p2pApi.p2pPrepareSend(paths);
@@ -306,10 +327,11 @@ export class P2pSenderSession {
       this.resumeTokenBytes = randomBytes(32);
       const secretStr = base64UrlEncode(this.secretBytes);
 
-      const created = await createSignalingSession(this.secretBytes, this.origin);
+      const created = await createSignalingSession(this.secretBytes, this.origin, durationHours);
       this.sessionId = created.sessionId;
       this.sessionIdBytes = base64UrlDecode(created.sessionId);
       this.senderToken = created.senderToken;
+      this.isUnlimited = created.unlimited;
 
       const shareUrl = `${this.origin}/s/${created.sessionId}#${secretStr}`;
       this.emit({
@@ -319,6 +341,7 @@ export class P2pSenderSession {
         shareName: prepared.manifest.rootName,
         fileCount: prepared.manifest.files.length,
         totalBytes: prepared.manifest.totalBytes,
+        isUnlimited: created.unlimited,
       });
 
       this.signaling = new SignalingClient(
@@ -330,7 +353,10 @@ export class P2pSenderSession {
         },
         {
           onAuthOk: ({ iceServers }) => {
-            this.iceServers = validateStunOnlyIceServers(iceServers);
+            this.iceServers = buildEffectiveIceServers(
+              iceServers,
+              this.connectivity.enableExtraStunServers,
+            );
           },
           onPeerJoined: ({ mode, peerId }) => {
             if (isTerminal(this.snapshot.status)) return;
@@ -344,10 +370,44 @@ export class P2pSenderSession {
           onIceCandidate: (init) => {
             void this.handleRemoteIce(init);
           },
-          onPeerDisconnected: () => {
+          onPeerDisconnected: (payload) => {
             if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
               this.resetPeerConnectionOnly();
-              this.emit({ status: 'waiting', speedBytesPerSec: null, error: null });
+              const isInterrupted = this.claimed || payload?.state === 'interrupted';
+              const resumeExp = payload?.resumeExpiresAt ?? null;
+              this.emit({
+                status: 'waiting',
+                speedBytesPerSec: null,
+                error: null,
+                ...(isInterrupted
+                  ? this.isUnlimited && !resumeExp
+                    ? {
+                        canExtendResume: false,
+                        resumeExpiresAt: null,
+                        isUnlimited: true,
+                      }
+                    : {
+                        canExtendResume: true,
+                        resumeExpiresAt: resumeExp,
+                      }
+                  : {}),
+              });
+            }
+          },
+          onStateChanged: ({ state, resumeExpiresAt }) => {
+            if (!isTerminal(this.snapshot.status) && state === 'interrupted') {
+              if (this.isUnlimited && !resumeExpiresAt) {
+                this.emit({
+                  canExtendResume: false,
+                  resumeExpiresAt: null,
+                  isUnlimited: true,
+                });
+              } else {
+                this.emit({
+                  canExtendResume: true,
+                  resumeExpiresAt: resumeExpiresAt ?? null,
+                });
+              }
             }
           },
           onBye: (reason) => {
@@ -356,7 +416,12 @@ export class P2pSenderSession {
                 void this.fail('Receiver cancelled the transfer');
               } else if (this.claimed && this.signaling) {
                 this.resetPeerConnectionOnly();
-                this.emit({ status: 'waiting', speedBytesPerSec: null, error: null });
+                this.emit({
+                  status: 'waiting',
+                  speedBytesPerSec: null,
+                  error: null,
+                  canExtendResume: true,
+                });
               } else {
                 void this.fail('Peer disconnected');
               }
@@ -388,7 +453,7 @@ export class P2pSenderSession {
 
   private async beginPeerConnection(): Promise<void> {
     this.resetPeerConnectionOnly();
-    this.emit({ status: 'connecting', error: null });
+    this.emit({ status: 'connecting', error: null, isConnectivityError: false });
 
     try {
       const validatedIce = validateStunOnlyIceServers(this.iceServers);
@@ -397,6 +462,9 @@ export class P2pSenderSession {
 
       pc.onicecandidate = (ev) => {
         if (ev.candidate && this.signaling) {
+          if (!this.connectivity.enableIceTcp && isTcpIceCandidate(ev.candidate.candidate)) {
+            return;
+          }
           this.signaling.sendIceCandidate(ev.candidate);
         }
       };
@@ -406,12 +474,40 @@ export class P2pSenderSession {
         if (pc.iceConnectionState === 'failed') {
           if (this.claimed && this.signaling) {
             this.resetPeerConnectionOnly();
-            this.emit({ status: 'waiting', speedBytesPerSec: null, error: null });
+            this.emit({
+              status: 'waiting',
+              speedBytesPerSec: null,
+              error: 'Direct P2P connection failed (strict NAT or firewall). Files are never relayed.',
+              isConnectivityError: true,
+            });
           } else {
-            void this.fail('Direct P2P connection failed (strict NAT or firewall). Files are never relayed.');
+            void this.fail(
+              'Direct P2P connection failed (strict NAT or firewall). Files are never relayed.',
+              true,
+            );
           }
         }
       };
+
+      this.connectTimer = setTimeout(() => {
+        this.connectTimer = null;
+        if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
+          if (this.claimed && this.signaling) {
+            this.resetPeerConnectionOnly();
+            this.emit({
+              status: 'waiting',
+              speedBytesPerSec: null,
+              error: 'Direct P2P connection failed (strict NAT or firewall). Files are never relayed.',
+              isConnectivityError: true,
+            });
+          } else {
+            void this.fail(
+              'Direct P2P connection failed (strict NAT or firewall). Files are never relayed.',
+              true,
+            );
+          }
+        }
+      }, CONNECT_TIMEOUT_MS);
 
       const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
       this.dc = dc;
@@ -480,6 +576,9 @@ export class P2pSenderSession {
   }
 
   private async handleRemoteIce(init: RTCIceCandidateInit): Promise<void> {
+    if (!this.connectivity.enableIceTcp && isTcpIceCandidate(init.candidate)) {
+      return;
+    }
     if (!this.pc || !this.pc.remoteDescription) {
       this.pendingIce.push(init);
       return;
@@ -492,8 +591,12 @@ export class P2pSenderSession {
   }
 
   private async onDataChannelOpen(): Promise<void> {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
     if (!this.dc || this.dc.readyState !== 'open') return;
-    this.emit({ status: 'handshaking' });
+    this.emit({ status: 'handshaking', isConnectivityError: false });
     this.phase = 'wait_hello';
 
     try {
@@ -617,7 +720,12 @@ export class P2pSenderSession {
       await this.sendEncrypted(encodeJsonInner(INNER_MANIFEST, wireManifest));
       this.phase = 'ready';
       this.transferStartMs = performance.now();
-      this.emit({ status: 'transferring', isResuming: this.currentMode === MODE_RESUME });
+      this.emit({
+        status: 'transferring',
+        isResuming: this.currentMode === MODE_RESUME,
+        canExtendResume: false,
+        resumeExpiresAt: null,
+      });
       return;
     }
 
@@ -1088,6 +1196,10 @@ export class P2pSenderSession {
       }
       this.pc = null;
     }
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
     this.pendingIce = [];
     this.localFp = null;
     this.remoteFp = null;
@@ -1115,10 +1227,29 @@ export class P2pSenderSession {
     await this.fail(message);
   }
 
-  private async fail(message: string): Promise<void> {
+  private async fail(message: string, isConnectivityError = false): Promise<void> {
     if (isTerminal(this.snapshot.status)) return;
-    this.emit({ status: 'failed', error: message, speedBytesPerSec: null });
+    this.emit({
+      status: 'failed',
+      error: message,
+      isConnectivityError,
+      canExtendResume: false,
+      resumeExpiresAt: null,
+      speedBytesPerSec: null,
+    });
     await this.cleanup(true);
+  }
+
+  extendResumeWindow(): boolean {
+    if (!this.claimed || !this.signaling || isTerminal(this.snapshot.status)) {
+      return false;
+    }
+    try {
+      this.signaling.sendTransferInterrupted();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async cancel(): Promise<void> {
@@ -1185,6 +1316,7 @@ export class P2pReceiverSession {
     speedBytesPerSec: null,
     currentFile: '',
     error: null,
+    isConnectivityError: false,
     publishedPath: null,
     jobId: null,
   };
@@ -1232,8 +1364,11 @@ export class P2pReceiverSession {
   private dcQueue: Promise<void> = Promise.resolve();
   private sendQueue: Promise<void> = Promise.resolve();
 
-  constructor(onUpdate: SnapshotListener) {
+  private readonly connectivity: P2pConnectivitySettings;
+
+  constructor(onUpdate: SnapshotListener, connectivity?: P2pConnectivitySettings) {
     this.onUpdate = onUpdate;
+    this.connectivity = connectivity ?? DEFAULT_P2P_CONNECTIVITY_SETTINGS;
   }
 
   getSnapshot(): P2pSessionSnapshot {
@@ -1333,7 +1468,10 @@ export class P2pReceiverSession {
         },
         {
           onAuthOk: ({ iceServers }) => {
-            const validatedIce = validateStunOnlyIceServers(iceServers);
+            const validatedIce = buildEffectiveIceServers(
+              iceServers,
+              this.connectivity.enableExtraStunServers,
+            );
             this.setupPeerConnection(validatedIce);
           },
           onOffer: (sdp) => {
@@ -1382,6 +1520,9 @@ export class P2pReceiverSession {
 
     pc.onicecandidate = (ev) => {
       if (ev.candidate && this.signaling) {
+        if (!this.connectivity.enableIceTcp && isTcpIceCandidate(ev.candidate.candidate)) {
+          return;
+        }
         this.signaling.sendIceCandidate(ev.candidate);
       }
     };
@@ -1405,6 +1546,7 @@ export class P2pReceiverSession {
         void this.fail(
           'Direct P2P connection failed (strict NAT or firewall). Files are never relayed.',
           true,
+          true,
         );
       }
     };
@@ -1412,7 +1554,7 @@ export class P2pReceiverSession {
     this.connectTimer = setTimeout(() => {
       this.connectTimer = null;
       if (!isTerminal(this.snapshot.status) && (!this.dc || this.dc.readyState !== 'open')) {
-        void this.fail('Timed out establishing direct P2P connection', true);
+        void this.fail('Timed out establishing direct P2P connection', true, true);
       }
     }, CONNECT_TIMEOUT_MS);
   }
@@ -1439,6 +1581,9 @@ export class P2pReceiverSession {
   }
 
   private async handleRemoteIce(init: RTCIceCandidateInit): Promise<void> {
+    if (!this.connectivity.enableIceTcp && isTcpIceCandidate(init.candidate)) {
+      return;
+    }
     if (!this.pc || !this.pc.remoteDescription) {
       this.pendingIce.push(init);
       return;
@@ -1489,7 +1634,7 @@ export class P2pReceiverSession {
     }
     if (!this.dc || this.dc.readyState !== 'open') return;
     this.phase = 'wait_hello';
-    this.emit({ status: 'handshaking' });
+    this.emit({ status: 'handshaking', isConnectivityError: false });
 
     try {
       this.ephemeral = await generateEphemeralKeyPair();
@@ -1716,7 +1861,7 @@ export class P2pReceiverSession {
           currentFileId: this.currentFileId,
           currentFileOffset: 0,
           createdAtUnix: nowSec,
-          expiresAtUnix: nowSec + P2P_RESUME_WINDOW_SECS,
+          expiresAtUnix: nowSec + P2P_LOCAL_RESUME_RETENTION_SECS,
         };
         // Persist initial resume checkpoint durably BEFORE sending REQUEST_RANGE
         // (which triggers sender CLAIM on the signaling server).
@@ -1854,6 +1999,7 @@ export class P2pReceiverSession {
       completedFileIds: Array.from(this.completedFileIds),
       currentFileId: this.currentFileId,
       currentFileOffset: this.expectedFileOffset,
+      expiresAtUnix: Math.floor(Date.now() / 1000) + P2P_LOCAL_RESUME_RETENTION_SECS,
     };
     this.resumeCheckpoint = updated;
     void api.p2pSaveResumeState(updated).catch(() => {});
@@ -2033,9 +2179,13 @@ export class P2pReceiverSession {
     await this.fail(message, false);
   }
 
-  private async fail(message: string, preserveForResume = false): Promise<void> {
+  private async fail(
+    message: string,
+    preserveForResume = false,
+    isConnectivityError = false,
+  ): Promise<void> {
     if (isTerminal(this.snapshot.status)) return;
-    this.emit({ status: 'failed', error: message, speedBytesPerSec: null });
+    this.emit({ status: 'failed', error: message, isConnectivityError, speedBytesPerSec: null });
     this.closeTransportOnly();
     if (this.receiveId) {
       const rid = this.receiveId;

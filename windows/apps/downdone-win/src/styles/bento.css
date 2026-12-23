@@ -685,6 +685,50 @@ progress.paused::-moz-progress-bar { background: var(--muted); }
   padding: 10px 12px;
   font-size: 12.5px;
 }
+.banner-p2p-hint {
+  background: rgba(10, 132, 255, .08);
+  border: 1px solid rgba(10, 132, 255, .24);
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.banner-p2p-hint p {
+  margin: 0;
+  color: var(--muted);
+}
+.banner-p2p-hint-success {
+  background: rgba(52, 199, 89, .10);
+  border: 1px solid rgba(52, 199, 89, .30);
+  color: var(--green, #248a3d);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  margin-top: 6px;
+}
+.share-duration-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+.share-duration-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.share-duration-input {
+  width: 72px;
+  padding: 4px 8px;
+  font-variant-numeric: tabular-nums;
+}
 
 /* Share link box */
 .share-link-box {

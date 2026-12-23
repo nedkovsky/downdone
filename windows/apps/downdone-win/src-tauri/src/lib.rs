@@ -547,6 +547,7 @@ pub fn run() {
             commands::resolve_magnet_metadata,
             commands::enqueue_torrent_download,
             commands::create_torrent_share,
+            commands::test_p2p_connectivity,
             commands::clear_torrent_metadata_cache,
             commands::preview_open,
             commands::preview_cancel,
