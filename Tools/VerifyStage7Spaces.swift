@@ -423,6 +423,63 @@ struct VerifyStage7Spaces {
         check(try reopened.isClosedSpace(spaceId: bundle.closedSpace.spaceId), "tombstone persists across reopen")
         check(try reopened.schemaVersion() == 1, "schema_version is 1")
 
+        // Canvas migration and the same zone document consumed by the Rust core.
+        do {
+            var legacy = doc
+            legacy.space = bundle.closedSpace
+            legacy.items[0].boardPosition = nil
+            let migrated = try legacy.migratedToCanvas()
+            check(try migrated.migratedToCanvas() == migrated, "canvas migration is idempotent")
+            check(migrated.space == legacy.space && migrated.opLog == legacy.opLog &&
+                  migrated.members == legacy.members && migrated.invites == legacy.invites,
+                  "migration does not reopen a room or change membership and history")
+            check(migrated.items[0].boardPosition == SpaceBoardPosition(x: 40, y: 40, width: 240, height: 160, zIndex: 1) &&
+                  migrated.items.map(\.parentFolderId) == legacy.items.map(\.parentFolderId) &&
+                  migrated.items.allSatisfy { $0.zoneId == nil }, "layout fills gaps without converting folders")
+            for item in legacy.items where item.boardPosition != nil {
+                check(migrated.items.contains(item), "migration preserves existing board position")
+            }
+            let path = fixtureURL.deletingLastPathComponent().appendingPathComponent("canvas-v1.json")
+            let canvasDoc = try JSONDecoder().decode(SharedSpaceDocument.self, from: Data(contentsOf: path))
+            let world = canvasDoc.worldPosition(for: canvasDoc.items[0])
+            check(world?.x == -100 && world?.y == 160, "zone offset applies to local item coordinates")
+            try reopened.saveSpaceDocument(canvasDoc)
+            let room = canvasDoc.space.spaceId
+            check(try reopened.loadSpaceDocument(spaceId: room) == canvasDoc, "zone survives save and reopen")
+            func rejects(_ label: String, _ change: (inout SharedSpaceDocument) -> Void) throws {
+                var candidate = canvasDoc
+                change(&candidate)
+                do {
+                    try reopened.saveSpaceDocument(candidate)
+                    check(false, label)
+                } catch is SharedSpaceStoreError {
+                    check(try reopened.loadSpaceDocument(spaceId: room) == canvasDoc, label)
+                }
+            }
+            try rejects("reject unknown canvas schema without overwriting") {
+                $0.canvas = SpaceCanvasLayout(schemaVersion: 2, zones: [])
+            }
+            try rejects("reject zone membership without canvas") { $0.canvas = nil }
+            try rejects("reject dangling zone") { $0.items[0].zoneId = "missing" }
+            try rejects("reject unpositioned zone member") { $0.items[0].boardPosition = nil }
+            try rejects("reject blank zone title") { $0.canvas?.zones[0].title = "  " }
+            try rejects("reject duplicate zone") { $0.canvas?.zones.append(canvasDoc.canvas!.zones[0]) }
+            try rejects("reject invalid zone frame") {
+                $0.canvas?.zones[0].boardPosition = SpaceBoardPosition(x: 0, y: 0, width: 0, height: 1, zIndex: 0)
+            }
+            let canvasURL = tempRoot.appendingPathComponent("spaces/\(room).json")
+            var future = canvasDoc
+            future.canvas = SpaceCanvasLayout(schemaVersion: 99, zones: [])
+            let futureBytes = try JSONEncoder().encode(future)
+            try futureBytes.write(to: canvasURL)
+            do {
+                _ = try reopened.loadSpaceDocument(spaceId: room)
+                check(false, "reject unknown canvas on disk")
+            } catch SharedSpaceStoreError.unsupportedSchemaVersion(99) {
+                check(try Data(contentsOf: canvasURL) == futureBytes, "unknown canvas remains intact on disk")
+            }
+        }
+
         // Future unknown schema version rejection
         let badMeta = Data("{\"schema_version\":99,\"updated_at_ms\":1}".utf8)
         try badMeta.write(to: tempRoot.appendingPathComponent("store-meta.json"))

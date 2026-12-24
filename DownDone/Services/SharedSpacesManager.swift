@@ -550,16 +550,7 @@ final class SharedSpacesManager: ObservableObject {
     }
 
     static func defaultBoardPosition(existingCount: Int) -> SpaceBoardPosition {
-        let cols = 4
-        let col = existingCount % cols
-        let row = existingCount / cols
-        return SpaceBoardPosition(
-            x: Double(40 + col * 260),
-            y: Double(40 + row * 190),
-            width: 240,
-            height: 160,
-            zIndex: existingCount + 1
-        )
+        .grid(at: existingCount)
     }
 
     static func computeBoardBounds(items: [SpaceItem]) -> SharedSpaceBoardBounds? {

@@ -17,6 +17,7 @@ struct SharedSpaceDocument: Codable, Equatable, Sendable {
     var items: [SpaceItem]
     var opLog: [SpaceOperation]
     var invites: [SpaceInviteRecord]
+    var canvas: SpaceCanvasLayout? = nil
     var compactedThroughSequence: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -25,7 +26,70 @@ struct SharedSpaceDocument: Codable, Equatable, Sendable {
         case items
         case opLog = "op_log"
         case invites
+        case canvas
         case compactedThroughSequence = "compacted_through_sequence"
+    }
+}
+
+extension SharedSpaceDocument {
+    /// Migration is explicit. Listing v1 rooms must not rewrite their signed history or reopen them.
+    func migratedToCanvas() throws -> Self {
+        try validateCanvas()
+        var result = self
+        if result.canvas == nil {
+            result.canvas = SpaceCanvasLayout(schemaVersion: 1, zones: [])
+        }
+        for index in items.indices where items[index].boardPosition == nil {
+            result.items[index].boardPosition = .grid(at: index)
+        }
+        try result.validateCanvas()
+        return result
+    }
+
+    func validateCanvas() throws {
+        guard let canvas else {
+            guard !items.contains(where: { $0.zoneId != nil }) else {
+                throw SharedSpaceStoreError.corruptMetadata("Missing canvas")
+            }
+            return
+        }
+        guard canvas.schemaVersion == 1 else {
+            throw SharedSpaceStoreError.unsupportedSchemaVersion(canvas.schemaVersion)
+        }
+        guard canvas.zones.count <= SharedSpaceLimits.current.maxItemsPerSpace else {
+            throw SharedSpaceStoreError.corruptMetadata("Too many zones")
+        }
+        var origins = [String: SpaceBoardPosition]()
+        for zone in canvas.zones {
+            guard !zone.zoneId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, origins[zone.zoneId] == nil,
+                  !zone.authorDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, zone.revision > 0,
+                  !zone.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  zone.title.utf8.count <= SharedSpaceLimits.current.maxTitleBytes,
+                  zone.boardPosition.isValidCanvasFrame else {
+                throw SharedSpaceStoreError.corruptMetadata("Invalid canvas zone")
+            }
+            origins[zone.zoneId] = zone.boardPosition
+        }
+        for item in items {
+            if let id = item.zoneId {
+                guard let origin = origins[id], let position = item.boardPosition,
+                      (origin.x + position.x).isFinite, (origin.y + position.y).isFinite else {
+                    throw SharedSpaceStoreError.corruptMetadata("Invalid zone membership")
+                }
+            }
+            if let position = item.boardPosition, !position.isValidCanvasFrame {
+                throw SharedSpaceStoreError.corruptMetadata("Invalid item position")
+            }
+        }
+    }
+
+    func worldPosition(for item: SpaceItem) -> SpaceBoardPosition? {
+        guard let local = item.boardPosition, local.isValidCanvasFrame else { return nil }
+        guard let id = item.zoneId else { return local }
+        guard let origin = canvas?.zones.first(where: { $0.zoneId == id })?.boardPosition else { return nil }
+        let world = SpaceBoardPosition(x: origin.x + local.x, y: origin.y + local.y,
+                                       width: local.width, height: local.height, zIndex: local.zIndex)
+        return world.isValidCanvasFrame ? world : nil
     }
 }
 
@@ -127,6 +191,7 @@ final class SharedSpaceStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let url = try spaceFileURL(for: document.space.spaceId)
+        try document.validateCanvas()
         try writeJSONAtomic(document, to: url)
     }
 
@@ -138,7 +203,9 @@ final class SharedSpaceStore: @unchecked Sendable {
             return nil
         }
         let data = try Data(contentsOf: url)
-        return try decoder.decode(SharedSpaceDocument.self, from: data)
+        let document = try decoder.decode(SharedSpaceDocument.self, from: data)
+        try document.validateCanvas()
+        return document
     }
 
     func listSpaceDocuments() throws -> [SharedSpaceDocument] {
@@ -152,7 +219,8 @@ final class SharedSpaceStore: @unchecked Sendable {
         var result: [SharedSpaceDocument] = []
         for url in urls where url.pathExtension == "json" && !url.lastPathComponent.contains(".tmp.") {
             let data = try Data(contentsOf: url)
-            if let doc = try? decoder.decode(SharedSpaceDocument.self, from: data) {
+            if let doc = try? decoder.decode(SharedSpaceDocument.self, from: data),
+               (try? doc.validateCanvas()) != nil {
                 result.append(doc)
             }
         }

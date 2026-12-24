@@ -161,6 +161,44 @@ struct SpaceBoardPosition: Codable, Equatable, Sendable {
     }
 }
 
+extension SpaceBoardPosition {
+    static func grid(at index: Int) -> Self {
+        Self(x: Double(40 + (index % 4) * 260), y: Double(40 + (index / 4) * 190),
+             width: 240, height: 160, zIndex: index + 1)
+    }
+
+    var isValidCanvasFrame: Bool {
+        x.isFinite && y.isFinite && width.isFinite && height.isFinite && width > 0 && height > 0
+    }
+}
+
+/// A zone is a layout container, independent of the file hierarchy. Zones cannot nest.
+struct SpaceCanvasZone: Codable, Equatable, Sendable {
+    let zoneId: String
+    var title: String
+    let authorDeviceId: String
+    var revision: UInt64
+    var boardPosition: SpaceBoardPosition
+
+    enum CodingKeys: String, CodingKey {
+        case zoneId = "zone_id"
+        case title
+        case authorDeviceId = "author_device_id"
+        case revision
+        case boardPosition = "board_position"
+    }
+}
+
+struct SpaceCanvasLayout: Codable, Equatable, Sendable {
+    let schemaVersion: Int
+    var zones: [SpaceCanvasZone]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case zones
+    }
+}
+
 struct SharedSpace: Codable, Equatable, Sendable {
     let spaceId: String
     var title: String
@@ -255,7 +293,9 @@ struct SpaceItem: Codable, Equatable, Sendable {
     var noteText: String?
     var linkURL: String?
     var file: SpaceFileMetadata?
+    /// Position is relative to the zone origin when zoneId is present.
     var boardPosition: SpaceBoardPosition?
+    var zoneId: String? = nil
     var revision: UInt64
     var createdAtMs: Int64
     var updatedAtMs: Int64
@@ -272,6 +312,7 @@ struct SpaceItem: Codable, Equatable, Sendable {
         case linkURL = "link_url"
         case file
         case boardPosition = "board_position"
+        case zoneId = "zone_id"
         case revision
         case createdAtMs = "created_at_ms"
         case updatedAtMs = "updated_at_ms"
