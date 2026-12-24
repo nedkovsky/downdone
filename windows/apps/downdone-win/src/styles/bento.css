@@ -169,7 +169,7 @@ button.danger { background: var(--red) !important; color: white; }
 }
 .home-top-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) clamp(260px, 36%, 380px);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) clamp(200px, 36%, 340px);
   gap: 3px;
   height: 136px;
   flex: none;

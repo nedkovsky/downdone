@@ -48,13 +48,13 @@ struct BentoHomeView: View {
         }
     }
 
-    // MARK: - Normal layout (900+ pt)
+    // MARK: - Normal layout (560+ pt)
 
     private var normalLayout: some View {
         GeometryReader { geo in
             let gap: CGFloat = BentoPalette.gridGap
             let totalWidth = max(0, geo.size.width - gap * 2)
-            let cloudsWidth = min(max(totalWidth * 0.36, 260), 380)
+            let cloudsWidth = min(max(totalWidth * 0.36, 200), 340)
             let actionTileWidth = max(0, (totalWidth - cloudsWidth) / 2)
             let topRowHeight = Self.actionTileHeight
             let remainingHeight = max(0, geo.size.height - topRowHeight - gap * 2)

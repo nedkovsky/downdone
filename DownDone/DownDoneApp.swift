@@ -29,7 +29,7 @@ struct DownDoneApp: App {
                 }
                 .frame(minWidth: 360, minHeight: 360)
         }
-        .defaultSize(width: 920, height: 600)
+        .defaultSize(width: 760, height: 600)
         .windowResizability(.contentMinSize)
         .windowStyle(.hiddenTitleBar)
         .commands {

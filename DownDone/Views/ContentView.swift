@@ -12,11 +12,11 @@ struct ContentView: View {
     @EnvironmentObject private var localization: LocalizationManager
 
     @State private var hostWindow: NSWindow?
-    @State private var savedNormalWidth: CGFloat = 920
+    @State private var savedNormalWidth: CGFloat = 760
     @State private var savedNormalHeight: CGFloat = 600
     @State private var rememberCloseChoice = false
 
-    private static let miniThresholdWidth: CGFloat = 740
+    private static let miniThresholdWidth: CGFloat = 560
     private static let miniTargetWidth: CGFloat = 380
     private static let miniTargetHeight: CGFloat = 410
     private static let appLogoUIImage: NSImage? = {
@@ -385,10 +385,10 @@ struct ContentView: View {
         guard let window = hostWindow ?? NSApp.keyWindow else { return }
         let currentFrame = window.frame
         let targetWidth: CGFloat = currentlyMini
-            ? max(savedNormalWidth, 900)
+            ? max(savedNormalWidth, 720)
             : Self.miniTargetWidth
         let targetHeight: CGFloat = currentlyMini
-            ? max(savedNormalHeight, 560)
+            ? max(savedNormalHeight, 540)
             : Self.miniTargetHeight
 
         var nextFrame = currentFrame

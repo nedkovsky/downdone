@@ -8,9 +8,9 @@ import {
   type Window as TauriWindow,
 } from '@tauri-apps/api/window';
 
-const miniLayout = '(width < 740px)';
+const miniLayout = '(width < 560px)';
 const miniSize = new LogicalSize(400, 440);
-const defaultSize = new LogicalSize(920, 600);
+const defaultSize = new LogicalSize(760, 600);
 
 async function resizeWindow(appWindow: TauriWindow, size: LogicalSize) {
   const monitor = await currentMonitor();
