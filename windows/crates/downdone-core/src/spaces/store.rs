@@ -22,6 +22,8 @@ pub struct SharedSpaceDocument {
     pub space: SharedSpace,
     pub members: Vec<SpaceDeviceMember>,
     pub items: Vec<SpaceItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<super::canvas::SpaceCanvasLayout>,
     pub op_log: Vec<SpaceOperation>,
     pub invites: Vec<SpaceInviteRecord>,
     #[serde(default)]
@@ -32,6 +34,10 @@ pub struct SharedSpaceDocument {
 pub enum SharedSpaceStoreError {
     #[error("unsupported shared space schema version: {0}")]
     UnsupportedSchemaVersion(u32),
+    #[error("unsupported canvas schema version: {0}")]
+    UnsupportedCanvasVersion(u32),
+    #[error("invalid space canvas: {0}")]
+    InvalidCanvas(&'static str),
     #[error("invalid space identifier: {0}")]
     InvalidSpaceIdentifier(String),
     #[error("corrupt metadata: {0}")]
@@ -125,6 +131,7 @@ impl SharedSpaceStore {
     ) -> Result<(), SharedSpaceStoreError> {
         let _guard = self.lock.lock().expect("store lock");
         let path = self.space_file_path(&document.space.space_id)?;
+        document.validate_canvas()?;
         save_json(&path, document)?;
         Ok(())
     }
@@ -139,7 +146,8 @@ impl SharedSpaceStore {
             return Ok(None);
         }
         let bytes = fs::read(path)?;
-        let doc = serde_json::from_slice(&bytes)?;
+        let doc: SharedSpaceDocument = serde_json::from_slice(&bytes)?;
+        doc.validate_canvas()?;
         Ok(Some(doc))
     }
 
@@ -157,7 +165,9 @@ impl SharedSpaceStore {
             {
                 if let Ok(bytes) = fs::read(&path) {
                     if let Ok(doc) = serde_json::from_slice::<SharedSpaceDocument>(&bytes) {
-                        docs.push(doc);
+                        if doc.validate_canvas().is_ok() {
+                            docs.push(doc);
+                        }
                     }
                 }
             }

@@ -270,6 +270,7 @@ fn store_persists_isolates_bindings_recovers_tmp_and_checks_schema() {
             expires_at_ms: Some(1_765_786_500_000),
             revoked: false,
         }],
+        canvas: None,
         compacted_through_sequence: None,
     };
 
@@ -688,6 +689,7 @@ fn sync_engine_publish_conflicts_tombstone_and_10k_pagination() {
     let gen = doc.space.access_generation;
     let note_id = "itm-note-sync-1";
     let note_item = SpaceItem {
+        zone_id: None,
         item_id: note_id.to_string(),
         space_id: space_id.clone(),
         kind: SpaceItemKind::Note,
@@ -883,6 +885,7 @@ fn sync_engine_publish_conflicts_tombstone_and_10k_pagination() {
     bench_doc.items.reserve(10_000);
     for i in 0..10_000_usize {
         bench_doc.items.push(SpaceItem {
+            zone_id: None,
             item_id: format!("bench-itm-{i}"),
             space_id: bench_id.clone(),
             kind: SpaceItemKind::File,
@@ -1452,6 +1455,7 @@ fn board_bounds_safe_links_and_stripped_thumbnails_match_stage7_6() {
         .board_cards
         .iter()
         .map(|c| SpaceItem {
+            zone_id: None,
             item_id: c.item_id.clone(),
             space_id: bundle.space_id.clone(),
             kind: c.kind,
@@ -1632,6 +1636,7 @@ fn role_matrix_save_space_leave_and_close_for_all_match_stage7_7() {
                 items: Vec::new(),
                 op_log: Vec::new(),
                 invites: Vec::new(),
+                canvas: None,
                 compacted_through_sequence: None,
             })
             .expect("save matrix doc");
@@ -1742,6 +1747,7 @@ fn role_matrix_save_space_leave_and_close_for_all_match_stage7_7() {
                 expires_at_ms: Some(now + 86_400_000),
                 revoked: false,
             }],
+            canvas: None,
             compacted_through_sequence: None,
         })
         .expect("save board doc");
@@ -1827,4 +1833,89 @@ fn role_matrix_save_space_leave_and_close_for_all_match_stage7_7() {
         fs::read_to_string(&orig_file).unwrap(),
         bundle.close_space_scenario.preserve_original_bytes_utf8
     );
+}
+
+fn canvas_fixture() -> SharedSpaceDocument {
+    serde_json::from_str(include_str!("../../../../fixtures/stage7/canvas-v1.json")).unwrap()
+}
+
+#[test]
+fn canvas_migration_preserves_closed_space_history_hierarchy_and_positions() {
+    let bundle = load_golden_fixture();
+    let mut legacy = SharedSpaceDocument {
+        space: bundle.space_board,
+        members: bundle.members,
+        items: bundle.items,
+        op_log: bundle.operations,
+        invites: vec![],
+        compacted_through_sequence: Some(7),
+        canvas: None,
+    };
+    legacy.space.state = SpaceState::Closed;
+    legacy.items[1].board_position = None;
+    let raw = serde_json::to_value(&legacy).unwrap();
+    assert!(raw.get("canvas").is_none());
+    assert!(raw["items"][1].get("zone_id").is_none());
+    let upgraded = legacy.clone().migrated_to_canvas().unwrap();
+    assert_eq!(upgraded, upgraded.clone().migrated_to_canvas().unwrap());
+    assert_eq!(upgraded.canvas.as_ref().unwrap().zones.len(), 0);
+    legacy.canvas = upgraded.canvas.clone();
+    legacy.items[1].board_position = Some(SpaceBoardPosition {
+        x: 300.0,
+        y: 40.0,
+        width: 240.0,
+        height: 160.0,
+        z_index: 2,
+    });
+    assert_eq!(upgraded, legacy);
+}
+
+#[test]
+fn canvas_zone_roundtrip_rejects_malformed_writes_and_future_versions() {
+    let dir = TempDir::new().unwrap();
+    let store = SharedSpaceStore::open(dir.path()).unwrap();
+    let doc = canvas_fixture();
+    let id = &doc.space.space_id;
+    let world = doc.world_position(&doc.items[0]).unwrap();
+    assert_eq!((world.x, world.y), (-100.0, 160.0));
+    store.save_space_document(&doc).unwrap();
+    let path = dir.path().join("spaces").join(format!("{id}.json"));
+    let original = fs::read(&path).unwrap();
+    let mutations: &[fn(&mut SharedSpaceDocument)] = &[
+        |d| d.canvas = None,
+        |d| d.items[0].zone_id = Some("missing".into()),
+        |d| d.items[0].board_position = None,
+        |d| d.items[0].board_position.as_mut().unwrap().width = 0.0,
+        |d| d.canvas.as_mut().unwrap().zones[0].board_position.x = f64::NAN,
+        |d| d.canvas.as_mut().unwrap().zones[0].revision = 0,
+        |d| d.canvas.as_mut().unwrap().zones[0].title = " ".into(),
+        |d| {
+            let zones = &mut d.canvas.as_mut().unwrap().zones;
+            zones.push(zones[0].clone());
+        },
+        |d| {
+            d.items[0].board_position.as_mut().unwrap().x = f64::MAX;
+            d.canvas.as_mut().unwrap().zones[0].board_position.x = f64::MAX;
+        },
+    ];
+    for mutate in mutations {
+        let mut invalid = doc.clone();
+        mutate(&mut invalid);
+        assert!(matches!(
+            store.save_space_document(&invalid),
+            Err(SharedSpaceStoreError::InvalidCanvas(_))
+        ));
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(store.load_space_document(id).unwrap().unwrap(), doc);
+    let mut future = doc.clone();
+    future.canvas.as_mut().unwrap().schema_version = 2;
+    let bytes = serde_json::to_vec(&future).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        store.load_space_document(id),
+        Err(SharedSpaceStoreError::UnsupportedCanvasVersion(2))
+    ));
+    assert!(store.list_space_documents().unwrap().is_empty());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
 }

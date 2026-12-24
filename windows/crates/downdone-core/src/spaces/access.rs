@@ -170,6 +170,7 @@ impl<'a> SharedSpaceAccessController<'a> {
             items: Vec::new(),
             op_log: Vec::new(),
             invites: vec![invite_record],
+            canvas: None,
             compacted_through_sequence: None,
         };
 

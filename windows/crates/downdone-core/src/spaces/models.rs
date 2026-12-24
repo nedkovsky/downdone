@@ -174,6 +174,9 @@ pub struct SpaceItem {
     pub author_device_id: String,
     #[serde(default)]
     pub parent_folder_id: Option<String>,
+    /// A canvas group is independent of the original folder hierarchy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub note_text: Option<String>,

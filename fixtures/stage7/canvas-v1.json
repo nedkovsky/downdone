@@ -1,0 +1,107 @@
+{
+  "space": {
+    "access_generation": 2,
+    "catalog_revision": 7,
+    "created_at_ms": 1765700100000,
+    "expires_at_ms": 1765786500000,
+    "last_synced_at_ms": 1765700600000,
+    "mode": "board",
+    "organizer_device_id": "dev-org-001",
+    "preferred_view": "board",
+    "space_id": "space-board-002",
+    "state": "active",
+    "title": "Съёмка 14 декабря"
+  },
+  "members": [
+    {
+      "access_generation": 2,
+      "device_id": "dev-org-001",
+      "device_label": "Mac Studio (студия)",
+      "display_name": "Организатор проекта",
+      "is_temporary_guest": false,
+      "joined_at_ms": 1765700000000,
+      "last_seen_at_ms": 1765700600000,
+      "public_key_b64": "BDj0REWa62pi0m6HQ4lQCpQefmZKIh12uu9Y34ebIHTDAP75Mnh-adYUhi2YsWPCm_KJ3LeSfPyM_VTbBVIrCJ4",
+      "role": "organizer",
+      "status": "approved"
+    },
+    {
+      "access_generation": 2,
+      "device_id": "dev-win-001",
+      "device_label": "Windows 11 · монтажный стол",
+      "display_name": "Рабочий ПК",
+      "is_temporary_guest": false,
+      "joined_at_ms": 1765700150000,
+      "last_seen_at_ms": 1765700590000,
+      "public_key_b64": "BEUi1ehX0I_svSgw1JUO9B6xd6o7p1sCwibjZrql8mAO8eUZpKdmg4YiPThjw-4YAAEsuHfVp8zTQfFAXuRXMpM",
+      "role": "member",
+      "status": "approved"
+    },
+    {
+      "access_generation": 2,
+      "device_id": "dev-mac-002",
+      "device_label": "MacBook Pro · M4",
+      "display_name": "Рабочий ПК",
+      "is_temporary_guest": false,
+      "joined_at_ms": 1765700180000,
+      "last_seen_at_ms": 1765700585000,
+      "public_key_b64": "BHHfKjauManf11srzqmWRr61kItAvWGWqGUat1QzkhKeV8F8dS5gL_3cvfn1ukCkI3HLTuyQNHABbFldVL5ruv0",
+      "role": "member",
+      "status": "approved"
+    },
+    {
+      "access_generation": 2,
+      "device_id": "dev-guest-004",
+      "device_label": "iPad (гостевой доступ)",
+      "display_name": "Гость-клиент",
+      "is_temporary_guest": true,
+      "joined_at_ms": 1765700400000,
+      "last_seen_at_ms": 1765700400000,
+      "public_key_b64": "BL1XFLnCBABBHx5R2_9jZH8F0dcLVfwgDGytEML0YU3B5QSFYvcx9UVzwEIk2XOpFqWfUmqCaAdvwc-pKl8UPxk",
+      "role": "viewer",
+      "status": "pending"
+    }
+  ],
+  "items": [
+    {
+      "author_device_id": "dev-org-001",
+      "board_position": {
+        "height": 160,
+        "width": 240,
+        "x": 20,
+        "y": 60,
+        "z_index": 2
+      },
+      "created_at_ms": 1765700120000,
+      "deleted": false,
+      "item_id": "item-note-003",
+      "kind": "note",
+      "note_text": "Свет мягкий, дубль 3 — лучший. Не забыть про цветокоррекцию.",
+      "revision": 1,
+      "space_id": "space-board-002",
+      "title": "Заметка по кадру 051",
+      "updated_at_ms": 1765700120000,
+      "zone_id": "zone-001"
+    }
+  ],
+  "op_log": [],
+  "invites": [],
+  "canvas": {
+    "schema_version": 1,
+    "zones": [
+      {
+        "zone_id": "zone-001",
+        "title": "Final Cuts",
+        "author_device_id": "dev-org-001",
+        "revision": 1,
+        "board_position": {
+          "height": 300,
+          "width": 600,
+          "x": -120,
+          "y": 100,
+          "z_index": 1
+        }
+      }
+    ]
+  }
+}

@@ -215,6 +215,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                 let clean_title =
                     validate_title(&root_name, &self.limits).unwrap_or_else(|_| "Folder".into());
                 let root_folder = SpaceItem {
+                    zone_id: None,
                     item_id: root_item_id.clone(),
                     space_id: space_id.to_string(),
                     kind: SpaceItemKind::Folder,
@@ -361,6 +362,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                 let clean_title =
                     validate_title(name, &self.limits).unwrap_or_else(|_| name.to_string());
                 let folder_item = SpaceItem {
+                    zone_id: None,
                     item_id: folder_id.clone(),
                     space_id: space_id.to_string(),
                     kind: SpaceItemKind::Folder,
@@ -950,6 +952,7 @@ fn make_file_entry(
         thumbnail_bytes: None,
     };
     let item = SpaceItem {
+        zone_id: None,
         item_id: item_id.clone(),
         space_id: space_id.to_string(),
         kind: SpaceItemKind::File,

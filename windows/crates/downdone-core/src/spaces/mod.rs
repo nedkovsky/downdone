@@ -1,4 +1,5 @@
 pub mod access;
+pub mod canvas;
 pub mod crypto;
 pub mod invite;
 pub mod limits;
@@ -9,6 +10,7 @@ pub mod thumbnails;
 pub mod transfer;
 
 pub use access::{CreatedSharedSpaceResult, SharedSpaceAccessAction, SharedSpaceAccessController, SharedSpaceAccessError};
+pub use canvas::{SpaceCanvasLayout, SpaceCanvasZone};
 pub use crypto::{
     canonical_grant_bytes, canonical_operation_bytes, verify_operation, verify_signature,
     verify_transfer_grant, InMemorySpaceKeyStore, SecretStoreSpaceKeyStore, SpaceCryptoError,

@@ -517,6 +517,7 @@ pub fn spaces_create_note(
         pos.y = y;
     }
     let item = SpaceItem {
+        zone_id: None,
         item_id: format!("itm-{}", Uuid::new_v4()),
         space_id: space_id.clone(),
         kind: SpaceItemKind::Note,
@@ -630,6 +631,7 @@ pub fn spaces_create_link(
         pos.y = y;
     }
     let item = SpaceItem {
+        zone_id: None,
         item_id: format!("itm-{}", Uuid::new_v4()),
         space_id: space_id.clone(),
         kind: SpaceItemKind::Link,
