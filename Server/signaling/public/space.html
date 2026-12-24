@@ -16,7 +16,7 @@
         <img src="/assets/logo.png" alt="DownDone" class="space-logo" width="32" height="32">
         <div class="space-title-wrap">
           <h1 id="space-heading">DownDone Shared Space</h1>
-          <p id="space-status-line" class="space-status">Checking space link…</p>
+          <p id="space-status-line" role="status" class="space-status">Checking space link…</p>
         </div>
       </div>
       <div class="space-header-badges">
@@ -27,10 +27,12 @@
 
     <section id="space-join-card" class="space-card" hidden>
       <h2>Join Shared Space</h2>
-      <p class="space-muted">The organizer approves new participants and keeps the catalog online.</p>
-      <label for="guest-name-input" class="space-label">Your device or display name</label>
-      <input id="guest-name-input" class="space-input" type="text" maxlength="80" placeholder="Phone or Browser">
-      <button id="space-join-btn" class="space-btn" type="button">Request Access</button>
+      <p class="space-muted">Enter your name and the four-digit code from the organizer.</p>
+      <label for="guest-name-input" class="space-label">Your name</label>
+      <input id="guest-name-input" class="space-input" type="text" maxlength="80" autocomplete="nickname" required>
+      <label for="guest-pin-input" class="space-label">Access code</label>
+      <input id="guest-pin-input" class="space-input" type="password" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4}" maxlength="4" required>
+      <button id="space-join-btn" class="space-btn" type="button">Join Space</button>
     </section>
 
     <section id="space-catalog-card" class="space-card" hidden>

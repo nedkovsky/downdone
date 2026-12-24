@@ -3,11 +3,12 @@
  * Strict CSP compliant (zero inline scripts/styles, DOM-only text nodes) and STUN-only WebRTC.
  */
 
+import { buildSpaceJoin } from './space-join.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
 const SPACE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const INVITE_ID_RE = /^[A-Za-z0-9_-]{4,128}$/;
-const SECRET_B64U_RE = /^[A-Za-z0-9_-]{43,128}$/;
+const SECRET_B64U_RE = /^[A-Za-z0-9_-]{43}$/;
 const STUN_URL_RE = /^stun:(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$/i;
 
 export function parseSpaceInviteLocation(pathname, search, hash) {
@@ -21,7 +22,7 @@ export function parseSpaceInviteLocation(pathname, search, hash) {
   }
 
   const params = new URLSearchParams(search || '');
-  if (params.has('secret') || params.has('token')) {
+  if (params.has('secret') || params.has('token') || params.has('pin')) {
     return { ok: false, error: 'FORBIDDEN_QUERY_SECRET' };
   }
   const inviteId = params.get('i') || '';
@@ -152,16 +153,6 @@ function formatSize(bytes) {
   return `${val.toFixed(1)} ${units[idx]}`;
 }
 
-async function deriveInviteProof(secretB64, spaceId, inviteId, nonce) {
-  const enc = new TextEncoder();
-  const data = enc.encode(`downdone-space-invite:${spaceId}:${inviteId}:${nonce}:${secretB64}`);
-  const digest = await window.crypto.subtle.digest('SHA-256', data);
-  return btoa(String.fromCharCode(...new Uint8Array(digest)))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-}
-
 function buildGuestDom() {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return null;
@@ -173,6 +164,7 @@ function buildGuestDom() {
     roleBadge: document.getElementById('space-role-badge'),
     joinCard: document.getElementById('space-join-card'),
     joinNameInput: document.getElementById('guest-name-input'),
+    pinInput: document.getElementById('guest-pin-input'),
     joinBtn: document.getElementById('space-join-btn'),
     catalogCard: document.getElementById('space-catalog-card'),
     searchInput: document.getElementById('space-search-input'),
@@ -457,38 +449,59 @@ function initGuestApp() {
     }
   };
 
-  const connectWebSocketJoin = (displayName) => {
+  const connectWebSocketJoin = (displayName, pin) => {
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${wsProto}//${window.location.host}/ws/v1/spaces`);
     state.ws = ws;
 
-    ws.addEventListener('message', async (event) => {
-      let msg;
-      try {
-        msg = JSON.parse(String(event.data));
-      } catch {
-        return;
+    let join;
+    let rtcConfig;
+    let organizerId;
+    let challenged = false;
+    const candidates = [];
+    const stop = (detail) => {
+      if (state.ws !== ws) return;
+      clearTimeout(timer);
+      state.ws = null;
+      ws.close();
+      state.dc?.close();
+      state.pc?.close();
+      state.dc = state.pc = null;
+      for (const pending of state.pendingFileResolvers.values()) pending.reject(new Error('Disconnected'));
+      state.pendingFileResolvers.clear();
+      if (organizerId) {
+        showError('Session ended', detail);
+      } else {
+        dom.statusLine.textContent = detail;
+        dom.joinBtn.disabled = false;
+        dom.pinInput.focus();
       }
-      if (msg.type === 'CHALLENGE') {
-        const proof = await deriveInviteProof(
-          parsed.secretB64,
-          parsed.spaceId,
-          parsed.inviteId,
-          msg.nonce,
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'SPACE_JOIN',
-            spaceId: parsed.spaceId,
-            inviteId: parsed.inviteId,
-            displayName,
-            proof,
-          }),
-        );
-      } else if (msg.type === 'SPACE_JOIN_PENDING') {
-        if (dom.statusLine) dom.statusLine.textContent = 'Waiting for organizer approval…';
-        if (dom.joinBtn) dom.joinBtn.disabled = true;
-      } else if (msg.type === 'SPACE_ADMITTED') {
+    };
+    let timer = setTimeout(() => stop('The organizer did not respond. Try again.'), 30000);
+    ws.addEventListener('close', () => stop('Disconnected from the space.'));
+    ws.addEventListener('error', () => stop('Could not connect to the space.'));
+
+    const receive = async (event) => {
+      if (state.ws !== ws) return;
+      const msg = JSON.parse(event.data);
+      if (msg.spaceId !== undefined && msg.spaceId !== parsed.spaceId) return;
+      if (msg.type === 'CHALLENGE' && !challenged) {
+        challenged = true;
+        join = await buildSpaceJoin({ ...parsed, nonce: msg.nonce, displayName, pin });
+        pin = '';
+        if (state.ws === ws) ws.send(JSON.stringify(join));
+      } else if (msg.type === 'SPACE_JOIN_PENDING' && join && msg.peerId === join.deviceId) {
+        rtcConfig = { iceServers: msg.iceServers };
+        if (!isStunOnlyIceConfig(rtcConfig)) {
+          stop('Only STUN ICE configuration is allowed.');
+          return;
+        }
+        dom.statusLine.textContent = 'Checking access…';
+      } else if (msg.type === 'SPACE_ADMITTED' && !organizerId && rtcConfig &&
+                 msg.peerId === join.deviceId && msg.organizerDeviceId) {
+        clearTimeout(timer);
+        timer = setTimeout(() => stop('Could not establish a direct connection to the organizer.'), 30000);
+        organizerId = msg.organizerDeviceId;
         if (dom.joinCard) dom.joinCard.hidden = true;
         if (dom.catalogCard) dom.catalogCard.hidden = false;
         if (dom.roleBadge) {
@@ -496,34 +509,38 @@ function initGuestApp() {
           dom.roleBadge.textContent = msg.role === 'member' ? 'Member' : 'Viewer';
         }
         if (dom.statusLine) dom.statusLine.textContent = 'Admitted — establishing P2P connection…';
-        const rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
-        if (!isStunOnlyIceConfig(rtcConfig)) {
-          showError('Security check failed', 'Only STUN ICE configuration is allowed.');
-          return;
-        }
         const pc = new RTCPeerConnection(rtcConfig);
         state.pc = pc;
+        pc.addEventListener('connectionstatechange', () => {
+          if (pc.connectionState === 'failed') stop('Direct connection failed.');
+        });
         pc.addEventListener('icecandidate', (ev) => {
-          if (ev.candidate) {
+          if (ev.candidate && state.ws === ws && ws.readyState === WebSocket.OPEN) {
             ws.send(
               JSON.stringify({
                 type: 'SPACE_ICE_CANDIDATE',
                 spaceId: parsed.spaceId,
-                targetPeerId: msg.organizerPeerId || 'host',
-                candidate: ev.candidate,
+                toPeerId: organizerId,
+                candidate: ev.candidate.candidate,
+                sdpMid: ev.candidate.sdpMid,
+                sdpMLineIndex: ev.candidate.sdpMLineIndex,
               }),
             );
           }
         });
         pc.addEventListener('datachannel', (ev) => {
+          if (state.ws !== ws) return;
           const dc = ev.channel;
           state.dc = dc;
           dc.addEventListener('open', () => {
-            if (dom.statusLine) dom.statusLine.textContent = 'Connected to Space (E2E P2P)';
+            if (state.ws !== ws) return;
+            clearTimeout(timer);
+            if (dom.statusLine) dom.statusLine.textContent = 'Connected to space';
             dc.send(JSON.stringify({ type: 'SPACE_SYNC_REQUEST' }));
           });
           dc.addEventListener('message', (dcEv) => {
             try {
+              if (state.ws !== ws) return;
               const inner = JSON.parse(String(dcEv.data));
               if (inner.type === 'SPACE_CATALOG_SNAPSHOT' && Array.isArray(inner.items)) {
                 state.items = inner.items;
@@ -548,25 +565,40 @@ function initGuestApp() {
             }
           });
         });
-      } else if (msg.type === 'SPACE_OFFER' && state.pc) {
-        await state.pc.setRemoteDescription(msg.offer);
-        const answer = await state.pc.createAnswer();
-        await state.pc.setLocalDescription(answer);
-        ws.send(
-          JSON.stringify({
-            type: 'SPACE_ANSWER',
-            spaceId: parsed.spaceId,
-            targetPeerId: msg.fromPeerId || 'host',
-            answer,
-          }),
-        );
-      } else if (msg.type === 'SPACE_ICE_CANDIDATE' && state.pc && msg.candidate) {
-        await state.pc.addIceCandidate(msg.candidate);
-      } else if (msg.type === 'SPACE_ACCESS_DENIED' || msg.type === 'SPACE_PEER_REVOKED') {
-        showError('Access revoked', 'The organizer ended your access to this Shared Space.');
+      } else if (msg.type === 'SPACE_OFFER' && state.pc && msg.fromPeerId === organizerId) {
+        const pc = state.pc;
+        await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+        for (const candidate of candidates.splice(0)) await pc.addIceCandidate(candidate);
+        await pc.setLocalDescription(await pc.createAnswer());
+        if (state.ws === ws) ws.send(JSON.stringify({
+          type: 'SPACE_ANSWER', spaceId: parsed.spaceId, toPeerId: organizerId, sdp: pc.localDescription.sdp,
+        }));
+      } else if (msg.type === 'SPACE_ICE_CANDIDATE' && state.pc && msg.fromPeerId === organizerId) {
+        const { candidate, sdpMid, sdpMLineIndex } = msg;
+        const ice = { candidate, sdpMid, sdpMLineIndex };
+        if (state.pc.remoteDescription) await state.pc.addIceCandidate(ice);
+        else if (candidates.length < 128) candidates.push(ice);
+      } else if (msg.type === 'SPACE_ACCESS_DENIED' ||
+                 (msg.type === 'SPACE_PEER_REVOKED' && msg.peerId === join?.deviceId)) {
+        stop(organizerId ? 'The organizer ended your access.' : 'Access denied. Check the link and code.');
       } else if (msg.type === 'SPACE_CLOSED' || msg.type === 'SPACE_EXPIRED') {
-        showError('Space unavailable', 'This Shared Space is closed or expired.');
+        stop('This space is closed or expired.');
+      } else if (msg.type === 'SPACE_ORGANIZER_STATUS' && !msg.online) {
+        stop('The organizer is offline.');
+      } else if (msg.type === 'ERROR') {
+        const errors = new Map([
+          ['RATE_LIMITED', 'Too many attempts. Try again later.'],
+          ['SPACE_NOT_FOUND', 'Space not found. Check your link.'],
+          ['ORGANIZER_OFFLINE', 'The organizer is offline.'],
+          ['SPACE_CLOSED', 'This space has been closed.'],
+          ['SPACE_EXPIRED', 'This space has expired.'],
+          ['PARTICIPANT_LIMIT_REACHED', 'This space is full.'],
+        ]);
+        stop(errors.get(msg.code) || 'Could not join the space. Check the link and code.');
       }
+    };
+    ws.addEventListener('message', event => {
+      receive(event).catch(() => stop('Unable to establish a secure connection.'));
     });
   };
 
@@ -614,18 +646,35 @@ function initGuestApp() {
   }
   if (dom.downloadBtn) {
     dom.downloadBtn.addEventListener('click', () => {
-      void triggerDownloadSelected();
+      void triggerDownloadSelected().catch(() => {
+        dom.transferStatus.textContent = 'Download interrupted.';
+      });
     });
   }
   if (dom.joinBtn) {
     dom.joinBtn.addEventListener('click', () => {
-      const name = (dom.joinNameInput?.value || '').trim() || 'Browser Guest';
-      connectWebSocketJoin(name);
+      if (state.ws) return;
+      const name = dom.joinNameInput.value.trim();
+      const pin = dom.pinInput.value;
+      if (!name || !/^[0-9]{4}$/.test(pin)) {
+        dom.statusLine.textContent = 'Enter your name and a four-digit access code.';
+        (name ? dom.pinInput : dom.joinNameInput).focus();
+        return;
+      }
+      dom.pinInput.value = '';
+      dom.joinBtn.disabled = true;
+      dom.statusLine.textContent = 'Connecting…';
+      try {
+        connectWebSocketJoin(name, pin);
+      } catch {
+        dom.statusLine.textContent = 'Could not connect to the space.';
+        dom.joinBtn.disabled = false;
+      }
     });
   }
 
   if (dom.statusLine) {
-    dom.statusLine.textContent = 'Invite verified locally. Checking room availability…';
+    dom.statusLine.textContent = 'Checking room availability…';
   }
   fetch(`/api/v1/spaces/${encodeURIComponent(parsed.spaceId)}/status`, { cache: 'no-store' })
     .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
@@ -643,7 +692,7 @@ function initGuestApp() {
       }
       if (dom.statusLine) {
         dom.statusLine.textContent = info.organizerOnline
-          ? 'Organizer online — ready to request access'
+          ? 'Organizer online — ready to join'
           : 'Organizer offline — admission paused';
       }
       if (dom.joinCard) dom.joinCard.hidden = false;
