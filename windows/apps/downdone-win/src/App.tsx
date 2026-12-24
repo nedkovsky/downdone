@@ -649,15 +649,18 @@ export default function App() {
         .onDragDropEvent((event) => {
           const payload = event.payload;
           if (payload.type === 'enter') {
-            setIsDragOver(routeNameRef.current === 'share' || payload.paths.some(isTorrentFile));
+            setIsDragOver(
+              routeNameRef.current === 'share' ||
+                (routeNameRef.current !== 'storage' && payload.paths.some(isTorrentFile)),
+            );
           } else if (payload.type === 'leave') {
             setIsDragOver(false);
           } else if (payload.type === 'drop') {
             setIsDragOver(false);
             const dropped = payload.paths ?? [];
             if (dropped.length === 0) return;
-            if (routeNameRef.current === 'share') {
-              // ShareView routes the drop itself: onto a device tile sends, elsewhere stages.
+            if (routeNameRef.current === 'share' || routeNameRef.current === 'storage') {
+              // ShareView and StorageBrowserView route drops themselves.
               return;
             }
             const torrentFile = dropped.find(isTorrentFile);
@@ -892,6 +895,27 @@ export default function App() {
                   ? t('completed')
                   : t('settings');
 
+  const prevRoute = history.length > 1 ? history[history.length - 2] : null;
+  const backLabel = prevRoute
+    ? prevRoute.name === 'home'
+      ? t('home')
+      : prevRoute.name === 'storages'
+        ? t('clouds')
+        : prevRoute.name === 'storage'
+          ? accounts.find((a) => a.id === prevRoute.accountId)?.displayName ?? t('storages')
+          : prevRoute.name === 'share'
+            ? t('share')
+            : prevRoute.name === 'activeDownloads'
+              ? t('active')
+              : prevRoute.name === 'completedDownloads'
+                ? t('completed')
+                : prevRoute.name === 'addStorage'
+                  ? t('connectStorage')
+                  : prevRoute.name === 'settings'
+                    ? t('settings')
+                    : t('back')
+    : t('back');
+
   const navigate = (path: string) => {
     if (path === '/share') go({ name: 'share' });
     else if (path === '/storages') go({ name: 'storages' });
@@ -920,6 +944,7 @@ export default function App() {
         title={title}
         showLogo={route.name === 'home'}
         canGoBack={history.length > 1}
+        backLabel={backLabel}
         preventSleep={settings.preventSleep}
         sleepAfterDownloads={sleepAfterDownloads}
         quitAfterDownloads={settings.quitAfterDownloads}
@@ -1008,6 +1033,7 @@ export default function App() {
           onStopSeeding={(id) => run(() => api.stopSeeding(id))}
           onPauseAll={() => run(api.pauseAllDownloads)}
           onResumeAll={() => run(api.resumeAllDownloads)}
+          onRemove={(id) => run(() => api.removeDownload(id))}
         />
       )}
 
@@ -1157,6 +1183,7 @@ export default function App() {
           onClose={() => setModal(null)}
           onEnqueued={() => void refresh()}
           onOpenMagnet={(magnetUri) => setModal({ kind: 'torrent', magnetUri })}
+          onOpenTorrentFile={(torrentPath) => setModal({ kind: 'torrent', torrentPath })}
           onStartP2pReceive={handleStartP2pReceive}
         />
       )}

@@ -31,6 +31,51 @@ pub(crate) fn build_tray_menu(
     Menu::with_items(app, &[&open_item, &phone_item, &separator, &quit_item])
 }
 
+fn apply_safe_window_bounds(window: &tauri::WebviewWindow, clamp_initial_size: bool) {
+    let Some(monitor) = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+    else {
+        return;
+    };
+    let work_area = monitor.work_area();
+    let scale = window
+        .scale_factor()
+        .unwrap_or_else(|_| monitor.scale_factor())
+        .max(0.5);
+    let max_min_w = (work_area.size.width * 3 / 4).max(280);
+    let max_min_h = (work_area.size.height * 3 / 4).max(280);
+    let min_w = ((360.0 * scale).round() as u32).min(max_min_w).max(280);
+    let min_h = ((360.0 * scale).round() as u32).min(max_min_h).max(280);
+    let _ = window.set_min_size(Some(tauri::Size::Physical(tauri::PhysicalSize::new(
+        min_w, min_h,
+    ))));
+
+    if clamp_initial_size && !window.is_maximized().unwrap_or(false) {
+        if let (Ok(inner), Ok(outer)) = (window.inner_size(), window.outer_size()) {
+            let frame_w = outer
+                .width
+                .saturating_sub(inner.width)
+                .min((64.0 * scale).round() as u32);
+            let frame_h = outer
+                .height
+                .saturating_sub(inner.height)
+                .min((96.0 * scale).round() as u32);
+            let max_w = work_area.size.width.saturating_sub(frame_w).max(min_w);
+            let max_h = work_area.size.height.saturating_sub(frame_h).max(min_h);
+            if inner.width > max_w || inner.height > max_h {
+                let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                    inner.width.min(max_w),
+                    inner.height.min(max_h),
+                )));
+                let _ = window.center();
+            }
+        }
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(windows)]
@@ -396,6 +441,9 @@ pub fn run() {
                     );
                 }
             });
+            if let Some(main_window) = app.get_webview_window("main") {
+                apply_safe_window_bounds(&main_window, true);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -441,6 +489,11 @@ pub fn run() {
                                 let _ = window.emit("app:close-requested", ());
                             }
                         }
+                    }
+                }
+                tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Some(main_window) = window.app_handle().get_webview_window("main") {
+                        apply_safe_window_bounds(&main_window, false);
                     }
                 }
                 tauri::WindowEvent::ThemeChanged(_) => {

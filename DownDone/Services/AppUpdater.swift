@@ -29,13 +29,19 @@ final class AppUpdater: NSObject, ObservableObject {
         case error(String)
     }
 
+    static let backgroundCheckInterval: TimeInterval = 2 * 60 * 60
+    static let wakeOrActivateMinInterval: TimeInterval = 30 * 60
+
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var isConfigured = false
     @Published var automaticallyChecksForUpdates = true {
         didSet {
-            guard isConfigured, updater.automaticallyChecksForUpdates != automaticallyChecksForUpdates else { return }
-            updater.automaticallyChecksForUpdates = automaticallyChecksForUpdates
+            guard isConfigured else { return }
+            if updater.automaticallyChecksForUpdates != automaticallyChecksForUpdates {
+                updater.automaticallyChecksForUpdates = automaticallyChecksForUpdates
+            }
+            syncBackgroundSchedule()
         }
     }
 
@@ -43,11 +49,17 @@ final class AppUpdater: NSObject, ObservableObject {
     private var hasStarted = false
     private var pendingInstallReply: ((SPUUserUpdateChoice) -> Void)?
     private var activeCancellation: (() -> Void)?
+    private var periodicCheckTask: Task<Void, Never>?
+    private var delayedWakeCheckTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+    private var activateObserver: NSObjectProtocol?
+    private var lastBackgroundAttemptAt: Date?
     private var expectedBytes: UInt64 = 0
     private var downloadedBytes: UInt64 = 0
     private var userInitiatedCheck = false
     private var isInstallingRequested = false
     private var recheckAfterDismissal = false
+    private var recheckInBackgroundAfterDismissal = false
 
     override init() {
         super.init()
@@ -96,19 +108,123 @@ final class AppUpdater: NSObject, ObservableObject {
         do {
             try updater.start()
             isConfigured = true
+            updater.updateCheckInterval = Self.backgroundCheckInterval
             automaticallyChecksForUpdates = updater.automaticallyChecksForUpdates
             lastCheckedAt = updater.lastUpdateCheckDate
-
-            if updater.automaticallyChecksForUpdates {
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                    guard let self, self.isConfigured, !self.updater.sessionInProgress else { return }
-                    self.updater.checkForUpdatesInBackground()
-                }
-            }
+            installLifecycleObserversIfNeeded()
+            syncBackgroundSchedule(runInitialCheck: true)
         } catch {
             isConfigured = false
         }
+    }
+
+    static func shouldRunBackgroundCheck(
+        now: Date,
+        lastCheckedAt: Date?,
+        lastAttemptAt: Date?,
+        minInterval: TimeInterval
+    ) -> Bool {
+        let latest = [lastCheckedAt, lastAttemptAt].compactMap { $0 }.max()
+        guard let latest else { return true }
+        return now.timeIntervalSince(latest) >= minInterval
+    }
+
+    private func installLifecycleObserversIfNeeded() {
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleBackgroundCheckIfDue(
+                        minInterval: Self.wakeOrActivateMinInterval,
+                        delaySeconds: 3.0
+                    )
+                }
+            }
+        }
+        if activateObserver == nil {
+            activateObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleBackgroundCheckIfDue(
+                        minInterval: Self.wakeOrActivateMinInterval,
+                        delaySeconds: 0
+                    )
+                }
+            }
+        }
+    }
+
+    private func syncBackgroundSchedule(runInitialCheck: Bool = false) {
+        periodicCheckTask?.cancel()
+        periodicCheckTask = nil
+        delayedWakeCheckTask?.cancel()
+        delayedWakeCheckTask = nil
+
+        guard isConfigured, automaticallyChecksForUpdates else { return }
+
+        if runInitialCheck {
+            scheduleBackgroundCheckIfDue(minInterval: 0, delaySeconds: 2.5)
+        }
+
+        periodicCheckTask = Task { @MainActor [weak self] in
+            let intervalNanos = UInt64(Self.backgroundCheckInterval * 1_000_000_000)
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNanos)
+                guard !Task.isCancelled, let self else { return }
+                self.performBackgroundCheckNow(minInterval: Self.backgroundCheckInterval)
+            }
+        }
+    }
+
+    private func scheduleBackgroundCheckIfDue(minInterval: TimeInterval, delaySeconds: Double) {
+        guard isConfigured, automaticallyChecksForUpdates, !isBusy, !isInstallingRequested else { return }
+        guard Self.shouldRunBackgroundCheck(
+            now: Date(),
+            lastCheckedAt: lastCheckedAt,
+            lastAttemptAt: lastBackgroundAttemptAt,
+            minInterval: minInterval
+        ) else {
+            return
+        }
+        if delaySeconds <= 0 {
+            performBackgroundCheckNow(minInterval: minInterval)
+            return
+        }
+        delayedWakeCheckTask?.cancel()
+        let delayNanos = UInt64(delaySeconds * 1_000_000_000)
+        delayedWakeCheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanos)
+            guard !Task.isCancelled, let self else { return }
+            self.delayedWakeCheckTask = nil
+            self.performBackgroundCheckNow(minInterval: minInterval)
+        }
+    }
+
+    private func performBackgroundCheckNow(minInterval: TimeInterval) {
+        guard isConfigured, automaticallyChecksForUpdates, !isBusy, !isInstallingRequested else { return }
+        guard Self.shouldRunBackgroundCheck(
+            now: Date(),
+            lastCheckedAt: lastCheckedAt,
+            lastAttemptAt: lastBackgroundAttemptAt,
+            minInterval: minInterval
+        ) else {
+            return
+        }
+        lastBackgroundAttemptAt = Date()
+        if case .available = phase, let reply = pendingInstallReply {
+            pendingInstallReply = nil
+            recheckInBackgroundAfterDismissal = true
+            reply(.dismiss)
+            return
+        }
+        guard !updater.sessionInProgress else { return }
+        updater.checkForUpdatesInBackground()
     }
 
     /// Ручная проверка из раздела «Настройки».
@@ -155,6 +271,7 @@ final class AppUpdater: NSObject, ObservableObject {
 
     func cancelOngoingOperation() {
         recheckAfterDismissal = false
+        recheckInBackgroundAfterDismissal = false
         activeCancellation?()
         activeCancellation = nil
         userInitiatedCheck = false
@@ -171,7 +288,13 @@ extension AppUpdater: SPUUpdaterDelegate {
             self.lastCheckedAt = updater.lastUpdateCheckDate ?? Date()
             if self.recheckAfterDismissal {
                 self.recheckAfterDismissal = false
+                self.recheckInBackgroundAfterDismissal = false
                 self.startManualCheck()
+            } else if self.recheckInBackgroundAfterDismissal {
+                self.recheckInBackgroundAfterDismissal = false
+                if self.isConfigured && self.automaticallyChecksForUpdates && !self.updater.sessionInProgress {
+                    self.updater.checkForUpdatesInBackground()
+                }
             }
         }
     }
@@ -306,7 +429,7 @@ extension AppUpdater: SPUUserDriver {
         pendingInstallReply = nil
         userInitiatedCheck = false
         isInstallingRequested = false
-        guard !recheckAfterDismissal else { return }
+        guard !recheckAfterDismissal && !recheckInBackgroundAfterDismissal else { return }
         switch phase {
         case .upToDate, .error:
             break

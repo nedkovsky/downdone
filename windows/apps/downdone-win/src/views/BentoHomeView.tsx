@@ -18,6 +18,7 @@ import {
   Plus,
   RotateCw,
   Square,
+  Trash2,
   X,
 } from 'lucide-react';
 import { api } from '../api/tauri';
@@ -39,7 +40,7 @@ export interface BentoHomeViewProps {
   isDragOver?: boolean;
   onNavigate: (route: string) => void;
   onOpenLink: () => void;
-  onOpenTorrent: () => void;
+  onOpenTorrent?: () => void;
   onRevealFile: (path: string) => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
@@ -48,6 +49,7 @@ export interface BentoHomeViewProps {
   onPauseAll: () => void;
   onResumeAll: () => void;
   onRetry?: (id: string) => void;
+  onRemove?: (id: string) => void;
 }
 
 function JobEngineIcon({ job, size = 15 }: { job: DownloadJobDto; size?: number }) {
@@ -184,7 +186,6 @@ export function BentoHomeView({
   isDragOver = false,
   onNavigate,
   onOpenLink,
-  onOpenTorrent,
   onRevealFile,
   onPause,
   onResume,
@@ -193,6 +194,7 @@ export function BentoHomeView({
   onPauseAll,
   onResumeAll,
   onRetry,
+  onRemove,
 }: BentoHomeViewProps) {
   const t = createTranslator(language);
   const [showAllActive, setShowAllActive] = useState(false);
@@ -282,8 +284,7 @@ export function BentoHomeView({
       </span>
       <span className="action-tile-copy">
         <strong>{t('share')}</strong>
-        {!mini && hasActiveShare && <small>{shareStatusText()}</small>}
-        {nearbyDevices(mini ? 1 : 2)}
+        {!mini && hasActiveShare ? <small>{shareStatusText()}</small> : nearbyDevices(1)}
       </span>
       {hasActiveShare && <span className="status-dot red home-share-activity" aria-hidden="true" />}
     </button>
@@ -471,26 +472,136 @@ export function BentoHomeView({
     </section>
   );
 
-  // Compact Mini Mode layout (matching macOS bed27e3)
+  const completedCard = (
+    <section className="bento-card completed-card">
+      <button
+        className="card-heading heading-link"
+        onClick={() => onNavigate('/completed')}
+        title={t('completed')}
+      >
+        <span>{t('completed')}</span>
+        {completed.length > 0 && <span className="count">{completed.length}</span>}
+        <span className="drill-icon">
+          <ChevronRight size={13} />
+        </span>
+      </button>
+
+      {completed.length === 0 ? (
+        <div className="empty-subtle">{t('noCompletedYet')}</div>
+      ) : (
+        <div className="completed-list">
+          {completed.slice(0, 20).map((job) => {
+            const isDone = job.status === 'completed' || job.status === 'finished';
+            const canReveal = isDone && !job.isUpload && job.destinationExists;
+            return (
+              <div className="completed-row" key={job.id}>
+                <button
+                  type="button"
+                  className="completed-row"
+                  style={{
+                    borderTop: 0,
+                    padding: 0,
+                    flex: 1,
+                    minWidth: 0,
+                    background: 'transparent',
+                  }}
+                  title={canReveal ? t('revealInExplorer') : job.errorMessage || job.name}
+                  onClick={() => {
+                    if (canReveal) {
+                      onRevealFile(job.destinationPath);
+                    } else {
+                      onNavigate('/completed');
+                    }
+                  }}
+                >
+                  {job.status === 'failed' ? (
+                    <AlertCircle size={16} className="error-text" />
+                  ) : job.status === 'cancelled' || job.status === 'interrupted' ? (
+                    <Clock3 size={16} className="warning-text" />
+                  ) : (
+                    <Check size={16} />
+                  )}
+                  <span>
+                    <strong title={job.name}>{job.name}</strong>
+                    <small>
+                      {[
+                        isDone && job.isUpload
+                          ? t('statusUploaded')
+                          : formatBytes(job.totalBytes ?? (job.downloadedBytes > 0 ? job.downloadedBytes : null)),
+                        isDone
+                          ? formatRelativeDate(job.finishedAt ?? job.createdAt, language)
+                          : job.isUpload && job.status === 'failed'
+                            ? t('statusUploadFailed')
+                            : job.isUpload && job.status === 'cancelled'
+                              ? t('statusUploadCancelled')
+                              : job.isUpload && job.status === 'interrupted'
+                                ? t('statusUploadInterrupted')
+                                : job.status === 'failed'
+                                  ? t('statusFailed')
+                                  : job.status === 'cancelled'
+                                    ? t('statusCancelled')
+                                    : t('statusInterrupted'),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </small>
+                  </span>
+                </button>
+                {!isDone && job.canRetry && (
+                  <button
+                    type="button"
+                    className="round-button sm"
+                    aria-label={t('retry')}
+                    title={t('retry')}
+                    onClick={() => {
+                      if (onRetry) {
+                        onRetry(job.id);
+                      } else {
+                        void api.retryDownload(job.id).catch(() => {});
+                      }
+                    }}
+                  >
+                    <RotateCw size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="round-button sm completed-row-remove"
+                  aria-label={t('removeFromHistory')}
+                  title={t('removeFromHistory')}
+                  onClick={() => {
+                    if (onRemove) {
+                      onRemove(job.id);
+                    } else {
+                      void api.removeDownload(job.id).catch(() => {});
+                    }
+                  }}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+
+  // Compact Mini Mode layout
   if (mini) {
     return (
       <main className="bento-mini">
         <div className="mini-tiles">
-          <button className="bento-card action-tile" onClick={onOpenLink}>
+          <button
+            className={`bento-card action-tile ${isDragOver ? 'drop-target' : ''}`}
+            onClick={onOpenLink}
+          >
             <span className="icon-chip sm">
               <Link2 size={13} />
             </span>
             <strong>{t('download')}</strong>
           </button>
-          <button
-            className={`bento-card action-tile ${isDragOver ? 'drop-target' : ''}`}
-            onClick={onOpenTorrent}
-          >
-            <span className="icon-chip sm">
-              <FileDown size={13} />
-            </span>
-            <strong>{t('p2p')}</strong>
-          </button>
+          {shareCard}
         </div>
 
         {activeCard}
@@ -537,45 +648,29 @@ export function BentoHomeView({
             <ChevronRight size={13} />
           </button>
         </div>
-
-        {shareCard}
       </main>
     );
   }
 
-  // Normal 3-column Bento v5 layout
+  // Normal Bento layout: [Download | Share | Clouds] top row + full-width Active & Completed
   return (
     <main className="bento-home">
-      <div className="home-left">
-        <div className="home-tiles">
-          <button className="bento-card action-tile" onClick={onOpenLink}>
-            <span className="icon-chip">
-              <Link2 size={16} />
-            </span>
-            <span className="action-tile-copy">
-              <strong>{t('download')}</strong>
-              <small>{t('anyLinks')}</small>
-            </span>
-          </button>
+      <div className="home-top-row">
+        <button
+          className={`bento-card action-tile ${isDragOver ? 'drop-target' : ''}`}
+          onClick={onOpenLink}
+        >
+          <span className="icon-chip">
+            <Link2 size={16} />
+          </span>
+          <span className="action-tile-copy">
+            <strong>{t('download')}</strong>
+            <small>{t('anyLinksAndTorrents')}</small>
+          </span>
+        </button>
 
-          <button
-            className={`bento-card action-tile ${isDragOver ? 'drop-target' : ''}`}
-            onClick={onOpenTorrent}
-          >
-            <span className="icon-chip">
-              <FileDown size={16} />
-            </span>
-            <span className="action-tile-copy">
-              <strong>{t('p2p')}</strong>
-              <small>{t('torrent')}</small>
-            </span>
-          </button>
-        </div>
+        {shareCard}
 
-        {activeCard}
-      </div>
-
-      <div className="home-right">
         <section className="bento-card storages-card">
           <button
             className="card-heading heading-link"
@@ -605,108 +700,11 @@ export function BentoHomeView({
             />
           )}
         </section>
-
-        {shareCard}
-
-        {/* Completed Card: count badge, empty state, click-to-reveal */}
-        <section className="bento-card completed-card">
-          <button
-            className="card-heading heading-link"
-            onClick={() => onNavigate('/completed')}
-            title={t('completed')}
-          >
-            <span>{t('completed')}</span>
-            {completed.length > 0 && <span className="count">{completed.length}</span>}
-            <span className="drill-icon">
-              <ChevronRight size={13} />
-            </span>
-          </button>
-
-          {completed.length === 0 ? (
-            <div className="empty-subtle">{t('noCompletedYet')}</div>
-          ) : (
-            <div className="completed-list">
-              {completed.slice(0, 20).map((job) => {
-                const isDone = job.status === 'completed' || job.status === 'finished';
-                const canReveal = isDone && !job.isUpload && job.destinationExists;
-                return (
-                  <div className="completed-row" key={job.id}>
-                    <button
-                      type="button"
-                      className="completed-row"
-                      style={{
-                        borderTop: 0,
-                        padding: 0,
-                        flex: 1,
-                        minWidth: 0,
-                        background: 'transparent',
-                      }}
-                      title={canReveal ? t('revealInExplorer') : job.errorMessage || job.name}
-                      onClick={() => {
-                        if (canReveal) {
-                          onRevealFile(job.destinationPath);
-                        } else {
-                          onNavigate('/completed');
-                        }
-                      }}
-                    >
-                      {job.status === 'failed' ? (
-                        <AlertCircle size={16} className="error-text" />
-                      ) : job.status === 'cancelled' || job.status === 'interrupted' ? (
-                        <Clock3 size={16} className="warning-text" />
-                      ) : (
-                        <Check size={16} />
-                      )}
-                      <span>
-                        <strong title={job.name}>{job.name}</strong>
-                        <small>
-                          {[
-                            isDone && job.isUpload
-                              ? t('statusUploaded')
-                              : formatBytes(job.totalBytes ?? (job.downloadedBytes > 0 ? job.downloadedBytes : null)),
-                            isDone
-                              ? formatRelativeDate(job.finishedAt ?? job.createdAt, language)
-                              : job.isUpload && job.status === 'failed'
-                                ? t('statusUploadFailed')
-                                : job.isUpload && job.status === 'cancelled'
-                                  ? t('statusUploadCancelled')
-                                  : job.isUpload && job.status === 'interrupted'
-                                    ? t('statusUploadInterrupted')
-                                    : job.status === 'failed'
-                                      ? t('statusFailed')
-                                      : job.status === 'cancelled'
-                                        ? t('statusCancelled')
-                                        : t('statusInterrupted'),
-                          ]
-                            .filter(Boolean)
-                            .join(' · ')}
-                        </small>
-                      </span>
-                    </button>
-                    {!isDone && job.canRetry && (
-                      <button
-                        type="button"
-                        className="round-button sm"
-                        aria-label={t('retry')}
-                        title={t('retry')}
-                        onClick={() => {
-                          if (onRetry) {
-                            onRetry(job.id);
-                          } else {
-                            void api.retryDownload(job.id).catch(() => {});
-                          }
-                        }}
-                      >
-                        <RotateCw size={12} />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
       </div>
+
+      {activeCard}
+
+      {completedCard}
     </main>
   );
 }

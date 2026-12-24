@@ -282,7 +282,13 @@ export function DownloadsView({
                   </button>
                 )}
                 {!isActiveJob(j) && (
-                  <button onClick={() => run(() => api.removeDownload(j.id))}>{t('remove')}</button>
+                  <button
+                    aria-label={t('removeFromHistory')}
+                    title={t('removeFromHistory')}
+                    onClick={() => run(() => api.removeDownload(j.id))}
+                  >
+                    {t('remove')}
+                  </button>
                 )}
               </div>
             </article>

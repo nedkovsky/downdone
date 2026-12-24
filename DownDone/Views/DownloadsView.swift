@@ -910,6 +910,19 @@ private struct HistoryDownloadCard: View {
                 }
 
                 Spacer(minLength: 0)
+
+                Button {
+                    downloads.removeJob(jobID: job.id)
+                } label: {
+                    if isCompact {
+                        Image(systemName: "trash")
+                    } else {
+                        Label(L10n.t("Remove"), systemImage: "trash")
+                    }
+                }
+                .controlSize(.small)
+                .help(L10n.t("Remove from history"))
+                .accessibilityLabel(L10n.t("Remove from history"))
             }
         }
         .padding(isCompact ? 13 : 16)
@@ -921,6 +934,13 @@ private struct HistoryDownloadCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08))
         )
+        .contextMenu {
+            Button(role: .destructive) {
+                downloads.removeJob(jobID: job.id)
+            } label: {
+                Label(L10n.t("Remove from history"), systemImage: "trash")
+            }
+        }
     }
 
     @ViewBuilder

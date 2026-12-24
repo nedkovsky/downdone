@@ -18,6 +18,7 @@ export interface HeaderBarProps {
   title?: string;
   showLogo?: boolean;
   canGoBack?: boolean;
+  backLabel?: string;
   preventSleep: boolean;
   sleepAfterDownloads: boolean;
   quitAfterDownloads: boolean;
@@ -36,6 +37,7 @@ export function HeaderBar({
   title = 'DownDone',
   showLogo = false,
   canGoBack,
+  backLabel,
   preventSleep,
   sleepAfterDownloads,
   quitAfterDownloads,
@@ -109,9 +111,14 @@ export function HeaderBar({
     <header className="header-bar" data-tauri-drag-region>
       <div className="header-side">
         {canGoBack && (
-          <button className="header-button" onClick={onBack}>
+          <button
+            className="header-button"
+            title={backLabel ?? t('back')}
+            aria-label={backLabel ?? t('back')}
+            onClick={onBack}
+          >
             <ArrowLeft size={14} />
-            {t('back')}
+            {backLabel ?? t('back')}
           </button>
         )}
       </div>

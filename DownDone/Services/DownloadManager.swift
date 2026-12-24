@@ -312,6 +312,7 @@ final class DownloadManager: ObservableObject {
     private var diskMonitoring: AnyCancellable?
     private var disconnectedJobs: Set<UUID> = []
     private var runningTasks: [UUID: Task<Void, Never>] = [:]
+    private var terminalWaiters: [UUID: [CheckedContinuation<DownloadJob?, Never>]] = [:]
     private var lanCancellations: [UUID: @MainActor () async -> Void] = [:]
     private var cancellationRequested: Set<UUID> = []
     private var resumedFromPauseJobIDs: Set<UUID> = []
@@ -1121,6 +1122,9 @@ final class DownloadManager: ObservableObject {
         let removedJobs = jobs.filter { idsToRemove.contains($0.id) }
         jobs.removeAll { idsToRemove.contains($0.id) }
         cleanupRemovedEngineStates(for: removedJobs)
+        for job in removedJobs {
+            resolveTerminalWaiters(for: job.id, job: job)
+        }
         persistHistory(force: true)
         return true
     }
@@ -1135,6 +1139,9 @@ final class DownloadManager: ObservableObject {
         }
         jobs.removeAll { $0.status == .cancelled || $0.status == .failed }
         cleanupRemovedEngineStates(for: removed)
+        for job in removed {
+            resolveTerminalWaiters(for: job.id, job: job)
+        }
         persistHistory(force: true)
     }
 
@@ -1148,6 +1155,9 @@ final class DownloadManager: ObservableObject {
         }
         jobs.removeAll { $0.status.isTerminal }
         cleanupRemovedEngineStates(for: removed)
+        for job in removed {
+            resolveTerminalWaiters(for: job.id, job: job)
+        }
         persistHistory(force: true)
     }
 
@@ -1224,6 +1234,7 @@ final class DownloadManager: ObservableObject {
         for task in runningTasks.values {
             task.cancel()
         }
+        drainTerminalWaiters()
         sleepPreventer.release()
     }
 
@@ -1243,7 +1254,40 @@ final class DownloadManager: ObservableObject {
         for task in runningTasks.values {
             task.cancel()
         }
+        drainTerminalWaiters()
         sleepPreventer.release()
+    }
+
+    /// Waits until the specified job reaches a terminal status (or is removed/cancelled).
+    func waitForTerminalStatus(jobID: UUID) async -> DownloadJob? {
+        if let existing = jobs.first(where: { $0.id == jobID }) {
+            if existing.status.isTerminal {
+                return existing
+            }
+        } else {
+            return nil
+        }
+        return await withCheckedContinuation { continuation in
+            terminalWaiters[jobID, default: []].append(continuation)
+        }
+    }
+
+    private func resolveTerminalWaiters(for jobID: UUID, job: DownloadJob?) {
+        guard let waiters = terminalWaiters.removeValue(forKey: jobID) else { return }
+        for waiter in waiters {
+            waiter.resume(returning: job)
+        }
+    }
+
+    private func drainTerminalWaiters() {
+        let pendingWaiters = terminalWaiters
+        terminalWaiters.removeAll()
+        for (jobID, waiters) in pendingWaiters {
+            let snapshot = jobs.first(where: { $0.id == jobID })
+            for waiter in waiters {
+                waiter.resume(returning: snapshot)
+            }
+        }
     }
 
     // MARK: - Execution
@@ -1761,6 +1805,9 @@ final class DownloadManager: ObservableObject {
         }
         if status == .completed || status == .cancelled {
             networkAutoRetryCounts.removeValue(forKey: jobID)
+        }
+        if status.isTerminal {
+            resolveTerminalWaiters(for: jobID, job: jobs.first(where: { $0.id == jobID }))
         }
         persistHistory(force: true)
         startNextIfNeeded()

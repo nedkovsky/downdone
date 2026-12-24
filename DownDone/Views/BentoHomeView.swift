@@ -20,7 +20,7 @@ struct BentoHomeView: View {
     @State private var isPausingAll = false
 
     private static let initialActiveLimit = 10
-    private static let actionTileHeight: CGFloat = 128
+    private static let actionTileHeight: CGFloat = 136
 
     private var palette: BentoPalette {
         BentoPalette(colorScheme: colorScheme)
@@ -53,34 +53,32 @@ struct BentoHomeView: View {
     private var normalLayout: some View {
         GeometryReader { geo in
             let gap: CGFloat = BentoPalette.gridGap
-            let totalWidth = max(0, geo.size.width - gap)
-            let rightColWidth = min(max(totalWidth * 0.345, 250), 360)
-            let leftAreaWidth = max(0, totalWidth - rightColWidth)
+            let totalWidth = max(0, geo.size.width - gap * 2)
+            let cloudsWidth = min(max(totalWidth * 0.36, 260), 380)
+            let actionTileWidth = max(0, (totalWidth - cloudsWidth) / 2)
+            let topRowHeight = Self.actionTileHeight
+            let remainingHeight = max(0, geo.size.height - topRowHeight - gap * 2)
+            let activeHeight = max(0, floor(remainingHeight * 0.55))
+            let completedHeight = max(0, remainingHeight - activeHeight)
 
-            HStack(alignment: .top, spacing: gap) {
-                // Левые две колонки: [Скачать | Torrent] сверху, [Активные] снизу на всю оставшуюся высоту.
-                VStack(spacing: gap) {
-                    HStack(spacing: gap) {
-                        downloadActionCard(mini: false)
-                        torrentActionCard(mini: false)
-                    }
-                    .frame(height: Self.actionTileHeight)
-
-                    activeDownloadsCard(mini: false)
-                        .frame(maxHeight: .infinity)
-                }
-                .frame(width: leftAreaWidth, height: geo.size.height)
-
-                // Правая колонка: [Хранилища], [Поделиться], [Завершённые] (растягивается вниз).
-                VStack(spacing: gap) {
-                    cloudsCard
-
+            VStack(spacing: gap) {
+                HStack(spacing: gap) {
+                    downloadActionCard(mini: false)
+                        .frame(width: actionTileWidth, height: topRowHeight)
                     shareCard(mini: false)
-
-                    completedCard(mini: false)
-                        .frame(maxHeight: .infinity)
+                        .frame(width: actionTileWidth, height: topRowHeight)
+                    cloudsCard
+                        .frame(width: cloudsWidth, height: topRowHeight)
                 }
-                .frame(width: rightColWidth, height: geo.size.height)
+                .frame(height: topRowHeight)
+
+                activeDownloadsCard(mini: false)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: activeHeight)
+
+                completedCard(mini: false)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: completedHeight)
             }
         }
         .padding(.horizontal, BentoPalette.gridGap)
@@ -93,7 +91,7 @@ struct BentoHomeView: View {
         VStack(spacing: BentoPalette.gridGap) {
             HStack(spacing: BentoPalette.gridGap) {
                 downloadActionCard(mini: true)
-                torrentActionCard(mini: true)
+                shareCard(mini: true)
             }
             .frame(height: 46)
 
@@ -105,14 +103,12 @@ struct BentoHomeView: View {
 
             miniStoragesBar
                 .frame(height: 44)
-
-            shareCard(mini: true)
         }
         .padding(.horizontal, BentoPalette.gridGap)
         .padding(.bottom, BentoPalette.gridGap)
     }
 
-    // MARK: - Card 1: Скачать (любые ссылки)
+    // MARK: - Card 1: Скачать (ссылки, magnet и .torrent + drop-зона)
 
     private func downloadActionCard(mini: Bool) -> some View {
         BentoActionTile(
@@ -120,25 +116,10 @@ struct BentoHomeView: View {
             systemImage: "link",
             palette: palette,
             mini: mini,
-            isDropTargeted: false,
-            detail: { if !mini { Text(L10n.t("Any links")) } }
+            isDropTargeted: isTorrentDropTargeted,
+            detail: { if !mini { Text(L10n.t("Any links & torrents")) } }
         ) {
             appModel.openLinkSheet()
-        }
-    }
-
-    // MARK: - Card 2: Torrent (клик + drop-зона на весь блок)
-
-    private func torrentActionCard(mini: Bool) -> some View {
-        BentoActionTile(
-            title: "P2P",
-            systemImage: "arrow.down.doc",
-            palette: palette,
-            mini: mini,
-            isDropTargeted: isTorrentDropTargeted,
-            detail: { if !mini { Text(".torrent") } }
-        ) {
-            appModel.chooseTorrentFile()
         }
         .onDrop(of: [.fileURL], isTargeted: $isTorrentDropTargeted) { providers in
             handleTorrentDrop(providers)
@@ -189,7 +170,7 @@ struct BentoHomeView: View {
             }
         }
         .padding(18)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: BentoPalette.cardRadius, style: .continuous)
                 .fill(palette.card)
@@ -430,10 +411,6 @@ struct BentoHomeView: View {
 
     private func shareCard(mini: Bool) -> some View {
         let activeFileCount = activeSharedFilesCount
-        let peerLimit = mini ? 1 : 2
-        let additionalRows = max(0, min(peerLimit, lanShareManager.peers.count) - 1)
-            + (activeFileCount > 0 ? 1 : 0)
-        let height = mini ? 46 : Self.actionTileHeight + 16 * CGFloat(additionalRows)
 
         return BentoActionTile(
             title: L10n.t("Share"),
@@ -445,13 +422,14 @@ struct BentoHomeView: View {
                 if !mini && activeFileCount > 0 {
                     Text(L10n.plural("%lld files", count: activeFileCount,
                                      defaultOne: "%lld file", defaultOther: "%lld files"))
+                } else {
+                    nearbyShareDevices(limit: 1)
                 }
-                nearbyShareDevices(limit: peerLimit)
             }
         ) {
             appModel.navigate(to: .share)
         }
-        .frame(height: height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .topTrailing) {
             if activeFileCount > 0 {
                 BentoStatusDot(color: palette.red)
@@ -1029,12 +1007,32 @@ private struct BentoRecentRow: View {
                     }
                     .accessibilityLabel(job.isUpload ? L10n.t("Retry upload") : L10n.t("Retry download"))
                 }
+
+                if isHovering {
+                    BentoRoundButton(
+                        systemImage: "trash",
+                        help: L10n.t("Remove from history"),
+                        palette: palette,
+                        size: 24,
+                        iconSize: 10
+                    ) {
+                        downloads.removeJob(jobID: job.id)
+                    }
+                    .accessibilityLabel(L10n.t("Remove from history"))
+                }
             }
             .padding(.vertical, 10)
             .background(isHovering ? palette.soft.opacity(0.55) : Color.clear)
             .contentShape(Rectangle())
         }
         .onHover { isHovering = $0 }
+        .contextMenu {
+            Button(role: .destructive) {
+                downloads.removeJob(jobID: job.id)
+            } label: {
+                Label(L10n.t("Remove from history"), systemImage: "trash")
+            }
+        }
     }
 
     private var rowSummary: some View {

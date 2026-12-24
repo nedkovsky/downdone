@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ExternalLink, Folder, FolderOpen, Globe, Image as ImageIcon, Link2, Magnet, Radio, ShieldCheck, X } from 'lucide-react';
+import { ExternalLink, FileDown, Folder, FolderOpen, Globe, Image as ImageIcon, Link2, Magnet, Radio, ShieldCheck, X } from 'lucide-react';
+import { open } from '@tauri-apps/plugin-dialog';
 import { api } from '../api/tauri';
 import { createTranslator } from '../i18n/translations';
 import { errorMessage } from './RenameAccountModal';
@@ -26,6 +27,7 @@ export interface LinkDownloadModalProps {
   onClose: () => void;
   onEnqueued: (message?: string) => void;
   onOpenMagnet: (magnetUri: string) => void;
+  onOpenTorrentFile?: (torrentPath: string) => void;
   onStartP2pReceive: (
     link: { sessionId: string; secret: string; signalingOrigin: string },
     destinationDir: string,
@@ -57,6 +59,7 @@ export function LinkDownloadModal({
   onClose,
   onEnqueued,
   onOpenMagnet,
+  onOpenTorrentFile,
   onStartP2pReceive,
 }: LinkDownloadModalProps) {
   const t = createTranslator(settings.language);
@@ -165,6 +168,23 @@ export function LinkDownloadModal({
     try {
       const picked = await api.pickDownloadFolder(destinationDir || settings.defaultDownloadDir);
       if (picked) setDestinationDir(picked);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const pickTorrentFile = async () => {
+    if (!onOpenTorrentFile) return;
+    try {
+      const picked = await open({
+        title: t('openTorrentFile'),
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'Torrent', extensions: ['torrent'] }],
+      });
+      if (typeof picked === 'string' && picked.trim()) {
+        onOpenTorrentFile(picked);
+      }
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -410,6 +430,18 @@ export function LinkDownloadModal({
             <button type="submit" className="primary" disabled={resolving || !urlInput.trim()}>
               {resolving ? t('resolving') : t('resolve')}
             </button>
+            {onOpenTorrentFile && (
+              <button
+                type="button"
+                disabled={resolving}
+                title={t('openTorrentFile')}
+                aria-label={t('openTorrentFile')}
+                onClick={() => void pickTorrentFile()}
+              >
+                <FileDown size={14} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                .torrent
+              </button>
+            )}
           </div>
         </form>
 

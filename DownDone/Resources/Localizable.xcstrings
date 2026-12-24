@@ -13262,108 +13262,108 @@
         }
       }
     },
-    "Any links": {
+    "Any links & torrents": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Any links"
+            "value": "Any links & torrents"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Любые ссылки"
+            "value": "Любые ссылки и торренты"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "任意链接"
+            "value": "任意链接和种子"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "任何連結"
+            "value": "任意連結與種子"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cualquier enlace"
+            "value": "Enlaces y torrents"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alle Links"
+            "value": "Beliebige Links & Torrents"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tous les liens"
+            "value": "Tous liens et torrents"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべてのリンク"
+            "value": "あらゆるリンクとトレント"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "모든 링크"
+            "value": "모든 링크 및 토렌트"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Quaisquer links"
+            "value": "Qualquer link e torrent"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Qualsiasi link"
+            "value": "Qualsiasi link e torrent"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tüm bağlantılar"
+            "value": "Her türlü bağlantı ve torrent"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dowolne linki"
+            "value": "Dowolne linki i torrenty"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Будь-які посилання"
+            "value": "Будь-які посилання й торенти"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Elke link"
+            "value": "Alle links en torrents"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Semua tautan"
+            "value": "Semua tautan & torrent"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mọi liên kết"
+            "value": "Mọi liên kết & torrent"
           }
         }
       }
@@ -86932,6 +86932,112 @@
         }
       }
     },
+    "Remove from history": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove from history"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Удалить из истории"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从历史记录中移除"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "從歷史紀錄中移除"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eliminar del historial"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aus Verlauf entfernen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retirer de l'historique"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴から削除"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기록에서 제거"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remover do histórico"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rimuovi dalla cronologia"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geçmişten kaldır"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usuń z historii"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Видалити з історії"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uit geschiedenis verwijderen"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hapus dari riwayat"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Xóa khỏi lịch sử"
+          }
+        }
+      }
+    },
     "Remove from list": {
       "localizations": {
         "en": {
@@ -147168,6 +147274,112 @@
         }
       }
     },
+    "Drop files or folders to upload to “%@”": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drop files or folders to upload to “%@”"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перетащите файлы или папки для загрузки в «%@»"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖放文件或文件夹以上传到“%@”"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖放檔案或資料夾以上傳至「%@」"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suelta archivos o carpetas para subirlos a «%@»"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dateien oder Ordner zum Hochladen in „%@“ ablegen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Déposez des fichiers ou dossiers pour les envoyer vers « %@ »"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルまたはフォルダをドロップして「%@」にアップロード"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@”에 업로드할 파일이나 폴더를 놓으세요"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Solte arquivos ou pastas para enviar para “%@”"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trascina file o cartelle per caricarli in “%@”"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” konumuna yüklemek için dosya veya klasör bırakın"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upuść pliki lub foldery, aby przesłać do „%@”"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перетягніть файли або папки для завантаження до «%@»"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sleep bestanden of mappen hierheen om te uploaden naar ‘%@’"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letakkan file atau folder untuk diunggah ke “%@”"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thả tệp hoặc thư mục để tải lên “%@”"
+          }
+        }
+      }
+    },
     "Drop on a device to send, or anywhere else to add to the list": {
       "localizations": {
         "en": {
@@ -149624,6 +149836,112 @@
           "stringUnit": {
             "state": "translated",
             "value": "Lỗi tải lên không xác định."
+          }
+        }
+      }
+    },
+    "Up one level": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up one level"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "На уровень выше"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回上一级"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回上一層"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subir un nivel"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine Ebene höher"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dossier parent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上の階層へ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "상위 폴더로"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subir um nível"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Livello superiore"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Üst klasöre çık"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Poziom wyżej"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "На рівень вище"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Een niveau omhoog"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Naik satu tingkat"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lên một cấp"
           }
         }
       }

@@ -157,7 +157,32 @@ struct LinkDownloadSheet: View {
                 viewModel.linkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || viewModel.isResolving
             )
+
+            Button {
+                chooseLocalTorrentFile()
+            } label: {
+                Label(".torrent", systemImage: "doc.badge.plus")
+            }
+            .help(L10n.t("Open torrent file"))
+            .accessibilityLabel(L10n.t("Open torrent file"))
+            .disabled(viewModel.isResolving)
         }
+    }
+
+    private func chooseLocalTorrentFile() {
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("Open torrent file")
+        panel.prompt = L10n.t("Open")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        if let type = UTType(filenameExtension: "torrent") {
+            panel.allowedContentTypes = [type]
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        viewModel.loadTorrentFile(url)
+        viewModel.refreshExistingTorrentSession(using: downloads)
     }
 
     // MARK: - State content (компактная карточка)

@@ -8,6 +8,7 @@ struct FileRowView: View {
     let onDownload: () -> Void
     var onPreview: (() -> Void)? = nil
     var onOpenArchive: (() -> Void)? = nil
+    var handlesDoubleTap: Bool = true
 
     private var isZipArchive: Bool {
         !item.isDirectory && item.name.lowercased().hasSuffix(".zip")
@@ -84,6 +85,7 @@ struct FileRowView: View {
         .padding(.vertical, 4)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
+            guard handlesDoubleTap else { return }
             if isZipArchive, let onOpenArchive {
                 onOpenArchive()
             } else {
@@ -150,14 +152,16 @@ struct BrowserHeader: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: onBack) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 13, weight: .semibold))
+            if canGoBack {
+                Button(action: onBack) {
+                    Image(systemName: "arrow.turn.left.up")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(L10n.t("Up one level"))
+                .accessibilityLabel(L10n.t("Up one level"))
             }
-            .buttonStyle(.borderless)
-            .disabled(!canGoBack)
-            .help(L10n.t("Back"))
-            .accessibilityLabel(L10n.t("Back"))
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {

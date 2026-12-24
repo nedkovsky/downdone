@@ -4,6 +4,7 @@ import {
   getCurrentWindow,
   LogicalSize,
   PhysicalPosition,
+  PhysicalSize,
   type Window as TauriWindow,
 } from '@tauri-apps/api/window';
 
@@ -18,19 +19,22 @@ async function resizeWindow(appWindow: TauriWindow, size: LogicalSize) {
     return;
   }
 
-  const [inner, outer, position] = await Promise.all([
+  const [inner, outer, position, windowScale] = await Promise.all([
     appWindow.innerSize(),
     appWindow.outerSize(),
     appWindow.outerPosition(),
+    appWindow.scaleFactor(),
   ]);
-  const { workArea, scaleFactor } = monitor;
-  const requested = size.toPhysical(scaleFactor);
-  const frameWidth = outer.width - inner.width;
-  const frameHeight = outer.height - inner.height;
-  const width = Math.min(Math.round(requested.width), workArea.size.width - frameWidth);
-  const height = Math.min(Math.round(requested.height), workArea.size.height - frameHeight);
+  const { workArea } = monitor;
+  const requested = size.toPhysical(windowScale);
+  const frameWidth = Math.max(0, Math.min(outer.width - inner.width, Math.round(64 * windowScale)));
+  const frameHeight = Math.max(0, Math.min(outer.height - inner.height, Math.round(96 * windowScale)));
+  const maxWidth = Math.max(Math.round(320 * windowScale), workArea.size.width - frameWidth);
+  const maxHeight = Math.max(Math.round(320 * windowScale), workArea.size.height - frameHeight);
+  const width = Math.min(Math.round(requested.width), maxWidth);
+  const height = Math.min(Math.round(requested.height), maxHeight);
 
-  await appWindow.setSize(new LogicalSize(width / scaleFactor, height / scaleFactor));
+  await appWindow.setSize(new PhysicalSize(width, height));
 
   const { x: left, y: top } = workArea.position;
   const right = left + workArea.size.width;
@@ -67,12 +71,18 @@ export function useWindowLayout(onError: (error: unknown) => void) {
         normalWindow.current = null;
       } else {
         const maximized = await appWindow.isMaximized();
-        if (maximized) await appWindow.unmaximize();
-        const [size, scaleFactor] = await Promise.all([
-          appWindow.innerSize(),
-          appWindow.scaleFactor(),
-        ]);
-        normalWindow.current = { size: size.toLogical(scaleFactor), maximized };
+        if (maximized) {
+          await appWindow.unmaximize();
+          // Let Windows finish SW_RESTORE before reading frame metrics or resizing.
+          await new Promise((resolve) => window.setTimeout(resolve, 60));
+          normalWindow.current = { size: defaultSize, maximized: true };
+        } else {
+          const [size, scaleFactor] = await Promise.all([
+            appWindow.innerSize(),
+            appWindow.scaleFactor(),
+          ]);
+          normalWindow.current = { size: size.toLogical(scaleFactor), maximized: false };
+        }
         await resizeWindow(appWindow, miniSize);
       }
     } catch (error) {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Archive, Eye } from 'lucide-react';
+import { Archive, CornerLeftUp, Eye, Upload } from 'lucide-react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { ask, open } from '@tauri-apps/plugin-dialog';
 import { ArchiveBrowserView } from '../components/ArchiveBrowserView';
 import { CloudPreviewModal, type PreviewModalItem } from '../components/CloudPreviewModal';
@@ -82,10 +83,22 @@ export function StorageBrowserView({
     archiveSessionId?: string;
   } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ item: StorageItemDto; x: number; y: number } | null>(null);
+  const [isDropTargeted, setIsDropTargeted] = useState(false);
   const loadSequence = useRef(0);
   const seenUploads = useRef<Set<string>>(new Set());
   const previousAccount = useRef(accountId);
   const account = accounts.find((a) => a.id === accountId);
+  const accountRef = useRef(account);
+  const pathRef = useRef(path);
+  const itemsRef = useRef(items);
+  const openedArchiveRef = useRef(openedArchive);
+  const busyRef = useRef(busy);
+  const handleDropRef = useRef<(paths: string[]) => void>(() => {});
+  accountRef.current = account;
+  pathRef.current = path;
+  itemsRef.current = items;
+  openedArchiveRef.current = openedArchive;
+  busyRef.current = busy;
 
   // Ignore stale listings so switching accounts or folders cannot overwrite
   // the current account/path with a previous response.
@@ -239,11 +252,14 @@ export function StorageBrowserView({
       if (event.code === 'Space' && activePreviewCandidate) {
         event.preventDefault();
         openPreviewForItem(activePreviewCandidate);
+      } else if (event.altKey && event.key === 'ArrowUp' && path) {
+        event.preventDefault();
+        setPath(path.split('/').filter(Boolean).slice(0, -1).join('/'));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activePreviewCandidate, openPreviewForItem, openedArchive, planRequest, previewSession]);
+  }, [activePreviewCandidate, openPreviewForItem, openedArchive, path, planRequest, previewSession]);
 
   const toggle = (id: string) =>
     setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
@@ -331,7 +347,7 @@ export function StorageBrowserView({
     // switches accounts or folders; uploads must not retarget.
     const destinationAccount = account;
     const parentPath = path;
-    const existingNames = new Set(items.map((i) => i.name));
+    const existingByName = new Map(items.map((i) => [i.name, i]));
     const destination = remoteDisplayPath(destinationAccount, parentPath);
     if (destinationAccount.uploadAuthorization === 'requiresReconnect') {
       await promptReconnect();
@@ -353,10 +369,10 @@ export function StorageBrowserView({
       if (!paths.length) return;
       await enqueueUploads(
         paths,
-        files,
+        files ? 'files' : 'folders',
         destinationAccount,
         parentPath,
-        existingNames,
+        existingByName,
         destination,
       );
     } catch (e) {
@@ -366,15 +382,15 @@ export function StorageBrowserView({
 
   async function enqueueUploads(
     paths: string[],
-    areFiles: boolean,
+    mode: 'files' | 'folders' | 'mixed',
     destinationAccount: AccountDto,
     parentPath: string,
-    existingNames: Set<string>,
+    existingByName: Map<string, StorageItemDto>,
     destination: string,
   ) {
     setBusy(true);
     try {
-      const conflicting = paths.filter((p) => existingNames.has(localItemName(p)));
+      const conflicting = paths.filter((p) => existingByName.has(localItemName(p)));
       let choice: 'cancel' | 'skip' | 'replace' = 'skip';
       if (conflicting.length > 0) {
         choice = await onConflict(
@@ -386,24 +402,31 @@ export function StorageBrowserView({
         );
         if (choice === 'cancel') return;
       }
-      const items = paths
-        .filter((p) => !areFiles || choice !== 'skip' || !existingNames.has(localItemName(p)))
+      const itemsToUpload = paths
+        .filter((p) => {
+          const name = localItemName(p);
+          const existing = existingByName.get(name);
+          if (!existing || choice !== 'skip') return true;
+          if (mode === 'files') return false;
+          if (mode === 'folders') return true;
+          return existing.isDirectory;
+        })
         .map((localPath) => {
           const name = localItemName(localPath);
           return {
             localPath,
-            allowOverwrite: choice === 'replace' && existingNames.has(name),
+            allowOverwrite: choice === 'replace' && existingByName.has(name),
           };
         });
-      if (!items.length) return;
+      if (!itemsToUpload.length) return;
       await api.enqueueUploads({
         accountId: destinationAccount.id,
         remoteParentPath: parentPath,
-        items,
+        items: itemsToUpload,
       });
       onToast(
         t('uploadQueued', {
-          count: items.length,
+          count: itemsToUpload.length,
           destination,
         }),
       );
@@ -422,6 +445,69 @@ export function StorageBrowserView({
       setBusy(false);
     }
   }
+
+  handleDropRef.current = (droppedPaths: string[]) => {
+    const destinationAccount = accountRef.current;
+    if (!destinationAccount || openedArchiveRef.current || busyRef.current || !droppedPaths.length) {
+      return;
+    }
+    const parentPath = pathRef.current;
+    const existingByName = new Map(itemsRef.current.map((i) => [i.name, i]));
+    const destination = remoteDisplayPath(destinationAccount, parentPath);
+    void (async () => {
+      if (destinationAccount.uploadAuthorization === 'requiresReconnect') {
+        await promptReconnect();
+        return;
+      }
+      if (destinationAccount.uploadAuthorization === 'unsupported') {
+        setError(t('uploadUnavailable'));
+        return;
+      }
+      await enqueueUploads(
+        droppedPaths,
+        'mixed',
+        destinationAccount,
+        parentPath,
+        existingByName,
+        destination,
+      );
+    })();
+  };
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const payload = event.payload;
+          if (payload.type === 'enter' || payload.type === 'over') {
+            if (!openedArchiveRef.current && accountRef.current) {
+              setIsDropTargeted(true);
+            }
+          } else if (payload.type === 'leave') {
+            setIsDropTargeted(false);
+          } else if (payload.type === 'drop') {
+            setIsDropTargeted(false);
+            const dropped = payload.paths ?? [];
+            if (dropped.length > 0) {
+              handleDropRef.current(dropped);
+            }
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // ignore outside Tauri webview (e.g. vite dev in browser)
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const parts = path.split('/').filter(Boolean);
   const destination = account ? remoteDisplayPath(account, path) : '';
@@ -525,7 +611,15 @@ export function StorageBrowserView({
 
   return (
     <main className="page">
-      <section className="bento-card panel">
+      <section className={`bento-card panel storage-panel ${isDropTargeted ? 'storage-drop-target' : ''}`}>
+        {isDropTargeted && (
+          <div className="storage-drop-overlay" aria-hidden="true">
+            <div className="storage-drop-badge">
+              <Upload size={16} />
+              <span>{t('dropToUpload', { destination })}</span>
+            </div>
+          </div>
+        )}
         <div className="toolbar">
           <ProviderIcon provider={account?.provider} size={20} />
           <select
@@ -539,9 +633,6 @@ export function StorageBrowserView({
               </option>
             ))}
           </select>
-          <button disabled={!path} onClick={() => setPath(parts.slice(0, -1).join('/'))}>
-            {t('back')}
-          </button>
           <button onClick={() => setRefresh((n) => n + 1)}>
             {ru ? 'Обновить' : 'Refresh'}
           </button>
@@ -568,6 +659,17 @@ export function StorageBrowserView({
           </button>
         </div>
         <div className="breadcrumbs">
+          {path && (
+            <button
+              type="button"
+              className="round-button sm"
+              title={t('upOneLevel')}
+              aria-label={t('upOneLevel')}
+              onClick={() => setPath(parts.slice(0, -1).join('/'))}
+            >
+              <CornerLeftUp size={13} />
+            </button>
+          )}
           <button className="text-button" onClick={() => setPath('')}>
             {account?.displayName}
           </button>

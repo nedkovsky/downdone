@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct StorageBrowserView: View {
     @EnvironmentObject private var accountManager: AccountManager
@@ -9,10 +10,12 @@ struct StorageBrowserView: View {
     var onOpenSettings: () -> Void = {}
 
     @State private var selection: Set<StorageItem.ID> = []
+    @State private var selectionAnchor: StorageItem.ID?
+    @State private var isDropTargeted = false
     @State private var uploadNotice: String?
     @State private var seenCompletedUploadIDs: Set<UUID> = []
     @State private var planRequest: CloudPlanRequest?
-    @State private var spaceKeyMonitor: Any?
+    @State private var keyboardMonitor: Any?
     @StateObject private var archiveViewModel = ArchiveBrowserViewModel()
     @State private var openedArchiveItem: StorageItem?
 
@@ -45,27 +48,33 @@ struct StorageBrowserView: View {
         }
         .onChange(of: viewModel.connection?.id) { _, _ in
             selection = []
+            selectionAnchor = nil
             archiveViewModel.close()
             openedArchiveItem = nil
             rememberExistingUploadCompletions()
         }
         .onChange(of: viewModel.currentPath) { _, _ in
             selection = []
+            selectionAnchor = nil
             archiveViewModel.close()
             openedArchiveItem = nil
         }
         .onChange(of: viewModel.items) { _, items in
-            selection = selection.intersection(Set(items.map(\.id)))
+            let validIDs = Set(items.map(\.id))
+            selection = selection.intersection(validIDs)
+            if let anchor = selectionAnchor, !validIDs.contains(anchor) {
+                selectionAnchor = nil
+            }
         }
         .onChange(of: downloads.jobs) { _, _ in
             refreshAfterCompletedUploads()
         }
         .onAppear {
             rememberExistingUploadCompletions()
-            installSpaceMonitor()
+            installKeyboardMonitor()
         }
         .onDisappear {
-            removeSpaceMonitor()
+            removeKeyboardMonitor()
         }
     }
 
@@ -238,30 +247,221 @@ struct StorageBrowserView: View {
                 fileList
             }
         }
+        .overlay {
+            if isDropTargeted, let connection = viewModel.connection {
+                let destination = remoteDisplayPath(connection, path: viewModel.currentPath)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(
+                                    Color.accentColor,
+                                    style: StrokeStyle(lineWidth: 2, dash: [6, 4])
+                                )
+                        )
+                        .padding(10)
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                        Text(L10n.f("Drop files or folders to upload to “%@”", destination))
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(
+                        Capsule()
+                            .fill(.regularMaterial)
+                            .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
+                    )
+                    .padding(.horizontal, 24)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedUploadProviders(providers)
+        }
     }
 
     private var fileList: some View {
-        List(selection: $selection) {
-            ForEach(viewModel.items) { item in
-                FileRowView(
-                    item: item,
-                    onOpen: {
-                        Task { await viewModel.open(item) }
-                    },
-                    onDownload: {
-                        downloadFromContextMenu(item)
-                    },
-                    onPreview: {
-                        openPreview(for: item)
-                    },
-                    onOpenArchive: {
-                        openArchive(item)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 1) {
+                ForEach(viewModel.items) { item in
+                    let isSelected = selection.contains(item.id)
+                    FileRowView(
+                        item: item,
+                        onOpen: {
+                            Task { await viewModel.open(item) }
+                        },
+                        onDownload: {
+                            downloadFromContextMenu(item)
+                        },
+                        onPreview: {
+                            openPreview(for: item)
+                        },
+                        onOpenArchive: {
+                            openArchive(item)
+                        },
+                        handlesDoubleTap: false
+                    )
+                    .padding(.horizontal, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                    )
+                    .overlay {
+                        CloudFileDragOverlay(
+                            item: item,
+                            draggedItemsProvider: { itemsToDrag(startingWith: item) },
+                            downloads: downloads,
+                            onMouseDownSelect: { flags in
+                                handleRowMouseDown(item: item, modifiers: flags)
+                            },
+                            onMouseUpClick: { clickCount, flags in
+                                handleRowMouseUp(item: item, clickCount: clickCount, modifiers: flags)
+                            }
+                        )
                     }
-                )
-                .tag(item.id)
+                    .contextMenu {
+                        rowContextMenu(for: item)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            selection = []
+            selectionAnchor = nil
+        }
+    }
+
+    @ViewBuilder
+    private func rowContextMenu(for item: StorageItem) -> some View {
+        let isZip = !item.isDirectory && item.name.lowercased().hasSuffix(".zip")
+        if isZip {
+            Button {
+                openArchive(item)
+            } label: {
+                Label(L10n.t("Open archive"), systemImage: "doc.zipper")
+            }
+            Button {
+                downloadFromContextMenu(item)
+            } label: {
+                Label(L10n.t("Download entire archive"), systemImage: "arrow.down.circle")
+            }
+        } else {
+            if !item.isDirectory && PreviewFormat.isSupported(fileName: item.name, mimeType: item.mimeType) {
+                Button {
+                    openPreview(for: item)
+                } label: {
+                    Label(L10n.t("Preview"), systemImage: "eye")
+                }
+                Divider()
+            }
+
+            Button {
+                downloadFromContextMenu(item)
+            } label: {
+                Label(L10n.t("Download"), systemImage: "arrow.down.circle")
+            }
+
+            if item.isDirectory {
+                Divider()
+                Button(L10n.t("Open")) {
+                    Task { await viewModel.open(item) }
+                }
             }
         }
-        .listStyle(.inset(alternatesRowBackgrounds: false))
+    }
+
+    private func handleRowMouseDown(item: StorageItem, modifiers: NSEvent.ModifierFlags) {
+        if modifiers.contains(.command) || modifiers.contains(.shift) {
+            return
+        }
+        if !selection.contains(item.id) {
+            selection = [item.id]
+            selectionAnchor = item.id
+        }
+    }
+
+    private func handleRowMouseUp(
+        item: StorageItem,
+        clickCount: Int,
+        modifiers: NSEvent.ModifierFlags
+    ) {
+        if clickCount == 2 {
+            if item.isDirectory {
+                Task { await viewModel.open(item) }
+            } else if item.name.lowercased().hasSuffix(".zip") {
+                openArchive(item)
+            } else if PreviewFormat.isSupported(fileName: item.name, mimeType: item.mimeType) {
+                openPreview(for: item)
+            }
+            return
+        }
+
+        if modifiers.contains(.command) {
+            if selection.contains(item.id) {
+                selection.remove(item.id)
+            } else {
+                selection.insert(item.id)
+            }
+            selectionAnchor = item.id
+        } else if modifiers.contains(.shift),
+                  let anchorID = selectionAnchor,
+                  let anchorIndex = viewModel.items.firstIndex(where: { $0.id == anchorID }),
+                  let targetIndex = viewModel.items.firstIndex(where: { $0.id == item.id }) {
+            let lower = min(anchorIndex, targetIndex)
+            let upper = max(anchorIndex, targetIndex)
+            selection = Set(viewModel.items[lower...upper].map(\.id))
+        } else {
+            selection = [item.id]
+            selectionAnchor = item.id
+        }
+    }
+
+    private func itemsToDrag(startingWith item: StorageItem) -> [StorageItem] {
+        if selection.contains(item.id) {
+            return viewModel.items.filter { selection.contains($0.id) }
+        }
+        return [item]
+    }
+
+    private func handleDroppedUploadProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard let connection = viewModel.connection, !providers.isEmpty else { return false }
+        let parentPath = viewModel.currentPath
+        let existingNames = Set(viewModel.items.map(\.name))
+        let destination = remoteDisplayPath(connection, path: parentPath)
+        let collector = DroppedFileURLCollector(expected: providers.count) { urls in
+            var seenPaths: Set<String> = []
+            let uniqueURLs = urls.filter { seenPaths.insert($0.standardizedFileURL.path).inserted }
+            guard !uniqueURLs.isEmpty else { return }
+            Task { @MainActor in
+                await enqueueUploads(
+                    urls: uniqueURLs,
+                    connection: connection,
+                    parentPath: parentPath,
+                    existingNames: existingNames,
+                    destination: destination
+                )
+            }
+        }
+        for (index, provider) in providers.enumerated() {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                let fileURL = url?.isFileURL == true ? url : nil
+                Task { @MainActor in collector.add(fileURL, at: index) }
+            }
+        }
+        return true
     }
 
     // MARK: - Upload
@@ -576,36 +776,89 @@ struct StorageBrowserView: View {
         archiveViewModel.openArchive(target: target, archiveName: item.name, knownSize: item.size)
     }
 
-    private func installSpaceMonitor() {
-        removeSpaceMonitor()
-        spaceKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 49,
-                  !previewService.isPresented,
+    private func installKeyboardMonitor() {
+        removeKeyboardMonitor()
+        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard !previewService.isPresented,
                   planRequest == nil,
                   NSApp.modalWindow == nil,
                   let window = NSApp.keyWindow,
                   !(window.firstResponder is NSTextView) else {
                 return event
             }
-            if archiveViewModel.isActive,
-               case .open(let index) = archiveViewModel.state,
-               let target = archiveViewModel.target,
-               let entry = archiveViewModel.selectedPreviewableEntry {
-                openArchiveEntryPreview(entry, index: index, target: target)
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+            if event.keyCode == 49, modifiers.isEmpty {
+                if archiveViewModel.isActive,
+                   case .open(let index) = archiveViewModel.state,
+                   let target = archiveViewModel.target,
+                   let entry = archiveViewModel.selectedPreviewableEntry {
+                    openArchiveEntryPreview(entry, index: index, target: target)
+                    return nil
+                }
+                if !archiveViewModel.isActive, let item = selectedPreviewItem {
+                    openPreview(for: item)
+                    return nil
+                }
+                return event
+            }
+
+            guard !archiveViewModel.isActive else { return event }
+
+            // ⌘↑ navigates up one folder level.
+            if event.keyCode == 126, modifiers == .command {
+                guard viewModel.canGoBack else { return event }
+                Task { await viewModel.goBack() }
                 return nil
             }
-            if !archiveViewModel.isActive, let item = selectedPreviewItem {
-                openPreview(for: item)
+
+            // ⌘A selects all items in the current folder.
+            if event.keyCode == 0, modifiers == .command {
+                selection = Set(viewModel.items.map(\.id))
+                selectionAnchor = viewModel.items.first?.id
                 return nil
             }
+
+            // ↑ / ↓ moves selection through items.
+            if (event.keyCode == 126 || event.keyCode == 125), modifiers.isEmpty {
+                let items = viewModel.items
+                guard !items.isEmpty else { return event }
+                let delta = event.keyCode == 125 ? 1 : -1
+                if let current = selectionAnchor,
+                   let index = items.firstIndex(where: { $0.id == current }) {
+                    let next = max(0, min(items.count - 1, index + delta))
+                    let target = items[next]
+                    selection = [target.id]
+                    selectionAnchor = target.id
+                } else {
+                    let target = delta > 0 ? items[0] : items[items.count - 1]
+                    selection = [target.id]
+                    selectionAnchor = target.id
+                }
+                return nil
+            }
+
+            // Return opens the single selected folder or ZIP archive.
+            if event.keyCode == 36, modifiers.isEmpty, selection.count == 1,
+               let id = selection.first,
+               let item = viewModel.items.first(where: { $0.id == id }) {
+                if item.isDirectory {
+                    Task { await viewModel.open(item) }
+                    return nil
+                } else if item.name.lowercased().hasSuffix(".zip") {
+                    openArchive(item)
+                    return nil
+                }
+            }
+
             return event
         }
     }
 
-    private func removeSpaceMonitor() {
-        if let spaceKeyMonitor {
-            NSEvent.removeMonitor(spaceKeyMonitor)
-            self.spaceKeyMonitor = nil
+    private func removeKeyboardMonitor() {
+        if let keyboardMonitor {
+            NSEvent.removeMonitor(keyboardMonitor)
+            self.keyboardMonitor = nil
         }
     }
 
@@ -895,5 +1148,235 @@ private struct CloudDownloadPlanSheet: View {
                 self.error = error.localizedDescription
             }
         }
+    }
+}
+
+// MARK: - Native Cloud Drag-Out (File Promises)
+
+@MainActor
+private enum CloudFileDragSessionRegistry {
+    private static var active: [ObjectIdentifier: CloudFileDragPromiseSession] = [:]
+
+    static func retain(_ session: CloudFileDragPromiseSession) {
+        active[ObjectIdentifier(session)] = session
+    }
+
+    static func release(_ session: CloudFileDragPromiseSession) {
+        active.removeValue(forKey: ObjectIdentifier(session))
+    }
+}
+
+private struct UncheckedPromiseCompletion: @unchecked Sendable {
+    let call: (Error?) -> Void
+}
+
+private final class CloudFileDragPromiseSession: NSObject, NSFilePromiseProviderDelegate, NSDraggingSource, @unchecked Sendable {
+    let items: [StorageItem]
+    private let downloads: DownloadManager
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.downdone.cloud-drag-promise"
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private let lock = NSLock()
+    private var inFlightWrites = 0
+    private var draggingEnded = false
+
+    init(items: [StorageItem], downloads: DownloadManager) {
+        self.items = items
+        self.downloads = downloads
+        super.init()
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        context == .outsideApplication ? .copy : []
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        let shouldRelease = lock.withLock { () -> Bool in
+            draggingEnded = true
+            return inFlightWrites == 0
+        }
+        if shouldRelease {
+            Task { @MainActor in
+                CloudFileDragSessionRegistry.release(self)
+            }
+        }
+    }
+
+    func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        fileNameForType fileType: String
+    ) -> String {
+        guard let item = filePromiseProvider.userInfo as? StorageItem else { return "file" }
+        let sanitized = item.name
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return sanitized.isEmpty ? "file" : sanitized
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        queue
+    }
+
+    func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        writePromiseTo url: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        lock.withLock { inFlightWrites += 1 }
+        let item = filePromiseProvider.userInfo as? StorageItem
+        let finish = UncheckedPromiseCompletion(call: completionHandler)
+        Task { @MainActor in
+            let error = await self.performDownload(item: item, to: url)
+            finish.call(error)
+            let shouldRelease = self.lock.withLock { () -> Bool in
+                self.inFlightWrites -= 1
+                return self.draggingEnded && self.inFlightWrites == 0
+            }
+            if shouldRelease {
+                CloudFileDragSessionRegistry.release(self)
+            }
+        }
+    }
+
+    @MainActor
+    private func performDownload(item: StorageItem?, to url: URL) async -> Error? {
+        guard let item else {
+            return NSError(
+                domain: "DownDone.CloudDrag",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: L10n.t("Download failed")]
+            )
+        }
+        let request = DownloadRequest(
+            accountID: item.accountID,
+            remoteName: item.remoteName,
+            providerID: item.providerID,
+            engineID: item.engineID,
+            resourceType: item.isDirectory ? .folder : .file,
+            sourcePath: item.path,
+            name: item.name,
+            isDirectory: item.isDirectory,
+            expectedSize: item.isDirectory ? nil : item.size,
+            destinationURL: url,
+            allowOverwrite: true
+        )
+        let ids = downloads.enqueue([request])
+        guard let jobID = ids.first else {
+            return NSError(
+                domain: "DownDone.CloudDrag",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: L10n.t("Download failed")]
+            )
+        }
+        let finished = await downloads.waitForTerminalStatus(jobID: jobID)
+        switch finished?.status {
+        case .completed:
+            return nil
+        case .cancelled:
+            return CocoaError(.userCancelled)
+        default:
+            return NSError(
+                domain: "DownDone.CloudDrag",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: finished?.errorMessage ?? L10n.t("Download failed")]
+            )
+        }
+    }
+}
+
+private struct CloudFileDragOverlay: NSViewRepresentable {
+    let item: StorageItem
+    let draggedItemsProvider: () -> [StorageItem]
+    let downloads: DownloadManager
+    let onMouseDownSelect: (NSEvent.ModifierFlags) -> Void
+    let onMouseUpClick: (Int, NSEvent.ModifierFlags) -> Void
+
+    func makeNSView(context: Context) -> CloudFileDragOverlayNSView {
+        let view = CloudFileDragOverlayNSView()
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ nsView: CloudFileDragOverlayNSView, context: Context) {
+        nsView.draggedItemsProvider = draggedItemsProvider
+        nsView.downloads = downloads
+        nsView.onMouseDownSelect = onMouseDownSelect
+        nsView.onMouseUpClick = onMouseUpClick
+    }
+}
+
+private final class CloudFileDragOverlayNSView: NSView {
+    var draggedItemsProvider: (() -> [StorageItem])?
+    var downloads: DownloadManager?
+    var onMouseDownSelect: ((NSEvent.ModifierFlags) -> Void)?
+    var onMouseUpClick: ((Int, NSEvent.ModifierFlags) -> Void)?
+
+    private var mouseDownEvent: NSEvent?
+    private var didStartDrag = false
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownEvent = event
+        didStartDrag = false
+        onMouseDownSelect?(event.modifierFlags)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !didStartDrag,
+              let down = mouseDownEvent,
+              let downloads,
+              let items = draggedItemsProvider?(),
+              !items.isEmpty else {
+            return
+        }
+        let distance = hypot(
+            event.locationInWindow.x - down.locationInWindow.x,
+            event.locationInWindow.y - down.locationInWindow.y
+        )
+        guard distance >= 4.0 else { return }
+
+        didStartDrag = true
+        let session = CloudFileDragPromiseSession(items: items, downloads: downloads)
+        CloudFileDragSessionRegistry.retain(session)
+
+        let basePoint = convert(down.locationInWindow, from: nil)
+        let draggingItems: [NSDraggingItem] = items.enumerated().map { index, item in
+            let fileType = item.isDirectory
+                ? UTType.folder.identifier
+                : UTType.data.identifier
+            let provider = NSFilePromiseProvider(fileType: fileType, delegate: session)
+            provider.userInfo = item
+            let dragItem = NSDraggingItem(pasteboardWriter: provider)
+            let icon = FileIconProvider.icon(for: item)
+            let offset = CGFloat(min(index, 4)) * 4
+            let frame = NSRect(
+                x: basePoint.x - 16 + offset,
+                y: basePoint.y - 16 - offset,
+                width: 32,
+                height: 32
+            )
+            dragItem.setDraggingFrame(frame, contents: icon)
+            return dragItem
+        }
+
+        beginDraggingSession(with: draggingItems, event: down, source: session)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if !didStartDrag {
+            onMouseUpClick?(event.clickCount, event.modifierFlags)
+        }
+        mouseDownEvent = nil
+        didStartDrag = false
     }
 }

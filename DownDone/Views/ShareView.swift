@@ -1134,7 +1134,7 @@ private struct ShareDropZoneDelegate: DropDelegate {
 
 /// Collects asynchronously loaded file URLs and delivers them once, in drop order.
 @MainActor
-private final class DroppedFileURLCollector {
+final class DroppedFileURLCollector {
     private var urls: [URL?]
     private var remaining: Int
     private let completion: @MainActor ([URL]) -> Void

@@ -92,3 +92,73 @@ test('activity detection blocks queued downloads, pending offers and ongoing loc
   assert.equal(hasActiveTransfers([], { incoming: [{}], transfers: [] }, false), true);
   assert.equal(hasActiveTransfers([], idle, true), true);
 });
+test('checkIfDue throttles repeated checks until minIntervalMs elapses', async () => {
+  let clock = 1_000_000;
+  let checks = 0;
+  let state: UpdateState | undefined;
+  const controller = new UpdateController(
+    async () => { checks++; return null; },
+    async () => false,
+    value => { state = value; },
+    () => clock,
+  );
+  assert.equal(await controller.checkIfDue(30_000, { silent: true }), true);
+  assert.equal(checks, 1);
+  assert.equal(state, undefined);
+  clock += 10_000;
+  assert.equal(await controller.checkIfDue(30_000, { silent: true }), false);
+  assert.equal(checks, 1);
+  clock += 20_000;
+  assert.equal(await controller.checkIfDue(30_000, { silent: true }), true);
+  assert.equal(checks, 2);
+  controller.dispose();
+});
+test('silent check ignores errors and preserves verified ready updates', async () => {
+  const h = harness();
+  let fail = false;
+  let active = false;
+  let state: UpdateState | undefined;
+  let checks = 0;
+  const controller = new UpdateController(
+    async () => { checks++; if (fail) throw new Error('offline'); return h.handle; },
+    async () => active,
+    value => { state = value; },
+  );
+  await controller.check({ silent: true });
+  assert.equal(state?.phase, 'available');
+  assert.equal(state?.availableVersion, '1.0.6');
+  fail = true;
+  await controller.check({ silent: true });
+  assert.equal(state?.phase, 'available');
+  assert.equal(state?.error, undefined);
+  h.handle.download = async () => { active = true; };
+  await controller.install();
+  assert.equal(state?.phase, 'ready');
+  fail = false;
+  await controller.check({ silent: true });
+  assert.equal(checks, 2);
+  assert.equal(state?.phase, 'ready');
+  controller.dispose();
+});
+test('silent check replaces an older available version with a newer release', async () => {
+  let version = '1.10.0';
+  let state: UpdateState | undefined;
+  const makeHandle = (v: string): UpdateHandle => ({
+    version: v,
+    download: async () => {},
+    install: async () => {},
+    close: async () => {},
+  });
+  const controller = new UpdateController(
+    async () => makeHandle(version),
+    async () => false,
+    value => { state = value; },
+  );
+  await controller.check({ silent: true });
+  assert.equal(state?.availableVersion, '1.10');
+  version = '1.11.0';
+  await controller.check({ silent: true });
+  assert.equal(state?.phase, 'available');
+  assert.equal(state?.availableVersion, '1.11');
+  controller.dispose();
+});

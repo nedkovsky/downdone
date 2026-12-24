@@ -410,6 +410,26 @@ final class AppModel: ObservableObject {
         activeRoute != .home
     }
 
+    var backButtonTitle: String {
+        guard activeRoute != .home else { return L10n.t("Back") }
+        let target = routeHistory.last(where: { route in
+            if case .storage(let id) = route {
+                return storageConnection(forID: id) != nil
+            }
+            return true
+        }) ?? .home
+        switch target {
+        case .home:
+            return L10n.t("Home")
+        case .storages:
+            return L10n.t("Clouds")
+        case .storage(let id):
+            return storageConnection(forID: id)?.displayName ?? target.defaultTitle
+        default:
+            return target.defaultTitle
+        }
+    }
+
     var currentRouteTitle: String {
         switch activeRoute {
         case .storage(let id):

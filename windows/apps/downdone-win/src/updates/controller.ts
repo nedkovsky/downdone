@@ -33,11 +33,19 @@ export class UpdateController {
   private checkUpdate: () => Promise<UpdateHandle | null>;
   private hasActiveWork: () => Promise<boolean>;
   private changed: (state: UpdateState) => void;
+  private now: () => number;
+  private lastCheckAttemptAt: number | null = null;
 
-  constructor(checkUpdate: () => Promise<UpdateHandle | null>, hasActiveWork: () => Promise<boolean>, changed: (state: UpdateState) => void) {
+  constructor(
+    checkUpdate: () => Promise<UpdateHandle | null>,
+    hasActiveWork: () => Promise<boolean>,
+    changed: (state: UpdateState) => void,
+    now: () => number = Date.now,
+  ) {
     this.checkUpdate = checkUpdate;
     this.hasActiveWork = hasActiveWork;
     this.changed = changed;
+    this.now = now;
   }
   setCurrentVersion(version: string) { this.patch({ currentVersion: publicVersion(version) }); }
   private patch(patch: Partial<UpdateState>) {
@@ -47,23 +55,44 @@ export class UpdateController {
   }
   private async close(handle: UpdateHandle | null) { await handle?.close().catch(() => {}); }
 
-  async check() {
+  async check(options?: { silent?: boolean }) {
+    const silent = Boolean(options?.silent);
     if (this.disposed || this.operating) return;
+    if (silent && this.verified) return;
     this.operating = true;
-    this.patch({ phase: 'checking', error: undefined });
+    this.lastCheckAttemptAt = this.now();
+    if (!silent) {
+      this.patch({ phase: 'checking', error: undefined });
+    }
     try {
       const next = await this.checkUpdate();
       if (this.disposed) { await this.close(next); return; }
       await this.close(this.handle);
       this.handle = next;
       this.verified = false;
-      this.patch({ phase: next ? 'available' : 'current', availableVersion: next ? publicVersion(next.version) : undefined, notes: next?.body, downloaded: 0, total: undefined });
+      if (next) {
+        this.patch({ phase: 'available', availableVersion: publicVersion(next.version), notes: next.body, downloaded: 0, total: undefined, error: undefined });
+      } else if (!(silent && this.state.phase === 'idle')) {
+        this.patch({ phase: 'current', availableVersion: undefined, notes: undefined, downloaded: 0, total: undefined, error: undefined });
+      }
     } catch {
-      this.patch({ phase: this.handle ? (this.verified ? 'ready' : 'available') : 'error', error: 'check' });
+      if (!silent) {
+        this.patch({ phase: this.handle ? (this.verified ? 'ready' : 'available') : 'error', error: 'check' });
+      }
     } finally {
       this.operating = false;
       if (this.disposed) { await this.close(this.handle); this.handle = null; }
     }
+  }
+
+  async checkIfDue(minIntervalMs: number, options?: { silent?: boolean }): Promise<boolean> {
+    if (this.disposed || this.operating) return false;
+    if (options?.silent && this.verified) return false;
+    if (this.lastCheckAttemptAt !== null && this.now() - this.lastCheckAttemptAt < minIntervalMs) {
+      return false;
+    }
+    await this.check(options);
+    return true;
   }
 
   async install() {

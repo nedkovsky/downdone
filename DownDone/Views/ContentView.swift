@@ -257,7 +257,7 @@ struct ContentView: View {
                 if appModel.canGoBack {
                     BentoHeaderButton(
                         palette: palette,
-                        help: L10n.t("Back"),
+                        help: appModel.backButtonTitle,
                         isActive: false
                     ) {
                         appModel.goBack()
@@ -266,7 +266,7 @@ struct ContentView: View {
                             Image(systemName: "chevron.left")
                                 .font(.system(size: 12, weight: .semibold))
                             if !isMini {
-                                Text(L10n.t("Back"))
+                                Text(appModel.backButtonTitle)
                                     .font(.system(size: 12.5, weight: .medium))
                             }
                         }
