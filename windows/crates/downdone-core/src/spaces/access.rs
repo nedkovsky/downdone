@@ -22,6 +22,8 @@ pub enum SharedSpaceAccessError {
     SpaceExpired,
     #[error("space closed")]
     SpaceClosed,
+    #[error("space paused")]
+    SpacePaused,
     #[error("invite not found")]
     InviteNotFound,
     #[error("invite revoked")]
@@ -135,6 +137,7 @@ impl<'a> SharedSpaceAccessController<'a> {
                 SpaceViewMode::List
             },
             state: SpaceState::Active,
+            manual_approval: false,
             created_at_ms: now_ms,
             expires_at_ms,
             catalog_revision: 1,
@@ -465,6 +468,56 @@ impl<'a> SharedSpaceAccessController<'a> {
         Ok(())
     }
 
+    pub fn set_manual_approval(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
+        let _guard = self.lock.lock().expect("access controller lock");
+        let mut doc = self.load_live_document_locked(space_id, now_ms)?;
+        require_organizer(&doc, actor_device_id)?;
+        doc.space.manual_approval = enabled;
+        self.store.save_space_document(&doc)?;
+        Ok(doc)
+    }
+
+    /// End this session without deleting the durable catalog or extending its lifetime.
+    pub fn pause_space(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        now_ms: i64,
+    ) -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
+        let _guard = self.lock.lock().expect("access controller lock");
+        let mut doc = self.load_live_document_locked(space_id, now_ms)?;
+        require_organizer(&doc, actor_device_id)?;
+        if doc.space.state != SpaceState::Paused {
+            doc.space.state = SpaceState::Paused;
+            self.end_session_locked(&mut doc, &[], now_ms)?;
+        }
+        Ok(doc)
+    }
+
+    pub fn reopen_space(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        now_ms: i64,
+    ) -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
+        let _guard = self.lock.lock().expect("access controller lock");
+        let mut doc = self.load_live_document_locked(space_id, now_ms)?;
+        require_organizer(&doc, actor_device_id)?;
+        if doc.space.state == SpaceState::Paused {
+            // A new invitation must be issued explicitly. Never reactivate an old one.
+            doc.space.state = SpaceState::Active;
+            self.store.save_space_document(&doc)?;
+        }
+        Ok(doc)
+    }
+
+    /// Convert a temporary board. Saving an already permanent space must not evict guests.
     pub fn save_space(
         &self,
         space_id: &str,
@@ -473,36 +526,51 @@ impl<'a> SharedSpaceAccessController<'a> {
         now_ms: i64,
     ) -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
         let _guard = self.lock.lock().expect("access controller lock");
-        let mut doc = self.load_active_document_locked(space_id, now_ms)?;
+        let mut doc = self.load_live_document_locked(space_id, now_ms)?;
         require_organizer(&doc, actor_device_id)?;
-
-        doc.space.mode = SpaceMode::Folder;
-        doc.space.expires_at_ms = None;
-        {
-            let mut secrets = self.invite_secret_hashes.lock().expect("secret map");
-            for inv in &mut doc.invites {
-                inv.revoked = true;
-                secrets.remove(&invite_key(space_id, &inv.invite_id));
-            }
+        if doc.space.mode == SpaceMode::Board {
+            doc.space.mode = SpaceMode::Folder;
+            doc.space.expires_at_ms = None;
+            self.end_session_locked(&mut doc, keep_device_ids, now_ms)?;
         }
+        Ok(doc)
+    }
 
+    fn end_session_locked(
+        &self,
+        doc: &mut SharedSpaceDocument,
+        keep_device_ids: &[String],
+        now_ms: i64,
+    ) -> Result<(), SharedSpaceAccessError> {
+        for invite in &mut doc.invites {
+            invite.revoked = true;
+        }
         let mut removed = Vec::new();
         for member in &mut doc.members {
-            if member.device_id != doc.space.organizer_device_id &&
-                (member.status == MembershipStatus::Pending ||
-                (member.status == MembershipStatus::Approved && (member.is_temporary_guest ||
-                member.access_generation != doc.space.access_generation ||
-                (!keep_device_ids.is_empty() && !keep_device_ids.contains(&member.device_id))))) {
+            if member.device_id == doc.space.organizer_device_id {
+                continue;
+            }
+            let trusted = !member.is_temporary_guest
+                && member.access_generation == doc.space.access_generation
+                && (keep_device_ids.is_empty() || keep_device_ids.contains(&member.device_id));
+            if member.status == MembershipStatus::Pending
+                || (member.status == MembershipStatus::Approved && !trusted)
+            {
                 member.status = MembershipStatus::Revoked;
                 member.last_seen_at_ms = now_ms;
                 removed.push(member.device_id.clone());
             }
         }
-        invalidate_access(&mut doc, &removed)?;
-        self.store.save_space_document(&doc)?;
-        Ok(doc)
+        invalidate_access(doc, &removed)?;
+        self.store.save_space_document(doc)?;
+        let mut secrets = self.invite_secret_hashes.lock().expect("secret map");
+        for invite in &doc.invites {
+            secrets.remove(&invite_key(&doc.space.space_id, &invite.invite_id));
+        }
+        Ok(())
     }
 
+    /// Permanent deletion only. Use pause_space for reversible Close / Reopen.
     pub fn close_space_for_all(
         &self,
         space_id: &str,
@@ -511,7 +579,7 @@ impl<'a> SharedSpaceAccessController<'a> {
         now_ms: i64,
     ) -> Result<SpaceClosedTombstone, SharedSpaceAccessError> {
         let _guard = self.lock.lock().expect("access controller lock");
-        let doc = self.load_active_document_locked(space_id, now_ms)?;
+        let doc = self.load_live_document_locked(space_id, now_ms)?;
         require_organizer(&doc, actor_device_id)?;
 
         {
@@ -524,7 +592,8 @@ impl<'a> SharedSpaceAccessController<'a> {
         let tombstone = SpaceClosedTombstone {
             space_id: space_id.to_string(),
             closed_at_ms: now_ms,
-            access_generation: doc.space.access_generation + 1,
+            access_generation: doc.space.access_generation.checked_add(1)
+                .ok_or(SharedSpaceAccessError::StaleAccessGeneration)?,
             reason: reason.unwrap_or_else(|| "Organizer closed space".to_string()),
         };
         self.store.record_tombstone(&tombstone)?;
@@ -548,7 +617,7 @@ impl<'a> SharedSpaceAccessController<'a> {
         match doc.space.state {
             SpaceState::Closed => Ok(SpaceState::Closed),
             SpaceState::Expired => Ok(SpaceState::Expired),
-            SpaceState::Active => {
+            SpaceState::Active | SpaceState::Paused => {
                 if let Some(exp) = doc.space.expires_at_ms {
                     if now_ms >= exp {
                         doc.space.state = SpaceState::Expired;
@@ -556,7 +625,7 @@ impl<'a> SharedSpaceAccessController<'a> {
                         return Ok(SpaceState::Expired);
                     }
                 }
-                Ok(SpaceState::Active)
+                Ok(doc.space.state)
             }
         }
     }
@@ -642,7 +711,19 @@ impl<'a> SharedSpaceAccessController<'a> {
         })
     }
 
-    fn load_active_document_locked(
+    pub(super) fn load_active_document_locked(
+        &self,
+        space_id: &str,
+        now_ms: i64,
+    ) -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
+        let doc = self.load_live_document_locked(space_id, now_ms)?;
+        if doc.space.state == SpaceState::Paused {
+            return Err(SharedSpaceAccessError::SpacePaused);
+        }
+        Ok(doc)
+    }
+
+    fn load_live_document_locked(
         &self,
         space_id: &str,
         now_ms: i64,
@@ -657,7 +738,7 @@ impl<'a> SharedSpaceAccessController<'a> {
         match doc.space.state {
             SpaceState::Closed => return Err(SharedSpaceAccessError::SpaceClosed),
             SpaceState::Expired => return Err(SharedSpaceAccessError::SpaceExpired),
-            SpaceState::Active => {
+            SpaceState::Active | SpaceState::Paused => {
                 if let Some(exp) = doc.space.expires_at_ms {
                     if now_ms >= exp {
                         doc.space.state = SpaceState::Expired;
@@ -683,7 +764,10 @@ fn require_organizer(
         .iter()
         .find(|m| m.device_id == actor_device_id)
         .ok_or(SharedSpaceAccessError::UnauthorizedRole)?;
-    if actor.status != MembershipStatus::Approved || actor.role != SpaceRole::Organizer {
+    if actor.status != MembershipStatus::Approved
+        || actor.role != SpaceRole::Organizer
+        || actor.access_generation != doc.space.access_generation
+    {
         return Err(SharedSpaceAccessError::UnauthorizedRole);
     }
     Ok(())

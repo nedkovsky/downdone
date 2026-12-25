@@ -101,7 +101,6 @@ pub struct SharedSpaceLargeOffsetCheck {
 pub struct SharedSpaceTransferEngine<'a> {
     store: &'a SharedSpaceStore,
     limits: SharedSpaceLimits,
-    lock: Mutex<()>,
     active_writers: Mutex<HashSet<PathBuf>>,
     active_peer_transfers: Mutex<HashMap<String, usize>>,
     total_active_transfers: Mutex<usize>,
@@ -112,7 +111,6 @@ impl<'a> SharedSpaceTransferEngine<'a> {
         Self {
             store,
             limits: SPACE_LIMITS,
-            lock: Mutex::new(()),
             active_writers: Mutex::new(HashSet::new()),
             active_peer_transfers: Mutex::new(HashMap::new()),
             total_active_transfers: Mutex::new(0),
@@ -128,7 +126,7 @@ impl<'a> SharedSpaceTransferEngine<'a> {
         organizer_identity: &SpaceDeviceIdentity,
         now_ms: i64,
     ) -> Result<SpaceTransferGrant, SharedSpaceTransferError> {
-        let _guard = self.lock.lock().expect("transfer lock");
+        let _guard = self.store.catalog_lock.lock().expect("catalog lock");
         if self
             .store
             .is_closed_space(space_id)
@@ -151,6 +149,9 @@ impl<'a> SharedSpaceTransferEngine<'a> {
             doc.space.state = SpaceState::Expired;
             let _ = self.store.save_space_document(&doc);
             return Err(SharedSpaceTransferError::Unauthorized("space_expired".into()));
+        }
+        if doc.space.state == SpaceState::Paused {
+            return Err(SharedSpaceTransferError::Unauthorized("space_paused".into()));
         }
         if doc.space.organizer_device_id != organizer_identity.device_id {
             return Err(SharedSpaceTransferError::Unauthorized("not_organizer".into()));

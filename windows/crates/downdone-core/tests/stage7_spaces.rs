@@ -1355,6 +1355,26 @@ fn transfer_engine_selective_resume_relink_revocation_toctou_and_4gb_math() {
     assert_eq!(large.remaining_bytes, cases.large_offset_case.expected_remaining_bytes);
     assert_eq!(large.tail_window_start, cases.large_offset_case.expected_tail_window_start);
     assert_eq!(large.tail_window_length, cases.large_offset_case.expected_tail_window_length);
+
+    // Session boundaries invalidate unexpired grants and suppress writes and new grants.
+    let paused = ctrl.pause_space(&space_id, &org.device_id, now_ms + 700).unwrap();
+    assert!(matches!(
+        xfer.issue_transfer_grant(&space_id, &item0.item_id, &anya.device_id, None, &org, now_ms + 701),
+        Err(SharedSpaceTransferError::Unauthorized(code)) if code == "space_paused"
+    ));
+    assert!(matches!(
+        sync.apply_signed_operation(&space_id, &ops[0], now_ms + 701),
+        Err(downdone_core::spaces::sync::SharedSpaceSyncError::Access(SharedSpaceAccessError::SpacePaused))
+    ));
+    let reopened = ctrl.reopen_space(&space_id, &org.device_id, now_ms + 702).unwrap();
+    assert_eq!(reopened.space.access_generation, paused.space.access_generation);
+    assert!(matches!(
+        verify_transfer_grant_default(
+            &grant0, &org.public_key_b64(), &space_id, reopened.space.access_generation,
+            &boris.device_id, &anya.device_id, &item0.item_id, &grant0.content_version, now_ms + 703,
+        ),
+        Err(SpaceCryptoError::StaleAccessGeneration { .. })
+    ));
 }
 
 #[derive(Debug, Deserialize)]
@@ -1626,6 +1646,7 @@ fn role_matrix_save_space_leave_and_close_for_all_match_stage7_7() {
                     mode: SpaceMode::Folder,
                     preferred_view: SpaceViewMode::List,
                     state: SpaceState::Active,
+                    manual_approval: false,
                     created_at_ms: now,
                     expires_at_ms: None,
                     access_generation: 1,
@@ -1681,6 +1702,7 @@ fn role_matrix_save_space_leave_and_close_for_all_match_stage7_7() {
                 mode: sc.initial_mode,
                 preferred_view: SpaceViewMode::Board,
                 state: SpaceState::Active,
+                manual_approval: false,
                 created_at_ms: now,
                 expires_at_ms: Some(now + 86_400_000),
                 access_generation: sc.initial_access_generation,
@@ -1918,4 +1940,108 @@ fn canvas_zone_roundtrip_rejects_malformed_writes_and_future_versions() {
     ));
     assert!(store.list_space_documents().unwrap().is_empty());
     assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn pause_preserves_trusted_members_and_canvas_across_restart_without_reusing_invites() {
+    let root = TempDir::new().unwrap();
+    let doc = canvas_fixture();
+    assert!(!doc.space.manual_approval);
+    let id = &doc.space.space_id;
+    let org = &doc.space.organizer_device_id;
+    let now = doc.space.created_at_ms + 1_000;
+    let trusted = &doc.members[1].device_id;
+    let pending = &doc.members[3].device_id;
+    let guest = SpaceDeviceIdentity::generate().unwrap();
+
+    let paused = {
+        let store = SharedSpaceStore::open(root.path()).unwrap();
+        store.save_space_document(&doc).unwrap();
+        let ctrl = SharedSpaceAccessController::new(&store);
+        let link = ctrl.rotate_invite(id, org, None, now).unwrap();
+        ctrl.submit_join_request(
+            id, &link.invite_id, Some(&link.invite_secret_hash_hex()), &guest.device_id,
+            &guest.public_key_b64(), "Web", None, true, now,
+        ).unwrap();
+        ctrl.admit_pending_member(id, org, &guest.device_id, SpaceRole::Member, now).unwrap();
+        assert_eq!(ctrl.set_manual_approval(id, trusted, true, now).unwrap_err(),
+                   SharedSpaceAccessError::UnauthorizedRole);
+        ctrl.set_manual_approval(id, org, true, now).unwrap();
+        assert_eq!(ctrl.pause_space(id, trusted, now).unwrap_err(),
+                   SharedSpaceAccessError::UnauthorizedRole);
+        let paused = ctrl.pause_space(id, org, now).unwrap();
+        assert_eq!(ctrl.pause_space(id, org, now).unwrap(), paused);
+        assert_eq!(paused.space.state, SpaceState::Paused);
+        assert_eq!(serde_json::to_value(&paused.space).unwrap()["state"], "paused");
+        assert_eq!(paused.space.access_generation, doc.space.access_generation + 1);
+        assert_eq!(paused.space.expires_at_ms, doc.space.expires_at_ms);
+        assert!(paused.invites.iter().all(|i| i.revoked));
+        assert_eq!(paused.canvas, doc.canvas);
+        assert_eq!(paused.items, doc.items);
+        assert!(!store.is_closed_space(id).unwrap());
+        assert_eq!(ctrl.authorized_snapshot(id, trusted, 0, now).unwrap_err(),
+                   SharedSpaceAccessError::SpacePaused);
+        assert_eq!(ctrl.rotate_invite(id, org, None, now).unwrap_err(),
+                   SharedSpaceAccessError::SpacePaused);
+        paused
+    };
+
+    let store = SharedSpaceStore::open(root.path()).unwrap();
+    let ctrl = SharedSpaceAccessController::new(&store);
+    assert_eq!(ctrl.evaluate_expiration(id, now).unwrap(), SpaceState::Paused);
+    assert_eq!(ctrl.reopen_space(id, trusted, now).unwrap_err(),
+               SharedSpaceAccessError::UnauthorizedRole);
+    let reopened = ctrl.reopen_space(id, org, now).unwrap();
+    assert_eq!(reopened.space.space_id, *id);
+    assert_eq!(reopened.space.state, SpaceState::Active);
+    assert!(reopened.space.manual_approval);
+    assert_eq!(reopened.space.access_generation, paused.space.access_generation);
+    assert_eq!(reopened.members, paused.members);
+    assert_eq!(reopened.invites, paused.invites);
+    ctrl.authorized_snapshot(id, trusted, 0, now).unwrap();
+    for device in [pending, &guest.device_id] {
+        assert_eq!(ctrl.authorized_snapshot(id, device, 0, now).unwrap_err(),
+                   SharedSpaceAccessError::NotAdmitted);
+    }
+}
+
+#[test]
+fn paused_board_expires_on_schedule_unless_saved_and_delete_cannot_be_reopened() {
+    let dir = TempDir::new().unwrap();
+    let store = SharedSpaceStore::open(dir.path()).unwrap();
+    let ctrl = SharedSpaceAccessController::new(&store);
+    let org = SpaceDeviceIdentity::generate().unwrap();
+    let now = 1_765_700_000_000;
+    let expiry = now + 86_400_000;
+    let make_board = || {
+        let created = ctrl.create_space("Session", SpaceMode::Board, &org, "Host",
+                                        None, None, None, now).unwrap();
+        assert_eq!(created.document.space.expires_at_ms, Some(expiry));
+        let id = created.document.space.space_id;
+        ctrl.pause_space(&id, &org.device_id, now + 1).unwrap();
+        id
+    };
+    let expired = make_board();
+    assert_eq!(ctrl.reopen_space(&expired, &org.device_id, expiry).unwrap_err(),
+               SharedSpaceAccessError::SpaceExpired);
+    assert_eq!(ctrl.evaluate_expiration(&expired, expiry).unwrap(), SpaceState::Expired);
+    assert_eq!(ctrl.save_space(&expired, &org.device_id, &[], expiry).unwrap_err(),
+               SharedSpaceAccessError::SpaceExpired);
+
+    let saved = make_board();
+    let permanent = ctrl.save_space(&saved, &org.device_id, &[], expiry - 1).unwrap();
+    assert_eq!(permanent.space.mode, SpaceMode::Folder);
+    assert_eq!(permanent.space.expires_at_ms, None);
+    assert_eq!(permanent.space.state, SpaceState::Paused);
+    assert_eq!(ctrl.save_space(&saved, &org.device_id, &[], expiry).unwrap(), permanent);
+    ctrl.reopen_space(&saved, &org.device_id, expiry).unwrap();
+    ctrl.rotate_invite(&saved, &org.device_id, None, expiry).unwrap();
+    let saved_again = ctrl.save_space(&saved, &org.device_id, &[], expiry).unwrap();
+    assert!(!saved_again.invites.last().unwrap().revoked);
+    ctrl.pause_space(&saved, &org.device_id, expiry).unwrap();
+    ctrl.close_space_for_all(&saved, &org.device_id, None, expiry).unwrap();
+    assert!(store.is_closed_space(&saved).unwrap());
+    assert!(store.load_space_document(&saved).unwrap().is_none());
+    assert_eq!(ctrl.reopen_space(&saved, &org.device_id, expiry).unwrap_err(),
+               SharedSpaceAccessError::SpaceClosed);
 }

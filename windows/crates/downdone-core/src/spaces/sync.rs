@@ -5,7 +5,7 @@ use super::models::{
     validate_link_url, validate_note_text, validate_relative_path, validate_title,
     MembershipStatus, SharedSpace, SpaceBoardPosition, SpaceDeviceMember, SpaceFileAvailability,
     SpaceFileMetadata, SpaceItem, SpaceItemKind, SpaceLocalFileBinding, SpaceOperation,
-    SpaceOperationAction, SpaceRole, SpaceSnapshotPage, SpaceState,
+    SpaceOperationAction, SpaceRole, SpaceSnapshotPage,
 };
 use super::store::SharedSpaceStore;
 use serde::{Deserialize, Serialize};
@@ -162,11 +162,8 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         let mut total_size_bytes: u64 = 0;
         let mut signed_ops = Vec::new();
 
-        let doc = self
-            .store
-            .load_space_document(space_id)
-            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
-        let access_gen = doc.map(|d| d.space.access_generation).unwrap_or(1);
+        let access_gen = self.access.authorized_document(space_id, &identity.device_id, now_ms)?
+            .space.access_generation;
 
         let mut push_item = |item: SpaceItem| -> Result<(), SharedSpaceSyncError> {
             published_items.push(item.clone());
@@ -274,6 +271,12 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         }
 
         if !bindings.is_empty() {
+            // A large tree walk can outlive its session. Never attach stale bindings.
+            let _guard = self.lock.lock().expect("sync lock");
+            let current = self.access.load_active_document_locked(space_id, now_ms)?;
+            if current.space.access_generation != access_gen {
+                return Err(SharedSpaceAccessError::StaleAccessGeneration.into());
+            }
             let mut existing = self
                 .store
                 .load_local_bindings(space_id)
@@ -430,34 +433,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         if op.space_id != space_id {
             return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
         }
-        if self
-            .store
-            .is_closed_space(space_id)
-            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?
-        {
-            return Err(SharedSpaceAccessError::SpaceClosed.into());
-        }
-        let mut doc = self
-            .store
-            .load_space_document(space_id)
-            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?
-            .ok_or(SharedSpaceAccessError::SpaceNotFound)?;
-
-        match doc.space.state {
-            SpaceState::Closed => return Err(SharedSpaceAccessError::SpaceClosed.into()),
-            SpaceState::Expired => return Err(SharedSpaceAccessError::SpaceExpired.into()),
-            SpaceState::Active => {
-                if let Some(exp) = doc.space.expires_at_ms {
-                    if now_ms >= exp {
-                        doc.space.state = SpaceState::Expired;
-                        self.store
-                            .save_space_document(&doc)
-                            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
-                        return Err(SharedSpaceAccessError::SpaceExpired.into());
-                    }
-                }
-            }
-        }
+        let mut doc = self.access.load_active_document_locked(space_id, now_ms)?;
 
         if let Some(existing) = doc.op_log.iter().find(|o| o.op_id == op.op_id) {
             return Ok(SharedSpaceOpOutcome::Duplicate {

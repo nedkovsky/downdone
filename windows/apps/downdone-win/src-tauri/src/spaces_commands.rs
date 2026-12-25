@@ -50,6 +50,7 @@ fn view_str(v: SpaceViewMode) -> String {
 fn state_str(s: SpaceState) -> String {
     match s {
         SpaceState::Active => "active".into(),
+        SpaceState::Paused => "paused".into(),
         SpaceState::Expired => "expired".into(),
         SpaceState::Closed => "closed".into(),
     }

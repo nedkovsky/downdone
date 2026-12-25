@@ -20,6 +20,7 @@ pub enum SpaceViewMode {
 #[serde(rename_all = "snake_case")]
 pub enum SpaceState {
     Active,
+    Paused,
     Expired,
     Closed,
 }
@@ -121,6 +122,8 @@ pub struct SharedSpace {
     pub mode: SpaceMode,
     pub preferred_view: SpaceViewMode,
     pub state: SpaceState,
+    #[serde(default)]
+    pub manual_approval: bool,
     pub created_at_ms: i64,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
