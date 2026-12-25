@@ -28,6 +28,52 @@ final class SharedSpacesManager: ObservableObject {
     @Published private(set) var activeInviteLinks: [String: SharedSpaceInviteLink] = [:]
     @Published var lastError: String?
 
+    private var hosts: [String: SharedSpaceHostSession] = [:]
+
+    /// Publish the invitation only after the server authenticates this organizer.
+    func createHostedSpace(title: String, organizerName: String,
+                           origin: URL = P2PShareConstants.defaultBaseURL) async throws -> SharedSpaceHostSession {
+        let (_, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        let created = try access.createSpace(title: title, mode: .folder, organizerIdentity: identity,
+                                              organizerDisplayName: organizerName, originURL: origin)
+        let id = created.document.space.spaceId
+        defer { reloadFromStore() }
+        let host = try await SharedSpaceHostSession.start(created: created, identity: identity, access: access)
+        hosts[id] = host
+        selectedSpaceId = id
+        activeInviteLinks[id] = created.inviteLink
+        Task { [weak self] in
+            do {
+                try await host.run { [weak self] in self?.reloadFromStore() }
+            } catch {
+                if self?.hosts[id] === host { self?.lastError = error.localizedDescription }
+            }
+            if self?.hosts[id] === host {
+                self?.hosts[id] = nil
+                self?.activeInviteLinks[id] = nil
+                self?.reloadFromStore()
+            }
+        }
+        return host
+    }
+
+    func rotateHostedInvite(spaceId: String) async throws {
+        guard let host = hosts[spaceId] else { throw SharedSpaceHostSession.Failure.registration }
+        try await host.rotate()
+        let (link, _) = await host.invitation()
+        guard hosts[spaceId] === host else { throw SharedSpaceHostSession.Failure.registration }
+        activeInviteLinks[spaceId] = link
+        reloadFromStore()
+    }
+
+    func stopHosting(spaceId: String) {
+        if let host = hosts.removeValue(forKey: spaceId) {
+            activeInviteLinks[spaceId] = nil
+            Task { await host.stop() }
+        }
+    }
+
     private let storeDirectoryURL: URL?
     private let keyStore: any SharedSpaceKeyStore
     private var cachedStore: SharedSpaceStore?
@@ -210,6 +256,7 @@ final class SharedSpacesManager: ObservableObject {
     ) throws -> SharedSpaceInviteLink {
         let (_, access, _, _) = try ensureEngines()
         let identity = try ensureIdentity()
+        guard hosts[spaceId] == nil else { throw SharedSpaceHostSession.Failure.invalidMessage }
         let link = try access.rotateInvite(
             spaceId: spaceId,
             actorDeviceId: identity.deviceId,
@@ -340,6 +387,7 @@ final class SharedSpacesManager: ObservableObject {
             nowMs: nowMs
         )
         activeInviteLinks.removeValue(forKey: spaceId)
+        stopHosting(spaceId: spaceId)
         if selectedSpaceId == spaceId {
             selectedSpaceId = nil
         }
