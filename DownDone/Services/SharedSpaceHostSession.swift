@@ -91,15 +91,39 @@ actor SharedSpaceHostSession {
 
     func invitation() -> (SharedSpaceInviteLink, String) { (invite, pin) }
 
-    func rotate() throws {
+    /// Manual requests are scoped to a single socket challenge, never a display name.
+    struct PendingRequest: Sendable {
+        let requestId: String
+        let deviceId: String
+        let displayName: String
+        fileprivate let publicKeyB64: String
+    }
+
+    private(set) var manualApproval = false
+    private(set) var pendingRequests: [PendingRequest] = []
+    private var guests: [String: String] = [:]
+    private var notify: (@MainActor @Sendable () -> Void)?
+
+    func setManualApproval(_ enabled: Bool) {
+        // Changing this setting never implicitly approves outstanding requests.
+        manualApproval = enabled
+    }
+
+    func rotate() async throws {
         invite = try access.rotateInvite(spaceId: invite.spaceId, actorDeviceId: organizer,
                                          originURL: invite.originURL, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
         let old = pin
         repeat { pin = Self.newPIN() } while pin == old
         failures.removeAll()
+        let obsolete = pendingRequests
+        pendingRequests.removeAll()
+        for request in obsolete {
+            try await reject(id: request.deviceId, nonce: request.requestId)
+        }
+        if !obsolete.isEmpty { await notify?() }
     }
 
-    private func approve(_ msg: [String: Any], id: String, nonce: String) -> Bool {
+    private func verify(_ msg: [String: Any], id: String, nonce: String) -> PendingRequest? {
         let now = Date()
         let limits = SharedSpaceLimits.current
         failures.removeAll { now.timeIntervalSince($0) >= Double(limits.inviteRateLimitWindowSeconds) }
@@ -108,7 +132,7 @@ actor SharedSpaceHostSession {
               msg["inviteId"] as? String == invite.inviteId,
               let key = msg["publicKeyB64"] as? String,
               let name = msg["displayName"] as? String,
-              let proof = msg["proof"] as? String, proof.utf8.count == 43 else { return false }
+              let proof = msg["proof"] as? String, proof.utf8.count == 43 else { return nil }
         do {
             let box = try AES.GCM.SealedBox(combined: P2PCrypto.base64UrlDecode(proof))
             let aad = "dd-space-pin-v1:\(invite.spaceId):\(invite.inviteId):\(nonce):\(id):\(key)"
@@ -116,46 +140,107 @@ actor SharedSpaceHostSession {
                                          authenticating: Data(aad.utf8))
             guard clear == Data(pin.utf8) else {
                 failures.append(now)
-                return false
+                return nil
             }
-            let ms = Int64(now.timeIntervalSince1970 * 1000)
-            _ = try access.submitJoinRequest(spaceId: invite.spaceId, inviteId: invite.inviteId,
-                providedSecretHashHex: invite.inviteSecretHashHex, deviceId: id,
-                publicKeyB64: key, displayName: name, isTemporaryGuest: true, nowMs: ms)
-            try access.admitPendingMember(spaceId: invite.spaceId, actorDeviceId: organizer,
-                                          targetDeviceId: id, assignedRole: .member, nowMs: ms)
-            return true
-        } catch { return false }
+            try SharedSpaceValidator.validateIdentifier(id, field: "device_id")
+            let bytes = try P2PCrypto.base64UrlDecode(key)
+            guard id != organizer, P2PCrypto.base64UrlEncode(bytes) == key else { return nil }
+            _ = try P256.Signing.PublicKey(x963Representation: bytes)
+            return PendingRequest(requestId: nonce, deviceId: id,
+                                  displayName: try SharedSpaceValidator.validateDeviceName(name),
+                                  publicKeyB64: key)
+        } catch { return nil }
     }
 
-    private var guests = Set<String>()
+    private func takeRequest(_ requestId: String) throws -> PendingRequest {
+        guard let index = pendingRequests.firstIndex(where: { $0.requestId == requestId }) else {
+            throw Failure.invalidMessage
+        }
+        return pendingRequests.remove(at: index)
+    }
 
-    private func disconnect(_ id: String) {
-        guard guests.remove(id) != nil else { return }
+    func approve(requestId: String) async throws {
+        let request = try takeRequest(requestId)
+        try await admit(request, reportDenial: true)
+    }
+
+    func deny(requestId: String) async throws {
+        let request = try takeRequest(requestId)
+        try await reject(id: request.deviceId, nonce: requestId)
+        await notify?()
+    }
+
+    private func reject(id: String, nonce: String) async throws {
+        try await send(["type": "SPACE_DENY_PEER", "peerId": id, "requestId": nonce])
+    }
+
+    private func admit(_ request: PendingRequest, reportDenial: Bool = false) async throws {
+        let id = request.deviceId
+        let ms = Int64(Date().timeIntervalSince1970 * 1000)
+        // Revalidate membership, capacity, expiry and invitation at decision time.
+        do {
+            _ = try access.submitJoinRequest(spaceId: invite.spaceId, inviteId: invite.inviteId,
+                providedSecretHashHex: invite.inviteSecretHashHex, deviceId: id,
+                publicKeyB64: request.publicKeyB64, displayName: request.displayName,
+                isTemporaryGuest: true, nowMs: ms)
+            try access.admitPendingMember(spaceId: invite.spaceId, actorDeviceId: organizer,
+                                          targetDeviceId: id, assignedRole: .member, nowMs: ms)
+        } catch {
+            try await reject(id: id, nonce: request.requestId)
+            await notify?()
+            if reportDenial { throw error }
+            return
+        }
+        guests[id] = request.requestId
+        do {
+            try await send(["type": "SPACE_ADMIT_PEER", "peerId": id,
+                            "requestId": request.requestId, "role": "member"])
+        } catch {
+            disconnect(id, nonce: request.requestId)
+            throw error
+        }
+        await notify?()
+    }
+
+    private func disconnect(_ id: String, nonce: String) {
+        pendingRequests.removeAll { $0.requestId == nonce && $0.deviceId == id }
+        guard guests[id] == nonce else { return }
+        guests[id] = nil
         try? access.leaveSpace(spaceId: invite.spaceId, actorDeviceId: id,
                                nowMs: Int64(Date().timeIntervalSince1970 * 1000))
     }
 
-    func run(onChange: @MainActor @Sendable () -> Void) async throws {
-        defer { for id in guests { disconnect(id) } }
-        defer { socket.cancel(with: .goingAway, reason: nil) }
+    func run(onChange: @escaping @MainActor @Sendable () -> Void) async throws {
+        notify = onChange
+        defer { stop() }
         while !Task.isCancelled {
             let msg = try await receive()
             if msg["type"] as? String == "SPACE_CLOSED" { return }
-            if msg["type"] as? String == "SPACE_PEER_LEFT", let id = msg["peerId"] as? String {
-                disconnect(id)
+            guard let id = msg["peerId"] as? String, let nonce = msg["requestId"] as? String else { continue }
+            if msg["type"] as? String == "SPACE_PEER_LEFT" {
+                disconnect(id, nonce: nonce)
                 await onChange()
                 continue
             }
-            guard msg["type"] as? String == "SPACE_JOIN_REQUEST",
-                  let id = msg["peerId"] as? String, let nonce = msg["requestId"] as? String else { continue }
-            let allowed = approve(msg, id: id, nonce: nonce)
-            if allowed { guests.insert(id) }
-            try await send(["type": allowed ? "SPACE_ADMIT_PEER" : "SPACE_DENY_PEER",
-                            "peerId": id, "requestId": nonce, "role": "member"])
-            if allowed { await onChange() }
+            guard msg["type"] as? String == "SPACE_JOIN_REQUEST" else { continue }
+            guard let request = verify(msg, id: id, nonce: nonce) else {
+                try await reject(id: id, nonce: nonce)
+                continue
+            }
+            if manualApproval {
+                pendingRequests.append(request)
+                try await send(["type": "SPACE_APPROVAL_PENDING", "peerId": id, "requestId": nonce])
+                await onChange()
+            } else {
+                try await admit(request)
+            }
         }
     }
 
-    func stop() { socket.cancel(with: .goingAway, reason: nil) }
+    func stop() {
+        socket.cancel(with: .goingAway, reason: nil)
+        notify = nil
+        pendingRequests.removeAll()
+        for (id, nonce) in guests { disconnect(id, nonce: nonce) }
+    }
 }
