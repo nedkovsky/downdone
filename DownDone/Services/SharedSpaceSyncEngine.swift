@@ -347,7 +347,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         guard var doc = try store.loadSpaceDocument(spaceId: spaceId) else {
             throw SharedSpaceAccessError.spaceNotFound
         }
-        if try store.isClosedSpace(spaceId: spaceId) || doc.space.state == .closed {
+        if try store.isClosedSpace(spaceId: spaceId) || doc.space.state == .closed || doc.space.state == .paused {
             throw SharedSpaceAccessError.spaceClosed
         }
         if doc.space.state == .expired {

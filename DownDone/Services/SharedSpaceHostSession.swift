@@ -1,6 +1,14 @@
 import CryptoKit
 import Foundation
 
+private final class SpaceNoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// One authenticated signaling connection. No board or file data travels on this socket.
 actor SharedSpaceHostSession {
     enum Failure: Error { case registration, handshake, invalidMessage }
@@ -25,7 +33,7 @@ actor SharedSpaceHostSession {
     }
 
     static func start(created: CreatedSharedSpaceResult, identity: SharedSpaceDeviceIdentity,
-                      access: SharedSpaceAccessController) async throws -> SharedSpaceHostSession {
+                      access: SharedSpaceAccessController, keyStore: any SharedSpaceKeyStore) async throws -> SharedSpaceHostSession {
         let invite = created.inviteLink
         let space = created.document.space
         guard space.organizerDeviceId == identity.deviceId, invite.spaceId == space.spaceId else {
@@ -39,11 +47,45 @@ actor SharedSpaceHostSession {
         payload["expiresAtMs"] = space.expiresAtMs
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let session = URLSession(configuration: .ephemeral)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: SpaceNoRedirect())
         guard (response as? HTTPURLResponse)?.statusCode == 201, response.url == request.url,
               let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               body["spaceId"] as? String == space.spaceId,
-              let token = body["hostToken"] as? String, token.utf8.count == 43,
+              let token = body["hostToken"] as? String, token.utf8.count == 43
+        else { throw Failure.registration }
+        let credential = SpaceHostCredential(origin: invite.originURL, spaceId: space.spaceId,
+                                              organizer: identity.deviceId, token: token)
+        try keyStore.storeHostCredential(credential)
+        return try await connect(credential, invite: invite, access: access)
+    }
+
+    static func control(_ action: SharedSpacesManager.HostedAction, credential: SpaceHostCredential) async throws -> SpaceState {
+        var url = credential.origin.appendingPathComponent("api/v1/spaces").appendingPathComponent(credential.spaceId)
+        if action != .delete { url.appendPathComponent(action.rawValue) }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = action == .delete ? "DELETE" : "POST"
+        request.setValue("Bearer " + credential.token, forHTTPHeaderField: "Authorization")
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request, delegate: SpaceNoRedirect())
+        guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == url,
+              let body = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw Failure.registration }
+        if action == .delete {
+            guard body["ok"] as? Bool == true else { throw Failure.invalidMessage }
+            return .closed
+        }
+        guard let raw = body["state"] as? String, let state = SpaceState(rawValue: raw),
+              state == .active || state == .paused,
+              action != .pause || state == .paused, action != .reopen || state == .active,
+              action != .save || body["expiresAtMs"] is NSNull else { throw Failure.invalidMessage }
+        return state
+    }
+
+    static func connect(_ credential: SpaceHostCredential, invite: SharedSpaceInviteLink,
+                        access: SharedSpaceAccessController) async throws -> SharedSpaceHostSession {
+        let session = URLSession(configuration: .ephemeral)
+        guard invite.spaceId == credential.spaceId, invite.originURL == credential.origin,
               var endpoint = URLComponents(url: invite.originURL, resolvingAgainstBaseURL: false)
         else { throw Failure.registration }
         endpoint.scheme = endpoint.scheme == "https" ? "wss" : "ws"
@@ -52,10 +94,10 @@ actor SharedSpaceHostSession {
         let socket = session.webSocketTask(with: url)
         socket.maximumMessageSize = 128 * 1024
         let host = SharedSpaceHostSession(socket: socket, access: access,
-                                          organizer: identity.deviceId, invite: invite)
+                                          organizer: credential.organizer, invite: invite)
         socket.resume()
         do {
-            try await host.authenticate(token)
+            try await host.authenticate(credential.token)
             return host
         } catch {
             socket.cancel(with: .goingAway, reason: nil)

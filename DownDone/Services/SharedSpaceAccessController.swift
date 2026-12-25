@@ -378,6 +378,45 @@ final class SharedSpaceAccessController: @unchecked Sendable {
     }
 
     @discardableResult
+    func setPaused(_ paused: Bool, spaceId: String, actorDeviceId: String, nowMs: Int64) throws -> SharedSpaceDocument {
+        lock.lock()
+        defer { lock.unlock() }
+        var doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs, allowPaused: true)
+        try requireOrganizerLocked(doc: doc, actorDeviceId: actorDeviceId)
+        let next: SpaceState = paused ? .paused : .active
+        guard doc.space.state != next else { return doc }
+        if paused {
+            for i in doc.invites.indices { doc.invites[i].revoked = true }
+            var removed = Set<String>()
+            for i in doc.members.indices {
+                let member = doc.members[i]
+                guard member.status == .pending || (member.status == .approved && member.isTemporaryGuest) else { continue }
+                doc.members[i].status = .revoked
+                doc.members[i].lastSeenAtMs = nowMs
+                removed.insert(member.deviceId)
+            }
+            try invalidateAccess(&doc, removed: removed)
+        }
+        doc.space.state = next
+        try store.saveSpaceDocument(doc)
+        if paused {
+            for inv in doc.invites {
+                inviteSecretHashes.removeValue(forKey: Self.inviteKey(spaceId: spaceId, inviteId: inv.inviteId))
+            }
+        }
+        return doc
+    }
+
+    func setManualApproval(_ enabled: Bool, spaceId: String, actorDeviceId: String, nowMs: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs, allowPaused: true)
+        try requireOrganizerLocked(doc: doc, actorDeviceId: actorDeviceId)
+        doc.space.manualApproval = enabled ? true : nil
+        try store.saveSpaceDocument(doc)
+    }
+
+    @discardableResult
     func saveSpace(
         spaceId: String,
         actorDeviceId: String,
@@ -387,9 +426,10 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        var doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        var doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs, allowPaused: true)
         try requireOrganizerLocked(doc: doc, actorDeviceId: actorDeviceId)
 
+        guard doc.space.mode == .board else { return doc }
         doc.space.mode = .folder
         doc.space.expiresAtMs = nil
 
@@ -450,7 +490,10 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let doc = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId) else {
+            throw SharedSpaceAccessError.spaceNotFound
+        }
+        guard doc.space.accessGeneration < UInt64.max else { throw SharedSpaceAccessError.staleAccessGeneration }
         try requireOrganizerLocked(doc: doc, actorDeviceId: actorDeviceId)
 
         for inv in doc.invites {
@@ -488,7 +531,7 @@ final class SharedSpaceAccessController: @unchecked Sendable {
             try store.saveSpaceDocument(doc)
             return .expired
         }
-        return .active
+        return doc.space.state
     }
 
     func canPerform(
@@ -563,7 +606,7 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         return doc
     }
 
-    private func loadActiveDocumentLocked(spaceId: String, nowMs: Int64) throws -> SharedSpaceDocument {
+    private func loadActiveDocumentLocked(spaceId: String, nowMs: Int64, allowPaused: Bool = false) throws -> SharedSpaceDocument {
         if try store.isClosedSpace(spaceId: spaceId) {
             throw SharedSpaceAccessError.spaceClosed
         }
@@ -581,6 +624,7 @@ final class SharedSpaceAccessController: @unchecked Sendable {
             try store.saveSpaceDocument(doc)
             throw SharedSpaceAccessError.spaceExpired
         }
+        if !allowPaused && doc.space.state == .paused { throw SharedSpaceAccessError.spaceClosed }
         return doc
     }
 

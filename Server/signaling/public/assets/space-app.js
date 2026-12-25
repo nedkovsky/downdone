@@ -497,6 +497,14 @@ function initGuestApp() {
           return;
         }
         dom.statusLine.textContent = 'Checking access…';
+      } else if (msg.type === 'SPACE_APPROVAL_PENDING' && join && msg.peerId === join.deviceId && !organizerId) {
+        clearTimeout(timer);
+        timer = setTimeout(() => stop('Approval timed out. Try again.'), 300000);
+        dom.statusLine.textContent = 'Waiting for organizer approval…';
+      } else if (msg.type === 'SPACE_PAUSED') {
+        stop('The organizer paused this space.');
+      } else if (msg.type === 'SPACE_SAVED') {
+        stop('This board was saved. Ask the organizer for a new invitation.');
       } else if (msg.type === 'SPACE_ADMITTED' && !organizerId && rtcConfig &&
                  msg.peerId === join.deviceId && msg.organizerDeviceId) {
         clearTimeout(timer);
@@ -686,7 +694,7 @@ function initGuestApp() {
             ? 'This shared space has expired.'
             : info.state === 'closed'
               ? 'This shared space has been closed by its organizer.'
-              : 'Shared space was not found.',
+              : info.state === 'paused' ? 'The organizer paused this space.' : 'Shared space was not found.',
         );
         return;
       }

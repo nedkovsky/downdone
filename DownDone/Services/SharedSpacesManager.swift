@@ -30,19 +30,35 @@ final class SharedSpacesManager: ObservableObject {
 
     private var hosts: [String: SharedSpaceHostSession] = [:]
 
+    private var transitions = Set<String>()
+
     /// Publish the invitation only after the server authenticates this organizer.
-    func createHostedSpace(title: String, organizerName: String,
+    func createHostedSpace(title: String, organizerName: String, temporary: Bool = false,
+                           manualApproval: Bool = false,
                            origin: URL = P2PShareConstants.defaultBaseURL) async throws -> SharedSpaceHostSession {
         let (_, access, _, _) = try ensureEngines()
         let identity = try ensureIdentity()
-        let created = try access.createSpace(title: title, mode: .folder, organizerIdentity: identity,
+        let created = try access.createSpace(title: title, mode: temporary ? .board : .folder, organizerIdentity: identity,
                                               organizerDisplayName: organizerName, originURL: origin)
         let id = created.document.space.spaceId
         defer { reloadFromStore() }
-        let host = try await SharedSpaceHostSession.start(created: created, identity: identity, access: access)
+        if manualApproval {
+            try access.setManualApproval(true, spaceId: id, actorDeviceId: identity.deviceId, nowMs: currentMs)
+        }
+        let host = try await SharedSpaceHostSession.start(created: created, identity: identity, access: access,
+                                                           keyStore: keyStore)
+        await host.setManualApproval(manualApproval)
+        attach(host, link: created.inviteLink)
+        return host
+    }
+
+    private var currentMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    private func attach(_ host: SharedSpaceHostSession, link: SharedSpaceInviteLink) {
+        let id = link.spaceId
         hosts[id] = host
         selectedSpaceId = id
-        activeInviteLinks[id] = created.inviteLink
+        activeInviteLinks[id] = link
         Task { [weak self] in
             do {
                 try await host.run { [weak self] in self?.reloadFromStore() }
@@ -55,11 +71,64 @@ final class SharedSpacesManager: ObservableObject {
                 self?.reloadFromStore()
             }
         }
+    }
+
+    func setHostedManualApproval(_ enabled: Bool, spaceId: String) async throws {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else {
+            throw SharedSpaceHostSession.Failure.invalidMessage
+        }
+        let (_, access, _, _) = try ensureEngines()
+        try access.setManualApproval(enabled, spaceId: spaceId, actorDeviceId: ensureIdentity().deviceId, nowMs: currentMs)
+        await host.setManualApproval(enabled)
+        reloadFromStore()
+    }
+
+    enum HostedAction: String { case pause, reopen, save, delete }
+
+    @discardableResult
+    func changeHostedSpace(_ action: HostedAction, spaceId: String) async throws -> SharedSpaceHostSession? {
+        guard transitions.insert(spaceId).inserted else { throw SharedSpaceHostSession.Failure.invalidMessage }
+        defer { transitions.remove(spaceId); reloadFromStore() }
+        let (store, access, _, _) = try ensureEngines()
+        let identity = try ensureIdentity()
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId),
+              doc.space.organizerDeviceId == identity.deviceId,
+              let credential = try keyStore.hostCredential(spaceId),
+              credential.spaceId == spaceId, credential.organizer == identity.deviceId else {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        if action != .delete, try access.evaluateExpiration(spaceId: spaceId, nowMs: currentMs) == .expired {
+            throw SharedSpaceAccessError.spaceExpired
+        }
+        if action == .save && doc.space.mode == .folder { return hosts[spaceId] }
+        if action == .reopen, let host = hosts[spaceId] { return host }
+        let started = currentMs
+        let state = try await SharedSpaceHostSession.control(action, credential: credential)
+        if let old = hosts.removeValue(forKey: spaceId) { await old.stop() }
+        activeInviteLinks[spaceId] = nil
+        switch action {
+        case .delete:
+            _ = try access.closeSpaceForAll(spaceId: spaceId, actorDeviceId: identity.deviceId, nowMs: started)
+            return nil
+        case .pause:
+            try access.setPaused(true, spaceId: spaceId, actorDeviceId: identity.deviceId, nowMs: started)
+            return nil
+        case .save:
+            try access.saveSpace(spaceId: spaceId, actorDeviceId: identity.deviceId, nowMs: started)
+            if state == .paused { return nil }
+        case .reopen:
+            try access.setPaused(false, spaceId: spaceId, actorDeviceId: identity.deviceId, nowMs: currentMs)
+        }
+        let link = try access.rotateInvite(spaceId: spaceId, actorDeviceId: identity.deviceId,
+                                           originURL: credential.origin, nowMs: currentMs)
+        let host = try await SharedSpaceHostSession.connect(credential, invite: link, access: access)
+        await host.setManualApproval(doc.space.manualApproval == true)
+        attach(host, link: link)
         return host
     }
 
     func rotateHostedInvite(spaceId: String) async throws {
-        guard let host = hosts[spaceId] else { throw SharedSpaceHostSession.Failure.registration }
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else { throw SharedSpaceHostSession.Failure.registration }
         try await host.rotate()
         let (link, _) = await host.invitation()
         guard hosts[spaceId] === host else { throw SharedSpaceHostSession.Failure.registration }
@@ -361,6 +430,10 @@ final class SharedSpacesManager: ObservableObject {
     ) throws -> SharedSpaceDocument {
         let (_, access, _, _) = try ensureEngines()
         let identity = try ensureIdentity()
+        guard try keyStore.hostCredential(spaceId) == nil else { throw SharedSpaceHostSession.Failure.invalidMessage }
+        if let doc = try ensureStore().loadSpaceDocument(spaceId: spaceId), doc.space.mode == .folder {
+            return try access.saveSpace(spaceId: spaceId, actorDeviceId: identity.deviceId, nowMs: nowMs)
+        }
         let saved = try access.saveSpace(
             spaceId: spaceId,
             actorDeviceId: identity.deviceId,
@@ -380,6 +453,7 @@ final class SharedSpacesManager: ObservableObject {
     ) throws -> SpaceClosedTombstone {
         let (_, access, _, _) = try ensureEngines()
         let identity = try ensureIdentity()
+        guard try keyStore.hostCredential(spaceId) == nil else { throw SharedSpaceHostSession.Failure.invalidMessage }
         let tombstone = try access.closeSpaceForAll(
             spaceId: spaceId,
             actorDeviceId: identity.deviceId,

@@ -92,6 +92,7 @@ enum SpaceViewMode: String, Codable, Equatable, Sendable, CaseIterable {
 
 enum SpaceState: String, Codable, Equatable, Sendable, CaseIterable {
     case active
+    case paused
     case expired
     case closed
 }
@@ -206,6 +207,7 @@ struct SharedSpace: Codable, Equatable, Sendable {
     var mode: SpaceMode
     var preferredView: SpaceViewMode
     var state: SpaceState
+    var manualApproval: Bool? = nil
     let createdAtMs: Int64
     var expiresAtMs: Int64?
     var catalogRevision: UInt64
@@ -219,6 +221,7 @@ struct SharedSpace: Codable, Equatable, Sendable {
         case mode
         case preferredView = "preferred_view"
         case state
+        case manualApproval = "manual_approval"
         case createdAtMs = "created_at_ms"
         case expiresAtMs = "expires_at_ms"
         case catalogRevision = "catalog_revision"

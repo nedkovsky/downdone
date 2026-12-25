@@ -97,7 +97,7 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
         guard var doc = try store.loadSpaceDocument(spaceId: spaceId) else {
             throw SharedSpaceTransferError.unauthorized("space_not_found")
         }
-        if doc.space.state == .closed {
+        if doc.space.state == .closed || doc.space.state == .paused {
             throw SharedSpaceTransferError.unauthorized("space_closed")
         }
         if doc.space.state == .expired || (doc.space.expiresAtMs.map { nowMs >= $0 } ?? false) {

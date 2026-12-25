@@ -752,7 +752,7 @@ struct SharedSpacesView: View {
         switch space.state {
         case .active: stateText = L10n.t("Active")
         case .expired: stateText = L10n.t("Expired")
-        case .closed: stateText = L10n.t("Closed")
+        case .paused, .closed: stateText = L10n.t("Closed")
         }
         return "\(modeText) · \(stateText)"
     }

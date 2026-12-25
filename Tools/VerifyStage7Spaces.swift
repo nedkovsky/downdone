@@ -1819,6 +1819,26 @@ struct VerifyStage7Spaces {
                     "saveSpace preserves permanent member at new generation and revokes temp/pending guests"
                 )
 
+                let paused = try lcAccess.setPaused(true, spaceId: boardSpaceId,
+                    actorDeviceId: s77.organizerDeviceId, nowMs: baseNow + 21)
+                check(paused.space.state == .paused && paused.space.accessGeneration == savedDoc.space.accessGeneration + 1,
+                      "pause invalidates outstanding grants")
+                let denied = try? lcAccess.authorizedSnapshot(spaceId: boardSpaceId,
+                    requesterDeviceId: s77.permanentMemberDeviceId, nowMs: baseNow + 22)
+                check(denied == nil, "paused catalog unavailable")
+                let unauthorized = try? lcAccess.setPaused(false, spaceId: boardSpaceId,
+                    actorDeviceId: s77.permanentMemberDeviceId, nowMs: baseNow + 23)
+                check(unauthorized == nil, "member cannot reopen")
+                let reopened = try lcAccess.setPaused(false, spaceId: boardSpaceId,
+                    actorDeviceId: s77.organizerDeviceId, nowMs: baseNow + 24)
+                let afterResume = try lcAccess.authorizedSnapshot(spaceId: boardSpaceId,
+                    requesterDeviceId: s77.permanentMemberDeviceId, nowMs: baseNow + 25)
+                check(reopened.space.state == .active && afterResume.space.spaceId == boardSpaceId,
+                      "reopen preserves trusted member and ID")
+                let again = try lcAccess.saveSpace(spaceId: boardSpaceId, actorDeviceId: s77.organizerDeviceId,
+                                                   nowMs: baseNow + 26)
+                check(again == reopened, "saving a persistent space preserves access and grants")
+
                 // Permanent member leaves cleanly
                 try lcAccess.leaveSpace(
                     spaceId: boardSpaceId,

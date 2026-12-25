@@ -2,25 +2,56 @@ import Foundation
 
 @main
 struct VerifySpaceHost {
+    static func reply(_ values: [String: String]) throws {
+        FileHandle.standardOutput.write(try JSONEncoder().encode(values) + Data([10]))
+    }
+
     @MainActor static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let manager = SharedSpacesManager(storeDirectoryURL: root, keyStore: InMemorySharedSpaceKeyStore())
-        let host = try await manager.createHostedSpace(title: "Loopback", organizerName: "Host",
+        let keys = InMemorySharedSpaceKeyStore()
+        var manager = SharedSpacesManager(storeDirectoryURL: root, keyStore: keys)
+        var host = try await manager.createHostedSpace(title: "Loopback", organizerName: "Host", temporary: true,
             origin: URL(string: "http://127.0.0.1:\(CommandLine.arguments[1])")!)
         let id = manager.selectedSpaceId!
+        let initial = manager.spaces.first!.space
+        precondition(initial.expiresAtMs == initial.createdAtMs + 86_400_000)
         for try await command in FileHandle.standardInput.bytes.lines {
-            if command == "stop" { break }
-            if command == "rotate" { try await manager.rotateHostedInvite(spaceId: id) }
+            switch command {
+            case "stop":
+                await host.stop()
+                return
+            case "rotate": try await manager.rotateHostedInvite(spaceId: id)
+            case "manual", "auto":
+                try await manager.setHostedManualApproval(command == "manual", spaceId: id)
+            case "approve", "deny":
+                let pending = await host.pendingRequests
+                precondition(pending.count == 1)
+                if command == "approve" { try await host.approve(requestId: pending[0].requestId) }
+                else { try await host.deny(requestId: pending[0].requestId) }
+            case "pause", "save":
+                try await manager.changeHostedSpace(command == "pause" ? .pause : .save, spaceId: id)
+                let space = manager.spaces.first!.space
+                precondition(space.state == .paused && manager.activeInviteLinks[id] == nil)
+                if command == "save" { precondition(space.mode == .folder && space.expiresAtMs == nil) }
+                try reply(["state": space.state.rawValue])
+                continue
+            case "restart":
+                manager = SharedSpacesManager(storeDirectoryURL: root, keyStore: keys)
+                host = try await manager.changeHostedSpace(.reopen, spaceId: id)!
+                precondition(manager.spaces.first!.space.mode == .folder)
+            case "delete":
+                try await manager.changeHostedSpace(.delete, spaceId: id)
+                precondition(manager.spaces.isEmpty)
+                try reply(["state": "deleted"])
+                continue
+            default: break
+            }
             let (link, pin) = await host.invitation()
             manager.reloadFromStore()
             precondition(manager.activeInviteLinks[id] == link)
             let count = manager.spaces.first!.members.filter { $0.status == .approved }.count
-            let reply = ["url": link.shareableURL.absoluteString, "pin": pin, "members": String(count)]
-            FileHandle.standardOutput.write(try JSONEncoder().encode(reply) + Data([10]))
+            try reply(["url": link.shareableURL.absoluteString, "pin": pin, "members": String(count)])
         }
-        manager.stopHosting(spaceId: id)
-        await host.stop()
-
     }
 }

@@ -11,7 +11,21 @@ struct StoredSpaceIdentityRecord: Codable, Equatable, Sendable {
     }
 }
 
+struct SpaceHostCredential: Codable, Sendable {
+    let origin: URL
+    let spaceId: String
+    let organizer: String
+    let token: String
+
+    static func slot(_ id: String) -> UUID {
+        let bytes = Array(SHA256.hash(data: Data("space-host-v1:\(id)".utf8)))
+        return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
+}
+
 protocol SharedSpaceKeyStore: Sendable {
+    func hostCredential(_ spaceId: String) throws -> SpaceHostCredential?
+    func storeHostCredential(_ value: SpaceHostCredential) throws
     func loadIdentityRecord() throws -> StoredSpaceIdentityRecord?
     func saveIdentityRecord(_ record: StoredSpaceIdentityRecord) throws
     func deleteIdentityRecord() throws
@@ -23,6 +37,16 @@ final class KeychainSharedSpaceKeyStore: SharedSpaceKeyStore, @unchecked Sendabl
 
     init(service: String = "com.downdone.shared-spaces.identity.v1") {
         self.keychain = KeychainStore(service: service, legacyService: nil)
+    }
+
+    func hostCredential(_ spaceId: String) throws -> SpaceHostCredential? {
+        guard let raw = try keychain.readToken(for: SpaceHostCredential.slot(spaceId)) else { return nil }
+        return try JSONDecoder().decode(SpaceHostCredential.self, from: Data(raw.utf8))
+    }
+
+    func storeHostCredential(_ value: SpaceHostCredential) throws {
+        let raw = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        try keychain.saveToken(raw, for: SpaceHostCredential.slot(value.spaceId))
     }
 
     func loadIdentityRecord() throws -> StoredSpaceIdentityRecord? {
@@ -52,6 +76,20 @@ final class InMemorySharedSpaceKeyStore: SharedSpaceKeyStore, @unchecked Sendabl
 
     init(initialRecord: StoredSpaceIdentityRecord? = nil) {
         self.stored = initialRecord
+    }
+
+    private var hosts: [String: SpaceHostCredential] = [:]
+
+    func hostCredential(_ spaceId: String) -> SpaceHostCredential? {
+        lock.lock()
+        defer { lock.unlock() }
+        return hosts[spaceId]
+    }
+
+    func storeHostCredential(_ value: SpaceHostCredential) {
+        lock.lock()
+        defer { lock.unlock() }
+        hosts[value.spaceId] = value
     }
 
     func loadIdentityRecord() throws -> StoredSpaceIdentityRecord? {
