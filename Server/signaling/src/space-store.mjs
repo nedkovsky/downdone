@@ -242,7 +242,7 @@ export class SpaceStore {
     };
   }
 
-  requestJoin(spaceId, { deviceId, publicKeyB64, displayName, inviteId, isGuest = false }, ws) {
+  requestJoin(spaceId, { deviceId, publicKeyB64, displayName, inviteId, nonce, proof, isGuest = false }, ws) {
     if (typeof spaceId !== 'string' || !SPACE_ID_RE.test(spaceId)) {
       return { ok: false, code: 'SPACE_NOT_FOUND', message: 'Invalid spaceId' };
     }
@@ -280,12 +280,13 @@ export class SpaceStore {
       return { ok: false, code: 'PARTICIPANT_LIMIT_REACHED', message: 'Space participant limit reached' };
     }
 
-    if (existing && existing.ws !== ws && !existing.ws.closed) {
-      existing.ws.close(4009, 'PEER_REPLACED');
+    if (existing) {
+      return { ok: false, code: 'DEVICE_IN_USE', message: 'Device already connected' };
     }
 
     const peer = {
       peerId: deviceId,
+      requestId: nonce,
       publicKeyB64,
       displayName: cleanName,
       inviteId: cleanInviteId,
@@ -298,6 +299,8 @@ export class SpaceStore {
 
     room.hostSocket.sendJson({
       type: 'SPACE_JOIN_REQUEST',
+      requestId: nonce,
+      proof: typeof proof === 'string' && /^[A-Za-z0-9_-]{43}$/.test(proof) ? proof : null,
       spaceId,
       peerId: peer.peerId,
       publicKeyB64: peer.publicKeyB64,
@@ -310,7 +313,7 @@ export class SpaceStore {
     return { ok: true, room, peer };
   }
 
-  admitPeer(spaceId, hostWs, peerId, role = 'viewer') {
+  admitPeer(spaceId, hostWs, peerId, role = 'viewer', requestId) {
     const room = this.rooms.get(spaceId);
     if (!room || room.hostSocket !== hostWs) {
       return { ok: false, code: 'FORBIDDEN', message: 'Only organizer host can admit peers' };
@@ -325,6 +328,9 @@ export class SpaceStore {
       return { ok: false, code: 'PEER_NOT_FOUND', message: 'Pending peer not found' };
     }
 
+    if (peer.status !== 'pending' || !requestId || peer.requestId !== requestId) {
+      return { ok: false, code: 'STALE_REQUEST', message: 'Join request is no longer current' };
+    }
     peer.status = 'admitted';
     peer.role = normalizedRole;
 
@@ -373,7 +379,7 @@ export class SpaceStore {
     return { ok: true, peer };
   }
 
-  denyOrRevokePeer(spaceId, hostWs, peerId, reason = 'access_denied') {
+  denyOrRevokePeer(spaceId, hostWs, peerId, reason = 'access_denied', requestId, revoke) {
     const room = this.rooms.get(spaceId);
     if (!room || room.hostSocket !== hostWs) {
       return { ok: false, code: 'FORBIDDEN', message: 'Only organizer host can deny or revoke peers' };
@@ -383,6 +389,9 @@ export class SpaceStore {
       return { ok: false, code: 'PEER_NOT_FOUND', message: 'Peer not found' };
     }
     const wasAdmitted = peer.status === 'admitted';
+    if (wasAdmitted !== revoke || (!revoke && (!requestId || requestId !== peer.requestId))) {
+      return { ok: false, code: 'STALE_REQUEST', message: 'Join request is no longer current' };
+    }
     room.peers.delete(peerId);
 
     if (!peer.ws.closed) {

@@ -34,6 +34,7 @@ const ALLOWED_ASSETS = new Map([
   ['gate.js', 'application/javascript; charset=utf-8'],
   ['share-app.js', 'application/javascript; charset=utf-8'],
   ['share-crypto.js', 'application/javascript; charset=utf-8'],
+  ['space-join.js', 'application/javascript; charset=utf-8'],
   ['space-app.js', 'application/javascript; charset=utf-8'],
   ['space.css', 'text/css; charset=utf-8'],
   ['sha256-stream.js', 'application/javascript; charset=utf-8'],
@@ -1484,6 +1485,8 @@ export function createSignalingServer(options = {}) {
               displayName: msg.displayName,
               inviteId: msg.inviteId,
               isGuest: msg.isGuest,
+              nonce: wsState.nonce,
+              proof: msg.proof,
             },
             ws,
           );
@@ -1520,7 +1523,7 @@ export function createSignalingServer(options = {}) {
       }
 
       if (msg.type === 'SPACE_ADMIT_PEER') {
-        const res = spaceStore.admitPeer(wsState.spaceId, ws, msg.peerId, msg.role);
+        const res = spaceStore.admitPeer(wsState.spaceId, ws, msg.peerId, msg.role, msg.requestId);
         if (!res.ok) {
           ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
         }
@@ -1528,7 +1531,7 @@ export function createSignalingServer(options = {}) {
       }
 
       if (msg.type === 'SPACE_DENY_PEER' || msg.type === 'SPACE_REVOKE_PEER') {
-        const res = spaceStore.denyOrRevokePeer(wsState.spaceId, ws, msg.peerId, msg.reason);
+        const res = spaceStore.denyOrRevokePeer(wsState.spaceId, ws, msg.peerId, msg.reason, msg.requestId, msg.type === 'SPACE_REVOKE_PEER');
         if (!res.ok) {
           ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
         }

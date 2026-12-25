@@ -330,13 +330,19 @@ async function main() {
     assert.equal(notAdmittedErr.type, 'ERROR');
     assert.equal(notAdmittedErr.code, 'NOT_ADMITTED');
 
+    // A delayed decision for a different request cannot admit or disconnect this socket.
+    for (const type of ['SPACE_ADMIT_PEER', 'SPACE_DENY_PEER']) {
+      hostWs.sendJson({ type, peerId: req1.peerId, requestId: req2.requestId });
+      assert.equal((await hostWs.nextMessage()).code, 'STALE_REQUEST');
+    }
+
     // Organizer admits Client 1 (member) and Client 2 (viewer)
-    hostWs.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-win-001', role: 'member' });
+    hostWs.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-win-001', requestId: req1.requestId, role: 'member' });
     const c1Admitted = await c1.nextMessage();
     assert.equal(c1Admitted.type, 'SPACE_ADMITTED');
     assert.equal(c1Admitted.role, 'member');
 
-    hostWs.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-mac-002', role: 'viewer' });
+    hostWs.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-mac-002', requestId: req2.requestId, role: 'viewer' });
     const c2Admitted = await c2.nextMessage();
     assert.equal(c2Admitted.type, 'SPACE_ADMITTED');
     assert.equal(c2Admitted.role, 'viewer');
@@ -357,7 +363,8 @@ async function main() {
       isGuest: true,
     });
     assert.equal((await outsider.nextMessage()).type, 'SPACE_JOIN_PENDING');
-    assert.equal((await hostWs.nextMessage()).type, 'SPACE_JOIN_REQUEST');
+    const outsiderReq = await hostWs.nextMessage();
+    assert.equal(outsiderReq.type, 'SPACE_JOIN_REQUEST');
 
     // Client 1 relays SPACE_OFFER directly to Client 2; outsider must NOT receive it
     c1.sendJson({ type: 'SPACE_OFFER', toPeerId: 'dev-mac-002', sdp: 'v=0\r\na=synthetic' });
@@ -374,7 +381,7 @@ async function main() {
     assert.equal((await c1.nextMessage()).code, 'FORBIDDEN');
 
     // Host denies outsider -> outsider receives SPACE_ACCESS_DENIED + close(4003)
-    hostWs.sendJson({ type: 'SPACE_DENY_PEER', peerId: 'dev-outsider-003', reason: 'not_recognized' });
+    hostWs.sendJson({ type: 'SPACE_DENY_PEER', peerId: 'dev-outsider-003', requestId: outsiderReq.requestId, reason: 'not_recognized' });
     const deniedMsg = await outsider.nextMessage();
     assert.equal(deniedMsg.type, 'SPACE_ACCESS_DENIED');
     const outsiderClose = await outsider.waitClose();
@@ -513,7 +520,8 @@ async function main() {
       isGuest: false,
     });
     assert.equal((await permPeer.nextMessage(2500, 'permPeer pending')).type, 'SPACE_JOIN_PENDING');
-    assert.equal((await orgWsA.nextMessage(2500, 'orgWsA join req 1')).type, 'SPACE_JOIN_REQUEST');
+    const multi1 = await orgWsA.nextMessage(2500, 'orgWsA join req 1');
+    assert.equal(multi1.type, 'SPACE_JOIN_REQUEST');
 
     const guestPeer = await SpaceWsClient.connect(port);
     await guestPeer.nextMessage(2500, 'guestPeer challenge');
@@ -527,11 +535,12 @@ async function main() {
       isGuest: true,
     });
     assert.equal((await guestPeer.nextMessage(2500, 'guestPeer pending')).type, 'SPACE_JOIN_PENDING');
-    assert.equal((await orgWsA.nextMessage(2500, 'orgWsA join req 2')).type, 'SPACE_JOIN_REQUEST');
+    const multi2 = await orgWsA.nextMessage(2500, 'orgWsA join req 2');
+    assert.equal(multi2.type, 'SPACE_JOIN_REQUEST');
 
-    orgWsA.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-perm-78', role: 'member' });
+    orgWsA.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-perm-78', requestId: multi1.requestId, role: 'member' });
     assert.equal((await permPeer.nextMessage(2500, 'permPeer admitted')).type, 'SPACE_ADMITTED');
-    orgWsA.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-guest-78', role: 'viewer' });
+    orgWsA.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-guest-78', requestId: multi2.requestId, role: 'viewer' });
     assert.equal((await guestPeer.nextMessage(2500, 'guestPeer admitted')).type, 'SPACE_ADMITTED');
     assert.equal((await permPeer.nextMessage(2500, 'permPeer peer joined')).type, 'SPACE_PEER_JOINED');
 
