@@ -166,7 +166,7 @@ const DEFAULT_WS_MESSAGE_RATE_LIMIT = Object.freeze({ windowMs: 10_000, max: 120
 
 const RELAY_TYPES = new Set(['OFFER', 'ANSWER', 'ICE_CANDIDATE', 'BYE']);
 const SPACE_RELAY_TYPES = new Set(['SPACE_OFFER', 'SPACE_ANSWER', 'SPACE_ICE_CANDIDATE', 'SPACE_BYE']);
-const CAPABILITIES_HEADER = 'p2p-v1,spaces-v1';
+const CAPABILITIES_HEADER = 'p2p-v1,spaces-v1,spaces-lifecycle-v1';
 
 function buildShareCsp(connectSrc) {
   return `default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; font-src 'self'; connect-src ${connectSrc}; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'`;
@@ -1007,12 +1007,19 @@ export function createSignalingServer(options = {}) {
       return;
     }
 
-    // 9. DELETE /api/v1/spaces/:id
-    const spaceDeleteMatch = /^\/api\/v1\/spaces\/([^/]+)$/.exec(pathOnly);
-    if (spaceDeleteMatch) {
-      if (handleWindowsClientCors(req, res, 'DELETE', 'Authorization')) return;
-      if (method !== 'DELETE') {
-        sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: 'DELETE' });
+    // 9. Host-only lifecycle. DELETE is permanent; pause retains the room.
+    const control = /^\/api\/v1\/spaces\/([^/]+)(?:\/(pause|reopen|save))?$/.exec(pathOnly);
+    if (control) {
+      const [, spaceId, action = 'delete'] = control;
+      const requiredMethod = action === 'delete' ? 'DELETE' : 'POST';
+      if (handleWindowsClientCors(req, res, requiredMethod, 'Authorization, Content-Type')) return;
+      if (method !== requiredMethod) {
+        sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { Allow: requiredMethod });
+        return;
+      }
+      const rate = rateLimiter.check('rest', clientIp, nowFn());
+      if (!rate.allowed) {
+        sendJson(res, 429, { error: 'RATE_LIMITED' }, { 'Retry-After': String(Math.ceil(rate.retryAfterMs / 1000)) });
         return;
       }
       const authHeader = req.headers.authorization;
@@ -1021,12 +1028,14 @@ export function createSignalingServer(options = {}) {
         return;
       }
       const token = authHeader.slice('Bearer '.length).trim();
-      const closed = spaceStore.closeRoom(spaceDeleteMatch[1], token);
-      if (!closed.ok) {
-        sendJson(res, closed.code === 'SPACE_NOT_FOUND' ? 404 : 401, { error: closed.code });
+      const result = spaceStore.changeRoom(spaceId, token, action);
+      if (!result.ok) {
+        const status = result.code === 'UNAUTHORIZED' ? 401 : result.code === 'SPACE_NOT_FOUND' ? 404 : 410;
+        sendJson(res, status, { error: result.code });
         return;
       }
-      sendJson(res, 200, { ok: true, state: 'closed' }, { 'X-DownDone-Capabilities': CAPABILITIES_HEADER });
+      const body = action === 'delete' ? result : { state: result.state, expiresAtMs: result.expiresAtMs };
+      sendJson(res, 200, body, { 'X-DownDone-Capabilities': CAPABILITIES_HEADER });
       return;
     }
 
@@ -1373,6 +1382,7 @@ export function createSignalingServer(options = {}) {
     const wsState = {
       nonce,
       authenticated: false,
+      epoch: spaceStore.sessionEpoch,
       role: null, // 'host' | 'peer'
       spaceId: null,
       peerId: null,
@@ -1444,7 +1454,7 @@ export function createSignalingServer(options = {}) {
         }
 
         if (msg.type === 'SPACE_AUTH_HOST') {
-          const res = spaceStore.authenticateHost(msg.spaceId, wsState.nonce, msg.proof, ws);
+          const res = spaceStore.authenticateHost(msg.spaceId, wsState.nonce, msg.proof, ws, wsState.epoch);
           if (!res.ok) {
             ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
             ws.close(4001, res.code);
@@ -1489,6 +1499,7 @@ export function createSignalingServer(options = {}) {
               proof: msg.proof,
             },
             ws,
+            wsState.epoch,
           );
           if (!res.ok) {
             ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
@@ -1519,6 +1530,14 @@ export function createSignalingServer(options = {}) {
 
       if (msg.spaceId !== undefined && msg.spaceId !== wsState.spaceId) {
         ws.sendJson({ type: 'ERROR', code: 'CROSS_SPACE_FORBIDDEN', message: 'Cross-space messaging is forbidden' });
+        return;
+      }
+
+      if (msg.type === 'SPACE_APPROVAL_PENDING') {
+        const res = spaceStore.notifyApprovalPending(wsState.spaceId, ws, msg.peerId, msg.requestId);
+        if (!res.ok) {
+          ws.sendJson({ type: 'ERROR', code: res.code, message: res.message });
+        }
         return;
       }
 

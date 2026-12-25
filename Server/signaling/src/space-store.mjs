@@ -64,6 +64,9 @@ export class SpaceStore {
 
     /** @type {Map<string, object>} */
     this.rooms = new Map();
+    // Fence sockets challenged before the last session transition, even if
+    // they had not yet announced a room when the old sockets were detached.
+    this.sessionEpoch = 0;
     /** @type {Map<string, { closedAt: number, reason: string }>} */
     this.closedTombstones = new Map();
     /** @type {Map<string, number>} */
@@ -124,6 +127,7 @@ export class SpaceStore {
       /** @type {Map<string, { peerId: string, publicKeyB64: string, displayName: string, inviteId: string, isGuest: boolean, status: 'pending'|'admitted', role: 'member'|'viewer', ws: object }>} */
       peers: new Map(),
       state: 'active',
+      sessionEpoch: ++this.sessionEpoch,
     };
 
     this.rooms.set(spaceId, room);
@@ -154,19 +158,19 @@ export class SpaceStore {
       return { state: 'expired', organizerOnline: false };
     }
     return {
-      state: 'active',
+      state: room.state,
       organizerOnline: Boolean(room.hostSocket && !room.hostSocket.closed),
     };
   }
 
-  closeRoom(spaceId, hostToken) {
+  changeRoom(spaceId, hostToken, action) {
     if (typeof spaceId !== 'string' || !SPACE_ID_RE.test(spaceId)) {
       return { ok: false, code: 'SPACE_NOT_FOUND' };
     }
     const room = this.rooms.get(spaceId);
     if (!room) {
       if (this.closedTombstones.has(spaceId)) {
-        return { ok: true, state: 'closed' };
+        return action === 'delete' ? { ok: true, state: 'closed' } : { ok: false, code: 'SPACE_CLOSED' };
       }
       return { ok: false, code: 'SPACE_NOT_FOUND' };
     }
@@ -177,11 +181,38 @@ export class SpaceStore {
     if (!crypto.timingSafeEqual(providedHash, room.hostTokenHash)) {
       return { ok: false, code: 'UNAUTHORIZED' };
     }
-    this._terminateRoom(room, 'closed_by_organizer', this.now(), true);
-    return { ok: true, state: 'closed' };
+    const now = this.now();
+    if (action === 'delete') {
+      this._terminateRoom(room, 'closed_by_organizer', now, true);
+      return { ok: true, state: 'closed' };
+    }
+    if (this._checkExpiration(room, now)) {
+      return { ok: false, code: 'SPACE_EXPIRED' };
+    }
+
+    // Retries must not disconnect a freshly authenticated host.
+    if (action === 'pause' && room.state === 'active') {
+      room.state = 'paused';
+      room.sessionEpoch = ++this.sessionEpoch;
+      this._disconnectAll(room, 'SPACE_PAUSED', 4011, 'paused_by_organizer');
+    } else if (action === 'reopen' && room.state === 'paused') {
+      room.state = 'active';
+      room.sessionEpoch = ++this.sessionEpoch;
+    } else if (action === 'save' && room.expiresAtMs !== null) {
+      // Saving a paused board does not implicitly reopen it. All peers
+      // reauthenticate against the organizer's new membership policy.
+      room.expiresAtMs = null;
+      room.sessionEpoch = ++this.sessionEpoch;
+      this._disconnectAll(room, 'SPACE_SAVED', 4012, 'temporary_board_saved');
+    }
+    return { ok: true, state: room.state, expiresAtMs: room.expiresAtMs };
   }
 
-  authenticateHost(spaceId, nonce, proofHex, ws) {
+  closeRoom(spaceId, hostToken) {
+    return this.changeRoom(spaceId, hostToken, 'delete');
+  }
+
+  authenticateHost(spaceId, nonce, proofHex, ws, epoch = this.sessionEpoch) {
     if (typeof spaceId !== 'string' || !SPACE_ID_RE.test(spaceId)) {
       return { ok: false, code: 'SPACE_NOT_FOUND', message: 'Invalid spaceId' };
     }
@@ -197,6 +228,12 @@ export class SpaceStore {
       return { ok: false, code: 'SPACE_EXPIRED', message: 'Space has expired' };
     }
 
+    if (room.state === 'paused') {
+      return { ok: false, code: 'SPACE_PAUSED', message: 'Space is paused' };
+    }
+    if (epoch < room.sessionEpoch) {
+      return { ok: false, code: 'STALE_SESSION', message: 'Reconnect to the current session' };
+    }
     const expected = crypto
       .createHmac('sha256', room.hostTokenHash)
       .update(`dd-space-host-v1:${spaceId}:${nonce}`, 'utf8')
@@ -207,8 +244,9 @@ export class SpaceStore {
 
     const prevHost = room.hostSocket;
     room.hostSocket = ws;
-    if (prevHost && prevHost !== ws && !prevHost.closed) {
-      prevHost.close(4009, 'HOST_REPLACED');
+    if (prevHost && prevHost !== ws) {
+      this._cancelPending(room);
+      if (!prevHost.closed) prevHost.close(4009, 'HOST_REPLACED');
     }
 
     for (const peer of room.peers.values()) {
@@ -242,7 +280,7 @@ export class SpaceStore {
     };
   }
 
-  requestJoin(spaceId, { deviceId, publicKeyB64, displayName, inviteId, nonce, proof, isGuest = false }, ws) {
+  requestJoin(spaceId, { deviceId, publicKeyB64, displayName, inviteId, nonce, proof, isGuest = false }, ws, epoch = this.sessionEpoch) {
     if (typeof spaceId !== 'string' || !SPACE_ID_RE.test(spaceId)) {
       return { ok: false, code: 'SPACE_NOT_FOUND', message: 'Invalid spaceId' };
     }
@@ -256,6 +294,12 @@ export class SpaceStore {
     const now = this.now();
     if (this._checkExpiration(room, now)) {
       return { ok: false, code: 'SPACE_EXPIRED', message: 'Space has expired' };
+    }
+    if (room.state === 'paused') {
+      return { ok: false, code: 'SPACE_PAUSED', message: 'Space is paused' };
+    }
+    if (epoch < room.sessionEpoch) {
+      return { ok: false, code: 'STALE_SESSION', message: 'Reconnect to the current session' };
     }
     if (!room.hostSocket || room.hostSocket.closed) {
       return { ok: false, code: 'ORGANIZER_OFFLINE', message: 'Organizer is offline' };
@@ -311,6 +355,22 @@ export class SpaceStore {
 
     this.onEvent('space_join_requested', { spaceTag: room.spaceTag, isGuest: peer.isGuest });
     return { ok: true, room, peer };
+  }
+
+  notifyApprovalPending(spaceId, hostWs, peerId, requestId) {
+    const room = this.rooms.get(spaceId);
+    if (!room || room.hostSocket !== hostWs) {
+      return { ok: false, code: 'FORBIDDEN', message: 'Only organizer host can request approval' };
+    }
+    if (this._checkExpiration(room, this.now())) {
+      return { ok: false, code: 'SPACE_EXPIRED', message: 'Space has expired' };
+    }
+    const peer = room.peers.get(peerId);
+    if (!peer || peer.status !== 'pending' || !requestId || requestId !== peer.requestId || peer.ws.closed) {
+      return { ok: false, code: 'STALE_REQUEST', message: 'Join request is no longer current' };
+    }
+    peer.ws.sendJson({ type: 'SPACE_APPROVAL_PENDING', spaceId, peerId, requestId });
+    return { ok: true };
   }
 
   admitPeer(spaceId, hostWs, peerId, role = 'viewer', requestId) {
@@ -467,11 +527,20 @@ export class SpaceStore {
     return { ok: true, spaceTag: room.spaceTag };
   }
 
+  _cancelPending(room) {
+    for (const [id, peer] of room.peers) {
+      if (peer.status !== 'pending') continue;
+      room.peers.delete(id);
+      if (!peer.ws.closed) peer.ws.close(4009, 'ORGANIZER_OFFLINE');
+    }
+  }
+
   handleDisconnect(spaceId, role, peerId, ws) {
     const room = this.rooms.get(spaceId);
     if (!room) return;
     if (role === 'host' && room.hostSocket === ws) {
       room.hostSocket = null;
+      this._cancelPending(room);
       for (const peer of room.peers.values()) {
         if (peer.status === 'admitted' && !peer.ws.closed) {
           peer.ws.sendJson({ type: 'SPACE_ORGANIZER_STATUS', spaceId, online: false });
@@ -484,10 +553,10 @@ export class SpaceStore {
       if (peer && peer.ws === ws) {
         const wasAdmitted = peer.status === 'admitted';
         room.peers.delete(peerId);
+        if (room.hostSocket && !room.hostSocket.closed) {
+          room.hostSocket.sendJson({ type: 'SPACE_PEER_LEFT', spaceId, peerId, requestId: peer.requestId });
+        }
         if (wasAdmitted) {
-          if (room.hostSocket && !room.hostSocket.closed) {
-            room.hostSocket.sendJson({ type: 'SPACE_PEER_LEFT', spaceId, peerId });
-          }
           for (const other of room.peers.values()) {
             if (other.status === 'admitted' && !other.ws.closed) {
               other.ws.sendJson({ type: 'SPACE_PEER_LEFT', spaceId, peerId });
@@ -536,17 +605,7 @@ export class SpaceStore {
 
     const closeCode = recordTombstone ? 4010 : 4002;
     const msgType = recordTombstone ? 'SPACE_CLOSED' : 'SPACE_EXPIRED';
-    if (room.hostSocket && !room.hostSocket.closed) {
-      room.hostSocket.sendJson({ type: msgType, spaceId: room.spaceId, reason });
-      room.hostSocket.close(closeCode, msgType);
-    }
-    for (const peer of room.peers.values()) {
-      if (!peer.ws.closed) {
-        peer.ws.sendJson({ type: msgType, spaceId: room.spaceId, reason });
-        peer.ws.close(closeCode, msgType);
-      }
-    }
-    room.peers.clear();
+    this._disconnectAll(room, msgType, closeCode, reason);
 
     if (recordTombstone) {
       this.closedTombstones.set(room.spaceId, { closedAt: now, reason });
@@ -557,5 +616,17 @@ export class SpaceStore {
     }
 
     this.onEvent('space_room_terminated', { spaceTag: room.spaceTag, reason });
+  }
+
+  _disconnectAll(room, type, code, reason) {
+    // Detach before close callbacks run so an older session cannot affect a new one.
+    const sockets = [room.hostSocket, ...Array.from(room.peers.values(), (peer) => peer.ws)];
+    room.hostSocket = null;
+    room.peers.clear();
+    for (const ws of sockets) {
+      if (!ws || ws.closed) continue;
+      ws.sendJson({ type, spaceId: room.spaceId, reason });
+      ws.close(code, type);
+    }
   }
 }

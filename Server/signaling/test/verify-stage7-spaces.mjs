@@ -331,10 +331,16 @@ async function main() {
     assert.equal(notAdmittedErr.code, 'NOT_ADMITTED');
 
     // A delayed decision for a different request cannot admit or disconnect this socket.
-    for (const type of ['SPACE_ADMIT_PEER', 'SPACE_DENY_PEER']) {
+    for (const type of ['SPACE_ADMIT_PEER', 'SPACE_DENY_PEER', 'SPACE_APPROVAL_PENDING']) {
       hostWs.sendJson({ type, peerId: req1.peerId, requestId: req2.requestId });
       assert.equal((await hostWs.nextMessage()).code, 'STALE_REQUEST');
     }
+
+    const manual = { type: 'SPACE_APPROVAL_PENDING', peerId: req1.peerId, requestId: req1.requestId };
+    c2.sendJson(manual);
+    assert.equal((await c2.nextMessage()).code, 'FORBIDDEN');
+    hostWs.sendJson(manual);
+    assert.deepEqual(await c1.nextMessage(), { ...manual, spaceId: req1.spaceId });
 
     // Organizer admits Client 1 (member) and Client 2 (viewer)
     hostWs.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-win-001', requestId: req1.requestId, role: 'member' });
@@ -582,7 +588,112 @@ async function main() {
 
     assert.equal(logs.join('\n').includes(mCreated.hostToken), false);
     console.log('PASS  9. Stage 7.8 multi-profile disconnect/reconnect, revoke isolation, and log redaction verified');
-    console.log('\nStage 7.2 + 7.6 + 7.8 Signaling Verification Summary: 9 passed, 0 failed');
+    const control = (room, action, token = room.hostToken) => httpRequest(port,
+      action === 'delete' ? 'DELETE' : 'POST',
+      '/api/v1/spaces/' + room.spaceId + (action === 'delete' ? '' : '/' + action),
+      { headers: { Authorization: 'Bearer ' + token } });
+    const status = async room => JSON.parse((await httpRequest(port, 'GET', '/api/v1/spaces/' + room.spaceId + '/status')).text);
+    const hostLogin = async (room, socket = challengedSocket()) => {
+      const { client, nonce } = await socket;
+      client.sendJson({
+        type: 'SPACE_AUTH_HOST', spaceId: room.spaceId,
+        proof: makeHostProof(room.hostToken, room.spaceId, nonce),
+      });
+      return { client, reply: await client.nextMessage() };
+    };
+    async function challengedSocket() {
+      const client = await SpaceWsClient.connect(port);
+      const { nonce } = await client.nextMessage();
+      return { client, nonce };
+    }
+
+    for (const action of ['pause', 'reopen', 'save', 'delete']) {
+      assert.equal((await control(mCreated, action, created.hostToken)).status, 401);
+    }
+    assert.deepEqual(await status(mCreated), { state: 'active', organizerOnline: true });
+    const oldChallenge = await challengedSocket();
+    const paused = await control(mCreated, 'pause');
+    assert.equal(paused.status, 200);
+    assert.deepEqual(JSON.parse(paused.text), { state: 'paused', expiresAtMs: mCreated.expiresAtMs });
+    assert.equal((await control(mCreated, 'pause')).text, paused.text);
+    assert.deepEqual(await status(mCreated), { state: 'paused', organizerOnline: false });
+    for (const ws of [orgWsB, permPeer]) {
+      assert.equal((await ws.nextMessage()).type, 'SPACE_PAUSED');
+      assert.equal((await ws.waitClose()).code, 4011);
+    }
+    assert.equal((await hostLogin(mCreated)).reply.code, 'SPACE_PAUSED');
+    const { client: blocked } = await challengedSocket();
+    blocked.sendJson({ type: 'SPACE_JOIN', spaceId: mCreated.spaceId, deviceId: 'dev-perm-78',
+      publicKeyB64: fakePub1, displayName: 'Test', inviteId: 'inv-old' });
+    assert.equal((await blocked.nextMessage()).code, 'SPACE_PAUSED');
+    const reopened = await control(mCreated, 'reopen');
+    assert.deepEqual(JSON.parse(reopened.text), { state: 'active', expiresAtMs: mCreated.expiresAtMs });
+    assert.equal((await hostLogin(mCreated, oldChallenge)).reply.code, 'STALE_SESSION');
+    const fresh = await hostLogin(mCreated);
+    assert.equal(fresh.reply.type, 'SPACE_HOST_OK');
+    assert.deepEqual(fresh.reply.admittedPeers, []);
+    assert.deepEqual(fresh.reply.pendingPeers, []);
+    assert.equal((await control(mCreated, 'reopen')).text, reopened.text);
+    assert.deepEqual(await status(mCreated), { state: 'active', organizerOnline: true });
+    console.log('PASS 10. Authenticated pause/reopen fences old sessions and preserves room identity');
+
+    fakeNow += 61_000;
+    const request = async (room, host) => {
+      const { client, nonce } = await challengedSocket();
+      client.sendJson({ type: 'SPACE_JOIN', spaceId: room.spaceId, deviceId: 'dev-perm-78',
+        publicKeyB64: fakePub1, displayName: 'Studio Desktop', inviteId: 'inv-new' });
+      assert.equal((await client.nextMessage()).type, 'SPACE_JOIN_PENDING');
+      const join = await host.nextMessage();
+      assert.equal(join.requestId, nonce);
+      return { client, nonce };
+    };
+    const cancelled = await request(mCreated, fresh.client);
+    cancelled.client.socket.destroy();
+    assert.deepEqual(await fresh.client.nextMessage(), {
+      type: 'SPACE_PEER_LEFT', spaceId: mCreated.spaceId, peerId: 'dev-perm-78', requestId: cancelled.nonce,
+    });
+    const pending = await request(mCreated, fresh.client);
+    fresh.client.sendJson({ type: 'SPACE_ADMIT_PEER', peerId: 'dev-perm-78', requestId: cancelled.nonce });
+    assert.equal((await fresh.client.nextMessage()).code, 'STALE_REQUEST');
+    const saved = await control(mCreated, 'save');
+    assert.deepEqual(JSON.parse(saved.text), { state: 'active', expiresAtMs: null });
+    for (const ws of [fresh.client, pending.client]) {
+      assert.equal((await ws.nextMessage()).type, 'SPACE_SAVED');
+      assert.equal((await ws.waitClose()).code, 4012);
+    }
+    fakeNow = mCreated.expiresAtMs + 1;
+    const permanent = await hostLogin(mCreated);
+    assert.equal(permanent.reply.type, 'SPACE_HOST_OK');
+    assert.equal((await control(mCreated, 'save')).text, saved.text);
+    assert.deepEqual(await status(mCreated), { state: 'active', organizerOnline: true });
+    await control(mCreated, 'pause');
+    assert.equal((await control(mCreated, 'delete')).status, 200);
+    assert.equal((await control(mCreated, 'reopen')).status, 410);
+    assert.equal((await control(mCreated, 'save')).status, 410);
+    assert.deepEqual(await status(mCreated), { state: 'closed', organizerOnline: false });
+    assert.equal(logs.join('\n').includes(mCreated.hostToken), false);
+    console.log('PASS 11. Pending cancellation, save, retry, permanent deletion while paused');
+
+    async function temporary(id) {
+      const response = await httpRequest(port, 'POST', '/api/v1/spaces', {
+        headers: { 'Content-Type': 'application/json' },
+        body: { spaceId: id, organizerDeviceId: 'dev-org-78', organizerPublicKeyB64: fakePubOrg, expiresAtMs: fakeNow + 500 },
+      });
+      assert.equal(response.status, 201);
+      const room = JSON.parse(response.text);
+      assert.equal((await control(room, 'pause')).status, 200);
+      return room;
+    }
+    const keep = await temporary('space-paused-keep');
+    const expire = await temporary('space-paused-expire');
+    assert.deepEqual(JSON.parse((await control(keep, 'save')).text), { state: 'paused', expiresAtMs: null });
+    fakeNow += 501;
+    assert.equal((await control(expire, 'save')).status, 410);
+    assert.equal((await control(expire, 'reopen')).status, 404);
+    assert.deepEqual(await status(keep), { state: 'paused', organizerOnline: false });
+    assert.equal((await control(keep, 'reopen')).status, 200);
+    console.log('PASS 12. Paused boards expire on time unless explicitly saved');
+    console.log('\nStage 7 Signaling Verification Summary: 12 passed, 0 failed');
   } finally {
     await srv.stop();
   }
