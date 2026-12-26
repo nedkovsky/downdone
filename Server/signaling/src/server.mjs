@@ -1568,6 +1568,8 @@ export function createSignalingServer(options = {}) {
         }
         const relayed = spaceStore.relaySignal(wsState.spaceId, wsState.peerId, ws, {
           ...validated.payload,
+          ...(msg.type === 'SPACE_ANSWER' && typeof msg.signature === 'string' &&
+              /^[A-Za-z0-9_-]{86}$/.test(msg.signature) ? { signature: msg.signature } : {}),
           type: msg.type,
           toPeerId: msg.toPeerId,
         });

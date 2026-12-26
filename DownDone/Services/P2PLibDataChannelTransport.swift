@@ -151,7 +151,11 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
         return P2PTransportRoute.classify(localCandidate: localCand, remoteCandidate: remoteCand)
     }
 
-    init(iceServers: [String], connectivity: P2PConnectivitySettings = .load()) throws {
+    private let expectedLabel: String
+
+    init(iceServers: [String], connectivity: P2PConnectivitySettings = .load(),
+         expectedLabel: String = P2PWire.dataChannelLabel) throws {
+        self.expectedLabel = expectedLabel
         _ = P2PRtcGlobalLogger.initializeOnce
 
         var cont: AsyncStream<P2PTransportEvent>.Continuation!
@@ -450,7 +454,7 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
             : ""
 
         lock.lock()
-        let reject = _isClosed || dc >= 0 || label != P2PWire.dataChannelLabel
+        let reject = _isClosed || dc >= 0 || label != expectedLabel
         lock.unlock()
 
         if reject {

@@ -94,3 +94,9 @@ export async function loadDevice(spaceId) {
 export function forgetDevice(spaceId) {
   return withDevices('readwrite', store => store.delete(spaceId));
 }
+
+export async function signSpaceAnswer(join, nonce, sdp) {
+  const message = utf8.encode(`dd-space-answer-v1:${join.spaceId}:${nonce}:${join.deviceId}:${sdp}`);
+  return base64url(new Uint8Array(await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, sessionSigningKey(join), message)));
+}

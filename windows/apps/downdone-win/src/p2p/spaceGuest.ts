@@ -134,7 +134,12 @@ export function joinSpaceGuest(
 
   return {
     close: () => end('CANCELLED'),
-    answer: (sdp: string) => relay({ type: 'SPACE_ANSWER', sdp }),
+    answer: (sdp: string) => {
+      if (!organizerId || !signingKey || ended) throw new Error('Not admitted');
+      const message = utf8Encode(`dd-space-answer-v1:${spaceId}:${challenge}:${deviceId}:${sdp}`);
+      return crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signingKey, message)
+        .then(raw => relay({ type: 'SPACE_ANSWER', sdp, signature: base64UrlEncode(new Uint8Array(raw)) }));
+    },
     sendIce: ({ candidate, sdpMid, sdpMLineIndex }: RTCIceCandidateInit) =>
       relay({ type: 'SPACE_ICE_CANDIDATE', candidate, sdpMid, sdpMLineIndex }),
   };

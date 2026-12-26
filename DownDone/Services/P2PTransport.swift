@@ -155,6 +155,16 @@ enum P2PDefaultTransport {
         #endif
     }
 
+    static let spaceLabel = "downdone-space-v1"
+
+    static func makeSpaceTransport(iceServers: [String]) throws -> any P2PDataChannelTransport {
+        #if DOWNDONE_WEBRTC_LINKED
+        return try P2PLibDataChannelTransport(iceServers: iceServers, expectedLabel: spaceLabel)
+        #else
+        throw P2PShareError.transportUnavailable
+        #endif
+    }
+
     static func makeTransport(iceServers: [String]) throws -> any P2PDataChannelTransport {
         #if DOWNDONE_WEBRTC_LINKED
         let connectivity = P2PConnectivitySettings.load()

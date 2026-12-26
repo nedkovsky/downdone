@@ -139,6 +139,7 @@ actor SharedSpaceHostSession {
         try await send(["type": "SPACE_AUTH_HOST", "spaceId": invite.spaceId,
                         "proof": P2PCrypto.bytesToHex(Data(mac))])
         let ready = try await receive()
+        iceServers = P2PIceServerPolicy.parseIceServersFromJSON(ready["iceServers"])
         guard ready["type"] as? String == "SPACE_HOST_OK",
               ready["spaceId"] as? String == invite.spaceId,
               ready["organizerDeviceId"] as? String == organizer else { throw Failure.handshake }
@@ -168,6 +169,7 @@ actor SharedSpaceHostSession {
     func revoke(deviceId: String, rotateInvitation: Bool = true) async throws {
         try access.denyOrRevokeMember(spaceId: invite.spaceId, actorDeviceId: organizer,
                                       targetDeviceId: deviceId, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+        closeChannel(deviceId)
         guests[deviceId] = nil
         do {
             try await send(["type": "SPACE_REVOKE_PEER", "peerId": deviceId])
@@ -294,11 +296,13 @@ actor SharedSpaceHostSession {
             disconnect(id, nonce: request.requestId)
             throw error
         }
+        startChannel(id, nonce: request.requestId)
         await notify?()
     }
 
     private func disconnect(_ id: String, nonce: String) {
         pendingRequests.removeAll { $0.requestId == nonce && $0.deviceId == id }
+        if channels[id]?.nonce == nonce { closeChannel(id) }
         guard guests[id] == nonce else { return }
         guests[id] = nil
         try? access.leaveSpace(spaceId: invite.spaceId, actorDeviceId: id,
@@ -311,6 +315,11 @@ actor SharedSpaceHostSession {
         while !Task.isCancelled {
             let msg = try await receive()
             if msg["type"] as? String == "SPACE_CLOSED" { return }
+            if let sender = msg["fromPeerId"] as? String, let channel = channels[sender] {
+                do { try handleSignal(msg, from: sender, channel: channel) }
+                catch { closeChannel(sender) }
+                continue
+            }
             guard let id = msg["peerId"] as? String, let nonce = msg["requestId"] as? String else { continue }
             if msg["type"] as? String == "SPACE_PEER_LEFT" {
                 disconnect(id, nonce: nonce)
@@ -322,6 +331,7 @@ actor SharedSpaceHostSession {
                 if let role = returningRole(msg, id: id, nonce: nonce) {
                     try await send(["type": "SPACE_ADMIT_PEER", "peerId": id,
                                     "requestId": nonce, "role": role.rawValue])
+                    startChannel(id, nonce: nonce)
                 } else {
                     try await reject(id: id, nonce: nonce)
                 }
@@ -341,7 +351,124 @@ actor SharedSpaceHostSession {
         }
     }
 
+    private struct Channel {
+        let nonce: String
+        let transport: any P2PDataChannelTransport
+        var candidates: [(String, String?)] = []
+        var verified = false
+    }
+    private var channels: [String: Channel] = [:]
+    private var iceServers: [String] = []
+
+    private func closeChannel(_ id: String) {
+        channels.removeValue(forKey: id)?.transport.close()
+    }
+
+    private func startChannel(_ id: String, nonce: String) {
+        closeChannel(id)
+        guard P2PDefaultTransport.isWebRTCLinked else { return }
+        do {
+            let transport = try P2PDefaultTransport.makeSpaceTransport(iceServers: iceServers)
+            channels[id] = Channel(nonce: nonce, transport: transport)
+            try transport.startOffer(channelLabel: P2PDefaultTransport.spaceLabel)
+            Task { [weak self] in
+                for await event in transport.events {
+                    guard let self, await self.handleEvent(event, id: id, nonce: nonce) else { break }
+                }
+            }
+        } catch { closeChannel(id) }
+    }
+
+    private func handleSignal(_ msg: [String: Any], from id: String, channel: Channel) throws {
+        switch msg["type"] as? String {
+        case "SPACE_ANSWER":
+            guard !channel.verified, let sdp = msg["sdp"] as? String,
+                  let encoded = msg["signature"] as? String else { throw Failure.invalidMessage }
+            let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
+                                                      nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+            guard let key = doc.members.first(where: { $0.deviceId == id })?.publicKeyB64 else {
+                throw Failure.invalidMessage
+            }
+            let publicKey = try P256.Signing.PublicKey(x963Representation: P2PCrypto.base64UrlDecode(key))
+            let signature = try P256.Signing.ECDSASignature(rawRepresentation: P2PCrypto.base64UrlDecode(encoded))
+            let message = "dd-space-answer-v1:\(invite.spaceId):\(channel.nonce):\(id):\(sdp)"
+            guard publicKey.isValidSignature(signature, for: Data(message.utf8)) else { throw Failure.invalidMessage }
+            try channel.transport.setRemoteDescription(sdp: sdp, type: "answer")
+            channels[id]?.verified = true
+            for (candidate, mid) in channel.candidates {
+                try channel.transport.addRemoteCandidate(candidate: candidate, sdpMid: mid)
+            }
+            channels[id]?.candidates.removeAll()
+        case "SPACE_ICE_CANDIDATE":
+            guard let candidate = msg["candidate"] as? String, !candidate.isEmpty,
+                  !candidate.lowercased().contains(" typ relay") else { return }
+            let mid = msg["sdpMid"] as? String
+            if channel.verified {
+                try channel.transport.addRemoteCandidate(candidate: candidate, sdpMid: mid)
+            } else if channel.candidates.count < 64 {
+                channels[id]?.candidates.append((candidate, mid))
+            }
+        case "SPACE_BYE": closeChannel(id)
+        default: break
+        }
+    }
+
+    private func handleEvent(_ event: P2PTransportEvent, id: String, nonce: String) async -> Bool {
+        guard let channel = channels[id], channel.nonce == nonce else { return false }
+        do {
+            switch event {
+            case .localDescription(let sdp, let type) where type == "offer":
+                try await send(["type": "SPACE_OFFER", "toPeerId": id, "sdp": sdp])
+            case .localCandidate(let candidate, let mid):
+                try await send(["type": "SPACE_ICE_CANDIDATE", "toPeerId": id,
+                                "candidate": candidate, "sdpMid": mid ?? "0"])
+            case .dataChannelMessage(let data):
+                guard channel.verified, data.count <= 4096,
+                      let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      request["type"] as? String == "SPACE_SYNC_REQUEST" else { throw Failure.invalidMessage }
+                let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
+                                                         nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+                try sendSnapshot(doc, via: channel.transport)
+            case .dataChannelClosed, .error: throw Failure.invalidMessage
+            default: break
+            }
+            return true
+        } catch {
+            if channels[id]?.nonce == nonce { closeChannel(id) }
+            return false
+        }
+    }
+
+    private func sendSnapshot(_ doc: SharedSpaceDocument, via transport: any P2PDataChannelTransport) throws {
+        let names = Dictionary(doc.members.map { ($0.deviceId, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+        let items: [[String: Any]] = doc.items.filter { !$0.deleted }.map { item in
+            var row: [String: Any] = ["item_id": item.itemId, "kind": item.kind.rawValue,
+                                      "author_device_id": item.authorDeviceId, "title": item.title]
+            row["owner_display_name"] = names[item.authorDeviceId]
+            row["note_text"] = item.noteText
+            row["link_url"] = item.linkURL
+            row["file_size_bytes"] = item.file?.sizeBytes
+            // The original transfer channel is not negotiated by this catalog service.
+            if item.file != nil { row["availability"] = "offline" }
+            if let position = doc.worldPosition(for: item) {
+                row["board_x"] = position.x
+                row["board_y"] = position.y
+                row["board_width"] = position.width
+                row["board_height"] = position.height
+                row["board_z_index"] = position.zIndex
+            }
+            return row
+        }
+        let space = ["title": doc.space.title, "preferred_view": doc.space.preferredView.rawValue]
+        let payload = try JSONSerialization.data(withJSONObject: ["type": "SPACE_CATALOG_SNAPSHOT",
+                                                                    "space": space, "items": items] as [String: Any])
+        guard payload.count <= min(SharedSpaceLimits.current.maxMessageBytes, transport.negotiatedMaxMessageSize)
+        else { throw Failure.invalidMessage }
+        try transport.send(payload)
+    }
+
     func stop() {
+        for id in Array(channels.keys) { closeChannel(id) }
         socket.cancel(with: .goingAway, reason: nil)
         notify = nil
         pendingRequests.removeAll()

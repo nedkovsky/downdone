@@ -81,8 +81,14 @@ test('Windows temporary guest → local signaling: PIN, manual approval, SDP and
   assert.equal(admitted.signingKey.extractable, false);
   host.send(JSON.stringify({ type: 'SPACE_OFFER', toPeerId: peerId, sdp: 'v=0' }));
   assert.deepEqual(await next(), { type: 'offer', sdp: 'v=0' });
-  guest.answer('v=0');
-  assert.equal((await receive()).type, 'SPACE_ANSWER');
+  await guest.answer('v=0');
+  const answer = await receive();
+  assert.equal(answer.type, 'SPACE_ANSWER');
+  const signingKey = await crypto.subtle.importKey('raw', Buffer.from(publicKeyB64, 'base64url'),
+    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const signed = Buffer.from(`dd-space-answer-v1:${spaceId}:${requestId}:${peerId}:v=0`);
+  assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, signingKey,
+    Buffer.from(answer.signature, 'base64url'), signed));
   const paused = await fetch(room + '/' + spaceId + '/pause', { method: 'POST', headers: { Authorization: 'Bearer ' + hostToken } });
   assert.equal(paused.status, 200);
   assert.deepEqual(await next(), { type: 'ended', code: 'SPACE_PAUSED' });

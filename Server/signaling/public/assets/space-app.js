@@ -3,7 +3,7 @@
  * Strict CSP compliant (zero inline scripts/styles, DOM-only text nodes) and STUN-only WebRTC.
  */
 
-import { buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
+import { signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
 const SPACE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
@@ -501,7 +501,7 @@ async function initGuestApp() {
       const msg = JSON.parse(event.data);
       if (msg.spaceId !== undefined && msg.spaceId !== parsed.spaceId) return;
       if (msg.type === 'CHALLENGE' && !challenged) {
-        challenged = true;
+        challenged = msg.nonce;
         join = previous ? await buildSpaceResume(previous, msg.nonce)
           : await buildSpaceJoin({ ...parsed, nonce: msg.nonce, displayName, pin, remember });
         pin = '';
@@ -560,17 +560,19 @@ async function initGuestApp() {
         pc.addEventListener('datachannel', (ev) => {
           if (state.ws !== ws) return;
           const dc = ev.channel;
+          if (dc.label !== 'downdone-space-v1' || state.dc) { dc.close(); return; }
           state.dc = dc;
+          dc.binaryType = 'arraybuffer';
           dc.addEventListener('open', () => {
             if (state.ws !== ws) return;
             clearTimeout(timer);
             if (dom.statusLine) dom.statusLine.textContent = 'Connected to space';
-            dc.send(JSON.stringify({ type: 'SPACE_SYNC_REQUEST' }));
+            dc.send(new TextEncoder().encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST' })));
           });
           dc.addEventListener('message', (dcEv) => {
             try {
               if (state.ws !== ws) return;
-              const inner = JSON.parse(String(dcEv.data));
+              const inner = JSON.parse(dcEv.data instanceof ArrayBuffer ? new TextDecoder().decode(dcEv.data) : String(dcEv.data));
               if (inner.type === 'SPACE_CATALOG_SNAPSHOT' && Array.isArray(inner.items)) {
                 state.items = inner.items;
                 if (inner.space?.title && dom.heading) dom.heading.textContent = inner.space.title;
@@ -599,8 +601,10 @@ async function initGuestApp() {
         await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
         for (const candidate of candidates.splice(0)) await pc.addIceCandidate(candidate);
         await pc.setLocalDescription(await pc.createAnswer());
+        const sdp = pc.localDescription.sdp;
+        const signature = await signSpaceAnswer(join, challenged, sdp);
         if (state.ws === ws) ws.send(JSON.stringify({
-          type: 'SPACE_ANSWER', spaceId: parsed.spaceId, toPeerId: organizerId, sdp: pc.localDescription.sdp,
+          type: 'SPACE_ANSWER', signature, spaceId: parsed.spaceId, toPeerId: organizerId, sdp,
         }));
       } else if (msg.type === 'SPACE_ICE_CANDIDATE' && state.pc && msg.fromPeerId === organizerId) {
         const { candidate, sdpMid, sdpMLineIndex } = msg;
