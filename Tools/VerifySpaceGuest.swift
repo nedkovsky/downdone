@@ -37,6 +37,7 @@ struct VerifySpaceGuest {
             sink.finish()
             reader.cancel()
         }
+        var count = 0, pages = 0
         var checking = false
         var pending = false
         var admitted = false
@@ -97,10 +98,26 @@ struct VerifySpaceGuest {
             case .rtc(.dataChannelMessage(let bytes)):
                 guard let frame = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
                       frame["type"] as? String == "SPACE_CATALOG_SNAPSHOT",
-                      let items = frame["items"] as? [Any], items.isEmpty else { throw Failure.invalidSnapshot }
+                      let revision = frame["revision"] as? String, frame["offset"] as? Int == count,
+                      let items = frame["items"] as? [[String: Any]], !items.isEmpty else { throw Failure.invalidSnapshot }
+                pages += 1
+                for item in items {
+                    guard item["title"] as? String == "Note \(count)",
+                          item["note_text"] as? String == String(repeating: "Ж", count: 12500),
+                          item["board_x"] as? Int == count * 300, item["board_y"] as? Int == -42
+                    else { throw Failure.invalidSnapshot }
+                    count += 1
+                }
+                if let next = frame["next"] as? Int {
+                    guard next == count else { throw Failure.invalidSnapshot }
+                    let request: [String: Any] = ["type": "SPACE_SYNC_REQUEST", "revision": revision, "offset": next]
+                    try peer?.send(JSONSerialization.data(withJSONObject: request))
+                    continue
+                }
+                guard count == 12, pages > 1 else { throw Failure.invalidSnapshot }
                 await guest.stop()
                 try await reader.value
-                print("PASS Swift guest: direct WebRTC channel and catalog snapshot")
+                print("PASS Swift guest: direct WebRTC channel, \(pages) pages, \(count) notes and coordinates")
                 return
             case .rtc(.error), .rtc(.dataChannelClosed), .rtc(.connectionStateChanged(.failed)):
                 throw Failure.rejected

@@ -563,6 +563,10 @@ async function initGuestApp() {
           if (dc.label !== 'downdone-space-v1' || state.dc) { dc.close(); return; }
           state.dc = dc;
           dc.binaryType = 'arraybuffer';
+          let pending = [], revision, expected = 0;
+          dc.addEventListener('close', () => {
+            if (state.ws === ws) stop('Catalog connection closed.');
+          });
           dc.addEventListener('open', () => {
             if (state.ws !== ws) return;
             clearTimeout(timer);
@@ -574,7 +578,27 @@ async function initGuestApp() {
               if (state.ws !== ws) return;
               const inner = JSON.parse(dcEv.data instanceof ArrayBuffer ? new TextDecoder().decode(dcEv.data) : String(dcEv.data));
               if (inner.type === 'SPACE_CATALOG_SNAPSHOT' && Array.isArray(inner.items)) {
-                state.items = inner.items;
+                if (inner.offset === 0) {
+                  pending = [];
+                  expected = 0;
+                  revision = inner.revision;
+                }
+                if (inner.offset !== expected || typeof revision !== 'string' || inner.revision !== revision ||
+                    inner.items.length > 250 || pending.length + inner.items.length > 20000) {
+                  return stop('Invalid catalog page.');
+                }
+                pending.push(...inner.items);
+                if (inner.next !== undefined) {
+                  if (!Number.isSafeInteger(inner.next) || inner.next <= expected || inner.next > 20000) {
+                    return stop('Invalid catalog offset.');
+                  }
+                  expected = inner.next;
+                  dc.send(new TextEncoder().encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST', revision, offset: expected })));
+                  return;
+                }
+                state.items = pending;
+                pending = [];
+                expected = 0;
                 if (inner.space?.title && dom.heading) dom.heading.textContent = inner.space.title;
                 if (inner.space?.preferred_view === 'board') state.viewMode = 'board';
                 renderCatalog();

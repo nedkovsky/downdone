@@ -21,6 +21,13 @@ struct VerifySpaceHost {
             case "stop":
                 await host.stop()
                 return
+            case "seed":
+                for index in 0..<12 {
+                    _ = try manager.createNote(spaceId: id, title: "Note \(index)",
+                                               noteText: String(repeating: "Ж", count: 12500),
+                                               boardPosition: SpaceBoardPosition(x: Double(index * 300), y: -42,
+                                                                                width: 250, height: 130, zIndex: index))
+                }
             case "rotate": try await manager.rotateHostedInvite(spaceId: id)
             case "manual", "auto":
                 try await manager.setHostedManualApproval(command == "manual", spaceId: id)

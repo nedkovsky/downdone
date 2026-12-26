@@ -11,7 +11,7 @@ const lines = createInterface({ input: host.stdout })[Symbol.asyncIterator]();
 let guest;
 const timer = setTimeout(() => { host.kill(); guest?.kill(); }, 30000);
 try {
-  host.stdin.write('read\n');
+  host.stdin.write('seed\n');
   const { value } = await lines.next();
   assert.ok(value);
   guest = spawn(process.argv[3], ['--webrtc'], { stdio: ['pipe', 'inherit', 'inherit'] });

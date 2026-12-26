@@ -428,7 +428,9 @@ actor SharedSpaceHostSession {
                       request["type"] as? String == "SPACE_SYNC_REQUEST" else { throw Failure.invalidMessage }
                 let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
                                                          nowMs: Int64(Date().timeIntervalSince1970 * 1000))
-                try sendSnapshot(doc, via: channel.transport)
+                let revision = String(doc.space.catalogRevision)
+                let offset = request["revision"] as? String == revision ? request["offset"] as? Int ?? 0 : 0
+                try sendSnapshot(doc, offset: offset, via: channel.transport)
             case .dataChannelClosed, .error: throw Failure.invalidMessage
             default: break
             }
@@ -439,9 +441,16 @@ actor SharedSpaceHostSession {
         }
     }
 
-    private func sendSnapshot(_ doc: SharedSpaceDocument, via transport: any P2PDataChannelTransport) throws {
+    private func sendSnapshot(_ doc: SharedSpaceDocument, offset: Int, via transport: any P2PDataChannelTransport) throws {
         let names = Dictionary(doc.members.map { ($0.deviceId, $0.displayName) }, uniquingKeysWith: { first, _ in first })
-        let items: [[String: Any]] = doc.items.filter { !$0.deleted }.map { item in
+        guard (0...doc.items.count).contains(offset) else { throw Failure.invalidMessage }
+        let limit = min(65_536, transport.negotiatedMaxMessageSize)
+        var remaining = limit - 2048
+        var cursor = offset
+        var items: [[String: Any]] = []
+        while cursor < doc.items.count && items.count < SharedSpaceLimits.current.snapshotPageSize {
+            let item = doc.items[cursor]
+            if item.deleted { cursor += 1; continue }
             var row: [String: Any] = ["item_id": item.itemId, "kind": item.kind.rawValue,
                                       "author_device_id": item.authorDeviceId, "title": item.title]
             row["owner_display_name"] = names[item.authorDeviceId]
@@ -457,11 +466,17 @@ actor SharedSpaceHostSession {
                 row["board_height"] = position.height
                 row["board_z_index"] = position.zIndex
             }
-            return row
+            let size = try JSONSerialization.data(withJSONObject: row).count + 1
+            if size > remaining && !items.isEmpty { break }
+            items.append(row)
+            cursor += 1
+            remaining -= size
         }
         let space = ["title": doc.space.title, "preferred_view": doc.space.preferredView.rawValue]
-        let payload = try JSONSerialization.data(withJSONObject: ["type": "SPACE_CATALOG_SNAPSHOT",
-                                                                    "space": space, "items": items] as [String: Any])
+        var frame: [String: Any] = ["type": "SPACE_CATALOG_SNAPSHOT", "space": space, "items": items,
+                                    "revision": String(doc.space.catalogRevision), "offset": offset]
+        if cursor < doc.items.count { frame["next"] = cursor }
+        let payload = try JSONSerialization.data(withJSONObject: frame)
         guard payload.count <= min(SharedSpaceLimits.current.maxMessageBytes, transport.negotiatedMaxMessageSize)
         else { throw Failure.invalidMessage }
         try transport.send(payload)
