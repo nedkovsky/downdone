@@ -11,7 +11,7 @@ private final class SpaceNoRedirect: NSObject, URLSessionTaskDelegate {
 
 /// One authenticated signaling connection. No board or file data travels on this socket.
 actor SharedSpaceHostSession {
-    enum Failure: Error { case registration, handshake, invalidMessage }
+    enum Failure: Error { case registration, handshake, invalidMessage, roomMissing }
     private let socket: URLSessionWebSocketTask
     private let access: SharedSpaceAccessController
     private let organizer: String
@@ -39,7 +39,15 @@ actor SharedSpaceHostSession {
         guard space.organizerDeviceId == identity.deviceId, invite.spaceId == space.spaceId else {
             throw Failure.registration
         }
-        var request = URLRequest(url: invite.originURL.appendingPathComponent("api/v1/spaces"))
+        let credential = try await register(space: space, origin: invite.originURL, identity: identity, keyStore: keyStore)
+        return try await connect(credential, invite: invite, access: access)
+    }
+
+    /// Create-only. A racing registration or an existing room must never be overwritten.
+    static func register(space: SharedSpace, origin: URL, identity: SharedSpaceDeviceIdentity,
+                         keyStore: any SharedSpaceKeyStore) async throws -> SpaceHostCredential {
+        guard space.organizerDeviceId == identity.deviceId else { throw Failure.registration }
+        var request = URLRequest(url: origin.appendingPathComponent("api/v1/spaces"), timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var payload: [String: Any] = ["spaceId": space.spaceId, "organizerDeviceId": identity.deviceId,
@@ -47,16 +55,17 @@ actor SharedSpaceHostSession {
         payload["expiresAtMs"] = space.expiresAtMs
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request, delegate: SpaceNoRedirect())
         guard (response as? HTTPURLResponse)?.statusCode == 201, response.url == request.url,
               let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               body["spaceId"] as? String == space.spaceId,
               let token = body["hostToken"] as? String, token.utf8.count == 43
         else { throw Failure.registration }
-        let credential = SpaceHostCredential(origin: invite.originURL, spaceId: space.spaceId,
+        let credential = SpaceHostCredential(origin: origin, spaceId: space.spaceId,
                                               organizer: identity.deviceId, token: token)
         try keyStore.storeHostCredential(credential)
-        return try await connect(credential, invite: invite, access: access)
+        return credential
     }
 
     static func control(_ action: SharedSpacesManager.HostedAction, credential: SpaceHostCredential) async throws -> SpaceState {
@@ -68,9 +77,13 @@ actor SharedSpaceHostSession {
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request, delegate: SpaceNoRedirect())
-        guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == url,
+        guard let http = response as? HTTPURLResponse, http.url == url,
               let body = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { throw Failure.registration }
+        if action == .reopen, http.statusCode == 404, body["error"] as? String == "SPACE_NOT_FOUND" {
+            throw Failure.roomMissing
+        }
+        guard http.statusCode == 200 else { throw Failure.registration }
         if action == .delete {
             guard body["ok"] as? Bool == true else { throw Failure.invalidMessage }
             return .closed
@@ -139,6 +152,7 @@ actor SharedSpaceHostSession {
         let deviceId: String
         let displayName: String
         fileprivate let publicKeyB64: String
+        fileprivate let remember: Bool
     }
 
     private(set) var manualApproval = false
@@ -149,6 +163,20 @@ actor SharedSpaceHostSession {
     func setManualApproval(_ enabled: Bool) {
         // Changing this setting never implicitly approves outstanding requests.
         manualApproval = enabled
+    }
+
+    func revoke(deviceId: String, rotateInvitation: Bool = true) async throws {
+        try access.denyOrRevokeMember(spaceId: invite.spaceId, actorDeviceId: organizer,
+                                      targetDeviceId: deviceId, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+        guests[deviceId] = nil
+        do {
+            try await send(["type": "SPACE_REVOKE_PEER", "peerId": deviceId])
+            if rotateInvitation { try await rotate() }
+        } catch {
+            stop()
+            throw error
+        }
+        await notify?()
     }
 
     func rotate() async throws {
@@ -163,6 +191,28 @@ actor SharedSpaceHostSession {
             try await reject(id: request.deviceId, nonce: request.requestId)
         }
         if !obsolete.isEmpty { await notify?() }
+    }
+
+    private func signedDevice(_ msg: [String: Any], id: String, nonce: String, key: String,
+                              purpose: String, invitation: String) -> Bool {
+        guard msg["spaceId"] as? String == invite.spaceId, msg["inviteId"] as? String == invitation,
+              msg["membership"] as? String == purpose, let encoded = msg["signature"] as? String,
+              let bytes = try? P2PCrypto.base64UrlDecode(encoded),
+              let signature = try? P256.Signing.ECDSASignature(rawRepresentation: bytes),
+              let raw = try? P2PCrypto.base64UrlDecode(key),
+              let publicKey = try? P256.Signing.PublicKey(x963Representation: raw) else { return false }
+        let text = "dd-space-device-v1:\(purpose):\(invite.spaceId):\(invitation):\(nonce):\(id):\(key)"
+        return publicKey.isValidSignature(signature, for: Data(text.utf8))
+    }
+
+    private func returningRole(_ msg: [String: Any], id: String, nonce: String) -> SpaceRole? {
+        guard let key = msg["publicKeyB64"] as? String, id != organizer,
+              signedDevice(msg, id: id, nonce: nonce, key: key, purpose: "resume", invitation: "resume"),
+              let doc = try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
+                  nowMs: Int64(Date().timeIntervalSince1970 * 1000)),
+              let member = doc.members.first(where: { $0.deviceId == id }),
+              !member.isTemporaryGuest, member.publicKeyB64 == key, member.role != .organizer else { return nil }
+        return member.role
     }
 
     private func verify(_ msg: [String: Any], id: String, nonce: String) -> PendingRequest? {
@@ -188,9 +238,12 @@ actor SharedSpaceHostSession {
             let bytes = try P2PCrypto.base64UrlDecode(key)
             guard id != organizer, P2PCrypto.base64UrlEncode(bytes) == key else { return nil }
             _ = try P256.Signing.PublicKey(x963Representation: bytes)
+            let remember = msg["membership"] != nil
+            if remember && !signedDevice(msg, id: id, nonce: nonce, key: key,
+                                         purpose: "enroll", invitation: invite.inviteId) { return nil }
             return PendingRequest(requestId: nonce, deviceId: id,
                                   displayName: try SharedSpaceValidator.validateDeviceName(name),
-                                  publicKeyB64: key)
+                                  publicKeyB64: key, remember: remember)
         } catch { return nil }
     }
 
@@ -224,7 +277,7 @@ actor SharedSpaceHostSession {
             _ = try access.submitJoinRequest(spaceId: invite.spaceId, inviteId: invite.inviteId,
                 providedSecretHashHex: invite.inviteSecretHashHex, deviceId: id,
                 publicKeyB64: request.publicKeyB64, displayName: request.displayName,
-                isTemporaryGuest: true, nowMs: ms)
+                isTemporaryGuest: !request.remember, nowMs: ms)
             try access.admitPendingMember(spaceId: invite.spaceId, actorDeviceId: organizer,
                                           targetDeviceId: id, assignedRole: .member, nowMs: ms)
         } catch {
@@ -233,7 +286,7 @@ actor SharedSpaceHostSession {
             if reportDenial { throw error }
             return
         }
-        guests[id] = request.requestId
+        if !request.remember { guests[id] = request.requestId }
         do {
             try await send(["type": "SPACE_ADMIT_PEER", "peerId": id,
                             "requestId": request.requestId, "role": "member"])
@@ -265,6 +318,15 @@ actor SharedSpaceHostSession {
                 continue
             }
             guard msg["type"] as? String == "SPACE_JOIN_REQUEST" else { continue }
+            if msg["membership"] as? String == "resume" {
+                if let role = returningRole(msg, id: id, nonce: nonce) {
+                    try await send(["type": "SPACE_ADMIT_PEER", "peerId": id,
+                                    "requestId": nonce, "role": role.rawValue])
+                } else {
+                    try await reject(id: id, nonce: nonce)
+                }
+                continue
+            }
             guard let request = verify(msg, id: id, nonce: nonce) else {
                 try await reject(id: id, nonce: nonce)
                 continue

@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { createSignalingServer } from '../src/server.mjs';
 import { parseSpaceInviteLocation } from '../public/assets/space-app.js';
-import { buildSpaceJoin } from '../public/assets/space-join.js';
+import { buildSpaceJoin, buildSpaceResume } from '../public/assets/space-join.js';
 
 const server = createSignalingServer({ sweepIntervalMs: 0, rateLimits: { spaceJoin: { windowMs: 60000, max: 20 } } });
 const { port } = await server.start(0, '127.0.0.1');
@@ -35,7 +35,7 @@ async function join(invite, expected, replay, decision) {
       try {
         const msg = JSON.parse(data);
         if (msg.type === 'CHALLENGE') {
-          request = replay ?? await buildSpaceJoin({ ...invite, nonce: msg.nonce, displayName: 'Guest' });
+          request = typeof replay === "function" ? await replay(msg.nonce) : replay ?? await buildSpaceJoin({ ...invite, nonce: msg.nonce, displayName: 'Guest' });
           ws.send(JSON.stringify(request));
         } else if (msg.type === 'SPACE_APPROVAL_PENDING') {
           waited = true;
@@ -59,7 +59,7 @@ try {
   const stale = await buildSpaceJoin({ ...first, nonce: '0'.repeat(64), displayName: 'Guest' });
   await join(first, 'SPACE_ACCESS_DENIED', stale);
   assert.equal((await credentials()).members, '1');
-  const accepted = await join(first, 'SPACE_ADMITTED');
+  const accepted = await join({ ...first, remember: true }, 'SPACE_ADMITTED');
   await join(first, 'ERROR', accepted);
   const next = await credentials('rotate');
   assert.equal(next.members, '2');
@@ -79,11 +79,27 @@ try {
   assert.equal(await credentials('save'), 'paused');
   const restored = await credentials('restart');
   assert.equal(restored.spaceId, first.spaceId);
-  assert.equal(restored.members, '1');
+  assert.equal(restored.members, '2');
+  const resume = nonce => buildSpaceResume(accepted, nonce);
+  await join(restored, 'SPACE_ACCESS_DENIED', await resume('0'.repeat(64)));
+  const returned = await join(restored, 'SPACE_ADMITTED', resume);
+  const returningSocket = sockets.at(-1);
+  const closed = once(returningSocket, 'close');
+  returningSocket.close();
+  await closed;
+  await join(restored, 'SPACE_ACCESS_DENIED', returned);
+  await join(restored, 'SPACE_ADMITTED', resume);
+  const revoked = once(sockets.at(-1), 'close');
+  const fresh = await credentials('revoke');
+  assert.equal((await revoked)[0].code, 4003);
+  assert.ok(fresh.inviteId !== restored.inviteId);
+  await join(restored, 'SPACE_ACCESS_DENIED');
+  await join(restored, 'SPACE_ACCESS_DENIED', resume);
+  console.log('PASS trusted return after rotation and reopen without PIN, rejected replay and revoked device');
   await join(next, 'SPACE_ACCESS_DENIED');
-  await join(restored, 'SPACE_ADMITTED', null, 'approve');
+  await join(fresh, 'SPACE_ADMITTED', null, 'approve');
   await credentials('auto');
-  await join(restored, 'SPACE_ADMITTED');
+  await join(fresh, 'SPACE_ADMITTED');
   assert.equal(await credentials('delete'), 'deleted');
   console.log('PASS manual decisions, pause, save temporary board, manager restart, reopen, automatic join and delete');
   console.log('PASS Swift host + WebCrypto guest: wrong PIN, stale challenge, admission, duplicate device, rotation, stale link, guest disconnect');

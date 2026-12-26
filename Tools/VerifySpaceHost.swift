@@ -40,6 +40,11 @@ struct VerifySpaceHost {
                 manager = SharedSpacesManager(storeDirectoryURL: root, keyStore: keys)
                 host = try await manager.changeHostedSpace(.reopen, spaceId: id)!
                 precondition(manager.spaces.first!.space.mode == .folder)
+            case "revoke":
+                let trusted = manager.spaces.first!.members.first {
+                    !$0.isTemporaryGuest && $0.role != .organizer && $0.status == .approved
+                }!
+                try await manager.revokeHostedDevice(spaceId: id, deviceId: trusted.deviceId)
             case "delete":
                 try await manager.changeHostedSpace(.delete, spaceId: id)
                 precondition(manager.spaces.isEmpty)

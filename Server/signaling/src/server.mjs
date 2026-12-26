@@ -1495,6 +1495,8 @@ export function createSignalingServer(options = {}) {
               displayName: msg.displayName,
               inviteId: msg.inviteId,
               isGuest: msg.isGuest,
+              membership: msg.membership,
+              signature: msg.signature,
               nonce: wsState.nonce,
               proof: msg.proof,
             },

@@ -93,17 +93,38 @@ final class SharedSpacesManager: ObservableObject {
         let identity = try ensureIdentity()
         guard let doc = try store.loadSpaceDocument(spaceId: spaceId),
               doc.space.organizerDeviceId == identity.deviceId,
-              let credential = try keyStore.hostCredential(spaceId),
+              doc.space.spaceId == spaceId,
+              doc.members.contains(where: {
+                  $0.deviceId == identity.deviceId && $0.publicKeyB64 == identity.publicKeyB64 &&
+                  $0.status == .approved && $0.role == .organizer && $0.accessGeneration == doc.space.accessGeneration
+              }),
+              var credential = try keyStore.hostCredential(spaceId),
+              credential.token.utf8.count == 43,
+              let token = try? P2PCrypto.base64UrlDecode(credential.token), token.count == 32,
+              P2PCrypto.base64UrlEncode(token) == credential.token,
               credential.spaceId == spaceId, credential.organizer == identity.deviceId else {
             throw SharedSpaceAccessError.unauthorizedRole
         }
-        if action != .delete, try access.evaluateExpiration(spaceId: spaceId, nowMs: currentMs) == .expired {
-            throw SharedSpaceAccessError.spaceExpired
+        if action != .delete {
+            let local = try access.evaluateExpiration(spaceId: spaceId, nowMs: currentMs)
+            if local == .closed { throw SharedSpaceAccessError.spaceClosed }
+            if local == .expired { throw SharedSpaceAccessError.spaceExpired }
         }
         if action == .save && doc.space.mode == .folder { return hosts[spaceId] }
         if action == .reopen, let host = hosts[spaceId] { return host }
         let started = currentMs
-        let state = try await SharedSpaceHostSession.control(action, credential: credential)
+        let state: SpaceState
+        do {
+            state = try await SharedSpaceHostSession.control(action, credential: credential)
+        } catch SharedSpaceHostSession.Failure.roomMissing where action == .reopen {
+            // The signaling store is ephemeral. Only explicit Reopen may republish a saved room.
+            // Preserve its original expiry and do not rotate locally until registration succeeds.
+            let local = try access.evaluateExpiration(spaceId: spaceId, nowMs: currentMs)
+            guard local == .active || local == .paused else { throw SharedSpaceHostSession.Failure.registration }
+            credential = try await SharedSpaceHostSession.register(space: doc.space, origin: credential.origin,
+                                                                   identity: identity, keyStore: keyStore)
+            state = .active
+        }
         if let old = hosts.removeValue(forKey: spaceId) { await old.stop() }
         activeInviteLinks[spaceId] = nil
         switch action {
@@ -125,6 +146,17 @@ final class SharedSpacesManager: ObservableObject {
         await host.setManualApproval(doc.space.manualApproval == true)
         attach(host, link: link)
         return host
+    }
+
+    func revokeHostedDevice(spaceId: String, deviceId: String, rotateInvitation: Bool = true) async throws {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else {
+            throw SharedSpaceHostSession.Failure.invalidMessage
+        }
+        try await host.revoke(deviceId: deviceId, rotateInvitation: rotateInvitation)
+        let (link, _) = await host.invitation()
+        guard hosts[spaceId] === host else { throw SharedSpaceHostSession.Failure.registration }
+        activeInviteLinks[spaceId] = link
+        reloadFromStore()
     }
 
     func rotateHostedInvite(spaceId: String) async throws {

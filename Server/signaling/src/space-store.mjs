@@ -280,7 +280,7 @@ export class SpaceStore {
     };
   }
 
-  requestJoin(spaceId, { deviceId, publicKeyB64, displayName, inviteId, nonce, proof, isGuest = false }, ws, epoch = this.sessionEpoch) {
+  requestJoin(spaceId, { deviceId, publicKeyB64, displayName, inviteId, nonce, proof, membership, signature, isGuest = false }, ws, epoch = this.sessionEpoch) {
     if (typeof spaceId !== 'string' || !SPACE_ID_RE.test(spaceId)) {
       return { ok: false, code: 'SPACE_NOT_FOUND', message: 'Invalid spaceId' };
     }
@@ -319,6 +319,10 @@ export class SpaceStore {
       return { ok: false, code: 'INVALID_INVITE_ID', message: 'Missing inviteId' };
     }
 
+    if (membership !== undefined && (!['enroll', 'resume'].includes(membership) ||
+        typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature))) {
+      return { ok: false, code: 'INVALID_MEMBERSHIP', message: 'Invalid device request' };
+    }
     const existing = room.peers.get(deviceId);
     if (!existing && room.peers.size + 1 >= this.maxParticipants) {
       return { ok: false, code: 'PARTICIPANT_LIMIT_REACHED', message: 'Space participant limit reached' };
@@ -343,6 +347,7 @@ export class SpaceStore {
 
     room.hostSocket.sendJson({
       type: 'SPACE_JOIN_REQUEST',
+      ...(membership ? { membership, signature } : {}),
       requestId: nonce,
       proof: typeof proof === 'string' && /^[A-Za-z0-9_-]{43}$/.test(proof) ? proof : null,
       spaceId,
