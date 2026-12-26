@@ -209,3 +209,210 @@ actor SharedSpaceGuestSession {
         try await send(fields)
     }
 }
+
+extension SharedSpaceGuestSession {
+    struct CatalogItem: Decodable, Sendable {
+        let itemId, authorDeviceId, title: String
+        let kind: SpaceItemKind
+        let noteText, linkUrl, ownerDisplayName, availability: String?
+        let fileSizeBytes: Int64?
+        let boardX, boardY, boardWidth, boardHeight: Double?
+        let boardZIndex: Int?
+
+        fileprivate func validate() throws {
+            try SharedSpaceValidator.validateIdentifier(itemId, field: "item_id")
+            try SharedSpaceValidator.validateIdentifier(authorDeviceId, field: "author_device_id")
+            _ = try SharedSpaceValidator.validateTitle(title)
+            if let noteText { try SharedSpaceValidator.validateNoteText(noteText) }
+            if let linkUrl { _ = try SharedSpaceValidator.validateLinkURL(linkUrl) }
+            if let ownerDisplayName { _ = try SharedSpaceValidator.validateDeviceName(ownerDisplayName) }
+            if let fileSizeBytes, fileSizeBytes < 0 { throw Failure.invalidMessage }
+            if boardX != nil || boardY != nil || boardWidth != nil || boardHeight != nil || boardZIndex != nil {
+                guard let boardX, let boardY, let boardWidth, let boardHeight, let boardZIndex,
+                      SpaceBoardPosition(x: boardX, y: boardY, width: boardWidth, height: boardHeight,
+                                         zIndex: boardZIndex).isValidCanvasFrame else { throw Failure.invalidMessage }
+            }
+        }
+    }
+
+    struct Snapshot: Sendable {
+        let revision: UInt64
+        let title: String
+        let preferredView: SpaceViewMode
+        let pageCount: Int
+        let items: [CatalogItem]
+    }
+
+    enum CatalogEvent: Sendable {
+        case checking, waitingForApproval
+        case admitted(Admission)
+        case snapshot(Snapshot)
+        case ended(String)
+    }
+
+    private struct CatalogPage: Decodable {
+        struct Header: Decodable, Equatable {
+            let title: String
+            let preferredView: SpaceViewMode
+        }
+        let type, revision: String
+        let space: Header
+        let offset: Int
+        let next: Int?
+        let items: [CatalogItem]
+    }
+
+    /// Offset counts source slots, including tombstones. Never join pages from two revisions.
+    struct CatalogReader {
+        private var revision: UInt64?
+        private var header: CatalogPage.Header?
+        private var offset = 0
+        private var pageCount = 0
+        private var restarts = 0
+        private var bytes = 0
+        private var ids = Set<String>()
+        private var items = [CatalogItem]()
+        private var finished = false
+
+        enum Result { case request(Data), complete(Snapshot) }
+
+        mutating func append(_ data: Data) throws -> Result {
+            let limits = SharedSpaceLimits.current
+            guard !finished, data.count <= limits.maxMessageBytes,
+                  data.count <= 16 * 1024 * 1024 - bytes else { throw Failure.invalidMessage }
+            bytes += data.count
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let frame = try decoder.decode(CatalogPage.self, from: data)
+            guard frame.type == "SPACE_CATALOG_SNAPSHOT",
+                  let rev = UInt64(frame.revision), String(rev) == frame.revision,
+                  frame.items.count <= limits.snapshotPageSize else { throw Failure.invalidMessage }
+            if let previous = revision, previous != rev {
+                guard rev > previous, frame.offset == 0, restarts < 3 else { throw Failure.invalidMessage }
+                restarts += 1
+                ids.removeAll()
+                items.removeAll()
+                header = nil
+                pageCount = 0
+                offset = 0
+            }
+            guard frame.offset == offset, offset <= limits.maxItemsPerSpace - frame.items.count,
+                  header == nil || header == frame.space else { throw Failure.invalidMessage }
+            _ = try SharedSpaceValidator.validateTitle(frame.space.title)
+            header = frame.space
+            revision = rev
+            pageCount += 1
+            for item in frame.items {
+                try item.validate()
+                guard ids.insert(item.itemId).inserted else { throw Failure.invalidMessage }
+                items.append(item)
+            }
+            if let next = frame.next {
+                guard !frame.items.isEmpty, next >= offset + frame.items.count,
+                      next < limits.maxItemsPerSpace else { throw Failure.invalidMessage }
+                offset = next
+                return .request(try JSONSerialization.data(withJSONObject: [
+                    "type": "SPACE_SYNC_REQUEST", "offset": next, "revision": frame.revision
+                ]))
+            }
+            finished = true
+            return .complete(Snapshot(revision: rev, title: frame.space.title,
+                                      preferredView: frame.space.preferredView, pageCount: pageCount, items: items))
+        }
+    }
+
+    private enum Input: Sendable { case guest(Event), channel(P2PTransportEvent) }
+
+    /// Maintains the signaling connection after delivery so host pause and revocation still take effect.
+    func runCatalog(onEvent: @Sendable (CatalogEvent) async -> Void) async throws {
+        guard !started, stopped == nil else { throw Failure.alreadyStarted }
+        let (events, queue) = AsyncStream<Input>.makeStream(bufferingPolicy: .bufferingOldest(96))
+        let signals = Task {
+            do {
+                try await run { event in
+                    if case .dropped = queue.yield(.guest(event)) { queue.finish() }
+                }
+            } catch { queue.finish() }
+        }
+        var transport: (any P2PDataChannelTransport)?
+        var relay: Task<Void, Never>?
+        defer {
+            queue.finish()
+            signals.cancel()
+            relay?.cancel()
+            transport?.close()
+            stop()
+        }
+        var candidates: [(String, String?)] = []
+        var offered = false
+        var opened = false
+        var reader = CatalogReader()
+        do {
+            for await input in events {
+                try Task.checkCancellation()
+                switch input {
+                case .guest(.checking): await onEvent(.checking)
+                case .guest(.waitingForApproval): await onEvent(.waitingForApproval)
+                case .guest(.admitted(let admission)):
+                    let peer = try P2PDefaultTransport.makeSpaceTransport(iceServers: admission.iceServers)
+                    transport = peer
+                    armTimeout(seconds: 30)
+                    relay = Task {
+                        for await event in peer.events {
+                            guard case .enqueued = queue.yield(.channel(event)) else { break }
+                        }
+                        queue.finish()
+                    }
+                    await onEvent(.admitted(admission))
+                case .guest(.ended(let code)):
+                    await onEvent(.ended(code))
+                    return
+                case .guest(.offer(let sdp)):
+                    guard let transport, !offered, !sdp.lowercased().contains(" typ relay") else {
+                        throw Failure.invalidMessage
+                    }
+                    try transport.setRemoteDescription(sdp: sdp, type: "offer")
+                    offered = true
+                    for (candidate, mid) in candidates {
+                        try transport.addRemoteCandidate(candidate: candidate, sdpMid: mid)
+                    }
+                    candidates.removeAll()
+                case .guest(.ice(let candidate, let mid, _)):
+                    guard let transport, !candidate.isEmpty, !candidate.lowercased().contains(" typ relay") else { continue }
+                    if offered {
+                        try transport.addRemoteCandidate(candidate: candidate, sdpMid: mid)
+                    } else {
+                        guard candidates.count < 64 else { throw Failure.invalidMessage }
+                        candidates.append((candidate, mid))
+                    }
+                case .channel(.localDescription(let sdp, let type)):
+                    guard type == "answer" else { throw Failure.invalidMessage }
+                    try await answer(sdp: sdp)
+                case .channel(.localCandidate(let candidate, let mid)):
+                    try await sendIce(candidate: candidate, sdpMid: mid, sdpMLineIndex: 0)
+                case .channel(.dataChannelOpen):
+                    guard let transport, offered, !opened else { throw Failure.invalidMessage }
+                    opened = true
+                    try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
+                case .channel(.dataChannelMessage(let data)):
+                    guard let transport, opened, stopped == nil else { throw Failure.invalidMessage }
+                    switch try reader.append(data) {
+                    case .request(let request): try transport.send(request)
+                    case .complete(let snapshot):
+                        timeout?.cancel()
+                        await onEvent(.snapshot(snapshot))
+                    }
+                case .channel(.error), .channel(.dataChannelClosed), .channel(.connectionStateChanged(.failed)):
+                    throw Failure.invalidMessage
+                default: break
+                }
+            }
+            try Task.checkCancellation()
+            throw Failure.invalidMessage
+        } catch {
+            end(Task.isCancelled ? "CANCELLED" : "CHANNEL_FAILED")
+            await onEvent(.ended(stopped ?? "CHANNEL_FAILED"))
+            throw error
+        }
+    }
+}
