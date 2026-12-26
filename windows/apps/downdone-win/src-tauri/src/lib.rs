@@ -654,6 +654,14 @@ pub fn run() {
             commands::quit_app,
             commands::update_tray_labels,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_describe,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_proof,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_admit,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_disconnect,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_list,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_create,

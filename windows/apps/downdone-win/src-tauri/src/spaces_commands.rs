@@ -898,3 +898,80 @@ pub fn spaces_leave_space(
         .map_err(|e| err("spaces", e))?;
     Ok(())
 }
+
+use downdone_core::spaces::host::{self, HostDescriptor, VerifiedJoin};
+
+fn host_link(state: &AppState, space_id: &str) -> Result<SharedSpaceInviteLink, CommandError> {
+    state.shared_spaces_active_invites.lock().unwrap_or_else(|e| e.into_inner())
+        .get(space_id).cloned().ok_or_else(|| err("spaces", "Rotate invitation before hosting"))
+}
+
+#[tauri::command]
+pub fn spaces_host_describe(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+) -> Result<HostDescriptor, CommandError> {
+    host::describe(&state.shared_spaces_store, &state.shared_spaces_identity,
+        &host_link(&state, &space_id)?, Utc::now().timestamp_millis()).map_err(|e| err("spaces", e))
+}
+
+#[tauri::command]
+pub fn spaces_host_proof(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    nonce: String,
+    token: Option<String>,
+) -> Result<String, CommandError> {
+    use sha2::{Digest, Sha256};
+    use ring::hmac;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let descriptor = spaces_host_describe(state.clone(), space_id.clone())?;
+    if nonce.len() != 64 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(err("spaces", "Invalid host challenge"));
+    }
+    let scope = format!("dd-space-host-token-v1:https://dd.denbych.com:{space_id}:{}", descriptor.organizer_device_id);
+    let hash = Sha256::digest(scope);
+    let slot = Uuid::from_slice(&hash[..16]).map_err(|_| err("spaces", "Invalid credential slot"))?;
+    let credential_error = || err("spaces", "Room credential unavailable");
+    let credential = match token {
+        Some(token) => {
+            if token.len() != 43 || URL_SAFE_NO_PAD.decode(&token).is_err() {
+                return Err(credential_error());
+            }
+            state.secrets.save_token(&token, slot).map_err(|_| credential_error())?;
+            token
+        }
+        None => state.secrets.read_token(slot).map_err(|_| credential_error())?.ok_or_else(credential_error)?,
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &Sha256::digest(credential.as_bytes()));
+    let challenge = format!("dd-space-host-v1:{space_id}:{nonce}");
+    Ok(hmac::sign(&key, challenge.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[tauri::command]
+pub fn spaces_host_admit(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    join: VerifiedJoin,
+    manual_decision: bool,
+) -> Result<SpaceRole, CommandError> {
+    host::admit(&state.shared_spaces_store, &state.shared_spaces_identity,
+        &host_link(&state, &space_id)?, &join, manual_decision, Utc::now().timestamp_millis())
+        .map_err(|e| err("spaces", e))
+}
+
+#[tauri::command]
+pub fn spaces_host_disconnect(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    peer_id: String,
+) -> Result<(), CommandError> {
+    let doc = state.shared_spaces_store.load_space_document(&space_id)
+        .map_err(|e| err("spaces", e))?.ok_or_else(|| err("spaces", "Unknown space"))?;
+    if doc.space.organizer_device_id != state.shared_spaces_identity.device_id ||
+        !doc.members.iter().any(|m| m.device_id == peer_id && m.is_temporary_guest && m.status == MembershipStatus::Approved) {
+        return Ok(());
+    }
+    SharedSpaceAccessController::new(&state.shared_spaces_store)
+        .leave_space(&space_id, &peer_id, Utc::now().timestamp_millis()).map_err(|e| err("spaces", e))
+}
