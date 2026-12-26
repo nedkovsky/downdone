@@ -591,6 +591,16 @@ async function initGuestApp() {
                     BigInt(inner.revision) > 18446744073709551615n) return stop('Invalid revision.');
                 if (inner.type === 'SPACE_CATALOG_CHANGED') {
                   if (BigInt(inner.revision) > wanted) wanted = BigInt(inner.revision);
+                  if (!awaiting && inner.base === String(committed) &&
+                      BigInt(inner.revision) === committed + 1n && typeof inner.replacement?.item_id === 'string') {
+                    const index = state.items.findIndex(item => item.item_id === inner.replacement.item_id);
+                    if (index >= 0) {
+                      state.items[index] = inner.replacement;
+                      committed = BigInt(inner.revision);
+                      renderCatalog();
+                      return;
+                    }
+                  }
                   if (wanted > committed) refresh();
                   return;
                 }

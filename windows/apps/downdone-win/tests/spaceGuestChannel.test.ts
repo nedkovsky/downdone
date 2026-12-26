@@ -127,3 +127,18 @@ test('live changes coalesce while fetching and an obsolete result stays invisibl
   reader.read(frame({revision:'3'}));
   assert.deepEqual(results.map(r => r.revision), ['1','3']);
 });
+
+test('single-row update preserves previous snapshot, revision gaps request fresh pages', () => {
+  const requests = [], results = [];
+  const reader = catalogReader(b => requests.push(parse(b)), catalog => results.push(catalog));
+  reader.refresh();
+  reader.read(frame({revision:'1'}));
+  const update = {type:'SPACE_CATALOG_CHANGED', base:'1', revision:'2', replacement:{...row(1), title:'edited'}};
+  reader.read(frame(update));
+  assert.equal(requests.length, 1);
+  assert.equal(results[0].items[0].title, 'Каталог');
+  assert.equal(results[1].items[0].title, 'edited');
+  reader.read(frame({...update, revision:'4'}));
+  assert.equal(results.length, 2);
+  assert.equal(requests.length, 2);
+});

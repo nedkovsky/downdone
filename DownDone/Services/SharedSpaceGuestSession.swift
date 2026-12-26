@@ -321,6 +321,13 @@ extension SharedSpaceGuestSession {
         }
     }
 
+    private struct Change: Decodable {
+        let type: String
+        let revision: String
+        let base: String?
+        let replacement: CatalogItem?
+    }
+
     private enum Input: Sendable { case guest(Event), channel(P2PTransportEvent) }
 
     /// Maintains the signaling connection after delivery so host pause and revocation still take effect.
@@ -348,6 +355,9 @@ extension SharedSpaceGuestSession {
         var opened = false
         var reader = CatalogReader()
         var delivered: UInt64?
+        var latest: Snapshot?
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
         var refreshing = true
         var wanted: UInt64 = 0
         do {
@@ -399,10 +409,22 @@ extension SharedSpaceGuestSession {
                     try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
                 case .channel(.dataChannelMessage(let data)):
                     guard let transport, opened, stopped == nil else { throw Failure.invalidMessage }
-                    if data.count < 256,
-                       let change = try? JSONDecoder().decode([String: String].self, from: data),
-                       change["type"] == "SPACE_CATALOG_CHANGED", let revision = UInt64(change["revision"] ?? "") {
+                    if data.count <= 65536, let change = try? decoder.decode(Change.self, from: data),
+                       change.type == "SPACE_CATALOG_CHANGED", let revision = UInt64(change.revision) {
                         wanted = max(wanted, revision)
+                        if !refreshing, let previous = latest, revision > 0, revision - 1 == previous.revision,
+                           change.base == String(previous.revision), let item = change.replacement,
+                           let index = previous.items.firstIndex(where: { $0.itemId == item.itemId }) {
+                            try item.validate()
+                            var items = previous.items
+                            items[index] = item
+                            let snapshot = Snapshot(revision: revision, title: previous.title,
+                                preferredView: previous.preferredView, pageCount: 0, items: items)
+                            delivered = revision
+                            latest = snapshot
+                            await onEvent(.snapshot(snapshot))
+                            continue
+                        }
                         if !refreshing, let delivered, wanted > delivered {
                             reader = CatalogReader()
                             refreshing = true
@@ -421,6 +443,7 @@ extension SharedSpaceGuestSession {
                             try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
                             continue
                         }
+                        latest = snapshot
                         delivered = snapshot.revision
                         refreshing = false
                         timeout?.cancel()

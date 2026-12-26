@@ -22,6 +22,7 @@ function invalid(): never { throw new Error('Invalid catalog page'); }
 /** Offsets count source rows, including tombstones which aren't sent to the guest. */
 export function catalogReader(send: (frame: Uint8Array<ArrayBuffer>) => void, publish: (snapshot: SpaceCatalog) => void) {
   let current: SpaceCatalog | undefined;
+  let latest: SpaceCatalog | undefined;
   let expected = 0;
   let bytes = 0;
   let restarts = 0;
@@ -44,6 +45,18 @@ export function catalogReader(send: (frame: Uint8Array<ArrayBuffer>) => void, pu
         if (typeof page.revision !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(page.revision) ||
             BigInt(page.revision) > maxRevision) invalid();
         if (BigInt(page.revision) > wanted) wanted = BigInt(page.revision);
+        if (!awaiting && latest && page.base === String(committed) &&
+            BigInt(page.revision) === committed + 1n && typeof page.replacement?.item_id === 'string') {
+          const index = latest.items.findIndex(item => item.item_id === page.replacement.item_id);
+          if (index >= 0) {
+            const items = latest.items.slice();
+            items[index] = page.replacement;
+            committed = BigInt(page.revision);
+            latest = { ...latest, revision: page.revision, items };
+            publish(latest);
+            return;
+          }
+        }
         if (wanted > committed && !awaiting) request();
         return;
       }
@@ -87,6 +100,7 @@ export function catalogReader(send: (frame: Uint8Array<ArrayBuffer>) => void, pu
       expected = bytes = restarts = 0;
       committed = BigInt(revision);
       seen.clear();
+      latest = complete;
       publish(complete);
     },
   };

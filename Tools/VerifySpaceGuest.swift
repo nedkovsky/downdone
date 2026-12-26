@@ -15,7 +15,8 @@ struct VerifySpaceGuest {
 
         func catalog(_ event: SharedSpaceGuestSession.CatalogEvent, guest: SharedSpaceGuestSession) async {
             guard case .snapshot(let snapshot) = event else { return }
-            precondition(snapshot.pageCount > 1 && snapshot.items.count == 12 && snapshot.title == "Loopback")
+            precondition(snapshot.items.count == 12 && snapshot.title == "Loopback")
+            precondition(receivedRevision == nil ? snapshot.pageCount > 1 : snapshot.pageCount == 0)
             for (index, item) in snapshot.items.enumerated() {
                 precondition(item.title == "Note \(index)" && item.kind == .note)
                 let edited = receivedRevision != nil && index == 0
@@ -28,8 +29,8 @@ struct VerifySpaceGuest {
                 return
             }
             precondition(snapshot.revision > previous)
-            print("PASS live edit delivered on the same channel")
-            print("PASS Swift guest: direct WebRTC channel, \(snapshot.pageCount) pages, 12 notes and coordinates")
+            print("PASS live edit applied without reloading pages")
+            print("PASS Swift guest: direct WebRTC channel, paginated snapshot, 12 notes and coordinates")
             complete = true
             await guest.stop()
         }

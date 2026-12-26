@@ -357,6 +357,7 @@ actor SharedSpaceHostSession {
         var candidates: [(String, String?)] = []
         var verified = false
         var sentRevision: UInt64?
+        var sentSequence: UInt64?
     }
     private var channels: [String: Channel] = [:]
     private var iceServers: [String] = []
@@ -433,6 +434,7 @@ actor SharedSpaceHostSession {
                 let offset = request["revision"] as? String == revision ? request["offset"] as? Int ?? 0 : 0
                 try sendSnapshot(doc, offset: offset, via: channel.transport)
                 channels[id]?.sentRevision = doc.space.catalogRevision
+                channels[id]?.sentSequence = doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0
             case .dataChannelClosed, .error: throw Failure.invalidMessage
             default: break
             }
@@ -450,10 +452,45 @@ actor SharedSpaceHostSession {
             do {
                 let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
                                                          nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+                if doc.space.catalogRevision == sent + 1,
+                   let op = doc.opLog.last, let sequence = op.sequence, sequence > 0,
+                   channel.sentSequence == sequence - 1,
+                   op.action == .updateNote || op.action == .moveItem,
+                   let item = doc.items.first(where: { $0.itemId == op.targetItemId && !$0.deleted }) {
+                    let owner = doc.members.first { $0.deviceId == item.authorDeviceId }?.displayName
+                    let frame: [String: Any] = ["type": "SPACE_CATALOG_CHANGED", "base": String(sent),
+                        "revision": String(doc.space.catalogRevision), "replacement": catalogRow(item, in: doc, owner: owner)]
+                    let payload = try JSONSerialization.data(withJSONObject: frame)
+                    if payload.count <= min(65536, channel.transport.negotiatedMaxMessageSize) {
+                        try channel.transport.send(payload)
+                        channels[id]?.sentRevision = doc.space.catalogRevision
+                        channels[id]?.sentSequence = sequence
+                        continue
+                    }
+                }
                 let message = ["type": "SPACE_CATALOG_CHANGED", "revision": String(doc.space.catalogRevision)]
                 try channel.transport.send(JSONEncoder().encode(message))
             } catch { closeChannel(id) }
         }
+    }
+
+    private func catalogRow(_ item: SpaceItem, in doc: SharedSpaceDocument, owner: String?) -> [String: Any] {
+        var row: [String: Any] = ["item_id": item.itemId, "kind": item.kind.rawValue,
+                                  "author_device_id": item.authorDeviceId, "title": item.title]
+        row["owner_display_name"] = owner
+        row["note_text"] = item.noteText
+        row["link_url"] = item.linkURL
+        row["file_size_bytes"] = item.file?.sizeBytes
+        // The original transfer channel is not negotiated by this catalog service.
+        if item.file != nil { row["availability"] = "offline" }
+        if let position = doc.worldPosition(for: item) {
+            row["board_x"] = position.x
+            row["board_y"] = position.y
+            row["board_width"] = position.width
+            row["board_height"] = position.height
+            row["board_z_index"] = position.zIndex
+        }
+        return row
     }
 
     private func sendSnapshot(_ doc: SharedSpaceDocument, offset: Int, via transport: any P2PDataChannelTransport) throws {
@@ -466,21 +503,7 @@ actor SharedSpaceHostSession {
         while cursor < doc.items.count && items.count < SharedSpaceLimits.current.snapshotPageSize {
             let item = doc.items[cursor]
             if item.deleted { cursor += 1; continue }
-            var row: [String: Any] = ["item_id": item.itemId, "kind": item.kind.rawValue,
-                                      "author_device_id": item.authorDeviceId, "title": item.title]
-            row["owner_display_name"] = names[item.authorDeviceId]
-            row["note_text"] = item.noteText
-            row["link_url"] = item.linkURL
-            row["file_size_bytes"] = item.file?.sizeBytes
-            // The original transfer channel is not negotiated by this catalog service.
-            if item.file != nil { row["availability"] = "offline" }
-            if let position = doc.worldPosition(for: item) {
-                row["board_x"] = position.x
-                row["board_y"] = position.y
-                row["board_width"] = position.width
-                row["board_height"] = position.height
-                row["board_z_index"] = position.zIndex
-            }
+            let row = catalogRow(item, in: doc, owner: names[item.authorDeviceId])
             let size = try JSONSerialization.data(withJSONObject: row).count + 1
             if size > remaining && !items.isEmpty { break }
             items.append(row)
