@@ -132,15 +132,14 @@ struct ShareView: View {
             if activeSectionTab == .spaces {
                 #if DEBUG
                 if let invitation = appModel.pendingSpaceInvite {
-                    HStack {
-                        Label(L10n.t("Shared Spaces"), systemImage: "person.2")
-                        Text(verbatim: invitation.spaceId).lineLimit(1)
-                        Spacer()
-                        Button(L10n.t("Cancel")) { appModel.pendingSpaceInvite = nil }
-                    }
+                    SpaceGuestEntry(invitation: invitation) { appModel.pendingSpaceInvite = nil }
+                        .id(invitation)
+                } else {
+                    SharedSpacesView()
                 }
-                #endif
+                #else
                 SharedSpacesView()
+                #endif
             } else {
                 dropZoneCard
 
@@ -2466,3 +2465,157 @@ private struct LANQuickNotesCard: View {
         return formatter.localizedString(for: created, relativeTo: now)
     }
 }
+
+#if DEBUG
+/// Guest data is deliberately separate from the local organizer's editable documents.
+@MainActor
+private final class SpaceGuestEntryModel: ObservableObject {
+    @Published private(set) var status: String?
+    @Published private(set) var snapshot: SharedSpaceGuestSession.Snapshot?
+    @Published private(set) var errorMessage: String?
+    private var session: SharedSpaceGuestSession?
+    private var reader: Task<Void, Never>?
+
+    func connect(invitation: SharedSpaceInviteLink, name: String, pin: String) {
+        guard session == nil else { return }
+        guard let guest = try? SharedSpaceGuestSession(link: invitation, name: name, pin: pin) else {
+            errorMessage = L10n.t("Verification failed")
+            return
+        }
+        session = guest
+        errorMessage = nil
+        status = L10n.t("Checking…")
+        reader = Task { [weak self] in
+            do {
+                try await guest.runCatalog { [weak self] event in
+                    await self?.receive(event, from: guest)
+                }
+            } catch {
+                self?.receive(.ended("DISCONNECTED"), from: guest)
+            }
+        }
+    }
+
+    private func receive(_ event: SharedSpaceGuestSession.CatalogEvent, from guest: SharedSpaceGuestSession) {
+        guard guest === session else { return }
+        switch event {
+        case .checking: status = L10n.t("Checking…")
+        case .waitingForApproval: status = L10n.t("Waiting for recipient to accept…")
+        case .admitted: status = L10n.t("Loading contents…")
+        case .snapshot(let value):
+            status = nil
+            snapshot = value
+        case .ended(let code):
+            session = nil
+            reader = nil
+            snapshot = nil
+            status = nil
+            switch code {
+            case "SPACE_ACCESS_DENIED": errorMessage = L10n.t("Access denied")
+            case "SPACE_EXPIRED", "SPACE_NOT_FOUND": errorMessage = L10n.t("Link not found or has expired.")
+            case "SPACE_PAUSED": errorMessage = L10n.t("Paused")
+            case "SPACE_CLOSED", "SPACE_SAVED": errorMessage = L10n.t("Session closed by server.")
+            case "ORGANIZER_OFFLINE": errorMessage = L10n.t("Organizer offline")
+            case "CHANNEL_FAILED": errorMessage = L10n.t("Failed to load contents")
+            default: errorMessage = L10n.t("Connection to the signaling server was interrupted.")
+            }
+        }
+    }
+
+    func stop() {
+        let guest = session
+        session = nil
+        reader?.cancel()
+        reader = nil
+        status = nil
+        snapshot = nil
+        errorMessage = nil
+        if let guest { Task { await guest.stop() } }
+    }
+}
+
+private struct SpaceGuestEntry: View {
+    let invitation: SharedSpaceInviteLink
+    let dismiss: () -> Void
+    @StateObject private var model = SpaceGuestEntryModel()
+    @State private var name = ""
+    @State private var pin = ""
+
+    private var valid: Bool {
+        pin.utf8.count == 4 && pin.utf8.allSatisfy { (48...57).contains($0) }
+            && (try? SharedSpaceValidator.validateDeviceName(name)) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(L10n.t("Shared Spaces"), systemImage: "person.2")
+                Text(verbatim: invitation.spaceId).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                Button(model.snapshot == nil ? L10n.t("Cancel") : L10n.t("Disconnect")) {
+                    model.stop()
+                    pin = ""
+                    dismiss()
+                }
+            }
+            if let catalog = model.snapshot {
+                Text(verbatim: catalog.title).font(.headline)
+                if catalog.items.isEmpty {
+                    Text(L10n.t("Folder is empty")).foregroundStyle(.secondary)
+                }
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(catalog.items, id: \.itemId) { item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Image(systemName: icon(item.kind))
+                                Text(verbatim: item.title).fontWeight(.medium).lineLimit(2)
+                                Spacer()
+                                if let size = item.fileSizeBytes {
+                                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            if let owner = item.ownerDisplayName {
+                                Text(verbatim: owner).font(.caption).foregroundStyle(.secondary)
+                            }
+                            if let text = item.noteText ?? item.linkUrl {
+                                Text(verbatim: text).textSelection(.enabled)
+                            }
+                        }
+                        Divider()
+                    }
+                }
+            } else if let status = model.status {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(status)
+                }
+            } else {
+                TextField(L10n.t("Name"), text: $name)
+                SecureField(L10n.t("Password") + " (PIN)", text: $pin)
+                if let error = model.errorMessage {
+                    Text(error).foregroundStyle(.orange)
+                }
+                Button(L10n.t("Connect")) {
+                    model.connect(invitation: invitation, name: name, pin: pin)
+                    pin = ""
+                }
+                .disabled(!valid)
+            }
+        }
+        .onDisappear {
+            pin = ""
+            model.stop()
+        }
+    }
+
+    private func icon(_ kind: SpaceItemKind) -> String {
+        switch kind {
+        case .file, .reference: "doc"
+        case .folder: "folder"
+        case .note: "note.text"
+        case .link: "link"
+        }
+    }
+}
+#endif
