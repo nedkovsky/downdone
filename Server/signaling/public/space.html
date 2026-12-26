@@ -27,12 +27,19 @@
 
     <section id="space-join-card" class="space-card" hidden>
       <h2>Join Shared Space</h2>
+      <div id="space-return" hidden>
+        <button type="button" id="space-resume" class="space-btn">Rejoin</button>
+        <button type="button" id="space-forget" class="space-btn-secondary">Forget this device</button>
+      </div>
+      <div id="space-new-join">
       <p class="space-muted">Enter your name and the four-digit code from the organizer.</p>
       <label for="guest-name-input" class="space-label">Your name</label>
       <input id="guest-name-input" class="space-input" type="text" maxlength="80" autocomplete="nickname" required>
       <label for="guest-pin-input" class="space-label">Access code</label>
       <input id="guest-pin-input" class="space-input" type="password" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4}" maxlength="4" required>
+      <label class="space-label"><input type="checkbox" id="space-remember" autocomplete="off"> Remember me on this trusted device</label>
       <button id="space-join-btn" class="space-btn" type="button">Join Space</button>
+      </div>
     </section>
 
     <section id="space-catalog-card" class="space-card" hidden>

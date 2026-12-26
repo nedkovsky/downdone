@@ -3,7 +3,7 @@
  * Strict CSP compliant (zero inline scripts/styles, DOM-only text nodes) and STUN-only WebRTC.
  */
 
-import { buildSpaceJoin } from './space-join.js';
+import { buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
 const SPACE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
@@ -165,6 +165,11 @@ function buildGuestDom() {
     joinCard: document.getElementById('space-join-card'),
     joinNameInput: document.getElementById('guest-name-input'),
     pinInput: document.getElementById('guest-pin-input'),
+    remember: document.getElementById('space-remember'),
+    returning: document.getElementById('space-return'),
+    resume: document.getElementById('space-resume'),
+    forget: document.getElementById('space-forget'),
+    newJoin: document.getElementById('space-new-join'),
     joinBtn: document.getElementById('space-join-btn'),
     catalogCard: document.getElementById('space-catalog-card'),
     searchInput: document.getElementById('space-search-input'),
@@ -184,7 +189,7 @@ function buildGuestDom() {
   };
 }
 
-function initGuestApp() {
+async function initGuestApp() {
   const dom = buildGuestDom();
   if (!dom) return;
 
@@ -211,7 +216,16 @@ function initGuestApp() {
     if (dom.errorText) dom.errorText.textContent = detail;
   };
 
-  if (!parsed.ok) {
+  // A previously enrolled device can reopen a history entry with no fragment.
+  const pathId = /^\/space\/([\w-]{8,128})$/.exec(window.location.pathname)?.[1];
+  const resumeOnly = !parsed.ok && pathId && ['MISSING_OR_INVALID_SECRET', 'MISSING_OR_INVALID_INVITE_ID'].includes(parsed.error);
+  if (resumeOnly) parsed.spaceId = pathId;
+  let saved = null;
+  if (parsed.ok || resumeOnly) {
+    try { saved = await loadDevice(parsed.spaceId); }
+    catch { dom.remember.disabled = true; }
+  }
+  if (!parsed.ok && !saved) {
     showError('Invalid invite link', 'This shared space link is missing a valid invite key.');
     return;
   }
@@ -449,7 +463,7 @@ function initGuestApp() {
     }
   };
 
-  const connectWebSocketJoin = (displayName, pin) => {
+  const connectWebSocketJoin = (displayName, pin, previous = null, remember = false) => {
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${wsProto}//${window.location.host}/ws/v1/spaces`);
     state.ws = ws;
@@ -474,7 +488,8 @@ function initGuestApp() {
       } else {
         dom.statusLine.textContent = detail;
         dom.joinBtn.disabled = false;
-        dom.pinInput.focus();
+        if (previous) dom.resume.focus();
+        else dom.pinInput.focus();
       }
     };
     let timer = setTimeout(() => stop('The organizer did not respond. Try again.'), 30000);
@@ -487,7 +502,8 @@ function initGuestApp() {
       if (msg.spaceId !== undefined && msg.spaceId !== parsed.spaceId) return;
       if (msg.type === 'CHALLENGE' && !challenged) {
         challenged = true;
-        join = await buildSpaceJoin({ ...parsed, nonce: msg.nonce, displayName, pin });
+        join = previous ? await buildSpaceResume(previous, msg.nonce)
+          : await buildSpaceJoin({ ...parsed, nonce: msg.nonce, displayName, pin, remember });
         pin = '';
         if (state.ws === ws) ws.send(JSON.stringify(join));
       } else if (msg.type === 'SPACE_JOIN_PENDING' && join && msg.peerId === join.deviceId) {
@@ -510,6 +526,11 @@ function initGuestApp() {
         clearTimeout(timer);
         timer = setTimeout(() => stop('Could not establish a direct connection to the organizer.'), 30000);
         organizerId = msg.organizerDeviceId;
+        if (join.membership === 'enroll') {
+          void rememberDevice(join).catch(() => {
+            dom.transferStatus.textContent = 'Cannot remember this device. A new invitation will be required next time.';
+          });
+        }
         if (dom.joinCard) dom.joinCard.hidden = true;
         if (dom.catalogCard) dom.catalogCard.hidden = false;
         if (dom.roleBadge) {
@@ -659,6 +680,25 @@ function initGuestApp() {
       });
     });
   }
+  dom.newJoin.hidden = !parsed.ok;
+  if (saved) {
+    dom.returning.hidden = false;
+    dom.resume.textContent = 'Rejoin as ' + saved.displayName;
+    dom.resume.addEventListener('click', () => {
+      if (state.ws || !saved) return;
+      try { connectWebSocketJoin('', '', saved); }
+      catch { dom.statusLine.textContent = 'Could not connect to the space.'; }
+    });
+    dom.forget.addEventListener('click', async () => {
+      if (state.ws) return;
+      try {
+        await forgetDevice(parsed.spaceId);
+        saved = null;
+        dom.returning.hidden = true;
+        if (!parsed.ok) showError('Device forgotten', 'Open a new invitation to join again.');
+      } catch { dom.statusLine.textContent = 'Could not forget this device.'; }
+    });
+  }
   if (dom.joinBtn) {
     dom.joinBtn.addEventListener('click', () => {
       if (state.ws) return;
@@ -673,7 +713,7 @@ function initGuestApp() {
       dom.joinBtn.disabled = true;
       dom.statusLine.textContent = 'Connecting…';
       try {
-        connectWebSocketJoin(name, pin);
+        connectWebSocketJoin(name, pin, null, dom.remember.checked);
       } catch {
         dom.statusLine.textContent = 'Could not connect to the space.';
         dom.joinBtn.disabled = false;

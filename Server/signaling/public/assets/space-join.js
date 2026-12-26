@@ -1,5 +1,3 @@
-// Each browser join creates a new session identity. Retain its non-exportable
-// signing key only while the caller owns the request, never on the wire.
 const sessionKeys = new WeakMap();
 const utf8 = new TextEncoder();
 
@@ -11,7 +9,7 @@ export function sessionSigningKey(request) {
   return sessionKeys.get(request);
 }
 
-export async function buildSpaceJoin({ spaceId, inviteId, secretB64, nonce, displayName, pin }) {
+export async function buildSpaceJoin({ spaceId, inviteId, secretB64, nonce, displayName, pin, remember = false }) {
   if (typeof pin !== 'string' || !/^[0-9]{4}$/.test(pin)) throw new Error('Invalid PIN format');
   if (typeof displayName !== 'string' || !displayName.trim() || displayName.length > 80) {
     throw new Error('Invalid display name');
@@ -38,5 +36,61 @@ export async function buildSpaceJoin({ spaceId, inviteId, secretB64, nonce, disp
     displayName: displayName.trim(), isGuest: true, proof,
   };
   sessionKeys.set(request, pair.privateKey);
-  return request;
+  return remember === true ? signDevice(request, nonce, "enroll") : request;
+}
+
+async function signDevice(request, nonce, membership) {
+  const { spaceId, inviteId, deviceId, publicKeyB64 } = request;
+  const bytes = utf8.encode(`dd-space-device-v1:${membership}:${spaceId}:${inviteId}:${nonce}:${deviceId}:${publicKeyB64}`);
+  const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, sessionSigningKey(request), bytes);
+  return Object.assign(request, { membership, signature: base64url(new Uint8Array(signature)) });
+}
+
+export async function buildSpaceResume(previousJoin, nonce) {
+  const key = sessionSigningKey(previousJoin);
+  if (!key || typeof nonce !== 'string' || !/^[\w-]{1,128}$/.test(nonce)) throw new Error('Invalid session');
+  const { spaceId, deviceId, publicKeyB64, displayName } = previousJoin;
+  const request = { type: 'SPACE_JOIN', spaceId, deviceId, publicKeyB64, displayName, inviteId: 'resume', isGuest: true };
+  sessionKeys.set(request, key);
+  return signDevice(request, nonce, 'resume');
+}
+
+// IndexedDB structured-clones the non-exportable CryptoKey. Never persist the
+// invitation fragment, PIN, admission proof or signed challenge.
+async function withDevices(mode, operation) {
+  const db = await new Promise((resolve, reject) => {
+    const open = indexedDB.open('downdone-space-devices', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('devices', { keyPath: 'spaceId' });
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => resolve(open.result);
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('devices', mode);
+      const request = operation(tx.objectStore('devices'));
+      tx.oncomplete = () => resolve(request.result);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function rememberDevice(join) {
+  const { spaceId, deviceId, publicKeyB64, displayName } = join;
+  const key = sessionSigningKey(join);
+  if (join.membership !== 'enroll' || !key || key.extractable) throw new Error('Invalid enrollment');
+  await withDevices('readwrite', store => store.put({ spaceId, deviceId, publicKeyB64, displayName, key }));
+}
+
+export async function loadDevice(spaceId) {
+  const record = await withDevices('readonly', store => store.get(spaceId));
+  if (!record || record.spaceId !== spaceId || !record.key || record.key.extractable) return null;
+  const { key, ...device } = record;
+  sessionKeys.set(device, key);
+  return device;
+}
+
+export function forgetDevice(spaceId) {
+  return withDevices('readwrite', store => store.delete(spaceId));
 }
