@@ -1,22 +1,22 @@
 {
   "schemaVersion": 1,
-  "revision": 2,
-  "publishedAt": "2026-12-09T19:59:55Z",
+  "revision": 3,
+  "publishedAt": "2026-12-26T12:29:29Z",
   "platforms": {
     "macos-arm64": {
       "rclone": {
-        "version": "1.76.0",
-        "url": "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-osx-arm64.zip",
-        "archiveSha256": "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7",
-        "binarySha256": "da7c43d491e41966f4af7f5f4ac34f7dac2c8866e3675393ef0316ebc57ccd42",
-        "archiveMember": "rclone-v1.76.0-osx-arm64/rclone",
+        "version": "1.76.1",
+        "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-osx-arm64.zip",
+        "archiveSha256": "f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292",
+        "binarySha256": "51a57a38e5f45fab1ab3e0b90f97674b3d66180719bc89018ace9b99d78761f5",
+        "archiveMember": "rclone-v1.76.1-osx-arm64/rclone",
         "sizeLimit": 100663296
       },
       "yt-dlp": {
-        "version": "2026.12.06",
-        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos",
-        "archiveSha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417",
-        "binarySha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417",
+        "version": "2026.12.12",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos",
+        "archiveSha256": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619",
+        "binarySha256": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619",
         "archiveMember": null,
         "sizeLimit": 100663296
       },
@@ -37,20 +37,20 @@
         "sizeLimit": 262144000
       },
       "quickjs": {
-        "version": "0.18.0",
-        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-darwin-arm64",
-        "archiveSha256": "91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
-        "binarySha256": "91fe89916d3b0a6c01c4dc8382a99c3c1fd91ecfc214aa81ca051902bcce590d",
+        "version": "0.19.0",
+        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-darwin-arm64",
+        "archiveSha256": "7d5cb645b74e3c3f69b5b3b1c0467851d8d6e597c6edff12f60492a5af09e662",
+        "binarySha256": "7d5cb645b74e3c3f69b5b3b1c0467851d8d6e597c6edff12f60492a5af09e662",
         "archiveMember": null,
         "sizeLimit": 100663296
       }
     },
     "windows-x64": {
       "rclone": {
-        "version": "1.76.0",
-        "url": "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-windows-amd64.zip",
-        "archiveSha256": "8b4fd2737ade4e70c057ef4a49deb7cffe94b0fb9d7587c189d149823f21a1dc",
-        "binarySha256": null,
+        "version": "1.76.1",
+        "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip",
+        "archiveSha256": "dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8",
+        "binarySha256": "a85e45ea173c71fba29698c784a2af6173a3baafc522e67b409c3de6c4ad80c7",
         "archiveMember": "rclone.exe",
         "sizeLimit": 100663296
       },
@@ -63,10 +63,10 @@
         "sizeLimit": 100663296
       },
       "yt-dlp": {
-        "version": "2026.12.06",
-        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.exe",
-        "archiveSha256": "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5",
-        "binarySha256": "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5",
+        "version": "2026.12.12",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+        "archiveSha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+        "binarySha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
         "archiveMember": null,
         "sizeLimit": 100663296
       },
@@ -87,10 +87,10 @@
         "sizeLimit": 283115520
       },
       "quickjs": {
-        "version": "0.18.0",
-        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe",
-        "archiveSha256": "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7",
-        "binarySha256": "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7",
+        "version": "0.19.0",
+        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-windows-x86_64.exe",
+        "archiveSha256": "b1315b129faab4fd7fa466946289f33446917476e86cbb5ad523124318e6628c",
+        "binarySha256": "b1315b129faab4fd7fa466946289f33446917476e86cbb5ad523124318e6628c",
         "archiveMember": null,
         "sizeLimit": 100663296
       }
