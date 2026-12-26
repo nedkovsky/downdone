@@ -223,3 +223,13 @@ export function computeShowAllViewport(
     panY: padding - bounds.minY * zoom,
   };
 }
+
+/** Feed the returned URL to usePhonePairingCode. A local document alone is
+ * insufficient: the host must have received its signaling-ready event. */
+export function hostedSpaceQRPayload(event: { type: string; inviteUrl?: string } | null): string | null {
+  if (event?.type !== 'ready' || !event.inviteUrl) return null;
+  const url = event.inviteUrl;
+  // A 32-byte fragment encodes to 43 characters, with two unused final bits.
+  return /^https:\/\/(?:dd|downdone)\.denbych\.com\/space\/[\w-]{8,128}\?i=[\w-]{4,128}#[\w-]{42}[AEIMQUYcgkosw048]$/.test(url)
+    ? url : null;
+}

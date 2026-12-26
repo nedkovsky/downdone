@@ -97,6 +97,11 @@ struct ShareView: View {
         }
         .navigationTitle(L10n.t("Share"))
         .onAppear(perform: addPendingShareURLs)
+        #if DEBUG
+        .onChange(of: appModel.pendingSpaceInvite, initial: true) { _, invitation in
+            if invitation != nil { activeSectionTab = .spaces }
+        }
+        #endif
         .onChange(of: appModel.pendingShareURLs) { _, newValue in
             guard !newValue.isEmpty else { return }
             addPendingShareURLs()
@@ -125,6 +130,16 @@ struct ShareView: View {
             #endif
 
             if activeSectionTab == .spaces {
+                #if DEBUG
+                if let invitation = appModel.pendingSpaceInvite {
+                    HStack {
+                        Label(L10n.t("Shared Spaces"), systemImage: "person.2")
+                        Text(verbatim: invitation.spaceId).lineLimit(1)
+                        Spacer()
+                        Button(L10n.t("Cancel")) { appModel.pendingSpaceInvite = nil }
+                    }
+                }
+                #endif
                 SharedSpacesView()
             } else {
                 dropZoneCard

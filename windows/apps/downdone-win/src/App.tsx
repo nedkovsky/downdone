@@ -127,6 +127,8 @@ export default function App() {
   pendingPostActionRef.current = pendingPostAction;
   const executePostActionRef = useRef<((kind: PostDownloadActionKind) => Promise<void>) | null>(null);
   const [history, setHistory] = useState<Route[]>([{ name: 'home' }]);
+  // A pending invitation stays out of route history and persistent settings.
+  const [spaceInvite, setSpaceInvite] = useState<string | null>(null);
   const [toast, setToast] = useState('');
   const [modal, setModal] = useState<AppModal>(null);
   const [showTorrentAssocPrompt, setShowTorrentAssocPrompt] = useState(false);
@@ -143,7 +145,11 @@ export default function App() {
     openTargetPumpRef.current = createOpenTargetPump(
       () => api.takePendingOpenTarget(),
       (target: PendingOpenTargetDto) => {
-        if (target.kind === 'torrentFile') {
+        if (import.meta.env.DEV && target.kind === 'spaceInvite') {
+          applyingTargetRef.current = true;
+          setSpaceInvite(target.value);
+          setHistory((h) => h.at(-1)?.name === 'share' ? h : [...h, { name: 'share' }]);
+        } else if (target.kind === 'torrentFile') {
           applyingTargetRef.current = true;
           setModal({ kind: 'torrent', torrentPath: target.value });
         } else if (target.kind === 'p2pShare' || target.kind === 'link') {
@@ -614,11 +620,15 @@ export default function App() {
   // Continue draining only when no modal is open; closing a modal retriggers
   // this effect and the backend queue still owns the remaining targets.
   useEffect(() => {
-    if (modal === null) {
+    if (modal === null && spaceInvite === null) {
       applyingTargetRef.current = false;
       if (listenerReadyRef.current) void openTargetPumpRef.current?.();
     }
-  }, [modal]);
+  }, [modal, spaceInvite]);
+
+  useEffect(() => {
+    if (route.name !== 'share') setSpaceInvite(null);
+  }, [route.name]);
 
   // Startup .torrent default-app prompt (non-intrusive, once per session)
   useEffect(() => {
@@ -1094,6 +1104,8 @@ export default function App() {
 
       {route.name === 'share' && (
         <ShareView
+          pendingInvite={spaceInvite}
+          dismissInvite={() => setSpaceInvite(null)}
           lan={lan}
           jobs={jobs}
           language={settings.language}

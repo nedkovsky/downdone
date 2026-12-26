@@ -644,6 +644,26 @@ where
     detect_open_target_from_args_in(args, Some(cwd))
 }
 
+#[cfg(debug_assertions)]
+fn canonical_space_invitation(raw: &str) -> Option<String> {
+    use downdone_core::spaces::SharedSpaceInviteLink;
+    if raw.len() > 512 {
+        return None;
+    }
+    let link = SharedSpaceInviteLink::parse(raw, false).ok()?;
+    if link.secret_bytes.len() != 32
+        || !matches!(
+            link.origin_url.as_str(),
+            "https://dd.denbych.com/" | "https://downdone.denbych.com/"
+        )
+    {
+        return None;
+    }
+    let canonical = link.shareable_url();
+    (raw == canonical.as_str() || raw == link.deep_link_url().as_str())
+        .then(|| canonical.to_string())
+}
+
 fn detect_open_target_from_args_in<I, S>(
     args: I,
     cwd: Option<&std::path::Path>,
@@ -658,6 +678,21 @@ where
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("downdone://space")
+            || lower.starts_with("https://dd.denbych.com/space/")
+            || lower.starts_with("https://downdone.denbych.com/space/")
+        {
+            // Never fall through to ordinary P2P or download history, even
+            // when the Space feature is disabled or the invitation is invalid.
+            #[cfg(debug_assertions)]
+            if let Some(value) = canonical_space_invitation(trimmed) {
+                return Some(PendingOpenTargetDto {
+                    kind: "spaceInvite".into(),
+                    value,
+                });
+            }
+            continue;
+        }
         if lower.starts_with("downdone://") {
             return Some(PendingOpenTargetDto {
                 kind: "p2pShare".into(),
@@ -1686,6 +1721,32 @@ mod tests {
 
         let _state = state(dir.path().to_owned());
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn space_launch_routes_are_canonical_and_debug_only() {
+        let secret = "A".repeat(43);
+        let https = format!("https://dd.denbych.com/space/space-123?i=inv1#{secret}");
+        let deep = format!("downdone://space?id=space-123&i=inv1#{secret}");
+        for input in [&https, &deep] {
+            let result = detect_open_target_from_args([input]);
+            if cfg!(debug_assertions) {
+                let target = result.unwrap();
+                assert_eq!(target.kind, "spaceInvite");
+                assert_eq!(target.value, https);
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        for bad in [
+            deep.replace("?id", "?origin=https://example.org&id"),
+            deep.replace("&i=", "&pin=1234&i="),
+            https.replace("?i=", "?i=bad1&i="),
+            https.replace("dd.denbych.com", "example.org"),
+            format!("{https}A"),
+        ] {
+            assert!(detect_open_target_from_args([bad]).is_none());
+        }
     }
 
     #[test]

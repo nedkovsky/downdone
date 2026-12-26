@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   availabilityBadgeMeta,
+  hostedSpaceQRPayload,
   computeBoardBounds,
   computeShowAllViewport,
   isSafeSpaceLinkUrl,
@@ -171,4 +172,14 @@ test('sharedSpaces board bounds, Show All fit, and safe http/https link policy m
   for (const badUrl of boardCases.unsafe_links) {
     assert.equal(isSafeSpaceLinkUrl(badUrl), false, `expected unsafe link rejected ${badUrl}`);
   }
+});
+
+test('space QR contains only a ready hosted URL, never the separate PIN or a query secret', () => {
+  const inviteUrl = 'https://dd.denbych.com/space/space-123?i=inv1#' + 'A'.repeat(43);
+  const ready = { type: 'ready', inviteUrl, pin: '0192' };
+  assert.equal(hostedSpaceQRPayload(ready), inviteUrl);
+  assert.equal(hostedSpaceQRPayload({ ...ready, type: 'ended' }), null);
+  assert.equal(hostedSpaceQRPayload({ ...ready, inviteUrl: inviteUrl.replace('?i=', '?pin=0192&i=') }), null);
+  assert.equal(hostedSpaceQRPayload({ ...ready, inviteUrl: inviteUrl.replace('dd.denbych.com', 'example.org') }), null);
+  assert.equal(hostedSpaceQRPayload({ ...ready, inviteUrl: inviteUrl.slice(0, -1) + 'B' }), null);
 });

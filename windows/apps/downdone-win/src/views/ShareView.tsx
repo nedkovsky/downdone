@@ -62,6 +62,8 @@ function pathParts(path: string) {
 }
 
 export interface ShareViewProps {
+  pendingInvite?: string | null;
+  dismissInvite?: () => void;
   lan: LanSnapshot | null;
   jobs: DownloadJobDto[];
   language: Language;
@@ -85,6 +87,8 @@ export interface ShareViewProps {
 }
 
 export function ShareView({
+  pendingInvite,
+  dismissInvite,
   lan,
   jobs,
   language,
@@ -108,6 +112,9 @@ export function ShareView({
 }: ShareViewProps) {
   const t = createTranslator(language);
   const [sectionTab, setSectionTab] = useState<'direct' | 'spaces'>('direct');
+  useEffect(() => {
+    if (import.meta.env.DEV && pendingInvite) setSectionTab('spaces');
+  }, [pendingInvite]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mobile, setMobile] = useState<LanMobileSnapshot | null>(null);
   const [mobileAction, setMobileAction] = useState<'start' | 'send' | 'stop' | null>(null);
@@ -458,7 +465,15 @@ export function ShareView({
         </button>
       </div>}
       {import.meta.env.DEV && sectionTab === 'spaces' ? (
-        <SharedSpacesPanel onError={onError} />
+        <>
+          {pendingInvite && (
+            <div className="share-row-actions" role="status">
+              <span>{t('spaces')} · {new URL(pendingInvite).pathname.slice('/space/'.length)}</span>
+              <button type="button" onClick={dismissInvite}>{t('cancel')}</button>
+            </div>
+          )}
+          <SharedSpacesPanel onError={onError} />
+        </>
       ) : (
       <>
       <section className={isZoneHighlighted ? 'share-drop-zone is-targeted' : 'share-drop-zone'} aria-label={t('shareSelectedFiles')}>

@@ -24,6 +24,9 @@ struct SharedSpacesView: View {
     @State private var sortOrder: SharedSpaceSortOrder = .name
     @State private var sortAscending = true
     @State private var copiedInvite = false
+    #if DEBUG
+    @State private var showInviteQR = false
+    #endif
     @State private var statusBanner: String?
     @State private var showSaveSpaceConfirm = false
     @State private var showCloseSpaceConfirm = false
@@ -227,6 +230,22 @@ struct SharedSpacesView: View {
 
                 Spacer()
 
+                #if DEBUG
+                if doc.space.state == .active,
+                   let hosted = spacesManager.hostedInvite(spaceId: doc.space.spaceId),
+                   SpaceLaunchRoute.invitation(hosted.shareableURL) != nil {
+                    Button { showInviteQR.toggle() } label: { Image(systemName: "qrcode") }
+                        .accessibilityLabel(L10n.t("Shared Spaces"))
+                        .popover(isPresented: $showInviteQR) {
+                            if let image = ShareView.phoneQR(hosted.shareableURL) {
+                                Image(decorative: image, scale: 1)
+                                    .interpolation(.none).resizable().frame(width: 256, height: 256)
+                                    .padding(24).background(.white)
+                            }
+                        }
+                        .id(hosted.inviteId)
+                }
+                #endif
                 if let link = spacesManager.activeInviteLinks[doc.space.spaceId] {
                     Button {
                         NSPasteboard.general.clearContents()

@@ -15,7 +15,13 @@ final class AppModel: ObservableObject {
     }
 
     /// Текущий экран в Bento-интерфейсе (главный экран `.home` + внутренние экраны).
-    @Published var activeRoute: AppRoute = .home
+    @Published var activeRoute: AppRoute = .home {
+        didSet {
+            #if DEBUG
+            if activeRoute != .share { pendingSpaceInvite = nil }
+            #endif
+        }
+    }
     @Published private(set) var routeHistory: [AppRoute] = []
 
     /// Недавно открытые облачные хранилища (ID в порядке последнего посещения).
@@ -23,6 +29,9 @@ final class AppModel: ObservableObject {
 
     /// Файлы и папки, перетащенные или выбранные на главном экране в карточке «Поделиться».
     @Published var pendingShareURLs: [URL] = []
+    #if DEBUG
+    @Published var pendingSpaceInvite: SharedSpaceInviteLink?
+    #endif
 
     /// Целевой раздел при программном переходе в «Настройки».
     @Published var pendingSettingsFocusSection: String? = nil
@@ -179,8 +188,21 @@ final class AppModel: ObservableObject {
             return lastIncomingURL.url != url || now.timeIntervalSince(lastIncomingURL.date) >= 1.5
         }
         guard !fresh.isEmpty else { return }
-        if let lastURL = fresh.last { lastIncomingURL = (lastURL, now) }
+        if let lastURL = fresh.last, !SpaceLaunchRoute.matches(lastURL) {
+            lastIncomingURL = (lastURL, now)
+        }
         for url in fresh {
+            // Keep malformed or disabled space invitations out of the ordinary
+            // download sheet and history, including the launch-time URL path.
+            if SpaceLaunchRoute.matches(url) {
+                #if DEBUG
+                if let link = SpaceLaunchRoute.invitation(url) {
+                    pendingSpaceInvite = link
+                    navigate(to: .share)
+                }
+                #endif
+                continue
+            }
             if P2PShareLink.isShareURL(url) {
                 openP2PShareLink(url)
             } else if url.scheme == "downdone", url.host == "share-files",
@@ -1365,4 +1387,27 @@ private final class BrowserStore {
     func invalidate(_ id: UUID) {
         models[id]?.invalidateLoadedState()
     }
+}
+
+enum SpaceLaunchRoute {
+    static func matches(_ url: URL) -> Bool {
+        let host = url.host?.lowercased()
+        if url.scheme?.lowercased() == "downdone" { return host == "space" }
+        guard host == P2PShareConstants.productionHost || host == P2PShareConstants.legacyHost else { return false }
+        return url.path == "/space" || url.path.hasPrefix("/space/")
+    }
+
+    #if DEBUG
+    /// Accept only the two canonical invite forms. Reject extra query fields,
+    /// duplicate IDs, embedded credentials, custom origins and noncanonical keys.
+    static func invitation(_ url: URL) -> SharedSpaceInviteLink? {
+        guard matches(url), url.absoluteString.utf8.count <= 512,
+              let link = try? SharedSpaceInviteLink.parse(url, allowLoopback: false),
+              link.secretBytes.count == 32, P2PCrypto.base64UrlEncode(link.secretBytes) == link.secretString,
+              link.originURL == P2PShareConstants.defaultBaseURL ||
+                link.originURL.absoluteString == "https://\(P2PShareConstants.legacyHost)" else { return nil }
+        let canonical = url.scheme == "downdone" ? link.deepLinkURL : link.shareableURL
+        return url.absoluteString == canonical.absoluteString ? link : nil
+    }
+    #endif
 }

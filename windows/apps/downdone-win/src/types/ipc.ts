@@ -605,7 +605,7 @@ export interface TorrentAssociationStatusDto {
 }
 
 export interface PendingOpenTargetDto {
-  kind: 'torrentFile' | 'p2pShare';
+  kind: 'torrentFile' | 'p2pShare' | 'link' | 'spaceInvite';
   value: string;
 }
 

@@ -168,6 +168,10 @@ final class SharedSpacesManager: ObservableObject {
         reloadFromStore()
     }
 
+    func hostedInvite(spaceId: String) -> SharedSpaceInviteLink? {
+        hosts[spaceId] == nil ? nil : activeInviteLinks[spaceId]
+    }
+
     func stopHosting(spaceId: String) {
         if let host = hosts.removeValue(forKey: spaceId) {
             activeInviteLinks[spaceId] = nil
