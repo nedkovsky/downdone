@@ -347,6 +347,9 @@ extension SharedSpaceGuestSession {
         var offered = false
         var opened = false
         var reader = CatalogReader()
+        var delivered: UInt64?
+        var refreshing = true
+        var wanted: UInt64 = 0
         do {
             for await input in events {
                 try Task.checkCancellation()
@@ -396,9 +399,30 @@ extension SharedSpaceGuestSession {
                     try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
                 case .channel(.dataChannelMessage(let data)):
                     guard let transport, opened, stopped == nil else { throw Failure.invalidMessage }
+                    if data.count < 256,
+                       let change = try? JSONDecoder().decode([String: String].self, from: data),
+                       change["type"] == "SPACE_CATALOG_CHANGED", let revision = UInt64(change["revision"] ?? "") {
+                        wanted = max(wanted, revision)
+                        if !refreshing, let delivered, wanted > delivered {
+                            reader = CatalogReader()
+                            refreshing = true
+                            armTimeout(seconds: 30)
+                            try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
+                        }
+                        continue
+                    }
+                    guard refreshing else { throw Failure.invalidMessage }
                     switch try reader.append(data) {
                     case .request(let request): try transport.send(request)
                     case .complete(let snapshot):
+                        guard snapshot.revision >= (delivered ?? 0) else { throw Failure.invalidMessage }
+                        if snapshot.revision < wanted {
+                            reader = CatalogReader()
+                            try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
+                            continue
+                        }
+                        delivered = snapshot.revision
+                        refreshing = false
                         timeout?.cancel()
                         await onEvent(.snapshot(snapshot))
                     }

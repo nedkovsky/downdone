@@ -356,6 +356,7 @@ actor SharedSpaceHostSession {
         let transport: any P2PDataChannelTransport
         var candidates: [(String, String?)] = []
         var verified = false
+        var sentRevision: UInt64?
     }
     private var channels: [String: Channel] = [:]
     private var iceServers: [String] = []
@@ -431,6 +432,7 @@ actor SharedSpaceHostSession {
                 let revision = String(doc.space.catalogRevision)
                 let offset = request["revision"] as? String == revision ? request["offset"] as? Int ?? 0 : 0
                 try sendSnapshot(doc, offset: offset, via: channel.transport)
+                channels[id]?.sentRevision = doc.space.catalogRevision
             case .dataChannelClosed, .error: throw Failure.invalidMessage
             default: break
             }
@@ -438,6 +440,19 @@ actor SharedSpaceHostSession {
         } catch {
             if channels[id]?.nonce == nonce { closeChannel(id) }
             return false
+        }
+    }
+
+    // No catalog metadata is sent until a verified guest has requested its first page.
+    func catalogChanged(_ revision: UInt64) {
+        for (id, channel) in channels {
+            guard channel.verified, let sent = channel.sentRevision, sent < revision else { continue }
+            do {
+                let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
+                                                         nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+                let message = ["type": "SPACE_CATALOG_CHANGED", "revision": String(doc.space.catalogRevision)]
+                try channel.transport.send(JSONEncoder().encode(message))
+            } catch { closeChannel(id) }
         }
     }
 

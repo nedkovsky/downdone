@@ -564,6 +564,14 @@ async function initGuestApp() {
           state.dc = dc;
           dc.binaryType = 'arraybuffer';
           let pending = [], revision, expected = 0;
+          let committed = -1n, wanted = -1n, awaiting = false, bytes = 0;
+          const refresh = () => {
+            if (awaiting) return;
+            awaiting = true;
+            clearTimeout(timer);
+            timer = setTimeout(() => stop('Catalog timed out.'), 30000);
+            dc.send(new TextEncoder().encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST' })));
+          };
           dc.addEventListener('close', () => {
             if (state.ws === ws) stop('Catalog connection closed.');
           });
@@ -571,12 +579,25 @@ async function initGuestApp() {
             if (state.ws !== ws) return;
             clearTimeout(timer);
             if (dom.statusLine) dom.statusLine.textContent = 'Connected to space';
-            dc.send(new TextEncoder().encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST' })));
+            refresh();
           });
           dc.addEventListener('message', (dcEv) => {
             try {
               if (state.ws !== ws) return;
-              const inner = JSON.parse(dcEv.data instanceof ArrayBuffer ? new TextDecoder().decode(dcEv.data) : String(dcEv.data));
+              if (!(dcEv.data instanceof ArrayBuffer) || dcEv.data.byteLength > 262144) return stop('Invalid frame.');
+              const inner = JSON.parse(new TextDecoder().decode(dcEv.data));
+              if (inner.type === 'SPACE_CATALOG_CHANGED' || inner.type === 'SPACE_CATALOG_SNAPSHOT') {
+                if (typeof inner.revision !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(inner.revision) ||
+                    BigInt(inner.revision) > 18446744073709551615n) return stop('Invalid revision.');
+                if (inner.type === 'SPACE_CATALOG_CHANGED') {
+                  if (BigInt(inner.revision) > wanted) wanted = BigInt(inner.revision);
+                  if (wanted > committed) refresh();
+                  return;
+                }
+                bytes += dcEv.data.byteLength;
+                if (!awaiting || BigInt(inner.revision) < committed || bytes > 64 * 1024 * 1024)
+                  return stop('Invalid catalog.');
+              }
               if (inner.type === 'SPACE_CATALOG_SNAPSHOT' && Array.isArray(inner.items)) {
                 if (inner.offset === 0) {
                   pending = [];
@@ -596,6 +617,11 @@ async function initGuestApp() {
                   dc.send(new TextEncoder().encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST', revision, offset: expected })));
                   return;
                 }
+                awaiting = false;
+                if (BigInt(revision) < wanted) { refresh(); return; }
+                clearTimeout(timer);
+                committed = BigInt(revision);
+                bytes = 0;
                 state.items = pending;
                 pending = [];
                 expected = 0;

@@ -211,6 +211,14 @@ final class SharedSpacesManager: ObservableObject {
                 }
                 updated.append(doc)
             }
+            for doc in updated where doc.space.state == .active {
+                let id = doc.space.spaceId
+                if let host = hosts[id], let old = spaces.first(where: { $0.space.spaceId == id }),
+                   old.space.catalogRevision < doc.space.catalogRevision {
+                    let revision = doc.space.catalogRevision
+                    Task { await host.catalogChanged(revision) }
+                }
+            }
             self.spaces = updated
             if selectedSpaceId == nil || !updated.contains(where: { $0.space.spaceId == selectedSpaceId }) {
                 self.selectedSpaceId = updated.first?.space.spaceId

@@ -6,6 +6,7 @@ struct VerifySpaceGuest {
     struct Input: Decodable { let url: String; let pin: String }
     private actor Progress {
         var complete = false
+        var receivedRevision: UInt64?
         var checking = false
         var pending = false
         var admitted = false
@@ -17,9 +18,17 @@ struct VerifySpaceGuest {
             precondition(snapshot.pageCount > 1 && snapshot.items.count == 12 && snapshot.title == "Loopback")
             for (index, item) in snapshot.items.enumerated() {
                 precondition(item.title == "Note \(index)" && item.kind == .note)
-                precondition(item.noteText == String(repeating: "Ж", count: 12500))
+                let edited = receivedRevision != nil && index == 0
+                precondition(item.noteText == (edited ? "Updated while connected" : String(repeating: "Ж", count: 12500)))
                 precondition(item.boardX == Double(index * 300) && item.boardY == -42)
             }
+            guard let previous = receivedRevision else {
+                receivedRevision = snapshot.revision
+                FileHandle.standardOutput.write(Data("READY\n".utf8))
+                return
+            }
+            precondition(snapshot.revision > previous)
+            print("PASS live edit delivered on the same channel")
             print("PASS Swift guest: direct WebRTC channel, \(snapshot.pageCount) pages, 12 notes and coordinates")
             complete = true
             await guest.stop()

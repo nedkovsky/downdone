@@ -21,6 +21,9 @@ struct VerifySpaceHost {
             case "stop":
                 await host.stop()
                 return
+            case "edit":
+                let first = manager.spaces.first!.items.first!
+                try manager.updateNote(spaceId: id, itemId: first.itemId, noteText: "Updated while connected")
             case "seed":
                 for index in 0..<12 {
                     _ = try manager.createNote(spaceId: id, title: "Note \(index)",

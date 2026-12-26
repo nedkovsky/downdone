@@ -111,3 +111,19 @@ test('adapter buffers early ICE, signs answer, accepts only the expected binary 
     channel.onmessage({ data: frame({}) });
     assert.deepEqual(events.at(-1), { type: 'ended', code: 'SPACE_PAUSED' });
   });
+
+test('live changes coalesce while fetching and an obsolete result stays invisible', () => {
+  const requests = [], results = [];
+  const reader = catalogReader(b => requests.push(parse(b)), catalog => results.push(catalog));
+  reader.refresh();
+  reader.read(frame({revision:'1'}));
+  const change = revision => reader.read(frame({ type: 'SPACE_CATALOG_CHANGED', revision }));
+  change('1');
+  change('2');
+  change('3');
+  assert.equal(requests.length, 2);
+  reader.read(frame({revision:'2'}));
+  assert.equal(requests.length, 3);
+  reader.read(frame({revision:'3'}));
+  assert.deepEqual(results.map(r => r.revision), ['1','3']);
+});

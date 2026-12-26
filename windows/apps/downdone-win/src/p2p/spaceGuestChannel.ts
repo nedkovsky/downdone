@@ -26,6 +26,7 @@ export function catalogReader(send: (frame: Uint8Array<ArrayBuffer>) => void, pu
   let bytes = 0;
   let restarts = 0;
   let committed = -1n;
+  let wanted = -1n;
   let awaiting = false;
   const seen = new Set<string>();
   function request() {
@@ -37,10 +38,18 @@ export function catalogReader(send: (frame: Uint8Array<ArrayBuffer>) => void, pu
       if (!awaiting) request();
     },
     read(data: unknown) {
-      if (!awaiting || !(data instanceof ArrayBuffer) || data.byteLength > 262144) invalid();
+      if (!(data instanceof ArrayBuffer) || data.byteLength > 262144) invalid();
+      const page = JSON.parse(utf8Decode(new Uint8Array(data)));
+      if (page.type === 'SPACE_CATALOG_CHANGED') {
+        if (typeof page.revision !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(page.revision) ||
+            BigInt(page.revision) > maxRevision) invalid();
+        if (BigInt(page.revision) > wanted) wanted = BigInt(page.revision);
+        if (wanted > committed && !awaiting) request();
+        return;
+      }
+      if (!awaiting) invalid();
       bytes += data.byteLength;
       if (bytes > maxBytes) invalid();
-      const page = JSON.parse(utf8Decode(new Uint8Array(data)));
       const { type, revision, offset, next, items, space } = page;
       if (type !== 'SPACE_CATALOG_SNAPSHOT' || typeof revision !== 'string' ||
           !/^(0|[1-9]\d{0,19})$/.test(revision) || BigInt(revision) > maxRevision || BigInt(revision) < committed ||
@@ -69,6 +78,11 @@ export function catalogReader(send: (frame: Uint8Array<ArrayBuffer>) => void, pu
       }
       const complete = current;
       current = undefined;
+      if (BigInt(revision) < wanted) {
+        if (++restarts > 8) invalid();
+        request();
+        return;
+      }
       awaiting = false;
       expected = bytes = restarts = 0;
       committed = BigInt(revision);
