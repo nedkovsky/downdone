@@ -198,6 +198,13 @@ export async function startSpaceHost(
   }
   return {
     close: () => end('CANCELLED'),
+    revoke(peerId: string) {
+      const join = allowed.get(peerId);
+      if (!join) return;
+      allowed.delete(peerId);
+      notify({ type: 'left', peerId, requestId: join.requestId });
+      send({ type: 'SPACE_REVOKE_PEER', peerId });
+    },
     decide(requestId: string, approve: boolean) {
       queue = queue.then(async () => {
         const join = pending.get(requestId);

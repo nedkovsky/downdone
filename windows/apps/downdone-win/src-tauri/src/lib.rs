@@ -662,6 +662,8 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_disconnect,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_catalog,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_list,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_create,

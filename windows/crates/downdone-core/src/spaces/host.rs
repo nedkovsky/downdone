@@ -146,3 +146,119 @@ pub fn admit(
         )?
         .role)
 }
+
+/// Check current membership and pinned key on every request, including continuation pages.
+/// Serialize only the guest projection. Never forward raw documents, bindings or grants.
+#[allow(clippy::too_many_arguments)]
+pub fn catalog_page(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    revision: Option<&str>,
+    offset: usize,
+    max_bytes: usize,
+    now: i64,
+) -> Result<String, Error> {
+    use super::limits::SPACE_LIMITS;
+    use serde_json::json;
+    let doc =
+        SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
+    if doc.space.space_id != space_id
+        || doc.space.organizer_device_id != identity.device_id
+        || peer_id == identity.device_id
+        || !doc.members.iter().any(|m| {
+            m.device_id == identity.device_id
+                && m.public_key_b64 == identity.public_key_b64()
+                && m.role == SpaceRole::Organizer
+                && m.status == MembershipStatus::Approved
+                && m.access_generation == doc.space.access_generation
+        })
+        || !doc.members.iter().any(|m| {
+            m.device_id == peer_id
+                && m.public_key_b64 == peer_key
+                && m.role != SpaceRole::Organizer
+                && m.status == MembershipStatus::Approved
+                && m.access_generation == doc.space.access_generation
+        })
+    {
+        return Err(Error::UnauthorizedRole);
+    }
+    let current = doc.space.catalog_revision.to_string();
+    let start = if revision == Some(current.as_str()) {
+        offset
+    } else {
+        0
+    };
+    if start > doc.items.len() || doc.items.len() > SPACE_LIMITS.max_items_per_space {
+        return Err(Error::Store("Invalid catalog cursor".into()));
+    }
+    let limit = max_bytes.min(65536).min(SPACE_LIMITS.max_message_bytes);
+    let mut frame = json!({
+        "type": "SPACE_CATALOG_SNAPSHOT",
+        "space": {"title": doc.space.title, "preferred_view": doc.space.preferred_view},
+        "items": [], "revision": current, "offset": start, "next": doc.items.len()
+    });
+    let mut used = frame.to_string().len();
+    let mut rows = Vec::new();
+    let mut cursor = start;
+    while cursor < doc.items.len() && rows.len() < SPACE_LIMITS.snapshot_page_size {
+        let item = &doc.items[cursor];
+        if item.deleted {
+            cursor += 1;
+            continue;
+        }
+        if item.space_id != space_id {
+            return Err(Error::Store("Cross-space item".into()));
+        }
+        let mut row = json!({
+            "item_id": item.item_id, "kind": item.kind, "author_device_id": item.author_device_id,
+            "title": item.title
+        });
+        if let Some(owner) = doc
+            .members
+            .iter()
+            .find(|m| m.device_id == item.author_device_id)
+        {
+            row["owner_display_name"] = json!(owner.display_name);
+        }
+        if let Some(note) = &item.note_text {
+            row["note_text"] = json!(note);
+        }
+        if let Some(url) = &item.link_url {
+            row["link_url"] = json!(url);
+        }
+        if let Some(file) = &item.file {
+            row["file_size_bytes"] = json!(file.size_bytes);
+            row["availability"] = json!("offline");
+        }
+        if let Some(pos) = doc.world_position(item) {
+            row["board_x"] = json!(pos.x);
+            row["board_y"] = json!(pos.y);
+            row["board_width"] = json!(pos.width);
+            row["board_height"] = json!(pos.height);
+            row["board_z_index"] = json!(pos.z_index);
+        }
+        used += row.to_string().len() + usize::from(!rows.is_empty());
+        if used > limit {
+            if rows.is_empty() {
+                return Err(Error::Store("Catalog item too large".into()));
+            }
+            break;
+        }
+        rows.push(row);
+        cursor += 1;
+    }
+    frame["items"] = serde_json::Value::Array(rows);
+    if cursor < doc.items.len() {
+        frame["next"] = json!(cursor);
+    } else if let Some(fields) = frame.as_object_mut() {
+        fields.remove("next");
+    }
+    let page = frame.to_string();
+    if page.len() > limit {
+        return Err(Error::Store("Catalog frame too large".into()));
+    }
+    Ok(page)
+}

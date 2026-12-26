@@ -791,6 +791,7 @@ pub fn spaces_approve_member(
 
 #[tauri::command]
 pub fn spaces_revoke_member(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
     target_device_id: String,
@@ -805,6 +806,9 @@ pub fn spaces_revoke_member(
             now_ms,
         )
         .map_err(|e| err("spaces", e))?;
+    use tauri::Emitter;
+    app.emit("space-member-revoked", (&space_id, &target_device_id))
+        .map_err(|_| err("spaces", "Failed to notify space host"))?;
     spaces_get_detail(state, space_id, None, None, None, None)
 }
 
@@ -974,4 +978,28 @@ pub fn spaces_host_disconnect(
     }
     SharedSpaceAccessController::new(&state.shared_spaces_store)
         .leave_space(&space_id, &peer_id, Utc::now().timestamp_millis()).map_err(|e| err("spaces", e))
+}
+
+#[tauri::command]
+pub fn spaces_host_catalog(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    peer_id: String,
+    peer_key: String,
+    revision: Option<String>,
+    offset: usize,
+    max_bytes: usize,
+) -> Result<String, CommandError> {
+    host::catalog_page(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &peer_id,
+        &peer_key,
+        revision.as_deref(),
+        offset,
+        max_bytes,
+        Utc::now().timestamp_millis(),
+    )
+    .map_err(|_| err("spaces", "Catalog unavailable"))
 }
