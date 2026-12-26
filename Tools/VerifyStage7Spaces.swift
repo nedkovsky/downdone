@@ -190,6 +190,77 @@ struct VerifyStage7Spaces {
         }
     }
 
+    private static func verifyCatalogReader(check: (Bool, String) -> Void) throws {
+        typealias Reader = SharedSpaceGuestSession.CatalogReader
+        func page(_ ids: [String], offset: Int = 0, next: Int? = nil,
+                  revision: String = "5", title: String = "Studio") throws -> Data {
+            let rows = ids.map { ["item_id": $0, "author_device_id": "owner", "title": "Note",
+                                  "kind": "note", "note_text": "Привет"] }
+            var frame: [String: Any] = ["type": "SPACE_CATALOG_SNAPSHOT", "revision": revision,
+                                        "space": ["preferred_view": "board", "title": title],
+                                        "offset": offset, "items": rows]
+            frame["next"] = next
+            return try JSONSerialization.data(withJSONObject: frame)
+        }
+        func rejects(_ initial: Reader, _ data: Data, _ label: String) throws {
+            var reader = initial
+            do {
+                _ = try reader.append(data)
+                check(false, "catalog rejects " + label)
+            } catch SharedSpaceGuestSession.Failure.invalidMessage {
+                check(true, "catalog rejects " + label)
+            }
+        }
+
+        let empty = Reader()
+        try rejects(empty, page(["a", "a"]), "duplicate IDs in one page")
+        try rejects(empty, page(["a"], offset: -1), "negative offset")
+        try rejects(empty, page(["a"], offset: 1), "nonzero first offset")
+        try rejects(empty, page(["a"], next: 0), "non-advancing cursor")
+        try rejects(empty, page(["a", "b"], next: 1), "overlapping cursor")
+        try rejects(empty, page(["a"], next: SharedSpaceLimits.current.maxItemsPerSpace), "cursor beyond item cap")
+        try rejects(empty, page([], next: 1), "empty nonterminal page")
+        try rejects(empty, page(["a"], revision: "05"), "noncanonical revision")
+        try rejects(empty, page((0...SharedSpaceLimits.current.snapshotPageSize).map(String.init)), "oversized page")
+
+        // Tombstones count toward offsets but are not transmitted as visible rows.
+        var partial = empty
+        guard case .request(let data) = try partial.append(page(["a"], next: 3)),
+              let request = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            check(false, "catalog requests next page")
+            return
+        }
+        check(request["type"] as? String == "SPACE_SYNC_REQUEST" && request["offset"] as? Int == 3
+              && request["revision"] as? String == "5", "catalog follows server cursor across deleted rows")
+        try rejects(partial, page(["a"], offset: 3), "duplicate IDs across pages")
+        try rejects(partial, page(["b"], offset: 1), "visible count instead of requested cursor")
+        try rejects(partial, page(["b"], offset: 4), "skipped page")
+        try rejects(partial, page(["b"], offset: 3, title: "Changed"), "title mismatch within revision")
+        try rejects(partial, page(["b"], offset: 3, revision: "6"), "revision change without restart")
+        try rejects(partial, page(["b"], revision: "4"), "revision rollback")
+
+        var stable = partial
+        guard case .complete(let snapshot) = try stable.append(page(["b"], offset: 3)) else {
+            check(false, "catalog completes valid pages")
+            return
+        }
+        check(snapshot.items.map(\.itemId) == ["a", "b"] && snapshot.pageCount == 2,
+              "catalog returns a single ordered snapshot")
+        try rejects(stable, page(["c"], revision: "6"), "page after completion")
+
+        var restarted = partial
+        guard case .complete(let fresh) = try restarted.append(page(["c"], revision: "6", title: "New")) else {
+            check(false, "catalog completes newer revision")
+            return
+        }
+        check(fresh.items.map(\.itemId) == ["c"] && fresh.revision == 6 && fresh.pageCount == 1
+              && fresh.title == "New", "catalog restart discards old rows and metadata")
+        for revision in 6...8 {
+            _ = try partial.append(page(["a"], next: 1, revision: String(revision)))
+        }
+        try rejects(partial, page(["a"], revision: "9"), "unbounded revision restarts")
+    }
+
     static func main() throws {
         var failures = 0
 
@@ -197,6 +268,8 @@ struct VerifyStage7Spaces {
             print("\(condition ? "PASS" : "FAIL"): \(label)")
             if !condition { failures += 1 }
         }
+
+        try verifyCatalogReader(check: check)
 
         let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("fixtures/stage7/space-fixtures.json")
