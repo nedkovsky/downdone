@@ -526,13 +526,37 @@ impl<'a> SharedSpaceAccessController<'a> {
         keep_device_ids: &[String],
         now_ms: i64,
     ) -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
+        self.save_space_with_state(space_id, actor_device_id, keep_device_ids, None, now_ms)
+    }
+
+    /// Convert a temporary board and optionally reconcile live state (`Active` or `Paused`)
+    /// confirmed by the server in one atomic document write without re-running pause/reopen.
+    pub fn save_space_with_state(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        keep_device_ids: &[String],
+        confirmed_live_state: Option<SpaceState>,
+        now_ms: i64,
+    ) -> Result<SharedSpaceDocument, SharedSpaceAccessError> {
         let _guard = self.lock.lock().expect("access controller lock");
         let mut doc = self.load_live_document_locked(space_id, now_ms)?;
         require_organizer(&doc, actor_device_id)?;
+        let target_state = match confirmed_live_state {
+            None => doc.space.state,
+            Some(SpaceState::Active) => SpaceState::Active,
+            Some(SpaceState::Paused) => SpaceState::Paused,
+            Some(SpaceState::Expired) => return Err(SharedSpaceAccessError::SpaceExpired),
+            Some(SpaceState::Closed) => return Err(SharedSpaceAccessError::SpaceClosed),
+        };
         if doc.space.mode == SpaceMode::Board {
             doc.space.mode = SpaceMode::Folder;
             doc.space.expires_at_ms = None;
+            doc.space.state = target_state;
             self.end_session_locked(&mut doc, keep_device_ids, now_ms)?;
+        } else if doc.space.state != target_state {
+            doc.space.state = target_state;
+            self.store.save_space_document(&doc)?;
         }
         Ok(doc)
     }

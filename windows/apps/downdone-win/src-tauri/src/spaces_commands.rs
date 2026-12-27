@@ -2403,4 +2403,135 @@ mod tests {
         assert_eq!(blocked_del.code, "HOST_CREDENTIAL_MISSING");
         assert!(reopened_unmanaged.load_space_document(&space_id).unwrap().is_some());
     }
+
+    #[tokio::test]
+    async fn save_command_inner_reconciles_dto_state_after_store_reopen() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let token = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x44u8; 32],
+        );
+        let server_state = Arc::new(Mutex::new("paused".to_string()));
+        let server_state_srv = Arc::clone(&server_state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let server_state_srv = Arc::clone(&server_state_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let st = server_state_srv.lock().unwrap().clone();
+                    let body = serde_json::json!({ "state": st, "expiresAtMs": null }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let key_store = downdone_core::spaces::InMemorySpaceKeyStore::new(None);
+        key_store
+            .save_host_credential(&downdone_core::spaces::SpaceHostCredential {
+                origin: origin.clone(),
+                space_id: space_id.clone(),
+                organizer_device_id: organizer.device_id.clone(),
+                token,
+            })
+            .unwrap();
+        let active_invites = Mutex::new(HashMap::from([(space_id.clone(), invite)]));
+        let transitions = Mutex::new(HashSet::new());
+        let client = host::host_http_client().unwrap();
+
+        // Local is Active, server confirms Paused -> summary DTO after reopen must be "paused" + "folder".
+        let res = lifecycle_action_inner(
+            &client,
+            &store,
+            &organizer,
+            &key_store,
+            &active_invites,
+            &transitions,
+            &space_id,
+            &origin,
+            host::SpaceControlAction::Save,
+            &[],
+            None,
+            2_000,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.state, SpaceState::Paused);
+        let reopened = SharedSpaceStore::open(dir.path()).unwrap();
+        let doc = reopened.load_space_document(&space_id).unwrap().unwrap();
+        let summary = build_summary(
+            &doc,
+            &active_invites.lock().unwrap(),
+            host::is_local_organizer(&doc, &organizer),
+            host_control_status_str(&reopened, &doc, &organizer, &key_store, &origin),
+        );
+        assert_eq!(summary.state, "paused");
+        assert_eq!(summary.mode, "folder");
+        assert_eq!(summary.expires_at_ms, None);
+        assert_eq!(summary.active_invite_url, None);
+
+        // Case B: Paused temporary Board where server confirms Active on Save -> summary DTO is "active" + "folder".
+        let (dir_b, store_b, organizer_b, space_id_b, invite_b) = setup_space(SpaceMode::Board);
+        SharedSpaceAccessController::new(&store_b)
+            .pause_space(&space_id_b, &organizer_b.device_id, 2_050)
+            .unwrap();
+        let token_b = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x45u8; 32],
+        );
+        key_store
+            .save_host_credential(&downdone_core::spaces::SpaceHostCredential {
+                origin: origin.clone(),
+                space_id: space_id_b.clone(),
+                organizer_device_id: organizer_b.device_id.clone(),
+                token: token_b,
+            })
+            .unwrap();
+        let active_invites_b = Mutex::new(HashMap::from([(space_id_b.clone(), invite_b)]));
+        *server_state.lock().unwrap() = "active".into();
+        let res2 = lifecycle_action_inner(
+            &client,
+            &store_b,
+            &organizer_b,
+            &key_store,
+            &active_invites_b,
+            &transitions,
+            &space_id_b,
+            &origin,
+            host::SpaceControlAction::Save,
+            &[],
+            None,
+            2_100,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.state, SpaceState::Active);
+        let reopened2 = SharedSpaceStore::open(dir_b.path()).unwrap();
+        let doc2 = reopened2.load_space_document(&space_id_b).unwrap().unwrap();
+        let summary2 = build_summary(
+            &doc2,
+            &active_invites_b.lock().unwrap(),
+            host::is_local_organizer(&doc2, &organizer_b),
+            host_control_status_str(&reopened2, &doc2, &organizer_b, &key_store, &origin),
+        );
+        assert_eq!(summary2.state, "active");
+        assert_eq!(summary2.mode, "folder");
+        assert_eq!(summary2.expires_at_ms, None);
+        assert_eq!(summary2.active_invite_url, None);
+        srv.abort();
+    }
 }

@@ -534,6 +534,7 @@ test('manual approval isolates two boards, ignores late responses, and guards no
 test('SpaceLifecycleController blocks overlapping start/approval, isolates space switches, and sanitizes errors', async () => {
   assert.equal(sanitizeLifecycleError({ code: 'LOCAL_PERSIST_FAILED', message: 'secret' }), 'LOCAL_PERSIST_FAILED');
   assert.equal(sanitizeLifecycleError({ code: 'HOST_CREDENTIAL_MISSING', message: 'x' }), 'HOST_CREDENTIAL_MISSING');
+  assert.equal(sanitizeLifecycleError({ code: 'REGISTRATION_UNCERTAIN', message: 'x' }), 'REGISTRATION_UNCERTAIN');
   assert.equal(sanitizeLifecycleError({ code: 'SECRET_STORE_UNAVAILABLE', message: 'x' }), 'SECRET_STORE_UNAVAILABLE');
   assert.equal(sanitizeLifecycleError({ code: 'ROOM_NOT_FOUND', message: 'x' }), 'ROOM_NOT_FOUND');
   assert.equal(sanitizeLifecycleError({ code: 'REDIRECT_BLOCKED', message: 'x' }), 'REDIRECT_BLOCKED');

@@ -1682,4 +1682,241 @@ mod host_credentials_tests {
             srv3.abort();
         }
     }
+
+    #[tokio::test]
+    async fn defect2_repro_save_after_lost_pause_and_lost_reopen_atomically_reconciles_disk() {
+        let now = 1_765_700_000_000i64;
+        let client = host_http_client().unwrap();
+
+        // Case A: pause applied on server, response lost (local still Active) -> save returns paused.
+        let token_a = make_token(0x91);
+        let token_a_srv = token_a.clone();
+        let pause_drops = Arc::new(AtomicBool::new(true));
+        let pause_drops_srv = Arc::clone(&pause_drops);
+        let srv_state_a = Arc::new(Mutex::new("active".to_string()));
+        let srv_state_a_ref = Arc::clone(&srv_state_a);
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_a = format!("http://127.0.0.1:{}", listener_a.local_addr().unwrap().port());
+        let srv_a = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener_a.accept().await else {
+                    break;
+                };
+                let token_a_srv = token_a_srv.clone();
+                let pause_drops_srv = Arc::clone(&pause_drops_srv);
+                let srv_state_a_ref = Arc::clone(&srv_state_a_ref);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    if path == "/api/v1/spaces" {
+                        let start = req.find("\r\n\r\n").unwrap() + 4;
+                        let parsed: serde_json::Value = serde_json::from_str(&req[start..]).unwrap();
+                        let body = serde_json::json!({ "spaceId": parsed["spaceId"], "hostToken": token_a_srv }).to_string();
+                        let resp = format!("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/pause") {
+                        *srv_state_a_ref.lock().unwrap() = "paused".into();
+                        if pause_drops_srv.swap(false, Ordering::SeqCst) {
+                            drop(socket);
+                            return;
+                        }
+                        let body = serde_json::json!({ "state": "paused", "expiresAtMs": null }).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/save") {
+                        let st = srv_state_a_ref.lock().unwrap().clone();
+                        let body = serde_json::json!({ "state": st, "expiresAtMs": null }).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let (dir_a, store_a, org_a, perm_a, guest_a, sid_a, inv_a) = setup_board_with_members(&origin_a, now);
+        let secrets_a = Arc::new(MockSecretStore::default());
+        let ks_a = SecretStoreSpaceKeyStore::new(secrets_a);
+        assert_eq!(
+            register_space(&client, &store_a, &org_a, &ks_a, &inv_a, &origin_a, now + 1).await.unwrap(),
+            HostRegistrationOutcome::Created
+        );
+        let before_a = store_a.load_space_document(&sid_a).unwrap().unwrap();
+        assert_eq!(
+            execute_lifecycle_action(&client, &store_a, &org_a, &ks_a, &sid_a, &origin_a, SpaceControlAction::Pause, &[], None, now + 2)
+                .await
+                .unwrap_err(),
+            HostControlError::NetworkError
+        );
+        assert_eq!(store_a.load_space_document(&sid_a).unwrap().unwrap().space.state, SpaceState::Active);
+
+        let saved_a = execute_lifecycle_action(&client, &store_a, &org_a, &ks_a, &sid_a, &origin_a, SpaceControlAction::Save, &[], None, now + 3)
+            .await
+            .unwrap();
+        assert_eq!(saved_a.state, SpaceState::Paused);
+        let reopened_a = SharedSpaceStore::open(dir_a.path()).unwrap();
+        let doc_a = reopened_a.load_space_document(&sid_a).unwrap().unwrap();
+        assert_eq!(doc_a.space.state, SpaceState::Paused, "persisted doc MUST match server-confirmed paused state after Save");
+        assert_eq!(doc_a.space.mode, SpaceMode::Folder);
+        assert_eq!(doc_a.space.expires_at_ms, None);
+        assert_eq!(doc_a.space.access_generation, before_a.space.access_generation + 1);
+        assert_eq!(doc_a.space.catalog_revision, before_a.space.catalog_revision + 1);
+        assert_eq!(doc_a.members.iter().find(|m| m.device_id == org_a.device_id).unwrap().role, SpaceRole::Organizer);
+        assert_eq!(doc_a.members.iter().find(|m| m.device_id == perm_a.device_id).unwrap().status, MembershipStatus::Approved);
+        assert_eq!(doc_a.members.iter().find(|m| m.device_id == guest_a.device_id).unwrap().status, MembershipStatus::Revoked);
+        assert_eq!(
+            SharedSpaceAccessController::new(&reopened_a)
+                .rotate_invite(&sid_a, &org_a.device_id, Some(&origin_a), now + 4)
+                .unwrap_err(),
+            downdone_core::spaces::SharedSpaceAccessError::SpacePaused
+        );
+        srv_a.abort();
+
+        // Case B: reopen applied on server, response lost (local still Paused) -> save returns active.
+        let token_b = make_token(0x92);
+        let token_b_srv = token_b.clone();
+        let reopen_drops = Arc::new(AtomicBool::new(true));
+        let reopen_drops_srv = Arc::clone(&reopen_drops);
+        let srv_state_b = Arc::new(Mutex::new("paused".to_string()));
+        let srv_state_b_ref = Arc::clone(&srv_state_b);
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_b = format!("http://127.0.0.1:{}", listener_b.local_addr().unwrap().port());
+        let srv_b = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener_b.accept().await else {
+                    break;
+                };
+                let token_b_srv = token_b_srv.clone();
+                let reopen_drops_srv = Arc::clone(&reopen_drops_srv);
+                let srv_state_b_ref = Arc::clone(&srv_state_b_ref);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    if path == "/api/v1/spaces" {
+                        let start = req.find("\r\n\r\n").unwrap() + 4;
+                        let parsed: serde_json::Value = serde_json::from_str(&req[start..]).unwrap();
+                        let body = serde_json::json!({ "spaceId": parsed["spaceId"], "hostToken": token_b_srv }).to_string();
+                        let resp = format!("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/pause") {
+                        *srv_state_b_ref.lock().unwrap() = "paused".into();
+                        let body = serde_json::json!({ "state": "paused", "expiresAtMs": null }).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/reopen") {
+                        *srv_state_b_ref.lock().unwrap() = "active".into();
+                        if reopen_drops_srv.swap(false, Ordering::SeqCst) {
+                            drop(socket);
+                            return;
+                        }
+                        let body = serde_json::json!({ "state": "active", "expiresAtMs": null }).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/save") {
+                        let st = srv_state_b_ref.lock().unwrap().clone();
+                        let body = serde_json::json!({ "state": st, "expiresAtMs": null }).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let (dir_b, store_b, org_b, perm_b, guest_b, sid_b, inv_b) = setup_board_with_members(&origin_b, now);
+        let secrets_b = Arc::new(MockSecretStore::default());
+        let ks_b = SecretStoreSpaceKeyStore::new(secrets_b);
+        assert_eq!(
+            register_space(&client, &store_b, &org_b, &ks_b, &inv_b, &origin_b, now + 1).await.unwrap(),
+            HostRegistrationOutcome::Created
+        );
+        assert_eq!(
+            execute_lifecycle_action(&client, &store_b, &org_b, &ks_b, &sid_b, &origin_b, SpaceControlAction::Pause, &[], None, now + 2)
+                .await
+                .unwrap()
+                .state,
+            SpaceState::Paused
+        );
+        let before_b = store_b.load_space_document(&sid_b).unwrap().unwrap();
+        assert_eq!(
+            execute_lifecycle_action(&client, &store_b, &org_b, &ks_b, &sid_b, &origin_b, SpaceControlAction::Reopen, &[], None, now + 3)
+                .await
+                .unwrap_err(),
+            HostControlError::NetworkError
+        );
+        assert_eq!(store_b.load_space_document(&sid_b).unwrap().unwrap().space.state, SpaceState::Paused);
+
+        let saved_b = execute_lifecycle_action(&client, &store_b, &org_b, &ks_b, &sid_b, &origin_b, SpaceControlAction::Save, &[], None, now + 4)
+            .await
+            .unwrap();
+        assert_eq!(saved_b.state, SpaceState::Active, "returned state MUST match server-confirmed active state");
+        let reopened_b = SharedSpaceStore::open(dir_b.path()).unwrap();
+        let doc_b = reopened_b.load_space_document(&sid_b).unwrap().unwrap();
+        assert_eq!(doc_b.space.state, SpaceState::Active, "persisted doc MUST match server-confirmed active state after Save");
+        assert_eq!(doc_b.space.mode, SpaceMode::Folder);
+        assert_eq!(doc_b.space.expires_at_ms, None);
+        assert_eq!(doc_b.space.access_generation, before_b.space.access_generation + 1);
+        assert_eq!(doc_b.space.catalog_revision, before_b.space.catalog_revision + 1);
+        assert_eq!(doc_b.members.iter().find(|m| m.device_id == org_b.device_id).unwrap().role, SpaceRole::Organizer);
+        assert_eq!(doc_b.members.iter().find(|m| m.device_id == perm_b.device_id).unwrap().status, MembershipStatus::Approved);
+        assert_eq!(doc_b.members.iter().find(|m| m.device_id == guest_b.device_id).unwrap().status, MembershipStatus::Revoked);
+        // Active saved folder can rotate invite and describe() cleanly.
+        let fresh_inv = SharedSpaceAccessController::new(&reopened_b)
+            .rotate_invite(&sid_b, &org_b.device_id, Some(&origin_b), now + 5)
+            .unwrap();
+        assert!(downdone_core::spaces::host::describe(&reopened_b, &org_b, &fresh_inv, now + 6).is_ok());
+
+        // Case C: disk failure during Save after server 200 leaves local board unchanged and retry succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (origin_c, srv_c) = spawn_http_mock(|method, path, _auth, body| {
+                if method == "POST" && path == "/api/v1/spaces" {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    return (
+                        201,
+                        serde_json::json!({ "spaceId": parsed["spaceId"], "hostToken": make_token(0x93) }).to_string(),
+                        vec![],
+                    );
+                }
+                (200, serde_json::json!({ "state": "paused", "expiresAtMs": null }).to_string(), vec![])
+            })
+            .await;
+            let (dir_c, store_c, org_c, _pc, _gc, sid_c, inv_c) = setup_board_with_members(&origin_c, now);
+            let secrets_c = Arc::new(MockSecretStore::default());
+            let ks_c = SecretStoreSpaceKeyStore::new(secrets_c);
+            register_space(&client, &store_c, &org_c, &ks_c, &inv_c, &origin_c, now + 1).await.unwrap();
+
+            let spaces_dir = dir_c.path().join("spaces");
+            let orig_perms = std::fs::metadata(&spaces_dir).unwrap().permissions();
+            let mut ro_perms = orig_perms.clone();
+            ro_perms.set_mode(0o500);
+            std::fs::set_permissions(&spaces_dir, ro_perms).unwrap();
+            let save_err = execute_lifecycle_action(
+                &client, &store_c, &org_c, &ks_c, &sid_c, &origin_c, SpaceControlAction::Save, &[], None, now + 2
+            ).await;
+            std::fs::set_permissions(&spaces_dir, orig_perms).unwrap();
+
+            if save_err.is_err() {
+                assert_eq!(save_err.unwrap_err(), HostControlError::LocalPersistFailed);
+                let unchanged = SharedSpaceStore::open(dir_c.path()).unwrap().load_space_document(&sid_c).unwrap().unwrap();
+                assert_eq!(unchanged.space.mode, SpaceMode::Board);
+                assert_eq!(unchanged.space.state, SpaceState::Active);
+
+                let retried = execute_lifecycle_action(
+                    &client, &store_c, &org_c, &ks_c, &sid_c, &origin_c, SpaceControlAction::Save, &[], None, now + 3
+                ).await.unwrap();
+                assert_eq!(retried.state, SpaceState::Paused);
+                let persisted = SharedSpaceStore::open(dir_c.path()).unwrap().load_space_document(&sid_c).unwrap().unwrap();
+                assert_eq!(persisted.space.mode, SpaceMode::Folder);
+                assert_eq!(persisted.space.state, SpaceState::Paused);
+                assert_eq!(persisted.space.expires_at_ms, None);
+            }
+            srv_c.abort();
+        }
+
+        srv_b.abort();
+    }
 }

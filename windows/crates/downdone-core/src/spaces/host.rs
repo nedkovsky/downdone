@@ -1081,19 +1081,14 @@ pub async fn execute_lifecycle_action(
             }
         }
         SpaceControlAction::Save => {
+            let confirmed = is_remote.then_some(confirmed_state);
             let updated = access
-                .save_space(space_id, &identity.device_id, keep_device_ids, now_ms)
+                .save_space_with_state(space_id, &identity.device_id, keep_device_ids, confirmed, now_ms)
                 .map_err(|e| map_local_persist_error(e, is_remote))?;
-            // Preserve paused state when saving a paused board.
-            let final_state = if is_remote && confirmed_state == SpaceState::Paused {
-                SpaceState::Paused
-            } else {
-                updated.space.state
-            };
             LifecycleExecutionResult {
                 scope,
                 server_confirmed,
-                state: final_state,
+                state: updated.space.state,
                 catalog_revision: Some(updated.space.catalog_revision),
                 converted_from_board: doc.space.mode == super::models::SpaceMode::Board,
             }
