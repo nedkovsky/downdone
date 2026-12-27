@@ -336,6 +336,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
     func applySignedOperation(
         spaceId: String,
         operation op: SpaceOperation,
+        guestDeviceId: String? = nil,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> SharedSpaceOpOutcome {
         lock.lock()
@@ -359,12 +360,12 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
             throw SharedSpaceAccessError.spaceExpired
         }
 
-        // 1. Idempotent dedup by op_id
-        if let existing = doc.opLog.first(where: { $0.opId == op.opId }) {
-            return .duplicate(existingSequence: existing.sequence ?? 0)
+        // A guest channel may submit only its own signed, position-only move.
+        if let guestDeviceId {
+            guard guestDeviceId == op.authorDeviceId, op.action == .moveItem, op.sequence == nil,
+                  op.payloadJson.utf8.count <= 4096 else { throw SharedSpaceAccessError.unauthorizedRole }
         }
-
-        // 2. Verify active membership, generation, and ECDSA P-256 signature
+        // Authenticate even retries before consulting the journal.
         guard op.accessGeneration == doc.space.accessGeneration else {
             throw SharedSpaceAccessError.staleAccessGeneration
         }
@@ -373,9 +374,19 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
               author.accessGeneration == doc.space.accessGeneration else {
             throw SharedSpaceAccessError.notAdmitted
         }
+        guard guestDeviceId == nil || author.role == .member else { throw SharedSpaceAccessError.unauthorizedRole }
         try SharedSpaceCrypto.verifyOperation(op, authorPublicKeyB64: author.publicKeyB64)
+        if let existing = doc.opLog.first(where: { $0.opId == op.opId }) {
+            guard try SharedSpaceCrypto.canonicalOperationBytes(existing) == SharedSpaceCrypto.canonicalOperationBytes(op)
+            else { throw SharedSpaceSyncError.invalidOperationPayload("op_id reused") }
+            return .duplicate(existingSequence: existing.sequence ?? 0)
+        }
 
-        let nextSequence = (doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0) + 1
+        let previousSequence = doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0
+        guard previousSequence < UInt64.max, doc.space.catalogRevision < UInt64.max else {
+            throw SharedSpaceSyncError.invalidOperationPayload("revision exhausted")
+        }
+        let nextSequence = previousSequence + 1
         var committedOp = op
         committedOp.sequence = nextSequence
 
@@ -478,13 +489,27 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
                   let idx = doc.items.firstIndex(where: { $0.itemId == targetId }) else {
                 throw SharedSpaceSyncError.itemNotFound(op.targetItemId ?? "")
             }
-            guard doc.items[idx].authorDeviceId == op.authorDeviceId else {
+            guard guestDeviceId != nil || doc.items[idx].authorDeviceId == op.authorDeviceId else {
                 throw SharedSpaceAccessError.unauthorizedRole
             }
             if doc.items[idx].deleted {
                 return .rejectedDeleted(itemId: targetId)
             }
             let payload = try decodePayload(SharedSpaceMoveItemPayload.self, from: op.payloadJson)
+            if guestDeviceId != nil {
+                let item = doc.items[idx]
+                guard item.spaceId == spaceId, item.zoneId == nil, payload.parentFolderId == nil,
+                      let old = item.boardPosition, let next = payload.boardPosition,
+                      old.width == next.width, old.height == next.height, old.zIndex == next.zIndex,
+                      let fields = try? JSONSerialization.jsonObject(with: Data(op.payloadJson.utf8)) as? [String: Any],
+                      fields.keys.allSatisfy({ $0 == "board_position" || $0 == "parent_folder_id" }),
+                      let frame = fields["board_position"] as? [String: Any],
+                      Set(frame.keys) == ["x", "y", "width", "height", "z_index"] else {
+                    throw SharedSpaceAccessError.unauthorizedRole
+                }
+            }
+            guard doc.items[idx].revision < UInt64.max, payload.boardPosition?.isValidCanvasFrame != false
+            else { throw SharedSpaceSyncError.invalidOperationPayload("invalid card move") }
             if op.baseItemRevision != doc.items[idx].revision {
                 return .positionConflict(
                     itemId: targetId,

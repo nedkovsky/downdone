@@ -567,6 +567,23 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         }
     }
 
+    /// The device ID comes from the authenticated transport, never from the operation payload.
+    func applyGuestMove(spaceId: String, deviceId: String, operation: SpaceOperation, nowMs: Int64) throws -> String {
+        let engine = SharedSpaceSyncEngine(store: store, access: self, limits: limits)
+        do {
+            switch try engine.applySignedOperation(spaceId: spaceId, operation: operation,
+                                                   guestDeviceId: deviceId, nowMs: nowMs) {
+            case .applied: return "applied"
+            case .duplicate: return "duplicate"
+            case .positionConflict: return "conflict"
+            default: return "denied"
+            }
+        } catch is SharedSpaceAccessError, is SharedSpaceCryptoError, is SharedSpaceSyncError,
+                is SharedSpaceValidationError {
+            return "denied"
+        }
+    }
+
     func authorizedSnapshot(
         spaceId: String,
         requesterDeviceId: String,

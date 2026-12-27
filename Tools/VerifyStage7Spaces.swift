@@ -261,6 +261,74 @@ struct VerifyStage7Spaces {
         try rejects(partial, page(["a"], revision: "9"), "unbounded revision restarts")
     }
 
+    private static func verifyGuestMoves(directory: URL, initial: SharedSpaceDocument,
+                                         member: SharedSpaceDeviceIdentity, viewer: SharedSpaceDeviceIdentity,
+                                         now: Int64, check: (Bool, String) -> Void) throws {
+        let store = try SharedSpaceStore(directoryURL: directory)
+        let access = SharedSpaceAccessController(store: store)
+        var doc = initial
+        let id = doc.space.spaceId
+        let original = SpaceItem(itemId: "shared-note", spaceId: id, kind: .note,
+                                 authorDeviceId: doc.space.organizerDeviceId, parentFolderId: nil, title: "Shot",
+                                 noteText: "Keep", boardPosition: .grid(at: 0), revision: 1,
+                                 createdAtMs: now, updatedAtMs: now, deleted: false)
+        doc.items = [original]
+        try store.saveSpaceDocument(doc)
+        let before = original.boardPosition!
+        func move(_ author: SharedSpaceDeviceIdentity, id opId: String, parent: String? = nil,
+                  x: Double = -77, width: Double? = nil, z: Int? = nil, generation: UInt64? = nil,
+                  raw: String? = nil) throws -> SpaceOperation {
+            let position = SpaceBoardPosition(x: x, y: 185, width: width ?? before.width, height: before.height,
+                                              zIndex: z ?? before.zIndex)
+            let payload = SharedSpaceMoveItemPayload(parentFolderId: parent, boardPosition: position)
+            let encoded = try JSONEncoder().encode(payload)
+            return try author.signOperation(SpaceOperation(opId: opId, spaceId: id, authorDeviceId: author.deviceId,
+                baseItemRevision: 1, action: .moveItem, targetItemId: original.itemId,
+                accessGeneration: generation ?? initial.space.accessGeneration, createdAtMs: now + 1,
+                payloadJson: raw ?? String(decoding: encoded, as: UTF8.self), signatureB64: ""))
+        }
+        func apply(_ op: SpaceOperation, channel: String? = nil) throws -> String {
+            try access.applyGuestMove(spaceId: id, deviceId: channel ?? op.authorDeviceId, operation: op, nowMs: now + 2)
+        }
+
+        let signed = try move(member, id: "drag")
+        check(try apply(move(viewer, id: "viewer")) == "denied", "signed viewer cannot move a card")
+        check(try apply(signed, channel: viewer.deviceId) == "denied", "move author must match channel")
+        check(try apply(move(member, id: "parent", parent: "other")) == "denied", "move cannot reparent")
+        check(try apply(move(member, id: "resize", width: before.width + 1)) == "denied", "move cannot resize")
+        check(try apply(move(member, id: "stack", z: before.zIndex + 1)) == "denied", "move cannot reorder")
+        check(try apply(move(member, id: "generation", generation: initial.space.accessGeneration + 1)) == "denied",
+              "move requires current access generation")
+        let invalid = #"{"board_position":{"x":1e999,"y":0,"width":240,"height":160,"z_index":1}}"#
+        check(try apply(move(member, id: "invalid", raw: invalid)) == "denied", "move rejects nonfinite position")
+        check(try store.loadSpaceDocument(spaceId: id) == doc, "rejected moves leave journal and catalog unchanged")
+        var zoned = doc
+        zoned.canvas = SpaceCanvasLayout(schemaVersion: 1, zones: [
+            SpaceCanvasZone(zoneId: "zone", title: "Cuts", authorDeviceId: doc.space.organizerDeviceId,
+                            revision: 1, boardPosition: .grid(at: 0))
+        ])
+        zoned.items[0].zoneId = "zone"
+        try store.saveSpaceDocument(zoned)
+        check(try apply(signed) == "denied", "guest move rejects zone-relative positions")
+        try store.saveSpaceDocument(doc)
+        check(try apply(signed) == "applied", "member moves organizer card")
+        check(try apply(signed) == "duplicate", "authenticated move retry is idempotent")
+        var forged = signed
+        forged.signatureB64 = "invalid"
+        check(try apply(forged) == "denied", "duplicate still requires valid signature")
+        check(try apply(move(member, id: "drag", x: 33)) == "denied", "move ID cannot identify another operation")
+        check(try apply(move(member, id: "stale")) == "conflict", "stale move reports revision conflict")
+        let after = try store.loadSpaceDocument(spaceId: id)!
+        var expected = original
+        expected.boardPosition = SpaceBoardPosition(x: -77, y: 185, width: before.width, height: before.height,
+                                                    zIndex: before.zIndex)
+        expected.revision = 2
+        expected.updatedAtMs = now + 1
+        check(after.items == [expected] && after.opLog.count == doc.opLog.count + 1 &&
+              after.space.catalogRevision == doc.space.catalogRevision + 1,
+              "guest move preserves content, author, size, z-index and exactly one revision")
+    }
+
     static func main() throws {
         var failures = 0
 
@@ -725,6 +793,10 @@ struct VerifyStage7Spaces {
         check(inv2.inviteId != inv1.inviteId, "rotated invite has fresh ID")
         let stillOk = try access.authorizedSnapshot(spaceId: spaceId, requesterDeviceId: m1Id.deviceId, nowMs: baseNow + 520)
         check(stillOk.members.count == 3, "approved peers remain admitted after invite rotation")
+
+        try verifyGuestMoves(directory: accessDir.appendingPathComponent("guest-moves"),
+                             initial: accessStore.loadSpaceDocument(spaceId: spaceId)!,
+                             member: m1Id, viewer: m2Id, now: baseNow + 525, check: check)
 
         // Expiration boundary cases & restart check
         for ec in inviteCases.expiryCases {
