@@ -162,7 +162,6 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   const approvalControllerRef = useRef<SpaceManualApprovalController | null>(null);
   const disposedRef = useRef(false);
   const selectedSpaceIdRef = useRef<string | null>(null);
-  const loadedDetailSpaceIdRef = useRef<string | null>(null);
   const filterRef = useRef({ parentFolderId, searchQuery, sortOrder });
   const detailRequestSeqRef = useRef(0);
   const listRequestSeqRef = useRef(0);
@@ -171,7 +170,6 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   onErrorRef.current = onError;
   filterRef.current = { parentFolderId, searchQuery, sortOrder };
   selectedSpaceIdRef.current = selectedSpaceId;
-  loadedDetailSpaceIdRef.current = loadedDetail?.summary.spaceId ?? null;
 
   const isHosting = isSpaceActionBlockedWhileHosting(hostState.phase);
   const isHostForSelectedSpace = Boolean(selectedSpaceId && hostState.spaceId === selectedSpaceId);
@@ -220,16 +218,15 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
       onSaved: (summary) => {
         if (disposedRef.current || selectedSpaceIdRef.current !== summary.spaceId) return;
         setSpaces((prev) => prev.map((s) => (s.spaceId === summary.spaceId ? summary : s)));
-        if (loadedDetailSpaceIdRef.current === summary.spaceId) {
-          detailRequestSeqRef.current += 1;
-          setDetail((prev) =>
-            prev && prev.summary.spaceId === summary.spaceId ? { ...prev, summary } : prev,
-          );
-        } else {
-          void loadDetailRef.current(summary.spaceId).catch((err) => {
-            if (!disposedRef.current) onErrorRef.current(err);
-          });
-        }
+        // Keep the confirmed policy visible while refreshing the current folder/filter.
+        setDetail((prev) =>
+          prev && prev.summary.spaceId === summary.spaceId
+            ? { ...prev, summary: { ...prev.summary, manualApproval: summary.manualApproval } }
+            : prev,
+        );
+        void loadDetailRef.current(summary.spaceId).catch((err) => {
+          if (!disposedRef.current) onErrorRef.current(err);
+        });
       },
     });
     approvalControllerRef.current = approvalController;
