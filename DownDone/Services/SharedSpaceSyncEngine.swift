@@ -466,6 +466,25 @@ enum SharedSpaceSyncError: Error, Equatable, Sendable {
     case unreadableSource(String)
 }
 
+enum SharedSpaceReplicaError: Error, Equatable, Sendable {
+    case emptySnapshot
+    case unsupportedProtocolVersion(Int)
+    case incompletePages
+    case duplicatePageIndex(Int)
+    case pageOutOfRange(Int)
+    case inconsistentMetadata(String)
+    case duplicateMemberId(String)
+    case duplicateZoneId(String)
+    case duplicateItemId(String)
+    case crossSpaceItem(String)
+    case itemLimitExceeded
+    case zoneLimitExceeded
+    case pageLimitExceeded
+    case rollback(String)
+    case sequenceMismatch(expected: UInt64, actual: UInt64)
+    case invalidCanvas(String)
+}
+
 /// Authoritative catalog publisher, idempotent operation log engine, snapshot pager,
 /// and conflict/tombstone resolver.
 final class SharedSpaceSyncEngine: @unchecked Sendable {
@@ -1447,7 +1466,8 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         return .applied(sequence: nextSequence, catalogRevision: doc.space.catalogRevision)
     }
 
-    /// Computes paginated snapshots bounded by both `snapshotPageSize` AND `maxSnapshotPageBytes`.
+    /// Computes paginated snapshots from a single locked document state, bounded by both
+    /// `snapshotPageSize` (zones + items) AND final encoded `maxSnapshotPageBytes`.
     func buildAllSnapshotPages(
         spaceId: String,
         requesterDeviceId: String,
@@ -1455,64 +1475,133 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
     ) throws -> [SpaceSnapshotPage] {
         // Gate authorization through accessController first.
         let doc = try access.authorizedDocument(spaceId: spaceId, requesterDeviceId: requesterDeviceId, nowMs: nowMs)
+        try doc.validateCanvas()
 
-        if doc.items.isEmpty {
-            return [
-                SpaceSnapshotPage(
-                    protocolVersion: limits.protocolVersion,
-                    space: doc.space,
-                    members: doc.members,
-                    pageIndex: 0,
-                    totalPages: 1,
-                    items: []
-                ),
-            ]
+        let snapshotSequence = doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0
+        let pageSize = max(1, limits.snapshotPageSize)
+        let canvasSchemaVersion = doc.canvas?.schemaVersion
+        let allZones = doc.canvas?.zones ?? []
+        let allItems = doc.items
+
+        enum SnapshotEntry {
+            case zone(SpaceCanvasZone)
+            case item(SpaceItem)
         }
 
-        // Partition items so each page has <= snapshotPageSize AND encoded JSON <= maxSnapshotPageBytes.
+        if allZones.isEmpty && allItems.isEmpty {
+            let page = SpaceSnapshotPage(
+                protocolVersion: limits.protocolVersion,
+                space: doc.space,
+                members: doc.members,
+                pageIndex: 0,
+                totalPages: 1,
+                snapshotSequence: snapshotSequence,
+                canvas: doc.canvas.map { SpaceCanvasLayout(schemaVersion: $0.schemaVersion, zones: []) },
+                items: []
+            )
+            let bytes = try encoder.encode(page).count
+            guard bytes <= limits.maxSnapshotPageBytes else {
+                throw SharedSpaceSyncError.pageTooLarge
+            }
+            return [page]
+        }
+
+        func buildPage(entries: [SnapshotEntry], pageIndex: Int, totalPages: Int) -> SpaceSnapshotPage {
+            var zones: [SpaceCanvasZone] = []
+            var items: [SpaceItem] = []
+            for entry in entries {
+                switch entry {
+                case .zone(let z): zones.append(z)
+                case .item(let i): items.append(i)
+                }
+            }
+            let pageCanvas: SpaceCanvasLayout?
+            if let version = canvasSchemaVersion {
+                if !zones.isEmpty || (pageIndex == 0 && allZones.isEmpty) {
+                    pageCanvas = SpaceCanvasLayout(schemaVersion: version, zones: zones)
+                } else {
+                    pageCanvas = nil
+                }
+            } else {
+                pageCanvas = nil
+            }
+            return SpaceSnapshotPage(
+                protocolVersion: limits.protocolVersion,
+                space: doc.space,
+                members: doc.members,
+                pageIndex: pageIndex,
+                totalPages: totalPages,
+                snapshotSequence: snapshotSequence,
+                canvas: pageCanvas,
+                items: items
+            )
+        }
+
         let envelopeSample = SpaceSnapshotPage(
             protocolVersion: limits.protocolVersion,
             space: doc.space,
             members: doc.members,
             pageIndex: 0,
             totalPages: 1,
+            snapshotSequence: snapshotSequence,
+            canvas: doc.canvas.map { SpaceCanvasLayout(schemaVersion: $0.schemaVersion, zones: []) },
             items: []
         )
-        let baseOverhead = (try? encoder.encode(envelopeSample).count) ?? 4096
+        let baseOverhead = try encoder.encode(envelopeSample).count
 
-        var buckets: [[SpaceItem]] = []
-        var current: [SpaceItem] = []
+        var entries: [SnapshotEntry] = []
+        entries.reserveCapacity(allZones.count + allItems.count)
+        for z in allZones { entries.append(.zone(z)) }
+        for i in allItems { entries.append(.item(i)) }
+
+        var buckets: [[SnapshotEntry]] = []
+        var current: [SnapshotEntry] = []
         var currentBytes = baseOverhead
 
-        for item in doc.items {
-            let itemBytes = (try? encoder.encode(item).count) ?? 512
-            let wouldExceedCount = current.count >= limits.snapshotPageSize
-            let wouldExceedBytes = !current.isEmpty && (currentBytes + itemBytes + 4 > limits.maxSnapshotPageBytes)
+        for entry in entries {
+            let entryBytes: Int
+            switch entry {
+            case .zone(let z): entryBytes = try encoder.encode(z).count
+            case .item(let i): entryBytes = try encoder.encode(i).count
+            }
+            let wouldExceedCount = current.count >= pageSize
+            let wouldExceedBytes = !current.isEmpty && (currentBytes + entryBytes + 4 > limits.maxSnapshotPageBytes)
             if wouldExceedCount || wouldExceedBytes {
                 buckets.append(current)
                 current = []
                 currentBytes = baseOverhead
             }
-            if baseOverhead + itemBytes > limits.maxSnapshotPageBytes {
-                throw SharedSpaceSyncError.pageTooLarge
-            }
-            current.append(item)
-            currentBytes += itemBytes + 2
+            current.append(entry)
+            currentBytes += entryBytes + 2
         }
         if !current.isEmpty {
             buckets.append(current)
         }
 
-        let total = buckets.count
-        return buckets.enumerated().map { idx, pageItems in
-            SpaceSnapshotPage(
-                protocolVersion: limits.protocolVersion,
-                space: doc.space,
-                members: doc.members,
-                pageIndex: idx,
-                totalPages: total,
-                items: pageItems
-            )
+        // Verify actual final encoded JSON byte length of every page; split if metadata/digits pushed it over.
+        while true {
+            let total = buckets.count
+            var pages: [SpaceSnapshotPage] = []
+            pages.reserveCapacity(total)
+            var splitIndex: Int?
+            for idx in 0..<total {
+                let page = buildPage(entries: buckets[idx], pageIndex: idx, totalPages: total)
+                let encodedLen = try encoder.encode(page).count
+                if encodedLen > limits.maxSnapshotPageBytes {
+                    if buckets[idx].count <= 1 {
+                        throw SharedSpaceSyncError.pageTooLarge
+                    }
+                    splitIndex = idx
+                    break
+                }
+                pages.append(page)
+            }
+            if let splitIdx = splitIndex {
+                let overflow = buckets[splitIdx].removeLast()
+                buckets.insert([overflow], at: splitIdx + 1)
+                continue
+            }
+            return pages
         }
     }
 
@@ -1648,36 +1737,200 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
 /// Client-side read/replica cache applying snapshots atomically and merging idempotent deltas
 /// while respecting deleted tombstones and organizer-offline timestamps.
 final class SharedSpaceClientReplica: @unchecked Sendable {
+    private let limits: SharedSpaceLimits
+    private let encoder = JSONEncoder()
     private(set) var space: SharedSpace?
     private(set) var members: [SpaceDeviceMember] = []
+    private(set) var canvas: SpaceCanvasLayout?
     private(set) var itemsById: [String: SpaceItem] = [:]
     private(set) var deletedItemIds: Set<String> = []
     private(set) var appliedOpIds: Set<String> = []
     private(set) var lastSequence: UInt64 = 0
     private(set) var requiresSnapshot: Bool = false
+    private var hasAuthoritativeSequence: Bool = false
+
+    init(limits: SharedSpaceLimits = .current) {
+        self.limits = limits
+    }
 
     var isSynchronized: Bool {
         space != nil && !requiresSnapshot
     }
 
-    func replaceWithSnapshotPages(_ pages: [SpaceSnapshotPage], atSequence sequence: UInt64) {
-        guard let first = pages.first else { return }
-        var newItems: [String: SpaceItem] = [:]
-        var newDeleted: Set<String> = []
+    func canvasZone(_ zoneId: String) -> SpaceCanvasZone? {
+        canvas?.zones.first { $0.zoneId == zoneId }
+    }
+
+    func worldPosition(for item: SpaceItem) -> SpaceBoardPosition? {
+        guard let space else { return nil }
+        let doc = SharedSpaceDocument(
+            space: space,
+            members: members,
+            items: Array(itemsById.values),
+            opLog: [],
+            invites: [],
+            canvas: canvas
+        )
+        return doc.worldPosition(for: item)
+    }
+
+    func applySnapshotPages(_ pages: [SpaceSnapshotPage]) throws {
+        guard let first = pages.first else {
+            throw SharedSpaceReplicaError.emptySnapshot
+        }
+        let expectedTotal = first.totalPages
+        guard expectedTotal >= 1 else {
+            throw SharedSpaceReplicaError.incompletePages
+        }
+        guard pages.count == expectedTotal else {
+            throw SharedSpaceReplicaError.incompletePages
+        }
+
+        let maxCount = max(1, limits.snapshotPageSize)
+        var byIndex: [Int: SpaceSnapshotPage] = [:]
         for page in pages {
+            guard page.protocolVersion == limits.protocolVersion else {
+                throw SharedSpaceReplicaError.unsupportedProtocolVersion(page.protocolVersion)
+            }
+            guard page.totalPages == expectedTotal else {
+                throw SharedSpaceReplicaError.inconsistentMetadata("total_pages mismatch")
+            }
+            guard page.pageIndex >= 0 && page.pageIndex < expectedTotal else {
+                throw SharedSpaceReplicaError.pageOutOfRange(page.pageIndex)
+            }
+            guard byIndex[page.pageIndex] == nil else {
+                throw SharedSpaceReplicaError.duplicatePageIndex(page.pageIndex)
+            }
+            guard page.space == first.space else {
+                throw SharedSpaceReplicaError.inconsistentMetadata("space mismatch across pages")
+            }
+            guard page.members == first.members else {
+                throw SharedSpaceReplicaError.inconsistentMetadata("members mismatch across pages")
+            }
+            guard page.snapshotSequence == first.snapshotSequence else {
+                throw SharedSpaceReplicaError.inconsistentMetadata("snapshot_sequence mismatch across pages")
+            }
+            let entryCount = (page.canvas?.zones.count ?? 0) + page.items.count
+            guard entryCount <= maxCount else {
+                throw SharedSpaceReplicaError.pageLimitExceeded
+            }
+            let encodedSize = (try? encoder.encode(page).count) ?? (limits.maxSnapshotPageBytes + 1)
+            guard encodedSize <= limits.maxSnapshotPageBytes else {
+                throw SharedSpaceReplicaError.pageLimitExceeded
+            }
+            byIndex[page.pageIndex] = page
+        }
+
+        var memberIds = Set<String>()
+        for member in first.members {
+            guard memberIds.insert(member.deviceId).inserted else {
+                throw SharedSpaceReplicaError.duplicateMemberId(member.deviceId)
+            }
+        }
+
+        let candidateSeq = first.snapshotSequence
+        if let currentSpace = self.space {
+            guard first.space.spaceId == currentSpace.spaceId else {
+                throw SharedSpaceReplicaError.rollback("space_id changed")
+            }
+            guard first.space.accessGeneration >= currentSpace.accessGeneration else {
+                throw SharedSpaceReplicaError.rollback("access_generation rollback")
+            }
+            guard first.space.catalogRevision >= currentSpace.catalogRevision else {
+                throw SharedSpaceReplicaError.rollback("catalog_revision rollback")
+            }
+            if let seq = candidateSeq {
+                guard seq >= self.lastSequence else {
+                    throw SharedSpaceReplicaError.rollback("snapshot_sequence rollback")
+                }
+            } else if self.lastSequence > 0 {
+                throw SharedSpaceReplicaError.rollback("missing snapshot_sequence would roll back sequence")
+            }
+        }
+
+        var sawCanvas = false
+        var canvasSchemaVersion = 1
+        var allZones: [SpaceCanvasZone] = []
+        var seenZoneIds = Set<String>()
+        var allItems: [SpaceItem] = []
+        var newItems: [String: SpaceItem] = [:]
+        var newDeleted = Set<String>()
+
+        for idx in 0..<expectedTotal {
+            guard let page = byIndex[idx] else {
+                throw SharedSpaceReplicaError.incompletePages
+            }
+            if let pageCanvas = page.canvas {
+                if !sawCanvas {
+                    sawCanvas = true
+                    canvasSchemaVersion = pageCanvas.schemaVersion
+                } else if pageCanvas.schemaVersion != canvasSchemaVersion {
+                    throw SharedSpaceReplicaError.invalidCanvas("canvas schema_version mismatch across pages")
+                }
+                guard pageCanvas.schemaVersion == 1 else {
+                    throw SharedSpaceReplicaError.invalidCanvas("unsupported canvas schema_version \(pageCanvas.schemaVersion)")
+                }
+                for zone in pageCanvas.zones {
+                    guard seenZoneIds.insert(zone.zoneId).inserted else {
+                        throw SharedSpaceReplicaError.duplicateZoneId(zone.zoneId)
+                    }
+                    allZones.append(zone)
+                    guard allZones.count <= limits.maxItemsPerSpace else {
+                        throw SharedSpaceReplicaError.zoneLimitExceeded
+                    }
+                }
+            }
             for item in page.items {
+                guard item.spaceId == first.space.spaceId else {
+                    throw SharedSpaceReplicaError.crossSpaceItem(item.itemId)
+                }
+                guard newItems[item.itemId] == nil else {
+                    throw SharedSpaceReplicaError.duplicateItemId(item.itemId)
+                }
+                allItems.append(item)
+                guard allItems.count <= limits.maxItemsPerSpace else {
+                    throw SharedSpaceReplicaError.itemLimitExceeded
+                }
                 newItems[item.itemId] = item
                 if item.deleted {
                     newDeleted.insert(item.itemId)
                 }
             }
         }
+
+        let assembledCanvas: SpaceCanvasLayout? = sawCanvas
+            ? SpaceCanvasLayout(schemaVersion: canvasSchemaVersion, zones: allZones)
+            : nil
+        let candidateDoc = SharedSpaceDocument(
+            space: first.space,
+            members: first.members,
+            items: allItems,
+            opLog: [],
+            invites: [],
+            canvas: assembledCanvas
+        )
+        do {
+            try candidateDoc.validateCanvas()
+        } catch {
+            throw SharedSpaceReplicaError.invalidCanvas("\(error)")
+        }
+
         self.space = first.space
         self.members = first.members
+        self.canvas = assembledCanvas
         self.itemsById = newItems
         self.deletedItemIds = newDeleted
-        self.lastSequence = sequence
+        self.appliedOpIds.removeAll()
+        self.lastSequence = candidateSeq ?? 0
+        self.hasAuthoritativeSequence = candidateSeq != nil
         self.requiresSnapshot = false
+    }
+
+    func replaceWithSnapshotPages(_ pages: [SpaceSnapshotPage], atSequence sequence: UInt64) {
+        guard let first = pages.first else { return }
+        let authoritative = first.snapshotSequence ?? 0
+        guard sequence == authoritative else { return }
+        try? applySnapshotPages(pages)
     }
 
     func applyDeltaOperation(_ op: SpaceOperation) {

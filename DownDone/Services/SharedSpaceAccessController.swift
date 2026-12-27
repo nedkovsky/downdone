@@ -605,12 +605,15 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         let end = min(doc.items.count, start + pageSize)
         let slice = start < end ? Array(doc.items[start..<end]) : []
 
+        let snapshotSequence = doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0
         return SpaceSnapshotPage(
             protocolVersion: limits.protocolVersion,
             space: doc.space,
             members: doc.members,
             pageIndex: safePage,
             totalPages: totalPages,
+            snapshotSequence: snapshotSequence,
+            canvas: safePage == 0 ? doc.canvas : nil,
             items: slice
         )
     }

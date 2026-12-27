@@ -2,7 +2,7 @@ use super::access::{
     check_zone_permission, verify_member_for_write, SharedSpaceAccessController,
     SharedSpaceAccessError, ZonePermission,
 };
-use super::canvas::{CanvasPoint, SpaceCanvasError};
+use super::canvas::{CanvasPoint, SpaceCanvasError, SpaceCanvasLayout, SpaceCanvasZone};
 use super::crypto::{canonical_operation_bytes, verify_operation, SpaceCryptoError, SpaceDeviceIdentity};
 use super::limits::{SharedSpaceLimits, SPACE_LIMITS};
 use super::models::{
@@ -11,7 +11,7 @@ use super::models::{
     SpaceFileMetadata, SpaceItem, SpaceItemKind, SpaceLocalFileBinding, SpaceOperation,
     SpaceOperationAction, SpaceRole, SpaceSnapshotPage,
 };
-use super::store::SharedSpaceStore;
+use super::store::{SharedSpaceDocument, SharedSpaceStore};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -254,6 +254,42 @@ pub enum SharedSpaceDeltaResponse {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SharedSpaceReplicaError {
+    #[error("empty snapshot")]
+    EmptySnapshot,
+    #[error("unsupported protocol version: {0}")]
+    UnsupportedProtocolVersion(u32),
+    #[error("incomplete snapshot pages")]
+    IncompletePages,
+    #[error("duplicate page index: {0}")]
+    DuplicatePageIndex(usize),
+    #[error("page index out of range: {0}")]
+    PageOutOfRange(usize),
+    #[error("inconsistent snapshot metadata: {0}")]
+    InconsistentMetadata(&'static str),
+    #[error("duplicate member id: {0}")]
+    DuplicateMemberId(String),
+    #[error("duplicate zone id: {0}")]
+    DuplicateZoneId(String),
+    #[error("duplicate item id: {0}")]
+    DuplicateItemId(String),
+    #[error("cross-space item: {0}")]
+    CrossSpaceItem(String),
+    #[error("item limit exceeded")]
+    ItemLimitExceeded,
+    #[error("zone limit exceeded")]
+    ZoneLimitExceeded,
+    #[error("snapshot page exceeds limit")]
+    PageLimitExceeded,
+    #[error("snapshot rollback rejected: {0}")]
+    Rollback(&'static str),
+    #[error("sequence mismatch: expected {expected}, got {actual}")]
+    SequenceMismatch { expected: u64, actual: u64 },
+    #[error("invalid canvas: {0}")]
+    InvalidCanvas(String),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SharedSpaceSyncError {
     #[error("item limit exceeded")]
@@ -285,10 +321,18 @@ pub struct SharedSpaceSyncEngine<'a> {
 
 impl<'a> SharedSpaceSyncEngine<'a> {
     pub fn new(store: &'a SharedSpaceStore, access: &'a SharedSpaceAccessController<'a>) -> Self {
+        Self::with_limits(store, access, SPACE_LIMITS)
+    }
+
+    pub fn with_limits(
+        store: &'a SharedSpaceStore,
+        access: &'a SharedSpaceAccessController<'a>,
+        limits: SharedSpaceLimits,
+    ) -> Self {
         Self {
             store,
             access,
-            limits: SPACE_LIMITS,
+            limits,
             lock: &store.catalog_lock,
         }
     }
@@ -1550,18 +1594,85 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         requester_device_id: &str,
         now_ms: i64,
     ) -> Result<Vec<SpaceSnapshotPage>, SharedSpaceSyncError> {
-        let doc = self.access.authorized_document(space_id, requester_device_id, now_ms)?;
+        let doc = self
+            .access
+            .authorized_document(space_id, requester_device_id, now_ms)?;
+        doc.validate_canvas()
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
 
-        if doc.items.is_empty() {
-            return Ok(vec![SpaceSnapshotPage {
+        let snapshot_sequence = doc
+            .op_log
+            .last()
+            .and_then(|o| o.sequence)
+            .or(doc.compacted_through_sequence)
+            .unwrap_or(0);
+        let page_size = self.limits.snapshot_page_size.max(1);
+        let canvas_schema_version = doc.canvas.as_ref().map(|c| c.schema_version);
+        let all_zones = doc
+            .canvas
+            .as_ref()
+            .map(|c| c.zones.as_slice())
+            .unwrap_or(&[]);
+        let all_items = doc.items.as_slice();
+
+        enum SnapshotEntry<'e> {
+            Zone(&'e SpaceCanvasZone),
+            Item(&'e SpaceItem),
+        }
+
+        if all_zones.is_empty() && all_items.is_empty() {
+            let page = SpaceSnapshotPage {
                 protocol_version: self.limits.protocol_version,
                 space: doc.space,
                 members: doc.members,
                 page_index: 0,
                 total_pages: 1,
+                snapshot_sequence: Some(snapshot_sequence),
+                canvas: canvas_schema_version.map(|schema_version| SpaceCanvasLayout {
+                    schema_version,
+                    zones: Vec::new(),
+                }),
                 items: Vec::new(),
-            }]);
+            };
+            let encoded_len = serde_json::to_vec(&page)
+                .map(|v| v.len())
+                .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
+            if encoded_len > self.limits.max_snapshot_page_bytes {
+                return Err(SharedSpaceSyncError::PageTooLarge);
+            }
+            return Ok(vec![page]);
         }
+
+        let build_page = |entries: &[SnapshotEntry<'_>], page_index: usize, total_pages: usize| {
+            let mut zones = Vec::new();
+            let mut items = Vec::new();
+            for entry in entries {
+                match entry {
+                    SnapshotEntry::Zone(z) => zones.push((*z).clone()),
+                    SnapshotEntry::Item(i) => items.push((*i).clone()),
+                }
+            }
+            let canvas = canvas_schema_version.and_then(|schema_version| {
+                if !zones.is_empty() || (page_index == 0 && all_zones.is_empty()) {
+                    Some(SpaceCanvasLayout {
+                        schema_version,
+                        zones,
+                    })
+                } else {
+                    None
+                }
+            });
+            SpaceSnapshotPage {
+                protocol_version: self.limits.protocol_version,
+                space: doc.space.clone(),
+                members: doc.members.clone(),
+                page_index,
+                total_pages,
+                snapshot_sequence: Some(snapshot_sequence),
+                canvas,
+                items,
+            }
+        };
 
         let envelope = SpaceSnapshotPage {
             protocol_version: self.limits.protocol_version,
@@ -1569,47 +1680,76 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             members: doc.members.clone(),
             page_index: 0,
             total_pages: 1,
+            snapshot_sequence: Some(snapshot_sequence),
+            canvas: canvas_schema_version.map(|schema_version| SpaceCanvasLayout {
+                schema_version,
+                zones: Vec::new(),
+            }),
             items: Vec::new(),
         };
-        let base_overhead = serde_json::to_vec(&envelope).map(|v| v.len()).unwrap_or(4096);
+        let base_overhead = serde_json::to_vec(&envelope)
+            .map(|v| v.len())
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
 
-        let mut buckets: Vec<Vec<SpaceItem>> = Vec::new();
-        let mut current: Vec<SpaceItem> = Vec::new();
+        let mut entries = Vec::with_capacity(all_zones.len() + all_items.len());
+        for z in all_zones {
+            entries.push(SnapshotEntry::Zone(z));
+        }
+        for i in all_items {
+            entries.push(SnapshotEntry::Item(i));
+        }
+
+        let mut buckets: Vec<Vec<SnapshotEntry<'_>>> = Vec::new();
+        let mut current: Vec<SnapshotEntry<'_>> = Vec::new();
         let mut current_bytes = base_overhead;
 
-        for item in doc.items {
-            let item_bytes = serde_json::to_vec(&item).map(|v| v.len()).unwrap_or(512);
-            if base_overhead + item_bytes > self.limits.max_snapshot_page_bytes {
-                return Err(SharedSpaceSyncError::PageTooLarge);
+        for entry in entries {
+            let entry_bytes = match &entry {
+                SnapshotEntry::Zone(z) => serde_json::to_vec(z),
+                SnapshotEntry::Item(i) => serde_json::to_vec(i),
             }
-            let exceeds_count = current.len() >= self.limits.snapshot_page_size;
+            .map(|v| v.len())
+            .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
+            let exceeds_count = current.len() >= page_size;
             let exceeds_bytes =
-                !current.is_empty() && (current_bytes + item_bytes + 4 > self.limits.max_snapshot_page_bytes);
+                !current.is_empty() && (current_bytes + entry_bytes + 4 > self.limits.max_snapshot_page_bytes);
             if exceeds_count || exceeds_bytes {
                 buckets.push(current);
                 current = Vec::new();
                 current_bytes = base_overhead;
             }
-            current.push(item);
-            current_bytes += item_bytes + 2;
+            current.push(entry);
+            current_bytes += entry_bytes + 2;
         }
         if !current.is_empty() {
             buckets.push(current);
         }
 
-        let total = buckets.len();
-        Ok(buckets
-            .into_iter()
-            .enumerate()
-            .map(|(idx, items)| SpaceSnapshotPage {
-                protocol_version: self.limits.protocol_version,
-                space: doc.space.clone(),
-                members: doc.members.clone(),
-                page_index: idx,
-                total_pages: total,
-                items,
-            })
-            .collect())
+        loop {
+            let total = buckets.len();
+            let mut pages = Vec::with_capacity(total);
+            let mut split_idx = None;
+            for (idx, bucket) in buckets.iter().enumerate() {
+                let page = build_page(bucket, idx, total);
+                let encoded_len = serde_json::to_vec(&page)
+                    .map(|v| v.len())
+                    .map_err(|e| SharedSpaceSyncError::Store(e.to_string()))?;
+                if encoded_len > self.limits.max_snapshot_page_bytes {
+                    if bucket.len() <= 1 {
+                        return Err(SharedSpaceSyncError::PageTooLarge);
+                    }
+                    split_idx = Some(idx);
+                    break;
+                }
+                pages.push(page);
+            }
+            if let Some(idx) = split_idx {
+                let overflow = buckets[idx].pop().expect("bucket has > 1 entry");
+                buckets.insert(idx + 1, vec![overflow]);
+                continue;
+            }
+            return Ok(pages);
+        }
     }
 
     pub fn fetch_delta(
@@ -1758,14 +1898,23 @@ fn mime_for_ext(ext: &str) -> String {
     }
 }
 
-#[derive(Default)]
 pub struct SharedSpaceClientReplica {
+    limits: SharedSpaceLimits,
     pub space: Option<SharedSpace>,
     pub members: Vec<SpaceDeviceMember>,
+    pub canvas: Option<SpaceCanvasLayout>,
     pub items_by_id: HashMap<String, SpaceItem>,
     pub deleted_item_ids: HashSet<String>,
     pub applied_op_ids: HashSet<String>,
     pub last_sequence: u64,
+    pub requires_snapshot: bool,
+    has_authoritative_sequence: bool,
+}
+
+impl Default for SharedSpaceClientReplica {
+    fn default() -> Self {
+        Self::with_limits(SPACE_LIMITS)
+    }
 }
 
 impl SharedSpaceClientReplica {
@@ -1773,25 +1922,250 @@ impl SharedSpaceClientReplica {
         Self::default()
     }
 
+    pub fn with_limits(limits: SharedSpaceLimits) -> Self {
+        Self {
+            limits,
+            space: None,
+            members: Vec::new(),
+            canvas: None,
+            items_by_id: HashMap::new(),
+            deleted_item_ids: HashSet::new(),
+            applied_op_ids: HashSet::new(),
+            last_sequence: 0,
+            requires_snapshot: false,
+            has_authoritative_sequence: false,
+        }
+    }
+
+    pub fn is_synchronized(&self) -> bool {
+        self.space.is_some() && !self.requires_snapshot
+    }
+
+    pub fn canvas_zone(&self, zone_id: &str) -> Option<&SpaceCanvasZone> {
+        self.canvas
+            .as_ref()?
+            .zones
+            .iter()
+            .find(|z| z.zone_id == zone_id)
+    }
+
+    pub fn world_position(&self, item: &SpaceItem) -> Option<SpaceBoardPosition> {
+        let space = self.space.as_ref()?;
+        let doc = SharedSpaceDocument {
+            space: space.clone(),
+            members: self.members.clone(),
+            items: self.items_by_id.values().cloned().collect(),
+            canvas: self.canvas.clone(),
+            op_log: Vec::new(),
+            invites: Vec::new(),
+            compacted_through_sequence: None,
+            remote_registration: None,
+        };
+        doc.world_position(item)
+    }
+
+    pub fn apply_snapshot_pages(
+        &mut self,
+        pages: &[SpaceSnapshotPage],
+    ) -> Result<(), SharedSpaceReplicaError> {
+        let Some(first) = pages.first() else {
+            return Err(SharedSpaceReplicaError::EmptySnapshot);
+        };
+        let expected_total = first.total_pages;
+        if expected_total == 0 {
+            return Err(SharedSpaceReplicaError::IncompletePages);
+        }
+        if pages.len() != expected_total {
+            return Err(SharedSpaceReplicaError::IncompletePages);
+        }
+
+        let max_count = self.limits.snapshot_page_size.max(1);
+        let mut by_index: HashMap<usize, &SpaceSnapshotPage> = HashMap::with_capacity(expected_total);
+        for page in pages {
+            if page.protocol_version != self.limits.protocol_version {
+                return Err(SharedSpaceReplicaError::UnsupportedProtocolVersion(
+                    page.protocol_version,
+                ));
+            }
+            if page.total_pages != expected_total {
+                return Err(SharedSpaceReplicaError::InconsistentMetadata(
+                    "total_pages mismatch",
+                ));
+            }
+            if page.page_index >= expected_total {
+                return Err(SharedSpaceReplicaError::PageOutOfRange(page.page_index));
+            }
+            if by_index.insert(page.page_index, page).is_some() {
+                return Err(SharedSpaceReplicaError::DuplicatePageIndex(page.page_index));
+            }
+            if page.space != first.space {
+                return Err(SharedSpaceReplicaError::InconsistentMetadata(
+                    "space mismatch across pages",
+                ));
+            }
+            if page.members != first.members {
+                return Err(SharedSpaceReplicaError::InconsistentMetadata(
+                    "members mismatch across pages",
+                ));
+            }
+            if page.snapshot_sequence != first.snapshot_sequence {
+                return Err(SharedSpaceReplicaError::InconsistentMetadata(
+                    "snapshot_sequence mismatch across pages",
+                ));
+            }
+            let entry_count = page
+                .canvas
+                .as_ref()
+                .map(|c| c.zones.len())
+                .unwrap_or(0)
+                + page.items.len();
+            if entry_count > max_count {
+                return Err(SharedSpaceReplicaError::PageLimitExceeded);
+            }
+            let encoded_len = serde_json::to_vec(page)
+                .map(|v| v.len())
+                .unwrap_or(self.limits.max_snapshot_page_bytes + 1);
+            if encoded_len > self.limits.max_snapshot_page_bytes {
+                return Err(SharedSpaceReplicaError::PageLimitExceeded);
+            }
+        }
+
+        let mut member_ids = HashSet::with_capacity(first.members.len());
+        for member in &first.members {
+            if !member_ids.insert(member.device_id.as_str()) {
+                return Err(SharedSpaceReplicaError::DuplicateMemberId(
+                    member.device_id.clone(),
+                ));
+            }
+        }
+
+        let candidate_seq = first.snapshot_sequence;
+        if let Some(current_space) = &self.space {
+            if first.space.space_id != current_space.space_id {
+                return Err(SharedSpaceReplicaError::Rollback("space_id changed"));
+            }
+            if first.space.access_generation < current_space.access_generation {
+                return Err(SharedSpaceReplicaError::Rollback(
+                    "access_generation rollback",
+                ));
+            }
+            if first.space.catalog_revision < current_space.catalog_revision {
+                return Err(SharedSpaceReplicaError::Rollback(
+                    "catalog_revision rollback",
+                ));
+            }
+            if let Some(seq) = candidate_seq {
+                if seq < self.last_sequence {
+                    return Err(SharedSpaceReplicaError::Rollback(
+                        "snapshot_sequence rollback",
+                    ));
+                }
+            } else if self.last_sequence > 0 {
+                return Err(SharedSpaceReplicaError::Rollback(
+                    "missing snapshot_sequence would roll back sequence",
+                ));
+            }
+        }
+
+        let mut saw_canvas = false;
+        let mut canvas_schema_version = 1u32;
+        let mut all_zones: Vec<SpaceCanvasZone> = Vec::new();
+        let mut seen_zones: HashSet<String> = HashSet::new();
+        let mut all_items: Vec<SpaceItem> = Vec::new();
+        let mut new_items: HashMap<String, SpaceItem> = HashMap::new();
+        let mut new_deleted: HashSet<String> = HashSet::new();
+
+        for idx in 0..expected_total {
+            let page = by_index
+                .get(&idx)
+                .ok_or(SharedSpaceReplicaError::IncompletePages)?;
+            if let Some(page_canvas) = &page.canvas {
+                if !saw_canvas {
+                    saw_canvas = true;
+                    canvas_schema_version = page_canvas.schema_version;
+                } else if page_canvas.schema_version != canvas_schema_version {
+                    return Err(SharedSpaceReplicaError::InvalidCanvas(
+                        "canvas schema_version mismatch across pages".to_string(),
+                    ));
+                }
+                if page_canvas.schema_version != 1 {
+                    return Err(SharedSpaceReplicaError::InvalidCanvas(format!(
+                        "unsupported canvas schema_version {}",
+                        page_canvas.schema_version
+                    )));
+                }
+                for zone in &page_canvas.zones {
+                    if !seen_zones.insert(zone.zone_id.clone()) {
+                        return Err(SharedSpaceReplicaError::DuplicateZoneId(
+                            zone.zone_id.clone(),
+                        ));
+                    }
+                    all_zones.push(zone.clone());
+                    if all_zones.len() > self.limits.max_items_per_space {
+                        return Err(SharedSpaceReplicaError::ZoneLimitExceeded);
+                    }
+                }
+            }
+            for item in &page.items {
+                if item.space_id != first.space.space_id {
+                    return Err(SharedSpaceReplicaError::CrossSpaceItem(
+                        item.item_id.clone(),
+                    ));
+                }
+                if new_items.contains_key(&item.item_id) {
+                    return Err(SharedSpaceReplicaError::DuplicateItemId(
+                        item.item_id.clone(),
+                    ));
+                }
+                all_items.push(item.clone());
+                if all_items.len() > self.limits.max_items_per_space {
+                    return Err(SharedSpaceReplicaError::ItemLimitExceeded);
+                }
+                if item.deleted {
+                    new_deleted.insert(item.item_id.clone());
+                }
+                new_items.insert(item.item_id.clone(), item.clone());
+            }
+        }
+
+        let assembled_canvas = saw_canvas.then_some(SpaceCanvasLayout {
+            schema_version: canvas_schema_version,
+            zones: all_zones,
+        });
+        let candidate_doc = SharedSpaceDocument {
+            space: first.space.clone(),
+            members: first.members.clone(),
+            items: all_items,
+            canvas: assembled_canvas.clone(),
+            op_log: Vec::new(),
+            invites: Vec::new(),
+            compacted_through_sequence: None,
+            remote_registration: None,
+        };
+        candidate_doc
+            .validate_canvas()
+            .map_err(|e| SharedSpaceReplicaError::InvalidCanvas(e.to_string()))?;
+
+        self.space = Some(first.space.clone());
+        self.members = first.members.clone();
+        self.canvas = assembled_canvas;
+        self.items_by_id = new_items;
+        self.deleted_item_ids = new_deleted;
+        self.applied_op_ids.clear();
+        self.last_sequence = candidate_seq.unwrap_or(0);
+        self.has_authoritative_sequence = candidate_seq.is_some();
+        self.requires_snapshot = false;
+        Ok(())
+    }
+
     pub fn replace_with_snapshot_pages(&mut self, pages: &[SpaceSnapshotPage], at_sequence: u64) {
         let Some(first) = pages.first() else {
             return;
         };
-        let mut new_items = HashMap::new();
-        let mut new_deleted = HashSet::new();
-        for page in pages {
-            for item in &page.items {
-                new_items.insert(item.item_id.clone(), item.clone());
-                if item.deleted {
-                    new_deleted.insert(item.item_id.clone());
-                }
-            }
+        if at_sequence != first.snapshot_sequence.unwrap_or(0) {
+            return;
         }
-        self.space = Some(first.space.clone());
-        self.members = first.members.clone();
-        self.items_by_id = new_items;
-        self.deleted_item_ids = new_deleted;
-        self.last_sequence = at_sequence;
+        let _ = self.apply_snapshot_pages(pages);
     }
 
     pub fn apply_delta_operation(&mut self, op: &SpaceOperation) {

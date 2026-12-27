@@ -33,3 +33,4 @@ pub use store::{
     SharedSpaceDocument, SharedSpaceStore, SharedSpaceStoreError, SharedSpaceStoreMeta,
     SpaceRemoteRegistration, SpaceRemoteRegistrationState,
 };
+pub use sync::SharedSpaceReplicaError;

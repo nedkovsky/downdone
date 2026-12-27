@@ -485,6 +485,8 @@ struct SpaceSnapshotPage: Codable, Equatable, Sendable {
     let members: [SpaceDeviceMember]
     let pageIndex: Int
     let totalPages: Int
+    let snapshotSequence: UInt64?
+    let canvas: SpaceCanvasLayout?
     let items: [SpaceItem]
 
     enum CodingKeys: String, CodingKey {
@@ -493,7 +495,29 @@ struct SpaceSnapshotPage: Codable, Equatable, Sendable {
         case members
         case pageIndex = "page_index"
         case totalPages = "total_pages"
+        case snapshotSequence = "snapshot_sequence"
+        case canvas
         case items
+    }
+
+    init(
+        protocolVersion: Int,
+        space: SharedSpace,
+        members: [SpaceDeviceMember],
+        pageIndex: Int,
+        totalPages: Int,
+        snapshotSequence: UInt64? = nil,
+        canvas: SpaceCanvasLayout? = nil,
+        items: [SpaceItem]
+    ) {
+        self.protocolVersion = protocolVersion
+        self.space = space
+        self.members = members
+        self.pageIndex = pageIndex
+        self.totalPages = totalPages
+        self.snapshotSequence = snapshotSequence
+        self.canvas = canvas
+        self.items = items
     }
 }
 

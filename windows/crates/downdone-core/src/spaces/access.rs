@@ -745,12 +745,20 @@ impl<'a> SharedSpaceAccessController<'a> {
             Vec::new()
         };
 
+        let snapshot_sequence = doc
+            .op_log
+            .last()
+            .and_then(|o| o.sequence)
+            .or(doc.compacted_through_sequence)
+            .unwrap_or(0);
         Ok(SpaceSnapshotPage {
             protocol_version: self.limits.protocol_version,
             space: doc.space,
             members: doc.members,
             page_index: safe_page,
             total_pages,
+            snapshot_sequence: Some(snapshot_sequence),
+            canvas: if safe_page == 0 { doc.canvas } else { None },
             items: slice,
         })
     }

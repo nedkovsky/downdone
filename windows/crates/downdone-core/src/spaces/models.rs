@@ -282,6 +282,10 @@ pub struct SpaceSnapshotPage {
     pub members: Vec<SpaceDeviceMember>,
     pub page_index: usize,
     pub total_pages: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<super::canvas::SpaceCanvasLayout>,
     pub items: Vec<SpaceItem>,
 }
 

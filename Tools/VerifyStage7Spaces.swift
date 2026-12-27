@@ -1530,27 +1530,346 @@ struct VerifyStage7Spaces {
             defer { h.cleanup() }
             let pages = try h.sync.buildAllSnapshotPages(spaceId: h.spaceId, requesterDeviceId: h.memberA.deviceId, nowMs: 2_000)
             let replica = SharedSpaceClientReplica()
-            replica.replaceWithSnapshotPages(pages, atSequence: 5)
-            check(replica.isSynchronized && !replica.requiresSnapshot && replica.lastSequence == 5,
-                  "replica is synchronized after snapshot")
+            try replica.applySnapshotPages(pages)
+            check(replica.isSynchronized && !replica.requiresSnapshot && replica.lastSequence == 0,
+                  "replica is synchronized after snapshot with real sequence 0")
 
             var zoneOp = try SharedSpaceSyncEngine.signZoneCommand(
                 identity: h.organizer,
                 command: SpaceZoneCommand(opId: "op-rep-zone", spaceId: h.spaceId, accessGeneration: try h.accessGen(), createdAtMs: 2_010, kind: .createZone(zoneId: "zr", title: "ZR", boardPosition: zoneFrame(0, 0)))
             )
-            zoneOp.sequence = 6
+            zoneOp.sequence = 1
             replica.applyDeltaOperation(zoneOp)
             var followUp = try h.signRaw(actor: h.organizer, opId: "op-rep-after", action: .updateNote, targetItemId: "none", baseItemRevision: 1, payloadJson: #"{"note_text":"x"}"#, nowMs: 2_020)
-            followUp.sequence = 7
+            followUp.sequence = 2
             replica.applyDeltaOperation(followUp)
             check(
-                !replica.isSynchronized && replica.requiresSnapshot && replica.lastSequence == 5 && !replica.appliedOpIds.contains("op-rep-zone"),
+                !replica.isSynchronized && replica.requiresSnapshot && replica.lastSequence == 0 && !replica.appliedOpIds.contains("op-rep-zone"),
                 "replica marks requiresSnapshot and stops advancing sequence on zone op"
             )
-            replica.replaceWithSnapshotPages(pages, atSequence: 7)
-            check(replica.isSynchronized && !replica.requiresSnapshot && replica.lastSequence == 7,
+            try replica.applySnapshotPages(pages)
+            check(replica.isSynchronized && !replica.requiresSnapshot && replica.lastSequence == 0,
                   "replica recovers synchronized state after snapshot replacement")
         }
+    }
+
+    private static func verifyCanvasZonesSnapshots(check: (Bool, String) -> Void) throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VerifyStage7ZonesSnap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try SharedSpaceStore(directoryURL: dir)
+        let access = SharedSpaceAccessController(store: store)
+        let sync = SharedSpaceSyncEngine(store: store, access: access)
+        let organizer = SharedSpaceDeviceIdentity()
+        let member = SharedSpaceDeviceIdentity()
+        let created = try access.createSpace(
+            title: "Snap Canvas Room",
+            mode: .folder,
+            organizerIdentity: organizer,
+            organizerDisplayName: "Organizer",
+            nowMs: 1_000
+        )
+        let spaceId = created.document.space.spaceId
+        try access.submitJoinRequest(
+            spaceId: spaceId,
+            inviteId: created.inviteLink.inviteId,
+            providedSecretHashHex: created.inviteLink.inviteSecretHashHex,
+            deviceId: member.deviceId,
+            publicKeyB64: member.publicKeyB64,
+            displayName: "Member",
+            isTemporaryGuest: false,
+            nowMs: 1_010
+        )
+        try access.admitPendingMember(
+            spaceId: spaceId,
+            actorDeviceId: organizer.deviceId,
+            targetDeviceId: member.deviceId,
+            assignedRole: .member,
+            nowMs: 1_020
+        )
+
+        // 1. Real snapshot_sequence != catalog_revision (0 vs 1 initially, and still 0 after revoke bump)
+        let emptyPages = try sync.buildAllSnapshotPages(spaceId: spaceId, requesterDeviceId: organizer.deviceId, nowMs: 1_030)
+        check(
+            emptyPages.count == 1
+                && emptyPages[0].snapshotSequence == 0
+                && emptyPages[0].space.catalogRevision == 1
+                && emptyPages[0].canvas == nil,
+            "initial snapshot uses real sequence 0 (not catalogRevision 1)"
+        )
+        let authEmpty = try access.authorizedSnapshot(spaceId: spaceId, requesterDeviceId: organizer.deviceId, pageIndex: 0, nowMs: 1_030)
+        check(authEmpty.snapshotSequence == 0 && authEmpty.canvas == nil, "authorizedSnapshot uses real sequence 0")
+
+        // Empty canvas layout preserved across build -> JSON -> replica
+        var d0 = try store.loadSpaceDocument(spaceId: spaceId)!
+        d0.canvas = SpaceCanvasLayout(schemaVersion: 1, zones: [])
+        try store.saveSpaceDocument(d0)
+        let emptyCanvasPages = try sync.buildAllSnapshotPages(spaceId: spaceId, requesterDeviceId: member.deviceId, nowMs: 1_040)
+        let decodedEmptyCanvas = try JSONDecoder().decode([SpaceSnapshotPage].self, from: JSONEncoder().encode(emptyCanvasPages))
+        let rEmpty = SharedSpaceClientReplica()
+        try rEmpty.applySnapshotPages(decodedEmptyCanvas)
+        check(
+            rEmpty.canvas == SpaceCanvasLayout(schemaVersion: 1, zones: [])
+                && rEmpty.lastSequence == 0
+                && rEmpty.isSynchronized,
+            "empty canvas layout preserved across snapshot JSON round-trip"
+        )
+
+        // 2. Seed zones (including empty zone) + items + file binding + secret isolation
+        var doc = try store.loadSpaceDocument(spaceId: spaceId)!
+        doc.items.append(
+            SpaceItem(
+                itemId: "snap-note-1", spaceId: spaceId, kind: .note, authorDeviceId: organizer.deviceId,
+                parentFolderId: "folder-a", title: "Note 1", noteText: "Body 1", linkURL: nil, file: nil,
+                boardPosition: SpaceBoardPosition(x: 15.5, y: -25.25, width: 240, height: 160, zIndex: 2),
+                zoneId: "zone-a", revision: 2, createdAtMs: 1_100, updatedAtMs: 1_100, deleted: false
+            )
+        )
+        doc.items.append(
+            SpaceItem(
+                itemId: "snap-file-1", spaceId: spaceId, kind: .file, authorDeviceId: member.deviceId,
+                parentFolderId: nil, title: "clip.mov", noteText: nil, linkURL: nil,
+                file: SpaceFileMetadata(
+                    sourceDeviceId: member.deviceId, displayName: "clip.mov", relativePath: "media/clip.mov",
+                    sizeBytes: 1024, mimeType: "video/quicktime", contentVersion: "v1-1024-1", sha256Hex: nil,
+                    availability: .available, thumbnailRef: nil, thumbnailWidth: nil, thumbnailHeight: nil, thumbnailBytes: nil
+                ),
+                boardPosition: SpaceBoardPosition(x: -10, y: 20, width: 260, height: 180, zIndex: 3),
+                zoneId: nil, revision: 1, createdAtMs: 1_110, updatedAtMs: 1_110, deleted: false
+            )
+        )
+        doc.canvas = SpaceCanvasLayout(
+            schemaVersion: 1,
+            zones: [
+                SpaceCanvasZone(
+                    zoneId: "zone-empty", title: "Empty Zone", authorDeviceId: organizer.deviceId,
+                    revision: 1, boardPosition: SpaceBoardPosition(x: 500, y: -120.5, width: 320, height: 220, zIndex: 1)
+                ),
+                SpaceCanvasZone(
+                    zoneId: "zone-a", title: "Zone A", authorDeviceId: member.deviceId,
+                    revision: 4, boardPosition: SpaceBoardPosition(x: -100.25, y: 40.5, width: 400, height: 300, zIndex: 2)
+                ),
+            ]
+        )
+        doc.compactedThroughSequence = 12
+        doc.space.catalogRevision = 20
+        try store.saveSpaceDocument(doc)
+        let privatePath = "/Users/private/secret/clip.mov"
+        try store.saveLocalBindings([
+            SpaceLocalFileBinding(
+                itemId: "snap-file-1", spaceId: spaceId, localPath: privatePath,
+                volumeIdentifier: "vol-secret", volumeName: "SecretVol", expectedSizeBytes: 1024,
+                expectedModifiedAtMs: 1, verifiedContentVersion: "v1-1024-1", bookmarkB64: nil,
+                readable: true, lastCheckedAtMs: 1_110
+            )
+        ], spaceId: spaceId)
+
+        // Multi-page packing with small snapshotPageSize = 1 so zones & items span 4 pages
+        let smallLimits = SharedSpaceLimits(
+            protocolVersion: 1, schemaVersion: 1,
+            defaultBoardLifetimeSeconds: 86_400, minBoardLifetimeSeconds: 3_600, maxBoardLifetimeSeconds: 604_800,
+            transferLeaseTTLSeconds: 120, presenceTimeoutSeconds: 30, maxParticipants: 32,
+            maxConcurrentTransfersPerPeer: 2, maxConcurrentTransfersTotal: 6, maxItemsPerSpace: 20_000,
+            snapshotPageSize: 1, maxSnapshotPageBytes: 524_288, maxMessageBytes: 262_144,
+            maxNoteBytes: 32_768, maxTitleBytes: 256, maxURLBytes: 2_048, maxDeviceNameBytes: 128,
+            maxThumbnailBytes: 131_072, maxThumbnailSidePx: 320, maxOpLogEntries: 50_000,
+            inviteRateLimitWindowSeconds: 60, inviteRateLimitMaxAttempts: 10
+        )
+        let smallSync = SharedSpaceSyncEngine(store: store, access: access, limits: smallLimits)
+        let pages = try smallSync.buildAllSnapshotPages(spaceId: spaceId, requesterDeviceId: member.deviceId, nowMs: 1_200)
+        let rawPagesStr = String(decoding: try JSONEncoder().encode(pages), as: UTF8.self)
+        let emittedZoneIds = pages.flatMap { $0.canvas?.zones.map(\.zoneId) ?? [] }
+        check(
+            pages.count == 4
+                && emittedZoneIds == ["zone-empty", "zone-a"]
+                && pages.allSatisfy { $0.snapshotSequence == 12 && $0.space.catalogRevision == 20 }
+                && !rawPagesStr.contains(privatePath)
+                && !rawPagesStr.contains("vol-secret")
+                && !rawPagesStr.contains("invite_id"),
+            "multi-page snapshot emits each zone once, keeps real sequence 12, and leaks zero private data"
+        )
+
+        let replica = SharedSpaceClientReplica(limits: smallLimits)
+        try replica.applySnapshotPages(pages)
+        let restoredNote = replica.itemsById["snap-note-1"]!
+        let restoredWorld = replica.worldPosition(for: restoredNote)
+        check(
+            replica.isSynchronized
+                && replica.lastSequence == 12
+                && replica.canvasZone("zone-empty") != nil
+                && replica.canvasZone("zone-a")?.revision == 4
+                && restoredNote.boardPosition?.x == 15.5
+                && restoredNote.boardPosition?.y == -25.25
+                && restoredWorld?.x == -84.75
+                && restoredWorld?.y == 15.25,
+            "replica restores multi-page snapshot with empty zone, local coords, revisions, and worldPosition"
+        )
+
+        // Byte-limit single oversized zone & item return .pageTooLarge
+        let tinyZoneLimits = SharedSpaceLimits(
+            protocolVersion: 1, schemaVersion: 1,
+            defaultBoardLifetimeSeconds: 86_400, minBoardLifetimeSeconds: 3_600, maxBoardLifetimeSeconds: 604_800,
+            transferLeaseTTLSeconds: 120, presenceTimeoutSeconds: 30, maxParticipants: 32,
+            maxConcurrentTransfersPerPeer: 2, maxConcurrentTransfersTotal: 6, maxItemsPerSpace: 20_000,
+            snapshotPageSize: 250, maxSnapshotPageBytes: 256, maxMessageBytes: 262_144,
+            maxNoteBytes: 32_768, maxTitleBytes: 256, maxURLBytes: 2_048, maxDeviceNameBytes: 128,
+            maxThumbnailBytes: 131_072, maxThumbnailSidePx: 320, maxOpLogEntries: 50_000,
+            inviteRateLimitWindowSeconds: 60, inviteRateLimitMaxAttempts: 10
+        )
+        let tinySync = SharedSpaceSyncEngine(store: store, access: access, limits: tinyZoneLimits)
+        var pageTooLargeCaught = false
+        do {
+            _ = try tinySync.buildAllSnapshotPages(spaceId: spaceId, requesterDeviceId: member.deviceId, nowMs: 1_210)
+        } catch SharedSpaceSyncError.pageTooLarge {
+            pageTooLargeCaught = true
+        }
+        check(pageTooLargeCaught, "oversized single snapshot page fails with .pageTooLarge")
+
+        // Validation failures preserve last intact canvas, items, sequence, and requiresSnapshot
+        func assertSnapshotRejected(_ badPages: [SpaceSnapshotPage], _ label: String) {
+            let prevSpace = replica.space
+            let prevCanvas = replica.canvas
+            let prevItems = replica.itemsById
+            let prevSeq = replica.lastSequence
+            let prevReq = replica.requiresSnapshot
+            var rejected = false
+            do {
+                try replica.applySnapshotPages(badPages)
+            } catch {
+                rejected = true
+            }
+            check(
+                rejected
+                    && replica.space == prevSpace
+                    && replica.canvas == prevCanvas
+                    && replica.itemsById == prevItems
+                    && replica.lastSequence == prevSeq
+                    && replica.requiresSnapshot == prevReq,
+                label
+            )
+        }
+
+        assertSnapshotRejected([], "rejects empty snapshot")
+        assertSnapshotRejected(Array(pages.prefix(3)), "rejects missing page")
+        assertSnapshotRejected([pages[0], pages[0], pages[2], pages[3]], "rejects duplicate page index")
+
+        let outOfRange = SpaceSnapshotPage(
+            protocolVersion: 1, space: pages[0].space, members: pages[0].members,
+            pageIndex: 4, totalPages: 4, snapshotSequence: 12, canvas: pages[0].canvas, items: []
+        )
+        assertSnapshotRejected([outOfRange, pages[1], pages[2], pages[3]], "rejects out-of-range page index")
+
+        let dupZonePage = SpaceSnapshotPage(
+            protocolVersion: 1, space: pages[1].space, members: pages[1].members,
+            pageIndex: 1, totalPages: 4, snapshotSequence: 12, canvas: pages[0].canvas, items: []
+        )
+        assertSnapshotRejected([pages[0], dupZonePage, pages[2], pages[3]], "rejects duplicate zone across pages")
+
+        let dupItemPage = SpaceSnapshotPage(
+            protocolVersion: 1, space: pages[3].space, members: pages[3].members,
+            pageIndex: 3, totalPages: 4, snapshotSequence: 12, canvas: nil, items: pages[2].items
+        )
+        assertSnapshotRejected([pages[0], pages[1], pages[2], dupItemPage], "rejects duplicate item across pages")
+
+        var otherSpace = pages[0].space
+        otherSpace = SharedSpace(
+            spaceId: "sp-other", title: otherSpace.title, organizerDeviceId: otherSpace.organizerDeviceId,
+            mode: otherSpace.mode, preferredView: otherSpace.preferredView, state: otherSpace.state,
+            createdAtMs: otherSpace.createdAtMs, expiresAtMs: otherSpace.expiresAtMs,
+            catalogRevision: otherSpace.catalogRevision, accessGeneration: otherSpace.accessGeneration,
+            lastSyncedAtMs: otherSpace.lastSyncedAtMs
+        )
+        let mixedSpacePage = SpaceSnapshotPage(
+            protocolVersion: 1, space: otherSpace, members: pages[1].members,
+            pageIndex: 1, totalPages: 4, snapshotSequence: 12, canvas: pages[1].canvas, items: []
+        )
+        assertSnapshotRejected([pages[0], mixedSpacePage, pages[2], pages[3]], "rejects mixed space_id across pages")
+
+        let mixedSeqPage = SpaceSnapshotPage(
+            protocolVersion: 1, space: pages[1].space, members: pages[1].members,
+            pageIndex: 1, totalPages: 4, snapshotSequence: 13, canvas: pages[1].canvas, items: []
+        )
+        assertSnapshotRejected([pages[0], mixedSeqPage, pages[2], pages[3]], "rejects mixed snapshot_sequence across pages")
+
+        var lowerRevSpace = pages[0].space
+        lowerRevSpace.catalogRevision = 19
+        let rollbackRevPages = pages.map {
+            SpaceSnapshotPage(
+                protocolVersion: $0.protocolVersion, space: lowerRevSpace, members: $0.members,
+                pageIndex: $0.pageIndex, totalPages: $0.totalPages, snapshotSequence: $0.snapshotSequence,
+                canvas: $0.canvas, items: $0.items
+            )
+        }
+        assertSnapshotRejected(rollbackRevPages, "rejects catalog_revision rollback")
+
+        let rollbackSeqPages = pages.map {
+            SpaceSnapshotPage(
+                protocolVersion: $0.protocolVersion, space: $0.space, members: $0.members,
+                pageIndex: $0.pageIndex, totalPages: $0.totalPages, snapshotSequence: 11,
+                canvas: $0.canvas, items: $0.items
+            )
+        }
+        assertSnapshotRejected(rollbackSeqPages, "rejects snapshot_sequence rollback")
+
+        let danglingPages = [
+            pages[0],
+            SpaceSnapshotPage(protocolVersion: 1, space: pages[1].space, members: pages[1].members, pageIndex: 1, totalPages: 4, snapshotSequence: 12, canvas: nil, items: []),
+            pages[2],
+            pages[3],
+        ]
+        assertSnapshotRejected(danglingPages, "rejects snapshot with dangling zone reference")
+
+        var invalidGeomItem = pages[2].items[0]
+        invalidGeomItem.boardPosition = SpaceBoardPosition(x: .nan, y: 0, width: 100, height: 100, zIndex: 1)
+        let badGeomPages = [
+            pages[0],
+            pages[1],
+            SpaceSnapshotPage(protocolVersion: 1, space: pages[2].space, members: pages[2].members, pageIndex: 2, totalPages: 4, snapshotSequence: 12, canvas: nil, items: [invalidGeomItem]),
+            pages[3],
+        ]
+        assertSnapshotRejected(badGeomPages, "rejects snapshot with invalid NaN item geometry")
+
+        // Spoofed atSequence argument is rejected by legacy wrapper
+        let spoofReplica = SharedSpaceClientReplica(limits: smallLimits)
+        spoofReplica.replaceWithSnapshotPages(pages, atSequence: 999)
+        check(spoofReplica.space == nil && spoofReplica.lastSequence == 0, "legacy replaceWithSnapshotPages rejects spoofed atSequence")
+
+        // Recovery at the SAME catalog_revision and snapshot_sequence succeeds
+        try replica.applySnapshotPages(pages)
+        check(replica.isSynchronized && replica.lastSequence == 12, "replica recovers cleanly at same revision and sequence")
+
+        // Legacy snapshot without canvas & without snapshot_sequence (golden fixture)
+        let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("fixtures/stage7/space-fixtures.json")
+        struct GoldenSnapOnly: Decodable {
+            let snapshotPage: SpaceSnapshotPage
+            enum CodingKeys: String, CodingKey { case snapshotPage = "snapshot_page" }
+        }
+        let golden = try JSONDecoder().decode(GoldenSnapOnly.self, from: Data(contentsOf: fixtureURL))
+        let legacyReplica = SharedSpaceClientReplica()
+        try legacyReplica.applySnapshotPages([golden.snapshotPage])
+        check(
+            legacyReplica.canvas == nil
+                && legacyReplica.lastSequence == 0
+                && legacyReplica.space?.catalogRevision == 7
+                && legacyReplica.isSynchronized,
+            "legacy snapshot without canvas/sequence loads with lastSequence 0 (not catalogRevision 7)"
+        )
+
+        var badLegacyItem = golden.snapshotPage.items[0]
+        badLegacyItem.zoneId = "missing-zone"
+        let badLegacyPage = SpaceSnapshotPage(
+            protocolVersion: 1, space: golden.snapshotPage.space, members: golden.snapshotPage.members,
+            pageIndex: 0, totalPages: 1, snapshotSequence: nil, canvas: nil, items: [badLegacyItem]
+        )
+        var badLegacyRejected = false
+        do {
+            try SharedSpaceClientReplica().applySnapshotPages([badLegacyPage])
+        } catch SharedSpaceReplicaError.invalidCanvas {
+            badLegacyRejected = true
+        }
+        check(badLegacyRejected, "legacy snapshot with zoned item but nil canvas is rejected")
     }
 
     private static func verifyCatalogReader(check: (Bool, String) -> Void) throws {
@@ -1703,6 +2022,7 @@ struct VerifyStage7Spaces {
         try verifyCatalogReader(check: check)
         try verifyCanvasZonesGeometry(check: check)
         try verifyCanvasZonesSync(check: check)
+        try verifyCanvasZonesSnapshots(check: check)
 
         let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("fixtures/stage7/space-fixtures.json")
