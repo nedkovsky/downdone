@@ -1,0 +1,164 @@
+// Shared by the web guest and Windows. One instance per reliable, ordered channel.
+const maxItems = 20000;
+const maxBytes = 64 * 1024 * 1024;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: true });
+const uint64 = v => typeof v === 'string' && /^(0|[1-9]\d{0,19})$/.test(v) && BigInt(v) <= 18446744073709551615n;
+const identifier = v => typeof v === 'string' && !!v && !/[|\x00-\x1f\x7f]/.test(v) && encoder.encode(v).length <= 128;
+function title(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return !!trimmed && encoder.encode(trimmed).length <= 256 && !/[\x00-\x08\x0a-\x1f]/.test(trimmed);
+}
+const geometry = row => Number.isFinite(row.board_x) && Number.isFinite(row.board_y) &&
+  Number.isFinite(row.board_width) && row.board_width > 0 &&
+  Number.isFinite(row.board_height) && row.board_height > 0 && Number.isSafeInteger(row.board_z_index);
+
+function validItem(row, generation) {
+  if (!identifier(row?.item_id)) return false;
+  if (generation === undefined) return true; // v1 cards can lack geometry and revision metadata.
+  const positioned = ['board_x', 'board_y', 'board_width', 'board_height', 'board_z_index'].some(k => k in row);
+  return !row.deleted && identifier(row.author_device_id) && title(row.title) &&
+    ['file', 'folder', 'note', 'link', 'reference'].includes(row.kind) &&
+    uint64(row.item_revision) && row.access_generation === generation &&
+    (!positioned || geometry(row)) && (row.zone_id == null || (positioned && identifier(row.zone_id)));
+}
+
+function invalid() { throw new Error('Invalid catalog page'); }
+
+export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 65536) {
+  let current, latest, version;
+  let expected = 0, bytes = 0, restarts = 0;
+  let committed = -1n, wanted = -1n, generationFloor = -1n;
+  let awaiting = false;
+  const items = new Set(), zones = new Set();
+
+  function request() {
+    awaiting = true;
+    send(encoder.encode(JSON.stringify({
+      type: 'SPACE_SYNC_REQUEST', catalog_version: 2,
+      ...(current && { revision: current.revision, offset: expected, access_generation: current.access_generation }),
+    })));
+  }
+
+  function resetDraft() {
+    current = undefined;
+    expected = 0;
+    items.clear();
+    zones.clear();
+  }
+
+  function restart() {
+    if (++restarts > 3) invalid();
+    resetDraft();
+    request();
+  }
+
+  function change(page) {
+    if (!uint64(page.revision)) invalid();
+    const revision = BigInt(page.revision);
+    if (revision > wanted) wanted = revision;
+    const row = page.replacement;
+    if (!awaiting && latest && page.base === String(committed) && revision === committed + 1n &&
+        row?.zone_id == null && validItem(row, latest.access_generation)) {
+      const index = latest.items.findIndex(item => item.item_id === row.item_id);
+      const old = latest.items[index];
+      // A single replacement can't represent a change to any zone revision.
+      if (old && old.zone_id == null && (version === 1 || BigInt(row.item_revision) > BigInt(old.item_revision))) {
+        const nextItems = latest.items.slice();
+        nextItems[index] = row;
+        committed = revision;
+        latest = { ...latest, revision: page.revision, items: nextItems };
+        publish(latest);
+        return;
+      }
+    }
+    if (wanted > committed && !awaiting) request();
+  }
+
+  function append(page) {
+    const { revision, space, offset, next, items: rows, access_generation: generation } = page;
+    const v2 = page.catalog_version === 2;
+    if (!v2 && (page.catalog_version !== undefined || page.zones !== undefined || page.space_id !== undefined || generation !== undefined)) invalid();
+    const pageZones = v2 ? page.zones : [];
+    if (!uint64(revision) || BigInt(revision) < committed || !Array.isArray(rows) || !Array.isArray(pageZones) ||
+        rows.length + pageZones.length > 250 || typeof space?.title !== 'string' ||
+        !['board', 'list'].includes(space.preferred_view)) invalid();
+    if (v2 && (!title(space.title) || !identifier(page.space_id) || (spaceId !== undefined && page.space_id !== spaceId) ||
+        !uint64(generation) || BigInt(generation) < generationFloor)) invalid();
+    if (version !== undefined && version !== (v2 ? 2 : 1)) invalid();
+    version = v2 ? 2 : 1;
+    if (offset === 0) {
+      if (current) {
+        const newerGeneration = v2 && BigInt(generation) > BigInt(current.access_generation);
+        if (BigInt(revision) < BigInt(current.revision) || (revision === current.revision && !newerGeneration) ||
+            ++restarts > 3) invalid();
+      }
+      resetDraft();
+      current = { revision, space: { title: space.title, preferred_view: space.preferred_view }, items: [], zones: [],
+        ...(v2 && { catalog_version: 2, space_id: page.space_id, access_generation: generation }) };
+    }
+    if (!current || offset !== expected || revision !== current.revision || generation !== current.access_generation ||
+        (v2 && page.space_id !== current.space_id) || current.space.title !== space.title ||
+        current.space.preferred_view !== space.preferred_view || (pageZones.length && offset !== zones.size) ||
+        zones.size + pageZones.length > maxItems || offset + rows.length > maxItems + zones.size) invalid();
+    for (const zone of pageZones) {
+      if (!identifier(zone?.zone_id) || zones.has(zone.zone_id) || !geometry(zone) ||
+          !title(zone.title) || !uint64(zone.revision) || zone.revision === '0') invalid();
+      zones.add(zone.zone_id);
+      current.zones.push(zone);
+    }
+    for (const row of rows) {
+      if (!validItem(row, generation) || items.has(row.item_id) ||
+          (v2 && row.zone_id != null && !zones.has(row.zone_id))) invalid();
+      items.add(row.item_id);
+      current.items.push(row);
+    }
+    if (next !== undefined) {
+      // Offsets count zones first, then all source cards, including hidden tombstones.
+      if (!Number.isSafeInteger(next) || next <= offset || next < offset + rows.length + pageZones.length ||
+          next > maxItems + zones.size) invalid();
+      expected = next;
+    }
+    // Retain high-water marks even when a later malformed page forces a new draft.
+    if (v2) generationFloor = BigInt(generation);
+    if (BigInt(revision) > wanted) wanted = BigInt(revision);
+  }
+
+  return {
+    currentItem(item) { return !awaiting && latest?.items.includes(item) === true; },
+    refresh() { if (!awaiting) request(); },
+    read(data) {
+      if (!(data instanceof ArrayBuffer) || data.byteLength > 262144) invalid();
+      let page;
+      try { page = JSON.parse(decoder.decode(data)); }
+      catch {
+        if (version === 2 && awaiting) return restart();
+        invalid();
+      }
+      if (page?.type === 'SPACE_CATALOG_CHANGED') {
+        if (data.byteLength > Math.min(65536, maxFrameBytes)) invalid();
+        return change(page);
+      }
+      if (page?.type !== 'SPACE_CATALOG_SNAPSHOT') return page;
+      if (!awaiting) invalid();
+      bytes += data.byteLength;
+      if (bytes > maxBytes) invalid();
+      try {
+        if (data.byteLength > Math.min(65536, maxFrameBytes)) invalid();
+        append(page);
+      } catch (error) {
+        if (version !== 2 && page.catalog_version !== 2) throw error;
+        return restart();
+      }
+      if (page.next !== undefined) return request();
+      if (BigInt(page.revision) < wanted) return restart();
+      latest = current;
+      resetDraft();
+      awaiting = false;
+      bytes = restarts = 0;
+      committed = BigInt(latest.revision);
+      publish(latest);
+    },
+  };
+}

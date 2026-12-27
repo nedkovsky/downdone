@@ -16,9 +16,9 @@ test('catalog reader publishes complete revisions, counts tombstones, restarts o
   const reader = catalogReader(b => requests.push(parse(b)), catalog => results.push(catalog));
   reader.refresh();
   reader.refresh();
-  assert.deepEqual(requests, [{ type: 'SPACE_SYNC_REQUEST' }]);
+  assert.deepEqual(requests, [{ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 }]);
   reader.read(frame({ next: 9 }));
-  assert.deepEqual(requests[1], { type: 'SPACE_SYNC_REQUEST', offset: 9, revision: '9007199254740993' });
+  assert.deepEqual(requests[1], { type: 'SPACE_SYNC_REQUEST', catalog_version: 2, offset: 9, revision: '9007199254740993' });
   reader.read(frame({ revision: '9007199254740994', next: 3, items: [row(2)] }));
   assert.equal(results.length, 0);
   reader.read(frame({ revision: '9007199254740994', offset: 3, items: [row(3)] }));
@@ -101,7 +101,7 @@ test('adapter buffers early ICE, signs answer, accepts only the expected binary 
     assert.equal(other.closed, true);
     peer.ondatachannel({ channel });
     assert.equal(channel.binaryType, 'arraybuffer');
-    assert.deepEqual(requests, [{ type: 'SPACE_SYNC_REQUEST' }]);
+    assert.deepEqual(requests, [{ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 }]);
     channel.onmessage({ data: frame({ next: 2 }) });
     assert.deepEqual(events.map(e => e.type), ['checking', 'admitted']);
     channel.onmessage({ data: frame({ offset: 2, items: [row(2)] }) });
@@ -206,7 +206,7 @@ test('member signs the current row, matches move replies by ID and refreshes on 
   await assert.rejects(guest.move(item, 1, 2));
   respond(id, 'conflict');
   assert.deepEqual(events.at(-1), { type: 'moveResult', id, status: 'conflict' });
-  assert.deepEqual(writes.at(-1), { type: 'SPACE_SYNC_REQUEST' });
+  assert.deepEqual(writes.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
   await assert.rejects(guest.move(item, 1, 2));
   publish();
   await assert.rejects(guest.move(item, 1, 2));
@@ -221,4 +221,75 @@ test('member signs the current row, matches move replies by ID and refreshes on 
   assert.equal(writes.filter(m => m.type === 'SPACE_MOVE').length, 2);
   guest.close();
   await assert.rejects(guest.move(current, 1, 2));
+});
+
+test('v2 keeps empty zones, uses world coordinates, pins the invite and refuses partial replacement of a zone', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { pages } = JSON.parse(readFileSync(new URL('../../../../fixtures/stage7/catalog-zones-v2.json', import.meta.url)));
+  const requests = [], results = [];
+  const reader = catalogReader(b => requests.push(parse(b)), value => results.push(value), undefined, 'space-network');
+  reader.refresh();
+  reader.read(frame({ ...pages[0], space_id: 'wrong-room' }));
+  assert.deepEqual(requests.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
+  for (const page of pages) {
+    assert.equal(results.length, 0);
+    reader.read(frame(page));
+    if (page.next) assert.deepEqual(requests.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2,
+      revision: page.revision, offset: page.next, access_generation: '7' });
+  }
+  assert.deepEqual(results[0].zones, pages.flatMap(p => p.zones));
+  assert.deepEqual(results[0].items, pages[2].items);
+  const revision = String(BigInt(pages[0].revision) + 1n);
+  reader.read(frame({ type: 'SPACE_CATALOG_CHANGED', base: pages[0].revision, revision,
+    replacement: { ...pages[2].items[0], zone_id: undefined, item_revision: '5' } }));
+  assert.equal(results.length, 1);
+  assert.deepEqual(requests.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
+  reader.read(frame({ ...pages[0], next: undefined, revision, zones: [] }));
+  assert.deepEqual(results[1].zones, []);
+  assert.equal(results[0].zones.length, 2);
+});
+
+test('v2 pause and revoke during pagination close the channel and ignore late pages', async t => {
+  const { readFileSync } = await import('node:fs');
+  const { pages } = JSON.parse(readFileSync(new URL('../../../../fixtures/stage7/catalog-zones-v2.json', import.meta.url)));
+  for (const reason of ['SPACE_PAUSED', 'SPACE_PEER_REVOKED']) {
+    const bus = new EventEmitter();
+    const outgoing = on(bus, 'join');
+    const socket = { send: raw => bus.emit('join', JSON.parse(raw)), close() {} };
+    const incoming = msg => socket.onmessage({ data: JSON.stringify(msg) });
+    const peer = { close() {} }, events = [];
+    const guest = connectSpaceGuest('https://dd.denbych.com/space/space-network?i=demo#' + randomBytes(32).toString('base64url'),
+      'Guest', '0000', e => events.push(e), () => peer, () => socket);
+    t.after(guest.close);
+    incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+    const { deviceId } = (await outgoing.next()).value[0];
+    incoming({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+    incoming({ type: 'SPACE_ADMITTED', peerId: deviceId, role: 'viewer', organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+    const channel = { label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null,
+      readyState: 'open', send() {}, close() { this.closed = true; } };
+    peer.ondatachannel({ channel });
+    channel.onmessage({ data: frame(pages[0]) });
+    incoming({ type: reason, peerId: deviceId });
+    assert.equal(channel.closed, true);
+    for (const page of pages.slice(1)) channel.onmessage({ data: frame(page) });
+    assert.equal(events.at(-1).type, 'ended');
+    assert.ok(!events.some(e => e.type === 'catalog'));
+  }
+});
+
+test('v2 generation can advance without a catalog edit, but cannot roll back across draft retries', () => {
+  const requests = [], results = [];
+  const reader = catalogReader(b => requests.push(parse(b)), value => results.push(value), undefined, 'space-network');
+  const header = { catalog_version: 2, space_id: 'space-network', zones: [], items: [] };
+  reader.refresh();
+  reader.read(frame({ ...header, next: 1, access_generation: '7' }));
+  reader.read(frame({ ...header, next: 2, access_generation: '8' }));
+  assert.equal(requests.at(-1).access_generation, '8');
+  reader.read(frame({ ...header, revision: '9007199254740994', access_generation: '7' }));
+  assert.equal(results.length, 0);
+  assert.deepEqual(requests.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
+  reader.read(frame({ ...header, access_generation: '7' }));
+  assert.equal(results.length, 0);
+  reader.read(frame({ ...header, access_generation: '8' }));
+  assert.equal(results[0].access_generation, '8');
 });

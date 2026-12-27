@@ -89,3 +89,63 @@ assert.deepEqual(moves, [
   [item, pos.x + 29, pos.y + 3], [item, pos.x, pos.y + 1], [item, pos.x - 10, pos.y],
 ]);
 console.log('PASS  Signed browser moves, canonical fixture signatures, membership, pointer and keyboard gestures');
+
+// The same reader is used by the web data channel and the Windows adapter.
+const { createCatalogReader } = await import('../public/assets/space-catalog.js');
+const { pages } = JSON.parse(readFileSync(new URL('../../../fixtures/stage7/catalog-zones-v2.json', import.meta.url)));
+const encode = page => new TextEncoder().encode(JSON.stringify(page)).buffer;
+const collect = () => {
+  const requests = [], snapshots = [];
+  const reader = createCatalogReader(b => requests.push(JSON.parse(new TextDecoder().decode(b))),
+    catalog => snapshots.push(catalog), 'space-network');
+  reader.refresh();
+  return { reader, requests, snapshots };
+};
+{
+  const { reader, snapshots, requests } = collect();
+  for (const page of pages) {
+    assert.equal(snapshots.length, 0);
+    reader.read(encode(page));
+  }
+  assert.equal(requests[2].access_generation, '7');
+  assert.equal(requests[2].offset, 2);
+  assert.equal(snapshots[0].revision, '9007199254740993');
+  assert.deepEqual(snapshots[0].zones, pages.flatMap(p => p.zones));
+  assert.deepEqual(snapshots[0].items, pages[2].items);
+  reader.refresh();
+  reader.read(encode(pages[0]));
+  const revision = '9007199254740994';
+  reader.read(encode({ type: 'SPACE_CATALOG_CHANGED', revision }));
+  reader.read(encode(pages[1]));
+  reader.read(encode(pages[2]));
+  assert.equal(snapshots.length, 1);
+  assert.deepEqual(requests.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
+  reader.read(encode({ ...pages[0], next: undefined, revision }));
+  assert.deepEqual(snapshots[1].zones, pages[0].zones);
+  assert.deepEqual(snapshots[1].items, []);
+}
+for (const patch of [
+  { offset: 2 }, { next: 1 }, { next: 40001 }, { revision: '18446744073709551616' },
+  { revision: '9007199254740994' }, { access_generation: '8' }, { space_id: 'another-room' },
+  { zones: pages[0].zones }, { zones: [{ ...pages[1].zones[0], board_width: 0 }] },
+  { zones: [{ ...pages[1].zones[0], revision: '18446744073709551616' }] },
+  { zones: [], items: [{ ...pages[2].items[0], zone_id: 'missing' }], next: undefined },
+  { catalog_version: undefined, zones: undefined, space_id: undefined, access_generation: undefined },
+  { extra: '🎥'.repeat(16384) },
+]) {
+  const { reader, snapshots, requests } = collect();
+  reader.read(encode(pages[0]));
+  reader.read(encode({ ...pages[1], ...patch }));
+  assert.equal(snapshots.length, 0);
+  assert.deepEqual(requests.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
+  for (const page of pages) reader.read(encode(page));
+  assert.equal(snapshots.length, 1);
+}
+{
+  const { reader, snapshots } = collect();
+  const bad = encode({ ...pages[0], offset: 10 });
+  for (let i = 0; i < 3; i++) reader.read(bad);
+  assert.throws(() => reader.read(bad));
+  assert.equal(snapshots.length, 0);
+}
+console.log('PASS catalog v2: atomic pagination, retries, empty zones, cursor and revision checks');

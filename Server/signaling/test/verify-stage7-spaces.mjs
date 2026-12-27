@@ -256,6 +256,10 @@ async function main() {
     assert.equal(page.status, 200);
     assert.match(page.headers['content-security-policy'], /script-src 'self'/);
     assert.match(page.headers['referrer-policy'], /no-referrer/);
+    const catalogModule = await httpRequest(port, 'GET', '/assets/space-catalog.js');
+    assert.equal(catalogModule.status, 200);
+    assert.match(catalogModule.headers['content-type'], /javascript/);
+    assert.match(catalogModule.text, /export function createCatalogReader/);
 
     const spaceHtmlPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../public/space.html');
     const spaceHtmlRaw = fs.readFileSync(spaceHtmlPath, 'utf8');

@@ -4,6 +4,7 @@
  */
 
 import { buildSpaceMove, canMoveCard, signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
+import { createCatalogReader } from './space-catalog.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
 const SPACE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
@@ -290,6 +291,7 @@ async function initGuestApp() {
     viewMode: 'list',
     searchQuery: '',
     items: [],
+    zones: [],
     selectedIds: new Set(),
     thumbnails: new Map(),
     ws: null,
@@ -543,6 +545,12 @@ async function initGuestApp() {
       clearTimeout(timer);
       clearTimeout(moveTimeout);
       state.move = null;
+      state.items = [];
+      state.zones = [];
+      state.thumbnails.clear();
+      state.selectedIds.clear();
+      dom.boardContainer?.replaceChildren();
+      dom.listContainer?.replaceChildren();
       state.ws = null;
       ws.close();
       state.dc?.close();
@@ -628,26 +636,31 @@ async function initGuestApp() {
         pc.addEventListener('datachannel', (ev) => {
           if (state.ws !== ws) return;
           const dc = ev.channel;
-          if (dc.label !== 'downdone-space-v1' || state.dc) { dc.close(); return; }
+          if (dc.label !== 'downdone-space-v1' || !dc.ordered || dc.maxRetransmits !== null ||
+              dc.maxPacketLifeTime !== null || state.dc) { dc.close(); return; }
           state.dc = dc;
           dc.binaryType = 'arraybuffer';
-          let pending = [], revision, expected = 0;
-          let committed = -1n, wanted = -1n, awaiting = false, bytes = 0;
-          const refresh = () => {
-            if (awaiting) return;
-            awaiting = true;
+          const reader = createCatalogReader(frame => {
             clearTimeout(timer);
             timer = setTimeout(() => stop('Catalog timed out.'), 30000);
-            dc.send(new TextEncoder().encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST' })));
-          };
+            dc.send(frame);
+          }, catalog => {
+            clearTimeout(timer);
+            state.items = catalog.items;
+            state.zones = catalog.zones;
+            if (dom.heading) dom.heading.textContent = catalog.space.title;
+            if (catalog.space.preferred_view === 'board') state.viewMode = 'board';
+            renderCatalog();
+          }, parsed.spaceId, pc.sctp?.maxMessageSize || 65536);
+          const refresh = () => reader.refresh();
           state.move = async (item, x, y) => {
-            if (state.ws !== ws || dc.readyState !== 'open' || movePending || awaiting ||
-                !state.items.includes(item) || !canMoveCard(state.role, item)) return;
+            if (state.ws !== ws || dc.readyState !== 'open' || movePending ||
+                !reader.currentItem(item) || !canMoveCard(state.role, item)) return;
             movePending = {};
             try {
               const { id, frame } = await buildSpaceMove(join, state.role, item, x, y);
               if (state.ws !== ws) return;
-              if (awaiting || !state.items.includes(item)) {
+              if (!reader.currentItem(item)) {
                 movePending = null;
                 dom.statusLine.textContent = 'The card changed. Try moving it again.';
                 return;
@@ -669,17 +682,18 @@ async function initGuestApp() {
           dc.addEventListener('close', () => {
             if (state.ws === ws) stop('Catalog connection closed.');
           });
-          dc.addEventListener('open', () => {
-            if (state.ws !== ws) return;
-            clearTimeout(timer);
+          const openCatalog = () => {
+            if (state.ws !== ws || state.dc !== dc) return;
             if (dom.statusLine) dom.statusLine.textContent = 'Connected to space';
             refresh();
-          });
+          };
+          if (dc.readyState === 'open') openCatalog();
+          else dc.addEventListener('open', openCatalog, { once: true });
           dc.addEventListener('message', (dcEv) => {
             try {
               if (state.ws !== ws) return;
-              if (!(dcEv.data instanceof ArrayBuffer) || dcEv.data.byteLength > 262144) return stop('Invalid frame.');
-              const inner = JSON.parse(new TextDecoder().decode(dcEv.data));
+              const inner = reader.read(dcEv.data);
+              if (inner === undefined) return;
               if (inner.type === 'SPACE_MOVE_RESULT') {
                 if (!movePending?.id || inner.id !== movePending.id) return;
                 clearTimeout(moveTimeout);
@@ -697,59 +711,7 @@ async function initGuestApp() {
                 } else stop('Invalid move response.');
                 return;
               }
-              if (inner.type === 'SPACE_CATALOG_CHANGED' || inner.type === 'SPACE_CATALOG_SNAPSHOT') {
-                if (typeof inner.revision !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(inner.revision) ||
-                    BigInt(inner.revision) > 18446744073709551615n) return stop('Invalid revision.');
-                if (inner.type === 'SPACE_CATALOG_CHANGED') {
-                  if (BigInt(inner.revision) > wanted) wanted = BigInt(inner.revision);
-                  if (!awaiting && inner.base === String(committed) &&
-                      BigInt(inner.revision) === committed + 1n && typeof inner.replacement?.item_id === 'string') {
-                    const index = state.items.findIndex(item => item.item_id === inner.replacement.item_id);
-                    if (index >= 0) {
-                      state.items[index] = inner.replacement;
-                      committed = BigInt(inner.revision);
-                      renderCatalog();
-                      return;
-                    }
-                  }
-                  if (wanted > committed) refresh();
-                  return;
-                }
-                bytes += dcEv.data.byteLength;
-                if (!awaiting || BigInt(inner.revision) < committed || bytes > 64 * 1024 * 1024)
-                  return stop('Invalid catalog.');
-              }
-              if (inner.type === 'SPACE_CATALOG_SNAPSHOT' && Array.isArray(inner.items)) {
-                if (inner.offset === 0) {
-                  pending = [];
-                  expected = 0;
-                  revision = inner.revision;
-                }
-                if (inner.offset !== expected || typeof revision !== 'string' || inner.revision !== revision ||
-                    inner.items.length > 250 || pending.length + inner.items.length > 20000) {
-                  return stop('Invalid catalog page.');
-                }
-                pending.push(...inner.items);
-                if (inner.next !== undefined) {
-                  if (!Number.isSafeInteger(inner.next) || inner.next <= expected || inner.next > 20000) {
-                    return stop('Invalid catalog offset.');
-                  }
-                  expected = inner.next;
-                  dc.send(new TextEncoder().encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST', revision, offset: expected })));
-                  return;
-                }
-                awaiting = false;
-                if (BigInt(revision) < wanted) { refresh(); return; }
-                clearTimeout(timer);
-                committed = BigInt(revision);
-                bytes = 0;
-                state.items = pending;
-                pending = [];
-                expected = 0;
-                if (inner.space?.title && dom.heading) dom.heading.textContent = inner.space.title;
-                if (inner.space?.preferred_view === 'board') state.viewMode = 'board';
-                renderCatalog();
-              } else if (inner.type === 'SPACE_THUMBNAIL' && inner.itemId && inner.dataUrl) {
+              if (inner.type === 'SPACE_THUMBNAIL' && inner.itemId && inner.dataUrl) {
                 state.thumbnails.set(inner.itemId, inner.dataUrl);
                 renderCatalog();
               } else if (inner.type === 'SPACE_FILE_BYTES' && inner.itemId && inner.base64) {
@@ -763,7 +725,7 @@ async function initGuestApp() {
                 }
               }
             } catch {
-              // Ignore malformed peer frame
+              stop('Invalid peer frame.');
             }
           });
         });

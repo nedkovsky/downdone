@@ -65,7 +65,7 @@ function createHarness(options?: {
   const hostEvents: SpaceHostEvent[] = [];
   const panelCatalogRevisions: string[] = [];
   const catalogRequests: Array<Record<string, unknown>> = [];
-  let catalogState: SpaceCatalog = {
+  let catalogState: Omit<SpaceCatalog, 'zones'> = {
     revision: '1',
     space: { title: 'Test Board', preferred_view: 'board' },
     items: [],
@@ -98,7 +98,13 @@ function createHarness(options?: {
           revision: catalogState.revision,
           offset: 0,
           space: catalogState.space,
-          items: catalogState.items,
+          catalog_version: args?.catalogVersion,
+          space_id: args?.spaceId,
+          access_generation: '1',
+          zones: [],
+          items: catalogState.items.map(item => ({
+            author_device_id: 'organizer', ...item, item_revision: catalogState.revision, access_generation: '1',
+          })),
         }) as T;
       }
       if (command === 'spaces_host_move') {
@@ -238,7 +244,7 @@ function createHarness(options?: {
     emitHostEvent: (event: SpaceHostEvent) => emitHostEvent?.(event),
     start,
     connectGuest,
-    setCatalog(next: SpaceCatalog) { catalogState = next; },
+    setCatalog(next: Omit<SpaceCatalog, 'zones'>) { catalogState = next; },
     setNextMove(status: 'applied' | 'conflict' | 'duplicate' | 'denied', revision: string) {
       nextMoveStatus = status;
       nextMoveRevision = revision;
@@ -269,14 +275,14 @@ test('two connected guests receive local organizer edits via revision notice and
     {
       rev: '5',
       items: [
-        { item_id: 'note-1', kind: 'note', title: 'Draft', note_text: 'v2', board_x: 120, board_y: 80 },
+        { item_id: 'note-1', kind: 'note', title: 'Draft', note_text: 'v2', board_x: 120, board_y: 80, board_width: 200, board_height: 120, board_z_index: 1 },
         { item_id: 'link-1', kind: 'link', title: 'Docs', link_url: 'https://example.com' },
       ],
     },
     {
       rev: '6',
       items: [
-        { item_id: 'note-1', kind: 'note', title: 'Draft', note_text: 'v2', board_x: 120, board_y: 80 },
+        { item_id: 'note-1', kind: 'note', title: 'Draft', note_text: 'v2', board_x: 120, board_y: 80, board_width: 200, board_height: 120, board_z_index: 1 },
         { item_id: 'link-1', kind: 'link', title: 'Docs', link_url: 'https://example.com' },
         { item_id: 'file-1', kind: 'file', title: 'photo.jpg', file_size_bytes: 1024 },
       ],
@@ -284,7 +290,7 @@ test('two connected guests receive local organizer edits via revision notice and
     {
       rev: '7',
       items: [
-        { item_id: 'note-1', kind: 'note', title: 'Draft', note_text: 'v2', board_x: 120, board_y: 80 },
+        { item_id: 'note-1', kind: 'note', title: 'Draft', note_text: 'v2', board_x: 120, board_y: 80, board_width: 200, board_height: 120, board_z_index: 1 },
         { item_id: 'link-1', kind: 'link', title: 'Docs', link_url: 'https://example.com' },
       ],
     },
@@ -303,9 +309,9 @@ test('two connected guests receive local organizer edits via revision notice and
     await guest1.flush();
     await guest2.flush();
     assert.equal(guest1.snapshots.at(-1)?.revision, edit.rev);
-    assert.deepEqual(guest1.snapshots.at(-1)?.items, edit.items);
+    assert.deepEqual(guest1.snapshots.at(-1)?.items, edit.items.map(item => ({ author_device_id: 'organizer', ...item, item_revision: edit.rev, access_generation: '1' })));
     assert.equal(guest2.snapshots.at(-1)?.revision, edit.rev);
-    assert.deepEqual(guest2.snapshots.at(-1)?.items, edit.items);
+    assert.deepEqual(guest2.snapshots.at(-1)?.items, edit.items.map(item => ({ author_device_id: 'organizer', ...item, item_revision: edit.rev, access_generation: '1' })));
     assert.equal(guest1.peer.pc.closed, false);
     assert.equal(guest2.peer.pc.closed, false);
   }
@@ -318,7 +324,7 @@ test('two connected guests receive local organizer edits via revision notice and
     revision: '8',
     space: { title: 'Test Board', preferred_view: 'board' },
     items: [
-      { item_id: 'note-1', kind: 'note', title: 'Draft', note_text: 'v2', board_x: 240, board_y: 160 },
+      { item_id: 'note-1', kind: 'note', title: 'Draft', note_text: 'v2', board_x: 240, board_y: 160, board_width: 200, board_height: 120, board_z_index: 1 },
       { item_id: 'link-1', kind: 'link', title: 'Docs', link_url: 'https://example.com' },
     ],
   });
@@ -368,7 +374,7 @@ test('revoked guest is disconnected and gets no further edits while remaining gu
 
   assert.equal(g1.peer.dc.sent.length, g1SentAfterRevoke);
   assert.equal(g2.snapshots.at(-1)?.revision, '2');
-  assert.deepEqual(g2.snapshots.at(-1)?.items, [{ item_id: 'secret-note', kind: 'note', title: 'After revoke' }]);
+  assert.deepEqual(g2.snapshots.at(-1)?.items, [{ author_device_id: 'organizer', item_revision: '2', access_generation: '1', item_id: 'secret-note', kind: 'note', title: 'After revoke' }]);
 
   handle.close();
 });
@@ -396,7 +402,7 @@ test('filters cross-space, invalid, duplicate, and out-of-order events while com
   const revHigh = '9007199254740994';
   const revLow = '9007199254740993';
   const revMax = '18446744073709551615';
-  h.setCatalog({ revision: revHigh, space: { title: 'Test Board', preferred_view: 'board' }, items: [{ item_id: 'hi' }] });
+  h.setCatalog({ revision: revHigh, space: { title: 'Test Board', preferred_view: 'board' }, items: [{ item_id: 'hi', kind: 'note', title: 'Draft' }] });
   h.emitTauri(SPACE_CATALOG_CHANGED_EVENT, { spaceId: 'space-1', revision: revHigh });
   h.emitTauri(SPACE_CATALOG_CHANGED_EVENT, { spaceId: 'space-1', revision: revLow });
   h.emitTauri(SPACE_CATALOG_CHANGED_EVENT, { spaceId: 'space-1', revision: revHigh });
@@ -406,7 +412,7 @@ test('filters cross-space, invalid, duplicate, and out-of-order events while com
   const noticesAfterHigh = g1.peer.dc.sent.slice(baselineSent).filter(m => m.type === 'SPACE_CATALOG_CHANGED');
   assert.deepEqual(noticesAfterHigh, [{ type: 'SPACE_CATALOG_CHANGED', revision: revHigh }]);
 
-  h.setCatalog({ revision: revMax, space: { title: 'Test Board', preferred_view: 'board' }, items: [{ item_id: 'max' }] });
+  h.setCatalog({ revision: revMax, space: { title: 'Test Board', preferred_view: 'board' }, items: [{ item_id: 'max', kind: 'note', title: 'Draft' }] });
   h.emitTauri(SPACE_CATALOG_CHANGED_EVENT, { spaceId: 'space-1', revision: revMax });
   await g1.flush();
   assert.equal(g1.snapshots.at(-1)?.revision, revMax);
@@ -455,7 +461,7 @@ test('stop and restart unregisters old listeners cleanly and subscribes fresh on
   h.setCatalog({
     revision: '3',
     space: { title: 'Test Board', preferred_view: 'board' },
-    items: [{ item_id: 'after-restart' }],
+    items: [{ item_id: 'after-restart', kind: 'note', title: 'Draft' }],
   });
   h.emitTauri(SPACE_CATALOG_CHANGED_EVENT, { spaceId: 'space-1', revision: '3' });
   await g1.flush();

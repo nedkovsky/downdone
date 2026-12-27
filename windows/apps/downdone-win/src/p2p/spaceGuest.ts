@@ -152,6 +152,7 @@ export function joinSpaceGuest(
   }
 
   return {
+    spaceId,
     close: () => end('CANCELLED'),
     async signMove(item: Card, x: number, y: number) {
       if (ended || !organizerId || !signingKey || !canMoveCard(role, item) ||

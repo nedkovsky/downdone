@@ -1,15 +1,11 @@
-import { utf8Decode, utf8Encode } from './crypto.ts';
+import { createCatalogReader, type SpaceCatalog } from '../../../../../Server/signaling/public/assets/space-catalog.js';
 import { joinSpaceGuest } from './spaceGuest.ts';
 import type { SpaceGuestEvent } from './spaceGuest.ts';
 
 export { canMoveCard } from './spaceGuest.ts';
 
 type MoveStatus = 'applied' | 'duplicate' | 'conflict' | 'denied';
-export interface SpaceCatalog {
-  revision: string;
-  space: { title: string; preferred_view: 'board' | 'list' };
-  items: Array<Record<string, unknown> & { item_id: string }>;
-}
+export type { SpaceCatalog };
 export type GuestChannelEvent =
   | { type: 'checking' | 'waitingForApproval' }
   | { type: 'admitted'; role: 'member' | 'viewer' }
@@ -17,106 +13,22 @@ export type GuestChannelEvent =
   | { type: 'moveResult'; id: string; status: MoveStatus | 'timeout' }
   | { type: 'ended'; code: string };
 
-const maxItems = 20000;
-const maxBytes = 64 * 1024 * 1024;
-const maxRevision = 18446744073709551615n;
-
 function invalid(): never { throw new Error('Invalid catalog page'); }
 
-/** Offsets count source rows, including tombstones which aren't sent to the guest. */
 export function catalogReader(
   send: (frame: Uint8Array<ArrayBuffer>) => void, publish: (snapshot: SpaceCatalog) => void,
-  moveResult?: (id: string, status: MoveStatus) => void,
+  moveResult?: (id: string, status: MoveStatus) => void, spaceId?: string, maxFrameBytes?: number,
 ) {
-  let current: SpaceCatalog | undefined;
-  let latest: SpaceCatalog | undefined;
-  let expected = 0;
-  let bytes = 0;
-  let restarts = 0;
-  let committed = -1n;
-  let wanted = -1n;
-  let awaiting = false;
-  const seen = new Set<string>();
-  function request() {
-    awaiting = true;
-    send(utf8Encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST', ...(current && { revision: current.revision, offset: expected }) })));
-  }
+  const reader = createCatalogReader(send, publish, spaceId, maxFrameBytes);
   return {
-    currentItem(item: SpaceCatalog['items'][number]) {
-      return !awaiting && latest?.items.includes(item) === true;
-    },
-    refresh() {
-      if (!awaiting) request();
-    },
+    currentItem: reader.currentItem,
+    refresh: reader.refresh,
     read(data: unknown) {
-      if (!(data instanceof ArrayBuffer) || data.byteLength > 262144) invalid();
-      const page = JSON.parse(utf8Decode(new Uint8Array(data)));
-      if (page.type === 'SPACE_MOVE_RESULT') {
-        if (typeof page.id !== 'string' || !['applied', 'duplicate', 'denied', 'conflict'].includes(page.status)) invalid();
-        moveResult?.(page.id, page.status);
-        return;
-      }
-      if (page.type === 'SPACE_CATALOG_CHANGED') {
-        if (typeof page.revision !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(page.revision) ||
-            BigInt(page.revision) > maxRevision) invalid();
-        if (BigInt(page.revision) > wanted) wanted = BigInt(page.revision);
-        if (!awaiting && latest && page.base === String(committed) &&
-            BigInt(page.revision) === committed + 1n && typeof page.replacement?.item_id === 'string') {
-          const index = latest.items.findIndex(item => item.item_id === page.replacement.item_id);
-          if (index >= 0) {
-            const items = latest.items.slice();
-            items[index] = page.replacement;
-            committed = BigInt(page.revision);
-            latest = { ...latest, revision: page.revision, items };
-            publish(latest);
-            return;
-          }
-        }
-        if (wanted > committed && !awaiting) request();
-        return;
-      }
-      if (!awaiting) invalid();
-      bytes += data.byteLength;
-      if (bytes > maxBytes) invalid();
-      const { type, revision, offset, next, items, space } = page;
-      if (type !== 'SPACE_CATALOG_SNAPSHOT' || typeof revision !== 'string' ||
-          !/^(0|[1-9]\d{0,19})$/.test(revision) || BigInt(revision) > maxRevision || BigInt(revision) < committed ||
-          !Array.isArray(items) || items.length > 250 || typeof space?.title !== 'string' ||
-          !['board', 'list'].includes(space.preferred_view)) invalid();
-      // A changed catalog causes the host to start over at zero instead of mixing pages.
-      if (offset === 0) {
-        if (current && (BigInt(revision) <= BigInt(current.revision) || ++restarts > 8)) invalid();
-        current = { revision, space: { title: space.title, preferred_view: space.preferred_view }, items: [] };
-        expected = 0;
-        seen.clear();
-      }
-      if (!current || offset !== expected || revision !== current.revision || offset + items.length > maxItems ||
-          current.space.title !== space.title || current.space.preferred_view !== space.preferred_view ||
-          current.items.length + items.length > maxItems) invalid();
-      for (const row of items) {
-        if (typeof row?.item_id !== 'string' || !row.item_id || seen.has(row.item_id)) invalid();
-        seen.add(row.item_id);
-        current.items.push(row);
-      }
-      if (next !== undefined) {
-        if (!Number.isSafeInteger(next) || next <= offset || next < offset + items.length || next > maxItems) invalid();
-        expected = next;
-        request();
-        return;
-      }
-      const complete = current;
-      current = undefined;
-      if (BigInt(revision) < wanted) {
-        if (++restarts > 8) invalid();
-        request();
-        return;
-      }
-      awaiting = false;
-      expected = bytes = restarts = 0;
-      committed = BigInt(revision);
-      seen.clear();
-      latest = complete;
-      publish(complete);
+      const page = reader.read(data) as { type?: string; id?: string; status?: MoveStatus } | undefined;
+      if (page === undefined) return;
+      if (page?.type !== 'SPACE_MOVE_RESULT' || typeof page.id !== 'string' || !page.status ||
+          !['applied', 'duplicate', 'denied', 'conflict'].includes(page.status)) invalid();
+      moveResult?.(page.id, page.status);
     },
   };
 }
@@ -173,7 +85,7 @@ export function connectSpaceGuest(
       }, catalog => {
         clearTimeout(timer);
         notify({ type: 'catalog', catalog });
-      }, finishMove);
+      }, finishMove, signal.spaceId, pc?.sctp?.maxMessageSize || 65536);
       refresh();
     };
     dc.onopen = open;
