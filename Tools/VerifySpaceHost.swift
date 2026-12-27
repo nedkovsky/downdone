@@ -137,7 +137,8 @@ struct VerifySpaceHost {
             case let line where line.hasPrefix("revoke-device "):
                 let targetId = String(line.dropFirst("revoke-device ".count))
                 try await manager.revokeHostedDevice(spaceId: id, deviceId: targetId)
-                try reply(["revoked": "true"])
+                let (newLink, newPin) = await host.invitation()
+                try reply(["revoked": "true", "url": newLink.shareableURL.absoluteString, "pin": newPin])
                 continue
             case "rotate": try await manager.rotateHostedInvite(spaceId: id)
             case "manual", "auto":

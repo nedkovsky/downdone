@@ -123,7 +123,11 @@ try {
     let closed = false;
     const failAll = err => {
       closed = true;
-      while (waiters.length) waiters.shift().reject(err);
+      while (waiters.length) {
+        const w = waiters.shift();
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
     };
     const rl = createInterface({ input: proc.stdout });
     rl.on('line', line => {
@@ -162,7 +166,12 @@ try {
         if (proc.exitCode === null && !proc.signalCode) {
           const exited = once(proc, 'exit');
           try { proc.stdin.end('stop\n'); } catch {}
-          await Promise.race([exited, new Promise(r => setTimeout(() => { proc.kill(); r(); }, 3000))]);
+          let killTimer;
+          await Promise.race([
+            exited,
+            new Promise(r => { killTimer = setTimeout(() => { proc.kill(); r(); }, 3000); }),
+          ]);
+          clearTimeout(killTimer);
         }
       },
     };
@@ -196,35 +205,43 @@ try {
     assert.equal(readyA.childRev, seed.childRev);
     assert.equal(readyB.childRev, seed.childRev);
 
-    // Scenario 1: Same-base concurrent move_zone conflict (1 applied, 1 conflict, +1 rev, +1 opLog, no auto-retry).
+    // Scenario 1: Same-base concurrent move_zone conflict via delayed notification (1 applied, 1 conflict, +1 rev, +1 opLog, no auto-retry).
+    let curRev = rev0;
+    let curOpLog = opLog0;
+    let curZoneRev = zoneRev0;
+
     writerB.send('hold-changes on');
     await writerB.next(m => m.event === 'HOLD' && m.on === true);
 
     writerA.send('move-zone 220.5 180.25');
     const resA1 = await writerA.next(m => m.event === 'RESULT');
     assert.equal(resA1.status, 'applied');
-    assert.equal(resA1.revision, String(rev0 + 1n));
+    assert.equal(resA1.revision, String(curRev + 1n));
     assert.equal(resA1.synced, true);
 
     writerB.send('move-zone 340 210');
     const resB1 = await writerB.next(m => m.event === 'RESULT');
     assert.equal(resB1.status, 'conflict');
-    assert.equal(resB1.revision, String(rev0 + 1n));
+    assert.equal(resB1.revision, String(curRev + 1n));
+
+    curRev += 1n;
+    curOpLog += 1;
+    curZoneRev += 1n;
 
     writerB.send('hold-changes off');
     await writerB.next(m => m.event === 'HOLD' && m.on === false);
-    writerB.send(`wait-rev ${rev0 + 1n}`);
+    writerB.send(`wait-rev ${curRev}`);
     const syncedB1 = await writerB.next(m => m.event === 'SYNCED');
     writerA.send('state');
     const stateA1 = await writerA.next(m => m.event === 'STATE');
     tHost.send('inspect-two-writers');
     const host1 = await tHost.next(m => m.opLogCount !== undefined);
 
-    assert.equal(host1.revision, String(rev0 + 1n));
-    assert.equal(Number(host1.opLogCount), opLog0 + 1);
+    assert.equal(host1.revision, String(curRev));
+    assert.equal(Number(host1.opLogCount), curOpLog);
     assert.equal(Number(host1.zoneX), 220.5);
     assert.equal(Number(host1.zoneY), 180.25);
-    assert.equal(host1.zoneRev, String(zoneRev0 + 1n));
+    assert.equal(host1.zoneRev, String(curZoneRev));
     assert.equal(Number(host1.childX), 240.5);
     assert.equal(Number(host1.childY), 210.25);
     assert.equal(host1.childRev, String(childRev0));
@@ -237,12 +254,91 @@ try {
     assert.equal(Number(syncedB1.childX), 240.5);
     console.log('PASS Phase 3.1: same-base concurrent zone move (1 applied, 1 conflict, converged)');
 
+    // Scenario 1b: Truly overlapping same-base writes (both held until ready, released simultaneously).
+    writerA.send(`wait-rev ${curRev}`);
+    await writerA.next(m => m.event === 'SYNCED');
+    writerB.send(`wait-rev ${curRev}`);
+    await writerB.next(m => m.event === 'SYNCED');
+
+    writerA.send('hold-send on');
+    writerB.send('hold-send on');
+    await Promise.all([
+      writerA.next(m => m.event === 'HOLD-SEND-ARMED'),
+      writerB.next(m => m.event === 'HOLD-SEND-ARMED'),
+    ]);
+
+    writerA.send('move-zone 245.5 195.25');
+    writerB.send('move-zone 255.25 185.75');
+    await Promise.all([
+      writerA.next(m => m.event === 'CMD-HELD'),
+      writerB.next(m => m.event === 'CMD-HELD'),
+    ]);
+
+    // Release both without waiting for the first RESULT so both race onto the wire.
+    writerA.send('release-send');
+    writerB.send('release-send');
+    const [raceA, raceB] = await Promise.all([
+      writerA.next(m => m.event === 'RESULT'),
+      writerB.next(m => m.event === 'RESULT'),
+    ]);
+    const raceStatuses = [raceA.status, raceB.status].sort();
+    assert.deepEqual(raceStatuses, ['applied', 'conflict']);
+    const expectedNextRev = curRev + 1n;
+    assert.equal(raceA.revision, String(expectedNextRev));
+    assert.equal(raceB.revision, String(expectedNextRev));
+    const winnerCoords = raceA.status === 'applied' ? { x: 245.5, y: 195.25 } : { x: 255.25, y: 185.75 };
+    const winnerRes = raceA.status === 'applied' ? raceA : raceB;
+    assert.equal(winnerRes.synced, true);
+
+    curRev = expectedNextRev;
+    curOpLog += 1;
+    curZoneRev += 1n;
+
+    writerA.send(`wait-rev ${curRev}`);
+    const syncedRaceA = await writerA.next(m => m.event === 'SYNCED');
+    writerB.send(`wait-rev ${curRev}`);
+    const syncedRaceB = await writerB.next(m => m.event === 'SYNCED');
+    tHost.send('inspect-two-writers');
+    const hostRace = await tHost.next(m => m.opLogCount !== undefined);
+
+    assert.equal(hostRace.revision, String(curRev));
+    assert.equal(Number(hostRace.opLogCount), curOpLog);
+    assert.equal(Number(hostRace.zoneX), winnerCoords.x);
+    assert.equal(Number(hostRace.zoneY), winnerCoords.y);
+    assert.equal(hostRace.zoneRev, String(curZoneRev));
+    assert.equal(Number(hostRace.childX), winnerCoords.x + 20);
+    assert.equal(Number(hostRace.childY), winnerCoords.y + 30);
+    assert.equal(hostRace.childRev, String(childRev0));
+    assert.equal(hostRace.childAuthor, hostDeviceId);
+    for (const s of [syncedRaceA, syncedRaceB]) {
+      assert.equal(s.revision, hostRace.revision);
+      assert.equal(Number(s.zoneX), winnerCoords.x);
+      assert.equal(Number(s.zoneY), winnerCoords.y);
+      assert.equal(s.zoneRev, String(curZoneRev));
+      assert.equal(Number(s.childX), winnerCoords.x + 20);
+      assert.equal(Number(s.childY), winnerCoords.y + 30);
+      assert.equal(s.childRev, String(childRev0));
+      assert.equal(s.childAuthor, hostDeviceId);
+    }
+    console.log(`PASS Phase 3.1b: truly overlapping same-base race (winner=${raceA.status === 'applied' ? 'A' : 'B'}, 1 applied, 1 conflict, converged)`);
+
     // Scenario 2: Post-refresh success + zone-vs-child stale-base race + duplicate replay.
     writerB.send('move-zone 260 190');
     const resB2 = await writerB.next(m => m.event === 'RESULT');
     assert.equal(resB2.status, 'applied');
-    assert.equal(resB2.revision, String(rev0 + 2n));
+    assert.equal(resB2.revision, String(curRev + 1n));
     assert.equal(resB2.synced, true);
+    curRev += 1n;
+    curOpLog += 1;
+    curZoneRev += 1n;
+
+    // Explicit barrier: WriterA must observe curRev before issuing its next write.
+    writerA.send(`wait-rev ${curRev}`);
+    const syncedA2 = await writerA.next(m => m.event === 'SYNCED');
+    assert.equal(Number(syncedA2.zoneX), 260);
+    assert.equal(Number(syncedA2.zoneY), 190);
+    assert.equal(Number(syncedA2.childX), 280);
+    assert.equal(Number(syncedA2.childY), 220);
 
     writerB.send('hold-changes on');
     await writerB.next(m => m.event === 'HOLD' && m.on === true);
@@ -250,40 +346,46 @@ try {
     writerA.send('move-zone 300 200');
     const resA2 = await writerA.next(m => m.event === 'RESULT');
     assert.equal(resA2.status, 'applied');
-    assert.equal(resA2.revision, String(rev0 + 3n));
+    assert.equal(resA2.revision, String(curRev + 1n));
     assert.equal(resA2.synced, true);
+    curRev += 1n;
+    curOpLog += 1;
+    curZoneRev += 1n;
 
-    // WriterB still holds stale base (rev0 + 2) when trying to move child-note -> conflict!
+    // WriterB still holds stale base (curRev - 1) when trying to move child-note -> conflict!
     writerB.send(`move-child ${childId} 350 250`);
     const resBChildConflict = await writerB.next(m => m.event === 'RESULT');
     assert.equal(resBChildConflict.status, 'conflict');
-    assert.equal(resBChildConflict.revision, String(rev0 + 3n));
+    assert.equal(resBChildConflict.revision, String(curRev));
 
     writerB.send('hold-changes off');
     await writerB.next(m => m.event === 'HOLD' && m.on === false);
-    writerB.send(`wait-rev ${rev0 + 3n}`);
+    writerB.send(`wait-rev ${curRev}`);
     await writerB.next(m => m.event === 'SYNCED');
 
     writerB.send(`move-child ${childId} 350 250`);
     const resBChildOk = await writerB.next(m => m.event === 'RESULT');
     assert.equal(resBChildOk.status, 'applied');
-    assert.equal(resBChildOk.revision, String(rev0 + 4n));
+    assert.equal(resBChildOk.revision, String(curRev + 1n));
     assert.equal(resBChildOk.synced, true);
+    curRev += 1n;
+    curOpLog += 1;
+    curZoneRev += 1n;
 
     // Explicit duplicate replay of exact saved bytes & id produces duplicate and zero new opLog entries.
     writerB.send('retry-last');
     const resBDup = await writerB.next(m => m.event === 'RESULT');
     assert.equal(resBDup.status, 'duplicate');
-    assert.equal(resBDup.revision, String(rev0 + 4n));
+    assert.equal(resBDup.revision, String(curRev));
     assert.equal(resBDup.synced, true);
 
     tHost.send('inspect-two-writers');
     const host2 = await tHost.next(m => m.opLogCount !== undefined);
-    assert.equal(host2.revision, String(rev0 + 4n));
-    assert.equal(Number(host2.opLogCount), opLog0 + 4);
+    assert.equal(host2.revision, String(curRev));
+    assert.equal(Number(host2.opLogCount), curOpLog);
     assert.equal(Number(host2.zoneX), 300);
     assert.equal(Number(host2.zoneY), 200);
-    assert.equal(host2.zoneRev, String(zoneRev0 + 4n));
+    assert.equal(host2.zoneRev, String(curZoneRev));
     assert.equal(Number(host2.childX), 350);
     assert.equal(Number(host2.childY), 250);
     assert.equal(host2.childRev, String(childRev0 + 1n));
@@ -292,14 +394,30 @@ try {
     assert.equal(host2.looseExists, 'true');
     console.log('PASS Phase 3.2: post-refresh move, zone-vs-child race, duplicate replay (zero extra opLog)');
 
-    // Scenario 3a: Disconnect after write before ACK -> unknown + new identity retry rejected.
+    // Scenario 3a: Explicit barrier on both writers before WriterA's write + disconnect before ACK -> unknown.
+    writerA.send(`wait-rev ${curRev}`);
+    const preA3a = await writerA.next(m => m.event === 'SYNCED');
+    writerB.send('state');
+    const preB3a = await writerB.next(m => m.event === 'STATE');
+    for (const s of [preA3a, preB3a]) {
+      assert.equal(s.revision, String(curRev));
+      assert.equal(Number(s.zoneX), 300);
+      assert.equal(Number(s.zoneY), 200);
+      assert.equal(Number(s.childX), 350);
+      assert.equal(Number(s.childY), 250);
+      assert.equal(s.childRev, String(childRev0 + 1n));
+    }
+
     writerA.send('drop-incoming-after-send on');
     await writerA.next(m => m.event === 'DROP-ARMED');
     writerA.send('move-zone 410 275');
     await writerA.next(m => m.event === 'CMD-SENT');
+    curRev += 1n;
+    curOpLog += 1;
+    curZoneRev += 1n;
 
-    // Confirm host applied & WriterB synced rev0 + 5 BEFORE dropping WriterA.
-    writerB.send(`wait-rev ${rev0 + 5n}`);
+    // Confirm host applied & WriterB synced curRev BEFORE dropping WriterA.
+    writerB.send(`wait-rev ${curRev}`);
     const syncedB5 = await writerB.next(m => m.event === 'SYNCED');
     assert.equal(Number(syncedB5.zoneX), 410);
     assert.equal(Number(syncedB5.zoneY), 275);
@@ -316,9 +434,9 @@ try {
     const { client: writerA2, ready: readyA2 } = await startWriter('WriterA2', seed.url, seed.pin);
     tHost.send('inspect-two-writers');
     const hostA2 = await tHost.next(m => m.opLogCount !== undefined);
-    assert.ok(BigInt(readyA2.revision) >= rev0 + 5n);
+    assert.ok(BigInt(readyA2.revision) >= curRev);
     assert.equal(readyA2.revision, hostA2.revision);
-    assert.equal(Number(hostA2.opLogCount), opLog0 + 5);
+    assert.equal(Number(hostA2.opLogCount), curOpLog);
     assert.equal(Number(readyA2.zoneX), 410);
     assert.equal(Number(readyA2.childX), 460);
     writerA2.send(`retry-prepared ${resAUnk.preparedB64}`);
@@ -338,8 +456,8 @@ try {
     const restarted = await tHost.next(m => m.url && m.pin);
     tHost.send('inspect-two-writers');
     const hostRestart = await tHost.next(m => m.opLogCount !== undefined);
-    assert.ok(BigInt(hostRestart.revision) >= rev0 + 5n);
-    assert.equal(Number(hostRestart.opLogCount), opLog0 + 5);
+    assert.ok(BigInt(hostRestart.revision) >= curRev);
+    assert.equal(Number(hostRestart.opLogCount), curOpLog);
     const { client: writerRestart, ready: readyRestart } = await startWriter('WriterRestart', restarted.url, restarted.pin);
     assert.equal(readyRestart.revision, hostRestart.revision);
     assert.equal(Number(readyRestart.zoneX), 410);
@@ -351,7 +469,7 @@ try {
     await writerRestart.stop();
     console.log('PASS Phase 3.3b: host save and restart preserve canvas state and authorship');
 
-    // Scenario 3c: Revoke during pending write -> unknown + SPACE_ACCESS_DENIED + cannot send further writes.
+    // Scenario 3c: Revoke during pending write (after send) -> unknown + channel closed + cannot send further writes.
     const { client: writerRevoke, ready: readyRevoke } = await startWriter('WriterRevoke', restarted.url, restarted.pin);
     writerRevoke.send('drop-incoming-after-send on');
     await writerRevoke.next(m => m.event === 'DROP-ARMED');
@@ -370,6 +488,35 @@ try {
     assert.equal(canSendAfter.value, false);
     await writerRevoke.stop();
     console.log('PASS Phase 3.3c: revoke during pending write resolves unknown and disables further sends');
+
+    // Scenario 3d: Hold command before revoke -> confirm revoke on Host -> zero write applied from revoked guest.
+    const { client: writerHeld, ready: readyHeld } = await startWriter('WriterRevokeHeld', revokedReply.url, revokedReply.pin);
+    writerHeld.send('hold-send on');
+    await writerHeld.next(m => m.event === 'HOLD-SEND-ARMED');
+    writerHeld.send('move-zone 430 290');
+    await writerHeld.next(m => m.event === 'CMD-HELD');
+    tHost.send('inspect-two-writers');
+    const beforeRevoke = await tHost.next(m => m.opLogCount !== undefined);
+    tHost.send(`revoke-device ${readyHeld.deviceId}`);
+    const revokedHeldReply = await tHost.next(m => m.revoked === 'true');
+    assert.equal(revokedHeldReply.revoked, 'true');
+    writerHeld.send('release-send');
+    const heldRes = await writerHeld.next(m => m.event === 'RESULT');
+    assert.equal(heldRes.status, 'unknown');
+    assert.equal(heldRes.synced, false);
+    const heldEnded = await writerHeld.next(m => m.event === 'ENDED');
+    assert.ok(heldEnded.code);
+    writerHeld.send('can-send');
+    const canSendHeld = await writerHeld.next(m => m.event === 'CAN-SEND');
+    assert.equal(canSendHeld.value, false);
+    await writerHeld.stop();
+    tHost.send('inspect-two-writers');
+    const afterRevoke = await tHost.next(m => m.opLogCount !== undefined);
+    assert.equal(afterRevoke.opLogCount, beforeRevoke.opLogCount);
+    assert.equal(afterRevoke.zoneX, beforeRevoke.zoneX);
+    assert.equal(afterRevoke.zoneY, beforeRevoke.zoneY);
+    assert.equal(afterRevoke.zoneRev, beforeRevoke.zoneRev);
+    console.log('PASS Phase 3.3d: command held until revoke produces zero writes on Host');
 
     await tHost.stop();
   } finally {

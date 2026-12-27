@@ -284,7 +284,10 @@ struct VerifySpaceGuest {
         private var heldChanges: [Data] = []
         private var dropAfterNextCommand = false
         private var droppingIncoming = false
+        private var holdNextSend = false
+        private var heldOutgoing: Data?
         var onCommandSent: (@Sendable () -> Void)?
+        var onCommandHeld: (@Sendable () -> Void)?
 
         init(base: any P2PDataChannelTransport) {
             self.base = base
@@ -343,7 +346,27 @@ struct VerifySpaceGuest {
             lock.unlock()
         }
 
+        func armHoldNextSend() {
+            lock.lock()
+            holdNextSend = true
+            lock.unlock()
+        }
+
+        func releaseHeldSend() -> Bool {
+            lock.lock()
+            let held = heldOutgoing
+            heldOutgoing = nil
+            holdNextSend = false
+            lock.unlock()
+            guard let held, base.isOpen else { return false }
+            return (try? base.send(held)) != nil
+        }
+
         func forceClose() {
+            lock.lock()
+            heldOutgoing = nil
+            holdNextSend = false
+            lock.unlock()
             base.close()
         }
 
@@ -359,17 +382,31 @@ struct VerifySpaceGuest {
         func setBufferedAmountLowThreshold(_ bytes: Int) { base.setBufferedAmountLowThreshold(bytes) }
         func waitForDrain(timeoutSeconds: TimeInterval) async { await base.waitForDrain(timeoutSeconds: timeoutSeconds) }
         func close() {
+            lock.lock()
+            heldOutgoing = nil
+            holdNextSend = false
+            lock.unlock()
             pumpTask?.cancel()
             base.close()
         }
 
         func send(_ data: Data) throws {
             lock.lock()
+            let shouldHold = holdNextSend
             let shouldDrop = dropAfterNextCommand
             lock.unlock()
-            if shouldDrop,
+            if (shouldHold || shouldDrop),
                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                obj["type"] as? String == "SPACE_ZONE_COMMAND" {
+                if shouldHold {
+                    lock.lock()
+                    holdNextSend = false
+                    heldOutgoing = data
+                    let cb = onCommandHeld
+                    lock.unlock()
+                    cb?()
+                    return
+                }
                 try base.send(data)
                 lock.lock()
                 dropAfterNextCommand = false
@@ -507,6 +544,9 @@ struct VerifySpaceGuest {
             wrapped.onCommandSent = {
                 emitJSON(["event": "CMD-SENT"])
             }
+            wrapped.onCommandHeld = {
+                VerifySpaceGuest.emitJSON(["event": "CMD-HELD"])
+            }
             Task { await state.setWrapper(wrapped) }
             return wrapped
         }
@@ -569,6 +609,12 @@ struct VerifySpaceGuest {
             case "drop-incoming-after-send":
                 await state.getWrapper()?.armDropIncomingAfterSend()
                 emitJSON(["event": "DROP-ARMED"])
+            case "hold-send":
+                await state.getWrapper()?.armHoldNextSend()
+                emitJSON(["event": "HOLD-SEND-ARMED"])
+            case "release-send":
+                let sent = await state.getWrapper()?.releaseHeldSend() ?? false
+                emitJSON(["event": "CMD-RELEASED", "sent": sent])
             case "force-close":
                 await state.getWrapper()?.forceClose()
                 emitJSON(["event": "CLOSED"])
