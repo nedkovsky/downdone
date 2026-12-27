@@ -479,16 +479,18 @@ actor SharedSpaceHostSession {
                     case .denied:
                         response["status"] = "denied"
                     }
-                    let replyData = try JSONEncoder().encode(response)
-                    guard replyData.count <= min(512, channel.transport.negotiatedMaxMessageSize) else {
-                        throw Failure.invalidMessage
-                    }
                     if let active = channels[id], active.nonce == nonce {
-                        do { try active.transport.send(replyData) }
-                        catch { if channels[id]?.nonce == nonce { closeChannel(id) } }
+                        do {
+                            let replyData = try JSONEncoder().encode(response)
+                            guard replyData.count <= min(512, active.transport.negotiatedMaxMessageSize) else {
+                                throw Failure.invalidMessage
+                            }
+                            try active.transport.send(replyData)
+                        } catch {
+                            // The write already committed. Only the sender loses its channel.
+                            if channels[id]?.nonce == nonce { closeChannel(id) }
+                        }
                     }
-                    // Broadcast to all subscribed guests (including author after reply)
-                    // even if the sender disconnected right after committing.
                     if let rev = appliedRevision {
                         catalogChanged(rev)
                         await notify?()

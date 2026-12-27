@@ -4236,7 +4236,7 @@ struct VerifyStage7Spaces {
         var sentFrames: [Data] = []
         var isOpen: Bool { lock.lock(); defer { lock.unlock() }; return open && !closed }
         var bufferedAmount: Int { 0 }
-        var negotiatedMaxMessageSize: Int { 16384 }
+        var negotiatedMaxMessageSize = 16384
         var localSDP: String? { nil }
         var remoteSDP: String? { nil }
         init() {
@@ -4682,6 +4682,13 @@ struct VerifyStage7Spaces {
         let cfMsg = try JSONSerialization.jsonObject(with: t2.snapshot()[0]) as! [String: Any]
         check(cfMsg["status"] as? String == "conflict" && cfMsg["revision"] as? String == String(rev2),
               "conflict reports current revision without broadcast")
+        t2.clear()
+        let reader = MockZoneTransport()
+        await host.attachTestChannel(id: viewer.deviceId, nonce: "reader", transport: reader,
+                                     verifiedKey: viewer.publicKeyB64)
+        check(await host.deliverTestEvent(.dataChannelMessage(syncV2), id: viewer.deviceId, nonce: "reader"),
+              "viewer subscribes before the oversized result test")
+        reader.clear()
         #else
         let rev2 = before.space.catalogRevision + 2
         let secondMove = try sign(m1, id: "op-m1-mv2", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 2, worldOrigin: .init(x: 90, y: 95)))
@@ -4703,7 +4710,21 @@ struct VerifyStage7Spaces {
         try store.saveSpaceDocument(bigDoc)
         let opLogBefore = bigDoc.opLog.count
         let move100 = try sign(m2, id: "op-move-100", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 3, worldOrigin: .init(x: -40.5, y: 88.25)))
+        #if DEBUG
+        t2.negotiatedMaxMessageSize = 32
+        let largeMoveFrame = try encodeFrame(["type": "SPACE_ZONE_COMMAND", "operation": String(decoding: try JSONEncoder().encode(move100), as: UTF8.self)])
+        check(!(await host.deliverTestEvent(.dataChannelMessage(largeMoveFrame), id: m2.deviceId, nonce: "n2")),
+              "sender closes when the zone result exceeds its negotiated limit")
+        check(!t2.isOpen && t2.snapshot().isEmpty, "oversized result is never sent")
+        let readerUpdates = try reader.snapshot().map { try JSONDecoder().decode([String: String].self, from: $0) }
+        check(reader.isOpen && readerUpdates == [["type": "SPACE_CATALOG_CHANGED", "revision": String(rev2 + 1)]],
+              "oversized result still notifies the other reader exactly once")
+        await host.catalogChanged(rev2 + 1)
+        check(reader.snapshot().count == 1, "host reload does not repeat the oversized result notification")
+        check(notifyBox.count == 3, "oversized result still refreshes the host after commit")
+        #else
         check(try applyZone(m2, op: move100) == .applied(revision: rev2 + 1), "100-card zone move applied")
+        #endif
         let moved100 = try store.loadSpaceDocument(spaceId: sid)!
         check(moved100.opLog.count == opLogBefore + 1
               && moved100.canvasZone("org-zone")?.revision == 4
