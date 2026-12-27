@@ -2,6 +2,9 @@ import { utf8Decode, utf8Encode } from './crypto.ts';
 import { joinSpaceGuest } from './spaceGuest.ts';
 import type { SpaceGuestEvent } from './spaceGuest.ts';
 
+export { canMoveCard } from './spaceGuest.ts';
+
+type MoveStatus = 'applied' | 'duplicate' | 'conflict' | 'denied';
 export interface SpaceCatalog {
   revision: string;
   space: { title: string; preferred_view: 'board' | 'list' };
@@ -11,6 +14,7 @@ export type GuestChannelEvent =
   | { type: 'checking' | 'waitingForApproval' }
   | { type: 'admitted'; role: 'member' | 'viewer' }
   | { type: 'catalog'; catalog: SpaceCatalog }
+  | { type: 'moveResult'; id: string; status: MoveStatus | 'timeout' }
   | { type: 'ended'; code: string };
 
 const maxItems = 20000;
@@ -20,7 +24,10 @@ const maxRevision = 18446744073709551615n;
 function invalid(): never { throw new Error('Invalid catalog page'); }
 
 /** Offsets count source rows, including tombstones which aren't sent to the guest. */
-export function catalogReader(send: (frame: Uint8Array<ArrayBuffer>) => void, publish: (snapshot: SpaceCatalog) => void) {
+export function catalogReader(
+  send: (frame: Uint8Array<ArrayBuffer>) => void, publish: (snapshot: SpaceCatalog) => void,
+  moveResult?: (id: string, status: MoveStatus) => void,
+) {
   let current: SpaceCatalog | undefined;
   let latest: SpaceCatalog | undefined;
   let expected = 0;
@@ -35,12 +42,20 @@ export function catalogReader(send: (frame: Uint8Array<ArrayBuffer>) => void, pu
     send(utf8Encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST', ...(current && { revision: current.revision, offset: expected }) })));
   }
   return {
+    currentItem(item: SpaceCatalog['items'][number]) {
+      return !awaiting && latest?.items.includes(item) === true;
+    },
     refresh() {
       if (!awaiting) request();
     },
     read(data: unknown) {
       if (!(data instanceof ArrayBuffer) || data.byteLength > 262144) invalid();
       const page = JSON.parse(utf8Decode(new Uint8Array(data)));
+      if (page.type === 'SPACE_MOVE_RESULT') {
+        if (typeof page.id !== 'string' || !['applied', 'duplicate', 'denied', 'conflict'].includes(page.status)) invalid();
+        moveResult?.(page.id, page.status);
+        return;
+      }
       if (page.type === 'SPACE_CATALOG_CHANGED') {
         if (typeof page.revision !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(page.revision) ||
             BigInt(page.revision) > maxRevision) invalid();
@@ -118,6 +133,8 @@ export function connectSpaceGuest(
   let channel: RTCDataChannel | undefined;
   let reader: ReturnType<typeof catalogReader> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let signing = false;
+  let pendingMove: { id: string; timer: ReturnType<typeof setTimeout> } | undefined;
   let ended = false;
   let remoteReady = false;
   let queue = Promise.resolve();
@@ -127,6 +144,8 @@ export function connectSpaceGuest(
     if (ended) return;
     ended = true;
     clearTimeout(timer);
+    clearTimeout(pendingMove?.timer);
+    pendingMove = undefined;
     early.length = 0;
     reader = undefined;
     channel?.close();
@@ -154,7 +173,7 @@ export function connectSpaceGuest(
       }, catalog => {
         clearTimeout(timer);
         notify({ type: 'catalog', catalog });
-      });
+      }, finishMove);
       refresh();
     };
     dc.onopen = open;
@@ -211,5 +230,31 @@ export function connectSpaceGuest(
       }
     }).catch(() => end('NEGOTIATION_FAILED'));
   }
-  return { close: () => end('CANCELLED'), refresh };
+  function finishMove(id: string, status: MoveStatus | 'timeout') {
+    if (ended || pendingMove?.id !== id) return;
+    clearTimeout(pendingMove.timer);
+    pendingMove = undefined;
+    if (status !== 'applied') refresh();
+    if (!ended) notify({ type: 'moveResult', id, status });
+  }
+  async function move(item: SpaceCatalog['items'][number], x: number, y: number) {
+    if (ended || signing || pendingMove || channel?.readyState !== 'open' || !reader?.currentItem(item)) {
+      throw new Error('Card is unavailable or a move is pending');
+    }
+    signing = true;
+    try {
+      const { id, frame } = await signal.signMove(item, x, y);
+      if (ended || channel.readyState !== 'open' || !reader.currentItem(item)) throw new Error('Card changed');
+      pendingMove = { id, timer: setTimeout(() => finishMove(id, 'timeout'), 10000) };
+      try { channel.send(frame); } catch (error) {
+        clearTimeout(pendingMove.timer);
+        pendingMove = undefined;
+        throw error;
+      }
+      return id;
+    } finally {
+      signing = false;
+    }
+  }
+  return { close: () => end('CANCELLED'), refresh, move };
 }

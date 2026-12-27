@@ -1,5 +1,5 @@
 import {
-  DEFAULT_SIGNALING_ORIGIN, base64UrlDecode, base64UrlEncode, concatBytes,
+  DEFAULT_SIGNALING_ORIGIN, base64UrlDecode, base64UrlEncode, bytesToHex, concatBytes,
   randomBytes, utf8Encode, validateStunOnlyIceServers, zeroize,
 } from './crypto.ts';
 import type { StunIceServer } from './crypto.ts';
@@ -11,6 +11,23 @@ export type SpaceGuestEvent =
   | { type: 'offer'; sdp: string }
   | { type: 'ice'; candidate: RTCIceCandidateInit }
   | { type: 'ended'; code: string };
+
+type Card = Record<string, unknown> & { item_id: string };
+
+function uint64(value: unknown): value is string {
+  return typeof value === 'string' && /^(0|[1-9]\d{0,19})$/.test(value) && BigInt(value) <= 18446744073709551615n;
+}
+
+export function canMoveCard(role: string, item: Card) {
+  return role === 'member' && item?.zone_id == null && !item?.deleted &&
+    typeof item?.item_id === 'string' && item.item_id.length > 0 &&
+    !/[|\x00-\x1f\x7f]/.test(item.item_id) && utf8Encode(item.item_id).length <= 128 &&
+    uint64(item.item_revision) && uint64(item.access_generation) &&
+    Number.isFinite(item.board_x) && Number.isFinite(item.board_y) &&
+    typeof item.board_width === 'number' && Number.isFinite(item.board_width) && item.board_width > 0 &&
+    typeof item.board_height === 'number' && Number.isFinite(item.board_height) && item.board_height > 0 &&
+    Number.isSafeInteger(item.board_z_index);
+}
 
 function parseInvitation(link: string) {
   const url = new URL(link);
@@ -36,6 +53,7 @@ export function joinSpaceGuest(
   const deviceId = crypto.randomUUID();
   const ws = openSocket(url);
   let organizerId = '';
+  let role: 'member' | 'viewer' = 'viewer';
   let challenge = '';
   let signingKey: CryptoKey | undefined;
   let iceServers: StunIceServer[] | undefined;
@@ -100,6 +118,7 @@ export function joinSpaceGuest(
               || typeof msg.organizerDeviceId !== 'string' || typeof msg.organizerPublicKeyB64 !== 'string'
               || !['member', 'viewer'].includes(msg.role)) return end('INVALID_ADMISSION');
           organizerId = msg.organizerDeviceId;
+          role = msg.role;
           clearTimeout(timer);
           notify({ type: 'admitted', role: msg.role, deviceId, organizerId, signingKey, iceServers,
             organizerPublicKey: msg.organizerPublicKeyB64 });
@@ -134,6 +153,31 @@ export function joinSpaceGuest(
 
   return {
     close: () => end('CANCELLED'),
+    async signMove(item: Card, x: number, y: number) {
+      if (ended || !organizerId || !signingKey || !canMoveCard(role, item) ||
+          !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('Card cannot be moved');
+      const base = item.item_revision;
+      const generation = item.access_generation;
+      const position = { x, y, width: item.board_width, height: item.board_height, z_index: item.board_z_index };
+      const fields = {
+        op_id: 'op-' + crypto.randomUUID(), space_id: spaceId, author_device_id: deviceId,
+        action: 'move_item', target_item_id: item.item_id, created_at_ms: Date.now(),
+        payload_json: JSON.stringify({ board_position: position }),
+      };
+      const digest = await crypto.subtle.digest('SHA-256', utf8Encode(fields.payload_json));
+      const canonical = [fields.op_id, spaceId, deviceId, base, fields.action, fields.target_item_id,
+        generation, fields.created_at_ms, bytesToHex(new Uint8Array(digest))].join('|');
+      const signed = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signingKey,
+        utf8Encode('DownDone-Space-Op-v1\0' + canonical));
+      if (ended) throw new Error('Guest disconnected');
+      const signature_b64 = base64UrlEncode(new Uint8Array(signed));
+      // Preserve the exact decimal bytes for native UInt64 fields, even above Number.MAX_SAFE_INTEGER.
+      const operation = JSON.stringify({ ...fields, signature_b64 }).slice(0, -1) +
+        `,"base_item_revision":${base},"access_generation":${generation}}`;
+      const frame = utf8Encode(JSON.stringify({ type: 'SPACE_MOVE', operation }));
+      if (frame.byteLength > 4096) throw new Error('Move frame too large');
+      return { id: fields.op_id, frame };
+    },
     answer: (sdp: string) => {
       if (!organizerId || !signingKey || ended) throw new Error('Not admitted');
       const message = utf8Encode(`dd-space-answer-v1:${spaceId}:${challenge}:${deviceId}:${sdp}`);

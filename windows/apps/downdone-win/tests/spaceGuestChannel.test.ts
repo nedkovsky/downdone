@@ -142,3 +142,83 @@ test('single-row update preserves previous snapshot, revision gaps request fresh
   assert.equal(results.length, 2);
   assert.equal(requests.length, 2);
 });
+
+test('member signs the current row, matches move replies by ID and refreshes on conflict', async t => {
+  const { canonicalOperationBytes } = await import('../../../../Server/signaling/public/assets/space-join.js');
+  const { canMoveCard } = await import('../src/p2p/spaceGuestChannel.ts');
+  const events = [], writes = [];
+  const bus = new EventEmitter();
+  const outgoing = on(bus, 'join');
+  const socket = { send: raw => bus.emit('join', JSON.parse(raw)), close() {} };
+  const incoming = msg => socket.onmessage({ data: JSON.stringify(msg) });
+  const peer = { close() {} };
+  const channel = {
+    label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null, readyState: 'open',
+    close() { this.readyState = 'closed'; }, send(data) { writes.push(parse(data)); },
+  };
+  const guest = connectSpaceGuest('https://dd.denbych.com/space/space-demo?i=test#' + randomBytes(32).toString('base64url'),
+    'Guest', '0023', e => events.push(e), () => peer, () => socket);
+  t.after(guest.close);
+  incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+  const { deviceId, publicKeyB64 } = (await outgoing.next()).value[0];
+  incoming({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+  incoming({ type: 'SPACE_ADMITTED', peerId: deviceId, role: 'member', organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+  peer.ondatachannel({ channel });
+  const card = { ...row(1), board_x: 11, board_y: -1, board_width: 250, board_height: 120,
+    board_z_index: 3, item_revision: '9007199254740993', access_generation: '18446744073709551615' };
+  const publish = () => channel.onmessage({ data: frame({ items: [card] }) });
+  publish();
+  const item = events.at(-1).catalog.items[0];
+  assert.ok(canMoveCard('member', item));
+  assert.equal(canMoveCard('viewer', item), false);
+  for (const changes of [{ zone_id: 'zone' }, { deleted: true }, { board_width: -1 }, { board_x: NaN },
+      { board_z_index: 1.5 }, { item_id: 'bad|id' }, { item_revision: '1,"key":2' },
+      { access_generation: '18446744073709551616' }]) {
+    assert.equal(canMoveCard('member', { ...card, ...changes }), false);
+  }
+  await assert.rejects(guest.move(item, Infinity, 12));
+  await assert.rejects(guest.move({ ...item }, 1, 2));
+  const request = guest.move(item, -5, 123.25);
+  await assert.rejects(guest.move(item, 1, 2));
+  const id = await request;
+  assert.equal(writes.length, 2);
+  const { type, operation } = writes.at(-1);
+  assert.equal(type, 'SPACE_MOVE');
+  assert.match(operation, /"base_item_revision":9007199254740993,"access_generation":18446744073709551615}/);
+  const op = JSON.parse(operation);
+  assert.equal(op.op_id, id);
+  assert.equal(op.space_id, 'space-demo');
+  assert.equal(op.author_device_id, deviceId);
+  assert.equal(op.target_item_id, card.item_id);
+  assert.equal(op.action, 'move_item');
+  assert.deepEqual(JSON.parse(op.payload_json), {
+    board_position: { x: -5, y: 123.25, width: 250, height: 120, z_index: 3 },
+  });
+  // Decode the two fields without rounding them into JavaScript numbers.
+  const canonical = await canonicalOperationBytes({ ...op, base_item_revision: card.item_revision,
+    access_generation: card.access_generation });
+  const key = await crypto.subtle.importKey('raw', Buffer.from(publicKeyB64, 'base64url'),
+    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key,
+    Buffer.from(op.signature_b64, 'base64url'), canonical));
+  const respond = (id, status) => channel.onmessage({ data: frame({ type: 'SPACE_MOVE_RESULT', id, status }) });
+  respond('wrong-id', 'applied');
+  await assert.rejects(guest.move(item, 1, 2));
+  respond(id, 'conflict');
+  assert.deepEqual(events.at(-1), { type: 'moveResult', id, status: 'conflict' });
+  assert.deepEqual(writes.at(-1), { type: 'SPACE_SYNC_REQUEST' });
+  await assert.rejects(guest.move(item, 1, 2));
+  publish();
+  await assert.rejects(guest.move(item, 1, 2));
+  const current = events.at(-1).catalog.items[0];
+  const second = await guest.move(current, 1, 2);
+  respond(second, 'applied');
+  assert.deepEqual(events.at(-1), { type: 'moveResult', id: second, status: 'applied' });
+  assert.equal(current.board_x, 11);
+  const stale = guest.move(current, 3, 4);
+  guest.refresh();
+  await assert.rejects(stale);
+  assert.equal(writes.filter(m => m.type === 'SPACE_MOVE').length, 2);
+  guest.close();
+  await assert.rejects(guest.move(current, 1, 2));
+});
