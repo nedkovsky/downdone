@@ -1,4 +1,5 @@
 use downdone_core::spaces::{
+    host,
     sync::{
         default_board_position, SharedSpaceMoveItemPayload, SharedSpaceOpOutcome,
         SharedSpaceSyncEngine, SharedSpaceSyncError,
@@ -188,10 +189,66 @@ fn guest_translation_preserves_other_authors_cards_and_authenticates_retries() {
         assert!(apply(&attack).is_err());
     }
     assert_eq!(load(), before);
-    assert!(matches!(
-        apply(&op),
-        Ok(SharedSpaceOpOutcome::Applied { sequence: 1, .. })
-    ));
+
+    let key = guest.public_key_b64();
+    let send = |identity: &SpaceDeviceIdentity, peer_key: &str, operation: &SpaceOperation| {
+        let reply = host::guest_move(
+            &store,
+            identity,
+            sid,
+            &guest.device_id,
+            peer_key,
+            &serde_json::to_string(operation).unwrap(),
+            11,
+        )
+        .unwrap();
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()
+    };
+    let page = host::catalog_page(
+        &store,
+        &owner,
+        sid,
+        &guest.device_id,
+        &key,
+        None,
+        0,
+        16384,
+        11,
+    )
+    .unwrap();
+    let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+    assert_eq!(page["items"][0]["item_revision"], "1");
+    assert_eq!(
+        page["items"][0]["access_generation"],
+        doc.space.access_generation.to_string()
+    );
+    assert_eq!(page["items"][1]["zone_id"], "zone-one");
+    assert!(host::guest_move(
+        &store,
+        &owner,
+        sid,
+        &guest.device_id,
+        &key,
+        &" ".repeat(4097),
+        11
+    )
+    .is_err());
+    assert_eq!(send(&guest, &key, &op)["status"], "denied");
+    assert_eq!(
+        send(&owner, &owner.public_key_b64(), &op)["status"],
+        "denied"
+    );
+    assert_eq!(load(), before);
+    let result = send(&owner, &key, &op);
+    assert_eq!(
+        result,
+        serde_json::json!({"type":"SPACE_MOVE_RESULT","id":op.op_id,"revision":load().space.catalog_revision.to_string(),"status":"applied"})
+    );
+    assert_eq!(send(&owner, &key, &op)["status"], "duplicate");
+    assert_eq!(
+        send(&owner, &owner.public_key_b64(), &op)["status"],
+        "denied"
+    );
     let accepted = load();
     assert_eq!(
         accepted.items[0],
@@ -246,6 +303,7 @@ fn guest_translation_preserves_other_authors_cards_and_authenticates_retries() {
             accepted_position: Some(moved),
         }
     );
+    assert_eq!(send(&owner, &key, &stale)["status"], "conflict");
     assert_eq!(load(), accepted);
     access
         .change_member_role(
@@ -262,6 +320,7 @@ fn guest_translation_preserves_other_authors_cards_and_authenticates_retries() {
             SharedSpaceAccessError::StaleAccessGeneration
         ))
     ));
+    assert_eq!(send(&owner, &key, &op)["status"], "denied");
     let current = guest
         .sign_operation(SpaceOperation {
             access_generation: load().space.access_generation,

@@ -165,26 +165,7 @@ pub fn catalog_page(
     use serde_json::json;
     let doc =
         SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
-    if doc.space.space_id != space_id
-        || doc.space.organizer_device_id != identity.device_id
-        || peer_id == identity.device_id
-        || !doc.members.iter().any(|m| {
-            m.device_id == identity.device_id
-                && m.public_key_b64 == identity.public_key_b64()
-                && m.role == SpaceRole::Organizer
-                && m.status == MembershipStatus::Approved
-                && m.access_generation == doc.space.access_generation
-        })
-        || !doc.members.iter().any(|m| {
-            m.device_id == peer_id
-                && m.public_key_b64 == peer_key
-                && m.role != SpaceRole::Organizer
-                && m.status == MembershipStatus::Approved
-                && m.access_generation == doc.space.access_generation
-        })
-    {
-        return Err(Error::UnauthorizedRole);
-    }
+    check_channel(&doc, identity, space_id, peer_id, peer_key)?;
     let current = doc.space.catalog_revision.to_string();
     let start = if revision == Some(current.as_str()) {
         offset
@@ -214,8 +195,12 @@ pub fn catalog_page(
         }
         let mut row = json!({
             "item_id": item.item_id, "kind": item.kind, "author_device_id": item.author_device_id,
-            "title": item.title
+            "title": item.title, "item_revision": item.revision.to_string(),
+            "access_generation": doc.space.access_generation.to_string()
         });
+        if let Some(zone) = &item.zone_id {
+            row["zone_id"] = json!(zone);
+        }
         if let Some(owner) = doc
             .members
             .iter()
@@ -261,4 +246,70 @@ pub fn catalog_page(
         return Err(Error::Store("Catalog frame too large".into()));
     }
     Ok(page)
+}
+
+pub(super) fn check_channel(
+    doc: &super::SharedSpaceDocument,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+) -> Result<(), Error> {
+    if doc.space.space_id != space_id
+        || doc.space.organizer_device_id != identity.device_id
+        || peer_id == identity.device_id
+        || !doc.members.iter().any(|m| {
+            m.device_id == identity.device_id
+                && m.public_key_b64 == identity.public_key_b64()
+                && m.role == SpaceRole::Organizer
+                && m.status == MembershipStatus::Approved
+                && m.access_generation == doc.space.access_generation
+        })
+        || !doc.members.iter().any(|m| {
+            m.device_id == peer_id
+                && m.public_key_b64 == peer_key
+                && m.role != SpaceRole::Organizer
+                && m.status == MembershipStatus::Approved
+                && m.access_generation == doc.space.access_generation
+        })
+    {
+        return Err(Error::UnauthorizedRole);
+    }
+    Ok(())
+}
+
+/// Decode from the original JSON string so signed UInt64 values are never rounded by JS.
+pub fn guest_move(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    operation_json: &str,
+    now: i64,
+) -> Result<String, Error> {
+    use super::sync::{SharedSpaceOpOutcome, SharedSpaceSyncEngine};
+    use serde_json::json;
+    if operation_json.len() > 4096 {
+        return Err(Error::UnauthorizedRole);
+    }
+    let op: super::SpaceOperation =
+        serde_json::from_str(operation_json).map_err(|_| Error::UnauthorizedRole)?;
+    super::models::validate_identifier(&op.op_id, "op_id", 128)?;
+    let access = SharedSpaceAccessController::new(store);
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let result = sync.apply_channel_move(space_id, identity, peer_id, peer_key, &op, now);
+    let mut reply = json!({"type":"SPACE_MOVE_RESULT","id":op.op_id});
+    reply["status"] = match result {
+        Ok(SharedSpaceOpOutcome::Applied {
+            catalog_revision, ..
+        }) => {
+            reply["revision"] = json!(catalog_revision.to_string());
+            json!("applied")
+        }
+        Ok(SharedSpaceOpOutcome::Duplicate { .. }) => json!("duplicate"),
+        Ok(SharedSpaceOpOutcome::PositionConflict { .. }) => json!("conflict"),
+        _ => json!("denied"),
+    };
+    Ok(reply.to_string())
 }

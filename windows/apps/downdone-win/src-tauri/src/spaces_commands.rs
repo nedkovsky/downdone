@@ -1003,3 +1003,23 @@ pub fn spaces_host_catalog(
     )
     .map_err(|_| err("spaces", "Catalog unavailable"))
 }
+
+#[tauri::command]
+pub fn spaces_host_move(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    peer_id: String,
+    peer_key: String,
+    operation_json: String,
+) -> Result<String, CommandError> {
+    host::guest_move(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &peer_id,
+        &peer_key,
+        &operation_json,
+        Utc::now().timestamp_millis(),
+    )
+    .map_err(|_| err("spaces", "Invalid movement request"))
+}

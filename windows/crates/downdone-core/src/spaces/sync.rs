@@ -429,7 +429,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         op: &SpaceOperation,
         now_ms: i64,
     ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
-        self.apply_operation(space_id, op, None, now_ms)
+        self.apply_operation(space_id, op, None, None, now_ms)
     }
 
     /// Bind guest operations to the already authenticated DataChannel identity.
@@ -440,12 +440,25 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         op: &SpaceOperation,
         now_ms: i64,
     ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
-        if op.author_device_id != guest_device_id || op.action != SpaceOperationAction::MoveItem
-            || op.sequence.is_some() || op.payload_json.len() > 4096
-        {
-            return Err(SharedSpaceAccessError::UnauthorizedRole.into());
-        }
-        self.apply_operation(space_id, op, Some(guest_device_id), now_ms)
+        self.apply_operation(space_id, op, Some(guest_device_id), None, now_ms)
+    }
+
+    pub(super) fn apply_channel_move(
+        &self,
+        space_id: &str,
+        identity: &SpaceDeviceIdentity,
+        guest_device_id: &str,
+        peer_key: &str,
+        op: &SpaceOperation,
+        now_ms: i64,
+    ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
+        self.apply_operation(
+            space_id,
+            op,
+            Some(guest_device_id),
+            Some((identity, peer_key)),
+            now_ms,
+        )
     }
 
     fn apply_operation(
@@ -453,8 +466,17 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         space_id: &str,
         op: &SpaceOperation,
         guest_device_id: Option<&str>,
+        channel: Option<(&SpaceDeviceIdentity, &str)>,
         now_ms: i64,
     ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
+        if guest_device_id.is_some_and(|id| {
+            op.author_device_id != id
+                || op.action != SpaceOperationAction::MoveItem
+                || op.sequence.is_some()
+                || op.payload_json.len() > 4096
+        }) {
+            return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+        }
         let _guard = self.lock.lock().expect("sync lock");
         if op.space_id != space_id {
             return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
@@ -475,6 +497,10 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             .cloned()
             .ok_or(SharedSpaceAccessError::NotAdmitted)?;
 
+        // Bind both ends under the same catalog lock as the operation commit.
+        if let Some((identity, key)) = channel {
+            super::host::check_channel(&doc, identity, space_id, &op.author_device_id, key)?;
+        }
         if guest_device_id.is_some() && author.role != SpaceRole::Member {
             return Err(SharedSpaceAccessError::UnauthorizedRole.into());
         }
