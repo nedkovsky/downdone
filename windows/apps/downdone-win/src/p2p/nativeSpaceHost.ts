@@ -77,6 +77,7 @@ export async function startNativeSpaceHostWithDeps(
     deps.createPeer,
     request => deps.invoke<string>('spaces_host_move', request),
     revision => { if (!ended) options?.onCatalogChanged?.(revision); },
+    request => deps.invoke<string>('spaces_host_zone', request),
   );
   const startHost = deps.startHost ?? startSpaceHost;
   try {

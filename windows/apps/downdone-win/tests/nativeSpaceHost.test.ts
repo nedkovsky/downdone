@@ -72,6 +72,9 @@ function createHarness(options?: {
   };
   let nextMoveStatus: 'applied' | 'conflict' | 'duplicate' | 'denied' = 'applied';
   let nextMoveRevision = '2';
+  let nextZoneStatus: 'applied' | 'conflict' | 'duplicate' | 'denied' = 'applied';
+  let nextZoneRevision = '2';
+  const zoneRequests: Array<Record<string, unknown>> = [];
   let emitHostEvent: ((event: SpaceHostEvent) => void) | undefined;
 
   const deps: NativeSpaceHostDeps = {
@@ -99,6 +102,7 @@ function createHarness(options?: {
           offset: 0,
           space: catalogState.space,
           catalog_version: args?.catalogVersion,
+          zone_commands_version: args?.catalogVersion === 2 ? 1 : undefined,
           space_id: args?.spaceId,
           access_generation: '1',
           zones: [],
@@ -113,6 +117,15 @@ function createHarness(options?: {
           id: 'op-guest-1',
           status: nextMoveStatus,
           ...(nextMoveStatus === 'applied' ? { revision: nextMoveRevision } : {}),
+        }) as T;
+      }
+      if (command === 'spaces_host_zone') {
+        zoneRequests.push(args ?? {});
+        return JSON.stringify({
+          type: 'SPACE_ZONE_RESULT',
+          id: 'op-zone-1',
+          status: nextZoneStatus,
+          ...(nextZoneStatus === 'denied' ? {} : { revision: nextZoneRevision }),
         }) as T;
       }
       return undefined as T;
@@ -220,6 +233,7 @@ function createHarness(options?: {
         if (latestSent && processed < peer.dc.sent.length) {
           while (processed < peer.dc.sent.length) {
             const msg = peer.dc.sent[processed++];
+            if (msg.type === 'SPACE_ZONE_RESULT') continue;
             reader.read(encode(msg));
           }
         }
@@ -240,6 +254,7 @@ function createHarness(options?: {
     hostEvents,
     panelCatalogRevisions,
     catalogRequests,
+    zoneRequests,
     emitTauri,
     emitHostEvent: (event: SpaceHostEvent) => emitHostEvent?.(event),
     start,
@@ -248,6 +263,10 @@ function createHarness(options?: {
     setNextMove(status: 'applied' | 'conflict' | 'duplicate' | 'denied', revision: string) {
       nextMoveStatus = status;
       nextMoveRevision = revision;
+    },
+    setNextZone(status: 'applied' | 'conflict' | 'duplicate' | 'denied', revision: string) {
+      nextZoneStatus = status;
+      nextZoneRevision = revision;
     },
   };
 }
@@ -543,4 +562,44 @@ test('native policy delegates registration and proof to Rust without passing hos
     { command: 'spaces_host_register', args: { spaceId: 'space-native-1' } },
     { command: 'spaces_host_proof', args: { spaceId: 'space-native-1', nonce: '0'.repeat(64) } },
   ]);
+});
+
+test('spaces_host_zone forwards raw operation, notifies two guests once, and avoids duplicate Tauri echo', async () => {
+  const h = createHarness();
+  const handle = await h.start();
+  const g1 = await h.connectGuest('guest-1');
+  const g2 = await h.connectGuest('guest-2');
+
+  const rawOp = '{"op_id":"op-zone-1","base_item_revision":9007199254740993}';
+  h.setCatalog({
+    revision: '2',
+    space: { title: 'Test Board', preferred_view: 'board' },
+    items: [{ item_id: 'note-1', kind: 'note', title: 'Updated' }],
+  });
+  h.setNextZone('applied', '2');
+  const before1 = g1.peer.dc.sent.length;
+  const before2 = g2.peer.dc.sent.length;
+  await g1.peer.dc.onmessage?.({ data: encode({ type: 'SPACE_ZONE_COMMAND', operation: rawOp }) });
+  h.emitTauri(SPACE_CATALOG_CHANGED_EVENT, { spaceId: 'space-1', revision: '2' });
+  await g1.flush();
+  await g2.flush();
+
+  assert.deepEqual(h.zoneRequests, [{
+    spaceId: 'space-1',
+    peerId: 'guest-1',
+    peerKey: 'key-guest-1',
+    operationJson: rawOp,
+  }]);
+  assert.deepEqual(g1.peer.dc.sent.slice(before1, before1 + 2), [
+    { type: 'SPACE_ZONE_RESULT', id: 'op-zone-1', status: 'applied', revision: '2' },
+    { type: 'SPACE_CATALOG_CHANGED', revision: '2' },
+  ]);
+  assert.deepEqual(g2.peer.dc.sent.slice(before2, before2 + 1), [
+    { type: 'SPACE_CATALOG_CHANGED', revision: '2' },
+  ]);
+  assert.deepEqual(h.panelCatalogRevisions, ['2']);
+  assert.equal(g1.snapshots.at(-1)?.revision, '2');
+  assert.equal(g2.snapshots.at(-1)?.revision, '2');
+
+  handle.close();
 });

@@ -1698,6 +1698,29 @@ pub fn spaces_host_move(
     .map_err(|_| err("spaces", "Invalid movement request"))
 }
 
+// Intentionally does NOT emit `space-catalog-changed`: `spaceHostChannel.ts`
+// sends `SPACE_ZONE_RESULT` first, then broadcasts `SPACE_CATALOG_CHANGED` to
+// open subscribed guests and triggers the organizer refresh directly.
+#[tauri::command]
+pub fn spaces_host_zone(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    peer_id: String,
+    peer_key: String,
+    operation_json: String,
+) -> Result<String, CommandError> {
+    host::guest_zone(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &peer_id,
+        &peer_key,
+        &operation_json,
+        Utc::now().timestamp_millis(),
+    )
+    .map_err(|_| err("spaces", "Invalid zone command"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2539,5 +2562,82 @@ mod tests {
         assert_eq!(summary2.expires_at_ms, None);
         assert_eq!(summary2.active_invite_url, None);
         srv.abort();
+    }
+
+    #[test]
+    fn host_zone_command_applies_valid_ops_and_rejects_boundary_violations() {
+        use downdone_core::spaces::sync::{SpaceZoneCommand, SpaceZoneCommandKind};
+        let (_dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let member = SpaceDeviceIdentity::generate().unwrap();
+        let other_key = SpaceDeviceIdentity::generate().unwrap().public_key_b64();
+        admit_guest(
+            &store,
+            &organizer,
+            &space_id,
+            &invite,
+            &member,
+            SpaceRole::Member,
+            true,
+            1_100,
+        );
+        let doc = store.load_space_document(&space_id).unwrap().unwrap();
+        let op = SharedSpaceSyncEngine::sign_zone_command(
+            &member,
+            &SpaceZoneCommand {
+                op_id: "op-tauri-zone-1".into(),
+                space_id: space_id.clone(),
+                access_generation: doc.space.access_generation,
+                created_at_ms: 1_200,
+                kind: SpaceZoneCommandKind::CreateZone {
+                    zone_id: "zone-tauri".into(),
+                    title: "Tauri Zone".into(),
+                    board_position: default_board_position(0),
+                },
+            },
+        )
+        .unwrap();
+        let op_json = serde_json::to_string(&op).unwrap();
+        let member_key = member.public_key_b64();
+
+        // Organizer impersonation, wrong key, oversized frame, invalid op_id -> Err.
+        assert!(host::guest_zone(&store, &organizer, &space_id, &organizer.device_id, &organizer.public_key_b64(), &op_json, 1_200).is_err());
+        assert!(host::guest_zone(&store, &organizer, &space_id, &member.device_id, &other_key, &op_json, 1_200).is_err());
+        assert!(host::guest_zone(&store, &organizer, &space_id, &member.device_id, &member_key, &"x".repeat(4097), 1_200).is_err());
+        let bad_id = SpaceOperation { op_id: "bad|id".into(), ..op.clone() };
+        assert!(host::guest_zone(&store, &organizer, &space_id, &member.device_id, &member_key, &serde_json::to_string(&bad_id).unwrap(), 1_200).is_err());
+
+        // Non-zone actions -> denied without revision.
+        for action in [SpaceOperationAction::DeleteItem, SpaceOperationAction::MoveItem] {
+            let non_zone = member
+                .sign_operation(SpaceOperation { action, ..op.clone() })
+                .unwrap();
+            let raw = host::guest_zone(
+                &store,
+                &organizer,
+                &space_id,
+                &member.device_id,
+                &member_key,
+                &serde_json::to_string(&non_zone).unwrap(),
+                1_200,
+            )
+            .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed, serde_json::json!({"type":"SPACE_ZONE_RESULT","id":"op-tauri-zone-1","status":"denied"}));
+        }
+
+        // Valid zone creation -> applied with decimal revision.
+        let reply = host::guest_zone(&store, &organizer, &space_id, &member.device_id, &member_key, &op_json, 1_200).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let expected_rev = (doc.space.catalog_revision + 1).to_string();
+        assert_eq!(parsed["type"], "SPACE_ZONE_RESULT");
+        assert_eq!(parsed["id"], "op-tauri-zone-1");
+        assert_eq!(parsed["status"], "applied");
+        assert_eq!(parsed["revision"], expected_rev);
+
+        // Revoked peer -> Err.
+        SharedSpaceAccessController::new(&store)
+            .deny_or_revoke_member(&space_id, &organizer.device_id, &member.device_id, 1_250)
+            .unwrap();
+        assert!(host::guest_zone(&store, &organizer, &space_id, &member.device_id, &member_key, &op_json, 1_260).is_err());
     }
 }

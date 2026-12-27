@@ -481,3 +481,195 @@ test('reader fetching a newer revision ahead of a local event does not suppress 
   assert.deepEqual(peers.get('older').sent.slice(1), [{ type: 'SPACE_CATALOG_CHANGED', revision: '6' }]);
   assert.deepEqual(peers.get('newer').sent.slice(1), []);
 });
+
+const zoneOp = '{"op_id":"op-zone-1","base_item_revision":9007199254740993}';
+const zoneFrame = encode({ type: 'SPACE_ZONE_COMMAND', operation: zoneOp, peerId: 'fake', peerKey: 'fake' });
+const zoneResultBase = { type: 'SPACE_ZONE_RESULT', id: 'op-zone-1' };
+const v2Page = async (extra: Record<string, unknown> = {}) => JSON.stringify({
+  type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
+  space_id: 'space-network', access_generation: '7', revision: '9007199254740993',
+  space: { title: 'Studio', preferred_view: 'board' }, offset: 0, zones: [], items: [], ...extra,
+});
+const setupZone = (
+  t: test.TestContext,
+  pageFn: (request: any) => Promise<string>,
+  zoneFn?: (request: any) => Promise<string>,
+  onCatalogChanged?: (rev: string) => void,
+  spaceId = 'space-network',
+) => {
+  const sent: Uint8Array[] = [];
+  const dc = {
+    readyState: 'open', bufferedAmount: 0,
+    send(data: Uint8Array) { sent.push(data); },
+    close() { this.readyState = 'closed'; },
+  };
+  const pc = {
+    sctp: { maxMessageSize: 16384 },
+    createDataChannel() { return dc; },
+    async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+    async setLocalDescription(desc: any) { this.localDescription = desc; },
+    async setRemoteDescription(desc: any) { this.remoteDescription = desc; },
+    async addIceCandidate() {},
+    close() { this.closed = true; },
+    closed: false,
+  };
+  const channels = hostCatalogChannels(spaceId, { offer() {}, sendIce() {} }, pageFn, () => pc as any,
+    undefined, onCatalogChanged, zoneFn);
+  t.after(channels.close);
+  channels.handle({ type: 'ready', iceServers: [] });
+  channels.handle({ type: 'admitted', peerId: 'guest', publicKeyB64: 'pinned-key' });
+  const open = async () => {
+    channels.handle({ type: 'answer', peerId: 'guest', sdp: 'answer' });
+    await tick();
+    dc.onopen();
+  };
+  return { pc, dc, sent, open, channels };
+};
+
+test('v2 snapshot advertises zone_commands_version 1 and guest reader ignores it', async t => {
+  const { dc, sent, open } = setupZone(t, () => v2Page());
+  await open();
+  const snapshots: any[] = [];
+  let delivery: any;
+  const reader = catalogReader(bytes => { delivery = dc.onmessage({ data: bytes.buffer }); },
+    catalog => snapshots.push(catalog), undefined, 'space-network');
+  reader.refresh();
+  await delivery;
+  assert.equal(decode(sent[0]).zone_commands_version, 1);
+  reader.read(sent[0].buffer);
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].revision, '9007199254740993');
+});
+
+test('host rejects invalid zone_commands_version and blocks SPACE_ZONE_COMMAND before v2 sync or on v1', async t => {
+  for (const [pageFn, req] of [
+    [() => v2Page({ zone_commands_version: 2 }), { ...request, catalog_version: 2 }],
+    [() => v2Page({ zone_commands_version: '1' }), { ...request, catalog_version: 2 }],
+    [async () => JSON.stringify({ type: 'SPACE_CATALOG_SNAPSHOT', revision: '1', zone_commands_version: 1 }), request],
+  ] as const) {
+    const { dc, sent, open } = setupZone(t, pageFn);
+    await open();
+    await dc.onmessage({ data: encode(req) });
+    assert.equal(sent.length, 0);
+    assert.equal(dc.readyState, 'closed');
+  }
+
+  for (const [syncReq, openFirst] of [
+    [null, false],
+    [null, true],
+    [request, true],
+  ] as const) {
+    let calls = 0;
+    const { dc, open } = setupZone(t, syncReq === request ? page : () => v2Page(), async () => {
+      calls++;
+      return JSON.stringify({ ...zoneResultBase, status: 'applied', revision: '9007199254740994' });
+    });
+    if (openFirst) await open();
+    if (syncReq) await dc.onmessage({ data: encode(syncReq) });
+    await dc.onmessage({ data: zoneFrame });
+    assert.equal(calls, 0);
+    assert.equal(dc.readyState, 'closed');
+  }
+});
+
+test('SPACE_ZONE_COMMAND preserves raw JSON, enforces status/revision rules, and orders result before change', async t => {
+  for (const status of ['applied', 'duplicate', 'conflict', 'denied'] as const) {
+    const calls: any[] = [];
+    const hostRevs: string[] = [];
+    const { dc, sent, open } = setupZone(t, () => v2Page(), async req => {
+      calls.push(req);
+      return JSON.stringify({
+        ...zoneResultBase, status,
+        ...(status === 'denied' ? {} : { revision: '9007199254740994' }),
+      });
+    }, rev => hostRevs.push(rev));
+    await open();
+    await dc.onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+    await dc.onmessage({ data: zoneFrame });
+    assert.deepEqual(calls, [{
+      spaceId: 'space-network', peerId: 'guest', peerKey: 'pinned-key', operationJson: zoneOp,
+    }]);
+    const expectedOut = status === 'denied'
+      ? [{ ...zoneResultBase, status }]
+      : status === 'applied'
+        ? [{ ...zoneResultBase, status, revision: '9007199254740994' }, { type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740994' }]
+        : [{ ...zoneResultBase, status, revision: '9007199254740994' }];
+    assert.deepEqual(sent.slice(1).map(decode), expectedOut);
+    assert.deepEqual(hostRevs, status === 'applied' ? ['9007199254740994'] : []);
+    assert.equal(dc.readyState, 'open');
+  }
+});
+
+test('SPACE_ZONE_COMMAND fails closed on oversized frames, bad ids, or invalid revision fields', async t => {
+  const badReplies = [
+    { ...zoneResultBase, status: 'applied' },
+    { ...zoneResultBase, status: 'duplicate' },
+    { ...zoneResultBase, status: 'conflict', revision: '18446744073709551616' },
+    { ...zoneResultBase, status: 'denied', revision: '2' },
+    { type: 'SPACE_ZONE_RESULT', id: 'bad|id', status: 'denied' },
+    { type: 'SPACE_ZONE_RESULT', id: '   ', status: 'denied' },
+    { type: 'SPACE_ZONE_RESULT', id: 'a'.repeat(129), status: 'denied' },
+  ];
+  for (const reply of badReplies) {
+    const { dc, sent, open } = setupZone(t, () => v2Page(), async () => JSON.stringify(reply));
+    await open();
+    await dc.onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+    await dc.onmessage({ data: zoneFrame });
+    assert.equal(sent.length, 1);
+    assert.equal(dc.readyState, 'closed');
+  }
+  const { dc, open } = setupZone(t, () => v2Page(), async () => { throw new Error('boom'); });
+  await open();
+  await dc.onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  await dc.onmessage({ data: encode({ type: 'SPACE_ZONE_COMMAND', operation: 'x'.repeat(4097) }) });
+  assert.equal(dc.readyState, 'closed');
+});
+
+test('departing or replaced zone command sender gets no reply while remaining reader and host are notified', async t => {
+  const peers = new Map<string, any>();
+  const pending = Promise.withResolvers<string>();
+  const hostRevs: string[] = [];
+  let created = '';
+  const channels = hostCatalogChannels('space-network', { offer() {}, sendIce() {} }, () => v2Page(), () => ({
+    sctp: { maxMessageSize: 16384 },
+    createDataChannel() {
+      const dc = {
+        readyState: 'open', bufferedAmount: 0, sent: [] as any[],
+        send(bytes: Uint8Array) { this.sent.push(decode(bytes)); },
+        close() { this.readyState = 'closed'; },
+      };
+      peers.set(created, dc);
+      return dc;
+    },
+    async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+    async setLocalDescription(d: any) { this.localDescription = d; },
+    async setRemoteDescription() {}, close() {},
+  }) as any, undefined, rev => hostRevs.push(rev), () => pending.promise);
+  t.after(channels.close);
+  channels.handle({ type: 'ready', iceServers: [] });
+  for (const peerId of ['writer', 'reader']) {
+    created = peerId;
+    channels.handle({ type: 'admitted', peerId, publicKeyB64: peerId });
+    channels.handle({ type: 'answer', peerId, sdp: 'v=0' });
+  }
+  await tick();
+  for (const dc of peers.values()) dc.onopen();
+  await peers.get('writer').onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  await peers.get('reader').onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  const oldWriter = peers.get('writer');
+  const write = oldWriter.onmessage({ data: zoneFrame });
+  await tick();
+  // Replace writer's connection before the native write resolves.
+  created = 'writer';
+  channels.handle({ type: 'admitted', peerId: 'writer', publicKeyB64: 'writer-new' });
+  channels.handle({ type: 'answer', peerId: 'writer', sdp: 'v=0' });
+  await tick();
+  const newWriter = peers.get('writer');
+  newWriter.onopen();
+  pending.resolve(JSON.stringify({ ...zoneResultBase, status: 'applied', revision: '9007199254740994' }));
+  await write;
+  assert.equal(oldWriter.sent.length, 1);
+  assert.equal(newWriter.sent.length, 0);
+  assert.deepEqual(hostRevs, ['9007199254740994']);
+  assert.deepEqual(peers.get('reader').sent.slice(1), [{ type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740994' }]);
+});

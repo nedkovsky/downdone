@@ -1,0 +1,629 @@
+use downdone_core::spaces::{
+    host,
+    sync::{default_board_position, SharedSpaceSyncEngine, SpaceZoneCommand, SpaceZoneCommandKind},
+    CanvasPoint, SharedSpaceAccessController, SharedSpaceStore, SpaceBoardPosition,
+    SpaceCanvasZone, SpaceDeviceIdentity, SpaceItem, SpaceItemKind, SpaceMode, SpaceOperation,
+    SpaceOperationAction, SpaceRole,
+};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+fn space_join_url() -> String {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest.join("../../../Server/signaling/public/assets/space-join.js");
+    format!("file://{}", path.canonicalize().expect("space-join.js path").display())
+}
+
+fn run_js_zone_builder(request: &Value) -> Value {
+    let script = format!(
+        r#"
+import {{ buildSpaceJoin, buildSpaceZoneCommand }} from {url:?};
+const input = JSON.parse(await new Promise(resolve => {{
+  let s = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', d => s += d);
+  process.stdin.on('end', () => resolve(s));
+}}));
+const secretB64 = Buffer.alloc(32, 0x33).toString('base64url');
+const join = await buildSpaceJoin({{
+  spaceId: input.spaceId,
+  inviteId: 'invite-rs-test',
+  secretB64,
+  nonce: 'nonce-rs-test',
+  displayName: input.displayName ?? 'Member',
+  pin: '0429',
+}});
+const outputs = [];
+for (const entry of input.commands) {{
+  const {{ id, frame }} = await buildSpaceZoneCommand(join, 'member', entry.catalog, entry.command);
+  const envelope = JSON.parse(new TextDecoder().decode(frame));
+  outputs.push({{ id, frameLength: frame.byteLength, envelope }});
+}}
+process.stdout.write(JSON.stringify({{
+  deviceId: join.deviceId,
+  publicKeyB64: join.publicKeyB64,
+  outputs,
+}}));
+"#,
+        url = space_join_url()
+    );
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait node");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("parse node json")
+}
+
+fn admit_member(
+    store: &SharedSpaceStore,
+    owner: &SpaceDeviceIdentity,
+    invite: &downdone_core::spaces::SharedSpaceInviteLink,
+    device_id: &str,
+    public_key_b64: &str,
+    role: SpaceRole,
+    now_ms: i64,
+) {
+    let access = SharedSpaceAccessController::new(store);
+    access
+        .submit_join_request(
+            &invite.space_id,
+            &invite.invite_id,
+            Some(&invite.invite_secret_hash_hex()),
+            device_id,
+            public_key_b64,
+            "Guest",
+            None,
+            false,
+            now_ms,
+        )
+        .expect("submit join");
+    access
+        .admit_pending_member(&invite.space_id, &owner.device_id, device_id, role, now_ms)
+        .expect("admit");
+}
+
+fn catalog_v2_from_doc(doc: &downdone_core::spaces::SharedSpaceDocument) -> Value {
+    let zones: Vec<Value> = doc
+        .canvas
+        .as_ref()
+        .map(|c| {
+            c.zones
+                .iter()
+                .map(|z| {
+                    json!({
+                        "zone_id": z.zone_id,
+                        "title": z.title,
+                        "revision": z.revision.to_string(),
+                        "board_x": z.board_position.x,
+                        "board_y": z.board_position.y,
+                        "board_width": z.board_position.width,
+                        "board_height": z.board_position.height,
+                        "board_z_index": z.board_position.z_index,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let items: Vec<Value> = doc
+        .items
+        .iter()
+        .filter(|i| !i.deleted)
+        .map(|i| {
+            let pos = doc.world_position(i).expect("world pos");
+            json!({
+                "item_id": i.item_id,
+                "author_device_id": i.author_device_id,
+                "kind": "note",
+                "title": i.title,
+                "zone_id": i.zone_id,
+                "item_revision": i.revision.to_string(),
+                "access_generation": doc.space.access_generation.to_string(),
+                "board_x": pos.x,
+                "board_y": pos.y,
+                "board_width": pos.width,
+                "board_height": pos.height,
+                "board_z_index": pos.z_index,
+            })
+        })
+        .collect();
+    json!({
+        "catalog_version": 2,
+        "space_id": doc.space.space_id,
+        "revision": doc.space.catalog_revision.to_string(),
+        "access_generation": doc.space.access_generation.to_string(),
+        "space": { "title": doc.space.title, "preferred_view": "board" },
+        "zones": zones,
+        "items": items,
+    })
+}
+
+fn call_zone(
+    store: &SharedSpaceStore,
+    owner: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    operation_json: &str,
+    now: i64,
+) -> Value {
+    let raw = host::guest_zone(store, owner, space_id, peer_id, peer_key, operation_json, now)
+        .expect("guest_zone ok");
+    serde_json::from_str(&raw).expect("valid json reply")
+}
+
+#[test]
+fn js_fixture_vectors_decode_and_apply_without_resigning() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/stage7/zone-command-vectors.json"
+    ))
+    .unwrap();
+    let catalog = &fixture["catalog"];
+    let sid = catalog["space_id"].as_str().unwrap();
+    let vectors = fixture["vectors"].as_array().unwrap();
+    let commands: Vec<Value> = vectors
+        .iter()
+        .map(|v| json!({ "catalog": catalog, "command": v["command"] }))
+        .collect();
+    let js = run_js_zone_builder(&json!({ "spaceId": sid, "commands": commands }));
+    let peer_id = js["deviceId"].as_str().unwrap();
+    let peer_key = js["publicKeyB64"].as_str().unwrap();
+
+    for (vector, out) in vectors.iter().zip(js["outputs"].as_array().unwrap()) {
+        let name = vector["name"].as_str().unwrap();
+        let envelope = &out["envelope"];
+        assert_eq!(envelope["type"], "SPACE_ZONE_COMMAND", "{name}");
+        let op_json = envelope["operation"].as_str().unwrap();
+        assert!(op_json.len() <= 4096, "{name}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SharedSpaceStore::open(tmp.path()).unwrap();
+        let access = SharedSpaceAccessController::new(&store);
+        let owner = SpaceDeviceIdentity::generate().unwrap();
+        let created = access
+            .create_space("Vectors", SpaceMode::Board, &owner, "Owner", None, None, None, 1)
+            .unwrap();
+        let orig_sid = created.document.space.space_id.clone();
+        let mut doc = created.document.migrated_to_canvas().unwrap();
+        doc.space.space_id = sid.to_string();
+        doc.space.access_generation = 7;
+        doc.space.catalog_revision = 9_007_199_254_740_993;
+        doc.members[0].access_generation = 7;
+        doc.canvas.as_mut().unwrap().zones = vec![
+            SpaceCanvasZone {
+                zone_id: "zone-alpha".into(),
+                title: "Монтаж 🎞".into(),
+                author_device_id: peer_id.to_string(),
+                revision: 3,
+                board_position: SpaceBoardPosition {
+                    x: -100.25,
+                    y: 40.5,
+                    width: 580.0,
+                    height: 290.0,
+                    z_index: 1,
+                },
+            },
+            SpaceCanvasZone {
+                zone_id: "zone-beta".into(),
+                title: "Color & Sound".into(),
+                author_device_id: peer_id.to_string(),
+                revision: 9_007_199_254_740_993,
+                board_position: SpaceBoardPosition {
+                    x: 600.125,
+                    y: -120.75,
+                    width: 420.5,
+                    height: 310.25,
+                    z_index: 2,
+                },
+            },
+        ];
+        doc.items = vec![
+            SpaceItem {
+                item_id: "note-unzoned".into(),
+                space_id: sid.to_string(),
+                kind: SpaceItemKind::Note,
+                author_device_id: owner.device_id.clone(),
+                parent_folder_id: None,
+                zone_id: None,
+                title: "Loose Card".into(),
+                note_text: Some("Outside zones".into()),
+                link_url: None,
+                file: None,
+                board_position: Some(SpaceBoardPosition {
+                    x: 12.5,
+                    y: -30.25,
+                    width: 220.0,
+                    height: 120.0,
+                    z_index: 3,
+                }),
+                revision: 4,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                deleted: false,
+            },
+            SpaceItem {
+                item_id: "note-in-alpha".into(),
+                space_id: sid.to_string(),
+                kind: SpaceItemKind::Note,
+                author_device_id: owner.device_id.clone(),
+                parent_folder_id: None,
+                zone_id: Some("zone-alpha".into()),
+                title: "Grouped Card".into(),
+                note_text: Some("Inside alpha".into()),
+                link_url: None,
+                file: None,
+                board_position: Some(SpaceBoardPosition {
+                    x: 120.75,
+                    y: -10.25,
+                    width: 200.0,
+                    height: 100.0,
+                    z_index: 4,
+                }),
+                revision: 9_007_199_254_740_995,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                deleted: false,
+            },
+        ];
+        // Rename file by saving under sid directly after creating matching invite record.
+        let _ = orig_sid;
+        doc.members.push(downdone_core::spaces::SpaceDeviceMember {
+            device_id: peer_id.to_string(),
+            public_key_b64: peer_key.to_string(),
+            display_name: "Guest".into(),
+            device_label: None,
+            role: SpaceRole::Member,
+            status: downdone_core::spaces::MembershipStatus::Approved,
+            access_generation: 7,
+            is_temporary_guest: false,
+            joined_at_ms: 2,
+            last_seen_at_ms: 2,
+        });
+        store.save_space_document(&doc).unwrap();
+
+        let reply = call_zone(&store, &owner, sid, peer_id, peer_key, op_json, 100);
+        assert_eq!(reply["type"], "SPACE_ZONE_RESULT", "{name}");
+        assert_eq!(reply["id"], out["id"], "{name}");
+        assert_eq!(reply["status"], "applied", "{name}: {reply}");
+        assert_eq!(reply["revision"], "9007199254740994", "{name}");
+    }
+}
+
+#[test]
+fn js_stateful_eight_commands_and_100_card_zone_move_without_resigning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SharedSpaceStore::open(tmp.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let created = access
+        .create_space("Live Zone", SpaceMode::Board, &owner, "Owner", None, None, None, 1)
+        .unwrap();
+    let sid = created.document.space.space_id.clone();
+    let mut doc = created.document.migrated_to_canvas().unwrap();
+    doc.space.catalog_revision = 9_007_199_254_740_993;
+    let card_pos = SpaceBoardPosition {
+        x: 50.25,
+        y: -10.5,
+        width: 220.0,
+        height: 120.0,
+        z_index: 2,
+    };
+    doc.items.push(SpaceItem {
+        item_id: "card-1".into(),
+        space_id: sid.clone(),
+        kind: SpaceItemKind::Note,
+        author_device_id: owner.device_id.clone(),
+        parent_folder_id: Some("folder-orig".into()),
+        zone_id: None,
+        title: "Host Card".into(),
+        note_text: Some("Owned by host".into()),
+        link_url: None,
+        file: None,
+        board_position: Some(card_pos.clone()),
+        revision: 1,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        deleted: false,
+    });
+    store.save_space_document(&doc).unwrap();
+
+    // Reuse the SAME JS session across all sequential commands via one node script.
+    let steps = vec![
+        json!({ "action": "create_zone", "zone_id": "z-a", "title": "Alpha", "board_position": { "x": 10, "y": 20, "width": 400, "height": 300, "z_index": 0 } }),
+        json!({ "action": "create_zone", "zone_id": "z-b", "title": "Beta", "board_position": { "x": 500, "y": 20, "width": 400, "height": 300, "z_index": 1 } }),
+        json!({ "action": "rename_zone", "zone_id": "z-a", "title": "Alpha \"Renamed\"" }),
+        json!({ "action": "move_zone", "zone_id": "z-a", "world_origin": { "x": -100.25, "y": 40.5 } }),
+        json!({ "action": "put_item_in_zone", "item_id": "card-1", "target_zone_id": "z-a" }),
+        json!({ "action": "move_canvas_item", "item_id": "card-1", "target_world_origin": { "x": 60.5, "y": 70.25 } }),
+        json!({ "action": "transfer_item_zone", "item_id": "card-1", "source_zone_id": "z-a", "target_zone_id": "z-b" }),
+        json!({ "action": "extract_item_from_zone", "item_id": "card-1", "source_zone_id": "z-b" }),
+        json!({ "action": "move_canvas_item", "item_id": "card-1", "target_world_origin": { "x": 12.25, "y": -5.5 } }),
+        json!({ "action": "dissolve_zone", "zone_id": "z-a" }),
+    ];
+
+    let script = format!(
+        r#"
+import readline from 'node:readline';
+import {{ buildSpaceJoin, buildSpaceZoneCommand }} from {url:?};
+const join = await buildSpaceJoin({{
+  spaceId: process.argv[1], inviteId: 'inv-seq', secretB64: Buffer.alloc(32, 7).toString('base64url'),
+  nonce: 'n-seq', displayName: 'SeqMember', pin: '1234',
+}});
+process.stdout.write(JSON.stringify({{ deviceId: join.deviceId, publicKeyB64: join.publicKeyB64 }}) + '\n');
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+for await (const line of rl) {{
+  if (!line.trim()) continue;
+  const req = JSON.parse(line);
+  const {{ id, frame }} = await buildSpaceZoneCommand(join, 'member', req.catalog, req.command);
+  const envelope = JSON.parse(new TextDecoder().decode(frame));
+  process.stdout.write(JSON.stringify({{ id, frameLength: frame.byteLength, envelope }}) + '\n');
+}}
+"#,
+        url = space_join_url()
+    );
+    use std::io::{BufRead, BufReader, Write};
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e", &script, &sid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let hello: Value = serde_json::from_str(&line).unwrap();
+    let gid = hello["deviceId"].as_str().unwrap();
+    let gkey = hello["publicKeyB64"].as_str().unwrap();
+    admit_member(&store, &owner, &created.invite_link, gid, gkey, SpaceRole::Member, 2);
+
+    let mut expected_rev = store.load_space_document(&sid).unwrap().unwrap().space.catalog_revision;
+    for step in &steps {
+        let cur = store.load_space_document(&sid).unwrap().unwrap();
+        let req = json!({ "catalog": catalog_v2_from_doc(&cur), "command": step });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        let out: Value = serde_json::from_str(&line).unwrap();
+        let op_json = out["envelope"]["operation"].as_str().unwrap();
+        let reply = call_zone(&store, &owner, &sid, gid, gkey, op_json, 50);
+        expected_rev += 1;
+        assert_eq!(reply["status"], "applied", "step {step}: {reply}");
+        assert_eq!(reply["revision"], expected_rev.to_string());
+    }
+
+    let after = store.load_space_document(&sid).unwrap().unwrap();
+    let card = after.items.iter().find(|i| i.item_id == "card-1").unwrap();
+    assert_eq!(card.author_device_id, owner.device_id);
+    assert_eq!(card.parent_folder_id.as_deref(), Some("folder-orig"));
+    assert_eq!(card.zone_id, None);
+    let pos = card.board_position.as_ref().unwrap();
+    assert_eq!((pos.x, pos.y), (12.25, -5.5));
+    assert!(after.canvas_zone("z-a").is_none());
+    assert!(after.canvas_zone("z-b").is_some());
+
+    // Add 100 cards inside z-b and move z-b with one compact JS frame.
+    let mut big = store.load_space_document(&sid).unwrap().unwrap();
+    for i in 0..100 {
+        big.items.push(SpaceItem {
+            item_id: format!("c-{i}"),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: owner.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: Some("z-b".into()),
+            title: format!("Card {i}"),
+            note_text: None,
+            link_url: None,
+            file: None,
+            board_position: Some(default_board_position(i)),
+            revision: 1,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            deleted: false,
+        });
+    }
+    store.save_space_document(&big).unwrap();
+    let op_log_before = big.op_log.len();
+    let req = json!({
+        "catalog": catalog_v2_from_doc(&big),
+        "command": { "action": "move_zone", "zone_id": "z-b", "world_origin": { "x": -40.5, "y": 88.25 } }
+    });
+    writeln!(stdin, "{req}").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let out: Value = serde_json::from_str(&line).unwrap();
+    assert!(out["frameLength"].as_u64().unwrap() < 600);
+    let op_json = out["envelope"]["operation"].as_str().unwrap();
+    let reply = call_zone(&store, &owner, &sid, gid, gkey, op_json, 60);
+    assert_eq!(reply["status"], "applied");
+    let moved_doc = store.load_space_document(&sid).unwrap().unwrap();
+    assert_eq!(moved_doc.op_log.len(), op_log_before + 1);
+    assert_eq!(moved_doc.space.catalog_revision, big.space.catalog_revision + 1);
+    assert_eq!(moved_doc.canvas_zone("z-b").unwrap().revision, big.canvas_zone("z-b").unwrap().revision + 1);
+    for i in 0..100 {
+        let item = moved_doc.items.iter().find(|x| x.item_id == format!("c-{i}")).unwrap();
+        assert_eq!(item.revision, 1);
+        assert_eq!(item.author_device_id, owner.device_id);
+        let expected_local = default_board_position(i);
+        assert_eq!(item.board_position.as_ref().unwrap().x, expected_local.x);
+        let world = moved_doc.world_position(item).unwrap();
+        assert_eq!((world.x, world.y), (expected_local.x - 40.5, expected_local.y + 88.25));
+    }
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn guest_zone_security_conflicts_retries_and_lifecycle_leave_document_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SharedSpaceStore::open(tmp.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let sync = SharedSpaceSyncEngine::new(&store, &access);
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let m1 = SpaceDeviceIdentity::generate().unwrap();
+    let m2 = SpaceDeviceIdentity::generate().unwrap();
+    let viewer = SpaceDeviceIdentity::generate().unwrap();
+    let created = access
+        .create_space("Security", SpaceMode::Board, &owner, "Owner", None, Some(86_400), None, 1)
+        .unwrap();
+    let sid = created.document.space.space_id.clone();
+    admit_member(&store, &owner, &created.invite_link, &m1.device_id, &m1.public_key_b64(), SpaceRole::Member, 2);
+    admit_member(&store, &owner, &created.invite_link, &m2.device_id, &m2.public_key_b64(), SpaceRole::Member, 3);
+    admit_member(&store, &owner, &created.invite_link, &viewer.device_id, &viewer.public_key_b64(), SpaceRole::Viewer, 4);
+
+    // Organizer creates a zone owned by owner.
+    let gen = store.load_space_document(&sid).unwrap().unwrap().space.access_generation;
+    sync.apply_zone_command(
+        &sid,
+        &owner,
+        &SpaceZoneCommand {
+            op_id: "op-org-zone".into(),
+            space_id: sid.clone(),
+            access_generation: gen,
+            created_at_ms: 5,
+            kind: SpaceZoneCommandKind::CreateZone {
+                zone_id: "org-zone".into(),
+                title: "Owner Zone".into(),
+                board_position: default_board_position(0),
+            },
+        },
+        5,
+    )
+    .unwrap();
+
+    let sign_zone = |actor: &SpaceDeviceIdentity, op_id: &str, kind: SpaceZoneCommandKind, access_gen: u64| {
+        SharedSpaceSyncEngine::sign_zone_command(
+            actor,
+            &SpaceZoneCommand {
+                op_id: op_id.into(),
+                space_id: sid.clone(),
+                access_generation: access_gen,
+                created_at_ms: 10,
+                kind,
+            },
+        )
+        .unwrap()
+    };
+    let send = |peer: &SpaceDeviceIdentity, key: &str, op: &SpaceOperation| {
+        let json_str = serde_json::to_string(op).unwrap();
+        call_zone(&store, &owner, &sid, &peer.device_id, key, &json_str, 20)
+    };
+
+    let m1_key = m1.public_key_b64();
+    let m2_key = m2.public_key_b64();
+    let v_key = viewer.public_key_b64();
+    let snap = || store.load_space_document(&sid).unwrap().unwrap();
+
+    // 1. Foreign rename_zone / dissolve_zone denied without revision.
+    let before = snap();
+    for kind in [
+        SpaceZoneCommandKind::RenameZone { zone_id: "org-zone".into(), base_zone_revision: 1, title: "Hijack".into() },
+        SpaceZoneCommandKind::DissolveZone { zone_id: "org-zone".into(), base_zone_revision: 1 },
+    ] {
+        let op = sign_zone(&m1, "op-hijack", kind, gen);
+        let r = send(&m1, &m1_key, &op);
+        assert_eq!(r, json!({"type":"SPACE_ZONE_RESULT","id":"op-hijack","status":"denied"}));
+    }
+    assert_eq!(snap(), before);
+
+    // 2. Viewer denied without revision.
+    let viewer_op = sign_zone(
+        &viewer,
+        "op-viewer",
+        SpaceZoneCommandKind::MoveZone { zone_id: "org-zone".into(), base_zone_revision: 1, world_origin: CanvasPoint { x: 1.0, y: 2.0 } },
+        gen,
+    );
+    assert_eq!(send(&viewer, &v_key, &viewer_op), json!({"type":"SPACE_ZONE_RESULT","id":"op-viewer","status":"denied"}));
+    assert_eq!(snap(), before);
+
+    // 3. Wrong key, organizer impersonation, oversized, malformed, invalid op_id -> Err (close channel).
+    let valid_move = sign_zone(
+        &m1,
+        "op-m1-move",
+        SpaceZoneCommandKind::MoveZone { zone_id: "org-zone".into(), base_zone_revision: 1, world_origin: CanvasPoint { x: 50.0, y: 60.0 } },
+        gen,
+    );
+    let valid_move_json = serde_json::to_string(&valid_move).unwrap();
+    assert!(host::guest_zone(&store, &owner, &sid, &m1.device_id, &m2_key, &valid_move_json, 20).is_err());
+    assert!(host::guest_zone(&store, &owner, &sid, &owner.device_id, &owner.public_key_b64(), &valid_move_json, 20).is_err());
+    assert!(host::guest_zone(&store, &owner, &sid, &m1.device_id, &m1_key, &" ".repeat(4097), 20).is_err());
+    assert!(host::guest_zone(&store, &owner, &sid, &m1.device_id, &m1_key, "{not json", 20).is_err());
+    let bad_id = SpaceOperation { op_id: "bad|id".into(), ..valid_move.clone() };
+    assert!(host::guest_zone(&store, &owner, &sid, &m1.device_id, &m1_key, &serde_json::to_string(&bad_id).unwrap(), 20).is_err());
+    assert_eq!(snap(), before);
+
+    // 4. Forged author, cross-space, sequence from guest, unsupported action -> denied without revision.
+    let forged_author = m2.sign_operation(SpaceOperation { author_device_id: m2.device_id.clone(), ..valid_move.clone() }).unwrap();
+    assert_eq!(send(&m1, &m1_key, &forged_author)["status"], "denied");
+    let with_seq = m1.sign_operation(SpaceOperation { sequence: Some(9), ..valid_move.clone() }).unwrap();
+    assert_eq!(send(&m1, &m1_key, &with_seq)["status"], "denied");
+    let delete_op = m1.sign_operation(SpaceOperation { action: SpaceOperationAction::DeleteItem, ..valid_move.clone() }).unwrap();
+    assert_eq!(send(&m1, &m1_key, &delete_op)["status"], "denied");
+    let cross_space = m1.sign_operation(SpaceOperation { space_id: "other-space".into(), ..valid_move.clone() }).unwrap();
+    assert_eq!(send(&m1, &m1_key, &cross_space)["status"], "denied");
+    let stale_gen = sign_zone(
+        &m1,
+        "op-stale-gen",
+        SpaceZoneCommandKind::MoveZone { zone_id: "org-zone".into(), base_zone_revision: 1, world_origin: CanvasPoint { x: 1.0, y: 2.0 } },
+        gen - 1,
+    );
+    let stale_reply = send(&m1, &m1_key, &stale_gen);
+    assert_eq!(stale_reply, json!({"type":"SPACE_ZONE_RESULT","id":"op-stale-gen","status":"denied"}));
+    assert_eq!(snap(), before);
+
+    // 5. Apply, exact replay (duplicate with revision), reused op_id different content (denied), two-member conflict.
+    let applied = send(&m1, &m1_key, &valid_move);
+    let cur_rev = snap().space.catalog_revision.to_string();
+    assert_eq!(applied, json!({"type":"SPACE_ZONE_RESULT","id":"op-m1-move","status":"applied","revision":cur_rev}));
+    let after_apply = snap();
+    assert_eq!(send(&m1, &m1_key, &valid_move), json!({"type":"SPACE_ZONE_RESULT","id":"op-m1-move","status":"duplicate","revision":cur_rev}));
+    let reused = sign_zone(
+        &m1,
+        "op-m1-move",
+        SpaceZoneCommandKind::MoveZone { zone_id: "org-zone".into(), base_zone_revision: 1, world_origin: CanvasPoint { x: 99.0, y: 99.0 } },
+        gen,
+    );
+    assert_eq!(send(&m1, &m1_key, &reused), json!({"type":"SPACE_ZONE_RESULT","id":"op-m1-move","status":"denied"}));
+    let conflict = sign_zone(
+        &m2,
+        "op-m2-conflict",
+        SpaceZoneCommandKind::MoveZone { zone_id: "org-zone".into(), base_zone_revision: 1, world_origin: CanvasPoint { x: 1.0, y: 1.0 } },
+        gen,
+    );
+    assert_eq!(send(&m2, &m2_key, &conflict), json!({"type":"SPACE_ZONE_RESULT","id":"op-m2-conflict","status":"conflict","revision":cur_rev}));
+    assert_eq!(snap(), after_apply);
+
+    // 6. Pause, revoked member, expired, and closed -> Err (channel closes) and document unchanged.
+    access.pause_space(&sid, &owner.device_id, 30).unwrap();
+    let paused_snap = snap();
+    assert!(host::guest_zone(&store, &owner, &sid, &m1.device_id, &m1_key, &valid_move_json, 31).is_err());
+    assert_eq!(snap(), paused_snap);
+    access.reopen_space(&sid, &owner.device_id, 32).unwrap();
+    access.deny_or_revoke_member(&sid, &owner.device_id, &m1.device_id, 33).unwrap();
+    assert!(host::guest_zone(&store, &owner, &sid, &m1.device_id, &m1_key, &valid_move_json, 34).is_err());
+    let exp_ms = snap().space.expires_at_ms.unwrap();
+    assert!(host::guest_zone(&store, &owner, &sid, &m2.device_id, &m2_key, &valid_move_json, exp_ms).is_err());
+    access.close_space_for_all(&sid, &owner.device_id, None, exp_ms + 1).unwrap();
+    assert!(host::guest_zone(&store, &owner, &sid, &m2.device_id, &m2_key, &valid_move_json, exp_ms + 2).is_err());
+}

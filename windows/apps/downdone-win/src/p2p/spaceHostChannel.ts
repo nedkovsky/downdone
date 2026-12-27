@@ -21,6 +21,10 @@ export function isRevision(value: unknown): value is string {
     BigInt(value) <= 18446744073709551615n;
 }
 
+const isOpId = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0 &&
+  !/[|\x00-\x1f\x7f]/.test(value) && utf8Encode(value).byteLength <= 128;
+
 const relay = /\btyp\s+relay\b/i;
 
 // Receives only events from startSpaceHost, which verifies signed answers against the join challenge.
@@ -29,6 +33,7 @@ export function hostCatalogChannels(
   createPeer = (config: RTCConfiguration) => new RTCPeerConnection(config),
   move?: (request: MoveRequest) => Promise<string>,
   onCatalogChanged?: (revision: string) => void,
+  zone?: (request: MoveRequest) => Promise<string>,
 ) {
   const channels = new Map<string, Channel>();
   let iceServers: RTCIceServer[] | undefined;
@@ -137,6 +142,35 @@ export function hostCatalogChannels(
         }
         return;
       }
+      if (type === 'SPACE_ZONE_COMMAND') {
+        if (!zone || catalogVersion !== 2 || typeof request.operation !== 'string' ||
+            utf8Encode(request.operation).byteLength > 4096) return stop();
+        // Preserve the operation's raw JSON string verbatim so signed UInt64
+        // values and payload_json are never re-serialized through JS Number.
+        const result = JSON.parse(await zone({ spaceId, peerId, peerKey, operationJson: request.operation }));
+        const { id, status } = result;
+        if (result.type !== 'SPACE_ZONE_RESULT' || !isOpId(id) ||
+            !['applied', 'duplicate', 'conflict', 'denied'].includes(status) ||
+            (status === 'denied' ? result.revision !== undefined : !isRevision(result.revision))) return stop();
+        if (active()) {
+          const payload = status === 'denied'
+            ? { type: 'SPACE_ZONE_RESULT', id, status }
+            : { type: 'SPACE_ZONE_RESULT', id, status, revision: result.revision };
+          const reply = utf8Encode(JSON.stringify(payload));
+          if (dc.readyState !== 'open' || reply.byteLength > Math.min(512, maxBytes)) stop();
+          else {
+            try { dc.send(reply); } catch { stop(); }
+          }
+        }
+        // Send result before notifying the author, and still notify remaining
+        // readers even if the author disconnected while the write committed.
+        if (status === 'applied' && notifyCatalogChanged(result.revision)) {
+          if (iceServers !== undefined) {
+            try { onCatalogChanged?.(result.revision); } catch {}
+          }
+        }
+        return;
+      }
       if (type !== 'SPACE_SYNC_REQUEST') return stop();
       const version = request.catalog_version === undefined ? 1 : request.catalog_version;
       if ((version !== 1 && version !== 2) || (catalogVersion !== undefined && catalogVersion !== version)) return stop();
@@ -156,8 +190,10 @@ export function hostCatalogChannels(
       const snapshot = JSON.parse(raw);
       if (snapshot.type !== 'SPACE_CATALOG_SNAPSHOT' || !isRevision(snapshot.revision)) return stop();
       if (version === 2 && (snapshot.catalog_version !== 2 || snapshot.space_id !== spaceId ||
-          !isRevision(snapshot.access_generation) || !Array.isArray(snapshot.zones))) return stop();
-      if (version === 1 && (snapshot.catalog_version === 2 || snapshot.zones !== undefined)) return stop();
+          !isRevision(snapshot.access_generation) || !Array.isArray(snapshot.zones) ||
+          (snapshot.zone_commands_version !== undefined && snapshot.zone_commands_version !== 1))) return stop();
+      if (version === 1 && (snapshot.catalog_version === 2 || snapshot.zones !== undefined ||
+          snapshot.zone_commands_version !== undefined)) return stop();
       const { next } = snapshot;
       if (next !== undefined && (!Number.isSafeInteger(next) || next <= snapshot.offset ||
           next > (version === 2 ? 40000 : 20000))) return stop();

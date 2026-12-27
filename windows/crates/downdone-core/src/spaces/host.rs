@@ -241,6 +241,7 @@ pub fn catalog_page_for_request(
     });
     if v2 {
         frame["catalog_version"] = json!(2);
+        frame["zone_commands_version"] = json!(1);
         frame["space_id"] = json!(space_id);
         frame["access_generation"] = json!(generation);
         frame["zones"] = json!([]);
@@ -397,6 +398,92 @@ pub fn guest_move(
         Ok(SharedSpaceOpOutcome::Duplicate { .. }) => json!("duplicate"),
         Ok(SharedSpaceOpOutcome::PositionConflict { .. }) => json!("conflict"),
         _ => json!("denied"),
+    };
+    Ok(reply.to_string())
+}
+
+/// Decode from the original JSON string so signed UInt64 values are never rounded by JS.
+/// Returns `Err` when the channel itself is invalid/revoked/inactive or the frame/op_id is malformed.
+pub fn guest_zone(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    operation_json: &str,
+    now: i64,
+) -> Result<String, Error> {
+    use super::sync::{SharedSpaceOpOutcome, SharedSpaceSyncEngine, SharedSpaceSyncError};
+    use serde_json::json;
+    if operation_json.len() > 4096 {
+        return Err(Error::UnauthorizedRole);
+    }
+    let op: super::SpaceOperation =
+        serde_json::from_str(operation_json).map_err(|_| Error::UnauthorizedRole)?;
+    if op.op_id.trim().is_empty() {
+        return Err(Error::UnauthorizedRole);
+    }
+    super::models::validate_identifier(&op.op_id, "op_id", 128)?;
+    let access = SharedSpaceAccessController::new(store);
+    let current_doc = access.authorized_document(space_id, peer_id, now)?;
+    check_channel(&current_doc, identity, space_id, peer_id, peer_key)?;
+    if !current_doc
+        .members
+        .iter()
+        .any(|m| m.device_id == peer_id && m.role == SpaceRole::Member)
+    {
+        return Ok(json!({"type":"SPACE_ZONE_RESULT","id":op.op_id,"status":"denied"}).to_string());
+    }
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let result = sync.apply_authenticated_zone_operation(space_id, peer_id, peer_key, &op, now);
+    let active_revision = || -> Result<String, Error> {
+        let doc = access.authorized_document(space_id, peer_id, now)?;
+        check_channel(&doc, identity, space_id, peer_id, peer_key)?;
+        Ok(doc.space.catalog_revision.to_string())
+    };
+    let reply = match result {
+        Ok(SharedSpaceOpOutcome::Applied {
+            catalog_revision, ..
+        }) => json!({
+            "type": "SPACE_ZONE_RESULT",
+            "id": op.op_id,
+            "status": "applied",
+            "revision": catalog_revision.to_string(),
+        }),
+        Ok(SharedSpaceOpOutcome::Duplicate { .. }) => json!({
+            "type": "SPACE_ZONE_RESULT",
+            "id": op.op_id,
+            "status": "duplicate",
+            "revision": active_revision()?,
+        }),
+        Ok(SharedSpaceOpOutcome::ZoneConflict { .. } | SharedSpaceOpOutcome::PositionConflict { .. }) => {
+            json!({
+                "type": "SPACE_ZONE_RESULT",
+                "id": op.op_id,
+                "status": "conflict",
+                "revision": active_revision()?,
+            })
+        }
+        Err(SharedSpaceSyncError::Access(
+            e @ (Error::SpaceNotFound
+            | Error::SpacePaused
+            | Error::SpaceExpired
+            | Error::SpaceClosed
+            | Error::NotAdmitted),
+        )) => return Err(e),
+        Err(SharedSpaceSyncError::Access(Error::StaleAccessGeneration)) => {
+            let _ = active_revision()?;
+            json!({
+                "type": "SPACE_ZONE_RESULT",
+                "id": op.op_id,
+                "status": "denied",
+            })
+        }
+        _ => json!({
+            "type": "SPACE_ZONE_RESULT",
+            "id": op.op_id,
+            "status": "denied",
+        }),
     };
     Ok(reply.to_string())
 }
