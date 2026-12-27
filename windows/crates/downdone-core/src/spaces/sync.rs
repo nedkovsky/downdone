@@ -64,11 +64,61 @@ pub struct SharedSpaceUpdateFileVersionPayload {
     pub sha256_hex: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictBoardPosition {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    z_index: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictCanvasPoint {
+    x: f64,
+    y: f64,
+}
+
+fn deserialize_strict_board_position<'de, D>(deserializer: D) -> Result<SpaceBoardPosition, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = StrictBoardPosition::deserialize(deserializer)?;
+    Ok(SpaceBoardPosition {
+        x: s.x,
+        y: s.y,
+        width: s.width,
+        height: s.height,
+        z_index: s.z_index,
+    })
+}
+
+fn deserialize_strict_canvas_point<'de, D>(deserializer: D) -> Result<CanvasPoint, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = StrictCanvasPoint::deserialize(deserializer)?;
+    Ok(CanvasPoint { x: s.x, y: s.y })
+}
+
+fn deserialize_opt_strict_canvas_point<'de, D>(
+    deserializer: D,
+) -> Result<Option<CanvasPoint>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<StrictCanvasPoint>::deserialize(deserializer)?;
+    Ok(opt.map(|s| CanvasPoint { x: s.x, y: s.y }))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSpaceCreateZonePayload {
     pub zone_id: String,
     pub title: String,
+    #[serde(deserialize_with = "deserialize_strict_board_position")]
     pub board_position: SpaceBoardPosition,
 }
 
@@ -85,6 +135,7 @@ pub struct SharedSpaceRenameZonePayload {
 pub struct SharedSpaceMoveZonePayload {
     pub zone_id: String,
     pub base_zone_revision: u64,
+    #[serde(deserialize_with = "deserialize_strict_canvas_point")]
     pub world_origin: CanvasPoint,
 }
 
@@ -100,7 +151,7 @@ pub struct SharedSpaceDissolveZonePayload {
 pub struct SharedSpacePutItemInZonePayload {
     pub target_zone_id: String,
     pub base_target_zone_revision: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_strict_canvas_point")]
     pub target_world_origin: Option<CanvasPoint>,
 }
 
@@ -111,7 +162,7 @@ pub struct SharedSpaceTransferItemZonePayload {
     pub base_source_zone_revision: u64,
     pub target_zone_id: String,
     pub base_target_zone_revision: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_strict_canvas_point")]
     pub target_world_origin: Option<CanvasPoint>,
 }
 
@@ -120,7 +171,7 @@ pub struct SharedSpaceTransferItemZonePayload {
 pub struct SharedSpaceExtractItemFromZonePayload {
     pub source_zone_id: String,
     pub base_source_zone_revision: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_strict_canvas_point")]
     pub target_world_origin: Option<CanvasPoint>,
 }
 
@@ -131,6 +182,7 @@ pub struct SharedSpaceMoveCanvasItemPayload {
     pub expected_zone_id: Option<String>,
     #[serde(default)]
     pub base_zone_revision: Option<u64>,
+    #[serde(deserialize_with = "deserialize_strict_canvas_point")]
     pub target_world_origin: CanvasPoint,
 }
 
@@ -252,6 +304,13 @@ pub enum SharedSpaceDeltaResponse {
     SnapshotRequired {
         catalog_revision: u64,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedSpaceReplicaDeltaOutcome {
+    Applied,
+    Duplicate,
+    SnapshotRequired(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1906,6 +1965,7 @@ pub struct SharedSpaceClientReplica {
     pub items_by_id: HashMap<String, SpaceItem>,
     pub deleted_item_ids: HashSet<String>,
     pub applied_op_ids: HashSet<String>,
+    applied_op_digests: HashMap<String, Vec<u8>>,
     pub last_sequence: u64,
     pub requires_snapshot: bool,
     has_authoritative_sequence: bool,
@@ -1931,6 +1991,7 @@ impl SharedSpaceClientReplica {
             items_by_id: HashMap::new(),
             deleted_item_ids: HashSet::new(),
             applied_op_ids: HashSet::new(),
+            applied_op_digests: HashMap::new(),
             last_sequence: 0,
             requires_snapshot: false,
             has_authoritative_sequence: false,
@@ -2152,6 +2213,7 @@ impl SharedSpaceClientReplica {
         self.items_by_id = new_items;
         self.deleted_item_ids = new_deleted;
         self.applied_op_ids.clear();
+        self.applied_op_digests.clear();
         self.last_sequence = candidate_seq.unwrap_or(0);
         self.has_authoritative_sequence = candidate_seq.is_some();
         self.requires_snapshot = false;
@@ -2168,108 +2230,596 @@ impl SharedSpaceClientReplica {
         let _ = self.apply_snapshot_pages(pages);
     }
 
-    pub fn apply_delta_operation(&mut self, op: &SpaceOperation) {
-        if !self.applied_op_ids.insert(op.op_id.clone()) {
-            return;
+    pub fn apply_delta_operation(&mut self, op: &SpaceOperation) -> SharedSpaceReplicaDeltaOutcome {
+        if self.requires_snapshot {
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(
+                "replica requires snapshot".into(),
+            );
         }
-        if let Some(seq) = op.sequence {
-            self.last_sequence = self.last_sequence.max(seq);
+        let Some(current_space) = self.space.clone() else {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(
+                "replica has no snapshot".into(),
+            );
+        };
+        let Ok(canonical_bytes) = canonical_operation_bytes(op) else {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(
+                "invalid operation fields".into(),
+            );
+        };
+        if self.applied_op_ids.contains(&op.op_id) {
+            if op.space_id == current_space.space_id
+                && self.applied_op_digests.get(&op.op_id) == Some(&canonical_bytes)
+            {
+                return SharedSpaceReplicaDeltaOutcome::Duplicate;
+            }
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(
+                "op_id reused with different content".into(),
+            );
         }
-        match op.action {
+        if op.space_id != current_space.space_id {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired("wrong space".into());
+        }
+        let Some(seq) = op.sequence else {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(
+                "missing operation sequence".into(),
+            );
+        };
+        if self.has_authoritative_sequence
+            && seq <= self.last_sequence
+            && op.access_generation <= current_space.access_generation
+        {
+            return SharedSpaceReplicaDeltaOutcome::Duplicate;
+        }
+        if !self.has_authoritative_sequence {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(
+                "legacy snapshot lacks authoritative sequence".into(),
+            );
+        }
+        let Some(expected_seq) = self.last_sequence.checked_add(1) else {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired("sequence exhausted".into());
+        };
+        if seq != expected_seq {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired("sequence gap".into());
+        }
+        if op.access_generation != current_space.access_generation {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(
+                "access_generation mismatch".into(),
+            );
+        }
+        let Some(next_catalog_rev) = current_space.catalog_revision.checked_add(1) else {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(
+                "catalog revision exhausted".into(),
+            );
+        };
+
+        let mut ordered_items: Vec<SpaceItem> = self.items_by_id.values().cloned().collect();
+        ordered_items.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+        let mut draft = SharedSpaceDocument {
+            space: current_space.clone(),
+            members: self.members.clone(),
+            items: ordered_items,
+            canvas: self.canvas.clone(),
+            op_log: Vec::new(),
+            invites: Vec::new(),
+            compacted_through_sequence: None,
+            remote_registration: None,
+        };
+
+        let apply_result: Result<(), String> = (|| match op.action {
             SpaceOperationAction::CreateItem => {
-                if let Ok(payload) = serde_json::from_str::<SharedSpaceCreateItemPayload>(&op.payload_json) {
-                    if self.deleted_item_ids.contains(&payload.item.item_id) {
-                        return;
+                let payload: SharedSpaceCreateItemPayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let mut item = payload.item;
+                if let Some(target_id) = op.target_item_id.as_deref() {
+                    if target_id != item.item_id {
+                        return Err("create_item target_item_id mismatch".into());
                     }
-                    self.items_by_id.insert(payload.item.item_id.clone(), payload.item);
                 }
+                if item.space_id != current_space.space_id
+                    || item.author_device_id != op.author_device_id
+                    || item
+                        .file
+                        .as_ref()
+                        .is_some_and(|f| f.source_device_id != op.author_device_id)
+                {
+                    return Err("create_item author or space mismatch".into());
+                }
+                validate_title(&item.title, &self.limits).map_err(|e| e.to_string())?;
+                if let Some(note) = item.note_text.as_deref() {
+                    validate_note_text(note, &self.limits).map_err(|e| e.to_string())?;
+                }
+                if let Some(link) = item.link_url.as_deref() {
+                    validate_link_url(link, &self.limits).map_err(|e| e.to_string())?;
+                }
+                if let Some(file) = item.file.as_ref() {
+                    validate_relative_path(&file.relative_path).map_err(|e| e.to_string())?;
+                    if let Some(tb) = file.thumbnail_bytes {
+                        if tb > self.limits.max_thumbnail_bytes {
+                            return Err("thumbnail exceeds limit".into());
+                        }
+                    }
+                }
+                if self.deleted_item_ids.contains(&item.item_id)
+                    || self.items_by_id.contains_key(&item.item_id)
+                {
+                    return Err("create_item conflicts with existing or deleted item".into());
+                }
+                if draft.items.len() >= self.limits.max_items_per_space {
+                    return Err("item limit exceeded".into());
+                }
+                item.revision = item.revision.max(1);
+                item.deleted = false;
+                draft.items.push(item);
+                Ok(())
             }
             SpaceOperationAction::UpdateNote => {
-                if let Some(target_id) = op.target_item_id.as_deref() {
-                    if self.deleted_item_ids.contains(target_id) {
-                        return;
-                    }
-                    if let (Some(item), Ok(payload)) = (
-                        self.items_by_id.get_mut(target_id),
-                        serde_json::from_str::<SharedSpaceUpdateNotePayload>(&op.payload_json),
-                    ) {
-                        item.note_text = Some(payload.note_text);
-                        item.revision += 1;
-                        item.updated_at_ms = op.created_at_ms;
-                    }
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let idx = draft
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "update_note target missing or deleted".to_string())?;
+                let payload: SharedSpaceUpdateNotePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                validate_note_text(&payload.note_text, &self.limits).map_err(|e| e.to_string())?;
+                if op.base_item_revision != draft.items[idx].revision {
+                    return Err("update_note revision mismatch".into());
                 }
+                let next_rev = draft.items[idx]
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| "item revision overflow".to_string())?;
+                draft.items[idx].note_text = Some(payload.note_text);
+                draft.items[idx].revision = next_rev;
+                draft.items[idx].updated_at_ms = op.created_at_ms;
+                Ok(())
+            }
+            SpaceOperationAction::UpdateLink => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let idx = draft
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "update_link target missing or deleted".to_string())?;
+                let payload: SharedSpaceUpdateLinkPayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let valid =
+                    validate_link_url(&payload.link_url, &self.limits).map_err(|e| e.to_string())?;
+                if op.base_item_revision != draft.items[idx].revision {
+                    return Err("update_link revision mismatch".into());
+                }
+                let next_rev = draft.items[idx]
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| "item revision overflow".to_string())?;
+                draft.items[idx].link_url = Some(valid.to_string());
+                if let Some(title) = payload.title.as_deref() {
+                    draft.items[idx].title =
+                        validate_title(title, &self.limits).map_err(|e| e.to_string())?;
+                }
+                draft.items[idx].revision = next_rev;
+                draft.items[idx].updated_at_ms = op.created_at_ms;
+                Ok(())
             }
             SpaceOperationAction::MoveItem => {
-                if let Some(target_id) = op.target_item_id.as_deref() {
-                    if self.deleted_item_ids.contains(target_id) {
-                        return;
-                    }
-                    if let (Some(item), Ok(payload)) = (
-                        self.items_by_id.get_mut(target_id),
-                        serde_json::from_str::<SharedSpaceMoveItemPayload>(&op.payload_json),
-                    ) {
-                        if let Some(p) = payload.parent_folder_id {
-                            item.parent_folder_id = Some(p);
-                        }
-                        if let Some(pos) = payload.board_position {
-                            item.board_position = Some(pos);
-                        }
-                        item.revision += 1;
-                        item.updated_at_ms = op.created_at_ms;
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let idx = draft
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "move_item target missing or deleted".to_string())?;
+                let payload: SharedSpaceMoveItemPayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                if op.base_item_revision != draft.items[idx].revision {
+                    return Err("move_item revision mismatch".into());
+                }
+                if draft.items[idx].zone_id.is_some() && payload.board_position.is_some() {
+                    return Err("cannot move zoned item via move_item".into());
+                }
+                if let Some(pos) = &payload.board_position {
+                    if !pos.x.is_finite()
+                        || !pos.y.is_finite()
+                        || !pos.width.is_finite()
+                        || !pos.height.is_finite()
+                        || pos.width <= 0.0
+                        || pos.height <= 0.0
+                    {
+                        return Err("invalid board_position".into());
                     }
                 }
+                let next_rev = draft.items[idx]
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| "item revision overflow".to_string())?;
+                if let Some(p) = payload.parent_folder_id {
+                    draft.items[idx].parent_folder_id = Some(p);
+                }
+                if let Some(pos) = payload.board_position {
+                    draft.items[idx].board_position = Some(pos);
+                }
+                draft.items[idx].revision = next_rev;
+                draft.items[idx].updated_at_ms = op.created_at_ms;
+                Ok(())
+            }
+            SpaceOperationAction::RenameItem => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let idx = draft
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "rename_item target missing or deleted".to_string())?;
+                let payload: SharedSpaceRenameItemPayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let clean_title =
+                    validate_title(&payload.title, &self.limits).map_err(|e| e.to_string())?;
+                let next_rev = draft.items[idx]
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| "item revision overflow".to_string())?;
+                draft.items[idx].title = clean_title;
+                draft.items[idx].revision = next_rev;
+                draft.items[idx].updated_at_ms = op.created_at_ms;
+                Ok(())
             }
             SpaceOperationAction::UnpublishItem | SpaceOperationAction::DeleteItem => {
-                if let Some(target_id) = op.target_item_id.as_deref() {
-                    self.deleted_item_ids.insert(target_id.to_string());
-                    if let Some(item) = self.items_by_id.get_mut(target_id) {
-                        item.deleted = true;
-                        if let Some(file) = item.file.as_mut() {
-                            file.availability = SpaceFileAvailability::Unpublished;
-                        }
-                        item.revision += 1;
-                        item.updated_at_ms = op.created_at_ms;
-                    }
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let idx = draft
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "delete target missing or already deleted".to_string())?;
+                let next_rev = draft.items[idx]
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| "item revision overflow".to_string())?;
+                draft.items[idx].deleted = true;
+                if let Some(file) = draft.items[idx].file.as_mut() {
+                    file.availability = SpaceFileAvailability::Unpublished;
                 }
+                draft.items[idx].revision = next_rev;
+                draft.items[idx].updated_at_ms = op.created_at_ms;
+                Ok(())
             }
             SpaceOperationAction::UpdateFileState => {
-                if let Some(target_id) = op.target_item_id.as_deref() {
-                    if self.deleted_item_ids.contains(target_id) {
-                        return;
-                    }
-                    if let (Some(item), Ok(payload)) = (
-                        self.items_by_id.get_mut(target_id),
-                        serde_json::from_str::<SharedSpaceUpdateFileStatePayload>(&op.payload_json),
-                    ) {
-                        if let Some(file) = item.file.as_mut() {
-                            file.availability = payload.availability;
-                        }
-                        item.revision += 1;
-                        item.updated_at_ms = op.created_at_ms;
-                    }
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let idx = draft
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "update_file_state target missing or deleted".to_string())?;
+                let payload: SharedSpaceUpdateFileStatePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let next_rev = draft.items[idx]
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| "item revision overflow".to_string())?;
+                if let Some(file) = draft.items[idx].file.as_mut() {
+                    file.availability = payload.availability;
                 }
+                draft.items[idx].revision = next_rev;
+                draft.items[idx].updated_at_ms = op.created_at_ms;
+                Ok(())
             }
             SpaceOperationAction::UpdateFileVersion => {
-                if let Some(target_id) = op.target_item_id.as_deref() {
-                    if self.deleted_item_ids.contains(target_id) {
-                        return;
-                    }
-                    if let (Some(item), Ok(payload)) = (
-                        self.items_by_id.get_mut(target_id),
-                        serde_json::from_str::<SharedSpaceUpdateFileVersionPayload>(&op.payload_json),
-                    ) {
-                        if let Some(file) = item.file.as_mut() {
-                            file.size_bytes = payload.size_bytes;
-                            file.content_version = payload.content_version;
-                            file.sha256_hex = payload.sha256_hex;
-                        }
-                        item.revision += 1;
-                        item.updated_at_ms = op.created_at_ms;
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let idx = draft
+                    .items
+                    .iter()
+                    .position(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "update_file_version target missing or deleted".to_string())?;
+                if op.base_item_revision != draft.items[idx].revision {
+                    return Err("update_file_version revision mismatch".into());
+                }
+                let payload: SharedSpaceUpdateFileVersionPayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let next_rev = draft.items[idx]
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| "item revision overflow".to_string())?;
+                if let Some(file) = draft.items[idx].file.as_mut() {
+                    file.size_bytes = payload.size_bytes;
+                    file.content_version = payload.content_version;
+                    file.sha256_hex = payload.sha256_hex;
+                    file.availability = SpaceFileAvailability::Available;
+                }
+                draft.items[idx].revision = next_rev;
+                draft.items[idx].updated_at_ms = op.created_at_ms;
+                Ok(())
+            }
+            SpaceOperationAction::CreateZone => {
+                if op.target_item_id.is_some() {
+                    return Err("create_zone must not set target_item_id".into());
+                }
+                let payload: SharedSpaceCreateZonePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                draft
+                    .create_zone(
+                        &payload.zone_id,
+                        &payload.title,
+                        &op.author_device_id,
+                        payload.board_position,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            SpaceOperationAction::RenameZone => {
+                if op.target_item_id.is_some() {
+                    return Err("rename_zone must not set target_item_id".into());
+                }
+                let payload: SharedSpaceRenameZonePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let zone_rev = draft
+                    .canvas_zone(&payload.zone_id)
+                    .map(|z| z.revision)
+                    .ok_or_else(|| "rename_zone zone not found".to_string())?;
+                if payload.base_zone_revision != zone_rev {
+                    return Err("rename_zone revision mismatch".into());
+                }
+                draft
+                    .rename_zone(&payload.zone_id, &payload.title)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            SpaceOperationAction::MoveZone => {
+                if op.target_item_id.is_some() {
+                    return Err("move_zone must not set target_item_id".into());
+                }
+                let payload: SharedSpaceMoveZonePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let zone_rev = draft
+                    .canvas_zone(&payload.zone_id)
+                    .map(|z| z.revision)
+                    .ok_or_else(|| "move_zone zone not found".to_string())?;
+                if payload.base_zone_revision != zone_rev {
+                    return Err("move_zone revision mismatch".into());
+                }
+                draft
+                    .move_zone(&payload.zone_id, payload.world_origin)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            SpaceOperationAction::DissolveZone => {
+                if op.target_item_id.is_some() {
+                    return Err("dissolve_zone must not set target_item_id".into());
+                }
+                let payload: SharedSpaceDissolveZonePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let zone_rev = draft
+                    .canvas_zone(&payload.zone_id)
+                    .map(|z| z.revision)
+                    .ok_or_else(|| "dissolve_zone zone not found".to_string())?;
+                if payload.base_zone_revision != zone_rev {
+                    return Err("dissolve_zone revision mismatch".into());
+                }
+                draft
+                    .dissolve_zone(&payload.zone_id, Some(op.created_at_ms))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            SpaceOperationAction::PutItemInZone => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let payload: SharedSpacePutItemInZonePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let item = draft
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "put_item_in_zone target missing or deleted".to_string())?;
+                let zone_rev = draft
+                    .canvas_zone(&payload.target_zone_id)
+                    .map(|z| z.revision)
+                    .ok_or_else(|| "put_item_in_zone zone not found".to_string())?;
+                if item.space_id != current_space.space_id
+                    || op.base_item_revision != item.revision
+                    || payload.base_target_zone_revision != zone_rev
+                {
+                    return Err("put_item_in_zone revision or space mismatch".into());
+                }
+                draft
+                    .put_item_in_zone(
+                        target_id,
+                        &payload.target_zone_id,
+                        payload.target_world_origin,
+                        Some(op.created_at_ms),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            SpaceOperationAction::TransferItemZone => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let payload: SharedSpaceTransferItemZonePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                if payload.source_zone_id == payload.target_zone_id {
+                    return Err("same zone transfer".into());
+                }
+                let item = draft
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "transfer_item_zone target missing or deleted".to_string())?;
+                if item.space_id != current_space.space_id
+                    || op.base_item_revision != item.revision
+                    || item.zone_id.as_deref() != Some(payload.source_zone_id.as_str())
+                {
+                    return Err("transfer_item_zone item mismatch".into());
+                }
+                let src_rev = draft
+                    .canvas_zone(&payload.source_zone_id)
+                    .map(|z| z.revision)
+                    .ok_or_else(|| "transfer_item_zone source zone not found".to_string())?;
+                let dst_rev = draft
+                    .canvas_zone(&payload.target_zone_id)
+                    .map(|z| z.revision)
+                    .ok_or_else(|| "transfer_item_zone target zone not found".to_string())?;
+                if payload.base_source_zone_revision != src_rev
+                    || payload.base_target_zone_revision != dst_rev
+                {
+                    return Err("transfer_item_zone zone revision mismatch".into());
+                }
+                draft
+                    .transfer_item_zone(
+                        target_id,
+                        &payload.source_zone_id,
+                        &payload.target_zone_id,
+                        payload.target_world_origin,
+                        Some(op.created_at_ms),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            SpaceOperationAction::ExtractItemFromZone => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let payload: SharedSpaceExtractItemFromZonePayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                let item = draft
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| {
+                        "extract_item_from_zone target missing or deleted".to_string()
+                    })?;
+                if item.space_id != current_space.space_id
+                    || op.base_item_revision != item.revision
+                    || item.zone_id.as_deref() != Some(payload.source_zone_id.as_str())
+                {
+                    return Err("extract_item_from_zone item mismatch".into());
+                }
+                let src_rev = draft
+                    .canvas_zone(&payload.source_zone_id)
+                    .map(|z| z.revision)
+                    .ok_or_else(|| "extract_item_from_zone source zone not found".to_string())?;
+                if payload.base_source_zone_revision != src_rev {
+                    return Err("extract_item_from_zone zone revision mismatch".into());
+                }
+                draft
+                    .extract_item_from_zone(
+                        target_id,
+                        &payload.source_zone_id,
+                        payload.target_world_origin,
+                        Some(op.created_at_ms),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            SpaceOperationAction::MoveCanvasItem => {
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| "missing target_item_id".to_string())?;
+                let payload: SharedSpaceMoveCanvasItemPayload =
+                    serde_json::from_str(&op.payload_json).map_err(|e| e.to_string())?;
+                if payload.expected_zone_id.is_some() != payload.base_zone_revision.is_some() {
+                    return Err(
+                        "expected_zone_id and base_zone_revision must both be set or omitted"
+                            .into(),
+                    );
+                }
+                let item = draft
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == target_id && !i.deleted)
+                    .ok_or_else(|| "move_canvas_item target missing or deleted".to_string())?;
+                if item.space_id != current_space.space_id
+                    || op.base_item_revision != item.revision
+                    || item.zone_id != payload.expected_zone_id
+                {
+                    return Err("move_canvas_item item mismatch".into());
+                }
+                if let Some(zid) = payload.expected_zone_id.as_deref() {
+                    let zone_rev = draft
+                        .canvas_zone(zid)
+                        .map(|z| z.revision)
+                        .ok_or_else(|| "move_canvas_item zone not found".to_string())?;
+                    if payload.base_zone_revision != Some(zone_rev) {
+                        return Err("move_canvas_item zone revision mismatch".into());
                     }
                 }
+                draft
+                    .move_canvas_item(
+                        target_id,
+                        payload.target_world_origin,
+                        Some(op.created_at_ms),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }
-            _ => {}
+            SpaceOperationAction::SetMemberRole
+            | SpaceOperationAction::RevokeMember
+            | SpaceOperationAction::SaveSpace
+            | SpaceOperationAction::ExtendExpiry
+            | SpaceOperationAction::CloseSpace => {
+                Err("space or membership change requires snapshot".into())
+            }
+        })();
+
+        if let Err(reason) = apply_result {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(reason);
         }
+        if let Err(err) = draft.validate_canvas() {
+            self.requires_snapshot = true;
+            return SharedSpaceReplicaDeltaOutcome::SnapshotRequired(err.to_string());
+        }
+
+        let mut updated_space = draft.space;
+        updated_space.catalog_revision = next_catalog_rev;
+        let mut new_items = HashMap::with_capacity(draft.items.len());
+        let mut new_deleted = HashSet::new();
+        for item in draft.items {
+            if item.deleted {
+                new_deleted.insert(item.item_id.clone());
+            }
+            new_items.insert(item.item_id.clone(), item);
+        }
+        self.space = Some(updated_space);
+        self.canvas = draft.canvas;
+        self.items_by_id = new_items;
+        self.deleted_item_ids = new_deleted;
+        self.last_sequence = seq;
+        self.applied_op_ids.insert(op.op_id.clone());
+        self.applied_op_digests
+            .insert(op.op_id.clone(), canonical_bytes);
+        SharedSpaceReplicaDeltaOutcome::Applied
     }
 
     pub fn visible_items(&self) -> Vec<SpaceItem> {

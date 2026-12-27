@@ -1524,7 +1524,7 @@ struct VerifyStage7Spaces {
             )
         }
 
-        // 9. Client replica does not claim synchronized on unsupported/zone delta ops
+        // 9. Client replica applies valid zone deltas and demands snapshot on gap/corrupt/lifecycle ops
         do {
             let h = try SyncHarness()
             defer { h.cleanup() }
@@ -1539,16 +1539,40 @@ struct VerifyStage7Spaces {
                 command: SpaceZoneCommand(opId: "op-rep-zone", spaceId: h.spaceId, accessGeneration: try h.accessGen(), createdAtMs: 2_010, kind: .createZone(zoneId: "zr", title: "ZR", boardPosition: zoneFrame(0, 0)))
             )
             zoneOp.sequence = 1
-            replica.applyDeltaOperation(zoneOp)
-            var followUp = try h.signRaw(actor: h.organizer, opId: "op-rep-after", action: .updateNote, targetItemId: "none", baseItemRevision: 1, payloadJson: #"{"note_text":"x"}"#, nowMs: 2_020)
-            followUp.sequence = 2
-            replica.applyDeltaOperation(followUp)
+            let appliedZone = replica.applyDeltaOperation(zoneOp)
             check(
-                !replica.isSynchronized && replica.requiresSnapshot && replica.lastSequence == 0 && !replica.appliedOpIds.contains("op-rep-zone"),
-                "replica marks requiresSnapshot and stops advancing sequence on zone op"
+                appliedZone == .applied && replica.isSynchronized && replica.lastSequence == 1 && replica.canvasZone("zr") != nil,
+                "replica applies valid create_zone delta and advances sequence"
             )
-            try replica.applySnapshotPages(pages)
-            check(replica.isSynchronized && !replica.requiresSnapshot && replica.lastSequence == 0,
+            let dupZone = replica.applyDeltaOperation(zoneOp)
+            check(dupZone == .duplicate && replica.lastSequence == 1, "replica deduplicates identical zone delta")
+
+            var lifecycleOp = try h.signRaw(actor: h.organizer, opId: "op-rep-role", action: .setMemberRole, targetItemId: nil, baseItemRevision: 0, payloadJson: "{}", nowMs: 2_015)
+            lifecycleOp.sequence = 2
+            let lcOutcome = replica.applyDeltaOperation(lifecycleOp)
+            var followUp = try h.signRaw(actor: h.organizer, opId: "op-rep-after", action: .updateNote, targetItemId: "none", baseItemRevision: 1, payloadJson: #"{"note_text":"x"}"#, nowMs: 2_020)
+            followUp.sequence = 3
+            replica.applyDeltaOperation(followUp)
+            let isSnapReq: Bool = { if case .snapshotRequired = lcOutcome { return true }; return false }()
+            check(
+                isSnapReq && !replica.isSynchronized && replica.requiresSnapshot && replica.lastSequence == 1 && !replica.appliedOpIds.contains("op-rep-role"),
+                "replica marks requiresSnapshot and stops advancing sequence on lifecycle op"
+            )
+            var refreshedPages = pages
+            var updatedSpace = refreshedPages[0].space
+            updatedSpace.catalogRevision = replica.space!.catalogRevision
+            refreshedPages[0] = SpaceSnapshotPage(
+                protocolVersion: refreshedPages[0].protocolVersion,
+                space: updatedSpace,
+                members: refreshedPages[0].members,
+                pageIndex: refreshedPages[0].pageIndex,
+                totalPages: refreshedPages[0].totalPages,
+                snapshotSequence: 1,
+                canvas: replica.canvas,
+                items: refreshedPages[0].items
+            )
+            try replica.applySnapshotPages(refreshedPages)
+            check(replica.isSynchronized && !replica.requiresSnapshot && replica.lastSequence == 1,
                   "replica recovers synchronized state after snapshot replacement")
         }
     }
@@ -1872,6 +1896,354 @@ struct VerifyStage7Spaces {
         check(badLegacyRejected, "legacy snapshot with zoned item but nil canvas is rejected")
     }
 
+    private static func verifyCanvasZonesReplicaParity(check: (Bool, String) -> Void) throws {
+        struct ReplicaFixture: Decodable {
+            struct InitZone: Decodable {
+                let zoneId: String
+                let title: String
+                let authorRole: String
+                let revision: UInt64
+                let boardPosition: SpaceBoardPosition
+                enum CodingKeys: String, CodingKey {
+                    case zoneId = "zone_id", title, authorRole = "author_role", revision, boardPosition = "board_position"
+                }
+            }
+            struct InitFile: Decodable {
+                let displayName: String
+                let relativePath: String
+                let sizeBytes: UInt64
+                let mimeType: String
+                let contentVersion: String
+                let sha256Hex: String?
+                let availability: SpaceFileAvailability
+                enum CodingKeys: String, CodingKey {
+                    case displayName = "display_name", relativePath = "relative_path"
+                    case sizeBytes = "size_bytes", mimeType = "mime_type"
+                    case contentVersion = "content_version", sha256Hex = "sha256_hex", availability
+                }
+            }
+            struct InitItem: Decodable {
+                let itemId: String
+                let kind: SpaceItemKind
+                let authorRole: String
+                let parentFolderId: String?
+                let zoneId: String?
+                let title: String
+                let noteText: String?
+                let revision: UInt64
+                let createdAtMs: Int64
+                let updatedAtMs: Int64
+                let deleted: Bool
+                let boardPosition: SpaceBoardPosition
+                let file: InitFile?
+                enum CodingKeys: String, CodingKey {
+                    case itemId = "item_id", kind, authorRole = "author_role"
+                    case parentFolderId = "parent_folder_id", zoneId = "zone_id"
+                    case title, noteText = "note_text", revision
+                    case createdAtMs = "created_at_ms", updatedAtMs = "updated_at_ms"
+                    case deleted, boardPosition = "board_position", file
+                }
+            }
+            struct Step: Decodable {
+                let name: String
+                let actorRole: String
+                let action: SpaceOperationAction
+                let targetItemId: String?
+                let baseItemRevision: UInt64
+                let createdAtMs: Int64
+                let payloadJson: String
+                enum CodingKeys: String, CodingKey {
+                    case name, actorRole = "actor_role", action
+                    case targetItemId = "target_item_id", baseItemRevision = "base_item_revision"
+                    case createdAtMs = "created_at_ms", payloadJson = "payload_json"
+                }
+            }
+            struct StrictRejectCase: Decodable {
+                let name: String
+                let action: SpaceOperationAction
+                let targetItemId: String?
+                let baseItemRevision: UInt64
+                let payloadJson: String
+                enum CodingKeys: String, CodingKey {
+                    case name, action, targetItemId = "target_item_id"
+                    case baseItemRevision = "base_item_revision", payloadJson = "payload_json"
+                }
+            }
+            struct SemanticCase: Decodable {
+                let name: String
+                let action: SpaceOperationAction
+                let omittedPayloadJson: String
+                let nullPayloadJson: String
+                enum CodingKeys: String, CodingKey {
+                    case name, action
+                    case omittedPayloadJson = "omitted_payload_json"
+                    case nullPayloadJson = "null_payload_json"
+                }
+            }
+            let schemaVersion: Int
+            let initialZones: [InitZone]
+            let initialItems: [InitItem]
+            let steps: [Step]
+            let strictRejectCases: [StrictRejectCase]
+            let semanticVsByteCases: [SemanticCase]
+            let legacyDocumentExtraFieldJson: String
+            enum CodingKeys: String, CodingKey {
+                case schemaVersion = "schema_version"
+                case initialZones = "initial_zones", initialItems = "initial_items"
+                case steps, strictRejectCases = "strict_reject_cases"
+                case semanticVsByteCases = "semantic_vs_byte_cases"
+                case legacyDocumentExtraFieldJson = "legacy_document_extra_field_json"
+            }
+        }
+
+        let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("fixtures/stage7/canvas-zones-replica.json")
+        let fx = try JSONDecoder().decode(ReplicaFixture.self, from: Data(contentsOf: fixtureURL))
+        check(fx.schemaVersion == 1 && fx.steps.count == 14, "canvas-zones-replica.json loaded (14 steps)")
+
+        // Stored legacy document with extra key in board_position must still decode!
+        let legacyDoc = try JSONDecoder().decode(SharedSpaceDocument.self, from: Data(fx.legacyDocumentExtraFieldJson.utf8))
+        check(legacyDoc.space.spaceId == "sp-legacy-extra" && legacyDoc.items.count == 1,
+              "legacy stored document with extra nested field still decodes")
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VerifyStage7ZonesReplicaParity-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try SharedSpaceStore(directoryURL: dir)
+        let access = SharedSpaceAccessController(store: store)
+        let sync = SharedSpaceSyncEngine(store: store, access: access)
+        let org = SharedSpaceDeviceIdentity()
+        let member = SharedSpaceDeviceIdentity()
+        let created = try access.createSpace(title: "Replica Parity", mode: .folder, organizerIdentity: org, organizerDisplayName: "Org", nowMs: 1_000)
+        let spaceId = created.document.space.spaceId
+        try access.submitJoinRequest(spaceId: spaceId, inviteId: created.inviteLink.inviteId, providedSecretHashHex: created.inviteLink.inviteSecretHashHex, deviceId: member.deviceId, publicKeyB64: member.publicKeyB64, displayName: "Mem", isTemporaryGuest: false, nowMs: 1_010)
+        try access.admitPendingMember(spaceId: spaceId, actorDeviceId: org.deviceId, targetDeviceId: member.deviceId, assignedRole: .member, nowMs: 1_020)
+
+        func roleId(_ role: String) -> SharedSpaceDeviceIdentity {
+            role == "organizer" ? org : member
+        }
+
+        var seedDoc = try store.loadSpaceDocument(spaceId: spaceId)!
+        seedDoc.canvas = SpaceCanvasLayout(
+            schemaVersion: 1,
+            zones: fx.initialZones.map {
+                SpaceCanvasZone(zoneId: $0.zoneId, title: $0.title, authorDeviceId: roleId($0.authorRole).deviceId, revision: $0.revision, boardPosition: $0.boardPosition)
+            }
+        )
+        seedDoc.items = fx.initialItems.map { fi in
+            let author = roleId(fi.authorRole).deviceId
+            let fileMeta = fi.file.map {
+                SpaceFileMetadata(
+                    sourceDeviceId: author, displayName: $0.displayName, relativePath: $0.relativePath,
+                    sizeBytes: $0.sizeBytes, mimeType: $0.mimeType, contentVersion: $0.contentVersion,
+                    sha256Hex: $0.sha256Hex, availability: $0.availability,
+                    thumbnailRef: nil, thumbnailWidth: nil, thumbnailHeight: nil, thumbnailBytes: nil
+                )
+            }
+            return SpaceItem(
+                itemId: fi.itemId, spaceId: spaceId, kind: fi.kind, authorDeviceId: author,
+                parentFolderId: fi.parentFolderId, title: fi.title, noteText: fi.noteText, linkURL: nil,
+                file: fileMeta, boardPosition: fi.boardPosition, zoneId: fi.zoneId,
+                revision: fi.revision, createdAtMs: fi.createdAtMs, updatedAtMs: fi.updatedAtMs, deleted: fi.deleted
+            )
+        }
+        try store.saveSpaceDocument(seedDoc)
+
+        let initPages = try sync.buildAllSnapshotPages(spaceId: spaceId, requesterDeviceId: member.deviceId, nowMs: 1_500)
+        let deltaReplica = SharedSpaceClientReplica()
+        try deltaReplica.applySnapshotPages(initPages)
+
+        var lastAppliedOp: SpaceOperation?
+        for (idx, step) in fx.steps.enumerated() {
+            let actor = roleId(step.actorRole)
+            let gen = try store.loadSpaceDocument(spaceId: spaceId)!.space.accessGeneration
+            let op = try actor.signOperation(
+                SpaceOperation(
+                    opId: "op-parity-\(idx)",
+                    spaceId: spaceId,
+                    sequence: nil,
+                    authorDeviceId: actor.deviceId,
+                    baseItemRevision: step.baseItemRevision,
+                    action: step.action,
+                    targetItemId: step.targetItemId,
+                    accessGeneration: gen,
+                    createdAtMs: step.createdAtMs,
+                    payloadJson: step.payloadJson,
+                    signatureB64: ""
+                )
+            )
+            let hostOutcome = try sync.applyAuthenticatedZoneOperation(
+                spaceId: spaceId,
+                actorDeviceId: actor.deviceId,
+                actorPublicKeyB64: actor.publicKeyB64,
+                operation: op,
+                nowMs: step.createdAtMs
+            )
+            guard case .applied(let seq, _) = hostOutcome else {
+                check(false, "host step '\(step.name)' applied")
+                return
+            }
+            var sequenced = op
+            sequenced.sequence = seq
+            let deltaOutcome = deltaReplica.applyDeltaOperation(sequenced)
+            lastAppliedOp = sequenced
+
+            let snapPages = try sync.buildAllSnapshotPages(spaceId: spaceId, requesterDeviceId: member.deviceId, nowMs: step.createdAtMs)
+            let snapReplica = SharedSpaceClientReplica()
+            try snapReplica.applySnapshotPages(snapPages)
+
+            let worldMatches = snapReplica.itemsById.values.allSatisfy { snapItem in
+                guard let deltaItem = deltaReplica.itemsById[snapItem.itemId] else { return false }
+                return deltaReplica.worldPosition(for: deltaItem) == snapReplica.worldPosition(for: snapItem)
+            }
+            check(
+                deltaOutcome == .applied
+                    && deltaReplica.isSynchronized
+                    && deltaReplica.space?.catalogRevision == snapReplica.space?.catalogRevision
+                    && deltaReplica.space?.accessGeneration == snapReplica.space?.accessGeneration
+                    && deltaReplica.lastSequence == snapReplica.lastSequence
+                    && deltaReplica.canvas == snapReplica.canvas
+                    && deltaReplica.itemsById == snapReplica.itemsById
+                    && deltaReplica.deletedItemIds == snapReplica.deletedItemIds
+                    && worldMatches,
+                "replica parity step '\(step.name)' matches snapshot"
+            )
+        }
+
+        // Verify empty zone survived and deleted tombstone stayed untouched
+        let deletedItem = deltaReplica.itemsById["card-deleted"]!
+        check(
+            deltaReplica.canvasZone("zone-empty") != nil
+                && deltaReplica.canvasZone("zone-a") == nil
+                && deltaReplica.canvasZone("zone-b")?.title == "Zone B Renamed"
+                && deletedItem.deleted
+                && deletedItem.zoneId == nil
+                && deletedItem.revision == 3
+                && deletedItem.updatedAtMs == 900,
+            "final parity state preserves empty zone, zone-b, and deleted card revision/timestamp"
+        )
+
+        // Duplicate replay & tampered op_id reuse
+        if let replayOp = lastAppliedOp {
+            let prevRev = deltaReplica.space!.catalogRevision
+            let prevSeq = deltaReplica.lastSequence
+            check(
+                deltaReplica.applyDeltaOperation(replayOp) == .duplicate
+                    && deltaReplica.space!.catalogRevision == prevRev
+                    && deltaReplica.lastSequence == prevSeq,
+                "duplicate zone delta replay is idempotent"
+            )
+            let tampered = SpaceOperation(
+                opId: replayOp.opId,
+                spaceId: replayOp.spaceId,
+                sequence: replayOp.sequence,
+                authorDeviceId: replayOp.authorDeviceId,
+                baseItemRevision: replayOp.baseItemRevision,
+                action: replayOp.action,
+                targetItemId: replayOp.targetItemId,
+                accessGeneration: replayOp.accessGeneration,
+                createdAtMs: replayOp.createdAtMs,
+                payloadJson: #"{"zone_id":"zone-b","base_zone_revision":99}"#,
+                signatureB64: replayOp.signatureB64
+            )
+            let outcome = deltaReplica.applyDeltaOperation(tampered)
+            let snapReq: Bool = { if case .snapshotRequired = outcome { return true }; return false }()
+            check(
+                snapReq && deltaReplica.requiresSnapshot && deltaReplica.space!.catalogRevision == prevRev && deltaReplica.lastSequence == prevSeq,
+                "reused op_id with different content triggers requiresSnapshot without mutation"
+            )
+        }
+
+        // Recover via fresh snapshot before strict reject checks
+        let freshPages = try sync.buildAllSnapshotPages(spaceId: spaceId, requesterDeviceId: member.deviceId, nowMs: 2_100)
+        try deltaReplica.applySnapshotPages(freshPages)
+        check(deltaReplica.isSynchronized, "replica recovered before strict reject checks")
+
+        // All strict_reject_cases rejected identically on BOTH host and replica
+        let baseDoc = try store.loadSpaceDocument(spaceId: spaceId)!
+        for (idx, rc) in fx.strictRejectCases.enumerated() {
+            let op = try org.signOperation(
+                SpaceOperation(
+                    opId: "op-strict-\(idx)", spaceId: spaceId, sequence: nil,
+                    authorDeviceId: org.deviceId, baseItemRevision: rc.baseItemRevision,
+                    action: rc.action, targetItemId: rc.targetItemId,
+                    accessGeneration: baseDoc.space.accessGeneration, createdAtMs: 2_200 + Int64(idx),
+                    payloadJson: rc.payloadJson, signatureB64: ""
+                )
+            )
+            var hostRejected = false
+            do {
+                _ = try sync.applyAuthenticatedZoneOperation(spaceId: spaceId, actorDeviceId: org.deviceId, actorPublicKeyB64: org.publicKeyB64, operation: op, nowMs: 2_200 + Int64(idx))
+            } catch SharedSpaceSyncError.invalidOperationPayload {
+                hostRejected = true
+            }
+
+            let rep = SharedSpaceClientReplica()
+            try rep.applySnapshotPages(freshPages)
+            let prevCanvas = rep.canvas
+            let prevItems = rep.itemsById
+            let prevSeq = rep.lastSequence
+            var seqOp = op
+            seqOp.sequence = prevSeq + 1
+            let repOutcome = rep.applyDeltaOperation(seqOp)
+            let repRejected: Bool = { if case .snapshotRequired = repOutcome { return true }; return false }()
+            check(
+                hostRejected && repRejected && rep.requiresSnapshot
+                    && rep.canvas == prevCanvas && rep.itemsById == prevItems && rep.lastSequence == prevSeq,
+                "strict reject '\(rc.name)' matches on host and replica without mutation"
+            )
+        }
+        check(try store.loadSpaceDocument(spaceId: spaceId)! == baseDoc, "strict reject cases leave host document untouched")
+
+        // Semantic equality vs raw byte inequality (no re-encoding of signed payload_json)
+        let decoder = JSONDecoder()
+        for sc in fx.semanticVsByteCases {
+            let omittedOp = try org.signOperation(SpaceOperation(opId: "op-sem-a", spaceId: spaceId, sequence: nil, authorDeviceId: org.deviceId, baseItemRevision: 1, action: sc.action, targetItemId: "card-free", accessGeneration: 1, createdAtMs: 2_300, payloadJson: sc.omittedPayloadJson, signatureB64: ""))
+            let nullOp = try org.signOperation(SpaceOperation(opId: "op-sem-a", spaceId: spaceId, sequence: nil, authorDeviceId: org.deviceId, baseItemRevision: 1, action: sc.action, targetItemId: "card-free", accessGeneration: 1, createdAtMs: 2_300, payloadJson: sc.nullPayloadJson, signatureB64: ""))
+            let bytesDiffer = try SharedSpaceCrypto.canonicalOperationBytes(omittedOp) != SharedSpaceCrypto.canonicalOperationBytes(nullOp)
+            let semEqual: Bool
+            switch sc.action {
+            case .putItemInZone:
+                semEqual = try decoder.decode(SharedSpacePutItemInZonePayload.self, from: Data(sc.omittedPayloadJson.utf8))
+                    == decoder.decode(SharedSpacePutItemInZonePayload.self, from: Data(sc.nullPayloadJson.utf8))
+            case .moveCanvasItem:
+                semEqual = try decoder.decode(SharedSpaceMoveCanvasItemPayload.self, from: Data(sc.omittedPayloadJson.utf8))
+                    == decoder.decode(SharedSpaceMoveCanvasItemPayload.self, from: Data(sc.nullPayloadJson.utf8))
+            default:
+                semEqual = false
+            }
+            check(semEqual && bytesDiffer && omittedOp.payloadJson == sc.omittedPayloadJson && nullOp.payloadJson == sc.nullPayloadJson,
+                  "semantic vs byte check '\(sc.name)' preserves verbatim payload_json")
+        }
+
+        // Sequence gap, missing sequence, corrupt legacy payload, and delete anti-resurrection
+        let gapRep = SharedSpaceClientReplica()
+        try gapRep.applySnapshotPages(freshPages)
+        let gapSeq = gapRep.lastSequence + 2
+        var gapOp = try org.signOperation(SpaceOperation(opId: "op-gap", spaceId: spaceId, sequence: gapSeq, authorDeviceId: org.deviceId, baseItemRevision: 0, action: .createZone, targetItemId: nil, accessGeneration: baseDoc.space.accessGeneration, createdAtMs: 2_400, payloadJson: #"{"zone_id":"z-gap","title":"Gap","board_position":{"x":0,"y":0,"width":10,"height":10,"z_index":1}}"#, signatureB64: ""))
+        gapOp.sequence = gapSeq
+        let gapOutcome = gapRep.applyDeltaOperation(gapOp)
+        check({ if case .snapshotRequired = gapOutcome { return true }; return false }() && gapRep.requiresSnapshot && gapRep.lastSequence == freshPages[0].snapshotSequence,
+              "sequence gap triggers requiresSnapshot without advancing sequence")
+
+        let noSeqRep = SharedSpaceClientReplica()
+        try noSeqRep.applySnapshotPages(freshPages)
+        let resurrectItem = SpaceItem(itemId: "card-deleted", spaceId: spaceId, kind: .note, authorDeviceId: org.deviceId, parentFolderId: nil, title: "Zombie", noteText: "No", linkURL: nil, file: nil, boardPosition: .grid(at: 0), zoneId: nil, revision: 1, createdAtMs: 2_410, updatedAtMs: 2_410, deleted: false)
+        let noSeqOp = try org.signOperation(SpaceOperation(opId: "op-noseq", spaceId: spaceId, sequence: nil, authorDeviceId: org.deviceId, baseItemRevision: 0, action: .createItem, targetItemId: "card-deleted", accessGeneration: baseDoc.space.accessGeneration, createdAtMs: 2_410, payloadJson: String(decoding: try JSONEncoder().encode(SharedSpaceCreateItemPayload(item: resurrectItem)), as: UTF8.self), signatureB64: ""))
+        let noSeqOutcome = noSeqRep.applyDeltaOperation(noSeqOp)
+        check({ if case .snapshotRequired = noSeqOutcome { return true }; return false }() && noSeqRep.itemsById["card-deleted"]?.deleted == true && noSeqRep.requiresSnapshot,
+              "missing sequence triggers requiresSnapshot and never resurrects deleted item")
+
+        let corruptRep = SharedSpaceClientReplica()
+        try corruptRep.applySnapshotPages(freshPages)
+        let prevCorruptSeq = corruptRep.lastSequence
+        var corruptOp = try org.signOperation(SpaceOperation(opId: "op-corrupt-note", spaceId: spaceId, sequence: prevCorruptSeq + 1, authorDeviceId: org.deviceId, baseItemRevision: 1, action: .updateNote, targetItemId: "card-free", accessGeneration: baseDoc.space.accessGeneration, createdAtMs: 2_420, payloadJson: "{broken", signatureB64: ""))
+        corruptOp.sequence = prevCorruptSeq + 1
+        let corruptOutcome = corruptRep.applyDeltaOperation(corruptOp)
+        check({ if case .snapshotRequired = corruptOutcome { return true }; return false }() && corruptRep.lastSequence == prevCorruptSeq && corruptRep.requiresSnapshot,
+              "corrupt legacy update_note payload triggers requiresSnapshot without advancing sequence")
+    }
+
     private static func verifyCatalogReader(check: (Bool, String) -> Void) throws {
         typealias Reader = SharedSpaceGuestSession.CatalogReader
         func page(_ ids: [String], offset: Int = 0, next: Int? = nil,
@@ -2023,6 +2395,7 @@ struct VerifyStage7Spaces {
         try verifyCanvasZonesGeometry(check: check)
         try verifyCanvasZonesSync(check: check)
         try verifyCanvasZonesSnapshots(check: check)
+        try verifyCanvasZonesReplicaParity(check: check)
 
         let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("fixtures/stage7/space-fixtures.json")

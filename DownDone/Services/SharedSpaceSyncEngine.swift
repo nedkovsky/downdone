@@ -485,6 +485,12 @@ enum SharedSpaceReplicaError: Error, Equatable, Sendable {
     case invalidCanvas(String)
 }
 
+enum SharedSpaceReplicaDeltaOutcome: Equatable, Sendable {
+    case applied
+    case duplicate
+    case snapshotRequired(String)
+}
+
 /// Authoritative catalog publisher, idempotent operation log engine, snapshot pager,
 /// and conflict/tombstone resolver.
 final class SharedSpaceSyncEngine: @unchecked Sendable {
@@ -1745,6 +1751,7 @@ final class SharedSpaceClientReplica: @unchecked Sendable {
     private(set) var itemsById: [String: SpaceItem] = [:]
     private(set) var deletedItemIds: Set<String> = []
     private(set) var appliedOpIds: Set<String> = []
+    private var appliedOpDigests: [String: Data] = [:]
     private(set) var lastSequence: UInt64 = 0
     private(set) var requiresSnapshot: Bool = false
     private var hasAuthoritativeSequence: Bool = false
@@ -1921,6 +1928,7 @@ final class SharedSpaceClientReplica: @unchecked Sendable {
         self.itemsById = newItems
         self.deletedItemIds = newDeleted
         self.appliedOpIds.removeAll()
+        self.appliedOpDigests.removeAll()
         self.lastSequence = candidateSeq ?? 0
         self.hasAuthoritativeSequence = candidateSeq != nil
         self.requiresSnapshot = false
@@ -1933,88 +1941,393 @@ final class SharedSpaceClientReplica: @unchecked Sendable {
         try? applySnapshotPages(pages)
     }
 
-    func applyDeltaOperation(_ op: SpaceOperation) {
-        guard !requiresSnapshot, !appliedOpIds.contains(op.opId) else { return }
-        let decoder = JSONDecoder()
-
-        switch op.action {
-        case .createItem:
-            appliedOpIds.insert(op.opId)
-            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
-            guard let data = op.payloadJson.data(using: .utf8),
-                  let payload = try? decoder.decode(SharedSpaceCreateItemPayload.self, from: data) else { return }
-            let item = payload.item
-            // Never resurrect a deleted/unpublished item from stale operations.
-            if deletedItemIds.contains(item.itemId) {
-                return
-            }
-            itemsById[item.itemId] = item
-        case .updateNote:
-            appliedOpIds.insert(op.opId)
-            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
-            guard let data = op.payloadJson.data(using: .utf8),
-                  let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
-                  var item = itemsById[targetId],
-                  let payload = try? decoder.decode(SharedSpaceUpdateNotePayload.self, from: data) else { return }
-            item.noteText = payload.noteText
-            item.revision = item.revision < .max ? item.revision + 1 : .max
-            item.updatedAtMs = op.createdAtMs
-            itemsById[targetId] = item
-        case .moveItem:
-            appliedOpIds.insert(op.opId)
-            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
-            guard let data = op.payloadJson.data(using: .utf8),
-                  let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
-                  var item = itemsById[targetId],
-                  let payload = try? decoder.decode(SharedSpaceMoveItemPayload.self, from: data) else { return }
-            if let p = payload.parentFolderId { item.parentFolderId = p }
-            if let pos = payload.boardPosition { item.boardPosition = pos }
-            item.revision = item.revision < .max ? item.revision + 1 : .max
-            item.updatedAtMs = op.createdAtMs
-            itemsById[targetId] = item
-        case .unpublishItem, .deleteItem:
-            appliedOpIds.insert(op.opId)
-            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
-            guard let targetId = op.targetItemId else { return }
-            deletedItemIds.insert(targetId)
-            if var item = itemsById[targetId] {
-                item.deleted = true
-                item.file?.availability = .unpublished
-                item.revision = item.revision < .max ? item.revision + 1 : .max
-                item.updatedAtMs = op.createdAtMs
-                itemsById[targetId] = item
-            }
-        case .updateFileState:
-            appliedOpIds.insert(op.opId)
-            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
-            guard let data = op.payloadJson.data(using: .utf8),
-                  let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
-                  var item = itemsById[targetId],
-                  let payload = try? decoder.decode(SharedSpaceUpdateFileStatePayload.self, from: data) else { return }
-            item.file?.availability = payload.availability
-            item.revision = item.revision < .max ? item.revision + 1 : .max
-            item.updatedAtMs = op.createdAtMs
-            itemsById[targetId] = item
-        case .updateFileVersion:
-            appliedOpIds.insert(op.opId)
-            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
-            guard let data = op.payloadJson.data(using: .utf8),
-                  let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
-                  var item = itemsById[targetId],
-                  let payload = try? decoder.decode(SharedSpaceUpdateFileVersionPayload.self, from: data) else { return }
-            item.file?.sizeBytes = payload.sizeBytes
-            item.file?.contentVersion = payload.contentVersion
-            item.file?.sha256Hex = payload.sha256Hex
-            item.revision = item.revision < .max ? item.revision + 1 : .max
-            item.updatedAtMs = op.createdAtMs
-            itemsById[targetId] = item
-        case .updateLink, .renameItem,
-             .createZone, .renameZone, .moveZone, .dissolveZone,
-             .putItemInZone, .transferItemZone, .extractItemFromZone, .moveCanvasItem,
-             .setMemberRole, .revokeMember, .saveSpace, .extendExpiry, .closeSpace:
-            // Do not claim synchronized or advance sequence when an operation is not applied.
-            requiresSnapshot = true
+    @discardableResult
+    func applyDeltaOperation(_ op: SpaceOperation) -> SharedSpaceReplicaDeltaOutcome {
+        if requiresSnapshot {
+            return .snapshotRequired("replica requires snapshot")
         }
+        guard let currentSpace = self.space else {
+            requiresSnapshot = true
+            return .snapshotRequired("replica has no snapshot")
+        }
+        let canonicalBytes: Data
+        do {
+            canonicalBytes = try SharedSpaceCrypto.canonicalOperationBytes(op)
+        } catch {
+            requiresSnapshot = true
+            return .snapshotRequired("invalid operation fields")
+        }
+        if appliedOpIds.contains(op.opId) {
+            if op.spaceId == currentSpace.spaceId && appliedOpDigests[op.opId] == canonicalBytes {
+                return .duplicate
+            }
+            requiresSnapshot = true
+            return .snapshotRequired("op_id reused with different content")
+        }
+        guard op.spaceId == currentSpace.spaceId else {
+            requiresSnapshot = true
+            return .snapshotRequired("wrong space")
+        }
+        guard let seq = op.sequence else {
+            requiresSnapshot = true
+            return .snapshotRequired("missing operation sequence")
+        }
+        if hasAuthoritativeSequence && seq <= lastSequence && op.accessGeneration <= currentSpace.accessGeneration {
+            return .duplicate
+        }
+        guard hasAuthoritativeSequence else {
+            requiresSnapshot = true
+            return .snapshotRequired("legacy snapshot lacks authoritative sequence")
+        }
+        let (expectedSeq, seqOverflow) = lastSequence.addingReportingOverflow(1)
+        guard !seqOverflow, seq == expectedSeq else {
+            requiresSnapshot = true
+            return .snapshotRequired("sequence gap")
+        }
+        guard op.accessGeneration == currentSpace.accessGeneration else {
+            requiresSnapshot = true
+            return .snapshotRequired("access_generation mismatch")
+        }
+        let (nextCatalogRevision, revOverflow) = currentSpace.catalogRevision.addingReportingOverflow(1)
+        guard !revOverflow else {
+            requiresSnapshot = true
+            return .snapshotRequired("catalog revision exhausted")
+        }
+        guard let data = op.payloadJson.data(using: .utf8) else {
+            requiresSnapshot = true
+            return .snapshotRequired("invalid utf8 payload")
+        }
+
+        let decoder = JSONDecoder()
+        let orderedItems = itemsById.values.sorted { $0.itemId < $1.itemId }
+        var draft = SharedSpaceDocument(
+            space: currentSpace,
+            members: members,
+            items: orderedItems,
+            opLog: [],
+            invites: [],
+            canvas: canvas
+        )
+
+        func fail(_ reason: String) -> SharedSpaceReplicaDeltaOutcome {
+            requiresSnapshot = true
+            return .snapshotRequired(reason)
+        }
+
+        do {
+            switch op.action {
+            case .createItem:
+                let payload = try decoder.decode(SharedSpaceCreateItemPayload.self, from: data)
+                var item = payload.item
+                if let targetId = op.targetItemId, targetId != item.itemId {
+                    return fail("create_item target_item_id mismatch")
+                }
+                guard item.spaceId == currentSpace.spaceId,
+                      item.authorDeviceId == op.authorDeviceId,
+                      item.file.map({ $0.sourceDeviceId == op.authorDeviceId }) ?? true else {
+                    return fail("create_item author or space mismatch")
+                }
+                _ = try SharedSpaceValidator.validateTitle(item.title, limits: limits)
+                if let note = item.noteText { try SharedSpaceValidator.validateNoteText(note, limits: limits) }
+                if let link = item.linkURL { _ = try SharedSpaceValidator.validateLinkURL(link, limits: limits) }
+                if let file = item.file {
+                    try SharedSpaceValidator.validateRelativePath(file.relativePath)
+                    if let tb = file.thumbnailBytes, tb > limits.maxThumbnailBytes {
+                        return fail("thumbnail exceeds limit")
+                    }
+                }
+                if deletedItemIds.contains(item.itemId) || itemsById[item.itemId] != nil {
+                    return fail("create_item conflicts with existing or deleted item")
+                }
+                guard draft.items.count < limits.maxItemsPerSpace else {
+                    return fail("item limit exceeded")
+                }
+                item.revision = max(1, item.revision)
+                item.deleted = false
+                draft.items.append(item)
+
+            case .updateNote:
+                guard let targetId = op.targetItemId,
+                      let idx = draft.items.firstIndex(where: { $0.itemId == targetId }),
+                      !draft.items[idx].deleted else {
+                    return fail("update_note target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpaceUpdateNotePayload.self, from: data)
+                try SharedSpaceValidator.validateNoteText(payload.noteText, limits: limits)
+                guard op.baseItemRevision == draft.items[idx].revision else {
+                    return fail("update_note revision mismatch")
+                }
+                let (nextRev, overflow) = draft.items[idx].revision.addingReportingOverflow(1)
+                guard !overflow else { return fail("item revision overflow") }
+                draft.items[idx].noteText = payload.noteText
+                draft.items[idx].revision = nextRev
+                draft.items[idx].updatedAtMs = op.createdAtMs
+
+            case .updateLink:
+                guard let targetId = op.targetItemId,
+                      let idx = draft.items.firstIndex(where: { $0.itemId == targetId }),
+                      !draft.items[idx].deleted else {
+                    return fail("update_link target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpaceUpdateLinkPayload.self, from: data)
+                let validURL = try SharedSpaceValidator.validateLinkURL(payload.linkURL, limits: limits)
+                guard op.baseItemRevision == draft.items[idx].revision else {
+                    return fail("update_link revision mismatch")
+                }
+                let (nextRev, overflow) = draft.items[idx].revision.addingReportingOverflow(1)
+                guard !overflow else { return fail("item revision overflow") }
+                draft.items[idx].linkURL = validURL.absoluteString
+                if let title = payload.title {
+                    draft.items[idx].title = try SharedSpaceValidator.validateTitle(title, limits: limits)
+                }
+                draft.items[idx].revision = nextRev
+                draft.items[idx].updatedAtMs = op.createdAtMs
+
+            case .moveItem:
+                guard let targetId = op.targetItemId,
+                      let idx = draft.items.firstIndex(where: { $0.itemId == targetId }),
+                      !draft.items[idx].deleted else {
+                    return fail("move_item target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpaceMoveItemPayload.self, from: data)
+                guard op.baseItemRevision == draft.items[idx].revision else {
+                    return fail("move_item revision mismatch")
+                }
+                if draft.items[idx].zoneId != nil && payload.boardPosition != nil {
+                    return fail("cannot move zoned item via move_item")
+                }
+                if let pos = payload.boardPosition, !pos.isValidCanvasFrame {
+                    return fail("invalid board_position")
+                }
+                let (nextRev, overflow) = draft.items[idx].revision.addingReportingOverflow(1)
+                guard !overflow else { return fail("item revision overflow") }
+                if let p = payload.parentFolderId { draft.items[idx].parentFolderId = p }
+                if let pos = payload.boardPosition { draft.items[idx].boardPosition = pos }
+                draft.items[idx].revision = nextRev
+                draft.items[idx].updatedAtMs = op.createdAtMs
+
+            case .renameItem:
+                guard let targetId = op.targetItemId,
+                      let idx = draft.items.firstIndex(where: { $0.itemId == targetId }),
+                      !draft.items[idx].deleted else {
+                    return fail("rename_item target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpaceRenameItemPayload.self, from: data)
+                let cleanTitle = try SharedSpaceValidator.validateTitle(payload.title, limits: limits)
+                let (nextRev, overflow) = draft.items[idx].revision.addingReportingOverflow(1)
+                guard !overflow else { return fail("item revision overflow") }
+                draft.items[idx].title = cleanTitle
+                draft.items[idx].revision = nextRev
+                draft.items[idx].updatedAtMs = op.createdAtMs
+
+            case .unpublishItem, .deleteItem:
+                guard let targetId = op.targetItemId,
+                      let idx = draft.items.firstIndex(where: { $0.itemId == targetId }),
+                      !draft.items[idx].deleted else {
+                    return fail("delete target missing or already deleted")
+                }
+                let (nextRev, overflow) = draft.items[idx].revision.addingReportingOverflow(1)
+                guard !overflow else { return fail("item revision overflow") }
+                draft.items[idx].deleted = true
+                draft.items[idx].file?.availability = .unpublished
+                draft.items[idx].revision = nextRev
+                draft.items[idx].updatedAtMs = op.createdAtMs
+
+            case .updateFileState:
+                guard let targetId = op.targetItemId,
+                      let idx = draft.items.firstIndex(where: { $0.itemId == targetId }),
+                      !draft.items[idx].deleted else {
+                    return fail("update_file_state target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpaceUpdateFileStatePayload.self, from: data)
+                let (nextRev, overflow) = draft.items[idx].revision.addingReportingOverflow(1)
+                guard !overflow else { return fail("item revision overflow") }
+                draft.items[idx].file?.availability = payload.availability
+                draft.items[idx].revision = nextRev
+                draft.items[idx].updatedAtMs = op.createdAtMs
+
+            case .updateFileVersion:
+                guard let targetId = op.targetItemId,
+                      let idx = draft.items.firstIndex(where: { $0.itemId == targetId }),
+                      !draft.items[idx].deleted else {
+                    return fail("update_file_version target missing or deleted")
+                }
+                guard op.baseItemRevision == draft.items[idx].revision else {
+                    return fail("update_file_version revision mismatch")
+                }
+                let payload = try decoder.decode(SharedSpaceUpdateFileVersionPayload.self, from: data)
+                let (nextRev, overflow) = draft.items[idx].revision.addingReportingOverflow(1)
+                guard !overflow else { return fail("item revision overflow") }
+                draft.items[idx].file?.sizeBytes = payload.sizeBytes
+                draft.items[idx].file?.contentVersion = payload.contentVersion
+                draft.items[idx].file?.sha256Hex = payload.sha256Hex
+                draft.items[idx].file?.availability = .available
+                draft.items[idx].revision = nextRev
+                draft.items[idx].updatedAtMs = op.createdAtMs
+
+            case .createZone:
+                guard op.targetItemId == nil else {
+                    return fail("create_zone must not set target_item_id")
+                }
+                let payload = try decoder.decode(SharedSpaceCreateZonePayload.self, from: data)
+                try draft.createZone(
+                    zoneId: payload.zoneId,
+                    title: payload.title,
+                    authorDeviceId: op.authorDeviceId,
+                    boardPosition: payload.boardPosition
+                )
+
+            case .renameZone:
+                guard op.targetItemId == nil else {
+                    return fail("rename_zone must not set target_item_id")
+                }
+                let payload = try decoder.decode(SharedSpaceRenameZonePayload.self, from: data)
+                guard let zone = draft.canvasZone(payload.zoneId),
+                      payload.baseZoneRevision == zone.revision else {
+                    return fail("rename_zone missing zone or revision mismatch")
+                }
+                try draft.renameZone(zoneId: payload.zoneId, newTitle: payload.title)
+
+            case .moveZone:
+                guard op.targetItemId == nil else {
+                    return fail("move_zone must not set target_item_id")
+                }
+                let payload = try decoder.decode(SharedSpaceMoveZonePayload.self, from: data)
+                guard let zone = draft.canvasZone(payload.zoneId),
+                      payload.baseZoneRevision == zone.revision else {
+                    return fail("move_zone missing zone or revision mismatch")
+                }
+                try draft.moveZone(zoneId: payload.zoneId, worldOrigin: payload.worldOrigin)
+
+            case .dissolveZone:
+                guard op.targetItemId == nil else {
+                    return fail("dissolve_zone must not set target_item_id")
+                }
+                let payload = try decoder.decode(SharedSpaceDissolveZonePayload.self, from: data)
+                guard let zone = draft.canvasZone(payload.zoneId),
+                      payload.baseZoneRevision == zone.revision else {
+                    return fail("dissolve_zone missing zone or revision mismatch")
+                }
+                try draft.dissolveZone(zoneId: payload.zoneId, updatedAtMs: op.createdAtMs)
+
+            case .putItemInZone:
+                guard let targetId = op.targetItemId,
+                      let item = draft.items.first(where: { $0.itemId == targetId }),
+                      !item.deleted else {
+                    return fail("put_item_in_zone target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpacePutItemInZonePayload.self, from: data)
+                guard item.spaceId == currentSpace.spaceId,
+                      let zone = draft.canvasZone(payload.targetZoneId),
+                      op.baseItemRevision == item.revision,
+                      payload.baseTargetZoneRevision == zone.revision else {
+                    return fail("put_item_in_zone revision or zone mismatch")
+                }
+                try draft.putItemInZone(
+                    itemId: targetId,
+                    targetZoneId: payload.targetZoneId,
+                    targetWorldOrigin: payload.targetWorldOrigin,
+                    updatedAtMs: op.createdAtMs
+                )
+
+            case .transferItemZone:
+                guard let targetId = op.targetItemId,
+                      let item = draft.items.first(where: { $0.itemId == targetId }),
+                      !item.deleted else {
+                    return fail("transfer_item_zone target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpaceTransferItemZonePayload.self, from: data)
+                guard item.spaceId == currentSpace.spaceId,
+                      payload.sourceZoneId != payload.targetZoneId,
+                      op.baseItemRevision == item.revision,
+                      item.zoneId == payload.sourceZoneId,
+                      let srcZone = draft.canvasZone(payload.sourceZoneId),
+                      let dstZone = draft.canvasZone(payload.targetZoneId),
+                      payload.baseSourceZoneRevision == srcZone.revision,
+                      payload.baseTargetZoneRevision == dstZone.revision else {
+                    return fail("transfer_item_zone revision or zone mismatch")
+                }
+                try draft.transferItemZone(
+                    itemId: targetId,
+                    sourceZoneId: payload.sourceZoneId,
+                    targetZoneId: payload.targetZoneId,
+                    targetWorldOrigin: payload.targetWorldOrigin,
+                    updatedAtMs: op.createdAtMs
+                )
+
+            case .extractItemFromZone:
+                guard let targetId = op.targetItemId,
+                      let item = draft.items.first(where: { $0.itemId == targetId }),
+                      !item.deleted else {
+                    return fail("extract_item_from_zone target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpaceExtractItemFromZonePayload.self, from: data)
+                guard item.spaceId == currentSpace.spaceId,
+                      op.baseItemRevision == item.revision,
+                      item.zoneId == payload.sourceZoneId,
+                      let srcZone = draft.canvasZone(payload.sourceZoneId),
+                      payload.baseSourceZoneRevision == srcZone.revision else {
+                    return fail("extract_item_from_zone revision or zone mismatch")
+                }
+                try draft.extractItemFromZone(
+                    itemId: targetId,
+                    sourceZoneId: payload.sourceZoneId,
+                    targetWorldOrigin: payload.targetWorldOrigin,
+                    updatedAtMs: op.createdAtMs
+                )
+
+            case .moveCanvasItem:
+                guard let targetId = op.targetItemId,
+                      let item = draft.items.first(where: { $0.itemId == targetId }),
+                      !item.deleted else {
+                    return fail("move_canvas_item target missing or deleted")
+                }
+                let payload = try decoder.decode(SharedSpaceMoveCanvasItemPayload.self, from: data)
+                guard (payload.expectedZoneId != nil) == (payload.baseZoneRevision != nil),
+                      item.spaceId == currentSpace.spaceId,
+                      op.baseItemRevision == item.revision,
+                      item.zoneId == payload.expectedZoneId else {
+                    return fail("move_canvas_item revision or zone mismatch")
+                }
+                if let zid = payload.expectedZoneId {
+                    guard let zone = draft.canvasZone(zid),
+                          payload.baseZoneRevision == zone.revision else {
+                        return fail("move_canvas_item zone revision mismatch")
+                    }
+                }
+                try draft.moveCanvasItem(
+                    itemId: targetId,
+                    targetWorldOrigin: payload.targetWorldOrigin,
+                    updatedAtMs: op.createdAtMs
+                )
+
+            case .setMemberRole, .revokeMember, .saveSpace, .extendExpiry, .closeSpace:
+                return fail("space or membership change requires snapshot")
+            }
+
+            try draft.validateCanvas()
+        } catch {
+            return fail("\(error)")
+        }
+
+        var updatedSpace = draft.space
+        updatedSpace.catalogRevision = nextCatalogRevision
+        var newItems: [String: SpaceItem] = [:]
+        var newDeleted = Set<String>()
+        for item in draft.items {
+            newItems[item.itemId] = item
+            if item.deleted {
+                newDeleted.insert(item.itemId)
+            }
+        }
+        self.space = updatedSpace
+        self.canvas = draft.canvas
+        self.itemsById = newItems
+        self.deletedItemIds = newDeleted
+        self.lastSequence = seq
+        self.appliedOpIds.insert(op.opId)
+        self.appliedOpDigests[op.opId] = canonicalBytes
+        return .applied
     }
 
     var visibleItems: [SpaceItem] {
