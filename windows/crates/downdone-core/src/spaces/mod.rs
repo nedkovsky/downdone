@@ -11,7 +11,9 @@ pub mod thumbnails;
 pub mod transfer;
 
 pub use access::{CreatedSharedSpaceResult, SharedSpaceAccessAction, SharedSpaceAccessController, SharedSpaceAccessError};
-pub use canvas::{SpaceCanvasLayout, SpaceCanvasZone};
+pub use canvas::{
+    CanvasItemPlacement, CanvasPoint, SpaceCanvasError, SpaceCanvasLayout, SpaceCanvasZone,
+};
 pub use crypto::{
     canonical_grant_bytes, canonical_operation_bytes, normalize_verified_origin,
     validate_host_token, verify_operation, verify_signature, verify_transfer_grant,

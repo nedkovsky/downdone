@@ -1,0 +1,281 @@
+{
+  "schema_version": 1,
+  "description": "Portable canvas zone coordinate test cases (exact binary floating-point values) for Rust/Swift parity.",
+  "space_id": "space-canvas-parity-1",
+  "organizer_device_id": "dev-org-1",
+  "initial_zones": [
+    {
+      "zone_id": "zone-a",
+      "title": "Zone A",
+      "author_device_id": "dev-org-1",
+      "revision": 1,
+      "board_position": {
+        "x": -125.5,
+        "y": 40.25,
+        "width": 420.5,
+        "height": 280.75,
+        "z_index": 1
+      }
+    },
+    {
+      "zone_id": "zone-b",
+      "title": "Zone B",
+      "author_device_id": "dev-mem-1",
+      "revision": 1,
+      "board_position": {
+        "x": 310.75,
+        "y": -88.5,
+        "width": 500.0,
+        "height": 320.0,
+        "z_index": 2
+      }
+    }
+  ],
+  "initial_items": [
+    {
+      "item_id": "card-note",
+      "kind": "note",
+      "author_device_id": "dev-org-1",
+      "parent_folder_id": "folder-raw",
+      "zone_id": null,
+      "title": "Note Card",
+      "note_text": "Keep me intact",
+      "revision": 1,
+      "deleted": false,
+      "board_position": {
+        "x": -100.25,
+        "y": 65.5,
+        "width": 240.0,
+        "height": 160.0,
+        "z_index": 5
+      }
+    },
+    {
+      "item_id": "card-file",
+      "kind": "file",
+      "author_device_id": "dev-mem-1",
+      "parent_folder_id": "folder-assets",
+      "zone_id": null,
+      "title": "clip.mov",
+      "revision": 1,
+      "deleted": false,
+      "board_position": {
+        "x": 20.5,
+        "y": -14.25,
+        "width": 260.0,
+        "height": 180.0,
+        "z_index": 9
+      },
+      "file": {
+        "source_device_id": "dev-mem-1",
+        "display_name": "clip.mov",
+        "relative_path": "assets/clip.mov",
+        "size_bytes": 4096,
+        "mime_type": "video/quicktime",
+        "content_version": "v1-4096-100",
+        "sha256_hex": null,
+        "availability": "available"
+      }
+    },
+    {
+      "item_id": "card-deleted",
+      "kind": "note",
+      "author_device_id": "dev-org-1",
+      "parent_folder_id": null,
+      "zone_id": "zone-a",
+      "title": "Deleted Card",
+      "note_text": "Stay deleted",
+      "revision": 3,
+      "deleted": true,
+      "board_position": {
+        "x": 12.5,
+        "y": -6.25,
+        "width": 200.0,
+        "height": 120.0,
+        "z_index": 4
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "enter_zone_a_preserve_world",
+      "op": "put_item_in_zone",
+      "item_id": "card-note",
+      "target_zone_id": "zone-a",
+      "target_world_origin": null,
+      "expected": {
+        "zone_id": "zone-a",
+        "local_position": { "x": 25.25, "y": 25.25, "width": 240.0, "height": 160.0, "z_index": 5 },
+        "world_position": { "x": -100.25, "y": 65.5, "width": 240.0, "height": 160.0, "z_index": 5 },
+        "item_revision": 2,
+        "zone_revisions": { "zone-a": 2, "zone-b": 1 }
+      }
+    },
+    {
+      "name": "enter_zone_a_explicit_world",
+      "op": "put_item_in_zone",
+      "item_id": "card-file",
+      "target_zone_id": "zone-a",
+      "target_world_origin": { "x": -95.0, "y": 55.75 },
+      "expected": {
+        "zone_id": "zone-a",
+        "local_position": { "x": 30.5, "y": 15.5, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "world_position": { "x": -95.0, "y": 55.75, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "item_revision": 2,
+        "zone_revisions": { "zone-a": 3, "zone-b": 1 }
+      }
+    },
+    {
+      "name": "move_zone_a_shifts_children_without_bumping_item_revisions",
+      "op": "move_zone",
+      "zone_id": "zone-a",
+      "world_origin": { "x": -200.25, "y": -35.5 },
+      "expected_zone_position": { "x": -200.25, "y": -35.5, "width": 420.5, "height": 280.75, "z_index": 1 },
+      "expected_zone_revisions": { "zone-a": 4, "zone-b": 1 },
+      "expected_items": [
+        {
+          "item_id": "card-note",
+          "zone_id": "zone-a",
+          "local_position": { "x": 25.25, "y": 25.25, "width": 240.0, "height": 160.0, "z_index": 5 },
+          "world_position": { "x": -175.0, "y": -10.25, "width": 240.0, "height": 160.0, "z_index": 5 },
+          "item_revision": 2,
+          "deleted": false
+        },
+        {
+          "item_id": "card-file",
+          "zone_id": "zone-a",
+          "local_position": { "x": 30.5, "y": 15.5, "width": 260.0, "height": 180.0, "z_index": 9 },
+          "world_position": { "x": -169.75, "y": -20.0, "width": 260.0, "height": 180.0, "z_index": 9 },
+          "item_revision": 2,
+          "deleted": false
+        },
+        {
+          "item_id": "card-deleted",
+          "zone_id": "zone-a",
+          "local_position": { "x": 12.5, "y": -6.25, "width": 200.0, "height": 120.0, "z_index": 4 },
+          "world_position": { "x": -187.75, "y": -41.75, "width": 200.0, "height": 120.0, "z_index": 4 },
+          "item_revision": 3,
+          "deleted": true
+        }
+      ]
+    },
+    {
+      "name": "transfer_a_to_b_preserve_world",
+      "op": "transfer_item_zone",
+      "item_id": "card-note",
+      "source_zone_id": "zone-a",
+      "target_zone_id": "zone-b",
+      "target_world_origin": null,
+      "expected": {
+        "zone_id": "zone-b",
+        "local_position": { "x": -485.75, "y": 78.25, "width": 240.0, "height": 160.0, "z_index": 5 },
+        "world_position": { "x": -175.0, "y": -10.25, "width": 240.0, "height": 160.0, "z_index": 5 },
+        "item_revision": 3,
+        "zone_revisions": { "zone-a": 5, "zone-b": 2 }
+      }
+    },
+    {
+      "name": "transfer_b_to_a_explicit_world",
+      "op": "transfer_item_zone",
+      "item_id": "card-note",
+      "source_zone_id": "zone-b",
+      "target_zone_id": "zone-a",
+      "target_world_origin": { "x": -150.125, "y": -10.375 },
+      "expected": {
+        "zone_id": "zone-a",
+        "local_position": { "x": 50.125, "y": 25.125, "width": 240.0, "height": 160.0, "z_index": 5 },
+        "world_position": { "x": -150.125, "y": -10.375, "width": 240.0, "height": 160.0, "z_index": 5 },
+        "item_revision": 4,
+        "zone_revisions": { "zone-a": 6, "zone-b": 3 }
+      }
+    },
+    {
+      "name": "move_canvas_item_inside_zone_a",
+      "op": "move_canvas_item",
+      "item_id": "card-file",
+      "target_world_origin": { "x": -180.5, "y": -15.25 },
+      "expected": {
+        "zone_id": "zone-a",
+        "local_position": { "x": 19.75, "y": 20.25, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "world_position": { "x": -180.5, "y": -15.25, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "item_revision": 3,
+        "zone_revisions": { "zone-a": 7, "zone-b": 3 }
+      }
+    },
+    {
+      "name": "extract_from_zone_a_preserve_world",
+      "op": "extract_item_from_zone",
+      "item_id": "card-file",
+      "source_zone_id": "zone-a",
+      "target_world_origin": null,
+      "expected": {
+        "zone_id": null,
+        "local_position": { "x": -180.5, "y": -15.25, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "world_position": { "x": -180.5, "y": -15.25, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "item_revision": 4,
+        "zone_revisions": { "zone-a": 8, "zone-b": 3 }
+      }
+    },
+    {
+      "name": "enter_zone_b_preserve_world",
+      "op": "put_item_in_zone",
+      "item_id": "card-file",
+      "target_zone_id": "zone-b",
+      "target_world_origin": null,
+      "expected": {
+        "zone_id": "zone-b",
+        "local_position": { "x": -491.25, "y": 73.25, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "world_position": { "x": -180.5, "y": -15.25, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "item_revision": 5,
+        "zone_revisions": { "zone-a": 8, "zone-b": 4 }
+      }
+    },
+    {
+      "name": "extract_from_zone_b_explicit_world",
+      "op": "extract_item_from_zone",
+      "item_id": "card-file",
+      "source_zone_id": "zone-b",
+      "target_world_origin": { "x": 15.25, "y": -90.5 },
+      "expected": {
+        "zone_id": null,
+        "local_position": { "x": 15.25, "y": -90.5, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "world_position": { "x": 15.25, "y": -90.5, "width": 260.0, "height": 180.0, "z_index": 9 },
+        "item_revision": 6,
+        "zone_revisions": { "zone-a": 8, "zone-b": 5 }
+      }
+    },
+    {
+      "name": "dissolve_zone_a_keeps_active_and_deleted_positions",
+      "op": "dissolve_zone",
+      "zone_id": "zone-a",
+      "expected_detached_active_ids": ["card-note"],
+      "expected_remaining_zones": ["zone-b"],
+      "expected_items": [
+        {
+          "item_id": "card-note",
+          "zone_id": null,
+          "local_position": { "x": -150.125, "y": -10.375, "width": 240.0, "height": 160.0, "z_index": 5 },
+          "world_position": { "x": -150.125, "y": -10.375, "width": 240.0, "height": 160.0, "z_index": 5 },
+          "item_revision": 5,
+          "deleted": false
+        },
+        {
+          "item_id": "card-file",
+          "zone_id": null,
+          "local_position": { "x": 15.25, "y": -90.5, "width": 260.0, "height": 180.0, "z_index": 9 },
+          "world_position": { "x": 15.25, "y": -90.5, "width": 260.0, "height": 180.0, "z_index": 9 },
+          "item_revision": 6,
+          "deleted": false
+        },
+        {
+          "item_id": "card-deleted",
+          "zone_id": null,
+          "local_position": { "x": -187.75, "y": -41.75, "width": 200.0, "height": 120.0, "z_index": 4 },
+          "world_position": { "x": -187.75, "y": -41.75, "width": 200.0, "height": 120.0, "z_index": 4 },
+          "item_revision": 3,
+          "deleted": true
+        }
+      ]
+    }
+  ]
+}
