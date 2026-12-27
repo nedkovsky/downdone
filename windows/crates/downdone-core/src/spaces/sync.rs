@@ -1,5 +1,5 @@
 use super::access::{SharedSpaceAccessController, SharedSpaceAccessError};
-use super::crypto::{verify_operation, SpaceCryptoError, SpaceDeviceIdentity};
+use super::crypto::{canonical_operation_bytes, verify_operation, SpaceCryptoError, SpaceDeviceIdentity};
 use super::limits::{SharedSpaceLimits, SPACE_LIMITS};
 use super::models::{
     validate_link_url, validate_note_text, validate_relative_path, validate_title,
@@ -429,17 +429,37 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         op: &SpaceOperation,
         now_ms: i64,
     ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
+        self.apply_operation(space_id, op, None, now_ms)
+    }
+
+    /// Bind guest operations to the already authenticated DataChannel identity.
+    pub fn apply_guest_move(
+        &self,
+        space_id: &str,
+        guest_device_id: &str,
+        op: &SpaceOperation,
+        now_ms: i64,
+    ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
+        if op.author_device_id != guest_device_id || op.action != SpaceOperationAction::MoveItem
+            || op.sequence.is_some() || op.payload_json.len() > 4096
+        {
+            return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+        }
+        self.apply_operation(space_id, op, Some(guest_device_id), now_ms)
+    }
+
+    fn apply_operation(
+        &self,
+        space_id: &str,
+        op: &SpaceOperation,
+        guest_device_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
         let _guard = self.lock.lock().expect("sync lock");
         if op.space_id != space_id {
             return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
         }
         let mut doc = self.access.load_active_document_locked(space_id, now_ms)?;
-
-        if let Some(existing) = doc.op_log.iter().find(|o| o.op_id == op.op_id) {
-            return Ok(SharedSpaceOpOutcome::Duplicate {
-                existing_sequence: existing.sequence.unwrap_or(0),
-            });
-        }
 
         if op.access_generation != doc.space.access_generation {
             return Err(SharedSpaceAccessError::StaleAccessGeneration.into());
@@ -455,7 +475,23 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             .cloned()
             .ok_or(SharedSpaceAccessError::NotAdmitted)?;
 
+        if guest_device_id.is_some() && author.role != SpaceRole::Member {
+            return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+        }
         verify_operation(op, &author.public_key_b64)?;
+
+        // A retry is meaningful only for an authenticated, current-generation signer.
+        // Sequence is assigned locally, and a new ECDSA signature can cover identical bytes.
+        if let Some(existing) = doc.op_log.iter().find(|o| o.op_id == op.op_id) {
+            if canonical_operation_bytes(existing)? != canonical_operation_bytes(op)? {
+                return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                    "operation ID reused for a different operation".into(),
+                ));
+            }
+            return Ok(SharedSpaceOpOutcome::Duplicate {
+                existing_sequence: existing.sequence.unwrap_or(0),
+            });
+        }
 
         let next_seq = doc
             .op_log
@@ -463,7 +499,8 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             .and_then(|o| o.sequence)
             .or(doc.compacted_through_sequence)
             .unwrap_or(0)
-            + 1;
+            .checked_add(1)
+            .ok_or_else(|| SharedSpaceSyncError::InvalidOperationPayload("sequence exhausted".into()))?;
         let mut committed = op.clone();
         committed.sequence = Some(next_seq);
 
@@ -598,7 +635,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                     .iter()
                     .position(|i| i.item_id == target_id)
                     .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
-                if doc.items[idx].author_device_id != op.author_device_id {
+                if guest_device_id.is_none() && doc.items[idx].author_device_id != op.author_device_id {
                     return Err(SharedSpaceAccessError::UnauthorizedRole.into());
                 }
                 if doc.items[idx].deleted {
@@ -613,6 +650,27 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                         server_revision: doc.items[idx].revision,
                         accepted_position: doc.items[idx].board_position.clone(),
                     });
+                }
+                let item = &doc.items[idx];
+                if guest_device_id.is_some() {
+                    // A guest may only translate an existing card in world coordinates.
+                    let (Some(old), Some(new)) = (&item.board_position, &payload.board_position) else {
+                        return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                    };
+                    let fields: serde_json::Map<String, serde_json::Value> = decode_payload(&op.payload_json)?;
+                    if item.space_id != space_id || item.zone_id.is_some() || payload.parent_folder_id.is_some()
+                        || old.width != new.width || old.height != new.height || old.z_index != new.z_index
+                        || fields.keys().any(|k| !matches!(k.as_str(), "board_position" | "parent_folder_id"))
+                        || fields["board_position"].as_object().is_none_or(|frame| frame.len() != 5)
+                    {
+                        return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                    }
+                }
+                if item.revision == u64::MAX || payload.board_position.as_ref().is_some_and(|pos|
+                    !pos.x.is_finite() || !pos.y.is_finite() || !pos.width.is_finite()
+                        || !pos.height.is_finite() || pos.width <= 0.0 || pos.height <= 0.0)
+                {
+                    return Err(SharedSpaceSyncError::InvalidOperationPayload("invalid card move".into()));
                 }
                 if let Some(p) = payload.parent_folder_id {
                     doc.items[idx].parent_folder_id = Some(p);
@@ -758,7 +816,8 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             }
         }
 
-        doc.space.catalog_revision += 1;
+        doc.space.catalog_revision = doc.space.catalog_revision.checked_add(1)
+            .ok_or_else(|| SharedSpaceSyncError::InvalidOperationPayload("revision exhausted".into()))?;
         doc.space.last_synced_at_ms = Some(now_ms);
         doc.op_log.push(committed);
         if doc.op_log.len() > self.limits.max_op_log_entries {
