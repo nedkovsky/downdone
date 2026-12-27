@@ -363,6 +363,7 @@ actor SharedSpaceHostSession {
         var sentGeneration: UInt64?
         var sentRevision: UInt64?
         var sentSequence: UInt64?
+        var notifiedRevision: UInt64?
     }
     private var channels: [String: Channel] = [:]
     private var iceServers: [String] = []
@@ -444,6 +445,56 @@ actor SharedSpaceHostSession {
                     if result == "applied" { await notify?() }
                     return true
                 }
+                if type == "SPACE_ZONE_COMMAND" {
+                    guard channel.catalogVersion == 2,
+                          let verifiedKey = channel.verifiedKey,
+                          let encoded = request["operation"] as? String,
+                          encoded.utf8.count <= 4096 else { throw Failure.invalidMessage }
+                    let op = try JSONDecoder().decode(SpaceOperation.self, from: Data(encoded.utf8))
+                    guard !op.opId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw Failure.invalidMessage
+                    }
+                    try SharedSpaceValidator.validateIdentifier(op.opId, field: "op_id")
+                    let outcome = try access.applyGuestZoneCommand(
+                        spaceId: invite.spaceId,
+                        organizerDeviceId: organizer,
+                        deviceId: id,
+                        publicKeyB64: verifiedKey,
+                        operation: op,
+                        nowMs: Int64(Date().timeIntervalSince1970 * 1000)
+                    )
+                    var response: [String: String] = ["type": "SPACE_ZONE_RESULT", "id": op.opId]
+                    var appliedRevision: UInt64?
+                    switch outcome {
+                    case .applied(let rev):
+                        response["status"] = "applied"
+                        response["revision"] = String(rev)
+                        appliedRevision = rev
+                    case .duplicate(let rev):
+                        response["status"] = "duplicate"
+                        response["revision"] = String(rev)
+                    case .conflict(let rev):
+                        response["status"] = "conflict"
+                        response["revision"] = String(rev)
+                    case .denied:
+                        response["status"] = "denied"
+                    }
+                    let replyData = try JSONEncoder().encode(response)
+                    guard replyData.count <= min(512, channel.transport.negotiatedMaxMessageSize) else {
+                        throw Failure.invalidMessage
+                    }
+                    if let active = channels[id], active.nonce == nonce {
+                        do { try active.transport.send(replyData) }
+                        catch { if channels[id]?.nonce == nonce { closeChannel(id) } }
+                    }
+                    // Broadcast to all subscribed guests (including author after reply)
+                    // even if the sender disconnected right after committing.
+                    if let rev = appliedRevision {
+                        catalogChanged(rev)
+                        await notify?()
+                    }
+                    return channels[id]?.nonce == nonce
+                }
                 guard type == "SPACE_SYNC_REQUEST" else { throw Failure.invalidMessage }
                 let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
                                                          nowMs: Int64(Date().timeIntervalSince1970 * 1000))
@@ -471,6 +522,8 @@ actor SharedSpaceHostSession {
                 channels[id]?.sentGeneration = doc.space.accessGeneration
                 channels[id]?.sentRevision = doc.space.catalogRevision
                 channels[id]?.sentSequence = doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0
+                let prevNotified = channels[id]?.notifiedRevision ?? 0
+                channels[id]?.notifiedRevision = max(prevNotified, doc.space.catalogRevision)
             case .dataChannelClosed, .error: throw Failure.invalidMessage
             default: break
             }
@@ -484,7 +537,8 @@ actor SharedSpaceHostSession {
     // No catalog metadata is sent until a verified guest has requested its first page.
     func catalogChanged(_ revision: UInt64) {
         for (id, channel) in channels {
-            guard channel.verified, let sent = channel.sentRevision, sent < revision else { continue }
+            guard channel.verified, let sent = channel.sentRevision,
+                  max(sent, channel.notifiedRevision ?? 0) < revision else { continue }
             do {
                 let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
                                                          nowMs: Int64(Date().timeIntervalSince1970 * 1000))
@@ -505,11 +559,13 @@ actor SharedSpaceHostSession {
                         try channel.transport.send(payload)
                         channels[id]?.sentRevision = doc.space.catalogRevision
                         channels[id]?.sentSequence = sequence
+                        channels[id]?.notifiedRevision = doc.space.catalogRevision
                         continue
                     }
                 }
                 let message = ["type": "SPACE_CATALOG_CHANGED", "revision": String(doc.space.catalogRevision)]
                 try channel.transport.send(JSONEncoder().encode(message))
+                channels[id]?.notifiedRevision = doc.space.catalogRevision
             } catch { closeChannel(id) }
         }
     }
@@ -561,6 +617,7 @@ actor SharedSpaceHostSession {
                                    "revision": String(doc.space.catalogRevision), "offset": offset]
         if includeZones {
             frame["catalog_version"] = 2
+            frame["zone_commands_version"] = 1
             frame["space_id"] = doc.space.spaceId
             frame["access_generation"] = String(doc.space.accessGeneration)
             frame["zones"] = []
@@ -612,4 +669,48 @@ actor SharedSpaceHostSession {
         pendingRequests.removeAll()
         for (id, nonce) in guests { disconnect(id, nonce: nonce) }
     }
+
+    #if DEBUG
+    static func makeForTesting(
+        invite: SharedSpaceInviteLink,
+        organizer: String,
+        access: SharedSpaceAccessController
+    ) -> SharedSpaceHostSession {
+        let session = URLSession(configuration: .ephemeral)
+        let socket = session.webSocketTask(with: URL(string: "ws://127.0.0.1:1/test")!)
+        return SharedSpaceHostSession(socket: socket, access: access, organizer: organizer, invite: invite)
+    }
+
+    func setTestNotify(_ callback: (@MainActor @Sendable () -> Void)?) {
+        notify = callback
+    }
+
+    func attachTestChannel(
+        id: String,
+        nonce: String,
+        transport: any P2PDataChannelTransport,
+        verified: Bool = true,
+        verifiedKey: String? = nil,
+        catalogVersion: Int? = nil
+    ) {
+        var channel = Channel(nonce: nonce, transport: transport)
+        channel.verified = verified
+        channel.verifiedKey = verifiedKey
+        channel.catalogVersion = catalogVersion
+        channels[id] = channel
+    }
+
+    func deliverTestEvent(_ event: P2PTransportEvent, id: String, nonce: String) async -> Bool {
+        await handleEvent(event, id: id, nonce: nonce)
+    }
+
+    func closeTestChannel(_ id: String) {
+        closeChannel(id)
+    }
+
+    func isChannelOpen(_ id: String, nonce: String? = nil) -> Bool {
+        guard let channel = channels[id] else { return false }
+        return nonce == nil || channel.nonce == nonce
+    }
+    #endif
 }

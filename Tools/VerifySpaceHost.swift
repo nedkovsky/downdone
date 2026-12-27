@@ -53,6 +53,27 @@ struct VerifySpaceHost {
                                     worldOrigin: SpaceCanvasPoint(x: -80.25, y: 55.5)))
             case "dissolve":
                 try apply(.dissolveZone(zoneId: "group", baseZoneRevision: 3))
+            case "seed-zone-rtc":
+                for index in 0..<2 {
+                    _ = try manager.createNote(spaceId: id, title: "ZoneNote \(index)",
+                                               noteText: "Owner text \(index)",
+                                               boardPosition: SpaceBoardPosition(x: Double(index * 260), y: 20,
+                                                                                width: 220, height: 120, zIndex: index))
+                }
+                try apply(.createZone(zoneId: "org-zone", title: "Owner Zone", boardPosition:
+                    SpaceBoardPosition(x: 600, y: 20, width: 320, height: 190, zIndex: 5)))
+            case "assert-zone-rtc":
+                manager.reloadFromStore()
+                let doc = manager.spaces.first!
+                precondition(doc.canvasZone("z-rtc-a") == nil)
+                precondition(doc.canvasZone("z-rtc-b") != nil)
+                precondition(doc.canvasZone("org-zone")?.title == "Owner Zone")
+                let card = doc.items.first { $0.title == "ZoneNote 0" }!
+                precondition(card.zoneId == nil && card.authorDeviceId == identity.deviceId)
+                let world = doc.worldPosition(for: card)!
+                precondition(world.x == 12.25 && world.y == -5.5)
+                try reply(["ok": "true"])
+                continue
             case "rotate": try await manager.rotateHostedInvite(spaceId: id)
             case "manual", "auto":
                 try await manager.setHostedManualApproval(command == "manual", spaceId: id)

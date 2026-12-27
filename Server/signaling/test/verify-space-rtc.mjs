@@ -39,3 +39,44 @@ try {
   clearTimeout(timer);
   await server.stop();
 }
+
+// Phase 2: live WebRTC SPACE_ZONE_COMMAND verification (host + unmodified reader + writer).
+{
+  const zoneServer = createSignalingServer({ iceServers: [] });
+  const { port: zPort } = await zoneServer.start(0, '127.0.0.1');
+  const zHost = spawn(process.argv[2], [String(zPort)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const zLines = createInterface({ input: zHost.stdout })[Symbol.asyncIterator]();
+  const zTimer = setTimeout(() => { zHost.kill(); }, 30000);
+  try {
+    zHost.stdin.write('seed-zone-rtc\n');
+    const { value: inviteLine } = await zLines.next();
+    assert.ok(inviteLine);
+    const reader = spawn(process.argv[3], ['--zone-reader'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const readerDone = once(reader, 'exit');
+    const readerReady = new Promise(resolve => {
+      createInterface({ input: reader.stdout }).on('line', line => {
+        if (line === 'READER-READY') resolve();
+        else console.log(line);
+      });
+    });
+    reader.stdin.end(inviteLine + '\n');
+    await readerReady;
+    const writer = spawn(process.argv[3], ['--zone-writer'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const writerDone = once(writer, 'exit');
+    createInterface({ input: writer.stdout }).on('line', line => console.log(line));
+    writer.stdin.end(inviteLine + '\n');
+    assert.equal((await writerDone)[0], 0);
+    assert.equal((await readerDone)[0], 0);
+    zHost.stdin.write('assert-zone-rtc\n');
+    const { value: checkLine } = await zLines.next();
+    assert.equal(JSON.parse(checkLine).ok, 'true');
+  } finally {
+    if (zHost.exitCode === null && !zHost.signalCode) {
+      const stopped = once(zHost, 'exit');
+      zHost.stdin.end('stop\n');
+      await stopped;
+    }
+    clearTimeout(zTimer);
+    await zoneServer.stop();
+  }
+}

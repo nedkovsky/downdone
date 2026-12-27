@@ -591,6 +591,90 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         }
     }
 
+    enum GuestZoneCommandResult: Equatable, Sendable {
+        case applied(revision: UInt64)
+        case duplicate(revision: UInt64)
+        case conflict(revision: UInt64)
+        case denied
+    }
+
+    /// The device ID and public key come from the authenticated transport, never from the payload.
+    /// Throws when the channel itself is invalid/revoked/inactive or `op_id` is malformed so the caller closes it.
+    func applyGuestZoneCommand(
+        spaceId: String,
+        organizerDeviceId: String,
+        deviceId: String,
+        publicKeyB64: String,
+        operation: SpaceOperation,
+        nowMs: Int64
+    ) throws -> GuestZoneCommandResult {
+        guard !operation.opId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        try SharedSpaceValidator.validateIdentifier(operation.opId, field: "op_id")
+
+        func verifyActiveChannel() throws -> (SharedSpaceDocument, SpaceDeviceMember) {
+            let doc = try authorizedDocument(spaceId: spaceId, requesterDeviceId: deviceId, nowMs: nowMs)
+            guard doc.space.spaceId == spaceId,
+                  doc.space.organizerDeviceId == organizerDeviceId,
+                  deviceId != organizerDeviceId,
+                  doc.members.contains(where: {
+                      $0.deviceId == organizerDeviceId &&
+                          $0.role == .organizer &&
+                          $0.status == .approved &&
+                          $0.accessGeneration == doc.space.accessGeneration
+                  }),
+                  let peer = doc.members.first(where: {
+                      $0.deviceId == deviceId &&
+                          $0.publicKeyB64 == publicKeyB64 &&
+                          $0.role != .organizer &&
+                          $0.status == .approved &&
+                          $0.accessGeneration == doc.space.accessGeneration
+                  }) else {
+                throw SharedSpaceAccessError.unauthorizedRole
+            }
+            return (doc, peer)
+        }
+
+        let (_, peer) = try verifyActiveChannel()
+        guard peer.role == .member else { return .denied }
+
+        let engine = SharedSpaceSyncEngine(store: store, access: self, limits: limits)
+        do {
+            switch try engine.applyAuthenticatedZoneOperation(
+                spaceId: spaceId,
+                actorDeviceId: deviceId,
+                actorPublicKeyB64: publicKeyB64,
+                operation: operation,
+                nowMs: nowMs
+            ) {
+            case .applied(_, let revision):
+                return .applied(revision: revision)
+            case .duplicate:
+                let (doc, _) = try verifyActiveChannel()
+                return .duplicate(revision: doc.space.catalogRevision)
+            case .zoneConflict, .positionConflict:
+                let (doc, _) = try verifyActiveChannel()
+                return .conflict(revision: doc.space.catalogRevision)
+            default:
+                return .denied
+            }
+        } catch let error as SharedSpaceAccessError {
+            switch error {
+            case .spaceNotFound, .spacePaused, .spaceExpired, .spaceClosed, .notAdmitted:
+                throw error
+            case .staleAccessGeneration:
+                _ = try verifyActiveChannel()
+                return .denied
+            default:
+                return .denied
+            }
+        } catch is SharedSpaceCryptoError, is SharedSpaceSyncError,
+                is SharedSpaceValidationError, is SpaceCanvasError {
+            return .denied
+        }
+    }
+
     func authorizedSnapshot(
         spaceId: String,
         requesterDeviceId: String,

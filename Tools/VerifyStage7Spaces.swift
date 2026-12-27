@@ -2404,12 +2404,22 @@ struct VerifyStage7Spaces {
         var doc = SharedSpaceDocument(space: space, members: [], items: [note], opLog: [], invites: [],
                                       canvas: .init(schemaVersion: 1, zones: zones))
         for (i, expected) in frames.enumerated() {
-            let limit = try encode(expected).count
+            var withCaps = expected
+            withCaps["zone_commands_version"] = 1
+            let limit = try encode(withCaps).count
             let produced = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit)
             let object = try JSONSerialization.jsonObject(with: produced.data) as! NSDictionary
-            check(object.isEqual(expected) && produced.data.count == limit, "v2 host matches exact public frame \(i)")
+            check(object.isEqual(withCaps) && produced.data.count == limit, "v2 host matches exact public frame \(i)")
+            do {
+                _ = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit - 1)
+                check(false, "v2 host must reject budget - 1 for frame \(i)")
+            } catch SharedSpaceHostSession.Failure.invalidMessage {
+                check(true, "v2 host enforces exact byte budget with zone_commands_version for frame \(i)")
+            }
         }
         let legacy = try SharedSpaceHostSession.catalogPage(doc, offset: 0, includeZones: false, maxBytes: 65536)
+        let legacyObject = try JSONSerialization.jsonObject(with: legacy.data) as! [String: Any]
+        check(legacyObject["zone_commands_version"] == nil, "v1 host omits zone_commands_version")
         var legacyReader = Reader(expectedSpaceId: room)
         guard case .complete(let flat) = try legacyReader.append(legacy.data) else {
             check(false, "incomplete legacy snapshot")
@@ -2499,7 +2509,7 @@ struct VerifyStage7Spaces {
               "guest move preserves content, author, size, z-index and exactly one revision")
     }
 
-    static func main() throws {
+    static func main() async throws {
         var failures = 0
 
         func check(_ condition: Bool, _ label: String) {
@@ -2971,6 +2981,8 @@ struct VerifyStage7Spaces {
         try verifyGuestMoves(directory: accessDir.appendingPathComponent("guest-moves"),
                              initial: accessStore.loadSpaceDocument(spaceId: spaceId)!,
                              member: m1Id, viewer: m2Id, now: baseNow + 525, check: check)
+
+        try await verifyGuestZoneHost(check: check)
 
         // Expiration boundary cases & restart check
         for ec in inviteCases.expiryCases {
@@ -3640,7 +3652,7 @@ struct VerifyStage7Spaces {
             "all 8 SpaceFileAvailability states covered"
         )
 
-        MainActor.assumeIsolated { () -> Void in
+        await MainActor.run { () -> Void in
             do {
                 let mgrDir = accessDir.appendingPathComponent("mgr-75", isDirectory: true)
                 let mgrKeyStore = InMemorySharedSpaceKeyStore()
@@ -3860,7 +3872,7 @@ struct VerifyStage7Spaces {
             }
         }
 
-        MainActor.assumeIsolated { () -> Void in
+        await MainActor.run { () -> Void in
             do {
                 // 15. Stage 7.7 Role Matrix, Change Role, Save Space, Leave Space & Close for All
                 struct LifecycleBundle: Decodable {
@@ -4213,5 +4225,503 @@ struct VerifyStage7Spaces {
         if failures > 0 {
             exit(1)
         }
+    }
+
+    private final class MockZoneTransport: P2PDataChannelTransport, @unchecked Sendable {
+        let events: AsyncStream<P2PTransportEvent>
+        private let lock = NSLock()
+        private(set) var open = true
+        private(set) var closed = false
+        var failNextSend = false
+        var sentFrames: [Data] = []
+        var isOpen: Bool { lock.lock(); defer { lock.unlock() }; return open && !closed }
+        var bufferedAmount: Int { 0 }
+        var negotiatedMaxMessageSize: Int { 16384 }
+        var localSDP: String? { nil }
+        var remoteSDP: String? { nil }
+        init() {
+            var cont: AsyncStream<P2PTransportEvent>.Continuation!
+            self.events = AsyncStream { cont = $0 }
+            cont.finish()
+        }
+        func startOffer(channelLabel: String) throws {}
+        func setRemoteDescription(sdp: String, type: String) throws {}
+        func addRemoteCandidate(candidate: String, sdpMid: String?) throws {}
+        func send(_ data: Data) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            if failNextSend {
+                failNextSend = false
+                throw SharedSpaceHostSession.Failure.invalidMessage
+            }
+            guard open && !closed else { throw SharedSpaceHostSession.Failure.invalidMessage }
+            sentFrames.append(data)
+        }
+        func setBufferedAmountLowThreshold(_ bytes: Int) {}
+        func waitForDrain(timeoutSeconds: TimeInterval) async {}
+        func close() { lock.lock(); closed = true; open = false; lock.unlock() }
+        func snapshot() -> [Data] { lock.lock(); defer { lock.unlock() }; return sentFrames }
+        func clear() { lock.lock(); sentFrames.removeAll(); lock.unlock() }
+    }
+
+    private static func runJSZoneBuilder(request: [String: Any]) throws -> [String: Any] {
+        let scriptPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Server/signaling/public/assets/space-join.js").path
+        let js = """
+        import { buildSpaceJoin, buildSpaceZoneCommand } from \(String(reflecting: "file://\(scriptPath)"));
+        const input = JSON.parse(await new Promise(resolve => {
+          let s = ''; process.stdin.setEncoding('utf8');
+          process.stdin.on('data', d => s += d); process.stdin.on('end', () => resolve(s));
+        }));
+        const join = await buildSpaceJoin({
+          spaceId: input.spaceId, inviteId: 'inv-swift-test',
+          secretB64: Buffer.alloc(32, 0x33).toString('base64url'),
+          nonce: 'nonce-swift-test', displayName: 'SwiftMember', pin: '0429',
+        });
+        const outputs = [];
+        for (const entry of input.commands) {
+          const { id, frame } = await buildSpaceZoneCommand(join, 'member', entry.catalog, entry.command);
+          const envelope = JSON.parse(new TextDecoder().decode(frame));
+          outputs.push({ id, frameLength: frame.byteLength, envelope });
+        }
+        process.stdout.write(JSON.stringify({ deviceId: join.deviceId, publicKeyB64: join.publicKeyB64, outputs }));
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        proc.arguments = ["node", "--input-type=module", "-e", js]
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+        inPipe.fileHandleForWriting.write(try JSONSerialization.data(withJSONObject: request))
+        try inPipe.fileHandleForWriting.close()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            throw NSError(domain: "VerifyStage7Spaces", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "node failed: \(String(decoding: errData, as: UTF8.self))"])
+        }
+        return try JSONSerialization.jsonObject(with: outData) as! [String: Any]
+    }
+
+    @MainActor
+    private static func verifyGuestZoneHost(check: @MainActor (Bool, String) -> Void) async throws {
+        let baseNow: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("dd-zone-host-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1. Decode and apply all 10 fixtures/stage7/zone-command-vectors.json using real JS builder (zero re-signing).
+        let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("fixtures/stage7/zone-command-vectors.json")
+        let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+        let catalog = fixture["catalog"] as! [String: Any]
+        let vecSpaceId = catalog["space_id"] as! String
+        let vectors = fixture["vectors"] as! [[String: Any]]
+        let jsCommands = vectors.map { ["catalog": catalog, "command": $0["command"]!] }
+        let jsOut = try runJSZoneBuilder(request: ["spaceId": vecSpaceId, "commands": jsCommands])
+        let jsPeerId = jsOut["deviceId"] as! String
+        let jsPeerKey = jsOut["publicKeyB64"] as! String
+        let outputs = jsOut["outputs"] as! [[String: Any]]
+
+        for (index, vector) in vectors.enumerated() {
+            let name = vector["name"] as! String
+            let out = outputs[index]
+            let envelope = out["envelope"] as! [String: Any]
+            let opJson = envelope["operation"] as! String
+            let op = try JSONDecoder().decode(SpaceOperation.self, from: Data(opJson.utf8))
+            let vecDir = root.appendingPathComponent("vec-\(index)")
+            let store = try SharedSpaceStore(directoryURL: vecDir)
+            let access = SharedSpaceAccessController(store: store)
+            let owner = SharedSpaceDeviceIdentity()
+            let created = try access.createSpace(title: "Vectors", mode: .board, organizerIdentity: owner,
+                                                 organizerDisplayName: "Owner", nowMs: baseNow)
+            var doc = try created.document.migratedToCanvas()
+            doc.space = SharedSpace(
+                spaceId: vecSpaceId,
+                title: "Vectors",
+                organizerDeviceId: owner.deviceId,
+                mode: .board,
+                preferredView: .board,
+                state: .active,
+                createdAtMs: baseNow,
+                catalogRevision: 9_007_199_254_740_993,
+                accessGeneration: 7
+            )
+            doc.members[0].accessGeneration = 7
+            doc.canvas?.zones = [
+                SpaceCanvasZone(zoneId: "zone-alpha", title: "Монтаж 🎞", authorDeviceId: jsPeerId, revision: 3,
+                                boardPosition: .init(x: -100.25, y: 40.5, width: 580, height: 290, zIndex: 1)),
+                SpaceCanvasZone(zoneId: "zone-beta", title: "Color & Sound", authorDeviceId: jsPeerId,
+                                revision: 9_007_199_254_740_993,
+                                boardPosition: .init(x: 600.125, y: -120.75, width: 420.5, height: 310.25, zIndex: 2)),
+            ]
+            doc.items = [
+                SpaceItem(itemId: "note-unzoned", spaceId: vecSpaceId, kind: .note, authorDeviceId: owner.deviceId,
+                          title: "Loose Card", noteText: "Outside zones",
+                          boardPosition: .init(x: 12.5, y: -30.25, width: 220, height: 120, zIndex: 3),
+                          zoneId: nil, revision: 4, createdAtMs: baseNow, updatedAtMs: baseNow, deleted: false),
+                SpaceItem(itemId: "note-in-alpha", spaceId: vecSpaceId, kind: .note, authorDeviceId: owner.deviceId,
+                          title: "Grouped Card", noteText: "Inside alpha",
+                          boardPosition: .init(x: 120.75, y: -10.25, width: 200, height: 100, zIndex: 4),
+                          zoneId: "zone-alpha", revision: 9_007_199_254_740_995,
+                          createdAtMs: baseNow, updatedAtMs: baseNow, deleted: false),
+            ]
+            doc.members.append(SpaceDeviceMember(
+                deviceId: jsPeerId, publicKeyB64: jsPeerKey, displayName: "Guest", deviceLabel: nil,
+                role: .member, status: .approved, isTemporaryGuest: false,
+                joinedAtMs: baseNow, lastSeenAtMs: baseNow, accessGeneration: 7))
+            try store.saveSpaceDocument(doc)
+            let res = try access.applyGuestZoneCommand(spaceId: vecSpaceId, organizerDeviceId: owner.deviceId,
+                                                       deviceId: jsPeerId, publicKeyB64: jsPeerKey,
+                                                       operation: op, nowMs: baseNow + 10)
+            check(res == .applied(revision: 9_007_199_254_740_994),
+                  "JS->Swift vector \(name) decodes and applies without re-signing")
+        }
+
+        // 1b. Stateful 8-command sequence generated by real JS buildSpaceZoneCommand (zero re-signing).
+        do {
+            let seqDir = root.appendingPathComponent("seq")
+            let seqStore = try SharedSpaceStore(directoryURL: seqDir)
+            let seqAccess = SharedSpaceAccessController(store: seqStore)
+            let seqOwner = SharedSpaceDeviceIdentity()
+            let seqCreated = try seqAccess.createSpace(title: "SeqZones", mode: .board, organizerIdentity: seqOwner,
+                                                       organizerDisplayName: "Owner", nowMs: baseNow)
+            let seqSid = seqCreated.document.space.spaceId
+            var seqDoc = try seqCreated.document.migratedToCanvas()
+            seqDoc.space.catalogRevision = 9_007_199_254_740_993
+            seqDoc.items.append(SpaceItem(
+                itemId: "card-1", spaceId: seqSid, kind: .note, authorDeviceId: seqOwner.deviceId,
+                parentFolderId: "folder-orig", title: "Host Card", noteText: "Owned by host",
+                boardPosition: .init(x: 50.25, y: -10.5, width: 220, height: 120, zIndex: 2),
+                zoneId: nil, revision: 1, createdAtMs: baseNow, updatedAtMs: baseNow, deleted: false))
+            try seqStore.saveSpaceDocument(seqDoc)
+
+            func catalogV2(_ d: SharedSpaceDocument) -> [String: Any] {
+                let zs: [[String: Any]] = (d.canvas?.zones ?? []).map { z in
+                    ["zone_id": z.zoneId, "title": z.title, "revision": String(z.revision),
+                     "board_x": z.boardPosition.x, "board_y": z.boardPosition.y,
+                     "board_width": z.boardPosition.width, "board_height": z.boardPosition.height,
+                     "board_z_index": z.boardPosition.zIndex]
+                }
+                let its: [[String: Any]] = d.items.filter { !$0.deleted }.compactMap { i in
+                    guard let p = d.worldPosition(for: i) else { return nil }
+                    var row: [String: Any] = ["item_id": i.itemId, "author_device_id": i.authorDeviceId,
+                        "kind": "note", "title": i.title, "item_revision": String(i.revision),
+                        "access_generation": String(d.space.accessGeneration),
+                        "board_x": p.x, "board_y": p.y, "board_width": p.width,
+                        "board_height": p.height, "board_z_index": p.zIndex]
+                    if let zid = i.zoneId { row["zone_id"] = zid }
+                    return row
+                }
+                return ["catalog_version": 2, "space_id": d.space.spaceId,
+                        "revision": String(d.space.catalogRevision),
+                        "access_generation": String(d.space.accessGeneration),
+                        "space": ["title": d.space.title, "preferred_view": "board"],
+                        "zones": zs, "items": its]
+            }
+
+            let scriptPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("Server/signaling/public/assets/space-join.js").path
+            let jsSeq = """
+            import readline from 'node:readline';
+            import { buildSpaceJoin, buildSpaceZoneCommand } from \(String(reflecting: "file://\(scriptPath)"));
+            const join = await buildSpaceJoin({
+              spaceId: process.argv[1], inviteId: 'inv-seq',
+              secretB64: Buffer.alloc(32, 7).toString('base64url'),
+              nonce: 'n-seq', displayName: 'SeqMember', pin: '1234',
+            });
+            process.stdout.write(JSON.stringify({ deviceId: join.deviceId, publicKeyB64: join.publicKeyB64 }) + '\\n');
+            const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+            for await (const line of rl) {
+              if (!line.trim()) continue;
+              const req = JSON.parse(line);
+              const { id, frame } = await buildSpaceZoneCommand(join, 'member', req.catalog, req.command);
+              process.stdout.write(JSON.stringify({ id, frameLength: frame.byteLength, envelope: JSON.parse(new TextDecoder().decode(frame)) }) + '\\n');
+            }
+            """
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            proc.arguments = ["node", "--input-type=module", "-e", jsSeq, seqSid]
+            let inPipe = Pipe(), outPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = outPipe
+            proc.standardError = FileHandle.standardError
+            try proc.run()
+            var outBuf = Data()
+            func readLineJSON() throws -> [String: Any] {
+                while true {
+                    if let nl = outBuf.firstIndex(of: 0x0a) {
+                        let lineData = outBuf.prefix(upTo: nl)
+                        outBuf.removeSubrange(...nl)
+                        return try JSONSerialization.jsonObject(with: Data(lineData)) as! [String: Any]
+                    }
+                    let chunk = outPipe.fileHandleForReading.availableData
+                    if chunk.isEmpty { throw SharedSpaceHostSession.Failure.invalidMessage }
+                    outBuf.append(chunk)
+                }
+            }
+            let hello = try readLineJSON()
+            let gid = hello["deviceId"] as! String
+            let gkey = hello["publicKeyB64"] as! String
+            _ = try seqAccess.submitJoinRequest(spaceId: seqSid, inviteId: seqCreated.inviteLink.inviteId,
+                providedSecretHashHex: seqCreated.inviteLink.inviteSecretHashHex, deviceId: gid,
+                publicKeyB64: gkey, displayName: "SeqMember", isTemporaryGuest: false, nowMs: baseNow + 1)
+            try seqAccess.admitPendingMember(spaceId: seqSid, actorDeviceId: seqOwner.deviceId,
+                                             targetDeviceId: gid, assignedRole: .member, nowMs: baseNow + 1)
+            let steps: [[String: Any]] = [
+                ["action": "create_zone", "zone_id": "z-a", "title": "Alpha",
+                 "board_position": ["x": 10, "y": 20, "width": 400, "height": 300, "z_index": 0]],
+                ["action": "create_zone", "zone_id": "z-b", "title": "Beta",
+                 "board_position": ["x": 500, "y": 20, "width": 400, "height": 300, "z_index": 1]],
+                ["action": "rename_zone", "zone_id": "z-a", "title": "Alpha \"Renamed\""],
+                ["action": "move_zone", "zone_id": "z-a", "world_origin": ["x": -100.25, "y": 40.5]],
+                ["action": "put_item_in_zone", "item_id": "card-1", "target_zone_id": "z-a"],
+                ["action": "move_canvas_item", "item_id": "card-1", "target_world_origin": ["x": 60.5, "y": 70.25]],
+                ["action": "transfer_item_zone", "item_id": "card-1", "source_zone_id": "z-a", "target_zone_id": "z-b"],
+                ["action": "extract_item_from_zone", "item_id": "card-1", "source_zone_id": "z-b"],
+                ["action": "move_canvas_item", "item_id": "card-1", "target_world_origin": ["x": 12.25, "y": -5.5]],
+                ["action": "dissolve_zone", "zone_id": "z-a"],
+            ]
+            var expectedRev = try seqStore.loadSpaceDocument(spaceId: seqSid)!.space.catalogRevision
+            for step in steps {
+                let cur = try seqStore.loadSpaceDocument(spaceId: seqSid)!
+                var reqData = try JSONSerialization.data(withJSONObject: ["catalog": catalogV2(cur), "command": step])
+                reqData.append(0x0a)
+                inPipe.fileHandleForWriting.write(reqData)
+                let out = try readLineJSON()
+                let env = out["envelope"] as! [String: Any]
+                let opJson = env["operation"] as! String
+                let op = try JSONDecoder().decode(SpaceOperation.self, from: Data(opJson.utf8))
+                let res = try seqAccess.applyGuestZoneCommand(spaceId: seqSid, organizerDeviceId: seqOwner.deviceId,
+                                                              deviceId: gid, publicKeyB64: gkey,
+                                                              operation: op, nowMs: baseNow + 20)
+                expectedRev += 1
+                check(res == .applied(revision: expectedRev), "JS->Swift stateful step \(step["action"]!) applied at rev \(expectedRev)")
+            }
+            try inPipe.fileHandleForWriting.close()
+            proc.waitUntilExit()
+            let finalDoc = try seqStore.loadSpaceDocument(spaceId: seqSid)!
+            let card = finalDoc.items.first { $0.itemId == "card-1" }!
+            check(proc.terminationStatus == 0
+                  && card.authorDeviceId == seqOwner.deviceId
+                  && card.parentFolderId == "folder-orig"
+                  && card.zoneId == nil
+                  && card.boardPosition?.x == 12.25
+                  && card.boardPosition?.y == -5.5
+                  && finalDoc.canvasZone("z-a") == nil
+                  && finalDoc.canvasZone("z-b") != nil,
+                  "JS->Swift stateful 8-command sequence preserves owner, folder, and world position")
+        }
+
+        // 2. Security, conflict, retry, lifecycle & host channel tests.
+        let secDir = root.appendingPathComponent("sec")
+        let store = try SharedSpaceStore(directoryURL: secDir)
+        let access = SharedSpaceAccessController(store: store)
+        let sync = SharedSpaceSyncEngine(store: store, access: access)
+        let owner = SharedSpaceDeviceIdentity()
+        let m1 = SharedSpaceDeviceIdentity()
+        let m2 = SharedSpaceDeviceIdentity()
+        let viewer = SharedSpaceDeviceIdentity()
+        let created = try access.createSpace(title: "HostSec", mode: .board, organizerIdentity: owner,
+                                             organizerDisplayName: "Owner", lifetimeSeconds: 86_400, nowMs: baseNow)
+        let sid = created.document.space.spaceId
+        let inv = created.inviteLink
+        func admit(_ peer: SharedSpaceDeviceIdentity, role: SpaceRole) throws {
+            _ = try access.submitJoinRequest(spaceId: sid, inviteId: inv.inviteId,
+                                             providedSecretHashHex: inv.inviteSecretHashHex,
+                                             deviceId: peer.deviceId, publicKeyB64: peer.publicKeyB64,
+                                             displayName: "Peer", isTemporaryGuest: false, nowMs: baseNow)
+            try access.admitPendingMember(spaceId: sid, actorDeviceId: owner.deviceId,
+                                          targetDeviceId: peer.deviceId, assignedRole: role, nowMs: baseNow)
+        }
+        try admit(m1, role: .member)
+        try admit(m2, role: .member)
+        try admit(viewer, role: .viewer)
+        var doc = try store.loadSpaceDocument(spaceId: sid)!
+        doc = try doc.migratedToCanvas()
+        doc.space.catalogRevision = 9_007_199_254_740_993
+        try store.saveSpaceDocument(doc)
+        let gen = doc.space.accessGeneration
+        _ = try sync.applyZoneCommand(spaceId: sid, actor: owner, command: SpaceZoneCommand(
+            opId: "op-org-z", spaceId: sid, accessGeneration: gen, createdAtMs: baseNow + 1,
+            kind: .createZone(zoneId: "org-zone", title: "Owner Zone", boardPosition: .grid(at: 0))),
+            nowMs: baseNow + 1)
+
+        func sign(_ actor: SharedSpaceDeviceIdentity, id: String, kind: SpaceZoneCommandKind, gen overrideGen: UInt64? = nil) throws -> SpaceOperation {
+            try SharedSpaceSyncEngine.signZoneCommand(identity: actor, command: SpaceZoneCommand(
+                opId: id, spaceId: sid, accessGeneration: overrideGen ?? gen, createdAtMs: baseNow + 5, kind: kind))
+        }
+        func applyZone(_ peer: SharedSpaceDeviceIdentity, key: String? = nil, op: SpaceOperation, now: Int64? = nil) throws -> SharedSpaceAccessController.GuestZoneCommandResult {
+            try access.applyGuestZoneCommand(spaceId: sid, organizerDeviceId: owner.deviceId,
+                                             deviceId: peer.deviceId, publicKeyB64: key ?? peer.publicKeyB64,
+                                             operation: op, nowMs: now ?? baseNow + 10)
+        }
+        let before = try store.loadSpaceDocument(spaceId: sid)!
+        // Foreign rename/dissolve and viewer -> denied.
+        let hijRename = try sign(m1, id: "op-hr", kind: .renameZone(zoneId: "org-zone", baseZoneRevision: 1, title: "No"))
+        let hijDissolve = try sign(m1, id: "op-hd", kind: .dissolveZone(zoneId: "org-zone", baseZoneRevision: 1))
+        let viewerMove = try sign(viewer, id: "op-vm", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 1, worldOrigin: .init(x: 1, y: 2)))
+        check(try applyZone(m1, op: hijRename) == .denied, "foreign rename_zone denied")
+        check(try applyZone(m1, op: hijDissolve) == .denied, "foreign dissolve_zone denied")
+        check(try applyZone(viewer, op: viewerMove) == .denied, "viewer zone command denied")
+        // Wrong key, organizer impersonation, bad op_id -> throw.
+        let validMove = try sign(m1, id: "op-m1-mv", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 1, worldOrigin: .init(x: 40, y: 50)))
+        check((try? applyZone(m1, key: m2.publicKeyB64, op: validMove)) == nil, "wrong pinned key throws")
+        check((try? applyZone(owner, op: validMove)) == nil, "organizer impersonation throws")
+        let badIdOp = SpaceOperation(opId: "bad|id", spaceId: sid, authorDeviceId: m1.deviceId,
+                                     baseItemRevision: 1, action: .moveZone, targetItemId: nil,
+                                     accessGeneration: gen, createdAtMs: baseNow + 5,
+                                     payloadJson: validMove.payloadJson, signatureB64: validMove.signatureB64)
+        check((try? applyZone(m1, op: badIdOp)) == nil, "invalid op_id throws")
+        // Forged author, sequence, non-zone action, cross-space, stale op gen -> denied.
+        let withSeq = try m1.signOperation(SpaceOperation(
+            opId: "op-seq", spaceId: sid, sequence: 7, authorDeviceId: m1.deviceId,
+            baseItemRevision: 1, action: .moveZone, targetItemId: nil,
+            accessGeneration: gen, createdAtMs: baseNow + 5, payloadJson: validMove.payloadJson, signatureB64: ""))
+        let deleteOp = try m1.signOperation(SpaceOperation(
+            opId: "op-del", spaceId: sid, sequence: nil, authorDeviceId: m1.deviceId,
+            baseItemRevision: 1, action: .deleteItem, targetItemId: "org-zone",
+            accessGeneration: gen, createdAtMs: baseNow + 5, payloadJson: "{}", signatureB64: ""))
+        let wrongSpace = try m1.signOperation(SpaceOperation(
+            opId: "op-xs", spaceId: "other-space", sequence: nil, authorDeviceId: m1.deviceId,
+            baseItemRevision: 1, action: .moveZone, targetItemId: nil,
+            accessGeneration: gen, createdAtMs: baseNow + 5, payloadJson: validMove.payloadJson, signatureB64: ""))
+        let staleGen = try sign(m1, id: "op-sg", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 1, worldOrigin: .init(x: 1, y: 1)), gen: gen - 1)
+        let forgedAuthor = try m2.signOperation(SpaceOperation(
+            opId: "op-fa", spaceId: sid, sequence: nil, authorDeviceId: m2.deviceId,
+            baseItemRevision: 1, action: .moveZone, targetItemId: nil,
+            accessGeneration: gen, createdAtMs: baseNow + 5, payloadJson: validMove.payloadJson, signatureB64: ""))
+        for (label, op) in [("sequence", withSeq), ("non-zone", deleteOp), ("cross-space", wrongSpace),
+                            ("stale-gen", staleGen), ("forged-author", forgedAuthor)] {
+            check(try applyZone(m1, op: op) == .denied, "\(label) denied")
+        }
+        check(try store.loadSpaceDocument(spaceId: sid)! == before, "all rejections leave document unchanged")
+
+        // 3. SharedSpaceHostSession handler: v1 rejection, ordering, 2 readers, no duplicate notify, sender error, replaced nonce, revoke.
+        #if DEBUG
+        let host = SharedSpaceHostSession.makeForTesting(invite: inv, organizer: owner.deviceId, access: access)
+        let t1 = MockZoneTransport(), t2 = MockZoneTransport(), tv1 = MockZoneTransport(), tOld = MockZoneTransport()
+        let notifyBox = MockNotifyCounter()
+        await host.setTestNotify { notifyBox.increment() }
+        await host.attachTestChannel(id: m1.deviceId, nonce: "n1", transport: t1, verified: true, verifiedKey: m1.publicKeyB64, catalogVersion: 2)
+        await host.attachTestChannel(id: m2.deviceId, nonce: "n2", transport: t2, verified: true, verifiedKey: m2.publicKeyB64, catalogVersion: 2)
+        await host.attachTestChannel(id: viewer.deviceId, nonce: "nv1", transport: tv1, verified: true, verifiedKey: viewer.publicKeyB64, catalogVersion: 1)
+
+        func encodeFrame(_ obj: [String: Any]) throws -> Data { try JSONSerialization.data(withJSONObject: obj) }
+        let syncV2 = try encodeFrame(["type": "SPACE_SYNC_REQUEST", "catalog_version": 2])
+        check(await host.deliverTestEvent(.dataChannelMessage(syncV2), id: m1.deviceId, nonce: "n1"), "m1 v2 sync ok")
+        check(await host.deliverTestEvent(.dataChannelMessage(syncV2), id: m2.deviceId, nonce: "n2"), "m2 v2 sync ok")
+        t1.clear(); t2.clear()
+
+        let opEnc = String(decoding: try JSONEncoder().encode(validMove), as: UTF8.self)
+        let cmdFrame = try encodeFrame(["type": "SPACE_ZONE_COMMAND", "operation": opEnc])
+        // v1 channel closes on SPACE_ZONE_COMMAND.
+        check(!(await host.deliverTestEvent(.dataChannelMessage(cmdFrame), id: viewer.deviceId, nonce: "nv1")),
+              "v1 channel rejects SPACE_ZONE_COMMAND and closes")
+        // Replaced nonce gets no reply.
+        await host.attachTestChannel(id: m1.deviceId, nonce: "n1-old", transport: tOld, verified: true, verifiedKey: m1.publicKeyB64, catalogVersion: 2)
+        await host.attachTestChannel(id: m1.deviceId, nonce: "n1", transport: t1, verified: true, verifiedKey: m1.publicKeyB64, catalogVersion: 2)
+        check(await host.deliverTestEvent(.dataChannelMessage(syncV2), id: m1.deviceId, nonce: "n1"), "m1 resync ok")
+        t1.clear()
+        check(!(await host.deliverTestEvent(.dataChannelMessage(cmdFrame), id: m1.deviceId, nonce: "n1-old")),
+              "replaced nonce ignored")
+        check(tOld.snapshot().isEmpty, "replaced channel receives no reply")
+
+        // Apply validMove through host channel: result strictly before single SPACE_CATALOG_CHANGED (no replacement).
+        check(await host.deliverTestEvent(.dataChannelMessage(cmdFrame), id: m1.deviceId, nonce: "n1"), "host applies zone command")
+        let revAfter = before.space.catalogRevision + 1
+        let m1Msgs = t1.snapshot().map { try! JSONSerialization.jsonObject(with: $0) as! [String: Any] }
+        let m2Msgs = t2.snapshot().map { try! JSONSerialization.jsonObject(with: $0) as! [String: Any] }
+        check(m1Msgs.count == 2
+              && m1Msgs[0]["type"] as? String == "SPACE_ZONE_RESULT"
+              && m1Msgs[0]["status"] as? String == "applied"
+              && m1Msgs[0]["revision"] as? String == String(revAfter)
+              && m1Msgs[1]["type"] as? String == "SPACE_CATALOG_CHANGED"
+              && m1Msgs[1]["replacement"] == nil
+              && m1Msgs[1]["revision"] as? String == String(revAfter),
+              "author gets SPACE_ZONE_RESULT strictly before plain SPACE_CATALOG_CHANGED")
+        check(m2Msgs.count == 1
+              && m2Msgs[0]["type"] as? String == "SPACE_CATALOG_CHANGED"
+              && m2Msgs[0]["replacement"] == nil
+              && m2Msgs[0]["revision"] as? String == String(revAfter),
+              "second reader gets single plain SPACE_CATALOG_CHANGED")
+        // Follow-up catalogChanged(revAfter) from SharedSpacesManager.reloadFromStore must NOT duplicate.
+        t1.clear(); t2.clear()
+        await host.catalogChanged(revAfter)
+        check(t1.snapshot().isEmpty && t2.snapshot().isEmpty, "no duplicate SPACE_CATALOG_CHANGED on reload")
+        check(notifyBox.count == 1, "host notify fired once")
+
+        // Duplicate replay returns revision and emits no change.
+        check(await host.deliverTestEvent(.dataChannelMessage(cmdFrame), id: m1.deviceId, nonce: "n1"), "duplicate accepted")
+        let dupMsgs = t1.snapshot().map { try! JSONSerialization.jsonObject(with: $0) as! [String: Any] }
+        check(dupMsgs.count == 1 && dupMsgs[0]["status"] as? String == "duplicate"
+              && dupMsgs[0]["revision"] as? String == String(revAfter) && t2.snapshot().isEmpty,
+              "duplicate returns revision without broadcasting change")
+
+        // Sender failure during reply still notifies remaining reader and host.
+        t1.clear(); t2.clear()
+        t1.failNextSend = true
+        let secondMove = try sign(m1, id: "op-m1-mv2", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 2, worldOrigin: .init(x: 90, y: 95)))
+        let secondFrame = try encodeFrame(["type": "SPACE_ZONE_COMMAND", "operation": String(decoding: try JSONEncoder().encode(secondMove), as: UTF8.self)])
+        check(!(await host.deliverTestEvent(.dataChannelMessage(secondFrame), id: m1.deviceId, nonce: "n1")),
+              "sender closed when reply send fails")
+        let rev2 = revAfter + 1
+        check(t2.snapshot().count == 1
+              && (try! JSONSerialization.jsonObject(with: t2.snapshot()[0]) as! [String: Any])["revision"] as? String == String(rev2),
+              "remaining reader still notified when sender disconnects during reply")
+        check(notifyBox.count == 2, "host notify still fired when sender disconnected")
+
+        // Two-member conflict returns conflict with current revision.
+        t2.clear()
+        let conflictOp = try sign(m2, id: "op-m2-cf", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 1, worldOrigin: .init(x: 1, y: 1)))
+        let conflictFrame = try encodeFrame(["type": "SPACE_ZONE_COMMAND", "operation": String(decoding: try JSONEncoder().encode(conflictOp), as: UTF8.self)])
+        check(await host.deliverTestEvent(.dataChannelMessage(conflictFrame), id: m2.deviceId, nonce: "n2"), "conflict handled")
+        let cfMsg = try JSONSerialization.jsonObject(with: t2.snapshot()[0]) as! [String: Any]
+        check(cfMsg["status"] as? String == "conflict" && cfMsg["revision"] as? String == String(rev2),
+              "conflict reports current revision without broadcast")
+        #else
+        let rev2 = before.space.catalogRevision + 2
+        let secondMove = try sign(m1, id: "op-m1-mv2", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 2, worldOrigin: .init(x: 90, y: 95)))
+        let conflictOp = try sign(m2, id: "op-m2-cf", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 1, worldOrigin: .init(x: 1, y: 1)))
+        _ = try applyZone(m1, op: validMove)
+        check(try applyZone(m1, op: validMove) == .duplicate(revision: before.space.catalogRevision + 1), "duplicate returns revision")
+        _ = try applyZone(m1, op: secondMove)
+        check(try applyZone(m2, op: conflictOp) == .conflict(revision: rev2), "conflict returns revision")
+        #endif
+
+        // 100 cards moved in one command.
+        var bigDoc = try store.loadSpaceDocument(spaceId: sid)!
+        for i in 0..<100 {
+            bigDoc.items.append(SpaceItem(
+                itemId: "big-\(i)", spaceId: sid, kind: .note, authorDeviceId: owner.deviceId,
+                title: "Card \(i)", boardPosition: .grid(at: i), zoneId: "org-zone",
+                revision: 1, createdAtMs: baseNow, updatedAtMs: baseNow, deleted: false))
+        }
+        try store.saveSpaceDocument(bigDoc)
+        let opLogBefore = bigDoc.opLog.count
+        let move100 = try sign(m2, id: "op-move-100", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 3, worldOrigin: .init(x: -40.5, y: 88.25)))
+        check(try applyZone(m2, op: move100) == .applied(revision: rev2 + 1), "100-card zone move applied")
+        let moved100 = try store.loadSpaceDocument(spaceId: sid)!
+        check(moved100.opLog.count == opLogBefore + 1
+              && moved100.canvasZone("org-zone")?.revision == 4
+              && moved100.items.first(where: { $0.itemId == "big-0" })?.revision == 1,
+              "100-card move writes 1 opLog entry and keeps child revisions untouched")
+
+        // Pause, revoke, expired, closed -> throw.
+        _ = try access.setPaused(true, spaceId: sid, actorDeviceId: owner.deviceId, nowMs: baseNow + 20)
+        check((try? applyZone(m2, op: conflictOp, now: baseNow + 21)) == nil, "paused throws")
+        _ = try access.setPaused(false, spaceId: sid, actorDeviceId: owner.deviceId, nowMs: baseNow + 22)
+        try access.denyOrRevokeMember(spaceId: sid, actorDeviceId: owner.deviceId, targetDeviceId: m2.deviceId, nowMs: baseNow + 23)
+        check((try? applyZone(m2, op: conflictOp, now: baseNow + 24)) == nil, "revoked throws")
+    }
+
+    private final class MockNotifyCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+        func increment() { lock.lock(); value += 1; lock.unlock() }
     }
 }
