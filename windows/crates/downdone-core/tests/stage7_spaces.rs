@@ -272,6 +272,7 @@ fn store_persists_isolates_bindings_recovers_tmp_and_checks_schema() {
         }],
         canvas: None,
         compacted_through_sequence: None,
+        remote_registration: None,
     };
 
     store.save_space_document(&doc).expect("save doc");
@@ -1659,6 +1660,7 @@ fn role_matrix_save_space_leave_and_close_for_all_match_stage7_7() {
                 invites: Vec::new(),
                 canvas: None,
                 compacted_through_sequence: None,
+                remote_registration: None,
             })
             .expect("save matrix doc");
 
@@ -1771,6 +1773,7 @@ fn role_matrix_save_space_leave_and_close_for_all_match_stage7_7() {
             }],
             canvas: None,
             compacted_through_sequence: None,
+            remote_registration: None,
         })
         .expect("save board doc");
 
@@ -1872,6 +1875,7 @@ fn canvas_migration_preserves_closed_space_history_hierarchy_and_positions() {
         invites: vec![],
         compacted_through_sequence: Some(7),
         canvas: None,
+        remote_registration: None,
     };
     legacy.space.state = SpaceState::Closed;
     legacy.items[1].board_position = None;

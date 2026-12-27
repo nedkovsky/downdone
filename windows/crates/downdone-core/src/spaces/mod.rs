@@ -29,4 +29,5 @@ pub use models::{
 };
 pub use store::{
     SharedSpaceDocument, SharedSpaceStore, SharedSpaceStoreError, SharedSpaceStoreMeta,
+    SpaceRemoteRegistration, SpaceRemoteRegistrationState,
 };

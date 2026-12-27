@@ -10,6 +10,7 @@ export type SpaceHostErrorCode =
   | 'OWNER_MISMATCH'
   | 'ORIGIN_MISMATCH'
   | 'HOST_CREDENTIAL_MISSING'
+  | 'REGISTRATION_UNCERTAIN'
   | 'INVALID_CREDENTIAL'
   | 'SECRET_STORE_UNAVAILABLE'
   | 'REDIRECT_BLOCKED'
@@ -634,6 +635,7 @@ export type SpaceLifecycleErrorCode =
   | 'OWNER_MISMATCH'
   | 'ORIGIN_MISMATCH'
   | 'HOST_CREDENTIAL_MISSING'
+  | 'REGISTRATION_UNCERTAIN'
   | 'INVALID_CREDENTIAL'
   | 'SECRET_STORE_UNAVAILABLE'
   | 'ROOM_NOT_FOUND'
@@ -673,6 +675,7 @@ export function sanitizeLifecycleError(error: unknown): SpaceLifecycleErrorCode 
     case 'OWNER_MISMATCH':
     case 'ORIGIN_MISMATCH':
     case 'HOST_CREDENTIAL_MISSING':
+    case 'REGISTRATION_UNCERTAIN':
     case 'INVALID_CREDENTIAL':
     case 'SECRET_STORE_UNAVAILABLE':
     case 'ROOM_NOT_FOUND':
@@ -690,6 +693,7 @@ export function sanitizeLifecycleError(error: unknown): SpaceLifecycleErrorCode 
   if (message.includes('LOCAL_PERSIST_FAILED')) return 'LOCAL_PERSIST_FAILED';
   if (message.includes('SECRET_STORE_UNAVAILABLE')) return 'SECRET_STORE_UNAVAILABLE';
   if (message.includes('HOST_CREDENTIAL_MISSING')) return 'HOST_CREDENTIAL_MISSING';
+  if (message.includes('REGISTRATION_UNCERTAIN')) return 'REGISTRATION_UNCERTAIN';
   if (message.includes('ROOM_NOT_FOUND')) return 'ROOM_NOT_FOUND';
   if (message.includes('OWNER_MISMATCH')) return 'OWNER_MISMATCH';
   if (message.includes('ORIGIN_MISMATCH')) return 'ORIGIN_MISMATCH';

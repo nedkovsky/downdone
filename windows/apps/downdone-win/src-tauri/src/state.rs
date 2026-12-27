@@ -807,8 +807,6 @@ pub struct AppState {
     #[cfg(debug_assertions)]
     pub shared_spaces_active_invites: Mutex<HashMap<String, SharedSpaceInviteLink>>,
     #[cfg(debug_assertions)]
-    pub shared_spaces_unmanaged_remote: Mutex<std::collections::HashSet<String>>,
-    #[cfg(debug_assertions)]
     pub shared_spaces_transitions: Mutex<std::collections::HashSet<String>>,
     pub open_targets: Arc<OpenTargetInbox>,
     pub system_remotes: Arc<RwLock<Vec<RemoteConnection>>>,
@@ -1132,8 +1130,6 @@ impl AppState {
             shared_spaces_identity,
             #[cfg(debug_assertions)]
             shared_spaces_active_invites: Mutex::new(HashMap::new()),
-            #[cfg(debug_assertions)]
-            shared_spaces_unmanaged_remote: Mutex::new(std::collections::HashSet::new()),
             #[cfg(debug_assertions)]
             shared_spaces_transitions: Mutex::new(std::collections::HashSet::new()),
             open_targets: Arc::new(OpenTargetInbox::default()),

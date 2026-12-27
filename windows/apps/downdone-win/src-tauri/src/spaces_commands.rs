@@ -151,23 +151,17 @@ fn host_control_status_str(
     doc: &SharedSpaceDocument,
     identity: &SpaceDeviceIdentity,
     key_store: &dyn SpaceKeyStore,
-    unmanaged_remote: &HashSet<String>,
     allowed_origin: &str,
 ) -> String {
-    let status = host::inspect_host_credential(
+    host::inspect_host_credential(
         store,
         identity,
         key_store,
         &doc.space.space_id,
         allowed_origin,
-    );
-    if status == host::HostCredentialStatus::Missing
-        && unmanaged_remote.contains(&doc.space.space_id)
-    {
-        "unmanaged_remote".into()
-    } else {
-        status.as_str().into()
-    }
+    )
+    .as_str()
+    .into()
 }
 
 fn build_summary(
@@ -207,17 +201,12 @@ fn build_summary_for_state(
     active_invites: &HashMap<String, SharedSpaceInviteLink>,
 ) -> SharedSpaceSummaryDto {
     let key_store = SecretStoreSpaceKeyStore::new(state.secrets.clone());
-    let unmanaged = state
-        .shared_spaces_unmanaged_remote
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let is_org = host::is_local_organizer(doc, &state.shared_spaces_identity);
     let control_status = host_control_status_str(
         &state.shared_spaces_store,
         doc,
         &state.shared_spaces_identity,
         &key_store,
-        &unmanaged,
         DEFAULT_ORIGIN_URL,
     );
     build_summary(doc, active_invites, is_org, control_status)
@@ -1255,7 +1244,6 @@ async fn lifecycle_action_inner(
     identity: &SpaceDeviceIdentity,
     key_store: &dyn SpaceKeyStore,
     active_invites: &std::sync::Mutex<HashMap<String, SharedSpaceInviteLink>>,
-    unmanaged_remote: &std::sync::Mutex<HashSet<String>>,
     transitions: &std::sync::Mutex<HashSet<String>>,
     space_id: &str,
     allowed_origin: &str,
@@ -1267,10 +1255,6 @@ async fn lifecycle_action_inner(
 ) -> Result<host::LifecycleExecutionResult, CommandError> {
     let _transition = TransitionGuard::acquire(transitions, space_id)?;
     let before_revision = current_catalog_revision(store, space_id);
-    let is_unmanaged = unmanaged_remote
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(space_id);
 
     let result = host::execute_lifecycle_action(
         client,
@@ -1282,7 +1266,6 @@ async fn lifecycle_action_inner(
         action,
         keep_device_ids,
         reason,
-        is_unmanaged,
         now_ms,
     )
     .await
@@ -1311,12 +1294,6 @@ async fn lifecycle_action_inner(
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(space_id.to_string(), link);
                 }
-                if result.scope == host::LifecycleExecutionScope::Remote {
-                    unmanaged_remote
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(space_id);
-                }
             }
         }
         host::SpaceControlAction::Save => {
@@ -1334,10 +1311,6 @@ async fn lifecycle_action_inner(
         }
         host::SpaceControlAction::Delete => {
             active_invites
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(space_id);
-            unmanaged_remote
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(space_id);
@@ -1361,7 +1334,6 @@ pub async fn spaces_pause_space(
         &state.shared_spaces_identity,
         &key_store,
         &state.shared_spaces_active_invites,
-        &state.shared_spaces_unmanaged_remote,
         &state.shared_spaces_transitions,
         &space_id,
         DEFAULT_ORIGIN_URL,
@@ -1394,7 +1366,6 @@ pub async fn spaces_reopen_space(
         &state.shared_spaces_identity,
         &key_store,
         &state.shared_spaces_active_invites,
-        &state.shared_spaces_unmanaged_remote,
         &state.shared_spaces_transitions,
         &space_id,
         DEFAULT_ORIGIN_URL,
@@ -1449,7 +1420,6 @@ pub async fn spaces_save_space(
         &state.shared_spaces_identity,
         &key_store,
         &state.shared_spaces_active_invites,
-        &state.shared_spaces_unmanaged_remote,
         &state.shared_spaces_transitions,
         &space_id,
         DEFAULT_ORIGIN_URL,
@@ -1482,7 +1452,6 @@ pub async fn spaces_close_space(
         &state.shared_spaces_identity,
         &key_store,
         &state.shared_spaces_active_invites,
-        &state.shared_spaces_unmanaged_remote,
         &state.shared_spaces_transitions,
         &space_id,
         DEFAULT_ORIGIN_URL,
@@ -1540,35 +1509,24 @@ async fn host_register_inner(
     key_store: &dyn SpaceKeyStore,
     link: &SharedSpaceInviteLink,
     allowed_origin: &str,
-    unmanaged_remote: &std::sync::Mutex<HashSet<String>>,
     now_ms: i64,
 ) -> Result<HostRegistrationDto, CommandError> {
     let outcome = host::register_space(client, store, identity, key_store, link, allowed_origin, now_ms)
         .await
         .map_err(host_control_err)?;
-    let mut unmanaged = unmanaged_remote.lock().unwrap_or_else(|e| e.into_inner());
     match outcome {
-        host::HostRegistrationOutcome::Created => {
-            unmanaged.remove(&link.space_id);
-            Ok(HostRegistrationDto {
-                outcome: "created".into(),
-                credential_state: "available".into(),
-            })
-        }
-        host::HostRegistrationOutcome::ExistingWithCredential => {
-            unmanaged.remove(&link.space_id);
-            Ok(HostRegistrationDto {
-                outcome: "existing".into(),
-                credential_state: "available".into(),
-            })
-        }
-        host::HostRegistrationOutcome::ExistingWithoutCredential => {
-            unmanaged.insert(link.space_id.clone());
-            Ok(HostRegistrationDto {
-                outcome: "existing".into(),
-                credential_state: "missing".into(),
-            })
-        }
+        host::HostRegistrationOutcome::Created => Ok(HostRegistrationDto {
+            outcome: "created".into(),
+            credential_state: "available".into(),
+        }),
+        host::HostRegistrationOutcome::ExistingWithCredential => Ok(HostRegistrationDto {
+            outcome: "existing".into(),
+            credential_state: "available".into(),
+        }),
+        host::HostRegistrationOutcome::ExistingWithoutCredential => Ok(HostRegistrationDto {
+            outcome: "existing".into(),
+            credential_state: "missing".into(),
+        }),
     }
 }
 
@@ -1587,7 +1545,6 @@ pub async fn spaces_host_register(
         &key_store,
         &link,
         DEFAULT_ORIGIN_URL,
-        &state.shared_spaces_unmanaged_remote,
         Utc::now().timestamp_millis(),
     )
     .await
@@ -2289,10 +2246,9 @@ mod tests {
 
     #[tokio::test]
     async fn lifecycle_command_inner_manages_invites_unmanaged_and_concurrency_guard() {
-        let (_dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let (dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
         let key_store = downdone_core::spaces::InMemorySpaceKeyStore::new(None);
         let active_invites = Mutex::new(HashMap::from([(space_id.clone(), invite.clone())]));
-        let unmanaged_remote = Mutex::new(HashSet::new());
         let transitions = Mutex::new(HashSet::from([space_id.clone()]));
         let client = host::host_http_client().unwrap();
         let mut revisions = Vec::new();
@@ -2304,7 +2260,6 @@ mod tests {
             &organizer,
             &key_store,
             &active_invites,
-            &unmanaged_remote,
             &transitions,
             &space_id,
             DEFAULT_ORIGIN_URL,
@@ -2326,7 +2281,6 @@ mod tests {
             &organizer,
             &key_store,
             &active_invites,
-            &unmanaged_remote,
             &transitions,
             &space_id,
             DEFAULT_ORIGIN_URL,
@@ -2349,7 +2303,6 @@ mod tests {
             &organizer,
             &key_store,
             &active_invites,
-            &unmanaged_remote,
             &transitions,
             &space_id,
             DEFAULT_ORIGIN_URL,
@@ -2365,26 +2318,77 @@ mod tests {
         let new_invite = active_invites.lock().unwrap().get(&space_id).cloned().unwrap();
         assert_ne!(new_invite.invite_id, invite.invite_id);
 
-        // Unmanaged remote marker changes host_control_status to "unmanaged_remote" and blocks delete.
-        unmanaged_remote.lock().unwrap().insert(space_id.clone());
-        let doc = store.load_space_document(&space_id).unwrap().unwrap();
-        let status = host_control_status_str(
-            &store,
-            &doc,
-            &organizer,
-            &key_store,
-            &unmanaged_remote.lock().unwrap(),
-            DEFAULT_ORIGIN_URL,
+        // Persisted PendingOrUncertain survives store reopen and blocks Delete.
+        store
+            .set_remote_registration(
+                &space_id,
+                downdone_core::spaces::SpaceRemoteRegistration {
+                    origin: DEFAULT_ORIGIN_URL.into(),
+                    organizer_device_id: organizer.device_id.clone(),
+                    state: downdone_core::spaces::SpaceRemoteRegistrationState::PendingOrUncertain,
+                },
+            )
+            .unwrap();
+        let reopened_uncertain = SharedSpaceStore::open(dir.path()).unwrap();
+        let doc_uncertain = reopened_uncertain.load_space_document(&space_id).unwrap().unwrap();
+        assert_eq!(
+            host_control_status_str(
+                &reopened_uncertain,
+                &doc_uncertain,
+                &organizer,
+                &key_store,
+                DEFAULT_ORIGIN_URL,
+            ),
+            "registration_uncertain"
         );
-        assert_eq!(status, "unmanaged_remote");
-
-        let blocked_del = lifecycle_action_inner(
+        let blocked_uncertain = lifecycle_action_inner(
             &client,
-            &store,
+            &reopened_uncertain,
             &organizer,
             &key_store,
             &active_invites,
-            &unmanaged_remote,
+            &transitions,
+            &space_id,
+            DEFAULT_ORIGIN_URL,
+            host::SpaceControlAction::Delete,
+            &[],
+            None,
+            2_250,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked_uncertain.code, "REGISTRATION_UNCERTAIN");
+
+        // Persisted Registered without key survives store reopen as "unmanaged_remote" and blocks delete.
+        reopened_uncertain
+            .set_remote_registration(
+                &space_id,
+                downdone_core::spaces::SpaceRemoteRegistration {
+                    origin: DEFAULT_ORIGIN_URL.into(),
+                    organizer_device_id: organizer.device_id.clone(),
+                    state: downdone_core::spaces::SpaceRemoteRegistrationState::Registered,
+                },
+            )
+            .unwrap();
+        let reopened_unmanaged = SharedSpaceStore::open(dir.path()).unwrap();
+        let doc = reopened_unmanaged.load_space_document(&space_id).unwrap().unwrap();
+        assert_eq!(
+            host_control_status_str(
+                &reopened_unmanaged,
+                &doc,
+                &organizer,
+                &key_store,
+                DEFAULT_ORIGIN_URL,
+            ),
+            "unmanaged_remote"
+        );
+        let blocked_del = lifecycle_action_inner(
+            &client,
+            &reopened_unmanaged,
+            &organizer,
+            &key_store,
+            &active_invites,
             &transitions,
             &space_id,
             DEFAULT_ORIGIN_URL,
@@ -2397,6 +2401,6 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(blocked_del.code, "HOST_CREDENTIAL_MISSING");
-        assert!(store.load_space_document(&space_id).unwrap().is_some());
+        assert!(reopened_unmanaged.load_space_document(&space_id).unwrap().is_some());
     }
 }

@@ -145,6 +145,8 @@ function lifecycleErrorMessage(code: SpaceLifecycleErrorCode | null): string {
       return 'Signaling origin verification failed for this space.';
     case 'HOST_CREDENTIAL_MISSING':
       return 'This server room has no stored organizer credential on this device. Local data was kept intact; remote lifecycle control is unavailable.';
+    case 'REGISTRATION_UNCERTAIN':
+      return 'Registration status for this space is uncertain after a previous error or interrupted response. Start Sharing to reconcile before pausing, saving, or deleting.';
     case 'INVALID_CREDENTIAL':
       return 'Stored host credential is invalid.';
     case 'SECRET_STORE_UNAVAILABLE':
@@ -693,15 +695,19 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
       {detail && (() => {
         const isOrganizer = detail.summary.isLocalOrganizer;
         const spaceState = detail.summary.state;
+        const controlStatus = detail.summary.hostControlStatus;
+        const lifecycleBlockedByCredential =
+          controlStatus !== 'available' && controlStatus !== 'missing';
         const canEditContent = isOrganizer && spaceState === 'active' && !isLifecycleBusy;
         const canSaveBoard =
           isOrganizer
           && detail.summary.mode === 'board'
-          && (spaceState === 'active' || spaceState === 'paused');
-        const canPause = isOrganizer && spaceState === 'active';
-        const canReopen = isOrganizer && spaceState === 'paused';
-        const canClosePermanently = isOrganizer && spaceState !== 'closed';
-        const controlStatus = detail.summary.hostControlStatus;
+          && (spaceState === 'active' || spaceState === 'paused')
+          && !lifecycleBlockedByCredential;
+        const canPause = isOrganizer && spaceState === 'active' && !lifecycleBlockedByCredential;
+        const canReopen = isOrganizer && spaceState === 'paused' && !lifecycleBlockedByCredential;
+        const canClosePermanently =
+          isOrganizer && spaceState !== 'closed' && !lifecycleBlockedByCredential;
         const activeLifecycleError =
           lifecycleState.spaceId === detail.summary.spaceId ? lifecycleState.errorCode : null;
 
@@ -870,6 +876,12 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
           {isOrganizer && controlStatus === 'unmanaged_remote' && (
             <small className="muted">
               This room already exists on the server, but its organizer credential is not stored on this device. Local data is kept intact, and remote pause/save/delete controls are unavailable.
+            </small>
+          )}
+
+          {isOrganizer && controlStatus === 'registration_uncertain' && (
+            <small className="error-text" role="alert">
+              Remote registration status for this space is uncertain (a prior request was interrupted or the credential could not be saved). Local pause, save, and delete are blocked until you reconcile with the server via Start Sharing.
             </small>
           )}
 

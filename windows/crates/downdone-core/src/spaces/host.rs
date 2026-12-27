@@ -321,7 +321,7 @@ use super::crypto::{
     SpaceKeyStore,
 };
 use super::models::SpaceState;
-use super::store::SharedSpaceDocument;
+use super::store::{SharedSpaceDocument, SpaceRemoteRegistration, SpaceRemoteRegistrationState};
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use std::time::Duration;
@@ -353,6 +353,8 @@ impl SpaceControlAction {
 pub enum HostCredentialStatus {
     Available,
     Missing,
+    UnmanagedRemote,
+    RegistrationUncertain,
     StoreUnavailable,
     OwnerMismatch,
     OriginMismatch,
@@ -364,6 +366,8 @@ impl HostCredentialStatus {
         match self {
             Self::Available => "available",
             Self::Missing => "missing",
+            Self::UnmanagedRemote => "unmanaged_remote",
+            Self::RegistrationUncertain => "registration_uncertain",
             Self::StoreUnavailable => "store_unavailable",
             Self::OwnerMismatch => "owner_mismatch",
             Self::OriginMismatch => "origin_mismatch",
@@ -395,6 +399,8 @@ pub enum HostControlError {
     OriginMismatch,
     #[error("host credential missing")]
     CredentialMissing,
+    #[error("remote registration state is uncertain; reconcile before managing")]
+    RegistrationUncertain,
     #[error("invalid host credential")]
     InvalidCredential,
     #[error("secret store unavailable")]
@@ -440,6 +446,7 @@ impl HostControlError {
             Self::OwnerMismatch => "OWNER_MISMATCH",
             Self::OriginMismatch => "ORIGIN_MISMATCH",
             Self::CredentialMissing => "HOST_CREDENTIAL_MISSING",
+            Self::RegistrationUncertain => "REGISTRATION_UNCERTAIN",
             Self::InvalidCredential => "INVALID_CREDENTIAL",
             Self::SecretStoreUnavailable => "SECRET_STORE_UNAVAILABLE",
             Self::InvalidChallenge => "INVALID_CHALLENGE",
@@ -569,6 +576,18 @@ fn verify_organizer_document_for_delete(
     Ok(doc)
 }
 
+fn check_registration_binding(
+    reg: &SpaceRemoteRegistration,
+    expected_origin: &str,
+    expected_organizer_device_id: &str,
+) -> Result<(), HostControlError> {
+    if reg.organizer_device_id != expected_organizer_device_id {
+        return Err(HostControlError::OwnerMismatch);
+    }
+    normalize_verified_origin(&reg.origin, expected_origin).map_err(map_crypto_error)?;
+    Ok(())
+}
+
 pub fn inspect_host_credential(
     store: &SharedSpaceStore,
     identity: &SpaceDeviceIdentity,
@@ -585,6 +604,14 @@ pub fn inspect_host_credential(
     if !is_local_organizer(&doc, identity) {
         return HostCredentialStatus::OwnerMismatch;
     }
+    if let Some(reg) = doc.remote_registration.as_ref() {
+        match check_registration_binding(reg, allowed_origin, &identity.device_id) {
+            Ok(()) => {}
+            Err(HostControlError::OwnerMismatch) => return HostCredentialStatus::OwnerMismatch,
+            Err(HostControlError::OriginMismatch) => return HostCredentialStatus::OriginMismatch,
+            Err(_) => return HostCredentialStatus::Invalid,
+        }
+    }
     match key_store.load_host_credential(space_id) {
         Ok(Some(cred)) => match cred.validate(allowed_origin, space_id, &identity.device_id) {
             Ok(()) => HostCredentialStatus::Available,
@@ -592,7 +619,13 @@ pub fn inspect_host_credential(
             Err(SpaceCryptoError::WrongOrigin) => HostCredentialStatus::OriginMismatch,
             Err(_) => HostCredentialStatus::Invalid,
         },
-        Ok(None) => HostCredentialStatus::Missing,
+        Ok(None) => match doc.remote_registration.as_ref().map(|r| r.state) {
+            None => HostCredentialStatus::Missing,
+            Some(SpaceRemoteRegistrationState::Registered) => HostCredentialStatus::UnmanagedRemote,
+            Some(SpaceRemoteRegistrationState::PendingOrUncertain) => {
+                HostCredentialStatus::RegistrationUncertain
+            }
+        },
         Err(SpaceCryptoError::InvalidHostCredential) => HostCredentialStatus::Invalid,
         Err(_) => HostCredentialStatus::StoreUnavailable,
     }
@@ -635,6 +668,7 @@ async fn read_bounded_json(response: reqwest::Response) -> Result<serde_json::Va
 
 pub(crate) async fn register_space_document(
     client: &reqwest::Client,
+    store: &SharedSpaceStore,
     doc: &SharedSpaceDocument,
     identity: &SpaceDeviceIdentity,
     key_store: &dyn SpaceKeyStore,
@@ -647,6 +681,30 @@ pub(crate) async fn register_space_document(
     validate_space_id_format(space_id)?;
     let origin =
         normalize_verified_origin(allowed_origin, allowed_origin).map_err(map_crypto_error)?;
+
+    // Reject conflicting existing registration binding before sending anything.
+    let registered_record = SpaceRemoteRegistration {
+        origin: origin.clone(),
+        organizer_device_id: identity.device_id.clone(),
+        state: SpaceRemoteRegistrationState::Registered,
+    };
+    let already_registered = doc.remote_registration.as_ref() == Some(&registered_record);
+    if let Some(existing) = doc.remote_registration.as_ref() {
+        check_registration_binding(existing, &origin, &identity.device_id)?;
+    }
+    if !already_registered {
+        // Persist non-secret uncertain marker BEFORE the HTTP request so a crash,
+        // lost response, or SecretStore failure can never revert to "purely local".
+        let pending_record = SpaceRemoteRegistration {
+            origin: origin.clone(),
+            organizer_device_id: identity.device_id.clone(),
+            state: SpaceRemoteRegistrationState::PendingOrUncertain,
+        };
+        store
+            .set_remote_registration(space_id, pending_record)
+            .map_err(|_| HostControlError::StoreError)?;
+    }
+
     let url = format!("{origin}/api/v1/spaces");
     let payload = serde_json::json!({
         "spaceId": space_id,
@@ -689,26 +747,37 @@ pub(crate) async fn register_space_document(
             organizer_device_id: identity.device_id.clone(),
             token: token.to_string(),
         };
+        // Persist token in secure store first; if unavailable, PendingOrUncertain stays on disk.
         key_store
             .save_host_credential(&credential)
             .map_err(map_crypto_error)?;
+        store
+            .set_remote_registration(space_id, registered_record)
+            .map_err(|_| HostControlError::LocalPersistFailed)?;
         return Ok(HostRegistrationOutcome::Created);
     }
 
     if status == reqwest::StatusCode::CONFLICT {
         return match body.get("error").and_then(|v| v.as_str()) {
             Some("SPACE_CLOSED") => Err(HostControlError::SpaceClosed),
-            Some("SPACE_EXISTS") => match key_store
-                .load_host_credential(space_id)
-                .map_err(map_crypto_error)?
-            {
-                None => Ok(HostRegistrationOutcome::ExistingWithoutCredential),
-                Some(cred) => {
-                    cred.validate(&origin, space_id, &identity.device_id)
-                        .map_err(map_crypto_error)?;
-                    Ok(HostRegistrationOutcome::ExistingWithCredential)
+            Some("SPACE_EXISTS") => {
+                if !already_registered {
+                    store
+                        .set_remote_registration(space_id, registered_record)
+                        .map_err(|_| HostControlError::LocalPersistFailed)?;
                 }
-            },
+                match key_store
+                    .load_host_credential(space_id)
+                    .map_err(map_crypto_error)?
+                {
+                    None => Ok(HostRegistrationOutcome::ExistingWithoutCredential),
+                    Some(cred) => {
+                        cred.validate(&origin, space_id, &identity.device_id)
+                            .map_err(map_crypto_error)?;
+                        Ok(HostRegistrationOutcome::ExistingWithCredential)
+                    }
+                }
+            }
             _ => Err(HostControlError::RegistrationFailed),
         };
     }
@@ -730,7 +799,7 @@ pub async fn register_space(
     let origin = normalize_verified_origin(link.origin_url.as_str(), allowed_origin)
         .map_err(map_crypto_error)?;
     let doc = verify_organizer_document(store, identity, &link.space_id)?;
-    register_space_document(client, &doc, identity, key_store, &origin).await
+    register_space_document(client, store, &doc, identity, key_store, &origin).await
 }
 
 pub async fn control_space_remote(
@@ -887,7 +956,6 @@ pub async fn execute_lifecycle_action(
     action: SpaceControlAction,
     keep_device_ids: &[String],
     reason: Option<String>,
-    is_unmanaged_remote: bool,
     now_ms: i64,
 ) -> Result<LifecycleExecutionResult, HostControlError> {
     let doc = if action == SpaceControlAction::Delete {
@@ -907,14 +975,9 @@ pub async fn execute_lifecycle_action(
             return Err(HostControlError::SpaceExpired);
         }
     }
-    if action == SpaceControlAction::Save && doc.space.mode == super::models::SpaceMode::Folder {
-        return Ok(LifecycleExecutionResult {
-            scope: LifecycleExecutionScope::Local,
-            server_confirmed: false,
-            state: doc.space.state,
-            catalog_revision: Some(doc.space.catalog_revision),
-            converted_from_board: false,
-        });
+
+    if let Some(reg) = doc.remote_registration.as_ref() {
+        check_registration_binding(reg, allowed_origin, &identity.device_id)?;
     }
 
     let credential = match key_store.load_host_credential(space_id) {
@@ -928,10 +991,35 @@ pub async fn execute_lifecycle_action(
         }
     };
 
+    if action == SpaceControlAction::Save && doc.space.mode == super::models::SpaceMode::Folder {
+        if credential.is_none() {
+            if let Some(reg) = doc.remote_registration.as_ref() {
+                return Err(match reg.state {
+                    SpaceRemoteRegistrationState::PendingOrUncertain => {
+                        HostControlError::RegistrationUncertain
+                    }
+                    SpaceRemoteRegistrationState::Registered => HostControlError::CredentialMissing,
+                });
+            }
+        }
+        return Ok(LifecycleExecutionResult {
+            scope: LifecycleExecutionScope::Local,
+            server_confirmed: false,
+            state: doc.space.state,
+            catalog_revision: Some(doc.space.catalog_revision),
+            converted_from_board: false,
+        });
+    }
+
     let (scope, server_confirmed, confirmed_state) = match credential {
         None => {
-            if is_unmanaged_remote {
-                return Err(HostControlError::CredentialMissing);
+            if let Some(reg) = doc.remote_registration.as_ref() {
+                return Err(match reg.state {
+                    SpaceRemoteRegistrationState::PendingOrUncertain => {
+                        HostControlError::RegistrationUncertain
+                    }
+                    SpaceRemoteRegistrationState::Registered => HostControlError::CredentialMissing,
+                });
             }
             (LifecycleExecutionScope::Local, false, doc.space.state)
         }
@@ -954,7 +1042,7 @@ pub async fn execute_lifecycle_action(
                     }
                     let origin = normalize_verified_origin(&cred.origin, allowed_origin)
                         .map_err(map_crypto_error)?;
-                    register_space_document(client, &doc, identity, key_store, &origin).await?;
+                    register_space_document(client, store, &doc, identity, key_store, &origin).await?;
                     ServerSpaceState {
                         state: SpaceState::Active,
                         expires_at_ms: doc.space.expires_at_ms,

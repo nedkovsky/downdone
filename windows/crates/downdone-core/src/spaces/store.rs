@@ -17,6 +17,20 @@ pub struct SharedSpaceStoreMeta {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceRemoteRegistrationState {
+    PendingOrUncertain,
+    Registered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceRemoteRegistration {
+    pub origin: String,
+    pub organizer_device_id: String,
+    pub state: SpaceRemoteRegistrationState,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SharedSpaceDocument {
     pub space: SharedSpace,
@@ -28,6 +42,8 @@ pub struct SharedSpaceDocument {
     pub invites: Vec<SpaceInviteRecord>,
     #[serde(default)]
     pub compacted_through_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_registration: Option<SpaceRemoteRegistration>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -133,6 +149,28 @@ impl SharedSpaceStore {
         let path = self.space_file_path(&document.space.space_id)?;
         document.validate_canvas()?;
         save_json(&path, document)?;
+        Ok(())
+    }
+
+    pub fn set_remote_registration(
+        &self,
+        space_id: &str,
+        registration: SpaceRemoteRegistration,
+    ) -> Result<(), SharedSpaceStoreError> {
+        let _catalog_guard = self.catalog_lock.lock().expect("access controller lock");
+        let _guard = self.lock.lock().expect("store lock");
+        let path = self.space_file_path(space_id)?;
+        if !path.exists() {
+            return Err(SharedSpaceStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "space document not found",
+            )));
+        }
+        let bytes = fs::read(&path)?;
+        let mut doc: SharedSpaceDocument = serde_json::from_slice(&bytes)?;
+        doc.validate_canvas()?;
+        doc.remote_registration = Some(registration);
+        save_json(&path, &doc)?;
         Ok(())
     }
 

@@ -839,6 +839,7 @@ export type HostControlStatus =
   | 'available'
   | 'missing'
   | 'unmanaged_remote'
+  | 'registration_uncertain'
   | 'store_unavailable'
   | 'owner_mismatch'
   | 'origin_mismatch'

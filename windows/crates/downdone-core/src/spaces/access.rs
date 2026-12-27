@@ -175,6 +175,7 @@ impl<'a> SharedSpaceAccessController<'a> {
             invites: vec![invite_record],
             canvas: None,
             compacted_through_sequence: None,
+            remote_registration: None,
         };
 
         self.store.save_space_document(&doc)?;
