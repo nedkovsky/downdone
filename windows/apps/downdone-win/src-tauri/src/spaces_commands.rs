@@ -1,7 +1,7 @@
 use crate::dto::{
     CommandError, HostRegistrationDto, SharedSpaceDetailDto, SharedSpaceInviteParsedDto,
     SharedSpaceItemDto, SharedSpaceMemberDto, SharedSpaceRelinkDto, SharedSpaceSummaryDto,
-    SharedSpaceThumbnailDto,
+    SharedSpaceThumbnailDto, SpaceLifecycleResultDto,
 };
 use crate::state::AppState;
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
@@ -1220,6 +1220,200 @@ pub fn spaces_change_member_role(
     spaces_get_detail(state, space_id, None, None, None, None)
 }
 
+struct TransitionGuard<'a> {
+    set: &'a std::sync::Mutex<HashSet<String>>,
+    space_id: String,
+}
+
+impl<'a> TransitionGuard<'a> {
+    fn acquire(
+        set: &'a std::sync::Mutex<HashSet<String>>,
+        space_id: &str,
+    ) -> Result<Self, CommandError> {
+        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(space_id.to_string()) {
+            return Err(host_control_err(host::HostControlError::TransitionInProgress));
+        }
+        Ok(Self {
+            set,
+            space_id: space_id.to_string(),
+        })
+    }
+}
+
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.space_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn lifecycle_action_inner(
+    client: &reqwest::Client,
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    active_invites: &std::sync::Mutex<HashMap<String, SharedSpaceInviteLink>>,
+    unmanaged_remote: &std::sync::Mutex<HashSet<String>>,
+    transitions: &std::sync::Mutex<HashSet<String>>,
+    space_id: &str,
+    allowed_origin: &str,
+    action: host::SpaceControlAction,
+    keep_device_ids: &[String],
+    reason: Option<String>,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<host::LifecycleExecutionResult, CommandError> {
+    let _transition = TransitionGuard::acquire(transitions, space_id)?;
+    let before_revision = current_catalog_revision(store, space_id);
+    let is_unmanaged = unmanaged_remote
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(space_id);
+
+    let result = host::execute_lifecycle_action(
+        client,
+        store,
+        identity,
+        key_store,
+        space_id,
+        allowed_origin,
+        action,
+        keep_device_ids,
+        reason,
+        is_unmanaged,
+        now_ms,
+    )
+    .await
+    .map_err(host_control_err)?;
+
+    match action {
+        host::SpaceControlAction::Pause => {
+            active_invites
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(space_id);
+            if let (Some(before), Some(after)) = (before_revision, result.catalog_revision) {
+                if after > before {
+                    on_changed(space_id, after);
+                }
+            }
+        }
+        host::SpaceControlAction::Reopen => {
+            if result.state == SpaceState::Active {
+                let access = SharedSpaceAccessController::new(store);
+                let origin_opt = (allowed_origin != DEFAULT_ORIGIN_URL).then_some(allowed_origin);
+                if let Ok(link) = access.rotate_invite(space_id, &identity.device_id, origin_opt, now_ms)
+                {
+                    active_invites
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(space_id.to_string(), link);
+                }
+                if result.scope == host::LifecycleExecutionScope::Remote {
+                    unmanaged_remote
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(space_id);
+                }
+            }
+        }
+        host::SpaceControlAction::Save => {
+            if result.converted_from_board {
+                active_invites
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(space_id);
+            }
+            if let (Some(before), Some(after)) = (before_revision, result.catalog_revision) {
+                if after > before {
+                    on_changed(space_id, after);
+                }
+            }
+        }
+        host::SpaceControlAction::Delete => {
+            active_invites
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(space_id);
+            unmanaged_remote
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(space_id);
+        }
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn spaces_pause_space(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+) -> Result<SpaceLifecycleResultDto, CommandError> {
+    let client = host::host_http_client().map_err(host_control_err)?;
+    let key_store = SecretStoreSpaceKeyStore::new(state.secrets.clone());
+    let result = lifecycle_action_inner(
+        &client,
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &key_store,
+        &state.shared_spaces_active_invites,
+        &state.shared_spaces_unmanaged_remote,
+        &state.shared_spaces_transitions,
+        &space_id,
+        DEFAULT_ORIGIN_URL,
+        host::SpaceControlAction::Pause,
+        &[],
+        None,
+        Utc::now().timestamp_millis(),
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )
+    .await?;
+    let detail = spaces_get_detail(state, space_id, None, None, None, None)?;
+    Ok(SpaceLifecycleResultDto {
+        scope: result.scope.as_str().into(),
+        server_confirmed: result.server_confirmed,
+        detail: Some(detail),
+    })
+}
+
+#[tauri::command]
+pub async fn spaces_reopen_space(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+) -> Result<SpaceLifecycleResultDto, CommandError> {
+    let client = host::host_http_client().map_err(host_control_err)?;
+    let key_store = SecretStoreSpaceKeyStore::new(state.secrets.clone());
+    let result = lifecycle_action_inner(
+        &client,
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &key_store,
+        &state.shared_spaces_active_invites,
+        &state.shared_spaces_unmanaged_remote,
+        &state.shared_spaces_transitions,
+        &space_id,
+        DEFAULT_ORIGIN_URL,
+        host::SpaceControlAction::Reopen,
+        &[],
+        None,
+        Utc::now().timestamp_millis(),
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )
+    .await?;
+    let detail = spaces_get_detail(state, space_id, None, None, None, None)?;
+    Ok(SpaceLifecycleResultDto {
+        scope: result.scope.as_str().into(),
+        server_confirmed: result.server_confirmed,
+        detail: Some(detail),
+    })
+}
+
+#[cfg(test)]
 fn save_space_inner(
     store: &SharedSpaceStore,
     identity: &SpaceDeviceIdentity,
@@ -1240,56 +1434,70 @@ fn save_space_inner(
 }
 
 #[tauri::command]
-pub fn spaces_save_space(
+pub async fn spaces_save_space(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
     keep_device_ids: Option<Vec<String>>,
-) -> Result<SharedSpaceDetailDto, CommandError> {
-    let now_ms = Utc::now().timestamp_millis();
+) -> Result<SpaceLifecycleResultDto, CommandError> {
+    let client = host::host_http_client().map_err(host_control_err)?;
+    let key_store = SecretStoreSpaceKeyStore::new(state.secrets.clone());
     let keep = keep_device_ids.unwrap_or_default();
-    save_space_inner(
+    let result = lifecycle_action_inner(
+        &client,
         &state.shared_spaces_store,
         &state.shared_spaces_identity,
+        &key_store,
+        &state.shared_spaces_active_invites,
+        &state.shared_spaces_unmanaged_remote,
+        &state.shared_spaces_transitions,
         &space_id,
+        DEFAULT_ORIGIN_URL,
+        host::SpaceControlAction::Save,
         &keep,
-        now_ms,
+        None,
+        Utc::now().timestamp_millis(),
         |id, rev| emit_catalog_changed(&app, id, rev),
-    )?;
-    {
-        let mut invites = state
-            .shared_spaces_active_invites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        invites.remove(&space_id);
-    }
-    spaces_get_detail(state, space_id, None, None, None, None)
+    )
+    .await?;
+    let detail = spaces_get_detail(state, space_id, None, None, None, None)?;
+    Ok(SpaceLifecycleResultDto {
+        scope: result.scope.as_str().into(),
+        server_confirmed: result.server_confirmed,
+        detail: Some(detail),
+    })
 }
 
 #[tauri::command]
-pub fn spaces_close_space(
+pub async fn spaces_close_space(
     state: State<'_, Arc<AppState>>,
     space_id: String,
     reason: Option<String>,
-) -> Result<(), CommandError> {
-    let now_ms = Utc::now().timestamp_millis();
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    access
-        .close_space_for_all(
-            &space_id,
-            &state.shared_spaces_identity.device_id,
-            reason,
-            now_ms,
-        )
-        .map_err(|e| err("spaces", e))?;
-    {
-        let mut invites = state
-            .shared_spaces_active_invites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        invites.remove(&space_id);
-    }
-    Ok(())
+) -> Result<SpaceLifecycleResultDto, CommandError> {
+    let client = host::host_http_client().map_err(host_control_err)?;
+    let key_store = SecretStoreSpaceKeyStore::new(state.secrets.clone());
+    let result = lifecycle_action_inner(
+        &client,
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &key_store,
+        &state.shared_spaces_active_invites,
+        &state.shared_spaces_unmanaged_remote,
+        &state.shared_spaces_transitions,
+        &space_id,
+        DEFAULT_ORIGIN_URL,
+        host::SpaceControlAction::Delete,
+        &[],
+        reason,
+        Utc::now().timestamp_millis(),
+        |_, _| {},
+    )
+    .await?;
+    Ok(SpaceLifecycleResultDto {
+        scope: result.scope.as_str().into(),
+        server_confirmed: result.server_confirmed,
+        detail: None,
+    })
 }
 
 #[tauri::command]
@@ -2077,5 +2285,118 @@ mod tests {
             doc_a_disabled.space.catalog_revision,
             doc_a_before.space.catalog_revision
         );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_command_inner_manages_invites_unmanaged_and_concurrency_guard() {
+        let (_dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let key_store = downdone_core::spaces::InMemorySpaceKeyStore::new(None);
+        let active_invites = Mutex::new(HashMap::from([(space_id.clone(), invite.clone())]));
+        let unmanaged_remote = Mutex::new(HashSet::new());
+        let transitions = Mutex::new(HashSet::from([space_id.clone()]));
+        let client = host::host_http_client().unwrap();
+        let mut revisions = Vec::new();
+
+        // Active transition lock blocks overlapping lifecycle action.
+        let busy = lifecycle_action_inner(
+            &client,
+            &store,
+            &organizer,
+            &key_store,
+            &active_invites,
+            &unmanaged_remote,
+            &transitions,
+            &space_id,
+            DEFAULT_ORIGIN_URL,
+            host::SpaceControlAction::Pause,
+            &[],
+            None,
+            2_000,
+            |_, rev| revisions.push(rev),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(busy.code, "TRANSITION_IN_PROGRESS");
+
+        // Release lock: local pause drops active invite and bumps revision.
+        transitions.lock().unwrap().clear();
+        let paused = lifecycle_action_inner(
+            &client,
+            &store,
+            &organizer,
+            &key_store,
+            &active_invites,
+            &unmanaged_remote,
+            &transitions,
+            &space_id,
+            DEFAULT_ORIGIN_URL,
+            host::SpaceControlAction::Pause,
+            &[],
+            None,
+            2_100,
+            |_, rev| revisions.push(rev),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused.state, SpaceState::Paused);
+        assert!(active_invites.lock().unwrap().get(&space_id).is_none());
+        assert_eq!(revisions.len(), 1);
+
+        // Local reopen generates a brand-new active invite.
+        let reopened = lifecycle_action_inner(
+            &client,
+            &store,
+            &organizer,
+            &key_store,
+            &active_invites,
+            &unmanaged_remote,
+            &transitions,
+            &space_id,
+            DEFAULT_ORIGIN_URL,
+            host::SpaceControlAction::Reopen,
+            &[],
+            None,
+            2_200,
+            |_, rev| revisions.push(rev),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.state, SpaceState::Active);
+        let new_invite = active_invites.lock().unwrap().get(&space_id).cloned().unwrap();
+        assert_ne!(new_invite.invite_id, invite.invite_id);
+
+        // Unmanaged remote marker changes host_control_status to "unmanaged_remote" and blocks delete.
+        unmanaged_remote.lock().unwrap().insert(space_id.clone());
+        let doc = store.load_space_document(&space_id).unwrap().unwrap();
+        let status = host_control_status_str(
+            &store,
+            &doc,
+            &organizer,
+            &key_store,
+            &unmanaged_remote.lock().unwrap(),
+            DEFAULT_ORIGIN_URL,
+        );
+        assert_eq!(status, "unmanaged_remote");
+
+        let blocked_del = lifecycle_action_inner(
+            &client,
+            &store,
+            &organizer,
+            &key_store,
+            &active_invites,
+            &unmanaged_remote,
+            &transitions,
+            &space_id,
+            DEFAULT_ORIGIN_URL,
+            host::SpaceControlAction::Delete,
+            &[],
+            None,
+            2_300,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked_del.code, "HOST_CREDENTIAL_MISSING");
+        assert!(store.load_space_document(&space_id).unwrap().is_some());
     }
 }

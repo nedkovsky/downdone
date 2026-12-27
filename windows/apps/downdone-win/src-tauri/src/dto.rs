@@ -567,6 +567,14 @@ pub struct HostRegistrationDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SpaceLifecycleResultDto {
+    pub scope: String,
+    pub server_confirmed: bool,
+    pub detail: Option<SharedSpaceDetailDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SharedSpaceMemberDto {
     pub device_id: String,
     pub display_name: String,

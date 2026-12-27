@@ -546,6 +546,29 @@ pub fn verify_organizer_document(
     Ok(doc)
 }
 
+fn verify_organizer_document_for_delete(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+) -> Result<SharedSpaceDocument, HostControlError> {
+    let doc = store
+        .load_space_document(space_id)
+        .map_err(|_| HostControlError::StoreError)?;
+    let Some(doc) = doc else {
+        if store
+            .is_closed_space(space_id)
+            .map_err(|_| HostControlError::StoreError)?
+        {
+            return Err(HostControlError::SpaceClosed);
+        }
+        return Err(HostControlError::SpaceNotFound);
+    };
+    if doc.space.space_id != space_id || !is_local_organizer(&doc, identity) {
+        return Err(HostControlError::Unauthorized);
+    }
+    Ok(doc)
+}
+
 pub fn inspect_host_credential(
     store: &SharedSpaceStore,
     identity: &SpaceDeviceIdentity,
@@ -820,4 +843,190 @@ pub async fn control_space_remote(
         }
         other => Err(HostControlError::ServerError(other.as_u16())),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleExecutionScope {
+    Remote,
+    Local,
+}
+
+impl LifecycleExecutionScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleExecutionResult {
+    pub scope: LifecycleExecutionScope,
+    pub server_confirmed: bool,
+    pub state: SpaceState,
+    pub catalog_revision: Option<u64>,
+    pub converted_from_board: bool,
+}
+
+fn map_local_persist_error(err: Error, is_remote: bool) -> HostControlError {
+    if is_remote {
+        return HostControlError::LocalPersistFailed;
+    }
+    map_access_error(err)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_lifecycle_action(
+    client: &reqwest::Client,
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    space_id: &str,
+    allowed_origin: &str,
+    action: SpaceControlAction,
+    keep_device_ids: &[String],
+    reason: Option<String>,
+    is_unmanaged_remote: bool,
+    now_ms: i64,
+) -> Result<LifecycleExecutionResult, HostControlError> {
+    let doc = if action == SpaceControlAction::Delete {
+        verify_organizer_document_for_delete(store, identity, space_id)?
+    } else {
+        verify_organizer_document(store, identity, space_id)?
+    };
+    let access = SharedSpaceAccessController::new(store);
+    if action != SpaceControlAction::Delete {
+        let local_state = access
+            .evaluate_expiration(space_id, now_ms)
+            .map_err(map_access_error)?;
+        if local_state == SpaceState::Closed {
+            return Err(HostControlError::SpaceClosed);
+        }
+        if local_state == SpaceState::Expired {
+            return Err(HostControlError::SpaceExpired);
+        }
+    }
+    if action == SpaceControlAction::Save && doc.space.mode == super::models::SpaceMode::Folder {
+        return Ok(LifecycleExecutionResult {
+            scope: LifecycleExecutionScope::Local,
+            server_confirmed: false,
+            state: doc.space.state,
+            catalog_revision: Some(doc.space.catalog_revision),
+            converted_from_board: false,
+        });
+    }
+
+    let credential = match key_store.load_host_credential(space_id) {
+        Ok(Some(cred)) => Some(cred),
+        Ok(None) => None,
+        Err(SpaceCryptoError::InvalidHostCredential) => {
+            return Err(HostControlError::InvalidCredential);
+        }
+        Err(_) => {
+            return Err(HostControlError::SecretStoreUnavailable);
+        }
+    };
+
+    let (scope, server_confirmed, confirmed_state) = match credential {
+        None => {
+            if is_unmanaged_remote {
+                return Err(HostControlError::CredentialMissing);
+            }
+            (LifecycleExecutionScope::Local, false, doc.space.state)
+        }
+        Some(cred) => {
+            cred.validate(allowed_origin, space_id, &identity.device_id)
+                .map_err(map_crypto_error)?;
+            let remote_state = match control_space_remote(client, &cred, allowed_origin, action).await {
+                Ok(state) => state,
+                Err(HostControlError::RoomNotFound) if action == SpaceControlAction::Reopen => {
+                    // Match macOS: only explicit Reopen may republish a vanished ephemeral room,
+                    // preserving its original expiry and never resurrecting closed/expired spaces.
+                    let local_state = access
+                        .evaluate_expiration(space_id, now_ms)
+                        .map_err(map_access_error)?;
+                    if local_state == SpaceState::Closed {
+                        return Err(HostControlError::SpaceClosed);
+                    }
+                    if local_state == SpaceState::Expired {
+                        return Err(HostControlError::SpaceExpired);
+                    }
+                    let origin = normalize_verified_origin(&cred.origin, allowed_origin)
+                        .map_err(map_crypto_error)?;
+                    register_space_document(client, &doc, identity, key_store, &origin).await?;
+                    ServerSpaceState {
+                        state: SpaceState::Active,
+                        expires_at_ms: doc.space.expires_at_ms,
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            (LifecycleExecutionScope::Remote, true, remote_state.state)
+        }
+    };
+
+    let is_remote = scope == LifecycleExecutionScope::Remote;
+    let result = match action {
+        SpaceControlAction::Pause => {
+            let updated = access
+                .pause_space(space_id, &identity.device_id, now_ms)
+                .map_err(|e| map_local_persist_error(e, is_remote))?;
+            LifecycleExecutionResult {
+                scope,
+                server_confirmed,
+                state: updated.space.state,
+                catalog_revision: Some(updated.space.catalog_revision),
+                converted_from_board: false,
+            }
+        }
+        SpaceControlAction::Reopen => {
+            let updated = access
+                .reopen_space(space_id, &identity.device_id, now_ms)
+                .map_err(|e| map_local_persist_error(e, is_remote))?;
+            LifecycleExecutionResult {
+                scope,
+                server_confirmed,
+                state: updated.space.state,
+                catalog_revision: Some(updated.space.catalog_revision),
+                converted_from_board: false,
+            }
+        }
+        SpaceControlAction::Save => {
+            let updated = access
+                .save_space(space_id, &identity.device_id, keep_device_ids, now_ms)
+                .map_err(|e| map_local_persist_error(e, is_remote))?;
+            // Preserve paused state when saving a paused board.
+            let final_state = if is_remote && confirmed_state == SpaceState::Paused {
+                SpaceState::Paused
+            } else {
+                updated.space.state
+            };
+            LifecycleExecutionResult {
+                scope,
+                server_confirmed,
+                state: final_state,
+                catalog_revision: Some(updated.space.catalog_revision),
+                converted_from_board: doc.space.mode == super::models::SpaceMode::Board,
+            }
+        }
+        SpaceControlAction::Delete => {
+            access
+                .close_space_for_all(space_id, &identity.device_id, reason, now_ms)
+                .map_err(|e| map_local_persist_error(e, is_remote))?;
+            if is_remote {
+                // Only clean up the credential AFTER the local tombstone and doc deletion succeed.
+                let _ = key_store.delete_host_credential(space_id);
+            }
+            LifecycleExecutionResult {
+                scope,
+                server_confirmed,
+                state: SpaceState::Closed,
+                catalog_revision: None,
+                converted_from_board: false,
+            }
+        }
+    };
+
+    Ok(result)
 }

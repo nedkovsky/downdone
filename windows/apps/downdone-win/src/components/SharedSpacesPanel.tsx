@@ -19,8 +19,10 @@ import {
   copyHostText,
   initialManualApprovalState,
   initialSpaceHostState,
+  initialSpaceLifecycleState,
   isSpaceActionBlockedWhileHosting,
   SpaceHostController,
+  SpaceLifecycleController,
   SpaceManualApprovalController,
 } from '../p2p/spaceHostController';
 import type {
@@ -28,6 +30,8 @@ import type {
   ManualApprovalState,
   SpaceHostErrorCode,
   SpaceHostSessionState,
+  SpaceLifecycleErrorCode,
+  SpaceLifecycleState,
 } from '../p2p/spaceHostController';
 import { formatBytes } from '../utils/format';
 import {
@@ -131,6 +135,43 @@ function manualApprovalErrorMessage(code: ManualApprovalErrorCode | null): strin
   }
 }
 
+function lifecycleErrorMessage(code: SpaceLifecycleErrorCode | null): string {
+  switch (code) {
+    case 'UNAUTHORIZED':
+      return 'Only the organizer can manage this space.';
+    case 'OWNER_MISMATCH':
+      return 'Stored room credential does not match this organizer identity.';
+    case 'ORIGIN_MISMATCH':
+      return 'Signaling origin verification failed for this space.';
+    case 'HOST_CREDENTIAL_MISSING':
+      return 'This server room has no stored organizer credential on this device. Local data was kept intact; remote lifecycle control is unavailable.';
+    case 'INVALID_CREDENTIAL':
+      return 'Stored host credential is invalid.';
+    case 'SECRET_STORE_UNAVAILABLE':
+      return 'Secure credential storage is unavailable. No insecure fallback is used.';
+    case 'ROOM_NOT_FOUND':
+      return 'The room was not found on the server. Local data was kept intact.';
+    case 'SPACE_CLOSED':
+      return 'This Shared Space has been permanently closed and cannot be reopened.';
+    case 'SPACE_EXPIRED':
+      return 'This Shared Space has expired and cannot be reopened or saved.';
+    case 'REDIRECT_BLOCKED':
+      return 'Signaling server returned a blocked redirect.';
+    case 'RATE_LIMITED':
+      return 'Too many requests. Wait a moment and try again.';
+    case 'NETWORK_ERROR':
+      return 'Network error or lost response from the server. Retry safely to confirm state.';
+    case 'LOCAL_PERSIST_FAILED':
+      return 'The server confirmed this action, but saving locally failed. Retry to finish updating local state.';
+    case 'TRANSITION_IN_PROGRESS':
+      return 'Another lifecycle action is already in progress for this space.';
+    case 'UNAVAILABLE':
+      return 'Space lifecycle actions are only available in development builds.';
+    default:
+      return 'Could not complete the space lifecycle action. Try again.';
+  }
+}
+
 export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   const [spaces, setSpaces] = useState<Awaited<ReturnType<typeof api.spacesList>>>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
@@ -172,12 +213,16 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   const [manualApprovalState, setManualApprovalState] = useState<ManualApprovalState>(
     initialManualApprovalState,
   );
+  const [lifecycleState, setLifecycleState] = useState<SpaceLifecycleState>(
+    initialSpaceLifecycleState,
+  );
   const [copiedField, setCopiedField] = useState<'link' | 'pin' | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<SpaceHostController | null>(null);
   const approvalControllerRef = useRef<SpaceManualApprovalController | null>(null);
+  const lifecycleControllerRef = useRef<SpaceLifecycleController | null>(null);
   const disposedRef = useRef(false);
   const selectedSpaceIdRef = useRef<string | null>(null);
   const filterRef = useRef({ parentFolderId, searchQuery, sortOrder });
@@ -190,6 +235,9 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   selectedSpaceIdRef.current = selectedSpaceId;
 
   const isHosting = isSpaceActionBlockedWhileHosting(hostState.phase);
+  const isLifecycleBusy = Boolean(
+    selectedSpaceId && lifecycleState.spaceId === selectedSpaceId && lifecycleState.busyAction !== null,
+  );
   const isHostForSelectedSpace = Boolean(selectedSpaceId && hostState.spaceId === selectedSpaceId);
   const activeHostState = isHostForSelectedSpace ? hostState : initialSpaceHostState;
 
@@ -221,15 +269,88 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
     [],
   );
 
+  const loadListRef = useRef(loadList);
+  loadListRef.current = loadList;
   const loadDetailRef = useRef(loadDetail);
   loadDetailRef.current = loadDetail;
 
   useEffect(() => {
     disposedRef.current = false;
+    const lifecycleController = new SpaceLifecycleController({
+      isDev: import.meta.env.DEV,
+      onChange: (next) => {
+        if (!disposedRef.current) setLifecycleState(next);
+      },
+      onCompleted: (spaceId, action, result) => {
+        if (disposedRef.current) return;
+        const currentHost = controllerRef.current;
+        if (
+          currentHost
+          && currentHost.getState().spaceId === spaceId
+          && (action === 'pause' || action === 'delete' || action === 'save')
+        ) {
+          currentHost.stop();
+        }
+        const isSelected = selectedSpaceIdRef.current === spaceId;
+        if (action === 'delete') {
+          if (isSelected) {
+            setConfirmCloseSpace(false);
+            setConfirmSaveSpace(false);
+            setDetail(null);
+            setSelectedSpaceId(null);
+            setStatusMessage(
+              result.serverConfirmed
+                ? 'Space closed on the server for all participants. Local originals and downloads kept intact.'
+                : 'Local space closed. Local originals and downloads kept intact.',
+            );
+          }
+          void loadListRef.current().catch((err) => {
+            if (!disposedRef.current) onErrorRef.current(err);
+          });
+          return;
+        }
+        if (isSelected) {
+          if (action === 'save') {
+            setConfirmSaveSpace(false);
+            const savedPaused = result.detail?.summary.state === 'paused';
+            setStatusMessage(
+              savedPaused
+                ? 'Board saved as a persistent Shared Folder. It remains paused until you reopen it.'
+                : 'Board saved as a persistent Shared Folder. Temporary invites and browser guests were dropped.',
+            );
+          } else if (action === 'pause') {
+            setStatusMessage(
+              result.serverConfirmed
+                ? 'Space paused on the server. Guests were disconnected; catalog and permanent members were kept.'
+                : 'Local space paused. Permanent members and catalog were kept.',
+            );
+          } else if (action === 'reopen') {
+            setStatusMessage(
+              result.serverConfirmed
+                ? 'Space reopened on the server with a fresh invite. You can start sharing now.'
+                : 'Local space reopened with a fresh invite.',
+            );
+          }
+          void loadDetailRef.current(spaceId).catch((err) => {
+            if (!disposedRef.current) onErrorRef.current(err);
+          });
+        }
+        void loadListRef.current().catch((err) => {
+          if (!disposedRef.current) onErrorRef.current(err);
+        });
+      },
+    });
+    lifecycleControllerRef.current = lifecycleController;
+    if (selectedSpaceIdRef.current) {
+      lifecycleController.switchSpace(selectedSpaceIdRef.current);
+    }
+
     const approvalController = new SpaceManualApprovalController({
       isDev: import.meta.env.DEV,
       save: (spaceId, enabled) => api.spacesSetManualApproval(spaceId, enabled),
-      isBlocked: () => isSpaceActionBlockedWhileHosting(controllerRef.current?.getState().phase ?? 'idle'),
+      isBlocked: () =>
+        isSpaceActionBlockedWhileHosting(controllerRef.current?.getState().phase ?? 'idle')
+        || (lifecycleControllerRef.current?.isBusy(selectedSpaceIdRef.current) ?? false),
       onChange: (next) => {
         if (!disposedRef.current) setManualApprovalState(next);
       },
@@ -253,7 +374,9 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
     }
     const controller = new SpaceHostController(startNativeSpaceHost, {
       isDev: import.meta.env.DEV,
-      canStart: (spaceId) => !(approvalControllerRef.current?.isSaving(spaceId) ?? false),
+      canStart: (spaceId) =>
+        !(approvalControllerRef.current?.isSaving(spaceId) ?? false)
+        && !(lifecycleControllerRef.current?.isBusy(spaceId) ?? false),
       onChange: (next) => {
         if (!disposedRef.current) setHostState(next);
       },
@@ -275,10 +398,12 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
       disposedRef.current = true;
       controllerRef.current = null;
       approvalControllerRef.current = null;
+      lifecycleControllerRef.current = null;
       if (copyResetTimerRef.current !== null) {
         window.clearTimeout(copyResetTimerRef.current);
         copyResetTimerRef.current = null;
       }
+      lifecycleController.dispose();
       approvalController.dispose();
       controller.dispose();
     };
@@ -291,6 +416,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   useEffect(() => {
     const stopped = controllerRef.current?.switchSpace(selectedSpaceId) ?? false;
     approvalControllerRef.current?.switchSpace(selectedSpaceId);
+    lifecycleControllerRef.current?.switchSpace(selectedSpaceId);
     if (stopped) {
       setStatusMessage('Live host session stopped because you switched spaces.');
     }
@@ -311,11 +437,11 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   }, [selectedSpaceId]);
 
   useEffect(() => {
-    if (isHosting) {
+    if (isHosting || isLifecycleBusy) {
       setConfirmSaveSpace(false);
       setConfirmCloseSpace(false);
     }
-  }, [isHosting]);
+  }, [isHosting, isLifecycleBusy]);
 
   useEffect(() => {
     setCopiedField(null);
@@ -357,6 +483,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
         setStatusMessage('Live host session stopped because you switched spaces.');
       }
       approvalControllerRef.current?.switchSpace(created.summary.spaceId);
+      lifecycleControllerRef.current?.switchSpace(created.summary.spaceId);
       setNewTitle('');
       setCreating(false);
       setParentFolderId(null);
@@ -507,6 +634,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                     setStatusMessage('Live host session stopped because you switched spaces.');
                   }
                   approvalControllerRef.current?.switchSpace(nextId);
+                  lifecycleControllerRef.current?.switchSpace(nextId);
                   setParentFolderId(null);
                   selectedSpaceIdRef.current = nextId;
                   setSelectedSpaceId(nextId);
@@ -562,14 +690,29 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
         {statusMessage && <p className="muted">{statusMessage}</p>}
       </section>
 
-      {detail && (
+      {detail && (() => {
+        const isOrganizer = detail.summary.isLocalOrganizer;
+        const spaceState = detail.summary.state;
+        const canEditContent = isOrganizer && spaceState === 'active' && !isLifecycleBusy;
+        const canSaveBoard =
+          isOrganizer
+          && detail.summary.mode === 'board'
+          && (spaceState === 'active' || spaceState === 'paused');
+        const canPause = isOrganizer && spaceState === 'active';
+        const canReopen = isOrganizer && spaceState === 'paused';
+        const canClosePermanently = isOrganizer && spaceState !== 'closed';
+        const controlStatus = detail.summary.hostControlStatus;
+        const activeLifecycleError =
+          lifecycleState.spaceId === detail.summary.spaceId ? lifecycleState.errorCode : null;
+
+        return (
         <section className="bento-card share-panel" aria-label={detail.summary.title}>
           <div className="share-section-heading">
             <div>
               <h2>{detail.summary.title}</h2>
               <small className="muted">
                 {detail.summary.mode === 'folder' ? 'Persistent Folder' : 'Temporary Board'} ·{' '}
-                {detail.summary.state}
+                {spaceState}
               </small>
             </div>
             <div className="share-row-actions">
@@ -587,14 +730,15 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
               >
                 View: {detail.summary.preferredView === 'list' ? 'List' : 'Board'}
               </button>
-              <button type="button" onClick={() => void handlePublish(false)}>
+              <button type="button" disabled={!canEditContent} onClick={() => void handlePublish(false)}>
                 Add Files
               </button>
-              <button type="button" onClick={() => void handlePublish(true)}>
+              <button type="button" disabled={!canEditContent} onClick={() => void handlePublish(true)}>
                 Add Folder
               </button>
               <button
                 type="button"
+                disabled={!canEditContent}
                 onClick={() => {
                   setEditingNoteId(null);
                   setNoteTitle('');
@@ -607,6 +751,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
               </button>
               <button
                 type="button"
+                disabled={!canEditContent}
                 onClick={() => {
                   setLinkTitle('');
                   setLinkUrl('https://');
@@ -622,34 +767,71 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
               >
                 <RefreshCw size={14} aria-hidden="true" /> Recheck
               </button>
-              <button
-                type="button"
-                disabled={isHosting}
-                title={isHosting ? 'Stop the live session before rotating the invite.' : undefined}
-                onClick={() => {
-                  if (isHosting) return;
-                  void api
-                    .spacesRotateInvite(detail.summary.spaceId)
-                    .then(() => loadDetail(detail.summary.spaceId))
-                    .then(() => {
-                      setStatusMessage('Previous invite revoked and rotated.');
-                    })
-                    .catch(onError);
-                }}
-              >
-                Rotate Invite
-              </button>
+              {isOrganizer && (
+                <button
+                  type="button"
+                  disabled={!canEditContent || isHosting}
+                  title={isHosting ? 'Stop the live session before rotating the invite.' : undefined}
+                  onClick={() => {
+                    if (!canEditContent || isHosting) return;
+                    void api
+                      .spacesRotateInvite(detail.summary.spaceId)
+                      .then(() => loadDetail(detail.summary.spaceId))
+                      .then(() => {
+                        setStatusMessage('Previous invite revoked and rotated.');
+                      })
+                      .catch(onError);
+                  }}
+                >
+                  Rotate Invite
+                </button>
+              )}
               <button type="button" onClick={() => setShowParticipants((v) => !v)}>
                 Participants (
                 {detail.members.filter((m) => m.status === 'pending').length + activeHostState.pendingRequests.length} pending)
               </button>
-              {detail.summary.mode === 'board' && detail.summary.state === 'active' && (
+              {canPause && (
                 <button
                   type="button"
-                  disabled={isHosting}
-                  title={isHosting ? 'Stop the live session before saving the space.' : undefined}
+                  disabled={isLifecycleBusy}
                   onClick={() => {
-                    if (isHosting) return;
+                    setConfirmSaveSpace(false);
+                    setConfirmCloseSpace(false);
+                    setStatusMessage(null);
+                    void lifecycleControllerRef.current?.run(
+                      detail.summary.spaceId,
+                      'pause',
+                      () => api.spacesPauseSpace(detail.summary.spaceId),
+                    );
+                  }}
+                >
+                  {lifecycleState.busyAction === 'pause' ? 'Pausing…' : 'Pause'}
+                </button>
+              )}
+              {canReopen && (
+                <button
+                  type="button"
+                  disabled={isLifecycleBusy}
+                  onClick={() => {
+                    setConfirmSaveSpace(false);
+                    setConfirmCloseSpace(false);
+                    setStatusMessage(null);
+                    void lifecycleControllerRef.current?.run(
+                      detail.summary.spaceId,
+                      'reopen',
+                      () => api.spacesReopenSpace(detail.summary.spaceId),
+                    );
+                  }}
+                >
+                  {lifecycleState.busyAction === 'reopen' ? 'Reopening…' : 'Reopen'}
+                </button>
+              )}
+              {canSaveBoard && (
+                <button
+                  type="button"
+                  disabled={isLifecycleBusy}
+                  onClick={() => {
+                    if (isLifecycleBusy) return;
                     setConfirmSaveSpace((v) => !v);
                     setConfirmCloseSpace(false);
                   }}
@@ -657,13 +839,12 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                   Save Space
                 </button>
               )}
-              {detail.summary.state === 'active' && (
+              {canClosePermanently && (
                 <button
                   type="button"
-                  disabled={isHosting}
-                  title={isHosting ? 'Stop the live session before closing the space for all.' : undefined}
+                  disabled={isLifecycleBusy}
                   onClick={() => {
-                    if (isHosting) return;
+                    if (isLifecycleBusy) return;
                     setConfirmCloseSpace((v) => !v);
                     setConfirmSaveSpace(false);
                   }}
@@ -674,10 +855,31 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
             </div>
           </div>
 
+          {activeLifecycleError && (
+            <small className="error-text" role="alert">
+              {lifecycleErrorMessage(activeLifecycleError)}
+            </small>
+          )}
+
+          {isOrganizer && controlStatus === 'store_unavailable' && (
+            <small className="error-text" role="alert">
+              Secure credential storage is unavailable. Remote lifecycle controls are blocked with no plaintext fallback.
+            </small>
+          )}
+
+          {isOrganizer && controlStatus === 'unmanaged_remote' && (
+            <small className="muted">
+              This room already exists on the server, but its organizer credential is not stored on this device. Local data is kept intact, and remote pause/save/delete controls are unavailable.
+            </small>
+          )}
+
+          {isOrganizer && (controlStatus === 'owner_mismatch' || controlStatus === 'origin_mismatch' || controlStatus === 'invalid') && (
+            <small className="error-text" role="alert">
+              Stored room credential does not match this organizer or signaling origin.
+            </small>
+          )}
+
           {import.meta.env.DEV && (() => {
-            const isOrganizer = detail.members.some(
-              (m) => m.deviceId === detail.summary.organizerDeviceId && m.role === 'organizer',
-            );
             const hasLocalInvite = Boolean(detail.summary.activeInviteUrl);
             const isSavingManualApproval =
               manualApprovalState.spaceId === detail.summary.spaceId && manualApprovalState.saving;
@@ -687,14 +889,16 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                 : null;
             const canStartHost =
               !isHosting
+              && !isLifecycleBusy
               && !isSavingManualApproval
-              && detail.summary.state === 'active'
+              && spaceState === 'active'
               && isOrganizer
               && hasLocalInvite;
             const canEditManualApproval =
               isOrganizer
-              && detail.summary.state === 'active'
+              && spaceState === 'active'
               && !isHosting
+              && !isLifecycleBusy
               && !isSavingManualApproval;
             const livePhase = activeHostState.phase;
             const readySecrets =
@@ -795,8 +999,13 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
 
                 {isHosting && (
                   <small className="muted">
-                    Rotate Invite, Save Space, and Close for All are blocked while the live session
-                    is active.
+                    Rotate Invite is blocked while the live session is active. Use Pause or Close for All for server-side lifecycle changes.
+                  </small>
+                )}
+
+                {livePhase === 'ready' && activeHostState.hostControlAvailable === false && (
+                  <small className="muted">
+                    Signed host entry succeeded, but no room credential is stored on this device. Remote pause, save, and delete controls are unavailable.
                   </small>
                 )}
 
@@ -885,8 +1094,9 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
           {confirmSaveSpace && (
             <div className="space-create-box">
               <small className="muted">
-                Convert temporary board into a persistent Shared Folder, drop temporary invites and
-                browser guest sessions, and keep approved permanent members?
+                Convert temporary board into a persistent Shared Folder, remove its expiration, drop
+                temporary invites and browser guest sessions, and keep approved permanent members?
+                {spaceState === 'paused' ? ' Saving while paused will not reopen the space.' : ''}
               </small>
               <div className="share-row-actions">
                 <button type="button" onClick={() => setConfirmSaveSpace(false)}>
@@ -894,24 +1104,17 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                 </button>
                 <button
                   type="button"
-                  disabled={isHosting}
+                  disabled={isLifecycleBusy}
                   onClick={() => {
-                    if (isHosting) return;
-                    void api
-                      .spacesSaveSpace(detail.summary.spaceId)
-                      .then(async () => {
-                        if (selectedSpaceIdRef.current !== detail.summary.spaceId) return loadList();
-                        await loadDetail(detail.summary.spaceId);
-                        setConfirmSaveSpace(false);
-                        setStatusMessage(
-                          'Space saved as persistent Shared Folder. Temporary invites dropped.',
-                        );
-                        return loadList();
-                      })
-                      .catch(onError);
+                    if (isLifecycleBusy) return;
+                    void lifecycleControllerRef.current?.run(
+                      detail.summary.spaceId,
+                      'save',
+                      () => api.spacesSaveSpace(detail.summary.spaceId),
+                    );
                   }}
                 >
-                  Confirm Save Space
+                  {lifecycleState.busyAction === 'save' ? 'Saving…' : 'Confirm Save Space'}
                 </button>
               </div>
             </div>
@@ -920,8 +1123,9 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
           {confirmCloseSpace && (
             <div className="space-create-box">
               <small className="muted">
-                Close this Shared Space for all participants? Invite links and shared catalog access
-                stop immediately; your local original files and downloads remain untouched.
+                Permanently close this Shared Space for all participants? Invite links and shared
+                catalog access stop immediately and cannot be reopened. Your local original files
+                and downloads remain untouched.
               </small>
               <div className="share-row-actions">
                 <button type="button" onClick={() => setConfirmCloseSpace(false)}>
@@ -929,25 +1133,17 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                 </button>
                 <button
                   type="button"
-                  disabled={isHosting}
+                  disabled={isLifecycleBusy}
                   onClick={() => {
-                    if (isHosting) return;
-                    void api
-                      .spacesCloseSpace(detail.summary.spaceId, 'Organizer closed space')
-                      .then(() => {
-                        if (selectedSpaceIdRef.current !== detail.summary.spaceId) return loadList();
-                        setConfirmCloseSpace(false);
-                        setDetail(null);
-                        setSelectedSpaceId(null);
-                        setStatusMessage(
-                          'Space closed for all participants. Local originals and downloads kept intact.',
-                        );
-                        return loadList();
-                      })
-                      .catch(onError);
+                    if (isLifecycleBusy) return;
+                    void lifecycleControllerRef.current?.run(
+                      detail.summary.spaceId,
+                      'delete',
+                      () => api.spacesCloseSpace(detail.summary.spaceId, 'Organizer closed space'),
+                    );
                   }}
                 >
-                  Confirm Close for All
+                  {lifecycleState.busyAction === 'delete' ? 'Closing…' : 'Confirm Close for All'}
                 </button>
               </div>
             </div>
@@ -971,63 +1167,31 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                         {isLiveConnected ? ' · Live' : ''}
                       </small>
                     </div>
-                    {m.status === 'pending' ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void api
-                              .spacesApproveMember(detail.summary.spaceId, m.deviceId, 'viewer')
-                              .then(() => loadDetail(detail.summary.spaceId))
-                              .catch(onError)
-                          }
-                        >
-                          Approve (Viewer)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void api
-                              .spacesApproveMember(detail.summary.spaceId, m.deviceId, 'member')
-                              .then(() => loadDetail(detail.summary.spaceId))
-                              .catch(onError)
-                          }
-                        >
-                          Approve (Member)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void api
-                              .spacesRevokeMember(detail.summary.spaceId, m.deviceId)
-                              .then(() => loadDetail(detail.summary.spaceId))
-                              .catch(onError)
-                          }
-                        >
-                          Deny
-                        </button>
-                      </>
-                    ) : (
-                      m.deviceId !== detail.summary.organizerDeviceId &&
-                      m.status === 'approved' && (
+                    {isOrganizer && spaceState === 'active' && !isLifecycleBusy && (
+                      m.status === 'pending' ? (
                         <>
-                          <select
-                            aria-label={`Role for ${m.displayName}`}
-                            value={m.role}
-                            onChange={(e) =>
+                          <button
+                            type="button"
+                            onClick={() =>
                               void api
-                                .spacesChangeMemberRole(
-                                  detail.summary.spaceId,
-                                  m.deviceId,
-                                  e.target.value as 'member' | 'viewer',
-                                )
+                                .spacesApproveMember(detail.summary.spaceId, m.deviceId, 'viewer')
                                 .then(() => loadDetail(detail.summary.spaceId))
                                 .catch(onError)
                             }
                           >
-                            <option value="member">Member</option>
-                            <option value="viewer">Viewer</option>
-                          </select>
+                            Approve (Viewer)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api
+                                .spacesApproveMember(detail.summary.spaceId, m.deviceId, 'member')
+                                .then(() => loadDetail(detail.summary.spaceId))
+                                .catch(onError)
+                            }
+                          >
+                            Approve (Member)
+                          </button>
                           <button
                             type="button"
                             onClick={() =>
@@ -1037,9 +1201,43 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                                 .catch(onError)
                             }
                           >
-                            Revoke
+                            Deny
                           </button>
                         </>
+                      ) : (
+                        m.deviceId !== detail.summary.organizerDeviceId &&
+                        m.status === 'approved' && (
+                          <>
+                            <select
+                              aria-label={`Role for ${m.displayName}`}
+                              value={m.role}
+                              onChange={(e) =>
+                                void api
+                                  .spacesChangeMemberRole(
+                                    detail.summary.spaceId,
+                                    m.deviceId,
+                                    e.target.value as 'member' | 'viewer',
+                                  )
+                                  .then(() => loadDetail(detail.summary.spaceId))
+                                  .catch(onError)
+                              }
+                            >
+                              <option value="member">Member</option>
+                              <option value="viewer">Viewer</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void api
+                                  .spacesRevokeMember(detail.summary.spaceId, m.deviceId)
+                                  .then(() => loadDetail(detail.summary.spaceId))
+                                  .catch(onError)
+                              }
+                            >
+                              Revoke
+                            </button>
+                          </>
+                        )
                       )
                     )}
                   </li>
@@ -1321,7 +1519,8 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
             </ul>
           )}
         </section>
-      )}
+        );
+      })()}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import type { SpaceHostEvent } from './spaceHost.ts';
-import type { SharedSpaceSummaryDto } from '../types/ipc.ts';
+import type { SharedSpaceSummaryDto, SpaceLifecycleResultDto } from '../types/ipc.ts';
 
 export type SpaceHostPhase = 'idle' | 'starting' | 'ready' | 'stopped' | 'error';
 
@@ -623,5 +623,208 @@ export class SpaceManualApprovalController {
     this.inFlight.clear();
     this.activeSpaceId = null;
     this.state = { ...initialManualApprovalState };
+  }
+}
+
+export type SpaceLifecycleAction = 'pause' | 'reopen' | 'save' | 'delete';
+
+export type SpaceLifecycleErrorCode =
+  | 'UNAVAILABLE'
+  | 'UNAUTHORIZED'
+  | 'OWNER_MISMATCH'
+  | 'ORIGIN_MISMATCH'
+  | 'HOST_CREDENTIAL_MISSING'
+  | 'INVALID_CREDENTIAL'
+  | 'SECRET_STORE_UNAVAILABLE'
+  | 'ROOM_NOT_FOUND'
+  | 'SPACE_CLOSED'
+  | 'SPACE_EXPIRED'
+  | 'REDIRECT_BLOCKED'
+  | 'RATE_LIMITED'
+  | 'NETWORK_ERROR'
+  | 'LOCAL_PERSIST_FAILED'
+  | 'TRANSITION_IN_PROGRESS'
+  | 'ACTION_FAILED';
+
+export interface SpaceLifecycleOutcome {
+  action: SpaceLifecycleAction;
+  scope: 'remote' | 'local';
+  serverConfirmed: boolean;
+}
+
+export interface SpaceLifecycleState {
+  spaceId: string | null;
+  busyAction: SpaceLifecycleAction | null;
+  errorCode: SpaceLifecycleErrorCode | null;
+  lastOutcome: SpaceLifecycleOutcome | null;
+}
+
+export const initialSpaceLifecycleState: SpaceLifecycleState = {
+  spaceId: null,
+  busyAction: null,
+  errorCode: null,
+  lastOutcome: null,
+};
+
+export function sanitizeLifecycleError(error: unknown): SpaceLifecycleErrorCode {
+  const code = extractErrorCode(error);
+  switch (code) {
+    case 'UNAUTHORIZED':
+    case 'OWNER_MISMATCH':
+    case 'ORIGIN_MISMATCH':
+    case 'HOST_CREDENTIAL_MISSING':
+    case 'INVALID_CREDENTIAL':
+    case 'SECRET_STORE_UNAVAILABLE':
+    case 'ROOM_NOT_FOUND':
+    case 'SPACE_CLOSED':
+    case 'SPACE_EXPIRED':
+    case 'REDIRECT_BLOCKED':
+    case 'RATE_LIMITED':
+    case 'NETWORK_ERROR':
+    case 'LOCAL_PERSIST_FAILED':
+    case 'TRANSITION_IN_PROGRESS':
+      return code;
+  }
+  const message = extractMessage(error);
+  if (message.includes('Shared spaces unavailable')) return 'UNAVAILABLE';
+  if (message.includes('LOCAL_PERSIST_FAILED')) return 'LOCAL_PERSIST_FAILED';
+  if (message.includes('SECRET_STORE_UNAVAILABLE')) return 'SECRET_STORE_UNAVAILABLE';
+  if (message.includes('HOST_CREDENTIAL_MISSING')) return 'HOST_CREDENTIAL_MISSING';
+  if (message.includes('ROOM_NOT_FOUND')) return 'ROOM_NOT_FOUND';
+  if (message.includes('OWNER_MISMATCH')) return 'OWNER_MISMATCH';
+  if (message.includes('ORIGIN_MISMATCH')) return 'ORIGIN_MISMATCH';
+  if (message.includes('REDIRECT_BLOCKED')) return 'REDIRECT_BLOCKED';
+  if (message.includes('NETWORK_ERROR')) return 'NETWORK_ERROR';
+  if (message.includes('RATE_LIMITED')) return 'RATE_LIMITED';
+  if (message.includes('TRANSITION_IN_PROGRESS')) return 'TRANSITION_IN_PROGRESS';
+  if (/space closed/i.test(message) || message.includes('SPACE_CLOSED')) return 'SPACE_CLOSED';
+  if (/space expired/i.test(message) || message.includes('SPACE_EXPIRED')) return 'SPACE_EXPIRED';
+  if (/unauthorized/i.test(message)) return 'UNAUTHORIZED';
+  return 'ACTION_FAILED';
+}
+
+export interface SpaceLifecycleControllerOptions {
+  isDev: boolean;
+  onChange: (state: SpaceLifecycleState) => void;
+  onCompleted?: (
+    spaceId: string,
+    action: SpaceLifecycleAction,
+    result: SpaceLifecycleResultDto,
+  ) => void;
+}
+
+export class SpaceLifecycleController {
+  private readonly isDev: boolean;
+  private readonly onChange: (state: SpaceLifecycleState) => void;
+  private readonly onCompleted?: (
+    spaceId: string,
+    action: SpaceLifecycleAction,
+    result: SpaceLifecycleResultDto,
+  ) => void;
+
+  private state: SpaceLifecycleState = { ...initialSpaceLifecycleState };
+  private activeSpaceId: string | null = null;
+  private readonly inFlight = new Map<string, SpaceLifecycleAction>();
+  private disposed = false;
+
+  constructor(options: SpaceLifecycleControllerOptions) {
+    this.isDev = options.isDev;
+    this.onChange = options.onChange;
+    this.onCompleted = options.onCompleted;
+  }
+
+  getState(): SpaceLifecycleState {
+    return this.state;
+  }
+
+  isBusy(spaceId: string | null): boolean {
+    return Boolean(spaceId && this.inFlight.has(spaceId));
+  }
+
+  private emit(next: SpaceLifecycleState): void {
+    if (this.disposed) return;
+    this.state = next;
+    this.onChange(this.state);
+  }
+
+  switchSpace(nextSpaceId: string | null): void {
+    if (this.disposed) return;
+    if (this.activeSpaceId === nextSpaceId && this.state.spaceId === nextSpaceId) return;
+    this.activeSpaceId = nextSpaceId;
+    this.emit({
+      spaceId: nextSpaceId,
+      busyAction: nextSpaceId ? (this.inFlight.get(nextSpaceId) ?? null) : null,
+      errorCode: null,
+      lastOutcome: null,
+    });
+  }
+
+  async run(
+    spaceId: string,
+    action: SpaceLifecycleAction,
+    execute: () => Promise<SpaceLifecycleResultDto>,
+  ): Promise<boolean> {
+    if (
+      this.disposed
+      || !spaceId
+      || this.activeSpaceId !== spaceId
+      || this.inFlight.has(spaceId)
+    ) {
+      return false;
+    }
+    if (!this.isDev) {
+      this.emit({
+        spaceId,
+        busyAction: null,
+        errorCode: 'UNAVAILABLE',
+        lastOutcome: null,
+      });
+      return false;
+    }
+
+    this.inFlight.set(spaceId, action);
+    this.emit({
+      spaceId,
+      busyAction: action,
+      errorCode: null,
+      lastOutcome: null,
+    });
+
+    try {
+      const result = await execute();
+      this.inFlight.delete(spaceId);
+      if (this.disposed) return false;
+      this.onCompleted?.(spaceId, action, result);
+      if (this.activeSpaceId !== spaceId) return false;
+      this.emit({
+        spaceId,
+        busyAction: null,
+        errorCode: null,
+        lastOutcome: {
+          action,
+          scope: result.scope,
+          serverConfirmed: result.serverConfirmed,
+        },
+      });
+      return true;
+    } catch (error) {
+      this.inFlight.delete(spaceId);
+      if (this.disposed || this.activeSpaceId !== spaceId) return false;
+      this.emit({
+        spaceId,
+        busyAction: null,
+        errorCode: sanitizeLifecycleError(error),
+        lastOutcome: null,
+      });
+      return false;
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.inFlight.clear();
+    this.activeSpaceId = null;
+    this.state = { ...initialSpaceLifecycleState };
   }
 }

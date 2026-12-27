@@ -51,6 +51,7 @@ import type {
   SharedSpaceSortOrder,
   SharedSpaceSummaryDto,
   SharedSpaceThumbnailDto,
+  SpaceLifecycleResultDto,
   P2pConnectivityTestDto,
   TorrentAssociationStatusDto,
   TorrentInspectionDto,
@@ -422,10 +423,14 @@ export const api = {
     targetDeviceId: string,
     newRole: 'member' | 'viewer',
   ) => invoke<SharedSpaceDetailDto>('spaces_change_member_role', { spaceId, targetDeviceId, newRole }),
+  spacesPauseSpace: (spaceId: string) =>
+    invoke<SpaceLifecycleResultDto>('spaces_pause_space', { spaceId }),
+  spacesReopenSpace: (spaceId: string) =>
+    invoke<SpaceLifecycleResultDto>('spaces_reopen_space', { spaceId }),
   spacesSaveSpace: (spaceId: string, keepDeviceIds: string[] = []) =>
-    invoke<SharedSpaceDetailDto>('spaces_save_space', { spaceId, keepDeviceIds }),
+    invoke<SpaceLifecycleResultDto>('spaces_save_space', { spaceId, keepDeviceIds }),
   spacesCloseSpace: (spaceId: string, reason: string | null = null) =>
-    invoke<void>('spaces_close_space', { spaceId, reason }),
+    invoke<SpaceLifecycleResultDto>('spaces_close_space', { spaceId, reason }),
   spacesLeaveSpace: (spaceId: string) =>
     invoke<void>('spaces_leave_space', { spaceId }),
   testP2pConnectivity: (checkBackupStun: boolean, checkRouter: boolean) =>

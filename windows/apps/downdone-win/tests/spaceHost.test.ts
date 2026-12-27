@@ -364,3 +364,101 @@ test('missing key and secret store unavailable codes propagate distinctly from p
     assert.deepEqual(await events.next(), { type: 'ended', code });
   }
 });
+
+test('local signaling lifecycle: 201 -> restart 409 -> pause -> save on pause -> reopen -> delete', { timeout: 10000 }, async t => {
+  const server = createSignalingServer({ sweepIntervalMs: 0 });
+  const { port } = await server.start(0, '127.0.0.1');
+  const base = 'http://127.0.0.1:' + port;
+  const transport = createLocalTransport(port);
+  t.after(async () => { await server.stop(); });
+
+  const boardId = 'win-lifecycle-board';
+  const boardInvite = `https://dd.denbych.com/space/${boardId}?i=inv1#${randomBytes(32).toString('base64url')}`;
+  const boardDesc = {
+    spaceId: boardId,
+    inviteUrl: boardInvite,
+    organizerDeviceId: 'win-org',
+    organizerPublicKeyB64: randomBytes(65).toString('base64url'),
+    expiresAtMs: Date.now() + 86_400_000,
+    manualApproval: false,
+  };
+  let storedToken = '';
+  const hostEvents = inbox();
+  const guestEvents = inbox();
+
+  const makePolicy = () => ({
+    describe: async () => boardDesc,
+    saveCredential: async (_id: string, _origin: string, token: string) => {
+      storedToken = token;
+    },
+    proof: async (id: string, nonce: string) =>
+      createHmac('sha256', createHash('sha256').update(storedToken).digest())
+        .update('dd-space-host-v1:' + id + ':' + nonce).digest('hex'),
+    admit: async () => 'member' as const,
+    disconnect: async () => {},
+  });
+
+  // 201 create + guest joins
+  const h1 = await startSpaceHost(boardId, makePolicy(), hostEvents.notify, transport);
+  const r1 = await hostEvents.next();
+  assert.equal(r1.type, 'ready');
+  assert.ok(storedToken.length === 43);
+  const g1 = joinSpaceGuest(boardInvite, 'Guest', r1.pin, guestEvents.notify, transport.socket);
+  assert.equal((await guestEvents.next()).type, 'checking');
+  assert.equal((await guestEvents.next()).type, 'admitted');
+  assert.equal((await hostEvents.next()).type, 'admitted');
+
+  // Pause disconnects guest and host
+  const pauseRes = await fetch(`${base}/api/v1/spaces/${boardId}/pause`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${storedToken}` },
+  });
+  assert.equal(pauseRes.status, 200);
+  const pauseBody = await pauseRes.json();
+  assert.equal(pauseBody.state, 'paused');
+  assert.equal(pauseBody.expiresAtMs, boardDesc.expiresAtMs);
+  assert.deepEqual(await guestEvents.next(), { type: 'ended', code: 'SPACE_PAUSED' });
+  assert.deepEqual(await hostEvents.next(), { type: 'ended', code: 'SPACE_PAUSED' });
+  g1.close();
+  h1.close();
+
+  // Save on pause removes expiry without reopening the room
+  const saveRes = await fetch(`${base}/api/v1/spaces/${boardId}/save`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${storedToken}` },
+  });
+  assert.equal(saveRes.status, 200);
+  assert.deepEqual(await saveRes.json(), { state: 'paused', expiresAtMs: null });
+
+  // Reopen allows host to authenticate again with saved token (after 409)
+  const reopenRes = await fetch(`${base}/api/v1/spaces/${boardId}/reopen`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${storedToken}` },
+  });
+  assert.equal(reopenRes.status, 200);
+  assert.deepEqual(await reopenRes.json(), { state: 'active', expiresAtMs: null });
+
+  const h2 = await startSpaceHost(boardId, {
+    ...makePolicy(),
+    saveCredential: async () => { throw new Error('must not overwrite on 409'); },
+  }, hostEvents.notify, transport);
+  const r2 = await hostEvents.next();
+  assert.equal(r2.type, 'ready');
+
+  // Delete terminates room permanently
+  const delRes = await fetch(`${base}/api/v1/spaces/${boardId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${storedToken}` },
+  });
+  assert.equal(delRes.status, 200);
+  assert.deepEqual(await delRes.json(), { ok: true, state: 'closed' });
+  assert.deepEqual(await hostEvents.next(), { type: 'ended', code: 'SPACE_CLOSED' });
+  h2.close();
+
+  // Closed room cannot be reopened (410 SPACE_CLOSED)
+  const reopenAfterDel = await fetch(`${base}/api/v1/spaces/${boardId}/reopen`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${storedToken}` },
+  });
+  assert.equal(reopenAfterDel.status, 410);
+});

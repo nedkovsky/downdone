@@ -704,6 +704,10 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_change_member_role,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_pause_space,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_reopen_space,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_save_space,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_close_space,

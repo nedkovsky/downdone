@@ -863,6 +863,12 @@ export interface SharedSpaceSummaryDto {
   hostControlStatus: HostControlStatus;
 }
 
+export interface SpaceLifecycleResultDto {
+  scope: 'remote' | 'local';
+  serverConfirmed: boolean;
+  detail: SharedSpaceDetailDto | null;
+}
+
 export interface SharedSpaceMemberDto {
   deviceId: string;
   displayName: string;

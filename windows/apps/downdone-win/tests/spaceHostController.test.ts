@@ -6,7 +6,9 @@ import {
   sanitizeManualApprovalError,
   sanitizeStartError,
   SpaceHostController,
+  SpaceLifecycleController,
   SpaceManualApprovalController,
+  sanitizeLifecycleError,
 } from '../src/p2p/spaceHostController.ts';
 import type { SpaceHostEvent } from '../src/p2p/spaceHost.ts';
 import type {
@@ -14,8 +16,10 @@ import type {
   SpaceHostHandle,
   SpaceHostSessionState,
   SpaceHostStarter,
+  SpaceLifecycleAction,
+  SpaceLifecycleState,
 } from '../src/p2p/spaceHostController.ts';
-import type { SharedSpaceSummaryDto } from '../src/types/ipc.ts';
+import type { SharedSpaceSummaryDto, SpaceLifecycleResultDto } from '../src/types/ipc.ts';
 
 function createFakeStarter() {
   const calls: Array<{
@@ -525,4 +529,105 @@ test('manual approval isolates two boards, ignores late responses, and guards no
   assert.equal(await pDisposed, false);
   assert.equal(h.approvalStates.length, countBeforeDispose);
   assert.equal(h.savedSummaries.length, 0);
+});
+
+test('SpaceLifecycleController blocks overlapping start/approval, isolates space switches, and sanitizes errors', async () => {
+  assert.equal(sanitizeLifecycleError({ code: 'LOCAL_PERSIST_FAILED', message: 'secret' }), 'LOCAL_PERSIST_FAILED');
+  assert.equal(sanitizeLifecycleError({ code: 'HOST_CREDENTIAL_MISSING', message: 'x' }), 'HOST_CREDENTIAL_MISSING');
+  assert.equal(sanitizeLifecycleError({ code: 'SECRET_STORE_UNAVAILABLE', message: 'x' }), 'SECRET_STORE_UNAVAILABLE');
+  assert.equal(sanitizeLifecycleError({ code: 'ROOM_NOT_FOUND', message: 'x' }), 'ROOM_NOT_FOUND');
+  assert.equal(sanitizeLifecycleError({ code: 'REDIRECT_BLOCKED', message: 'x' }), 'REDIRECT_BLOCKED');
+  assert.equal(sanitizeLifecycleError({ code: 'NETWORK_ERROR', message: 'x' }), 'NETWORK_ERROR');
+  assert.equal(sanitizeLifecycleError(new Error(`boom ${VALID_URL} pin=0042`)), 'ACTION_FAILED');
+
+  const fake = createFakeStarter();
+  const states: SpaceLifecycleState[] = [];
+  const completed: Array<[string, SpaceLifecycleAction, SpaceLifecycleResultDto]> = [];
+  const lifecycle = new SpaceLifecycleController({
+    isDev: true,
+    onChange: s => states.push(s),
+    onCompleted: (sid, action, res) => completed.push([sid, action, res]),
+  });
+  let host!: SpaceHostController;
+  const approval = new SpaceManualApprovalController({
+    isDev: true,
+    save: async () => makeSummary('space-1', true),
+    isBlocked: () =>
+      isSpaceActionBlockedWhileHosting(host.getState().phase)
+      || lifecycle.isBusy(lifecycle.getState().spaceId),
+    onChange: () => {},
+    onSaved: () => {},
+  });
+  host = new SpaceHostController(fake.starter, {
+    isDev: true,
+    canStart: sid => !lifecycle.isBusy(sid) && !approval.isSaving(sid),
+    onChange: () => {},
+  });
+
+  lifecycle.switchSpace('space-1');
+  approval.switchSpace('space-1');
+
+  // Start host and verify local stop never triggers lifecycle pause.
+  const startP = host.start('space-1');
+  fake.calls[0].deferred.resolve(fake.calls[0].handle);
+  await startP;
+  fake.calls[0].notify({ type: 'ready', inviteUrl: VALID_URL, pin: '0042', iceServers: [] });
+  host.stop();
+  assert.equal(completed.length, 0);
+
+  // While pause is in flight for space-1: duplicate action, start, and manual approval are blocked.
+  const pauseDeferred = Promise.withResolvers<SpaceLifecycleResultDto>();
+  const pausePromise = lifecycle.run('space-1', 'pause', () => pauseDeferred.promise);
+  assert.equal(lifecycle.isBusy('space-1'), true);
+  assert.equal(await lifecycle.run('space-1', 'delete', async () => ({
+    scope: 'remote', serverConfirmed: true, detail: null,
+  })), false);
+  assert.equal(await host.start('space-1'), false);
+  assert.equal(await approval.setEnabled('space-1', true), false);
+
+  // Switching to space-2 isolates UI state from late space-1 completion/failure.
+  lifecycle.switchSpace('space-2');
+  assert.deepEqual(lifecycle.getState(), {
+    spaceId: 'space-2',
+    busyAction: null,
+    errorCode: null,
+    lastOutcome: null,
+  });
+
+  // Switching back to space-1 while still in flight restores busyAction.
+  lifecycle.switchSpace('space-1');
+  assert.equal(lifecycle.getState().busyAction, 'pause');
+
+  // Late failure on space-1 while viewing space-2 does not touch space-2.
+  lifecycle.switchSpace('space-2');
+  pauseDeferred.reject({ code: 'LOCAL_PERSIST_FAILED', message: 'disk read only' });
+  assert.equal(await pausePromise, false);
+  assert.deepEqual(lifecycle.getState(), {
+    spaceId: 'space-2',
+    busyAction: null,
+    errorCode: null,
+    lastOutcome: null,
+  });
+  assert.equal(lifecycle.isBusy('space-1'), false);
+
+  // Retry succeeds on space-1 and records confirmed outcome.
+  lifecycle.switchSpace('space-1');
+  const ok = await lifecycle.run('space-1', 'pause', async () => ({
+    scope: 'remote', serverConfirmed: true, detail: null,
+  }));
+  assert.equal(ok, true);
+  assert.deepEqual(lifecycle.getState().lastOutcome, {
+    action: 'pause',
+    scope: 'remote',
+    serverConfirmed: true,
+  });
+  assert.equal(completed.length, 1);
+
+  // Non-DEV rejects lifecycle actions.
+  const nonDev = new SpaceLifecycleController({ isDev: false, onChange: () => {} });
+  nonDev.switchSpace('space-1');
+  assert.equal(await nonDev.run('space-1', 'pause', async () => ({
+    scope: 'remote', serverConfirmed: true, detail: null,
+  })), false);
+  assert.equal(nonDev.getState().errorCode, 'UNAVAILABLE');
 });

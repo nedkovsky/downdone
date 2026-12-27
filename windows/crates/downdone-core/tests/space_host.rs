@@ -805,4 +805,625 @@ mod host_credentials_tests {
         assert_eq!(err, HostControlError::NetworkError);
         assert!(!err.to_string().contains(&token));
     }
+
+    // --- Commit 2: Organizer lifecycle actions (pause, reopen, save, delete, fault recovery) ---
+
+    use downdone_core::spaces::{
+        host::{execute_lifecycle_action, LifecycleExecutionScope},
+        MembershipStatus, SpaceRole, SpaceState,
+    };
+
+    async fn spawn_drop_once_mock(
+        apply_pause: Arc<AtomicBool>,
+        hits: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let apply_pause = Arc::clone(&apply_pause);
+                let hits = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Server applies pause, then drops connection before responding.
+                        apply_pause.store(true, Ordering::SeqCst);
+                        drop(socket);
+                        return;
+                    }
+                    let body = serde_json::json!({ "state": "paused", "expiresAtMs": null }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    fn setup_board_with_members(
+        origin: &str,
+        now_ms: i64,
+    ) -> (
+        tempfile::TempDir,
+        SharedSpaceStore,
+        SpaceDeviceIdentity,
+        SpaceDeviceIdentity,
+        SpaceDeviceIdentity,
+        String,
+        downdone_core::spaces::SharedSpaceInviteLink,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SharedSpaceStore::open(dir.path()).unwrap();
+        let org = SpaceDeviceIdentity::generate().unwrap();
+        let perm = SpaceDeviceIdentity::generate().unwrap();
+        let guest = SpaceDeviceIdentity::generate().unwrap();
+        let access = SharedSpaceAccessController::new(&store);
+        let created = access
+            .create_space(
+                "Board Life",
+                SpaceMode::Board,
+                &org,
+                "Organizer",
+                Some("Windows"),
+                Some(86_400),
+                Some(origin),
+                now_ms,
+            )
+            .unwrap();
+        let sid = created.document.space.space_id.clone();
+        let inv = created.invite_link.clone();
+        access.set_manual_approval(&sid, &org.device_id, true, now_ms + 1).unwrap();
+        for (dev, is_guest) in [(&perm, false), (&guest, true)] {
+            access
+                .submit_join_request(
+                    &sid,
+                    &inv.invite_id,
+                    Some(&inv.invite_secret_hash_hex()),
+                    &dev.device_id,
+                    &dev.public_key_b64(),
+                    if is_guest { "Temp Guest" } else { "Perm Member" },
+                    None,
+                    is_guest,
+                    now_ms + 2,
+                )
+                .unwrap();
+            access
+                .admit_pending_member(&sid, &org.device_id, &dev.device_id, SpaceRole::Member, now_ms + 3)
+                .unwrap();
+        }
+        (dir, store, org, perm, guest, sid, inv)
+    }
+
+    #[tokio::test]
+    async fn pause_save_on_pause_restart_reopen_and_delete_full_lifecycle() {
+        #[derive(Clone)]
+        struct RoomSim {
+            token: String,
+            state: String,
+            expires_at_ms: Option<i64>,
+            deleted: bool,
+        }
+        let token = make_token(0x31);
+        let sim = Arc::new(Mutex::new(HashMap::<String, RoomSim>::new()));
+        let sim_srv = Arc::clone(&sim);
+        let token_srv = token.clone();
+        let auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let auth_seen_srv = Arc::clone(&auth_seen);
+
+        let (origin, srv) = spawn_http_mock(move |method, path, auth, body| {
+            let mut rooms = sim_srv.lock().unwrap();
+            if method == "POST" && path == "/api/v1/spaces" {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let sid = parsed["spaceId"].as_str().unwrap().to_string();
+                let exp = parsed["expiresAtMs"].as_i64();
+                rooms.insert(
+                    sid.clone(),
+                    RoomSim {
+                        token: token_srv.clone(),
+                        state: "active".into(),
+                        expires_at_ms: exp,
+                        deleted: false,
+                    },
+                );
+                return (
+                    201,
+                    serde_json::json!({ "spaceId": sid, "hostToken": token_srv }).to_string(),
+                    vec![],
+                );
+            }
+            auth_seen_srv.lock().unwrap().push(auth.clone());
+            let rest = path.strip_prefix("/api/v1/spaces/").unwrap_or("");
+            let (sid, action) = match rest.split_once('/') {
+                Some((s, a)) => (s, a),
+                None => (rest, "delete"),
+            };
+            let Some(room) = rooms.get_mut(sid) else {
+                return (404, serde_json::json!({ "error": "SPACE_NOT_FOUND" }).to_string(), vec![]);
+            };
+            if room.deleted {
+                if action == "delete" {
+                    return (200, serde_json::json!({ "ok": true, "state": "closed" }).to_string(), vec![]);
+                }
+                return (410, serde_json::json!({ "error": "SPACE_CLOSED" }).to_string(), vec![]);
+            }
+            if auth.as_deref() != Some(&format!("Bearer {}", room.token)) {
+                return (401, serde_json::json!({ "error": "UNAUTHORIZED" }).to_string(), vec![]);
+            }
+            match action {
+                "pause" => {
+                    room.state = "paused".into();
+                    (200, serde_json::json!({ "state": "paused", "expiresAtMs": room.expires_at_ms }).to_string(), vec![])
+                }
+                "reopen" => {
+                    room.state = "active".into();
+                    (200, serde_json::json!({ "state": "active", "expiresAtMs": room.expires_at_ms }).to_string(), vec![])
+                }
+                "save" => {
+                    room.expires_at_ms = None;
+                    (200, serde_json::json!({ "state": room.state, "expiresAtMs": null }).to_string(), vec![])
+                }
+                "delete" => {
+                    room.deleted = true;
+                    (200, serde_json::json!({ "ok": true, "state": "closed" }).to_string(), vec![])
+                }
+                _ => (404, serde_json::json!({ "error": "NOT_FOUND" }).to_string(), vec![]),
+            }
+        })
+        .await;
+
+        let now = 1_765_700_000_000i64;
+        let (dir, store, org, perm, guest, sid, inv) = setup_board_with_members(&origin, now);
+        let original_expiry = store.load_space_document(&sid).unwrap().unwrap().space.expires_at_ms;
+        let original_file = dir.path().join("original-user-file.txt");
+        std::fs::write(&original_file, b"keep my bytes").unwrap();
+
+        let secrets = Arc::new(MockSecretStore::default());
+        let key_store = SecretStoreSpaceKeyStore::new(secrets.clone());
+        let client = host_http_client().unwrap();
+
+        // Register room (201)
+        assert_eq!(
+            register_space(&client, &store, &org, &key_store, &inv, &origin, now + 10)
+                .await
+                .unwrap(),
+            HostRegistrationOutcome::Created
+        );
+
+        // Non-organizer rejected on all lifecycle actions.
+        let other = SpaceDeviceIdentity::generate().unwrap();
+        for action in [
+            SpaceControlAction::Pause,
+            SpaceControlAction::Reopen,
+            SpaceControlAction::Save,
+            SpaceControlAction::Delete,
+        ] {
+            assert_eq!(
+                execute_lifecycle_action(
+                    &client, &store, &other, &key_store, &sid, &origin, action, &[], None, false, now + 15
+                )
+                .await
+                .unwrap_err(),
+                HostControlError::Unauthorized
+            );
+        }
+
+        // Pause
+        let paused = execute_lifecycle_action(
+            &client, &store, &org, &key_store, &sid, &origin, SpaceControlAction::Pause, &[], None, false, now + 20
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused.scope, LifecycleExecutionScope::Remote);
+        assert!(paused.server_confirmed);
+        assert_eq!(paused.state, SpaceState::Paused);
+        let doc_paused = store.load_space_document(&sid).unwrap().unwrap();
+        assert_eq!(doc_paused.space.state, SpaceState::Paused);
+        assert_eq!(doc_paused.space.expires_at_ms, original_expiry);
+        assert!(doc_paused.space.manual_approval);
+        assert!(doc_paused.invites.iter().all(|i| i.revoked));
+        assert_eq!(
+            doc_paused.members.iter().find(|m| m.device_id == perm.device_id).unwrap().status,
+            MembershipStatus::Approved
+        );
+        assert_eq!(
+            doc_paused.members.iter().find(|m| m.device_id == guest.device_id).unwrap().status,
+            MembershipStatus::Revoked
+        );
+
+        // Save while paused -> removes expiry, converts to Folder, keeps Paused!
+        let saved = execute_lifecycle_action(
+            &client, &store, &org, &key_store, &sid, &origin, SpaceControlAction::Save, &[], None, false, now + 30
+        )
+        .await
+        .unwrap();
+        assert!(saved.converted_from_board);
+        assert_eq!(saved.state, SpaceState::Paused);
+        let doc_saved = store.load_space_document(&sid).unwrap().unwrap();
+        assert_eq!(doc_saved.space.mode, SpaceMode::Folder);
+        assert_eq!(doc_saved.space.expires_at_ms, None);
+        assert_eq!(doc_saved.space.state, SpaceState::Paused);
+
+        // Simulated restart (new SharedSpaceStore, same SecretStore) -> Reopen
+        let reopened_store = SharedSpaceStore::open(dir.path()).unwrap();
+        let reopened = execute_lifecycle_action(
+            &client, &reopened_store, &org, &key_store, &sid, &origin, SpaceControlAction::Reopen, &[], None, false, now + 40
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.state, SpaceState::Active);
+        assert!(reopened.server_confirmed);
+        let new_inv = SharedSpaceAccessController::new(&reopened_store)
+            .rotate_invite(&sid, &org.device_id, Some(&origin), now + 41)
+            .unwrap();
+        let proof = compute_host_auth_proof(
+            &reopened_store, &org, &key_store, &new_inv, &origin, &"e".repeat(64), now + 42
+        )
+        .unwrap();
+        assert_eq!(proof.len(), 64);
+
+        // Delete permanently -> local tombstone written, credential removed, original file untouched.
+        let deleted = execute_lifecycle_action(
+            &client, &reopened_store, &org, &key_store, &sid, &origin, SpaceControlAction::Delete, &[], Some("Done".into()), false, now + 50
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted.state, SpaceState::Closed);
+        assert!(deleted.server_confirmed);
+        assert!(reopened_store.is_closed_space(&sid).unwrap());
+        assert!(reopened_store.load_space_document(&sid).unwrap().is_none());
+        assert!(key_store.load_host_credential(&sid).unwrap().is_none());
+        assert_eq!(std::fs::read(&original_file).unwrap(), b"keep my bytes");
+
+        // Closed space cannot be reopened.
+        assert_eq!(
+            execute_lifecycle_action(
+                &client, &reopened_store, &org, &key_store, &sid, &origin, SpaceControlAction::Reopen, &[], None, false, now + 60
+            )
+            .await
+            .unwrap_err(),
+            HostControlError::SpaceClosed
+        );
+
+        // Every control request used Bearer token.
+        assert!(auth_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h.as_deref() == Some(&format!("Bearer {token}"))));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn lost_response_retry_and_404_reopen_vs_other_actions_and_errors() {
+        // 1) Lost response on pause -> NetworkError -> local stays Active -> retry succeeds!
+        let apply_pause = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (drop_origin, drop_srv) = spawn_drop_once_mock(Arc::clone(&apply_pause), Arc::clone(&hits)).await;
+        let now = 1_765_700_000_000i64;
+        let (_dir, store, org, _perm, _guest, sid, _inv) = setup_board_with_members(&drop_origin, now);
+        let secrets = Arc::new(MockSecretStore::default());
+        let key_store = SecretStoreSpaceKeyStore::new(secrets.clone());
+        key_store
+            .save_host_credential(&SpaceHostCredential {
+                origin: drop_origin.clone(),
+                space_id: sid.clone(),
+                organizer_device_id: org.device_id.clone(),
+                token: make_token(0x61),
+            })
+            .unwrap();
+        let client = host_http_client().unwrap();
+
+        assert_eq!(
+            execute_lifecycle_action(
+                &client, &store, &org, &key_store, &sid, &drop_origin, SpaceControlAction::Pause, &[], None, false, now + 10
+            )
+            .await
+            .unwrap_err(),
+            HostControlError::NetworkError
+        );
+        assert!(apply_pause.load(Ordering::SeqCst));
+        assert_eq!(store.load_space_document(&sid).unwrap().unwrap().space.state, SpaceState::Active);
+
+        let retried = execute_lifecycle_action(
+            &client, &store, &org, &key_store, &sid, &drop_origin, SpaceControlAction::Pause, &[], None, false, now + 20
+        )
+        .await
+        .unwrap();
+        assert_eq!(retried.state, SpaceState::Paused);
+        assert_eq!(store.load_space_document(&sid).unwrap().unwrap().space.state, SpaceState::Paused);
+        drop_srv.abort();
+
+        // 2) 404 SPACE_NOT_FOUND: pause/save/delete refuse without recreating; reopen republishes with original expiry!
+        let register_hits = Arc::new(AtomicUsize::new(0));
+        let register_hits_srv = Arc::clone(&register_hits);
+        let expiry_seen = Arc::new(Mutex::new(None::<i64>));
+        let expiry_seen_srv = Arc::clone(&expiry_seen);
+        let next_status = Arc::new(Mutex::new((404u16, "SPACE_NOT_FOUND".to_string())));
+        let next_status_srv = Arc::clone(&next_status);
+        let new_token = make_token(0x62);
+        let new_token_srv = new_token.clone();
+        let (origin, srv) = spawn_http_mock(move |method, path, _auth, body| {
+            if method == "POST" && path == "/api/v1/spaces" {
+                register_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                *expiry_seen_srv.lock().unwrap() = parsed["expiresAtMs"].as_i64();
+                return (
+                    201,
+                    serde_json::json!({ "spaceId": parsed["spaceId"], "hostToken": new_token_srv }).to_string(),
+                    vec![],
+                );
+            }
+            let (st, code) = next_status_srv.lock().unwrap().clone();
+            (st, serde_json::json!({ "error": code }).to_string(), vec![])
+        })
+        .await;
+
+        let (_dir2, store2, org2, _p2, _g2, sid2, _inv2) = setup_board_with_members(&origin, now);
+        let expected_expiry = store2.load_space_document(&sid2).unwrap().unwrap().space.expires_at_ms;
+        let secrets2 = Arc::new(MockSecretStore::default());
+        let ks2 = SecretStoreSpaceKeyStore::new(secrets2.clone());
+        ks2.save_host_credential(&SpaceHostCredential {
+            origin: origin.clone(),
+            space_id: sid2.clone(),
+            organizer_device_id: org2.device_id.clone(),
+            token: make_token(0x63),
+        })
+        .unwrap();
+
+        // pause, save, delete on 404 do not recreate room or mutate local store.
+        for action in [SpaceControlAction::Pause, SpaceControlAction::Save, SpaceControlAction::Delete] {
+            assert_eq!(
+                execute_lifecycle_action(
+                    &client, &store2, &org2, &ks2, &sid2, &origin, action, &[], None, false, now + 10
+                )
+                .await
+                .unwrap_err(),
+                HostControlError::RoomNotFound
+            );
+        }
+        assert_eq!(register_hits.load(Ordering::SeqCst), 0);
+
+        // 401, 410 SPACE_CLOSED, 410 SPACE_EXPIRED do not recreate room or mutate local store.
+        for (st, code, expected) in [
+            (401, "UNAUTHORIZED", HostControlError::Unauthorized),
+            (410, "SPACE_CLOSED", HostControlError::SpaceClosed),
+            (410, "SPACE_EXPIRED", HostControlError::SpaceExpired),
+        ] {
+            *next_status.lock().unwrap() = (st, code.into());
+            assert_eq!(
+                execute_lifecycle_action(
+                    &client, &store2, &org2, &ks2, &sid2, &origin, SpaceControlAction::Reopen, &[], None, false, now + 11
+                )
+                .await
+                .unwrap_err(),
+                expected
+            );
+        }
+        assert_eq!(register_hits.load(Ordering::SeqCst), 0);
+
+        // Pause locally, then Reopen on 404 republishes preserving original expiry.
+        SharedSpaceAccessController::new(&store2).pause_space(&sid2, &org2.device_id, now + 12).unwrap();
+        *next_status.lock().unwrap() = (404, "SPACE_NOT_FOUND".into());
+        let reopened = execute_lifecycle_action(
+            &client, &store2, &org2, &ks2, &sid2, &origin, SpaceControlAction::Reopen, &[], None, false, now + 13
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.state, SpaceState::Active);
+        assert_eq!(register_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*expiry_seen.lock().unwrap(), expected_expiry);
+        assert_eq!(ks2.load_host_credential(&sid2).unwrap().unwrap().token, new_token);
+
+        // Expired board refuses pause/reopen/save with zero HTTP calls; delete still allowed.
+        let exp_time = expected_expiry.unwrap() + 1;
+        let before_regs = register_hits.load(Ordering::SeqCst);
+        for action in [SpaceControlAction::Pause, SpaceControlAction::Reopen, SpaceControlAction::Save] {
+            assert_eq!(
+                execute_lifecycle_action(
+                    &client, &store2, &org2, &ks2, &sid2, &origin, action, &[], None, false, exp_time
+                )
+                .await
+                .unwrap_err(),
+                HostControlError::SpaceExpired
+            );
+        }
+        assert_eq!(register_hits.load(Ordering::SeqCst), before_regs);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn local_board_and_unmanaged_remote_room_semantics() {
+        let now = 1_765_700_000_000i64;
+        let (_dir, store, org, _perm, _guest, sid, _inv) =
+            setup_board_with_members("https://dd.denbych.com", now);
+        let secrets = Arc::new(MockSecretStore::default());
+        let key_store = SecretStoreSpaceKeyStore::new(secrets);
+        let client = host_http_client().unwrap();
+
+        // Unmanaged remote room (409 without key) refuses lifecycle mutation.
+        assert_eq!(
+            execute_lifecycle_action(
+                &client,
+                &store,
+                &org,
+                &key_store,
+                &sid,
+                "https://dd.denbych.com",
+                SpaceControlAction::Pause,
+                &[],
+                None,
+                true,
+                now + 10,
+            )
+            .await
+            .unwrap_err(),
+            HostControlError::CredentialMissing
+        );
+        assert_eq!(store.load_space_document(&sid).unwrap().unwrap().space.state, SpaceState::Active);
+
+        // Purely local board works without network calls.
+        let p = execute_lifecycle_action(
+            &client,
+            &store,
+            &org,
+            &key_store,
+            &sid,
+            "https://dd.denbych.com",
+            SpaceControlAction::Pause,
+            &[],
+            None,
+            false,
+            now + 11,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.scope, LifecycleExecutionScope::Local);
+        assert!(!p.server_confirmed);
+        assert_eq!(p.state, SpaceState::Paused);
+
+        let s = execute_lifecycle_action(
+            &client,
+            &store,
+            &org,
+            &key_store,
+            &sid,
+            "https://dd.denbych.com",
+            SpaceControlAction::Save,
+            &[],
+            None,
+            false,
+            now + 12,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.state, SpaceState::Paused);
+        assert!(s.converted_from_board);
+
+        let r = execute_lifecycle_action(
+            &client,
+            &store,
+            &org,
+            &key_store,
+            &sid,
+            "https://dd.denbych.com",
+            SpaceControlAction::Reopen,
+            &[],
+            None,
+            false,
+            now + 13,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.state, SpaceState::Active);
+
+        let d = execute_lifecycle_action(
+            &client,
+            &store,
+            &org,
+            &key_store,
+            &sid,
+            "https://dd.denbych.com",
+            SpaceControlAction::Delete,
+            &[],
+            None,
+            false,
+            now + 14,
+        )
+        .await
+        .unwrap();
+        assert_eq!(d.state, SpaceState::Closed);
+        assert!(store.is_closed_space(&sid).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_error_after_server_200_returns_local_persist_failed_and_preserves_credential() {
+        use std::os::unix::fs::PermissionsExt;
+        let (origin, srv) = spawn_http_mock(|method, path, _auth, _body| {
+            if method == "DELETE" {
+                (200, serde_json::json!({ "ok": true, "state": "closed" }).to_string(), vec![])
+            } else if path.ends_with("/pause") {
+                (200, serde_json::json!({ "state": "paused", "expiresAtMs": null }).to_string(), vec![])
+            } else {
+                (200, serde_json::json!({ "state": "paused", "expiresAtMs": null }).to_string(), vec![])
+            }
+        })
+        .await;
+        let now = 1_765_700_000_000i64;
+        let (dir, store, org, _p, _g, sid, _inv) = setup_board_with_members(&origin, now);
+        let secrets = Arc::new(MockSecretStore::default());
+        let key_store = SecretStoreSpaceKeyStore::new(secrets);
+        key_store
+            .save_host_credential(&SpaceHostCredential {
+                origin: origin.clone(),
+                space_id: sid.clone(),
+                organizer_device_id: org.device_id.clone(),
+                token: make_token(0x88),
+            })
+            .unwrap();
+        let client = host_http_client().unwrap();
+        let spaces_dir = dir.path().join("spaces");
+        let orig_perms = std::fs::metadata(&spaces_dir).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_mode(0o500);
+        std::fs::set_permissions(&spaces_dir, ro_perms).unwrap();
+
+        let err = execute_lifecycle_action(
+            &client, &store, &org, &key_store, &sid, &origin, SpaceControlAction::Pause, &[], None, false, now + 10
+        )
+        .await;
+        std::fs::set_permissions(&spaces_dir, orig_perms.clone()).unwrap();
+
+        // On non-root Unix, read-only dir blocks save/delete -> LocalPersistFailed & credential preserved.
+        if err.is_err() {
+            assert_eq!(err.unwrap_err(), HostControlError::LocalPersistFailed);
+            assert!(key_store.load_host_credential(&sid).unwrap().is_some());
+
+            // Retry Pause after restoring permissions succeeds.
+            assert_eq!(
+                execute_lifecycle_action(
+                    &client, &store, &org, &key_store, &sid, &origin, SpaceControlAction::Pause, &[], None, false, now + 20
+                )
+                .await
+                .unwrap()
+                .state,
+                SpaceState::Paused
+            );
+
+            // Now test partial Delete failure (tombstone written, doc delete fails) and idempotent retry.
+            let mut ro_perms2 = orig_perms.clone();
+            ro_perms2.set_mode(0o500);
+            std::fs::set_permissions(&spaces_dir, ro_perms2).unwrap();
+            let del_err = execute_lifecycle_action(
+                &client, &store, &org, &key_store, &sid, &origin, SpaceControlAction::Delete, &[], None, false, now + 21
+            )
+            .await;
+            std::fs::set_permissions(&spaces_dir, orig_perms).unwrap();
+            assert_eq!(del_err.unwrap_err(), HostControlError::LocalPersistFailed);
+            assert!(key_store.load_host_credential(&sid).unwrap().is_some());
+
+            // Retry Delete completes local cleanup and only then removes credential.
+            assert_eq!(
+                execute_lifecycle_action(
+                    &client, &store, &org, &key_store, &sid, &origin, SpaceControlAction::Delete, &[], None, false, now + 22
+                )
+                .await
+                .unwrap()
+                .state,
+                SpaceState::Closed
+            );
+            assert!(store.load_space_document(&sid).unwrap().is_none());
+            assert!(key_store.load_host_credential(&sid).unwrap().is_none());
+        }
+        srv.abort();
+    }
 }

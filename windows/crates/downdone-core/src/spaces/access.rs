@@ -579,7 +579,26 @@ impl<'a> SharedSpaceAccessController<'a> {
         now_ms: i64,
     ) -> Result<SpaceClosedTombstone, SharedSpaceAccessError> {
         let _guard = self.lock.lock().expect("access controller lock");
-        let doc = self.load_live_document_locked(space_id, now_ms)?;
+        let existing_tombstone = self
+            .store
+            .load_tombstones()?
+            .into_iter()
+            .find(|t| t.space_id == space_id);
+        let doc = self.store.load_space_document(space_id)?;
+        if let Some(tombstone) = existing_tombstone {
+            // Complete an interrupted deletion if the tombstone was persisted
+            // before deleting the space document failed on disk.
+            if let Some(leftover) = doc {
+                require_organizer(&leftover, actor_device_id)?;
+                self.store.delete_space_document(space_id)?;
+                return Ok(tombstone);
+            }
+            return Err(SharedSpaceAccessError::SpaceClosed);
+        }
+        let doc = doc.ok_or(SharedSpaceAccessError::SpaceNotFound)?;
+        if doc.space.state == SpaceState::Closed {
+            return Err(SharedSpaceAccessError::SpaceClosed);
+        }
         require_organizer(&doc, actor_device_id)?;
 
         {
