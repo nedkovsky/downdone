@@ -55,10 +55,62 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
     request();
   }
 
+  function applyZoneDelta(page, revision) {
+    const delta = page.zone_delta;
+    if (awaiting || !latest || version !== 2 || latest.catalog_version !== 2 ||
+        latest.access_generation === undefined || page.replacement !== undefined ||
+        delta === null || typeof delta !== 'object' || Array.isArray(delta) ||
+        page.base !== String(committed) || revision !== committed + 1n) return false;
+    if (delta.version !== 1 || delta.kind !== 'move_zone' ||
+        delta.access_generation !== latest.access_generation || !identifier(delta.zone_id) ||
+        !uint64(delta.base_zone_revision) || !uint64(delta.zone_revision) ||
+        delta.base_zone_revision === '0' || delta.zone_revision === '0' ||
+        BigInt(delta.zone_revision) !== BigInt(delta.base_zone_revision) + 1n ||
+        !Array.isArray(delta.items)) return false;
+    const zoneIndex = latest.zones.findIndex(z => z.zone_id === delta.zone_id);
+    if (zoneIndex < 0) return false;
+    const zone = latest.zones[zoneIndex];
+    if (zone.revision !== delta.base_zone_revision) return false;
+    if (!Number.isFinite(delta.board_x) || !Number.isFinite(delta.board_y)) return false;
+    const nextZone = { ...zone, revision: delta.zone_revision, board_x: delta.board_x, board_y: delta.board_y };
+    if (!geometry(nextZone)) return false;
+    const updates = new Map();
+    for (const entry of delta.items) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry) ||
+          !identifier(entry.item_id) || updates.has(entry.item_id) ||
+          !Number.isFinite(entry.board_x) || !Number.isFinite(entry.board_y)) return false;
+      updates.set(entry.item_id, { board_x: entry.board_x, board_y: entry.board_y });
+    }
+    let matched = 0;
+    const nextItems = updates.size === 0 ? latest.items : latest.items.slice();
+    for (let i = 0; i < latest.items.length; i++) {
+      const item = latest.items[i];
+      if (item.zone_id !== delta.zone_id) continue;
+      const update = updates.get(item.item_id);
+      if (!update) return false;
+      const nextItem = { ...item, board_x: update.board_x, board_y: update.board_y };
+      if (!geometry(nextItem)) return false;
+      nextItems[i] = nextItem;
+      matched++;
+    }
+    if (matched !== updates.size) return false;
+    const nextZones = latest.zones.slice();
+    nextZones[zoneIndex] = nextZone;
+    committed = revision;
+    latest = { ...latest, revision: page.revision, zones: nextZones, items: nextItems };
+    publish(latest);
+    return true;
+  }
+
   function change(page) {
     if (!uint64(page.revision)) invalid();
     const revision = BigInt(page.revision);
     if (revision > wanted) wanted = revision;
+    if (page.zone_delta !== undefined) {
+      if (applyZoneDelta(page, revision)) return;
+      if (wanted > committed && !awaiting) request();
+      return;
+    }
     const row = page.replacement;
     if (!awaiting && latest && page.base === String(committed) && revision === committed + 1n &&
         row?.zone_id == null && validItem(row, latest.access_generation)) {

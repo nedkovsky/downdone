@@ -5336,6 +5336,222 @@ struct VerifyStage7Spaces {
             await check(viewerRejected, "viewer sendZoneCommand throws")
             await viewer.stop()
         }
+
+        // 4. Portable zone_delta v1 vectors, alternation, and 50 ms ACK timer cancellation.
+        let vecURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("fixtures/stage7/zone-delta-vectors.json")
+        let vecData = try Data(contentsOf: vecURL)
+        let vecRoot = try JSONSerialization.jsonObject(with: vecData) as! [String: Any]
+        let vecSpaceId = vecRoot["space_id"] as! String
+
+        func loadSnap(_ raw: [String: Any]) throws -> SharedSpaceGuestSession.Snapshot {
+            let zones = raw["zones"] as! [[String: Any]]
+            let items = raw["items"] as! [[String: Any]]
+            var reader = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: vecSpaceId)
+            var result: SharedSpaceGuestSession.Snapshot?
+            var offset = 0
+            while offset < zones.count {
+                let end = min(offset + 200, zones.count)
+                var page: [String: Any] = [
+                    "type": "SPACE_CATALOG_SNAPSHOT", "catalog_version": 2,
+                    "zone_commands_version": raw["zone_commands_version"] ?? 1,
+                    "space_id": vecSpaceId, "revision": raw["revision"]!,
+                    "access_generation": raw["access_generation"]!,
+                    "space": raw["space"]!, "offset": offset,
+                    "zones": Array(zones[offset..<end]), "items": [],
+                ]
+                if end < zones.count + items.count { page["next"] = end }
+                switch try reader.append(jsonData(page)) {
+                case .complete(let s): result = s
+                case .request: break
+                }
+                offset = end
+            }
+            var itemIdx = 0
+            while itemIdx < items.count {
+                let end = min(itemIdx + 200, items.count)
+                var page: [String: Any] = [
+                    "type": "SPACE_CATALOG_SNAPSHOT", "catalog_version": 2,
+                    "zone_commands_version": raw["zone_commands_version"] ?? 1,
+                    "space_id": vecSpaceId, "revision": raw["revision"]!,
+                    "access_generation": raw["access_generation"]!,
+                    "space": raw["space"]!, "offset": offset,
+                    "zones": [], "items": Array(items[itemIdx..<end]),
+                ]
+                if end < items.count { page["next"] = offset + (end - itemIdx) }
+                switch try reader.append(jsonData(page)) {
+                case .complete(let s): result = s
+                case .request: break
+                }
+                offset += (end - itemIdx)
+                itemIdx = end
+            }
+            return result!
+        }
+
+        for vec in vecRoot["valid"] as! [[String: Any]] {
+            let name = vec["name"] as! String
+            var base = vec["base_snapshot"] as! [String: Any]
+            var changes = (vec["changes"] as? [[String: Any]]) ?? []
+            var expectedRev = vec["expected_revision"] as? String ?? ""
+            var expectedZones = vec["expected_zones"] as? [[String: Any]] ?? []
+            var expectedItems = vec["expected_items"] as? [[String: Any]] ?? []
+            if let count = vec["generated_child_count"] as? Int {
+                let tpl = base["child_template"] as! [String: Any]
+                var zones = base["zones"] as! [[String: Any]]
+                let zone = zones[0]
+                let zId = zone["zone_id"] as! String
+                let zx = (zone["board_x"] as! NSNumber).doubleValue
+                let zy = (zone["board_y"] as! NSNumber).doubleValue
+                let prefix = tpl["prefix"] as! String
+                let sx = (tpl["local_x_step"] as! NSNumber).doubleValue
+                let sy = (tpl["local_y_step"] as! NSNumber).doubleValue
+                let gen = base["access_generation"] as! String
+                let baseZRev = UInt64(zone["revision"] as! String)!
+                var items = base["items"] as! [[String: Any]]
+                var locals: [(id: String, lx: Double, ly: Double, rev: String)] = []
+                for i in 0..<count {
+                    let lx = 10 + Double(i % 10) * sx
+                    let ly = 15 + Double(i / 10) * sy
+                    let iid = "\(prefix)\(i)"
+                    let ir = String(baseZRev + UInt64(i))
+                    locals.append((iid, lx, ly, ir))
+                    items.append([
+                        "item_id": iid, "author_device_id": "host-a", "kind": "note",
+                        "title": "Card \(i)", "zone_id": zId, "item_revision": ir,
+                        "access_generation": gen, "board_x": zx + lx, "board_y": zy + ly,
+                        "board_width": tpl["width"]!, "board_height": tpl["height"]!,
+                        "board_z_index": (tpl["z_index_base"] as! Int) + i,
+                    ])
+                }
+                base["items"] = items
+                base.removeValue(forKey: "child_template")
+                var rev = UInt64(base["revision"] as! String)!
+                var zRev = baseZRev
+                let origins = vec["move_origins"] as! [[String: Any]]
+                for o in origins {
+                    let ox = (o["x"] as! NSNumber).doubleValue
+                    let oy = (o["y"] as! NSNumber).doubleValue
+                    changes.append([
+                        "type": "SPACE_CATALOG_CHANGED", "base": String(rev), "revision": String(rev + 1),
+                        "zone_delta": [
+                            "version": 1, "kind": "move_zone", "access_generation": gen,
+                            "zone_id": zId, "base_zone_revision": String(zRev),
+                            "zone_revision": String(zRev + 1), "board_x": ox, "board_y": oy,
+                            "items": locals.map { ["item_id": $0.id, "board_x": ox + $0.lx, "board_y": oy + $0.ly] },
+                        ] as [String: Any],
+                    ])
+                    rev += 1
+                    zRev += 1
+                }
+                let last = origins.last!
+                let lx0 = (last["x"] as! NSNumber).doubleValue
+                let ly0 = (last["y"] as! NSNumber).doubleValue
+                zones[0]["revision"] = String(zRev)
+                zones[0]["board_x"] = lx0
+                zones[0]["board_y"] = ly0
+                expectedRev = String(rev)
+                expectedZones = zones
+                expectedItems = items.map { it in
+                    let id = it["item_id"] as! String
+                    if let l = locals.first(where: { $0.id == id }) {
+                        return ["item_id": id, "board_x": lx0 + l.lx, "board_y": ly0 + l.ly,
+                                "item_revision": l.rev, "zone_id": zId]
+                    }
+                    return ["item_id": id, "board_x": it["board_x"]!, "board_y": it["board_y"]!,
+                            "item_revision": it["item_revision"]!, "zone_id": it["zone_id"] ?? NSNull()]
+                }
+            }
+            var snap = try loadSnap(base)
+            var ok = true
+            for ch in changes {
+                guard let next = SharedSpaceGuestSession.applyZoneDeltaFrameForTesting(jsonData(ch), to: snap) else {
+                    ok = false; break
+                }
+                snap = next
+            }
+            await check(ok && String(snap.revision) == expectedRev && snap.supportsZoneCommands,
+                  "zone_delta vector \(name) applied cleanly")
+            if ok {
+                for ez in expectedZones {
+                    let az = snap.zones.first { $0.zoneId == ez["zone_id"] as! String }
+                    await check(az != nil && az!.revision == ez["revision"] as! String
+                          && az!.boardX == (ez["board_x"] as! NSNumber).doubleValue
+                          && az!.boardY == (ez["board_y"] as! NSNumber).doubleValue,
+                          "zone_delta vector \(name) zone \(ez["zone_id"]!) exact")
+                }
+                var itemsMatch = snap.items.count == expectedItems.count
+                for ei in expectedItems where itemsMatch {
+                    guard let ai = snap.items.first(where: { $0.itemId == ei["item_id"] as! String }) else {
+                        itemsMatch = false; break
+                    }
+                    let ezId = ei["zone_id"] as? String
+                    itemsMatch = ai.boardX == (ei["board_x"] as! NSNumber).doubleValue
+                        && ai.boardY == (ei["board_y"] as! NSNumber).doubleValue
+                        && ai.itemRevision == ei["item_revision"] as? String
+                        && ai.zoneId == ezId
+                }
+                await check(itemsMatch, "zone_delta vector \(name) all items exact")
+            }
+        }
+
+        let fbSnap = try loadSnap(vecRoot["fallback_base_snapshot"] as! [String: Any])
+        for fc in vecRoot["fallback_cases"] as! [[String: Any]] {
+            let name = fc["name"] as! String
+            let ch = fc["change"] as! [String: Any]
+            await check(SharedSpaceGuestSession.applyZoneDeltaFrameForTesting(jsonData(ch), to: fbSnap) == nil,
+                  "zone_delta fallback vector \(name) rejected without mutation")
+        }
+
+        // Live MockGuestTransport: delta cancels 50 ms ACK fallback timer and triggers 0 SPACE_SYNC_REQUEST.
+        do {
+            let dGuest = try SharedSpaceGuestSession(link: invite, name: "DeltaGuest", pin: "0429")
+            let dt = MockGuestTransport()
+            let dRun = Task { try? await dGuest.runCatalogForTesting(role: .member, transport: dt) }
+            defer { Task { await dGuest.stop() }; dRun.cancel() }
+            for _ in 0..<50 where dt.popSent().isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            let dBase = try store.loadSpaceDocument(spaceId: sid)!
+            dt.deliver(snapshotJSON(from: dBase, flag: 1))
+            for _ in 0..<50 where !(await dGuest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+            _ = dt.popSent()
+            let mvTask = Task { try await dGuest.sendZoneCommand(.moveZone(zoneId: "z-b", worldOrigin: .init(x: 42, y: -13)), timeoutSeconds: 2, syncFallbackSeconds: 0.05) }
+            var mvFrameOpt: Data?
+            for _ in 0..<100 {
+                if let f = dt.popSent().first(where: { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["type"] as? String == "SPACE_ZONE_COMMAND" }) {
+                    mvFrameOpt = f
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard let mvFrame = mvFrameOpt else {
+                await check(false, "no frame sent for delta ACK timer test"); mvTask.cancel(); return
+            }
+            let mvOp = try JSONDecoder().decode(SpaceOperation.self, from: Data((try JSONSerialization.jsonObject(with: mvFrame) as! [String: String])["operation"]!.utf8))
+            let targetRev = dBase.space.catalogRevision + 1
+            let z = dBase.canvas!.zones.first { $0.zoneId == "z-b" }!
+            let children = dBase.items.filter { !$0.deleted && $0.zoneId == "z-b" }
+            let dx = 42 - z.boardPosition.x
+            let dy = -13 - z.boardPosition.y
+            let childDeltas: [[String: Any]] = children.map { item in
+                let wp = dBase.worldPosition(for: item)!
+                return ["item_id": item.itemId, "board_x": wp.x + dx, "board_y": wp.y + dy]
+            }
+            dt.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": mvOp.opId, "status": "applied", "revision": String(targetRev)]))
+            dt.deliver(jsonData([
+                "type": "SPACE_CATALOG_CHANGED", "base": String(dBase.space.catalogRevision), "revision": String(targetRev),
+                "zone_delta": [
+                    "version": 1, "kind": "move_zone", "access_generation": String(dBase.space.accessGeneration),
+                    "zone_id": "z-b", "base_zone_revision": String(z.revision), "zone_revision": String(z.revision + 1),
+                    "board_x": 42, "board_y": -13, "items": childDeltas,
+                ] as [String: Any],
+            ]))
+            let mvOut = try await mvTask.value
+            try await Task.sleep(for: .milliseconds(110))
+            let afterFrames = dt.popSent()
+            await check(mvOut.status == "applied" && mvOut.synced && !afterFrames.contains(SharedSpaceGuestSession.CatalogReader.firstRequest),
+                  "Swift guest delta cancels 50 ms ACK fallback timer (0 SPACE_SYNC_REQUEST)")
+            await dGuest.stop()
+        }
         #endif
     }
 }

@@ -595,3 +595,117 @@ test('Windows guest signs and sends all 8 zone actions, verifies signatures abov
     tiny.publish('1');
     await assert.rejects(() => tiny.guest.sendZoneCommand({ action: 'dissolve_zone', zone_id: 'z-a' }));
   });
+
+test('zone_delta v1 vectors apply atomically on Windows catalogReader and cancel 50 ms ACK timer',
+  { timeout: 5000 }, async t => {
+    const { readFileSync } = await import('node:fs');
+    const dv = JSON.parse(readFileSync(new URL('../../../../fixtures/stage7/zone-delta-vectors.json', import.meta.url), 'utf8'));
+    const toBuf = (o: unknown) => new TextEncoder().encode(JSON.stringify(o)).buffer;
+    const decode = (b: unknown) => JSON.parse(new TextDecoder().decode(b as Uint8Array));
+
+    const load = (reader: ReturnType<typeof catalogReader>, base: typeof dv.fallback_base_snapshot) => {
+      const pages: Record<string, unknown>[] = [];
+      let offset = 0;
+      while (offset < base.zones.length) {
+        const chunk = base.zones.slice(offset, offset + 200);
+        const nextOffset = offset + chunk.length;
+        pages.push({
+          type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: base.zone_commands_version,
+          space_id: dv.space_id, revision: base.revision, access_generation: base.access_generation,
+          space: base.space, offset, zones: chunk, items: [],
+          ...(nextOffset < base.zones.length + base.items.length ? { next: nextOffset } : {}),
+        });
+        offset = nextOffset;
+      }
+      let itemIdx = 0;
+      while (itemIdx < base.items.length) {
+        const chunk = base.items.slice(itemIdx, itemIdx + 200);
+        const nextOffset = offset + chunk.length;
+        pages.push({
+          type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: base.zone_commands_version,
+          space_id: dv.space_id, revision: base.revision, access_generation: base.access_generation,
+          space: base.space, offset, zones: [], items: chunk,
+          ...(itemIdx + chunk.length < base.items.length ? { next: nextOffset } : {}),
+        });
+        offset = nextOffset;
+        itemIdx += chunk.length;
+      }
+      reader.refresh();
+      for (const p of pages) reader.read(toBuf(p));
+    };
+
+    for (const vec of dv.valid) {
+      if (vec.generated_child_count) continue; // covered in full in verify-space-zone-commands.mjs & Swift; test fixed + fallback below
+      const reqs: unknown[] = [];
+      const pubs: ReturnType<typeof reader.currentCatalog>[] = [];
+      const reader = catalogReader(b => reqs.push(decode(b)), s => pubs.push(s), undefined, dv.space_id);
+      load(reader, vec.base_snapshot);
+      const reqBefore = reqs.length;
+      for (const ch of vec.changes) reader.read(toBuf(ch));
+      assert.equal(reqs.length, reqBefore, vec.name);
+      assert.equal(pubs.at(-1)?.revision, vec.expected_revision, vec.name);
+      assert.deepEqual(pubs.at(-1)?.zones, vec.expected_zones, vec.name);
+      assert.equal(reader.canSendZoneCommands(), true, vec.name);
+    }
+
+    for (const fc of dv.fallback_cases) {
+      const reqs: unknown[] = [];
+      const pubs: ReturnType<typeof reader.currentCatalog>[] = [];
+      const reader = catalogReader(b => reqs.push(decode(b)), s => pubs.push(s), undefined, dv.space_id);
+      load(reader, dv.fallback_base_snapshot);
+      const reqBefore = reqs.length;
+      const pubBefore = pubs.length;
+      reader.read(toBuf(fc.change));
+      assert.equal(pubs.length, pubBefore, fc.name);
+      assert.equal(reqs.length, reqBefore + (fc.expect_refresh ? 1 : 0), fc.name);
+    }
+
+    // Live connectSpaceGuest: move_zone + SPACE_ZONE_RESULT + zone_delta keeps 0 SPACE_SYNC_REQUEST even after 110 ms.
+    const events: GuestChannelEvent[] = [];
+    const writes: Record<string, unknown>[] = [];
+    const bus = new EventEmitter();
+    const outgoing = on(bus, 'join');
+    const socket = { send: (raw: string) => bus.emit('join', JSON.parse(raw)), close() {} };
+    const incoming = (msg: unknown) => (socket as unknown as { onmessage: (e: { data: string }) => void }).onmessage({ data: JSON.stringify(msg) });
+    const peer = { close() {}, ondatachannel: (_e: { channel: unknown }) => {} };
+    const channel = {
+      label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null,
+      readyState: 'open', binaryType: '',
+      close() { this.readyState = 'closed'; },
+      send(data: Uint8Array) { writes.push(decode(data)); },
+      onmessage: (_e: { data: ArrayBuffer }) => {},
+    };
+    const guest = connectSpaceGuest('https://dd.denbych.com/space/space-delta-vectors?i=test#' + randomBytes(32).toString('base64url'),
+      'Guest', '0023', e => events.push(e), () => peer as unknown as RTCPeerConnection, () => socket as unknown as WebSocket);
+    t.after(guest.close);
+    incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+    const { deviceId } = (await outgoing.next()).value[0];
+    incoming({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+    incoming({ type: 'SPACE_ADMITTED', peerId: deviceId, role: 'member', organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+    peer.ondatachannel({ channel });
+    const base = dv.fallback_base_snapshot;
+    channel.onmessage({ data: toBuf({
+      type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
+      space_id: dv.space_id, revision: base.revision, access_generation: base.access_generation,
+      space: base.space, offset: 0, zones: base.zones, items: base.items,
+    }) });
+    const syncBefore = writes.filter(w => w.type === 'SPACE_SYNC_REQUEST').length;
+    const p = guest.sendZoneCommand({ action: 'move_zone', zone_id: 'z-a', world_origin: { x: 25, y: -35 } });
+    while (!writes.some(w => w.type === 'SPACE_ZONE_COMMAND')) await new Promise(r => setTimeout(r, 1));
+    const cmd = writes.find(w => w.type === 'SPACE_ZONE_COMMAND')!;
+    const id = JSON.parse(cmd.operation as string).op_id;
+    channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id, status: 'applied', revision: '11' }) });
+    channel.onmessage({ data: toBuf({
+      type: 'SPACE_CATALOG_CHANGED', base: '10', revision: '11',
+      zone_delta: {
+        version: 1, kind: 'move_zone', access_generation: '7', zone_id: 'z-a',
+        base_zone_revision: '2', zone_revision: '3', board_x: 25, board_y: -35,
+        items: [{ item_id: 'a-1', board_x: 45, board_y: -15 }, { item_id: 'a-2', board_x: 165, board_y: -15 }],
+      },
+    }) });
+    const out = await p;
+    assert.equal(out.status, 'applied');
+    assert.equal(out.synced, true);
+    await new Promise(r => setTimeout(r, 110));
+    assert.equal(writes.filter(w => w.type === 'SPACE_SYNC_REQUEST').length, syncBefore);
+  });

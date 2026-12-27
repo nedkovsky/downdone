@@ -266,6 +266,17 @@ extension SharedSpaceGuestSession {
                   let prior = old.itemRevision.flatMap(UInt64.init) else { return false }
             return value > prior
         }
+
+        fileprivate func withPosition(boardX: Double, boardY: Double) -> Self {
+            Self(
+                itemId: itemId, authorDeviceId: authorDeviceId, title: title, kind: kind,
+                noteText: noteText, linkUrl: linkUrl, ownerDisplayName: ownerDisplayName,
+                availability: availability, itemRevision: itemRevision,
+                accessGeneration: accessGeneration, zoneId: zoneId, deleted: deleted,
+                fileSizeBytes: fileSizeBytes, boardX: boardX, boardY: boardY,
+                boardWidth: boardWidth, boardHeight: boardHeight, boardZIndex: boardZIndex
+            )
+        }
     }
 
     struct CatalogZone: Decodable, Sendable {
@@ -918,12 +929,178 @@ extension SharedSpaceGuestSession {
         return opId
     }
 
+    struct ZoneDeltaItem: Sendable {
+        let itemId: String
+        let boardX: Double
+        let boardY: Double
+    }
+
+    struct ZoneDelta: Sendable {
+        let version: Int
+        let kind: String
+        let accessGeneration: String
+        let zoneId: String
+        let baseZoneRevision: String
+        let zoneRevision: String
+        let boardX: Double
+        let boardY: Double
+        let items: [ZoneDeltaItem]
+    }
+
     private struct Change: Decodable {
         let type: String
         let revision: String
         let base: String?
+        let replacementPresent: Bool
         let replacement: CatalogItem?
+        let zoneDeltaPresent: Bool
+        let zoneDelta: ZoneDelta?
+
+        private enum CodingKeys: String, CodingKey {
+            case type, revision, base, replacement, zoneDelta
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            type = try c.decode(String.self, forKey: .type)
+            revision = try c.decode(String.self, forKey: .revision)
+            base = try? c.decode(String.self, forKey: .base)
+            replacementPresent = c.contains(.replacement)
+            replacement = replacementPresent ? (try? c.decode(CatalogItem.self, forKey: .replacement)) : nil
+            zoneDeltaPresent = c.contains(.zoneDelta)
+            if zoneDeltaPresent, let raw = try? c.decode(RawZoneDelta.self, forKey: .zoneDelta) {
+                zoneDelta = raw.toZoneDelta()
+            } else {
+                zoneDelta = nil
+            }
+        }
+
+        private struct RawZoneDelta: Decodable {
+            let version: OptionalZoneCommandsVersion
+            let kind: String
+            let accessGeneration: String
+            let zoneId: String
+            let baseZoneRevision: String
+            let zoneRevision: String
+            let boardX: Double
+            let boardY: Double
+            let items: [RawItem]
+
+            struct RawItem: Decodable {
+                let itemId: String
+                let boardX: Double
+                let boardY: Double
+            }
+
+            func toZoneDelta() -> ZoneDelta? {
+                guard version.isV1, boardX.isFinite, boardY.isFinite else { return nil }
+                var parsed = [ZoneDeltaItem]()
+                parsed.reserveCapacity(items.count)
+                for item in items {
+                    guard item.boardX.isFinite, item.boardY.isFinite else { return nil }
+                    parsed.append(ZoneDeltaItem(itemId: item.itemId, boardX: item.boardX, boardY: item.boardY))
+                }
+                return ZoneDelta(
+                    version: 1,
+                    kind: kind,
+                    accessGeneration: accessGeneration,
+                    zoneId: zoneId,
+                    baseZoneRevision: baseZoneRevision,
+                    zoneRevision: zoneRevision,
+                    boardX: boardX,
+                    boardY: boardY,
+                    items: parsed
+                )
+            }
+        }
     }
+
+    static func applyZoneDelta(
+        _ delta: ZoneDelta,
+        base: String?,
+        revision: UInt64,
+        to previous: Snapshot
+    ) -> Snapshot? {
+        guard let generation = previous.accessGeneration,
+              revision > 0, revision - 1 == previous.revision,
+              base == String(previous.revision),
+              delta.version == 1, delta.kind == "move_zone",
+              delta.accessGeneration == String(generation),
+              (try? SharedSpaceValidator.validateIdentifier(delta.zoneId, field: "zone_id")) != nil,
+              let baseZoneRev = UInt64(delta.baseZoneRevision), baseZoneRev > 0,
+              String(baseZoneRev) == delta.baseZoneRevision,
+              let newZoneRev = UInt64(delta.zoneRevision), newZoneRev > 0,
+              String(newZoneRev) == delta.zoneRevision,
+              baseZoneRev < UInt64.max, newZoneRev == baseZoneRev + 1,
+              let zoneIndex = previous.zones.firstIndex(where: { $0.zoneId == delta.zoneId }) else {
+            return nil
+        }
+        let zone = previous.zones[zoneIndex]
+        guard zone.revision == delta.baseZoneRevision,
+              delta.boardX.isFinite, delta.boardY.isFinite,
+              SpaceBoardPosition(x: delta.boardX, y: delta.boardY, width: zone.boardWidth,
+                                 height: zone.boardHeight, zIndex: zone.boardZIndex).isValidCanvasFrame else {
+            return nil
+        }
+        var updates = [String: (x: Double, y: Double)](minimumCapacity: delta.items.count)
+        for entry in delta.items {
+            guard (try? SharedSpaceValidator.validateIdentifier(entry.itemId, field: "item_id")) != nil,
+                  entry.boardX.isFinite, entry.boardY.isFinite,
+                  updates[entry.itemId] == nil else {
+                return nil
+            }
+            updates[entry.itemId] = (entry.boardX, entry.boardY)
+        }
+        var matched = 0
+        var nextItems = previous.items
+        for i in nextItems.indices {
+            let item = nextItems[i]
+            guard item.zoneId == delta.zoneId else { continue }
+            guard let update = updates[item.itemId],
+                  let width = item.boardWidth, let height = item.boardHeight, let zIndex = item.boardZIndex,
+                  SpaceBoardPosition(x: update.x, y: update.y, width: width, height: height,
+                                     zIndex: zIndex).isValidCanvasFrame else {
+                return nil
+            }
+            nextItems[i] = item.withPosition(boardX: update.x, boardY: update.y)
+            matched += 1
+        }
+        guard matched == updates.count else { return nil }
+        var nextZones = previous.zones
+        nextZones[zoneIndex] = CatalogZone(
+            zoneId: zone.zoneId, title: zone.title, revision: delta.zoneRevision,
+            boardX: delta.boardX, boardY: delta.boardY, boardWidth: zone.boardWidth,
+            boardHeight: zone.boardHeight, boardZIndex: zone.boardZIndex
+        )
+        return Snapshot(
+            revision: revision,
+            title: previous.title,
+            preferredView: previous.preferredView,
+            pageCount: 0,
+            items: nextItems,
+            zones: nextZones,
+            accessGeneration: previous.accessGeneration,
+            supportsZoneCommands: previous.supportsZoneCommands
+        )
+    }
+
+    #if DEBUG
+    /// Decode and apply a `SPACE_CATALOG_CHANGED` `zone_delta` frame for deterministic vector tests.
+    static func applyZoneDeltaFrameForTesting(_ data: Data, to previous: Snapshot) -> Snapshot? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard data.count <= 65_536,
+              let change = try? decoder.decode(Change.self, from: data),
+              change.type == "SPACE_CATALOG_CHANGED",
+              !change.replacementPresent,
+              change.zoneDeltaPresent,
+              let delta = change.zoneDelta,
+              let revision = UInt64(change.revision), String(revision) == change.revision else {
+            return nil
+        }
+        return applyZoneDelta(delta, base: change.base, revision: revision, to: previous)
+    }
+    #endif
 
     private enum Input: Sendable { case guest(Event), channel(P2PTransportEvent) }
 
@@ -1075,21 +1252,32 @@ extension SharedSpaceGuestSession {
         if data.count <= 65536, let change = try? decoder.decode(Change.self, from: data),
            change.type == "SPACE_CATALOG_CHANGED", let revision = UInt64(change.revision), String(revision) == change.revision {
             wanted = max(wanted, revision)
-            if !catalogRefreshing, let previous = latestSnapshot, revision > 0, revision - 1 == previous.revision,
-               change.base == String(previous.revision), let item = change.replacement,
-               let index = previous.items.firstIndex(where: { $0.itemId == item.itemId }),
-               item.canReplace(previous.items[index], generation: previous.accessGeneration) {
-                var items = previous.items
-                items[index] = item
-                let snapshot = Snapshot(revision: revision, title: previous.title,
-                    preferredView: previous.preferredView, pageCount: 0, items: items,
-                    zones: previous.zones, accessGeneration: previous.accessGeneration,
-                    supportsZoneCommands: previous.supportsZoneCommands)
-                delivered = revision
-                latestSnapshot = snapshot
-                handleZoneCatalogPublished(revision)
-                await onEvent(.snapshot(snapshot))
-                return
+            if !catalogRefreshing, let previous = latestSnapshot {
+                if change.zoneDeltaPresent {
+                    if !change.replacementPresent, let delta = change.zoneDelta,
+                       let snapshot = Self.applyZoneDelta(delta, base: change.base, revision: revision, to: previous) {
+                        delivered = revision
+                        latestSnapshot = snapshot
+                        handleZoneCatalogPublished(revision)
+                        await onEvent(.snapshot(snapshot))
+                        return
+                    }
+                } else if revision > 0, revision - 1 == previous.revision,
+                          change.base == String(previous.revision), let item = change.replacement,
+                          let index = previous.items.firstIndex(where: { $0.itemId == item.itemId }),
+                          item.canReplace(previous.items[index], generation: previous.accessGeneration) {
+                    var items = previous.items
+                    items[index] = item
+                    let snapshot = Snapshot(revision: revision, title: previous.title,
+                        preferredView: previous.preferredView, pageCount: 0, items: items,
+                        zones: previous.zones, accessGeneration: previous.accessGeneration,
+                        supportsZoneCommands: previous.supportsZoneCommands)
+                    delivered = revision
+                    latestSnapshot = snapshot
+                    handleZoneCatalogPublished(revision)
+                    await onEvent(.snapshot(snapshot))
+                    return
+                }
             }
             if !catalogRefreshing, let delivered, wanted > delivered {
                 triggerCatalogRefresh()

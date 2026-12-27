@@ -934,5 +934,229 @@ console.log('PASS  createCatalogReader zone_commands_version matrix and replacem
     h.setSession(h.session);
     assert.equal(h.sender.canSend(), true);
   }
+
+  // Delta arriving after ACK cancels the 50 ms sync fallback timer (0 SPACE_SYNC_REQUEST even past 100 ms).
+  {
+    const h = await makeHarness({ syncFallbackMs: 50, timeoutMs: 500 });
+    h.publishSnapshot({ revision: '10' });
+    const reqBefore = h.requests.length;
+    const p = h.sender.send({ action: 'move_zone', zone_id: 'zone-alpha', world_origin: { x: 42, y: -13 } });
+    while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+    const id = JSON.parse(JSON.parse(decoder.decode(h.sent.pop())).operation).op_id;
+    assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id, status: 'applied', revision: '11' }), true);
+    const zone = fixture.catalog.zones.find(z => z.zone_id === 'zone-alpha');
+    const children = fixture.catalog.items.filter(i => i.zone_id === 'zone-alpha');
+    const dx = 42 - zone.board_x;
+    const dy = -13 - zone.board_y;
+    h.reader.read(encoder.encode(JSON.stringify({
+      type: 'SPACE_CATALOG_CHANGED', base: '10', revision: '11',
+      zone_delta: {
+        version: 1, kind: 'move_zone', access_generation: fixture.catalog.access_generation,
+        zone_id: 'zone-alpha', base_zone_revision: zone.revision,
+        zone_revision: String(BigInt(zone.revision) + 1n),
+        board_x: 42, board_y: -13,
+        items: children.map(i => ({ item_id: i.item_id, board_x: i.board_x + dx, board_y: i.board_y + dy })),
+      },
+    })).buffer);
+    const out = await p;
+    assert.equal(out.status, 'applied');
+    assert.equal(out.synced, true);
+    await new Promise(r => setTimeout(r, 110));
+    assert.equal(h.requests.length, reqBefore, '50 ms ACK fallback timer must stay cancelled after delta apply');
+  }
 }
 console.log('PASS  createSpaceZoneSender lifecycle, races, denial, duplicate, conflict, timeout, and retry');
+
+// ---------------------------------------------------------------------------
+// Portable zone_delta v1 vectors + 50 ms ACK timer cancellation + recovery.
+// ---------------------------------------------------------------------------
+{
+  const toBuf = obj => encoder.encode(JSON.stringify(obj)).buffer;
+  const dv = JSON.parse(readFileSync(new URL('../../../fixtures/stage7/zone-delta-vectors.json', import.meta.url), 'utf8'));
+  const loadSnapshot = (reader, base, spaceId = dv.space_id) => {
+    const pages = [];
+    const allZones = base.zones;
+    const allItems = base.items;
+    let offset = 0;
+    while (offset < allZones.length) {
+      const chunk = allZones.slice(offset, offset + 200);
+      const nextOffset = offset + chunk.length;
+      const hasMore = nextOffset < allZones.length + allItems.length;
+      pages.push({
+        type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2,
+        zone_commands_version: base.zone_commands_version,
+        space_id: spaceId, revision: base.revision, access_generation: base.access_generation,
+        space: base.space, offset, zones: chunk, items: [],
+        ...(hasMore ? { next: nextOffset } : {}),
+      });
+      offset = nextOffset;
+    }
+    let itemIdx = 0;
+    if (allItems.length === 0 && pages.length === 0) {
+      pages.push({
+        type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2,
+        zone_commands_version: base.zone_commands_version,
+        space_id: spaceId, revision: base.revision, access_generation: base.access_generation,
+        space: base.space, offset: 0, zones: [], items: [],
+      });
+    }
+    while (itemIdx < allItems.length) {
+      const chunk = allItems.slice(itemIdx, itemIdx + 200);
+      const nextOffset = offset + chunk.length;
+      const hasMore = itemIdx + chunk.length < allItems.length;
+      pages.push({
+        type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2,
+        zone_commands_version: base.zone_commands_version,
+        space_id: spaceId, revision: base.revision, access_generation: base.access_generation,
+        space: base.space, offset, zones: [], items: chunk,
+        ...(hasMore ? { next: nextOffset } : {}),
+      });
+      offset = nextOffset;
+      itemIdx += chunk.length;
+    }
+    reader.refresh();
+    for (const p of pages) reader.read(toBuf(p));
+  };
+
+  for (const vec of dv.valid) {
+    let base = structuredClone(vec.base_snapshot);
+    let changes = vec.changes ? structuredClone(vec.changes) : [];
+    let expectedZones = vec.expected_zones;
+    let expectedItems = vec.expected_items;
+    let expectedRev = vec.expected_revision;
+    if (vec.generated_child_count) {
+      const tpl = base.child_template;
+      const zone = base.zones[0];
+      const locals = [];
+      for (let i = 0; i < vec.generated_child_count; i++) {
+        const lx = 10 + (i % 10) * tpl.local_x_step;
+        const ly = 15 + Math.floor(i / 10) * tpl.local_y_step;
+        locals.push({ id: `${tpl.prefix}${i}`, lx, ly });
+        base.items.push({
+          item_id: `${tpl.prefix}${i}`, author_device_id: 'host-a', kind: 'note',
+          title: `Card ${i}`, zone_id: zone.zone_id,
+          item_revision: String(BigInt(zone.revision) + BigInt(i)),
+          access_generation: base.access_generation,
+          board_x: zone.board_x + lx, board_y: zone.board_y + ly,
+          board_width: tpl.width, board_height: tpl.height, board_z_index: tpl.z_index_base + i,
+        });
+      }
+      delete base.child_template;
+      let rev = BigInt(base.revision);
+      let zRev = BigInt(zone.revision);
+      for (const origin of vec.move_origins) {
+        const nextRev = rev + 1n;
+        const nextZRev = zRev + 1n;
+        changes.push({
+          type: 'SPACE_CATALOG_CHANGED', base: String(rev), revision: String(nextRev),
+          zone_delta: {
+            version: 1, kind: 'move_zone', access_generation: base.access_generation,
+            zone_id: zone.zone_id, base_zone_revision: String(zRev), zone_revision: String(nextZRev),
+            board_x: origin.x, board_y: origin.y,
+            items: locals.map(l => ({ item_id: l.id, board_x: origin.x + l.lx, board_y: origin.y + l.ly })),
+          },
+        });
+        rev = nextRev;
+        zRev = nextZRev;
+      }
+      const last = vec.move_origins.at(-1);
+      expectedRev = String(rev);
+      expectedZones = [{ ...zone, revision: String(zRev), board_x: last.x, board_y: last.y }];
+      expectedItems = base.items.map(it => {
+        const loc = locals.find(l => l.id === it.item_id);
+        return loc
+          ? { item_id: it.item_id, board_x: last.x + loc.lx, board_y: last.y + loc.ly, item_revision: it.item_revision, zone_id: it.zone_id }
+          : { item_id: it.item_id, board_x: it.board_x, board_y: it.board_y, item_revision: it.item_revision, zone_id: it.zone_id ?? null };
+      });
+    }
+
+    const reqs = [];
+    const pubs = [];
+    const reader = createCatalogReader(f => reqs.push(JSON.parse(decoder.decode(f))), s => pubs.push(s), dv.space_id);
+    loadSnapshot(reader, base);
+    const reqAfterLoad = reqs.length;
+    const pubAfterLoad = pubs.length;
+    for (const ch of changes) reader.read(toBuf(ch));
+    assert.equal(reqs.length, reqAfterLoad, `${vec.name}: must issue 0 SPACE_SYNC_REQUEST on valid zone_delta`);
+    assert.equal(pubs.length, pubAfterLoad + changes.length, `${vec.name}: must publish 1 snapshot per delta`);
+    assert.equal(reader.canSendZoneCommands(), true, `${vec.name}: must preserve zone_commands_version`);
+
+    // Compare field-by-field against a fresh full snapshot at expectedRev.
+    const actual = pubs.at(-1);
+    assert.equal(actual.revision, expectedRev, `${vec.name}: revision`);
+    assert.equal(actual.zones.length, expectedZones.length, `${vec.name}: zone count`);
+    for (const ez of expectedZones) {
+      const az = actual.zones.find(z => z.zone_id === ez.zone_id);
+      assert.deepEqual(az, ez, `${vec.name}: zone ${ez.zone_id}`);
+    }
+    assert.equal(actual.items.length, expectedItems.length, `${vec.name}: item count`);
+    for (const ei of expectedItems) {
+      const ai = actual.items.find(i => i.item_id === ei.item_id);
+      assert.ok(ai, `${vec.name}: missing item ${ei.item_id}`);
+      assert.equal(ai.board_x, ei.board_x, `${vec.name}: item ${ei.item_id} x`);
+      assert.equal(ai.board_y, ei.board_y, `${vec.name}: item ${ei.item_id} y`);
+      assert.equal(ai.item_revision, ei.item_revision, `${vec.name}: item ${ei.item_id} revision`);
+      assert.equal(ai.zone_id ?? null, ei.zone_id, `${vec.name}: item ${ei.item_id} zone_id`);
+    }
+  }
+
+  for (const fc of dv.fallback_cases) {
+    const reqs = [];
+    const pubs = [];
+    const reader = createCatalogReader(f => reqs.push(JSON.parse(decoder.decode(f))), s => pubs.push(s), dv.space_id);
+    loadSnapshot(reader, dv.fallback_base_snapshot);
+    const reqBefore = reqs.length;
+    const pubBefore = pubs.length;
+    const snapBefore = structuredClone(pubs.at(-1));
+    reader.read(toBuf(fc.change));
+    assert.equal(pubs.length, pubBefore, `${fc.name}: must NOT mutate or publish`);
+    assert.deepEqual(reader.currentCatalog(), fc.expect_refresh ? undefined : snapBefore, `${fc.name}: snapshot integrity`);
+    if (fc.expect_refresh) {
+      assert.equal(reqs.length, reqBefore + 1, `${fc.name}: must trigger fallback refresh`);
+      assert.equal(reqs.at(-1).type, 'SPACE_SYNC_REQUEST');
+    } else {
+      assert.equal(reqs.length, reqBefore, `${fc.name}: stale/duplicate must be ignored`);
+    }
+  }
+
+  // Delta <-> replacement alternation preserves exact state without snapshot reload.
+  {
+    const reqs = [];
+    const pubs = [];
+    const reader = createCatalogReader(f => reqs.push(JSON.parse(decoder.decode(f))), s => pubs.push(s), dv.space_id);
+    loadSnapshot(reader, dv.fallback_base_snapshot);
+    const reqAfterLoad = reqs.length;
+    reader.read(toBuf({
+      type: 'SPACE_CATALOG_CHANGED', base: '10', revision: '11',
+      zone_delta: {
+        version: 1, kind: 'move_zone', access_generation: '7', zone_id: 'z-a',
+        base_zone_revision: '2', zone_revision: '3', board_x: 150, board_y: 250,
+        items: [{ item_id: 'a-1', board_x: 170, board_y: 270 }, { item_id: 'a-2', board_x: 290, board_y: 270 }],
+      },
+    }));
+    reader.read(toBuf({
+      type: 'SPACE_CATALOG_CHANGED', base: '11', revision: '12',
+      replacement: {
+        ...dv.fallback_base_snapshot.items.find(i => i.item_id === 'loose-1'),
+        item_revision: '7', title: 'Loose Edited', board_x: 50, board_y: 60,
+      },
+    }));
+    reader.read(toBuf({
+      type: 'SPACE_CATALOG_CHANGED', base: '12', revision: '13',
+      zone_delta: {
+        version: 1, kind: 'move_zone', access_generation: '7', zone_id: 'z-a',
+        base_zone_revision: '3', zone_revision: '4', board_x: -10, board_y: 20,
+        items: [{ item_id: 'a-1', board_x: 10, board_y: 40 }, { item_id: 'a-2', board_x: 130, board_y: 40 }],
+      },
+    }));
+    assert.equal(reqs.length, reqAfterLoad, 'alternating zone_delta and replacement needs 0 sync requests');
+    const final = pubs.at(-1);
+    assert.equal(final.revision, '13');
+    assert.equal(final.zones.find(z => z.zone_id === 'z-a').board_x, -10);
+    assert.equal(final.items.find(i => i.item_id === 'loose-1').title, 'Loose Edited');
+    assert.equal(final.items.find(i => i.item_id === 'loose-1').board_x, 50);
+    assert.equal(final.items.find(i => i.item_id === 'a-1').board_x, 10);
+    assert.equal(reader.canSendZoneCommands(), true);
+  }
+}
+console.log('PASS  zone_delta v1 portable vectors, alternation, and 50 ms ACK timer cancellation');
