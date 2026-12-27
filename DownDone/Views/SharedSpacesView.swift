@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+#if DEBUG
 struct SharedSpacesView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var spacesManager: SharedSpacesManager
@@ -24,9 +25,11 @@ struct SharedSpacesView: View {
     @State private var sortOrder: SharedSpaceSortOrder = .name
     @State private var sortAscending = true
     @State private var copiedInvite = false
-    #if DEBUG
     @State private var showInviteQR = false
-    #endif
+    @State private var manualApproval = false
+    @State private var hostBusy = false
+    @State private var organizerName = Host.current().localizedName ?? "Mac"
+    @State private var deleteId: String?
     @State private var statusBanner: String?
     @State private var showSaveSpaceConfirm = false
     @State private var showCloseSpaceConfirm = false
@@ -39,10 +42,25 @@ struct SharedSpacesView: View {
             ?? spacesManager.spaces.first
     }
 
+    private func performHostAction(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !hostBusy else { return }
+        hostBusy = true
+        spacesManager.lastError = nil
+        statusBanner = nil
+        Task { @MainActor in
+            defer { hostBusy = false }
+            do { try await action() }
+            catch { spacesManager.lastError = L10n.t("Failed") }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             spacesHeaderBar
 
+            if hostBusy {
+                ProgressView().controlSize(.small)
+            }
             if let err = spacesManager.lastError {
                 bannerView(text: err, isError: true) {
                     spacesManager.lastError = nil
@@ -60,6 +78,7 @@ struct SharedSpacesView: View {
                 spaceDetailCard(doc: doc)
             }
         }
+        .disabled(hostBusy)
         .onAppear {
             spacesManager.reloadFromStore()
         }
@@ -76,25 +95,22 @@ struct SharedSpacesView: View {
             Button(L10n.t("Cancel"), role: .cancel) {}
             Button(L10n.t("Save Space")) {
                 guard let spaceId = activeDocument?.space.spaceId else { return }
-                do {
-                    _ = try spacesManager.saveSpace(spaceId: spaceId)
+                performHostAction {
+                    try await spacesManager.changeHostedSpace(.save, spaceId: spaceId)
                     statusBanner = L10n.t("Space saved as a persistent Shared Folder. Temporary invites and browser guests were dropped.")
-                } catch {
-                    spacesManager.lastError = error.localizedDescription
                 }
             }
         } message: {
             Text(L10n.t("Converts this temporary board into a persistent Shared Folder, drops temporary invites and guest sessions, and keeps approved permanent members."))
         }
-        .alert(L10n.t("Close Space for All?"), isPresented: $showCloseSpaceConfirm) {
-            Button(L10n.t("Cancel"), role: .cancel) {}
-            Button(L10n.t("Close for All"), role: .destructive) {
-                guard let spaceId = activeDocument?.space.spaceId else { return }
-                do {
-                    _ = try spacesManager.closeSpaceForAll(spaceId: spaceId, reason: "Organizer closed space")
+        .alert(L10n.t("Remove") + " · " + L10n.t("Close Space for All?"), isPresented: $showCloseSpaceConfirm) {
+            Button(L10n.t("Cancel"), role: .cancel) { deleteId = nil }
+            Button(L10n.t("Close for All") + " · " + L10n.t("Remove"), role: .destructive) {
+                guard let id = deleteId else { return }
+                deleteId = nil
+                performHostAction {
+                    try await spacesManager.changeHostedSpace(.delete, spaceId: id)
                     statusBanner = L10n.t("Space closed for all participants. Your local original files and downloads were not modified.")
-                } catch {
-                    spacesManager.lastError = error.localizedDescription
                 }
             }
         } message: {
@@ -126,6 +142,8 @@ struct SharedSpacesView: View {
             Button {
                 newTitle = ""
                 newMode = .folder
+                manualApproval = false
+                spacesManager.lastError = nil
                 showCreateSheet = true
             } label: {
                 Label(L10n.t("New Space"), systemImage: "plus")
@@ -146,6 +164,8 @@ struct SharedSpacesView: View {
             Button {
                 newTitle = ""
                 newMode = .folder
+                manualApproval = false
+                spacesManager.lastError = nil
                 showCreateSheet = true
             } label: {
                 Label(L10n.t("Create Shared Space"), systemImage: "plus.circle.fill")
@@ -192,7 +212,7 @@ struct SharedSpacesView: View {
                 .frame(width: 150)
             }
 
-            HStack(spacing: 8) {
+            BentoFlowLayout(spacing: 8) {
                 Button {
                     pickLocalURLs(spaceId: doc.space.spaceId, directories: false)
                 } label: {
@@ -228,77 +248,12 @@ struct SharedSpacesView: View {
                     Label(L10n.t("Recheck Files"), systemImage: "arrow.clockwise")
                 }
 
-                Spacer()
-
-                #if DEBUG
-                if doc.space.state == .active,
-                   let hosted = spacesManager.hostedInvite(spaceId: doc.space.spaceId),
-                   SpaceLaunchRoute.invitation(hosted.shareableURL) != nil {
-                    Button { showInviteQR.toggle() } label: { Image(systemName: "qrcode") }
-                        .accessibilityLabel(L10n.t("Shared Spaces"))
-                        .popover(isPresented: $showInviteQR) {
-                            if let image = ShareView.phoneQR(hosted.shareableURL) {
-                                Image(decorative: image, scale: 1)
-                                    .interpolation(.none).resizable().frame(width: 256, height: 256)
-                                    .padding(24).background(.white)
-                            }
-                        }
-                        .id(hosted.inviteId)
-                }
-                #endif
-                if let link = spacesManager.activeInviteLinks[doc.space.spaceId] {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(link.shareableURL.absoluteString, forType: .string)
-                        copiedInvite = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            copiedInvite = false
-                        }
-                    } label: {
-                        Label(
-                            copiedInvite ? L10n.t("Copied") : L10n.t("Copy Invite Link"),
-                            systemImage: copiedInvite ? "checkmark" : "link"
-                        )
-                    }
-                }
-
-                Button {
-                    _ = try? spacesManager.rotateInvite(spaceId: doc.space.spaceId)
-                    statusBanner = L10n.t("Previous invite revoked and new invite created.")
-                } label: {
-                    Label(L10n.t("Rotate Invite"), systemImage: "arrow.triangle.2.circlepath")
-                }
-
-                Button {
-                    showParticipants.toggle()
-                } label: {
-                    let pendingCount = doc.members.filter { $0.status == .pending }.count
-                    Label(
-                        pendingCount > 0
-                            ? L10n.f("Participants (%lld pending)", Int64(pendingCount))
-                            : L10n.t("Participants"),
-                        systemImage: "person.2"
-                    )
-                }
-
-                if doc.space.mode == .board && doc.space.state == .active {
-                    Button {
-                        showSaveSpaceConfirm = true
-                    } label: {
-                        Label(L10n.t("Save Space"), systemImage: "tray.and.arrow.down")
-                    }
-                }
-
-                if doc.space.state == .active {
-                    Button(role: .destructive) {
-                        showCloseSpaceConfirm = true
-                    } label: {
-                        Label(L10n.t("Close for All"), systemImage: "xmark.shield")
-                    }
-                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(doc.space.state != .active)
+
+            hostControls(doc)
 
             if showParticipants {
                 participantsSection(doc: doc)
@@ -437,6 +392,8 @@ struct SharedSpacesView: View {
             Text(L10n.t("Create Shared Space"))
                 .font(.headline)
 
+            TextField(L10n.t("Name"), text: $organizerName)
+                .textFieldStyle(.roundedBorder)
             TextField(L10n.t("Space title"), text: $newTitle)
                 .textFieldStyle(.roundedBorder)
 
@@ -446,6 +403,9 @@ struct SharedSpacesView: View {
             }
             .pickerStyle(.radioGroup)
 
+            Toggle(approvalLabel, isOn: $manualApproval)
+            if hostBusy { ProgressView().controlSize(.small) }
+            if let error = spacesManager.lastError { Text(error).foregroundStyle(.orange) }
             Text(spacesManager.organizerNoticeText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -457,13 +417,20 @@ struct SharedSpacesView: View {
                     showCreateSheet = false
                 }
                 Button(L10n.t("Create")) {
-                    _ = try? spacesManager.createSpace(title: newTitle, mode: newMode)
-                    showCreateSheet = false
+                    performHostAction {
+                        _ = try await spacesManager.createHostedSpace(title: newTitle, organizerName: organizerName,
+                            temporary: newMode == .board, manualApproval: manualApproval)
+                        currentFolderId = nil
+                        showCreateSheet = false
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled((try? SharedSpaceValidator.validateTitle(newTitle)) == nil ||
+                          (try? SharedSpaceValidator.validateDeviceName(organizerName)) == nil)
             }
         }
+        .disabled(hostBusy)
+        .interactiveDismissDisabled(hostBusy)
         .padding(20)
         .frame(width: 420)
     }
@@ -769,9 +736,10 @@ struct SharedSpacesView: View {
         let modeText = space.mode == .folder ? L10n.t("Persistent Folder") : L10n.t("Temporary Board")
         let stateText: String
         switch space.state {
-        case .active: stateText = L10n.t("Active")
+        case .active: stateText = spacesManager.hostedInvite(spaceId: space.spaceId) == nil ? L10n.t("Organizer offline") : L10n.t("Active")
         case .expired: stateText = L10n.t("Expired")
-        case .paused, .closed: stateText = L10n.t("Closed")
+        case .paused: stateText = L10n.t("Paused")
+        case .closed: stateText = L10n.t("Closed")
         }
         return "\(modeText) · \(stateText)"
     }
@@ -832,41 +800,124 @@ struct SharedSpacesView: View {
             )
     }
 
+    private var approvalLabel: String {
+        L10n.t("Participants") + " · " + L10n.t("Manual only")
+    }
+
+    private func hostControls(_ doc: SharedSpaceDocument) -> some View {
+        let id = doc.space.spaceId
+        let live = spacesManager.hostedInvite(spaceId: id)
+        let count = spacesManager.waitingGuests[id]?.count ?? 0
+        return VStack(alignment: .leading, spacing: 8) {
+            BentoFlowLayout(spacing: 8) {
+                if doc.space.state == .active, let link = live {
+                    Button { showInviteQR.toggle() } label: {
+                        Label("PIN / QR", systemImage: "qrcode")
+                    }
+                    .popover(isPresented: $showInviteQR) {
+                        SpaceInvitePopover(link: link)
+                            .environmentObject(spacesManager)
+                            .id(link.inviteId)
+                    }
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(link.shareableURL.absoluteString, forType: .string)
+                        copiedInvite = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedInvite = false }
+                    } label: {
+                        Label(copiedInvite ? L10n.t("Copied") : L10n.t("Copy Invite Link"),
+                              systemImage: copiedInvite ? "checkmark" : "link")
+                    }
+                    Button(L10n.t("Rotate Invite")) {
+                        performHostAction {
+                            try await spacesManager.rotateHostedInvite(spaceId: id)
+                            statusBanner = L10n.t("Previous invite revoked and new invite created.")
+                        }
+                    }
+                    Button(L10n.t("Pause")) {
+                        performHostAction { try await spacesManager.changeHostedSpace(.pause, spaceId: id) }
+                    }
+                } else if doc.space.state == .active || doc.space.state == .paused {
+                    Button(L10n.t("Resume")) {
+                        performHostAction { try await spacesManager.changeHostedSpace(.reopen, spaceId: id) }
+                    }
+                }
+                Button {
+                    showParticipants.toggle()
+                } label: {
+                    Label(count > 0 ? L10n.f("Participants (%lld pending)", Int64(count)) : L10n.t("Participants"),
+                          systemImage: "person.2")
+                }
+                if doc.space.mode == .board && (doc.space.state == .active || doc.space.state == .paused) {
+                    Button(L10n.t("Save Space")) { showSaveSpaceConfirm = true }
+                }
+                Button(role: .destructive) {
+                    deleteId = id
+                    showCloseSpaceConfirm = true
+                } label: {
+                    Label(L10n.t("Remove"), systemImage: "trash")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            if live != nil && doc.space.state == .active {
+                Toggle(approvalLabel, isOn: Binding(
+                    get: { doc.space.manualApproval == true },
+                    set: { enabled in
+                        performHostAction { try await spacesManager.setHostedManualApproval(enabled, spaceId: id) }
+                    }
+                ))
+            }
+        }
+        .onChange(of: live?.inviteId) { _, _ in
+            showInviteQR = false
+            copiedInvite = false
+        }
+    }
+
     private func participantsSection(doc: SharedSpaceDocument) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let id = doc.space.spaceId
+        return VStack(alignment: .leading, spacing: 8) {
             Text(L10n.t("Participants"))
                 .font(.subheadline.weight(.semibold))
-            ForEach(doc.members, id: \.deviceId) { member in
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(member.displayName)
-                            .font(.subheadline)
-                        Text("\(member.role.rawValue) · \(member.status.rawValue)\(member.isTemporaryGuest ? " · Guest" : "")")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            ForEach(spacesManager.waitingGuests[id] ?? []) { guest in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(verbatim: guest.name)
+                        Text(verbatim: String(guest.deviceId.suffix(8))).font(.caption.monospaced())
                     }
                     Spacer()
-                    if member.status == .pending {
-                        Button(L10n.t("Approve (Viewer)")) {
-                            _ = try? spacesManager.approvePendingMember(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId, role: .viewer)
+                    Button(L10n.t("Approve (Viewer)")) {
+                        performHostAction {
+                            try await spacesManager.decideRequest(spaceId: id, requestId: guest.id, role: .viewer)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        Button(L10n.t("Approve (Member)")) {
-                            _ = try? spacesManager.approvePendingMember(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId, role: .member)
+                    }
+                    Button(L10n.t("Approve (Member)")) {
+                        performHostAction {
+                            try await spacesManager.decideRequest(spaceId: id, requestId: guest.id, role: .member)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        Button(L10n.t("Deny"), role: .destructive) {
-                            try? spacesManager.denyOrRevokeMember(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId)
+                    }
+                    Button(L10n.t("Deny"), role: .destructive) {
+                        performHostAction {
+                            try await spacesManager.decideRequest(spaceId: id, requestId: guest.id, role: nil)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    } else if member.deviceId != doc.space.organizerDeviceId && member.status == .approved {
+                    }
+                }
+            }
+            ForEach(doc.members.filter { $0.status == .approved }, id: \.deviceId) { member in
+                HStack {
+                    Text(verbatim: member.displayName)
+                    Spacer()
+                    if member.deviceId == doc.space.organizerDeviceId {
+                        Image(systemName: "crown")
+                    } else {
                         Picker(L10n.t("Role"), selection: Binding(
                             get: { member.role },
-                            set: { nextRole in
-                                _ = try? spacesManager.changeMemberRole(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId, newRole: nextRole)
+                            set: { role in
+                                performHostAction {
+                                    _ = try spacesManager.changeMemberRole(spaceId: id, targetDeviceId: member.deviceId,
+                                                                          newRole: role)
+                                }
                             }
                         )) {
                             Text(L10n.t("Member")).tag(SpaceRole.member)
@@ -875,16 +926,50 @@ struct SharedSpacesView: View {
                         .labelsHidden()
                         .frame(width: 100)
                         Button(L10n.t("Revoke"), role: .destructive) {
-                            try? spacesManager.denyOrRevokeMember(spaceId: doc.space.spaceId, targetDeviceId: member.deviceId)
+                            performHostAction {
+                                try await spacesManager.revokeHostedDevice(spaceId: id, deviceId: member.deviceId)
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                 }
-                .padding(.vertical, 2)
+                .disabled(spacesManager.hostedInvite(spaceId: id) == nil)
             }
         }
+        .controlSize(.small)
         .padding(10)
         .background(colorScheme == .dark ? Color.black.opacity(0.2) : Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 }
+
+private struct SpaceInvitePopover: View {
+    let link: SharedSpaceInviteLink
+    @EnvironmentObject private var manager: SharedSpacesManager
+    @State private var pin: String?
+
+    var body: some View {
+        VStack {
+            if manager.hostedInvite(spaceId: link.spaceId) == link, let pin {
+                Text(verbatim: pin).font(.title.monospacedDigit()).privacySensitive()
+                if SpaceLaunchRoute.invitation(link.shareableURL) == link,
+                   let image = ShareView.phoneQR(link.shareableURL) {
+                    Image(decorative: image, scale: 1)
+                        .interpolation(.none).resizable().frame(width: 256, height: 256)
+                        .padding(24).background(.white).privacySensitive()
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .padding()
+        .task {
+            let value = await manager.hostedPIN(for: link)
+            if !Task.isCancelled { pin = value }
+        }
+        .onDisappear { pin = nil }
+    }
+}
+#else
+struct SharedSpacesView: View {
+    var body: some View { EmptyView() }
+}
+#endif

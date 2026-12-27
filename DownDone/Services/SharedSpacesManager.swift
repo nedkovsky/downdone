@@ -32,6 +32,50 @@ final class SharedSpacesManager: ObservableObject {
 
     private var transitions = Set<String>()
 
+    #if DEBUG
+    struct WaitingGuest: Identifiable {
+        let id: String
+        let name: String
+        let deviceId: String
+    }
+    @Published private(set) var waitingGuests: [String: [WaitingGuest]] = [:]
+    private var pendingRead: [String: Task<Void, Never>] = [:]
+
+    private func refreshRequests(_ id: String) {
+        pendingRead.removeValue(forKey: id)?.cancel()
+        guard let host = hosts[id] else {
+            waitingGuests[id] = nil
+            return
+        }
+        pendingRead[id] = Task { [weak self] in
+            let requests = await host.pendingRequests
+            guard !Task.isCancelled, let self, self.hosts[id] === host else { return }
+            self.waitingGuests[id] = requests.map {
+                WaitingGuest(id: $0.requestId, name: $0.displayName, deviceId: $0.deviceId)
+            }
+            self.pendingRead[id] = nil
+        }
+    }
+
+    func decideRequest(spaceId: String, requestId: String, role: SpaceRole?) async throws {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else {
+            throw SharedSpaceHostSession.Failure.invalidMessage
+        }
+        defer { refreshRequests(spaceId) }
+        if let role { try await host.approve(requestId: requestId, role: role) }
+        else { try await host.deny(requestId: requestId) }
+    }
+
+    /// The PIN never enters the published document or the invitation URL.
+    func hostedPIN(for link: SharedSpaceInviteLink) async -> String? {
+        guard let host = hosts[link.spaceId] else { return nil }
+        let (current, pin) = await host.invitation()
+        guard current == link, hosts[link.spaceId] === host,
+              activeInviteLinks[link.spaceId] == link, !transitions.contains(link.spaceId) else { return nil }
+        return pin
+    }
+    #endif
+
     /// Publish the invitation only after the server authenticates this organizer.
     func createHostedSpace(title: String, organizerName: String, temporary: Bool = false,
                            manualApproval: Bool = false,
@@ -61,12 +105,21 @@ final class SharedSpacesManager: ObservableObject {
         activeInviteLinks[id] = link
         Task { [weak self] in
             do {
-                try await host.run { [weak self] in self?.reloadFromStore() }
+                try await host.run { [weak self, weak host] in
+                    guard let self, let host, self.hosts[id] === host else { return }
+                    self.reloadFromStore()
+                    #if DEBUG
+                    self.refreshRequests(id)
+                    #endif
+                }
             } catch {
                 if self?.hosts[id] === host { self?.lastError = error.localizedDescription }
             }
             if self?.hosts[id] === host {
                 self?.hosts[id] = nil
+                #if DEBUG
+                self?.refreshRequests(id)
+                #endif
                 self?.activeInviteLinks[id] = nil
                 self?.reloadFromStore()
             }
@@ -126,6 +179,9 @@ final class SharedSpacesManager: ObservableObject {
             state = .active
         }
         if let old = hosts.removeValue(forKey: spaceId) { await old.stop() }
+        #if DEBUG
+        refreshRequests(spaceId)
+        #endif
         activeInviteLinks[spaceId] = nil
         switch action {
         case .delete:
@@ -174,6 +230,9 @@ final class SharedSpacesManager: ObservableObject {
 
     func stopHosting(spaceId: String) {
         if let host = hosts.removeValue(forKey: spaceId) {
+            #if DEBUG
+            refreshRequests(spaceId)
+            #endif
             activeInviteLinks[spaceId] = nil
             Task { await host.stop() }
         }
