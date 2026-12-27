@@ -2470,6 +2470,20 @@ private struct LANQuickNotesCard: View {
 /// Guest data is deliberately separate from the local organizer's editable documents.
 @MainActor
 private final class SpaceGuestEntryModel: ObservableObject {
+    @Published private(set) var canMove = false
+    @Published var viewMode = SpaceViewMode.list
+
+    func move(_ item: SharedSpaceGuestSession.CatalogItem, x: Double, y: Double) {
+        guard canMove, let guest = session else { return }
+        errorMessage = nil
+        Task {
+            do { _ = try await guest.move(item, x: x, y: y) }
+            catch {
+                if guest === session { errorMessage = L10n.t("Failed") }
+            }
+        }
+    }
+
     @Published private(set) var status: String?
     @Published private(set) var snapshot: SharedSpaceGuestSession.Snapshot?
     @Published private(set) var errorMessage: String?
@@ -2501,10 +2515,14 @@ private final class SpaceGuestEntryModel: ObservableObject {
         switch event {
         case .checking: status = L10n.t("Checking…")
         case .waitingForApproval: status = L10n.t("Waiting for recipient to accept…")
-        case .admitted: status = L10n.t("Loading contents…")
+        case .admitted(let admission):
+            canMove = admission.role == .member
+            status = L10n.t("Loading contents…")
         case .moveResult(_, let result):
             if result == "denied" { errorMessage = L10n.t("Access denied") }
+            if result == "conflict" { errorMessage = L10n.t("Version changed") }
         case .snapshot(let value):
+            if snapshot == nil { viewMode = value.preferredView }
             status = nil
             snapshot = value
         case .ended(let code):
@@ -2561,30 +2579,60 @@ private struct SpaceGuestEntry: View {
                 }
             }
             if let catalog = model.snapshot {
-                Text(verbatim: catalog.title).font(.headline)
+                let boardAvailable = !catalog.items.isEmpty && catalog.items.allSatisfy(SpaceGuestCard.supports)
+                HStack {
+                    Text(verbatim: catalog.title).font(.headline)
+                    Spacer()
+                    if boardAvailable {
+                        Picker("", selection: $model.viewMode) {
+                            Text(L10n.t("List")).tag(SpaceViewMode.list)
+                            Text(L10n.t("Board")).tag(SpaceViewMode.board)
+                        }.pickerStyle(.segmented).fixedSize()
+                    }
+                }
+                if let error = model.errorMessage { Text(error).foregroundStyle(.orange) }
                 if catalog.items.isEmpty {
                     Text(L10n.t("Folder is empty")).foregroundStyle(.secondary)
                 }
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(catalog.items, id: \.itemId) { item in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Image(systemName: icon(item.kind))
-                                Text(verbatim: item.title).fontWeight(.medium).lineLimit(2)
-                                Spacer()
-                                if let size = item.fileSizeBytes {
-                                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            if let owner = item.ownerDisplayName {
-                                Text(verbatim: owner).font(.caption).foregroundStyle(.secondary)
-                            }
-                            if let text = item.noteText ?? item.linkUrl {
-                                Text(verbatim: text).textSelection(.enabled)
+                if boardAvailable && model.viewMode == .board {
+                    let left = min(0, catalog.items.compactMap(\.boardX).min() ?? 0)
+                    let top = min(0, catalog.items.compactMap(\.boardY).min() ?? 0)
+                    ScrollView([.horizontal, .vertical]) {
+                        ZStack(alignment: .topLeading) {
+                            ForEach(catalog.items, id: \.itemId) { item in
+                                SpaceGuestCard(item: item, canMove: model.canMove, move: model.move)
+                                    .padding(.leading, (item.boardX ?? 0) - left)
+                                    .padding(.top, (item.boardY ?? 0) - top)
+                                    .zIndex(Double(item.boardZIndex ?? 0))
                             }
                         }
-                        Divider()
+                        .padding(40)
+                        .frame(minWidth: 740, minHeight: 380, alignment: .topLeading)
+                    }
+                    .frame(height: 380)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(catalog.items, id: \.itemId) { item in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Image(systemName: icon(item.kind))
+                                    Text(verbatim: item.title).fontWeight(.medium).lineLimit(2)
+                                    Spacer()
+                                    if let size = item.fileSizeBytes {
+                                        Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let owner = item.ownerDisplayName {
+                                    Text(verbatim: owner).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if let text = item.noteText ?? item.linkUrl {
+                                    Text(verbatim: text).textSelection(.enabled)
+                                }
+                            }
+                            Divider()
+                        }
                     }
                 }
             } else if let status = model.status {
@@ -2618,6 +2666,44 @@ private struct SpaceGuestEntry: View {
         case .note: "note.text"
         case .link: "link"
         }
+    }
+}
+
+private struct SpaceGuestCard: View {
+    typealias Item = SharedSpaceGuestSession.CatalogItem
+    let item: Item
+    let canMove: Bool
+    let move: (Item, Double, Double) -> Void
+    @GestureState private var translation = CGSize.zero
+
+    // Keep unpositioned or unusually large remote layouts accessible in the list.
+    nonisolated static func supports(_ item: Item) -> Bool {
+        guard let x = item.boardX, let y = item.boardY, let w = item.boardWidth,
+              let h = item.boardHeight else { return false }
+        return abs(x) <= 100_000 && abs(y) <= 100_000 && w <= 4096 && h <= 4096
+    }
+
+    var body: some View {
+        let movable = canMove && item.zoneId == nil && item.itemRevision != nil && item.accessGeneration != nil
+        VStack(alignment: .leading, spacing: 5) {
+            Text(verbatim: item.title).fontWeight(.medium).lineLimit(2)
+            if let owner = item.ownerDisplayName {
+                Text(verbatim: owner).font(.caption).foregroundStyle(.secondary)
+            }
+            if let text = item.noteText ?? item.linkUrl { Text(verbatim: text).lineLimit(4) }
+        }
+        .padding(10)
+        .frame(width: CGFloat(item.boardWidth ?? 0), height: CGFloat(item.boardHeight ?? 0), alignment: .topLeading)
+        .clipped()
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .contentShape(Rectangle())
+        .offset(translation)
+        .gesture(DragGesture(coordinateSpace: .global)
+            .updating($translation) { value, state, _ in state = value.translation }
+            .onEnded { value in
+                guard movable, let x = item.boardX, let y = item.boardY else { return }
+                move(item, x + value.translation.width, y + value.translation.height)
+            }, including: movable ? .all : .none)
     }
 }
 #endif
