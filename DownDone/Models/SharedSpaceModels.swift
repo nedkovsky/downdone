@@ -173,6 +173,46 @@ extension SpaceBoardPosition {
     }
 }
 
+struct SpaceCanvasPoint: Codable, Equatable, Sendable {
+    let x: Double
+    let y: Double
+
+    var isValidCanvasPoint: Bool {
+        x.isFinite && y.isFinite
+    }
+}
+
+struct SpaceCanvasItemPlacement: Codable, Equatable, Sendable {
+    let zoneId: String?
+    let localPosition: SpaceBoardPosition
+    let worldPosition: SpaceBoardPosition
+    let itemRevision: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case zoneId = "zone_id"
+        case localPosition = "local_position"
+        case worldPosition = "world_position"
+        case itemRevision = "item_revision"
+    }
+}
+
+enum SpaceCanvasError: Error, Equatable, Sendable {
+    case unsupportedCanvasVersion(Int)
+    case invalidCanvas(String)
+    case invalidGeometry(String)
+    case validation(SharedSpaceValidationError)
+    case zoneLimitExceeded
+    case duplicateZoneId(String)
+    case zoneNotFound(String)
+    case itemNotFound(String)
+    case itemDeleted(String)
+    case itemAlreadyInZone(String)
+    case itemNotInZone(String)
+    case zoneMembershipMismatch(expected: String, actual: String)
+    case sameZoneTransfer(String)
+    case revisionOverflow
+}
+
 /// A zone is a layout container, independent of the file hierarchy. Zones cannot nest.
 struct SpaceCanvasZone: Codable, Equatable, Sendable {
     let zoneId: String

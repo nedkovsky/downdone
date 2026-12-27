@@ -190,6 +190,610 @@ struct VerifyStage7Spaces {
         }
     }
 
+    private static func verifyCanvasZonesGeometry(check: (Bool, String) -> Void) throws {
+        struct ParityFixture: Decodable {
+            struct FixtureItem: Decodable {
+                let itemId: String
+                let kind: SpaceItemKind
+                let authorDeviceId: String
+                let parentFolderId: String?
+                let zoneId: String?
+                let title: String
+                let noteText: String?
+                let revision: UInt64
+                let deleted: Bool
+                let boardPosition: SpaceBoardPosition
+                let file: SpaceFileMetadata?
+
+                enum CodingKeys: String, CodingKey {
+                    case itemId = "item_id"
+                    case kind
+                    case authorDeviceId = "author_device_id"
+                    case parentFolderId = "parent_folder_id"
+                    case zoneId = "zone_id"
+                    case title
+                    case noteText = "note_text"
+                    case revision
+                    case deleted
+                    case boardPosition = "board_position"
+                    case file
+                }
+            }
+
+            struct ExpectedPlacement: Decodable {
+                let zoneId: String?
+                let localPosition: SpaceBoardPosition
+                let worldPosition: SpaceBoardPosition
+                let itemRevision: UInt64
+                let zoneRevisions: [String: UInt64]
+
+                enum CodingKeys: String, CodingKey {
+                    case zoneId = "zone_id"
+                    case localPosition = "local_position"
+                    case worldPosition = "world_position"
+                    case itemRevision = "item_revision"
+                    case zoneRevisions = "zone_revisions"
+                }
+            }
+
+            struct ExpectedItemState: Decodable {
+                let itemId: String
+                let zoneId: String?
+                let localPosition: SpaceBoardPosition
+                let worldPosition: SpaceBoardPosition
+                let itemRevision: UInt64
+                let deleted: Bool
+
+                enum CodingKeys: String, CodingKey {
+                    case itemId = "item_id"
+                    case zoneId = "zone_id"
+                    case localPosition = "local_position"
+                    case worldPosition = "world_position"
+                    case itemRevision = "item_revision"
+                    case deleted
+                }
+            }
+
+            struct FixtureCase: Decodable {
+                let name: String
+                let op: String
+                let itemId: String?
+                let zoneId: String?
+                let sourceZoneId: String?
+                let targetZoneId: String?
+                let worldOrigin: SpaceCanvasPoint?
+                let targetWorldOrigin: SpaceCanvasPoint?
+                let expected: ExpectedPlacement?
+                let expectedZonePosition: SpaceBoardPosition?
+                let expectedZoneRevisions: [String: UInt64]?
+                let expectedDetachedActiveIds: [String]?
+                let expectedRemainingZones: [String]?
+                let expectedItems: [ExpectedItemState]?
+
+                enum CodingKeys: String, CodingKey {
+                    case name, op
+                    case itemId = "item_id"
+                    case zoneId = "zone_id"
+                    case sourceZoneId = "source_zone_id"
+                    case targetZoneId = "target_zone_id"
+                    case worldOrigin = "world_origin"
+                    case targetWorldOrigin = "target_world_origin"
+                    case expected
+                    case expectedZonePosition = "expected_zone_position"
+                    case expectedZoneRevisions = "expected_zone_revisions"
+                    case expectedDetachedActiveIds = "expected_detached_active_ids"
+                    case expectedRemainingZones = "expected_remaining_zones"
+                    case expectedItems = "expected_items"
+                }
+            }
+
+            let schemaVersion: Int
+            let spaceId: String
+            let organizerDeviceId: String
+            let initialZones: [SpaceCanvasZone]
+            let initialItems: [FixtureItem]
+            let cases: [FixtureCase]
+
+            enum CodingKeys: String, CodingKey {
+                case schemaVersion = "schema_version"
+                case spaceId = "space_id"
+                case organizerDeviceId = "organizer_device_id"
+                case initialZones = "initial_zones"
+                case initialItems = "initial_items"
+                case cases
+            }
+        }
+
+        func makeDoc(spaceId: String, orgId: String) -> SharedSpaceDocument {
+            SharedSpaceDocument(
+                space: SharedSpace(
+                    spaceId: spaceId,
+                    title: "Canvas Zones Test",
+                    organizerDeviceId: orgId,
+                    mode: .board,
+                    preferredView: .board,
+                    state: .active,
+                    createdAtMs: 1_000,
+                    expiresAtMs: 100_000,
+                    catalogRevision: 1,
+                    accessGeneration: 1,
+                    lastSyncedAtMs: 1_000
+                ),
+                members: [
+                    SpaceDeviceMember(
+                        deviceId: orgId,
+                        publicKeyB64: "pub-org",
+                        displayName: "Organizer",
+                        deviceLabel: nil,
+                        role: .organizer,
+                        status: .approved,
+                        isTemporaryGuest: false,
+                        joinedAtMs: 1_000,
+                        lastSeenAtMs: 1_000,
+                        accessGeneration: 1
+                    ),
+                ],
+                items: [],
+                opLog: [],
+                invites: []
+            )
+        }
+
+        func makeItem(spaceId: String, itemId: String, authorId: String, x: Double, y: Double, z: Int) -> SpaceItem {
+            SpaceItem(
+                itemId: itemId,
+                spaceId: spaceId,
+                kind: .note,
+                authorDeviceId: authorId,
+                parentFolderId: "folder-one",
+                title: "Item \(itemId)",
+                noteText: "Body \(itemId)",
+                linkURL: nil,
+                file: nil,
+                boardPosition: SpaceBoardPosition(x: x, y: y, width: 220, height: 140, zIndex: z),
+                zoneId: nil,
+                revision: 1,
+                createdAtMs: 1_000,
+                updatedAtMs: 1_000,
+                deleted: false
+            )
+        }
+
+        func approx(_ a: Double, _ b: Double, _ eps: Double = 1e-12) -> Bool {
+            abs(a - b) <= eps
+        }
+
+        // 1. Direct shared Rust parity fixture (not copied or modified)
+        let parityURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("windows/crates/downdone-core/tests/fixtures/canvas-zones-geometry.json")
+        let fixture = try JSONDecoder().decode(ParityFixture.self, from: Data(contentsOf: parityURL))
+        check(fixture.schemaVersion == 1, "canvas-zones-geometry fixture schema_version == 1")
+
+        var doc = makeDoc(spaceId: fixture.spaceId, orgId: fixture.organizerDeviceId)
+        doc.canvas = SpaceCanvasLayout(schemaVersion: 1, zones: fixture.initialZones)
+        for fi in fixture.initialItems {
+            doc.items.append(
+                SpaceItem(
+                    itemId: fi.itemId,
+                    spaceId: fixture.spaceId,
+                    kind: fi.kind,
+                    authorDeviceId: fi.authorDeviceId,
+                    parentFolderId: fi.parentFolderId,
+                    title: fi.title,
+                    noteText: fi.noteText,
+                    linkURL: nil,
+                    file: fi.file,
+                    boardPosition: fi.boardPosition,
+                    zoneId: fi.zoneId,
+                    revision: fi.revision,
+                    createdAtMs: 1_000,
+                    updatedAtMs: 1_000,
+                    deleted: fi.deleted
+                )
+            )
+        }
+        try doc.validateCanvas()
+        let originalNote = doc.items[0]
+        let originalFile = doc.items[1]
+
+        for c in fixture.cases {
+            var caseOk = true
+            switch c.op {
+            case "put_item_in_zone":
+                let p = try doc.putItemInZone(
+                    itemId: c.itemId!,
+                    targetZoneId: c.targetZoneId!,
+                    targetWorldOrigin: c.targetWorldOrigin,
+                    updatedAtMs: 2_000
+                )
+                let exp = c.expected!
+                caseOk = p.zoneId == exp.zoneId
+                    && p.localPosition == exp.localPosition
+                    && p.worldPosition == exp.worldPosition
+                    && p.itemRevision == exp.itemRevision
+                    && exp.zoneRevisions.allSatisfy { doc.canvasZone($0.key)?.revision == $0.value }
+            case "move_zone":
+                let moved = try doc.moveZone(zoneId: c.zoneId!, worldOrigin: c.worldOrigin!)
+                caseOk = moved.boardPosition == c.expectedZonePosition!
+                    && c.expectedZoneRevisions!.allSatisfy { doc.canvasZone($0.key)?.revision == $0.value }
+            case "transfer_item_zone":
+                let p = try doc.transferItemZone(
+                    itemId: c.itemId!,
+                    sourceZoneId: c.sourceZoneId!,
+                    targetZoneId: c.targetZoneId!,
+                    targetWorldOrigin: c.targetWorldOrigin,
+                    updatedAtMs: 2_500
+                )
+                let exp = c.expected!
+                caseOk = p.zoneId == exp.zoneId
+                    && p.localPosition == exp.localPosition
+                    && p.worldPosition == exp.worldPosition
+                    && p.itemRevision == exp.itemRevision
+                    && exp.zoneRevisions.allSatisfy { doc.canvasZone($0.key)?.revision == $0.value }
+            case "move_canvas_item":
+                let p = try doc.moveCanvasItem(
+                    itemId: c.itemId!,
+                    targetWorldOrigin: c.targetWorldOrigin!,
+                    updatedAtMs: 2_600
+                )
+                let exp = c.expected!
+                caseOk = p.zoneId == exp.zoneId
+                    && p.localPosition == exp.localPosition
+                    && p.worldPosition == exp.worldPosition
+                    && p.itemRevision == exp.itemRevision
+                    && exp.zoneRevisions.allSatisfy { doc.canvasZone($0.key)?.revision == $0.value }
+            case "extract_item_from_zone":
+                let p = try doc.extractItemFromZone(
+                    itemId: c.itemId!,
+                    sourceZoneId: c.sourceZoneId!,
+                    targetWorldOrigin: c.targetWorldOrigin,
+                    updatedAtMs: 2_700
+                )
+                let exp = c.expected!
+                caseOk = p.zoneId == exp.zoneId
+                    && p.localPosition == exp.localPosition
+                    && p.worldPosition == exp.worldPosition
+                    && p.itemRevision == exp.itemRevision
+                    && exp.zoneRevisions.allSatisfy { doc.canvasZone($0.key)?.revision == $0.value }
+            case "dissolve_zone":
+                let detached = try doc.dissolveZone(zoneId: c.zoneId!, updatedAtMs: 3_000)
+                let remaining = doc.canvas?.zones.map(\.zoneId) ?? []
+                caseOk = detached == c.expectedDetachedActiveIds!
+                    && remaining == c.expectedRemainingZones!
+            default:
+                caseOk = false
+            }
+
+            if let expectedItems = c.expectedItems {
+                for exp in expectedItems {
+                    guard let item = doc.items.first(where: { $0.itemId == exp.itemId }) else {
+                        caseOk = false
+                        break
+                    }
+                    caseOk = caseOk
+                        && item.zoneId == exp.zoneId
+                        && item.boardPosition == exp.localPosition
+                        && doc.worldPosition(for: item) == exp.worldPosition
+                        && item.revision == exp.itemRevision
+                        && item.deleted == exp.deleted
+                }
+            }
+            try doc.validateCanvas()
+            check(caseOk, "geometry parity case '\(c.name)'")
+        }
+
+        let finalNote = doc.items.first { $0.itemId == "card-note" }!
+        let finalFile = doc.items.first { $0.itemId == "card-file" }!
+        check(
+            finalNote.authorDeviceId == originalNote.authorDeviceId
+                && finalNote.parentFolderId == originalNote.parentFolderId
+                && finalNote.noteText == originalNote.noteText
+                && finalNote.title == originalNote.title
+                && finalFile.authorDeviceId == originalFile.authorDeviceId
+                && finalFile.parentFolderId == originalFile.parentFolderId
+                && finalFile.file == originalFile.file
+                && doc.items.allSatisfy { $0.zoneId == nil }
+                && (doc.items.first { $0.itemId == "card-deleted" }?.deleted == true),
+            "geometry parity preserves metadata, ownership, folder hierarchy, file bindings, and deleted tombstone"
+        )
+
+        // 2. Non-dyadic fractional and negative coordinates + folder independence
+        var fracDoc = makeDoc(spaceId: "sp-frac", orgId: "dev-org")
+        fracDoc.items.append(makeItem(spaceId: "sp-frac", itemId: "c1", authorId: "dev-org", x: -33.33, y: 17.77, z: 3))
+        fracDoc.items.append(makeItem(spaceId: "sp-frac", itemId: "c2", authorId: "dev-org", x: 0.1, y: -0.2, z: 7))
+        let membersMap = Dictionary(fracDoc.members.map { ($0.deviceId, $0) }, uniquingKeysWith: { first, _ in first })
+        let folderBefore = MainActor.assumeIsolated {
+            SharedSpacesManager.sortAndFilterItems(fracDoc.items, membersById: membersMap, parentFolderId: "folder-one")
+        }
+
+        try fracDoc.createZone(
+            zoneId: "z1",
+            title: "Alpha",
+            authorDeviceId: "dev-org",
+            boardPosition: SpaceBoardPosition(x: -101.1, y: 44.3, width: 300, height: 200, zIndex: 1)
+        )
+        try fracDoc.createZone(
+            zoneId: "z2",
+            title: "Beta",
+            authorDeviceId: "dev-org",
+            boardPosition: SpaceBoardPosition(x: 205.7, y: -89.4, width: 300, height: 200, zIndex: 2)
+        )
+        let entered = try fracDoc.putItemInZone(itemId: "c1", targetZoneId: "z1", updatedAtMs: 2)
+        check(approx(entered.worldPosition.x, -33.33) && approx(entered.worldPosition.y, 17.77),
+              "fractional enter preserves world coordinates")
+        let renamed = try fracDoc.renameZone(zoneId: "z1", newTitle: "  Alpha Renamed  ")
+        check(renamed.title == "Alpha Renamed" && renamed.revision == 3 && fracDoc.items[0].revision == 2,
+              "renameZone trims title and bumps only zone revision")
+        let transferred = try fracDoc.transferItemZone(itemId: "c1", sourceZoneId: "z1", targetZoneId: "z2", updatedAtMs: 3)
+        check(approx(transferred.worldPosition.x, -33.33) && approx(transferred.worldPosition.y, 17.77),
+              "fractional transfer preserves world coordinates")
+        let explicit = try fracDoc.transferItemZone(
+            itemId: "c1",
+            sourceZoneId: "z2",
+            targetZoneId: "z1",
+            targetWorldOrigin: SpaceCanvasPoint(x: 12.34, y: -56.78),
+            updatedAtMs: 4
+        )
+        check(
+            explicit.localPosition.x == 12.34 - (-101.1)
+                && explicit.localPosition.y == -56.78 - 44.3
+                && approx(explicit.worldPosition.x, 12.34)
+                && approx(explicit.worldPosition.y, -56.78),
+            "fractional explicit transfer converts world point once"
+        )
+        let extracted = try fracDoc.extractItemFromZone(itemId: "c1", sourceZoneId: "z1", updatedAtMs: 5)
+        check(approx(extracted.worldPosition.x, 12.34) && approx(extracted.worldPosition.y, -56.78),
+              "fractional extract preserves world coordinates")
+        let folderAfter = MainActor.assumeIsolated {
+            SharedSpacesManager.sortAndFilterItems(fracDoc.items, membersById: membersMap, parentFolderId: "folder-one")
+        }
+        check(
+            folderAfter.map(\.itemId) == folderBefore.map(\.itemId) && fracDoc.items[0].parentFolderId == "folder-one",
+            "folder hierarchy and sorting stay independent of zones"
+        )
+
+        // 3. Legacy document migration and disk reopen round-trip
+        let legacyDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VerifyStage7ZonesLegacy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: legacyDir) }
+        let store1 = try SharedSpaceStore(directoryURL: legacyDir)
+        var legacyDoc = makeDoc(spaceId: "sp-legacy-zones", orgId: "dev-org")
+        var unpos = makeItem(spaceId: "sp-legacy-zones", itemId: "legacy-1", authorId: "dev-org", x: 0, y: 0, z: 1)
+        unpos.boardPosition = nil
+        legacyDoc.items = [unpos]
+        try legacyDoc.createZone(
+            zoneId: "zone-legacy",
+            title: "Inbox",
+            authorDeviceId: "dev-org",
+            boardPosition: SpaceBoardPosition(x: -50, y: 25, width: 400, height: 300, zIndex: 1)
+        )
+        check(legacyDoc.items[0].boardPosition == nil, "createZone keeps legacy unpositioned item untouched")
+        let legacyBeforeErr = legacyDoc
+        do {
+            _ = try legacyDoc.putItemInZone(itemId: "legacy-1", targetZoneId: "zone-legacy", updatedAtMs: 20)
+            check(false, "putItemInZone rejects unpositioned item")
+        } catch SpaceCanvasError.invalidGeometry {
+            check(legacyDoc == legacyBeforeErr, "putItemInZone failure leaves legacy doc unchanged")
+        }
+        try store1.saveSpaceDocument(legacyDoc)
+        let store2 = try SharedSpaceStore(directoryURL: legacyDir)
+        let loadedLegacy = try store2.loadSpaceDocument(spaceId: "sp-legacy-zones")!
+        check(loadedLegacy == legacyDoc, "legacy zone doc reloads identically from disk")
+        var migrated = try loadedLegacy.migratedToCanvas()
+        check(try migrated.migratedToCanvas() == migrated && migrated.items[0].boardPosition != nil,
+              "explicit migration assigns position idempotently")
+        try migrated.putItemInZone(
+            itemId: "legacy-1",
+            targetZoneId: "zone-legacy",
+            targetWorldOrigin: SpaceCanvasPoint(x: 10.5, y: 75.25),
+            updatedAtMs: 30
+        )
+        try store2.saveSpaceDocument(migrated)
+        let store3 = try SharedSpaceStore(directoryURL: legacyDir)
+        let reopenedMigrated = try store3.loadSpaceDocument(spaceId: "sp-legacy-zones")!
+        let reopenedWorld = reopenedMigrated.worldPosition(for: reopenedMigrated.items[0])
+        check(reopenedMigrated == migrated && reopenedWorld?.x == 10.5 && reopenedWorld?.y == 75.25,
+              "migrated zoned item persists across disk reopen")
+
+        // 4. Invalid inputs, overflow, limits, and store rejection
+        var guardDoc = makeDoc(spaceId: "sp-guard", orgId: "dev-org")
+        try guardDoc.createZone(
+            zoneId: "z1",
+            title: "One",
+            authorDeviceId: "dev-org",
+            boardPosition: SpaceBoardPosition(x: 10, y: 20, width: 300, height: 200, zIndex: 1)
+        )
+        try guardDoc.createZone(
+            zoneId: "z2",
+            title: "Two",
+            authorDeviceId: "dev-org",
+            boardPosition: SpaceBoardPosition(x: 400, y: 20, width: 300, height: 200, zIndex: 2)
+        )
+        guardDoc.items.append(makeItem(spaceId: "sp-guard", itemId: "free", authorId: "dev-org", x: 15, y: 25, z: 3))
+        var inZ1 = makeItem(spaceId: "sp-guard", itemId: "in-z1", authorId: "dev-org", x: 5, y: 5, z: 4)
+        inZ1.zoneId = "z1"
+        guardDoc.items.append(inZ1)
+        var delFree = makeItem(spaceId: "sp-guard", itemId: "del", authorId: "dev-org", x: 5, y: 5, z: 5)
+        delFree.deleted = true
+        guardDoc.items.append(delFree)
+        var delInZ1 = makeItem(spaceId: "sp-guard", itemId: "del-z1", authorId: "dev-org", x: Double.greatestFiniteMagnitude / 2.0, y: 0, z: 6)
+        delInZ1.zoneId = "z1"
+        delInZ1.deleted = true
+        guardDoc.items.append(delInZ1)
+        let guardSnapshot = guardDoc
+
+        func expectError<E: Error & Equatable>(_ expected: E, _ label: String, _ block: () throws -> Void) {
+            do {
+                try block()
+                check(false, label)
+            } catch let actual as E {
+                check(actual == expected, label)
+            } catch {
+                check(false, "\(label) (unexpected error: \(error))")
+            }
+        }
+        func expectThrows(_ label: String, _ block: () throws -> Void) {
+            do {
+                try block()
+                check(false, label)
+            } catch {
+                check(true, label)
+            }
+        }
+
+        let unitFrame = SpaceBoardPosition(x: 0, y: 0, width: 10, height: 10, zIndex: 1)
+        expectError(SpaceCanvasError.duplicateZoneId("z1"), "duplicate zone id rejected") {
+            try guardDoc.createZone(zoneId: "z1", title: "Dup", authorDeviceId: "dev-org", boardPosition: unitFrame)
+        }
+        expectThrows("invalid pipe zone id rejected") {
+            try guardDoc.createZone(zoneId: "bad|id", title: "Title", authorDeviceId: "dev-org", boardPosition: unitFrame)
+        }
+        expectThrows("whitespace zone id rejected") {
+            try guardDoc.createZone(zoneId: " ", title: "Title", authorDeviceId: "dev-org", boardPosition: unitFrame)
+        }
+        expectThrows("oversized zone title rejected") {
+            try guardDoc.renameZone(zoneId: "z1", newTitle: String(repeating: "a", count: SharedSpaceLimits.current.maxTitleBytes + 1))
+        }
+        expectThrows("blank zone title rejected") {
+            try guardDoc.renameZone(zoneId: "z1", newTitle: "   ")
+        }
+        expectError(SpaceCanvasError.zoneNotFound("missing"), "rename missing zone rejected") {
+            try guardDoc.renameZone(zoneId: "missing", newTitle: "Ok")
+        }
+        for (idx, badFrame) in [
+            SpaceBoardPosition(x: .nan, y: 0, width: 10, height: 10, zIndex: 1),
+            SpaceBoardPosition(x: 0, y: .infinity, width: 10, height: 10, zIndex: 1),
+            SpaceBoardPosition(x: 0, y: -.infinity, width: 10, height: 10, zIndex: 1),
+            SpaceBoardPosition(x: 0, y: 0, width: 0, height: 10, zIndex: 1),
+            SpaceBoardPosition(x: 0, y: 0, width: 10, height: -5, zIndex: 1),
+        ].enumerated() {
+            expectThrows("bad zone frame #\(idx) rejected") {
+                try guardDoc.createZone(zoneId: "z-bad-\(idx)", title: "Bad", authorDeviceId: "dev-org", boardPosition: badFrame)
+            }
+        }
+        expectThrows("moveZone finite addition overflow (via deleted child) rejected") {
+            try guardDoc.moveZone(zoneId: "z1", worldOrigin: SpaceCanvasPoint(x: Double.greatestFiniteMagnitude, y: 0))
+        }
+        expectThrows("putItemInZone negative infinity rejected") {
+            try guardDoc.putItemInZone(itemId: "free", targetZoneId: "z1", targetWorldOrigin: SpaceCanvasPoint(x: -.infinity, y: 0), updatedAtMs: 2)
+        }
+        expectThrows("moveCanvasItem NaN rejected") {
+            try guardDoc.moveCanvasItem(itemId: "free", targetWorldOrigin: SpaceCanvasPoint(x: .nan, y: 1), updatedAtMs: 2)
+        }
+        expectThrows("extractItemFromZone infinity rejected") {
+            try guardDoc.extractItemFromZone(itemId: "in-z1", sourceZoneId: "z1", targetWorldOrigin: SpaceCanvasPoint(x: .infinity, y: 0), updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.itemAlreadyInZone("z1"), "putItemInZone already in zone rejected") {
+            try guardDoc.putItemInZone(itemId: "in-z1", targetZoneId: "z2", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.sameZoneTransfer("z1"), "same-zone transfer rejected") {
+            try guardDoc.transferItemZone(itemId: "in-z1", sourceZoneId: "z1", targetZoneId: "z1", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.zoneMembershipMismatch(expected: "z2", actual: "z1"), "transfer membership mismatch rejected") {
+            try guardDoc.transferItemZone(itemId: "in-z1", sourceZoneId: "z2", targetZoneId: "z1", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.itemNotInZone("free"), "extract item not in zone rejected") {
+            try guardDoc.extractItemFromZone(itemId: "free", sourceZoneId: "z1", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.zoneMembershipMismatch(expected: "z2", actual: "z1"), "extract membership mismatch rejected") {
+            try guardDoc.extractItemFromZone(itemId: "in-z1", sourceZoneId: "z2", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.itemDeleted("del"), "put deleted item rejected") {
+            try guardDoc.putItemInZone(itemId: "del", targetZoneId: "z1", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.itemDeleted("del-z1"), "transfer deleted item rejected") {
+            try guardDoc.transferItemZone(itemId: "del-z1", sourceZoneId: "z1", targetZoneId: "z2", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.itemDeleted("del-z1"), "extract deleted item rejected") {
+            try guardDoc.extractItemFromZone(itemId: "del-z1", sourceZoneId: "z1", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.itemDeleted("del-z1"), "move deleted item rejected") {
+            try guardDoc.moveCanvasItem(itemId: "del-z1", targetWorldOrigin: SpaceCanvasPoint(x: 0, y: 0), updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.itemNotFound("missing"), "put missing item rejected") {
+            try guardDoc.putItemInZone(itemId: "missing", targetZoneId: "z1", updatedAtMs: 2)
+        }
+        expectError(SpaceCanvasError.zoneNotFound("missing"), "dissolve missing zone rejected") {
+            try guardDoc.dissolveZone(zoneId: "missing", updatedAtMs: 2)
+        }
+        check(guardDoc == guardSnapshot, "failed geometry operations leave document unchanged")
+
+        // Finite subtraction overflow
+        var extremeDoc = makeDoc(spaceId: "sp-extreme", orgId: "dev-org")
+        try extremeDoc.createZone(
+            zoneId: "z-ext",
+            title: "Extreme",
+            authorDeviceId: "dev-org",
+            boardPosition: SpaceBoardPosition(x: -Double.greatestFiniteMagnitude, y: 0, width: 100, height: 100, zIndex: 1)
+        )
+        extremeDoc.items.append(makeItem(spaceId: "sp-extreme", itemId: "it-ext", authorId: "dev-org", x: Double.greatestFiniteMagnitude, y: 0, z: 2))
+        let extremeSnapshot = extremeDoc
+        expectThrows("finite subtraction overflow rejected") {
+            try extremeDoc.putItemInZone(itemId: "it-ext", targetZoneId: "z-ext", updatedAtMs: 2)
+        }
+        check(extremeDoc == extremeSnapshot, "subtraction overflow leaves document unchanged")
+
+        // Future canvas schema rejected
+        var futureDoc = guardDoc
+        futureDoc.canvas = SpaceCanvasLayout(schemaVersion: 2, zones: futureDoc.canvas!.zones)
+        let futureSnapshot = futureDoc
+        expectError(SpaceCanvasError.unsupportedCanvasVersion(2), "future canvas schema rejected") {
+            try futureDoc.renameZone(zoneId: "z1", newTitle: "Nope")
+        }
+        check(futureDoc == futureSnapshot, "future canvas schema error leaves doc unchanged")
+
+        // Revision overflow on zone and item (must NOT trap in Swift)
+        var maxRevDoc = makeDoc(spaceId: "sp-rev", orgId: "dev-org")
+        try maxRevDoc.createZone(
+            zoneId: "z-max",
+            title: "Max",
+            authorDeviceId: "dev-org",
+            boardPosition: SpaceBoardPosition(x: 0, y: 0, width: 100, height: 100, zIndex: 1)
+        )
+        maxRevDoc.canvas?.zones[0].revision = .max
+        maxRevDoc.items.append(makeItem(spaceId: "sp-rev", itemId: "it-max", authorId: "dev-org", x: 10, y: 10, z: 2))
+        let maxRevSnapshot = maxRevDoc
+        expectError(SpaceCanvasError.revisionOverflow, "renameZone revision overflow returns error") {
+            try maxRevDoc.renameZone(zoneId: "z-max", newTitle: "Next")
+        }
+        expectError(SpaceCanvasError.revisionOverflow, "moveZone revision overflow returns error") {
+            try maxRevDoc.moveZone(zoneId: "z-max", worldOrigin: SpaceCanvasPoint(x: 1, y: 1))
+        }
+        expectError(SpaceCanvasError.revisionOverflow, "putItemInZone zone revision overflow returns error") {
+            try maxRevDoc.putItemInZone(itemId: "it-max", targetZoneId: "z-max", updatedAtMs: 2)
+        }
+        check(maxRevDoc == maxRevSnapshot, "revision overflow leaves doc unchanged")
+
+        // Zone limit enforcement
+        var limitedDoc = makeDoc(spaceId: "sp-limit", orgId: "dev-org")
+        limitedDoc.canvas = SpaceCanvasLayout(
+            schemaVersion: 1,
+            zones: (0..<SharedSpaceLimits.current.maxItemsPerSpace).map { i in
+                SpaceCanvasZone(
+                    zoneId: "z-\(i)",
+                    title: "Z",
+                    authorDeviceId: "dev-org",
+                    revision: 1,
+                    boardPosition: unitFrame
+                )
+            }
+        )
+        expectError(SpaceCanvasError.zoneLimitExceeded, "zone limit enforced") {
+            try limitedDoc.createZone(zoneId: "z-overflow", title: "Too many", authorDeviceId: "dev-org", boardPosition: unitFrame)
+        }
+        check(limitedDoc.canvas?.zones.count == SharedSpaceLimits.current.maxItemsPerSpace, "zone count stays at limit")
+
+        // Store rejects invalid pipe zone identifier
+        var badStoreDoc = makeDoc(spaceId: "sp-store", orgId: "dev-org")
+        badStoreDoc.canvas = SpaceCanvasLayout(
+            schemaVersion: 1,
+            zones: [SpaceCanvasZone(zoneId: "bad|zone", title: "Ok", authorDeviceId: "dev-org", revision: 1, boardPosition: unitFrame)]
+        )
+        expectThrows("store rejects bad|zone identifier") {
+            try store3.saveSpaceDocument(badStoreDoc)
+        }
+    }
+
     private static func verifyCatalogReader(check: (Bool, String) -> Void) throws {
         typealias Reader = SharedSpaceGuestSession.CatalogReader
         func page(_ ids: [String], offset: Int = 0, next: Int? = nil,
@@ -338,6 +942,7 @@ struct VerifyStage7Spaces {
         }
 
         try verifyCatalogReader(check: check)
+        try verifyCanvasZonesGeometry(check: check)
 
         let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("fixtures/stage7/space-fixtures.json")

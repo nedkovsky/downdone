@@ -46,6 +46,10 @@ extension SharedSpaceDocument {
         return result
     }
 
+    func canvasZone(_ zoneId: String) -> SpaceCanvasZone? {
+        canvas?.zones.first { $0.zoneId == zoneId }
+    }
+
     func validateCanvas() throws {
         guard let canvas else {
             guard !items.contains(where: { $0.zoneId != nil }) else {
@@ -61,10 +65,13 @@ extension SharedSpaceDocument {
         }
         var origins = [String: SpaceBoardPosition]()
         for zone in canvas.zones {
-            guard !zone.zoneId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, origins[zone.zoneId] == nil,
-                  !zone.authorDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, zone.revision > 0,
-                  !zone.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  zone.title.utf8.count <= SharedSpaceLimits.current.maxTitleBytes,
+            guard !zone.zoneId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  (try? SharedSpaceValidator.validateIdentifier(zone.zoneId, field: "zone_id")) != nil,
+                  origins[zone.zoneId] == nil,
+                  !zone.authorDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  (try? SharedSpaceValidator.validateIdentifier(zone.authorDeviceId, field: "author_device_id")) != nil,
+                  zone.revision > 0,
+                  (try? SharedSpaceValidator.validateTitle(zone.title)) != nil,
                   zone.boardPosition.isValidCanvasFrame else {
                 throw SharedSpaceStoreError.corruptMetadata("Invalid canvas zone")
             }
@@ -73,11 +80,11 @@ extension SharedSpaceDocument {
         for item in items {
             if let id = item.zoneId {
                 guard let origin = origins[id], let position = item.boardPosition,
+                      position.isValidCanvasFrame,
                       (origin.x + position.x).isFinite, (origin.y + position.y).isFinite else {
                     throw SharedSpaceStoreError.corruptMetadata("Invalid zone membership")
                 }
-            }
-            if let position = item.boardPosition, !position.isValidCanvasFrame {
+            } else if let position = item.boardPosition, !position.isValidCanvasFrame {
                 throw SharedSpaceStoreError.corruptMetadata("Invalid item position")
             }
         }
@@ -86,10 +93,504 @@ extension SharedSpaceDocument {
     func worldPosition(for item: SpaceItem) -> SpaceBoardPosition? {
         guard let local = item.boardPosition, local.isValidCanvasFrame else { return nil }
         guard let id = item.zoneId else { return local }
-        guard let origin = canvas?.zones.first(where: { $0.zoneId == id })?.boardPosition else { return nil }
-        let world = SpaceBoardPosition(x: origin.x + local.x, y: origin.y + local.y,
-                                       width: local.width, height: local.height, zIndex: local.zIndex)
+        guard let zone = canvasZone(id) else { return nil }
+        return Self.translated(local, by: zone)
+    }
+
+    @discardableResult
+    mutating func createZone(
+        zoneId: String,
+        title: String,
+        authorDeviceId: String,
+        boardPosition: SpaceBoardPosition
+    ) throws -> SpaceCanvasZone {
+        var draft = self
+        try draft.validateCanvasForMutation()
+        do {
+            try SharedSpaceValidator.validateIdentifier(zoneId, field: "zone_id")
+            if zoneId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw SharedSpaceValidationError.emptyField("zone_id")
+            }
+            let cleanTitle = try SharedSpaceValidator.validateTitle(title)
+            try SharedSpaceValidator.validateIdentifier(authorDeviceId, field: "author_device_id")
+            if authorDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw SharedSpaceValidationError.emptyField("author_device_id")
+            }
+            guard boardPosition.isValidCanvasFrame else {
+                throw SpaceCanvasError.invalidGeometry("invalid zone frame")
+            }
+            if let existing = draft.canvas {
+                if existing.zones.contains(where: { $0.zoneId == zoneId }) {
+                    throw SpaceCanvasError.duplicateZoneId(zoneId)
+                }
+                if existing.zones.count >= SharedSpaceLimits.current.maxItemsPerSpace {
+                    throw SpaceCanvasError.zoneLimitExceeded
+                }
+            }
+
+            let zone = SpaceCanvasZone(
+                zoneId: zoneId,
+                title: cleanTitle,
+                authorDeviceId: authorDeviceId,
+                revision: 1,
+                boardPosition: boardPosition
+            )
+            if draft.canvas == nil {
+                draft.canvas = SpaceCanvasLayout(schemaVersion: 1, zones: [])
+            }
+            draft.canvas?.zones.append(zone)
+            self = draft
+            return zone
+        } catch let error as SharedSpaceValidationError {
+            throw SpaceCanvasError.validation(error)
+        }
+    }
+
+    @discardableResult
+    mutating func renameZone(
+        zoneId: String,
+        newTitle: String
+    ) throws -> SpaceCanvasZone {
+        var draft = self
+        try draft.validateCanvasForMutation()
+        let cleanTitle: String
+        do {
+            cleanTitle = try SharedSpaceValidator.validateTitle(newTitle)
+        } catch let error as SharedSpaceValidationError {
+            throw SpaceCanvasError.validation(error)
+        }
+        guard let zoneIdx = draft.canvas?.zones.firstIndex(where: { $0.zoneId == zoneId }),
+              var zone = draft.canvas?.zones[zoneIdx] else {
+            throw SpaceCanvasError.zoneNotFound(zoneId)
+        }
+        let nextRev = try Self.checkedIncrement(zone.revision)
+        zone.title = cleanTitle
+        zone.revision = nextRev
+        draft.canvas?.zones[zoneIdx] = zone
+        self = draft
+        return zone
+    }
+
+    /// Move only the zone's world origin and bump its revision.
+    /// Child local positions, revisions, and timestamps are left untouched.
+    @discardableResult
+    mutating func moveZone(
+        zoneId: String,
+        worldOrigin: SpaceCanvasPoint
+    ) throws -> SpaceCanvasZone {
+        var draft = self
+        try draft.validateCanvasForMutation()
+        guard worldOrigin.isValidCanvasPoint else {
+            throw SpaceCanvasError.invalidGeometry("invalid zone origin")
+        }
+        guard let zoneIdx = draft.canvas?.zones.firstIndex(where: { $0.zoneId == zoneId }),
+              let currentZone = draft.canvas?.zones[zoneIdx] else {
+            throw SpaceCanvasError.zoneNotFound(zoneId)
+        }
+        let nextRev = try Self.checkedIncrement(currentZone.revision)
+        let movedPos = SpaceBoardPosition(
+            x: worldOrigin.x,
+            y: worldOrigin.y,
+            width: currentZone.boardPosition.width,
+            height: currentZone.boardPosition.height,
+            zIndex: currentZone.boardPosition.zIndex
+        )
+        guard movedPos.isValidCanvasFrame else {
+            throw SpaceCanvasError.invalidGeometry("invalid zone frame")
+        }
+        let movedZone = SpaceCanvasZone(
+            zoneId: currentZone.zoneId,
+            title: currentZone.title,
+            authorDeviceId: currentZone.authorDeviceId,
+            revision: nextRev,
+            boardPosition: movedPos
+        )
+        for item in draft.items where item.zoneId == zoneId {
+            guard let local = item.boardPosition,
+                  Self.translated(local, by: movedZone) != nil else {
+                throw SpaceCanvasError.invalidGeometry("zone move overflows child position")
+            }
+        }
+
+        draft.canvas?.zones[zoneIdx] = movedZone
+        self = draft
+        return movedZone
+    }
+
+    /// Dissolve a zone while keeping every item at its exact world position.
+    /// Deleted items have `zoneId` cleared without resurrecting them.
+    @discardableResult
+    mutating func dissolveZone(
+        zoneId: String,
+        updatedAtMs: Int64? = nil
+    ) throws -> [String] {
+        var draft = self
+        try draft.validateCanvasForMutation()
+        guard let zoneIdx = draft.canvas?.zones.firstIndex(where: { $0.zoneId == zoneId }),
+              let zone = draft.canvas?.zones[zoneIdx] else {
+            throw SpaceCanvasError.zoneNotFound(zoneId)
+        }
+
+        var detached: [(index: Int, world: SpaceBoardPosition, nextRev: UInt64?)] = []
+        for idx in draft.items.indices where draft.items[idx].zoneId == zoneId {
+            guard let local = draft.items[idx].boardPosition,
+                  let world = Self.translated(local, by: zone) else {
+                throw SpaceCanvasError.invalidGeometry("invalid child position")
+            }
+            let nextRev: UInt64? = draft.items[idx].deleted
+                ? nil
+                : try Self.checkedIncrement(draft.items[idx].revision)
+            detached.append((idx, world, nextRev))
+        }
+
+        draft.canvas?.zones.remove(at: zoneIdx)
+        var activeIds: [String] = []
+        for entry in detached {
+            draft.items[entry.index].zoneId = nil
+            draft.items[entry.index].boardPosition = entry.world
+            if let rev = entry.nextRev {
+                draft.items[entry.index].revision = rev
+                if let ts = updatedAtMs {
+                    draft.items[entry.index].updatedAtMs = ts
+                }
+                activeIds.append(draft.items[entry.index].itemId)
+            }
+        }
+        self = draft
+        return activeIds
+    }
+
+    @discardableResult
+    mutating func putItemInZone(
+        itemId: String,
+        targetZoneId: String,
+        targetWorldOrigin: SpaceCanvasPoint? = nil,
+        updatedAtMs: Int64? = nil
+    ) throws -> SpaceCanvasItemPlacement {
+        var draft = self
+        try draft.validateCanvasForMutation()
+        guard let zoneIdx = draft.canvas?.zones.firstIndex(where: { $0.zoneId == targetZoneId }),
+              let targetZone = draft.canvas?.zones[zoneIdx] else {
+            throw SpaceCanvasError.zoneNotFound(targetZoneId)
+        }
+        guard let itemIdx = draft.items.firstIndex(where: { $0.itemId == itemId }) else {
+            throw SpaceCanvasError.itemNotFound(itemId)
+        }
+
+        let item = draft.items[itemIdx]
+        guard item.spaceId == draft.space.spaceId else {
+            throw SpaceCanvasError.invalidCanvas("cross-space item")
+        }
+        guard !item.deleted else {
+            throw SpaceCanvasError.itemDeleted(itemId)
+        }
+        if let existing = item.zoneId {
+            throw SpaceCanvasError.itemAlreadyInZone(existing)
+        }
+        guard let oldPos = item.boardPosition, oldPos.isValidCanvasFrame else {
+            throw SpaceCanvasError.invalidGeometry("item has no valid board position")
+        }
+        let origin = targetWorldOrigin ?? SpaceCanvasPoint(x: oldPos.x, y: oldPos.y)
+        let (local, world) = try Self.toLocalPosition(worldOrigin: origin, template: oldPos, zone: targetZone)
+        let nextItemRev = try Self.checkedIncrement(item.revision)
+        let nextZoneRev = try Self.checkedIncrement(targetZone.revision)
+
+        draft.items[itemIdx].zoneId = targetZoneId
+        draft.items[itemIdx].boardPosition = local
+        draft.items[itemIdx].revision = nextItemRev
+        if let ts = updatedAtMs {
+            draft.items[itemIdx].updatedAtMs = ts
+        }
+        draft.canvas?.zones[zoneIdx].revision = nextZoneRev
+        self = draft
+
+        return SpaceCanvasItemPlacement(
+            zoneId: targetZoneId,
+            localPosition: local,
+            worldPosition: world,
+            itemRevision: nextItemRev
+        )
+    }
+
+    @discardableResult
+    mutating func transferItemZone(
+        itemId: String,
+        sourceZoneId: String,
+        targetZoneId: String,
+        targetWorldOrigin: SpaceCanvasPoint? = nil,
+        updatedAtMs: Int64? = nil
+    ) throws -> SpaceCanvasItemPlacement {
+        var draft = self
+        try draft.validateCanvasForMutation()
+        guard sourceZoneId != targetZoneId else {
+            throw SpaceCanvasError.sameZoneTransfer(sourceZoneId)
+        }
+        guard let zones = draft.canvas?.zones,
+              let srcIdx = zones.firstIndex(where: { $0.zoneId == sourceZoneId }) else {
+            throw SpaceCanvasError.zoneNotFound(sourceZoneId)
+        }
+        guard let dstIdx = zones.firstIndex(where: { $0.zoneId == targetZoneId }) else {
+            throw SpaceCanvasError.zoneNotFound(targetZoneId)
+        }
+        guard let itemIdx = draft.items.firstIndex(where: { $0.itemId == itemId }) else {
+            throw SpaceCanvasError.itemNotFound(itemId)
+        }
+
+        let item = draft.items[itemIdx]
+        guard item.spaceId == draft.space.spaceId else {
+            throw SpaceCanvasError.invalidCanvas("cross-space item")
+        }
+        guard !item.deleted else {
+            throw SpaceCanvasError.itemDeleted(itemId)
+        }
+        guard let actualZoneId = item.zoneId else {
+            throw SpaceCanvasError.itemNotInZone(itemId)
+        }
+        guard actualZoneId == sourceZoneId else {
+            throw SpaceCanvasError.zoneMembershipMismatch(expected: sourceZoneId, actual: actualZoneId)
+        }
+        guard let template = item.boardPosition, template.isValidCanvasFrame else {
+            throw SpaceCanvasError.invalidGeometry("item has no valid board position")
+        }
+        let origin: SpaceCanvasPoint
+        if let targetWorldOrigin {
+            origin = targetWorldOrigin
+        } else {
+            guard let currentWorld = draft.worldPosition(for: item) else {
+                throw SpaceCanvasError.invalidGeometry("invalid current position")
+            }
+            origin = SpaceCanvasPoint(x: currentWorld.x, y: currentWorld.y)
+        }
+
+        let sourceZone = zones[srcIdx]
+        let targetZone = zones[dstIdx]
+        let (local, world) = try Self.toLocalPosition(worldOrigin: origin, template: template, zone: targetZone)
+        let nextItemRev = try Self.checkedIncrement(item.revision)
+        let nextSrcRev = try Self.checkedIncrement(sourceZone.revision)
+        let nextDstRev = try Self.checkedIncrement(targetZone.revision)
+
+        draft.items[itemIdx].zoneId = targetZoneId
+        draft.items[itemIdx].boardPosition = local
+        draft.items[itemIdx].revision = nextItemRev
+        if let ts = updatedAtMs {
+            draft.items[itemIdx].updatedAtMs = ts
+        }
+        draft.canvas?.zones[srcIdx].revision = nextSrcRev
+        draft.canvas?.zones[dstIdx].revision = nextDstRev
+        self = draft
+
+        return SpaceCanvasItemPlacement(
+            zoneId: targetZoneId,
+            localPosition: local,
+            worldPosition: world,
+            itemRevision: nextItemRev
+        )
+    }
+
+    @discardableResult
+    mutating func extractItemFromZone(
+        itemId: String,
+        sourceZoneId: String,
+        targetWorldOrigin: SpaceCanvasPoint? = nil,
+        updatedAtMs: Int64? = nil
+    ) throws -> SpaceCanvasItemPlacement {
+        var draft = self
+        try draft.validateCanvasForMutation()
+        guard let srcIdx = draft.canvas?.zones.firstIndex(where: { $0.zoneId == sourceZoneId }),
+              let sourceZone = draft.canvas?.zones[srcIdx] else {
+            throw SpaceCanvasError.zoneNotFound(sourceZoneId)
+        }
+        guard let itemIdx = draft.items.firstIndex(where: { $0.itemId == itemId }) else {
+            throw SpaceCanvasError.itemNotFound(itemId)
+        }
+
+        let item = draft.items[itemIdx]
+        guard item.spaceId == draft.space.spaceId else {
+            throw SpaceCanvasError.invalidCanvas("cross-space item")
+        }
+        guard !item.deleted else {
+            throw SpaceCanvasError.itemDeleted(itemId)
+        }
+        guard let actualZoneId = item.zoneId else {
+            throw SpaceCanvasError.itemNotInZone(itemId)
+        }
+        guard actualZoneId == sourceZoneId else {
+            throw SpaceCanvasError.zoneMembershipMismatch(expected: sourceZoneId, actual: actualZoneId)
+        }
+        guard let currentWorld = draft.worldPosition(for: item) else {
+            throw SpaceCanvasError.invalidGeometry("invalid current position")
+        }
+        let newWorld: SpaceBoardPosition
+        if let targetWorldOrigin {
+            guard targetWorldOrigin.isValidCanvasPoint else {
+                throw SpaceCanvasError.invalidGeometry("invalid target origin")
+            }
+            let pos = SpaceBoardPosition(
+                x: targetWorldOrigin.x,
+                y: targetWorldOrigin.y,
+                width: currentWorld.width,
+                height: currentWorld.height,
+                zIndex: currentWorld.zIndex
+            )
+            guard pos.isValidCanvasFrame else {
+                throw SpaceCanvasError.invalidGeometry("invalid target position")
+            }
+            newWorld = pos
+        } else {
+            newWorld = currentWorld
+        }
+
+        let nextItemRev = try Self.checkedIncrement(item.revision)
+        let nextSrcRev = try Self.checkedIncrement(sourceZone.revision)
+
+        draft.items[itemIdx].zoneId = nil
+        draft.items[itemIdx].boardPosition = newWorld
+        draft.items[itemIdx].revision = nextItemRev
+        if let ts = updatedAtMs {
+            draft.items[itemIdx].updatedAtMs = ts
+        }
+        draft.canvas?.zones[srcIdx].revision = nextSrcRev
+        self = draft
+
+        return SpaceCanvasItemPlacement(
+            zoneId: nil,
+            localPosition: newWorld,
+            worldPosition: newWorld,
+            itemRevision: nextItemRev
+        )
+    }
+
+    @discardableResult
+    mutating func moveCanvasItem(
+        itemId: String,
+        targetWorldOrigin: SpaceCanvasPoint,
+        updatedAtMs: Int64? = nil
+    ) throws -> SpaceCanvasItemPlacement {
+        var draft = self
+        try draft.validateCanvasForMutation()
+        guard targetWorldOrigin.isValidCanvasPoint else {
+            throw SpaceCanvasError.invalidGeometry("invalid target origin")
+        }
+        guard let itemIdx = draft.items.firstIndex(where: { $0.itemId == itemId }) else {
+            throw SpaceCanvasError.itemNotFound(itemId)
+        }
+
+        let item = draft.items[itemIdx]
+        guard item.spaceId == draft.space.spaceId else {
+            throw SpaceCanvasError.invalidCanvas("cross-space item")
+        }
+        guard !item.deleted else {
+            throw SpaceCanvasError.itemDeleted(itemId)
+        }
+        guard let oldPos = item.boardPosition, oldPos.isValidCanvasFrame else {
+            throw SpaceCanvasError.invalidGeometry("item has no valid board position")
+        }
+        let nextItemRev = try Self.checkedIncrement(item.revision)
+
+        if let zoneId = item.zoneId {
+            guard let zoneIdx = draft.canvas?.zones.firstIndex(where: { $0.zoneId == zoneId }),
+                  let zone = draft.canvas?.zones[zoneIdx] else {
+                throw SpaceCanvasError.zoneNotFound(zoneId)
+            }
+            let (local, world) = try Self.toLocalPosition(worldOrigin: targetWorldOrigin, template: oldPos, zone: zone)
+            let nextZoneRev = try Self.checkedIncrement(zone.revision)
+
+            draft.items[itemIdx].boardPosition = local
+            draft.items[itemIdx].revision = nextItemRev
+            if let ts = updatedAtMs {
+                draft.items[itemIdx].updatedAtMs = ts
+            }
+            draft.canvas?.zones[zoneIdx].revision = nextZoneRev
+            self = draft
+
+            return SpaceCanvasItemPlacement(
+                zoneId: zoneId,
+                localPosition: local,
+                worldPosition: world,
+                itemRevision: nextItemRev
+            )
+        } else {
+            let world = SpaceBoardPosition(
+                x: targetWorldOrigin.x,
+                y: targetWorldOrigin.y,
+                width: oldPos.width,
+                height: oldPos.height,
+                zIndex: oldPos.zIndex
+            )
+            guard world.isValidCanvasFrame else {
+                throw SpaceCanvasError.invalidGeometry("invalid target position")
+            }
+
+            draft.items[itemIdx].boardPosition = world
+            draft.items[itemIdx].revision = nextItemRev
+            if let ts = updatedAtMs {
+                draft.items[itemIdx].updatedAtMs = ts
+            }
+            self = draft
+
+            return SpaceCanvasItemPlacement(
+                zoneId: nil,
+                localPosition: world,
+                worldPosition: world,
+                itemRevision: nextItemRev
+            )
+        }
+    }
+
+    private func validateCanvasForMutation() throws {
+        do {
+            try validateCanvas()
+        } catch SharedSpaceStoreError.unsupportedSchemaVersion(let version) {
+            throw SpaceCanvasError.unsupportedCanvasVersion(version)
+        } catch SharedSpaceStoreError.corruptMetadata(let message) {
+            throw SpaceCanvasError.invalidCanvas(message)
+        } catch {
+            throw SpaceCanvasError.invalidCanvas("invalid canvas state")
+        }
+    }
+
+    private static func checkedIncrement(_ value: UInt64) throws -> UInt64 {
+        let (next, overflow) = value.addingReportingOverflow(1)
+        if overflow {
+            throw SpaceCanvasError.revisionOverflow
+        }
+        return next
+    }
+
+    private static func translated(_ position: SpaceBoardPosition, by zone: SpaceCanvasZone) -> SpaceBoardPosition? {
+        guard position.isValidCanvasFrame else { return nil }
+        let world = SpaceBoardPosition(
+            x: position.x + zone.boardPosition.x,
+            y: position.y + zone.boardPosition.y,
+            width: position.width,
+            height: position.height,
+            zIndex: position.zIndex
+        )
         return world.isValidCanvasFrame ? world : nil
+    }
+
+    private static func toLocalPosition(
+        worldOrigin: SpaceCanvasPoint,
+        template: SpaceBoardPosition,
+        zone: SpaceCanvasZone
+    ) throws -> (local: SpaceBoardPosition, world: SpaceBoardPosition) {
+        guard worldOrigin.isValidCanvasPoint && template.isValidCanvasFrame else {
+            throw SpaceCanvasError.invalidGeometry("invalid coordinates")
+        }
+        let local = SpaceBoardPosition(
+            x: worldOrigin.x - zone.boardPosition.x,
+            y: worldOrigin.y - zone.boardPosition.y,
+            width: template.width,
+            height: template.height,
+            zIndex: template.zIndex
+        )
+        guard local.isValidCanvasFrame else {
+            throw SpaceCanvasError.invalidGeometry("zone-relative position overflow")
+        }
+        guard let world = translated(local, by: zone) else {
+            throw SpaceCanvasError.invalidGeometry("world position overflow")
+        }
+        return (local, world)
     }
 }
 
