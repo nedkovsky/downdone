@@ -313,3 +313,511 @@ pub fn guest_move(
     };
     Ok(reply.to_string())
 }
+
+// --- Host credential persistence, proof, and verified HTTP control ---
+
+use super::crypto::{
+    normalize_verified_origin, validate_host_token, SpaceCryptoError, SpaceHostCredential,
+    SpaceKeyStore,
+};
+use super::models::SpaceState;
+use super::store::SharedSpaceDocument;
+use futures_util::StreamExt;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use std::time::Duration;
+
+pub const HOST_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const HOST_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HOST_MAX_RESPONSE_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceControlAction {
+    Pause,
+    Reopen,
+    Save,
+    Delete,
+}
+
+impl SpaceControlAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Reopen => "reopen",
+            Self::Save => "save",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCredentialStatus {
+    Available,
+    Missing,
+    StoreUnavailable,
+    OwnerMismatch,
+    OriginMismatch,
+    Invalid,
+}
+
+impl HostCredentialStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Missing => "missing",
+            Self::StoreUnavailable => "store_unavailable",
+            Self::OwnerMismatch => "owner_mismatch",
+            Self::OriginMismatch => "origin_mismatch",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRegistrationOutcome {
+    Created,
+    ExistingWithCredential,
+    ExistingWithoutCredential,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerSpaceState {
+    pub state: SpaceState,
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HostControlError {
+    #[error("unauthorized host action")]
+    Unauthorized,
+    #[error("credential owner mismatch")]
+    OwnerMismatch,
+    #[error("origin mismatch")]
+    OriginMismatch,
+    #[error("host credential missing")]
+    CredentialMissing,
+    #[error("invalid host credential")]
+    InvalidCredential,
+    #[error("secret store unavailable")]
+    SecretStoreUnavailable,
+    #[error("invalid host challenge")]
+    InvalidChallenge,
+    #[error("invite invalid")]
+    InviteInvalid,
+    #[error("space not found")]
+    SpaceNotFound,
+    #[error("space paused")]
+    SpacePaused,
+    #[error("space expired")]
+    SpaceExpired,
+    #[error("space closed")]
+    SpaceClosed,
+    #[error("room not found on server")]
+    RoomNotFound,
+    #[error("redirect blocked")]
+    RedirectBlocked,
+    #[error("rate limited")]
+    RateLimited,
+    #[error("network error")]
+    NetworkError,
+    #[error("invalid server response")]
+    InvalidResponse,
+    #[error("space registration failed")]
+    RegistrationFailed,
+    #[error("server error ({0})")]
+    ServerError(u16),
+    #[error("local state persistence failed")]
+    LocalPersistFailed,
+    #[error("local space store failed")]
+    StoreError,
+    #[error("transition already in progress")]
+    TransitionInProgress,
+}
+
+impl HostControlError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unauthorized => "UNAUTHORIZED",
+            Self::OwnerMismatch => "OWNER_MISMATCH",
+            Self::OriginMismatch => "ORIGIN_MISMATCH",
+            Self::CredentialMissing => "HOST_CREDENTIAL_MISSING",
+            Self::InvalidCredential => "INVALID_CREDENTIAL",
+            Self::SecretStoreUnavailable => "SECRET_STORE_UNAVAILABLE",
+            Self::InvalidChallenge => "INVALID_CHALLENGE",
+            Self::InviteInvalid => "INVITE_INVALID",
+            Self::SpaceNotFound => "SPACE_NOT_FOUND",
+            Self::SpacePaused => "SPACE_PAUSED",
+            Self::SpaceExpired => "SPACE_EXPIRED",
+            Self::SpaceClosed => "SPACE_CLOSED",
+            Self::RoomNotFound => "ROOM_NOT_FOUND",
+            Self::RedirectBlocked => "REDIRECT_BLOCKED",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::NetworkError => "NETWORK_ERROR",
+            Self::InvalidResponse => "INVALID_RESPONSE",
+            Self::RegistrationFailed => "REGISTRATION_FAILED",
+            Self::ServerError(_) => "SERVER_ERROR",
+            Self::LocalPersistFailed => "LOCAL_PERSIST_FAILED",
+            Self::StoreError => "STORE_FAILED",
+            Self::TransitionInProgress => "TRANSITION_IN_PROGRESS",
+        }
+    }
+}
+
+fn map_access_error(err: Error) -> HostControlError {
+    match err {
+        Error::UnauthorizedRole | Error::NotAdmitted | Error::CannotAssignOrganizerRole => {
+            HostControlError::Unauthorized
+        }
+        Error::InviteRevoked | Error::InviteExpired | Error::InviteNotFound => {
+            HostControlError::InviteInvalid
+        }
+        Error::SpaceNotFound => HostControlError::SpaceNotFound,
+        Error::SpacePaused => HostControlError::SpacePaused,
+        Error::SpaceExpired => HostControlError::SpaceExpired,
+        Error::SpaceClosed => HostControlError::SpaceClosed,
+        _ => HostControlError::StoreError,
+    }
+}
+
+fn map_crypto_error(err: SpaceCryptoError) -> HostControlError {
+    match err {
+        SpaceCryptoError::KeyStoreUnavailable(_) | SpaceCryptoError::KeyStoreFailed(_) => {
+            HostControlError::SecretStoreUnavailable
+        }
+        SpaceCryptoError::WrongOwner => HostControlError::OwnerMismatch,
+        SpaceCryptoError::WrongOrigin => HostControlError::OriginMismatch,
+        SpaceCryptoError::WrongSpace
+        | SpaceCryptoError::InvalidHostToken
+        | SpaceCryptoError::InvalidHostCredential => HostControlError::InvalidCredential,
+        SpaceCryptoError::InvalidChallenge => HostControlError::InvalidChallenge,
+        _ => HostControlError::InvalidCredential,
+    }
+}
+
+fn validate_space_id_format(space_id: &str) -> Result<(), HostControlError> {
+    if !(8..=128).contains(&space_id.len())
+        || !space_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(HostControlError::SpaceNotFound);
+    }
+    Ok(())
+}
+
+pub fn host_http_client() -> Result<reqwest::Client, HostControlError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(HOST_HTTP_TIMEOUT)
+        .connect_timeout(HOST_HTTP_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|_| HostControlError::NetworkError)
+}
+
+pub fn is_local_organizer(doc: &SharedSpaceDocument, identity: &SpaceDeviceIdentity) -> bool {
+    let key = identity.public_key_b64();
+    doc.space.organizer_device_id == identity.device_id
+        && doc.members.iter().any(|m| {
+            m.device_id == identity.device_id
+                && m.public_key_b64 == key
+                && m.status == MembershipStatus::Approved
+                && m.role == SpaceRole::Organizer
+                && m.access_generation == doc.space.access_generation
+        })
+}
+
+pub fn verify_organizer_document(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+) -> Result<SharedSpaceDocument, HostControlError> {
+    if store
+        .is_closed_space(space_id)
+        .map_err(|_| HostControlError::StoreError)?
+    {
+        return Err(HostControlError::SpaceClosed);
+    }
+    let doc = store
+        .load_space_document(space_id)
+        .map_err(|_| HostControlError::StoreError)?
+        .ok_or(HostControlError::SpaceNotFound)?;
+    if doc.space.space_id != space_id || !is_local_organizer(&doc, identity) {
+        return Err(HostControlError::Unauthorized);
+    }
+    Ok(doc)
+}
+
+pub fn inspect_host_credential(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    space_id: &str,
+    allowed_origin: &str,
+) -> HostCredentialStatus {
+    let Ok(doc_opt) = store.load_space_document(space_id) else {
+        return HostCredentialStatus::Invalid;
+    };
+    let Some(doc) = doc_opt else {
+        return HostCredentialStatus::Missing;
+    };
+    if !is_local_organizer(&doc, identity) {
+        return HostCredentialStatus::OwnerMismatch;
+    }
+    match key_store.load_host_credential(space_id) {
+        Ok(Some(cred)) => match cred.validate(allowed_origin, space_id, &identity.device_id) {
+            Ok(()) => HostCredentialStatus::Available,
+            Err(SpaceCryptoError::WrongOwner) => HostCredentialStatus::OwnerMismatch,
+            Err(SpaceCryptoError::WrongOrigin) => HostCredentialStatus::OriginMismatch,
+            Err(_) => HostCredentialStatus::Invalid,
+        },
+        Ok(None) => HostCredentialStatus::Missing,
+        Err(SpaceCryptoError::InvalidHostCredential) => HostCredentialStatus::Invalid,
+        Err(_) => HostCredentialStatus::StoreUnavailable,
+    }
+}
+
+pub fn compute_host_auth_proof(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    link: &SharedSpaceInviteLink,
+    allowed_origin: &str,
+    nonce: &str,
+    now_ms: i64,
+) -> Result<String, HostControlError> {
+    let descriptor = describe(store, identity, link, now_ms).map_err(map_access_error)?;
+    let origin = normalize_verified_origin(link.origin_url.as_str(), allowed_origin)
+        .map_err(map_crypto_error)?;
+    let credential = key_store
+        .load_host_credential(&link.space_id)
+        .map_err(map_crypto_error)?
+        .ok_or(HostControlError::CredentialMissing)?;
+    credential
+        .validate(&origin, &link.space_id, &descriptor.organizer_device_id)
+        .map_err(map_crypto_error)?;
+    credential.host_auth_proof(nonce).map_err(map_crypto_error)
+}
+
+async fn read_bounded_json(response: reqwest::Response) -> Result<serde_json::Value, HostControlError> {
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|_| HostControlError::NetworkError)?;
+        if buf.len().saturating_add(bytes.len()) > HOST_MAX_RESPONSE_BYTES {
+            return Err(HostControlError::InvalidResponse);
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    serde_json::from_slice(&buf).map_err(|_| HostControlError::InvalidResponse)
+}
+
+pub(crate) async fn register_space_document(
+    client: &reqwest::Client,
+    doc: &SharedSpaceDocument,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    allowed_origin: &str,
+) -> Result<HostRegistrationOutcome, HostControlError> {
+    if !is_local_organizer(doc, identity) {
+        return Err(HostControlError::Unauthorized);
+    }
+    let space_id = doc.space.space_id.as_str();
+    validate_space_id_format(space_id)?;
+    let origin =
+        normalize_verified_origin(allowed_origin, allowed_origin).map_err(map_crypto_error)?;
+    let url = format!("{origin}/api/v1/spaces");
+    let payload = serde_json::json!({
+        "spaceId": space_id,
+        "organizerDeviceId": identity.device_id,
+        "organizerPublicKeyB64": identity.public_key_b64(),
+        "expiresAtMs": doc.space.expires_at_ms,
+    });
+    let response = client
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|_| HostControlError::NetworkError)?;
+
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(HostControlError::RedirectBlocked);
+    }
+    if response.url().as_str() != url {
+        return Err(HostControlError::OriginMismatch);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(HostControlError::RateLimited);
+    }
+
+    let body = read_bounded_json(response).await?;
+    if status == reqwest::StatusCode::CREATED {
+        if body.get("spaceId").and_then(|v| v.as_str()) != Some(space_id) {
+            return Err(HostControlError::InvalidResponse);
+        }
+        let token = body
+            .get("hostToken")
+            .and_then(|v| v.as_str())
+            .ok_or(HostControlError::InvalidResponse)?;
+        validate_host_token(token).map_err(|_| HostControlError::InvalidResponse)?;
+        let credential = SpaceHostCredential {
+            origin,
+            space_id: space_id.to_string(),
+            organizer_device_id: identity.device_id.clone(),
+            token: token.to_string(),
+        };
+        key_store
+            .save_host_credential(&credential)
+            .map_err(map_crypto_error)?;
+        return Ok(HostRegistrationOutcome::Created);
+    }
+
+    if status == reqwest::StatusCode::CONFLICT {
+        return match body.get("error").and_then(|v| v.as_str()) {
+            Some("SPACE_CLOSED") => Err(HostControlError::SpaceClosed),
+            Some("SPACE_EXISTS") => match key_store
+                .load_host_credential(space_id)
+                .map_err(map_crypto_error)?
+            {
+                None => Ok(HostRegistrationOutcome::ExistingWithoutCredential),
+                Some(cred) => {
+                    cred.validate(&origin, space_id, &identity.device_id)
+                        .map_err(map_crypto_error)?;
+                    Ok(HostRegistrationOutcome::ExistingWithCredential)
+                }
+            },
+            _ => Err(HostControlError::RegistrationFailed),
+        };
+    }
+
+    Err(HostControlError::RegistrationFailed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn register_space(
+    client: &reqwest::Client,
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    link: &SharedSpaceInviteLink,
+    allowed_origin: &str,
+    now_ms: i64,
+) -> Result<HostRegistrationOutcome, HostControlError> {
+    let _descriptor = describe(store, identity, link, now_ms).map_err(map_access_error)?;
+    let origin = normalize_verified_origin(link.origin_url.as_str(), allowed_origin)
+        .map_err(map_crypto_error)?;
+    let doc = verify_organizer_document(store, identity, &link.space_id)?;
+    register_space_document(client, &doc, identity, key_store, &origin).await
+}
+
+pub async fn control_space_remote(
+    client: &reqwest::Client,
+    credential: &SpaceHostCredential,
+    allowed_origin: &str,
+    action: SpaceControlAction,
+) -> Result<ServerSpaceState, HostControlError> {
+    validate_space_id_format(&credential.space_id)?;
+    let origin = normalize_verified_origin(&credential.origin, allowed_origin)
+        .map_err(map_crypto_error)?;
+    validate_host_token(&credential.token).map_err(map_crypto_error)?;
+
+    let url = if action == SpaceControlAction::Delete {
+        format!("{origin}/api/v1/spaces/{}", credential.space_id)
+    } else {
+        format!(
+            "{origin}/api/v1/spaces/{}/{}",
+            credential.space_id,
+            action.as_str()
+        )
+    };
+
+    let mut auth_header = format!("Bearer {}", credential.token);
+    let builder = if action == SpaceControlAction::Delete {
+        client.delete(&url)
+    } else {
+        client.post(&url)
+    }
+    .header(AUTHORIZATION, auth_header.as_str());
+    // Clear temporary Bearer header string immediately after building request.
+    unsafe {
+        for b in auth_header.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    auth_header.clear();
+
+    let response = builder
+        .send()
+        .await
+        .map_err(|_| HostControlError::NetworkError)?;
+
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(HostControlError::RedirectBlocked);
+    }
+    if response.url().as_str() != url {
+        return Err(HostControlError::OriginMismatch);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(HostControlError::RateLimited);
+    }
+
+    let body = read_bounded_json(response).await?;
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => Err(HostControlError::Unauthorized),
+        reqwest::StatusCode::NOT_FOUND => {
+            if body.get("error").and_then(|v| v.as_str()) == Some("SPACE_NOT_FOUND") {
+                Err(HostControlError::RoomNotFound)
+            } else {
+                Err(HostControlError::InvalidResponse)
+            }
+        }
+        reqwest::StatusCode::GONE => match body.get("error").and_then(|v| v.as_str()) {
+            Some("SPACE_CLOSED") => Err(HostControlError::SpaceClosed),
+            Some("SPACE_EXPIRED") => Err(HostControlError::SpaceExpired),
+            _ => Err(HostControlError::ServerError(status.as_u16())),
+        },
+        reqwest::StatusCode::OK => {
+            if action == SpaceControlAction::Delete {
+                if body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(HostControlError::InvalidResponse);
+                }
+                if let Some(st) = body.get("state").and_then(|v| v.as_str()) {
+                    if st != "closed" {
+                        return Err(HostControlError::InvalidResponse);
+                    }
+                }
+                return Ok(ServerSpaceState {
+                    state: SpaceState::Closed,
+                    expires_at_ms: None,
+                });
+            }
+            let state = match body.get("state").and_then(|v| v.as_str()) {
+                Some("active") => SpaceState::Active,
+                Some("paused") => SpaceState::Paused,
+                _ => return Err(HostControlError::InvalidResponse),
+            };
+            let expires_at_ms = match body.get("expiresAtMs") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => v.as_i64().ok_or(HostControlError::InvalidResponse).map(Some)?,
+            };
+            if action == SpaceControlAction::Pause && state != SpaceState::Paused {
+                return Err(HostControlError::InvalidResponse);
+            }
+            if action == SpaceControlAction::Reopen && state != SpaceState::Active {
+                return Err(HostControlError::InvalidResponse);
+            }
+            if action == SpaceControlAction::Save
+                && body.get("expiresAtMs") != Some(&serde_json::Value::Null)
+            {
+                return Err(HostControlError::InvalidResponse);
+            }
+            Ok(ServerSpaceState {
+                state,
+                expires_at_ms,
+            })
+        }
+        other => Err(HostControlError::ServerError(other.as_u16())),
+    }
+}

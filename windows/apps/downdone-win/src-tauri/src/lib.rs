@@ -656,6 +656,8 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_describe,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_register,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_host_proof,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_admit,

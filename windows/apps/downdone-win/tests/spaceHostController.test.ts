@@ -355,6 +355,8 @@ function makeSummary(spaceId: string, manualApproval: boolean): SharedSpaceSumma
     memberCount: 1,
     activeInviteUrl: VALID_URL,
     activeInviteId: 'inv1',
+    isLocalOrganizer: true,
+    hostControlStatus: 'available',
   };
 }
 

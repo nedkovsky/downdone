@@ -493,3 +493,48 @@ test('DEV guard, partial startup failures, listener failures, and STUN-only vali
   await assert.rejects(() => turn.start(), /STUN|turn|relay/i);
   assert.equal(turn.listeners.length, 2);
 });
+
+test('native policy delegates registration and proof to Rust without passing hostToken from JS', async () => {
+  const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+  let capturedPolicy: Parameters<NonNullable<NativeSpaceHostDeps['startHost']>>[1] | undefined;
+
+  await startNativeSpaceHostWithDeps(
+    'space-native-1',
+    () => {},
+    undefined,
+    {
+      isDev: true,
+      listen: async () => () => {},
+      invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        calls.push({ command, args });
+        if (command === 'spaces_host_register') {
+          return { outcome: 'created', credentialState: 'available' } as T;
+        }
+        if (command === 'spaces_host_proof') {
+          return 'a'.repeat(64) as T;
+        }
+        return undefined as T;
+      },
+      startHost: async (_id, policy) => {
+        capturedPolicy = policy;
+        return {
+          close() {},
+          revoke() {},
+          async decide() {},
+          offer() {},
+          sendIce() {},
+        };
+      },
+    },
+  );
+
+  assert.ok(capturedPolicy?.register);
+  const reg = await capturedPolicy.register('space-native-1');
+  assert.deepEqual(reg, { outcome: 'created', credentialState: 'available' });
+  const proof = await capturedPolicy.proof('space-native-1', '0'.repeat(64), 'should-be-dropped');
+  assert.equal(proof, 'a'.repeat(64));
+  assert.deepEqual(calls, [
+    { command: 'spaces_host_register', args: { spaceId: 'space-native-1' } },
+    { command: 'spaces_host_proof', args: { spaceId: 'space-native-1', nonce: '0'.repeat(64) } },
+  ]);
+});

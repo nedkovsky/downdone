@@ -1,13 +1,14 @@
 use crate::dto::{
-    CommandError, SharedSpaceDetailDto, SharedSpaceInviteParsedDto, SharedSpaceItemDto,
-    SharedSpaceMemberDto, SharedSpaceRelinkDto, SharedSpaceSummaryDto, SharedSpaceThumbnailDto,
+    CommandError, HostRegistrationDto, SharedSpaceDetailDto, SharedSpaceInviteParsedDto,
+    SharedSpaceItemDto, SharedSpaceMemberDto, SharedSpaceRelinkDto, SharedSpaceSummaryDto,
+    SharedSpaceThumbnailDto,
 };
 use crate::state::AppState;
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use chrono::Utc;
 use downdone_core::spaces::{
     access::SharedSpaceAccessController,
-    invite::SharedSpaceInviteLink,
+    invite::{SharedSpaceInviteLink, DEFAULT_ORIGIN_URL},
     limits::SPACE_LIMITS,
     models::{
         validate_link_url, validate_note_text, validate_title, MembershipStatus,
@@ -21,11 +22,11 @@ use downdone_core::spaces::{
         SharedSpaceSyncEngine, SharedSpaceUpdateNotePayload,
     },
     store::SharedSpaceStore,
-    crypto::SpaceDeviceIdentity,
+    crypto::{SecretStoreSpaceKeyStore, SpaceDeviceIdentity, SpaceKeyStore},
     thumbnails::generate_stripped_thumbnail_from_path,
     transfer::{SharedSpaceBindingHealth, SharedSpaceRelinkResult, SharedSpaceTransferEngine},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{Emitter, State};
@@ -145,9 +146,35 @@ fn avail_str(a: SpaceFileAvailability) -> String {
     }
 }
 
+fn host_control_status_str(
+    store: &SharedSpaceStore,
+    doc: &SharedSpaceDocument,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    unmanaged_remote: &HashSet<String>,
+    allowed_origin: &str,
+) -> String {
+    let status = host::inspect_host_credential(
+        store,
+        identity,
+        key_store,
+        &doc.space.space_id,
+        allowed_origin,
+    );
+    if status == host::HostCredentialStatus::Missing
+        && unmanaged_remote.contains(&doc.space.space_id)
+    {
+        "unmanaged_remote".into()
+    } else {
+        status.as_str().into()
+    }
+}
+
 fn build_summary(
     doc: &SharedSpaceDocument,
     active_invites: &HashMap<String, SharedSpaceInviteLink>,
+    is_local_organizer: bool,
+    host_control_status: String,
 ) -> SharedSpaceSummaryDto {
     let active_invite = active_invites.get(&doc.space.space_id);
     SharedSpaceSummaryDto {
@@ -169,7 +196,31 @@ fn build_summary(
             .count(),
         active_invite_url: active_invite.map(|l| l.shareable_url().to_string()),
         active_invite_id: active_invite.map(|l| l.invite_id.clone()),
+        is_local_organizer,
+        host_control_status,
     }
+}
+
+fn build_summary_for_state(
+    state: &AppState,
+    doc: &SharedSpaceDocument,
+    active_invites: &HashMap<String, SharedSpaceInviteLink>,
+) -> SharedSpaceSummaryDto {
+    let key_store = SecretStoreSpaceKeyStore::new(state.secrets.clone());
+    let unmanaged = state
+        .shared_spaces_unmanaged_remote
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let is_org = host::is_local_organizer(doc, &state.shared_spaces_identity);
+    let control_status = host_control_status_str(
+        &state.shared_spaces_store,
+        doc,
+        &state.shared_spaces_identity,
+        &key_store,
+        &unmanaged,
+        DEFAULT_ORIGIN_URL,
+    );
+    build_summary(doc, active_invites, is_org, control_status)
 }
 
 fn build_detail(
@@ -276,7 +327,7 @@ fn build_detail(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     SharedSpaceDetailDto {
-        summary: build_summary(doc, &invites),
+        summary: build_summary_for_state(state, doc, &invites),
         members,
         items,
     }
@@ -300,7 +351,7 @@ pub fn spaces_list(state: State<'_, Arc<AppState>>) -> Result<Vec<SharedSpaceSum
             if let Ok(st) = access.evaluate_expiration(&doc.space.space_id, now_ms) {
                 doc.space.state = st;
             }
-            build_summary(&doc, &invites)
+            build_summary_for_state(&state, &doc, &invites)
         })
         .collect())
 }
@@ -626,7 +677,7 @@ pub fn spaces_set_manual_approval(
                 .shared_spaces_active_invites
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            build_summary(doc, &invites)
+            build_summary_for_state(&state, doc, &invites)
         },
     )
 }
@@ -1270,37 +1321,100 @@ pub fn spaces_host_describe(
         &host_link(&state, &space_id)?, Utc::now().timestamp_millis()).map_err(|e| err("spaces", e))
 }
 
+fn host_control_err(e: host::HostControlError) -> CommandError {
+    CommandError::new(e.code(), e.to_string())
+}
+
+async fn host_register_inner(
+    client: &reqwest::Client,
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    link: &SharedSpaceInviteLink,
+    allowed_origin: &str,
+    unmanaged_remote: &std::sync::Mutex<HashSet<String>>,
+    now_ms: i64,
+) -> Result<HostRegistrationDto, CommandError> {
+    let outcome = host::register_space(client, store, identity, key_store, link, allowed_origin, now_ms)
+        .await
+        .map_err(host_control_err)?;
+    let mut unmanaged = unmanaged_remote.lock().unwrap_or_else(|e| e.into_inner());
+    match outcome {
+        host::HostRegistrationOutcome::Created => {
+            unmanaged.remove(&link.space_id);
+            Ok(HostRegistrationDto {
+                outcome: "created".into(),
+                credential_state: "available".into(),
+            })
+        }
+        host::HostRegistrationOutcome::ExistingWithCredential => {
+            unmanaged.remove(&link.space_id);
+            Ok(HostRegistrationDto {
+                outcome: "existing".into(),
+                credential_state: "available".into(),
+            })
+        }
+        host::HostRegistrationOutcome::ExistingWithoutCredential => {
+            unmanaged.insert(link.space_id.clone());
+            Ok(HostRegistrationDto {
+                outcome: "existing".into(),
+                credential_state: "missing".into(),
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn spaces_host_register(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+) -> Result<HostRegistrationDto, CommandError> {
+    let link = host_link(&state, &space_id)?;
+    let client = host::host_http_client().map_err(host_control_err)?;
+    let key_store = SecretStoreSpaceKeyStore::new(state.secrets.clone());
+    host_register_inner(
+        &client,
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &key_store,
+        &link,
+        DEFAULT_ORIGIN_URL,
+        &state.shared_spaces_unmanaged_remote,
+        Utc::now().timestamp_millis(),
+    )
+    .await
+}
+
+fn host_proof_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    key_store: &dyn SpaceKeyStore,
+    link: &SharedSpaceInviteLink,
+    allowed_origin: &str,
+    nonce: &str,
+    now_ms: i64,
+) -> Result<String, CommandError> {
+    host::compute_host_auth_proof(store, identity, key_store, link, allowed_origin, nonce, now_ms)
+        .map_err(host_control_err)
+}
+
 #[tauri::command]
 pub fn spaces_host_proof(
     state: State<'_, Arc<AppState>>,
     space_id: String,
     nonce: String,
-    token: Option<String>,
 ) -> Result<String, CommandError> {
-    use sha2::{Digest, Sha256};
-    use ring::hmac;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let descriptor = spaces_host_describe(state.clone(), space_id.clone())?;
-    if nonce.len() != 64 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(err("spaces", "Invalid host challenge"));
-    }
-    let scope = format!("dd-space-host-token-v1:https://dd.denbych.com:{space_id}:{}", descriptor.organizer_device_id);
-    let hash = Sha256::digest(scope);
-    let slot = Uuid::from_slice(&hash[..16]).map_err(|_| err("spaces", "Invalid credential slot"))?;
-    let credential_error = || err("spaces", "Room credential unavailable");
-    let credential = match token {
-        Some(token) => {
-            if token.len() != 43 || URL_SAFE_NO_PAD.decode(&token).is_err() {
-                return Err(credential_error());
-            }
-            state.secrets.save_token(&token, slot).map_err(|_| credential_error())?;
-            token
-        }
-        None => state.secrets.read_token(slot).map_err(|_| credential_error())?.ok_or_else(credential_error)?,
-    };
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &Sha256::digest(credential.as_bytes()));
-    let challenge = format!("dd-space-host-v1:{space_id}:{nonce}");
-    Ok(hmac::sign(&key, challenge.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    let link = host_link(&state, &space_id)?;
+    let key_store = SecretStoreSpaceKeyStore::new(state.secrets.clone());
+    host_proof_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &key_store,
+        &link,
+        DEFAULT_ORIGIN_URL,
+        &nonce,
+        Utc::now().timestamp_millis(),
+    )
 }
 
 #[tauri::command]
@@ -1853,7 +1967,11 @@ mod tests {
         active_invites.insert(board_b.clone(), created_b.invite_link.clone());
 
         let doc_a_before = store.load_space_document(&board_a).unwrap().unwrap();
-        let summary_a_initial = build_summary(&doc_a_before, &active_invites);
+        let make_summary = |doc: &SharedSpaceDocument| {
+            let is_org = host::is_local_organizer(doc, &organizer);
+            build_summary(doc, &active_invites, is_org, "missing".into())
+        };
+        let summary_a_initial = make_summary(&doc_a_before);
         assert!(!summary_a_initial.manual_approval);
         let summary_json = serde_json::to_value(&summary_a_initial).unwrap();
         assert_eq!(summary_json["manualApproval"], serde_json::json!(false));
@@ -1865,7 +1983,7 @@ mod tests {
             &board_a,
             true,
             1_200,
-            |doc| build_summary(doc, &active_invites),
+            make_summary,
         )
         .is_err());
         let reopened_after_denied = SharedSpaceStore::open(dir.path()).unwrap();
@@ -1884,7 +2002,7 @@ mod tests {
             &board_a,
             true,
             1_300,
-            |doc| build_summary(doc, &active_invites),
+            make_summary,
         )
         .expect("organizer enables manual approval");
         assert!(enabled_summary.manual_approval);
@@ -1921,7 +2039,7 @@ mod tests {
             &board_a,
             false,
             1_400,
-            |doc| build_summary(doc, &active_invites),
+            make_summary,
         )
         .is_err());
         assert!(
@@ -1940,7 +2058,7 @@ mod tests {
             &board_a,
             false,
             1_500,
-            |doc| build_summary(doc, &active_invites),
+            make_summary,
         )
         .expect("organizer disables manual approval");
         assert!(!disabled_summary.manual_approval);

@@ -3,6 +3,7 @@ use super::models::{validate_identifier, SpaceOperation, SpaceTransferGrant};
 use crate::platform::SecretStore;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use ring::hmac;
 use ring::rand::SystemRandom;
 use ring::signature::{
     EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
@@ -11,11 +12,169 @@ use ring::signature::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, Mutex};
+use url::Url;
 use uuid::Uuid;
 
 const GRANT_DOMAIN: &[u8] = b"DownDone-Space-Grant-v1\0";
 const OPERATION_DOMAIN: &[u8] = b"DownDone-Space-Op-v1\0";
+const HOST_TOKEN_SLOT_DOMAIN: &str = "dd-space-host-v1:";
+const HOST_AUTH_DOMAIN: &str = "dd-space-host-v1:";
+
+fn zeroize_str(value: &mut String) {
+    // SAFETY: `value` is exclusively owned; overwriting with zero bytes keeps valid UTF-8.
+    unsafe {
+        for byte in value.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    value.clear();
+}
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a valid mutable reference to initialized memory.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceHostCredential {
+    pub origin: String,
+    pub space_id: String,
+    pub organizer_device_id: String,
+    pub token: String,
+}
+
+impl fmt::Debug for SpaceHostCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpaceHostCredential")
+            .field("origin", &self.origin)
+            .field("space_id", &self.space_id)
+            .field("organizer_device_id", &self.organizer_device_id)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for SpaceHostCredential {
+    fn drop(&mut self) {
+        zeroize_str(&mut self.token);
+    }
+}
+
+impl SpaceHostCredential {
+    pub fn slot(space_id: &str) -> Uuid {
+        let mut hasher = Sha256::new();
+        hasher.update(HOST_TOKEN_SLOT_DOMAIN.as_bytes());
+        hasher.update(space_id.as_bytes());
+        let digest = hasher.finalize();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Uuid::from_bytes(bytes)
+    }
+
+    pub fn validate(
+        &self,
+        expected_origin: &str,
+        expected_space_id: &str,
+        expected_organizer_device_id: &str,
+    ) -> Result<(), SpaceCryptoError> {
+        if self.space_id != expected_space_id {
+            return Err(SpaceCryptoError::WrongSpace);
+        }
+        if self.organizer_device_id != expected_organizer_device_id {
+            return Err(SpaceCryptoError::WrongOwner);
+        }
+        let normalized_expected = normalize_verified_origin(expected_origin, expected_origin)?;
+        let normalized_actual = normalize_verified_origin(&self.origin, &normalized_expected)?;
+        if normalized_actual != normalized_expected {
+            return Err(SpaceCryptoError::WrongOrigin);
+        }
+        validate_host_token(&self.token)?;
+        Ok(())
+    }
+
+    pub fn host_auth_proof(&self, nonce: &str) -> Result<String, SpaceCryptoError> {
+        if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SpaceCryptoError::InvalidChallenge);
+        }
+        validate_host_token(&self.token)?;
+        let mut token_hash = Sha256::digest(self.token.as_bytes()).to_vec();
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &token_hash);
+        zeroize_bytes(&mut token_hash);
+        let challenge = format!("{HOST_AUTH_DOMAIN}{}:{nonce}", self.space_id);
+        let tag = hmac::sign(&key, challenge.as_bytes());
+        Ok(tag
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+}
+
+pub fn validate_host_token(token: &str) -> Result<(), SpaceCryptoError> {
+    if token.len() != 43 {
+        return Err(SpaceCryptoError::InvalidHostToken);
+    }
+    let mut decoded = URL_SAFE_NO_PAD
+        .decode(token)
+        .map_err(|_| SpaceCryptoError::InvalidHostToken)?;
+    let valid = decoded.len() == 32 && URL_SAFE_NO_PAD.encode(&decoded) == token;
+    zeroize_bytes(&mut decoded);
+    if !valid {
+        return Err(SpaceCryptoError::InvalidHostToken);
+    }
+    Ok(())
+}
+
+fn canonical_origin(raw: &str) -> Result<(String, String, Option<u16>), SpaceCryptoError> {
+    let url = Url::parse(raw.trim()).map_err(|_| SpaceCryptoError::WrongOrigin)?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (url.path() != "" && url.path() != "/")
+    {
+        return Err(SpaceCryptoError::WrongOrigin);
+    }
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .ok_or(SpaceCryptoError::WrongOrigin)?;
+    let port = url.port();
+    let origin = match port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    };
+    Ok((origin, scheme, port.or_else(|| url.port_or_known_default())))
+}
+
+pub fn normalize_verified_origin(raw: &str, allowed_origin: &str) -> Result<String, SpaceCryptoError> {
+    let (allowed, allowed_scheme, allowed_port) = canonical_origin(allowed_origin)?;
+    let allowed_url = Url::parse(&allowed).map_err(|_| SpaceCryptoError::WrongOrigin)?;
+    let allowed_host = allowed_url
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed_is_loopback_http = allowed_scheme == "http"
+        && matches!(allowed_host.as_str(), "127.0.0.1" | "localhost")
+        && allowed_port.is_some();
+    if allowed_scheme != "https" && !allowed_is_loopback_http {
+        return Err(SpaceCryptoError::WrongOrigin);
+    }
+    let (actual, actual_scheme, _) = canonical_origin(raw)?;
+    if actual_scheme != allowed_scheme || actual != allowed {
+        return Err(SpaceCryptoError::WrongOrigin);
+    }
+    Ok(actual)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSpaceIdentityRecord {
@@ -28,6 +187,12 @@ pub trait SpaceKeyStore: Send + Sync {
     fn save_identity_record(&self, record: &StoredSpaceIdentityRecord)
         -> Result<(), SpaceCryptoError>;
     fn delete_identity_record(&self) -> Result<(), SpaceCryptoError>;
+    fn load_host_credential(
+        &self,
+        space_id: &str,
+    ) -> Result<Option<SpaceHostCredential>, SpaceCryptoError>;
+    fn save_host_credential(&self, credential: &SpaceHostCredential) -> Result<(), SpaceCryptoError>;
+    fn delete_host_credential(&self, space_id: &str) -> Result<(), SpaceCryptoError>;
 }
 
 pub struct SecretStoreSpaceKeyStore {
@@ -75,17 +240,54 @@ impl SpaceKeyStore for SecretStoreSpaceKeyStore {
             .delete_token(Self::FIXED_SLOT_ID)
             .map_err(|e| SpaceCryptoError::KeyStoreFailed(e.to_string()))
     }
+
+    fn load_host_credential(
+        &self,
+        space_id: &str,
+    ) -> Result<Option<SpaceHostCredential>, SpaceCryptoError> {
+        let Some(mut raw) = self
+            .store
+            .read_token(SpaceHostCredential::slot(space_id))
+            .map_err(|_| SpaceCryptoError::KeyStoreUnavailable("secret store unavailable".into()))?
+        else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_str::<SpaceHostCredential>(&raw);
+        zeroize_str(&mut raw);
+        let credential = parsed.map_err(|_| SpaceCryptoError::InvalidHostCredential)?;
+        Ok(Some(credential))
+    }
+
+    fn save_host_credential(&self, credential: &SpaceHostCredential) -> Result<(), SpaceCryptoError> {
+        validate_host_token(&credential.token)?;
+        let mut json = serde_json::to_string(credential)
+            .map_err(|_| SpaceCryptoError::InvalidHostCredential)?;
+        let res = self
+            .store
+            .save_token(&json, SpaceHostCredential::slot(&credential.space_id))
+            .map_err(|_| SpaceCryptoError::KeyStoreUnavailable("secret store unavailable".into()));
+        zeroize_str(&mut json);
+        res
+    }
+
+    fn delete_host_credential(&self, space_id: &str) -> Result<(), SpaceCryptoError> {
+        self.store
+            .delete_token(SpaceHostCredential::slot(space_id))
+            .map_err(|_| SpaceCryptoError::KeyStoreUnavailable("secret store unavailable".into()))
+    }
 }
 
 #[derive(Default)]
 pub struct InMemorySpaceKeyStore {
     inner: Mutex<Option<StoredSpaceIdentityRecord>>,
+    hosts: Mutex<HashMap<String, SpaceHostCredential>>,
 }
 
 impl InMemorySpaceKeyStore {
     pub fn new(initial: Option<StoredSpaceIdentityRecord>) -> Self {
         Self {
             inner: Mutex::new(initial),
+            hosts: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -119,18 +321,58 @@ impl SpaceKeyStore for InMemorySpaceKeyStore {
         *guard = None;
         Ok(())
     }
+
+    fn load_host_credential(
+        &self,
+        space_id: &str,
+    ) -> Result<Option<SpaceHostCredential>, SpaceCryptoError> {
+        let guard = self
+            .hosts
+            .lock()
+            .map_err(|_| SpaceCryptoError::KeyStoreUnavailable("lock poisoned".to_string()))?;
+        Ok(guard.get(space_id).cloned())
+    }
+
+    fn save_host_credential(&self, credential: &SpaceHostCredential) -> Result<(), SpaceCryptoError> {
+        validate_host_token(&credential.token)?;
+        let mut guard = self
+            .hosts
+            .lock()
+            .map_err(|_| SpaceCryptoError::KeyStoreUnavailable("lock poisoned".to_string()))?;
+        guard.insert(credential.space_id.clone(), credential.clone());
+        Ok(())
+    }
+
+    fn delete_host_credential(&self, space_id: &str) -> Result<(), SpaceCryptoError> {
+        let mut guard = self
+            .hosts
+            .lock()
+            .map_err(|_| SpaceCryptoError::KeyStoreUnavailable("lock poisoned".to_string()))?;
+        guard.remove(space_id);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpaceCryptoError {
     #[error("key store error: {0}")]
     KeyStoreFailed(String),
+    #[error("secret store unavailable: {0}")]
+    KeyStoreUnavailable(String),
     #[error("invalid field encoding: {0}")]
     EncodingFailed(String),
     #[error("invalid public key")]
     InvalidPublicKey,
     #[error("invalid signature")]
     InvalidSignature,
+    #[error("invalid host token")]
+    InvalidHostToken,
+    #[error("invalid host credential")]
+    InvalidHostCredential,
+    #[error("wrong origin")]
+    WrongOrigin,
+    #[error("invalid host challenge")]
+    InvalidChallenge,
     #[error("expired transfer grant")]
     ExpiredGrant,
     #[error("lease duration {actual_ms}ms exceeds limit {max_ms}ms")]

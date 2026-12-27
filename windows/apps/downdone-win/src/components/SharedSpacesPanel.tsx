@@ -59,6 +59,24 @@ function hostErrorMessage(
       return 'Rotate the invitation before starting a live session.';
     case 'UNAUTHORIZED':
       return 'Only the organizer can host this Shared Space.';
+    case 'OWNER_MISMATCH':
+      return 'Stored room credential does not match this organizer identity.';
+    case 'ORIGIN_MISMATCH':
+      return 'Signaling origin verification failed for this space.';
+    case 'HOST_CREDENTIAL_MISSING':
+      return 'No host credential is stored for this space on this device.';
+    case 'INVALID_CREDENTIAL':
+      return 'Stored host credential is invalid.';
+    case 'SECRET_STORE_UNAVAILABLE':
+      return 'Secure credential storage is unavailable. No insecure fallback is used.';
+    case 'REDIRECT_BLOCKED':
+      return 'Signaling server returned a blocked redirect.';
+    case 'NETWORK_ERROR':
+      return 'Network error while contacting the signaling server.';
+    case 'SPACE_CLOSED':
+      return 'This Shared Space was permanently closed.';
+    case 'SPACE_EXPIRED':
+      return 'This Shared Space has expired.';
     case 'INVITE_INVALID':
       return 'The current invitation was revoked or expired. Rotate Invite and try again.';
     case 'SPACE_UNAVAILABLE':

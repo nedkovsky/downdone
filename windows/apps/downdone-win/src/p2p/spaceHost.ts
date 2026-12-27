@@ -11,20 +11,59 @@ export interface VerifiedJoin {
   membership?: 'resume' | 'enroll'; signature?: string;
 }
 type Role = 'viewer' | 'member';
+export interface HostRegistrationResult {
+  outcome: 'created' | 'existing';
+  credentialState: 'available' | 'missing';
+}
 export interface HostPolicy {
+  register?(spaceId: string): Promise<HostRegistrationResult>;
+  saveCredential?(spaceId: string, origin: string, token: string): Promise<void>;
   proof(spaceId: string, nonce: string, token: string | null): Promise<string>;
   describe(spaceId: string): Promise<HostDescriptor>;
   admit(spaceId: string, join: VerifiedJoin, manualDecision: boolean): Promise<Role>;
   disconnect(spaceId: string, peerId: string): Promise<void>;
 }
 export type SpaceHostEvent =
-  | { type: 'ready'; inviteUrl: string; pin: string; iceServers: StunIceServer[] }
+  | { type: 'ready'; inviteUrl: string; pin: string; iceServers: StunIceServer[]; hostControlAvailable?: boolean }
   | { type: 'pending'; requestId: string; displayName: string }
   | { type: 'admitted'; peerId: string; role: Role; publicKeyB64: string }
   | { type: 'left'; peerId: string; requestId: string }
   | { type: 'answer'; peerId: string; sdp: string }
   | { type: 'ice'; peerId: string; candidate: RTCIceCandidateInit }
   | { type: 'ended'; code: string };
+
+const KNOWN_PROOF_ERROR_CODES = new Set([
+  'HOST_CREDENTIAL_MISSING',
+  'SECRET_STORE_UNAVAILABLE',
+  'OWNER_MISMATCH',
+  'ORIGIN_MISMATCH',
+  'INVALID_CREDENTIAL',
+  'INVALID_CHALLENGE',
+  'UNAUTHORIZED',
+  'HOST_AUTH_FAILED',
+]);
+
+function extractProofErrorCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code: unknown }).code;
+    if (typeof code === 'string' && KNOWN_PROOF_ERROR_CODES.has(code)) return code;
+  }
+  const msg = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  for (const code of KNOWN_PROOF_ERROR_CODES) {
+    if (msg.includes(code)) return code;
+  }
+  return 'HOST_AUTH_FAILED';
+}
+
+function isCanonicalHostToken(token: unknown): token is string {
+  if (typeof token !== 'string' || token.length !== 43 || !/^[\w-]{43}$/.test(token)) return false;
+  try {
+    const raw = base64UrlDecode(token);
+    return raw.length === 32 && base64UrlEncode(raw) === token;
+  } catch {
+    return false;
+  }
+}
 
 function randomPin() {
   let n: number;
@@ -48,19 +87,41 @@ export async function startSpaceHost(
   const inviteKey = await crypto.subtle.importKey('raw', secret, 'AES-GCM', false, ['decrypt'])
     .finally(() => zeroize(secret));
   const { organizerDeviceId, organizerPublicKeyB64, expiresAtMs } = info;
-  const response = await transport.post(link.origin + '/api/v1/spaces', {
-    method: 'POST', redirect: 'error', credentials: 'omit', cache: 'no-store',
-    signal: AbortSignal.timeout(15000), headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ spaceId, organizerDeviceId, organizerPublicKeyB64, expiresAtMs }),
-  });
-  const room = await response.json();
-  const existing = response.status === 409 && room.error === 'SPACE_EXISTS';
-  if (!existing && (response.status !== 201 || room.spaceId !== spaceId ||
-      typeof room.hostToken !== 'string' || !/^[\w-]{43}$/.test(room.hostToken))) {
-    throw new Error('Cannot register space');
+  let token: string | null = null;
+  let hostControlAvailable = true;
+  if (policy.register) {
+    const registration = await policy.register(spaceId);
+    if (registration.outcome !== 'created' && registration.outcome !== 'existing') {
+      throw new Error('Cannot register space');
+    }
+    hostControlAvailable = registration.credentialState === 'available';
+  } else {
+    const response = await transport.post(link.origin + '/api/v1/spaces', {
+      method: 'POST', redirect: 'error', credentials: 'omit', cache: 'no-store',
+      signal: AbortSignal.timeout(15000), headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceId, organizerDeviceId, organizerPublicKeyB64, expiresAtMs }),
+    });
+    const room = await response.json();
+    if (response.status === 409 && room.error === 'SPACE_CLOSED') {
+      throw new Error('SPACE_CLOSED');
+    }
+    const existing = response.status === 409 && room.error === 'SPACE_EXISTS';
+    if (!existing && (response.status !== 201 || room.spaceId !== spaceId ||
+        !isCanonicalHostToken(room.hostToken))) {
+      throw new Error('Cannot register space');
+    }
+    if (existing) {
+      hostControlAvailable = false;
+    } else {
+      const receivedToken: string = room.hostToken;
+      room.hostToken = '';
+      if (policy.saveCredential) {
+        await policy.saveCredential(spaceId, link.origin, receivedToken);
+      } else {
+        token = receivedToken;
+      }
+    }
   }
-  let token: string | null = existing ? null : room.hostToken;
-  room.hostToken = '';
   const ws = transport.socket('wss://' + link.host + '/ws/v1/spaces');
   let pin = randomPin();
   let phase: 'challenge' | 'auth' | 'ready' | 'ended' = 'challenge';
@@ -139,7 +200,13 @@ export async function startSpaceHost(
     if (phase === 'challenge') {
       if (msg.type !== 'CHALLENGE' || typeof msg.nonce !== 'string' || !/^[a-f0-9]{64}$/.test(msg.nonce)) return end('INVALID_CHALLENGE');
       phase = 'auth';
-      const proof = await policy.proof(spaceId, msg.nonce, token);
+      let proof: string;
+      try {
+        proof = await policy.proof(spaceId, msg.nonce, token);
+      } catch (err) {
+        token = null;
+        return end(extractProofErrorCode(err));
+      }
       token = null;
       return send({ type: 'SPACE_AUTH_HOST', proof });
     }
@@ -151,7 +218,7 @@ export async function startSpaceHost(
         ? [] : validateStunOnlyIceServers(msg.iceServers);
       clearTimeout(timer);
       phase = 'ready';
-      return notify({ type: 'ready', inviteUrl: info.inviteUrl, pin, iceServers });
+      return notify({ type: 'ready', inviteUrl: info.inviteUrl, pin, iceServers, hostControlAvailable });
     }
     const { requestId, peerId, inviteId, publicKeyB64, displayName, membership, signature, fromPeerId } = msg;
     switch (msg.type) {

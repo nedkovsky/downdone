@@ -42,7 +42,8 @@ function parseCatalogChangedPayload(payload: unknown): SpaceCatalogChangedPayloa
 function createNativePolicy(invokeFn: NativeSpaceHostDeps['invoke']): HostPolicy {
   return {
     describe: spaceId => invokeFn('spaces_host_describe', { spaceId }),
-    proof: (spaceId, nonce, token) => invokeFn('spaces_host_proof', { spaceId, nonce, token }),
+    register: spaceId => invokeFn('spaces_host_register', { spaceId }),
+    proof: (spaceId, nonce) => invokeFn('spaces_host_proof', { spaceId, nonce }),
     admit: (spaceId, join, manualDecision) => invokeFn('spaces_host_admit', { spaceId, join, manualDecision }),
     disconnect: (spaceId, peerId) => invokeFn('spaces_host_disconnect', { spaceId, peerId }),
   };

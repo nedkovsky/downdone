@@ -259,3 +259,108 @@ test('trusted resume bypasses manual approval when manualApproval is ON', { time
   assert.equal(hostEvent.peerId, deviceId);
   assert.deepEqual(admitCalls, [{ manual: false, membership: 'resume', inviteId: 'resume' }]);
 });
+
+test('201 persists credential before WS opens, restart 409 does not overwrite, and 409 SPACE_CLOSED fails', { timeout: 10000 }, async t => {
+  const server = createSignalingServer({ sweepIntervalMs: 0 });
+  const { port } = await server.start(0, '127.0.0.1');
+  const transport = createLocalTransport(port);
+  t.after(async () => { await server.stop(); });
+
+  const order: string[] = [];
+  let savedToken: string | null = null;
+  let saveCalls = 0;
+  const hostEvents = inbox();
+
+  const firstHost = await startSpaceHost(spaceId, {
+    describe: async () => ({ ...descriptor, manualApproval: true }),
+    saveCredential: async (_id, origin, token) => {
+      assert.equal(origin, 'https://dd.denbych.com');
+      order.push('save');
+      savedToken = token;
+      saveCalls += 1;
+    },
+    proof: async (id, nonce) => {
+      order.push('proof');
+      assert.ok(savedToken);
+      return createHmac('sha256', createHash('sha256').update(savedToken).digest())
+        .update('dd-space-host-v1:' + id + ':' + nonce).digest('hex');
+    },
+    admit: async () => 'viewer',
+    disconnect: async () => {},
+  }, hostEvents.notify, {
+    post: transport.post,
+    socket: url => {
+      order.push('socket');
+      return transport.socket(url);
+    },
+  });
+
+  const ready1 = await hostEvents.next();
+  assert.equal(ready1.type, 'ready');
+  assert.equal(ready1.hostControlAvailable, true);
+  assert.deepEqual(order.slice(0, 3), ['save', 'socket', 'proof']);
+  assert.equal(saveCalls, 1);
+  hostEvents.notify({ type: 'marker' } as never);
+  firstHost.close();
+  await hostEvents.next(); // ended
+  await hostEvents.next(); // marker
+
+  // Simulate restart: server already has room -> 409 SPACE_EXISTS, must NOT call saveCredential.
+  const secondHost = await startSpaceHost(spaceId, {
+    describe: async () => ({ ...descriptor, manualApproval: true }),
+    saveCredential: async () => {
+      saveCalls += 1;
+      throw new Error('must not overwrite existing credential on 409');
+    },
+    proof: async (id, nonce) => {
+      assert.ok(savedToken);
+      return createHmac('sha256', createHash('sha256').update(savedToken).digest())
+        .update('dd-space-host-v1:' + id + ':' + nonce).digest('hex');
+    },
+    admit: async () => 'viewer',
+    disconnect: async () => {},
+  }, hostEvents.notify, transport);
+  const ready2 = await hostEvents.next();
+  assert.equal(ready2.type, 'ready');
+  assert.equal(ready2.hostControlAvailable, false);
+  assert.equal(saveCalls, 1);
+  secondHost.close();
+
+  // 409 SPACE_CLOSED is rejected instead of treating room as active.
+  await assert.rejects(
+    () => startSpaceHost(spaceId, {
+      describe: async () => descriptor,
+      proof: async () => 'unused',
+      admit: async () => 'viewer',
+      disconnect: async () => {},
+    }, () => {}, {
+      post: async () => Response.json({ error: 'SPACE_CLOSED' }, { status: 409 }),
+      socket: () => { throw new Error('socket must not open'); },
+    }),
+    /SPACE_CLOSED/,
+  );
+});
+
+test('missing key and secret store unavailable codes propagate distinctly from proof callback', async () => {
+  for (const code of ['HOST_CREDENTIAL_MISSING', 'SECRET_STORE_UNAVAILABLE']) {
+    const events = inbox();
+    let socket!: { close(): void; onmessage?: (ev: { data: string }) => void; send(): void };
+    socket = { close() {}, send() {} };
+    await startSpaceHost(spaceId, {
+      describe: async () => descriptor,
+      register: async () => ({ outcome: 'existing', credentialState: 'missing' }),
+      proof: async () => {
+        const err = new Error('credential failure') as Error & { code: string };
+        err.code = code;
+        throw err;
+      },
+      admit: async () => 'viewer',
+      disconnect: async () => {},
+    }, events.notify, {
+      post: async () => { throw new Error('transport.post must not run when register is provided'); },
+      socket: () => socket as unknown as WebSocket,
+    });
+    socket.onmessage?.({ data: JSON.stringify({ type: 'CHALLENGE', nonce: '0'.repeat(64) }) });
+    assert.deepEqual(await events.next(), { type: 'ended', code });
+  }
+});

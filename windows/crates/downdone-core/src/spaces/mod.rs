@@ -13,9 +13,10 @@ pub mod transfer;
 pub use access::{CreatedSharedSpaceResult, SharedSpaceAccessAction, SharedSpaceAccessController, SharedSpaceAccessError};
 pub use canvas::{SpaceCanvasLayout, SpaceCanvasZone};
 pub use crypto::{
-    canonical_grant_bytes, canonical_operation_bytes, verify_operation, verify_signature,
-    verify_transfer_grant, InMemorySpaceKeyStore, SecretStoreSpaceKeyStore, SpaceCryptoError,
-    SpaceDeviceIdentity, SpaceGrantReplayGuard, SpaceKeyStore, StoredSpaceIdentityRecord,
+    canonical_grant_bytes, canonical_operation_bytes, normalize_verified_origin,
+    validate_host_token, verify_operation, verify_signature, verify_transfer_grant,
+    InMemorySpaceKeyStore, SecretStoreSpaceKeyStore, SpaceCryptoError, SpaceDeviceIdentity,
+    SpaceGrantReplayGuard, SpaceHostCredential, SpaceKeyStore, StoredSpaceIdentityRecord,
 };
 pub use invite::{SharedSpaceInviteLink, SharedSpaceLinkError};
 pub use limits::{SharedSpaceLimits, SPACE_LIMITS};

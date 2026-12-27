@@ -7,6 +7,15 @@ export type SpaceHostErrorCode =
   | 'UNAVAILABLE'
   | 'ROTATE_REQUIRED'
   | 'UNAUTHORIZED'
+  | 'OWNER_MISMATCH'
+  | 'ORIGIN_MISMATCH'
+  | 'HOST_CREDENTIAL_MISSING'
+  | 'INVALID_CREDENTIAL'
+  | 'SECRET_STORE_UNAVAILABLE'
+  | 'REDIRECT_BLOCKED'
+  | 'NETWORK_ERROR'
+  | 'SPACE_CLOSED'
+  | 'SPACE_EXPIRED'
   | 'INVITE_INVALID'
   | 'SPACE_UNAVAILABLE'
   | 'REGISTRATION_FAILED'
@@ -41,6 +50,7 @@ export interface SpaceHostSessionState {
   spaceId: string | null;
   inviteUrl: string | null;
   pin: string | null;
+  hostControlAvailable: boolean | null;
   pendingRequests: readonly PendingJoinRequest[];
   connectedPeers: readonly ConnectedGuest[];
   endedCode: string | null;
@@ -52,6 +62,7 @@ export const initialSpaceHostState: SpaceHostSessionState = {
   spaceId: null,
   inviteUrl: null,
   pin: null,
+  hostControlAvailable: null,
   pendingRequests: [],
   connectedPeers: [],
   endedCode: null,
@@ -87,6 +98,13 @@ const KNOWN_ENDED_CODES = new Set<string>([
   'CONNECTION_FAILED',
   'DISCONNECTED',
   'HOST_AUTH_FAILED',
+  'HOST_CREDENTIAL_MISSING',
+  'SECRET_STORE_UNAVAILABLE',
+  'OWNER_MISMATCH',
+  'ORIGIN_MISMATCH',
+  'INVALID_CREDENTIAL',
+  'REDIRECT_BLOCKED',
+  'NETWORK_ERROR',
   'SIGNALING_ERROR',
   'INVALID_CHALLENGE',
   'INVALID_MESSAGE',
@@ -104,6 +122,14 @@ const STOPPED_ENDED_CODES = new Set<string>([
   'SPACE_EXPIRED',
 ]);
 
+function extractErrorCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code: unknown }).code;
+    if (typeof code === 'string') return code;
+  }
+  return '';
+}
+
 function extractMessage(error: unknown): string {
   if (typeof error === 'string') return error;
   if (error instanceof Error) return error.message;
@@ -115,9 +141,38 @@ function extractMessage(error: unknown): string {
 }
 
 export function sanitizeStartError(error: unknown): SpaceHostErrorCode {
+  const code = extractErrorCode(error);
+  switch (code) {
+    case 'HOST_CREDENTIAL_MISSING':
+    case 'SECRET_STORE_UNAVAILABLE':
+    case 'OWNER_MISMATCH':
+    case 'ORIGIN_MISMATCH':
+    case 'INVALID_CREDENTIAL':
+    case 'REDIRECT_BLOCKED':
+    case 'NETWORK_ERROR':
+    case 'SPACE_CLOSED':
+    case 'SPACE_EXPIRED':
+    case 'UNAUTHORIZED':
+    case 'INVITE_INVALID':
+    case 'REGISTRATION_FAILED':
+    case 'INVALID_CHALLENGE':
+    case 'STORE_FAILED':
+      return code;
+    case 'SPACE_NOT_FOUND':
+    case 'SPACE_PAUSED':
+      return 'SPACE_UNAVAILABLE';
+  }
   const message = extractMessage(error);
   if (message.includes('Shared spaces unavailable')) return 'UNAVAILABLE';
   if (message.includes('Rotate invitation')) return 'ROTATE_REQUIRED';
+  if (message.includes('SECRET_STORE_UNAVAILABLE')) return 'SECRET_STORE_UNAVAILABLE';
+  if (message.includes('HOST_CREDENTIAL_MISSING')) return 'HOST_CREDENTIAL_MISSING';
+  if (message.includes('OWNER_MISMATCH')) return 'OWNER_MISMATCH';
+  if (message.includes('ORIGIN_MISMATCH')) return 'ORIGIN_MISMATCH';
+  if (message.includes('REDIRECT_BLOCKED')) return 'REDIRECT_BLOCKED';
+  if (message.includes('NETWORK_ERROR')) return 'NETWORK_ERROR';
+  if (message.includes('SPACE_CLOSED')) return 'SPACE_CLOSED';
+  if (message.includes('SPACE_EXPIRED')) return 'SPACE_EXPIRED';
   if (/unauthorized role/i.test(message) || message.includes('UnauthorizedRole')) {
     return 'UNAUTHORIZED';
   }
@@ -221,6 +276,7 @@ export class SpaceHostController {
       spaceId,
       inviteUrl: null,
       pin: null,
+      hostControlAvailable: null,
       pendingRequests: [],
       connectedPeers: [],
       endedCode,
@@ -291,6 +347,7 @@ export class SpaceHostController {
           phase: 'ready',
           inviteUrl: event.inviteUrl,
           pin: event.pin,
+          hostControlAvailable: event.hostControlAvailable ?? true,
           endedCode: null,
           errorCode: null,
         });

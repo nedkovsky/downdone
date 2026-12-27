@@ -554,6 +554,15 @@ pub struct SharedSpaceSummaryDto {
     pub member_count: usize,
     pub active_invite_url: Option<String>,
     pub active_invite_id: Option<String>,
+    pub is_local_organizer: bool,
+    pub host_control_status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRegistrationDto {
+    pub outcome: String,
+    pub credential_state: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

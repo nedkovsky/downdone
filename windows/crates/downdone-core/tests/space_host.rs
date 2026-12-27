@@ -297,3 +297,512 @@ fn manual_approval_defaults_persists_toggles_and_isolates_boards() {
         SpaceRole::Member
     );
 }
+
+// --- Commit 1: Host credential storage, ownership, origin, redirect, and proof tests ---
+
+mod host_credentials_tests {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use downdone_core::platform::{PlatformError, SecretStore};
+    use downdone_core::spaces::{
+        host::{
+            compute_host_auth_proof, control_space_remote, host_http_client,
+            inspect_host_credential, register_space, HostControlError, HostCredentialStatus,
+            HostRegistrationOutcome, SpaceControlAction,
+        },
+        SecretStoreSpaceKeyStore, SharedSpaceAccessController, SharedSpaceStore,
+        SpaceCryptoError, SpaceDeviceIdentity, SpaceHostCredential, SpaceKeyStore, SpaceMode,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    #[derive(Default)]
+    struct MockSecretStore {
+        entries: Mutex<HashMap<Uuid, String>>,
+        fail_all: AtomicBool,
+        save_calls: AtomicUsize,
+    }
+
+    impl SecretStore for MockSecretStore {
+        fn save_token(&self, token: &str, id: Uuid) -> Result<(), PlatformError> {
+            self.save_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_all.load(Ordering::SeqCst) {
+                return Err(PlatformError::Other("secret store offline".into()));
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(id, token.to_string());
+            Ok(())
+        }
+
+        fn read_token(&self, id: Uuid) -> Result<Option<String>, PlatformError> {
+            if self.fail_all.load(Ordering::SeqCst) {
+                return Err(PlatformError::Other("secret store offline".into()));
+            }
+            Ok(self.entries.lock().unwrap().get(&id).cloned())
+        }
+
+        fn delete_token(&self, id: Uuid) -> Result<(), PlatformError> {
+            if self.fail_all.load(Ordering::SeqCst) {
+                return Err(PlatformError::Other("secret store offline".into()));
+            }
+            self.entries.lock().unwrap().remove(&id);
+            Ok(())
+        }
+    }
+
+    fn make_token(byte: u8) -> String {
+        URL_SAFE_NO_PAD.encode([byte; 32])
+    }
+
+    async fn spawn_http_mock<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String, Option<String>, String) -> (u16, String, Vec<(String, String)>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut content_len = 0usize;
+                    let mut auth = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            if kl == "content-length" {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if kl == "authorization" {
+                                auth = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    let mut body = buf[header_end..].to_vec();
+                    while body.len() < content_len {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                    let body_str = String::from_utf8_lossy(&body[..content_len.min(body.len())]).to_string();
+                    let (status, resp_body, extra_headers) = handler(method, path, auth, body_str);
+                    let reason = match status {
+                        200 => "OK",
+                        201 => "Created",
+                        301 => "Moved Permanently",
+                        302 => "Found",
+                        307 => "Temporary Redirect",
+                        401 => "Unauthorized",
+                        404 => "Not Found",
+                        409 => "Conflict",
+                        410 => "Gone",
+                        _ => "Error",
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp_body.len()
+                    );
+                    for (k, v) in extra_headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(&resp_body);
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[tokio::test]
+    async fn register_201_restart_409_reuses_credential_and_never_leaks_token() {
+        let token = make_token(0x42);
+        let token_for_srv = token.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let (origin, srv) = spawn_http_mock(move |method, path, _auth, body| {
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/api/v1/spaces");
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let sid = parsed["spaceId"].as_str().unwrap();
+            let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    201,
+                    serde_json::json!({ "spaceId": sid, "hostToken": token_for_srv }).to_string(),
+                    vec![],
+                )
+            } else {
+                (
+                    409,
+                    serde_json::json!({ "error": "SPACE_EXISTS" }).to_string(),
+                    vec![],
+                )
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MockSecretStore::default());
+        let key_store = SecretStoreSpaceKeyStore::new(secrets.clone());
+        let org = SpaceDeviceIdentity::generate().unwrap();
+        let store = SharedSpaceStore::open(dir.path()).unwrap();
+        let access = SharedSpaceAccessController::new(&store);
+        let created = access
+            .create_space(
+                "Persist Room",
+                SpaceMode::Board,
+                &org,
+                "Host",
+                Some("Windows"),
+                Some(86_400),
+                Some(&origin),
+                1_000,
+            )
+            .unwrap();
+        let space_id = created.document.space.space_id.clone();
+        let client = host_http_client().unwrap();
+
+        let first = register_space(
+            &client,
+            &store,
+            &org,
+            &key_store,
+            &created.invite_link,
+            &origin,
+            1_001,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, HostRegistrationOutcome::Created);
+        assert_eq!(secrets.save_calls.load(Ordering::SeqCst), 1);
+
+        // Verify token is NOT written to any JSON file under the store directory.
+        for entry in [
+            dir.path().join("spaces").join(format!("{space_id}.json")),
+            dir.path().join("store-meta.json"),
+        ] {
+            let content = std::fs::read_to_string(entry).unwrap();
+            assert!(!content.contains(&token));
+        }
+
+        // Verify Debug formatting redacts token.
+        let stored = key_store.load_host_credential(&space_id).unwrap().unwrap();
+        let debug_str = format!("{stored:?}");
+        assert!(!debug_str.contains(&token));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Simulated restart: reopen SharedSpaceStore with the same SecretStore.
+        let reopened = SharedSpaceStore::open(dir.path()).unwrap();
+        let rotated = SharedSpaceAccessController::new(&reopened)
+            .rotate_invite(&space_id, &org.device_id, Some(&origin), 2_000)
+            .unwrap();
+        let second = register_space(
+            &client,
+            &reopened,
+            &org,
+            &key_store,
+            &rotated,
+            &origin,
+            2_001,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, HostRegistrationOutcome::ExistingWithCredential);
+        assert_eq!(secrets.save_calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            inspect_host_credential(&reopened, &org, &key_store, &space_id, &origin),
+            HostCredentialStatus::Available
+        );
+
+        let nonce = "a".repeat(64);
+        let proof = compute_host_auth_proof(
+            &reopened,
+            &org,
+            &key_store,
+            &rotated,
+            &origin,
+            &nonce,
+            2_002,
+        )
+        .unwrap();
+        let expected_proof = stored.host_auth_proof(&nonce).unwrap();
+        assert_eq!(proof, expected_proof);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn conflict_without_key_and_store_unavailable_are_distinct() {
+        let (origin, srv) = spawn_http_mock(|_m, _p, _a, _b| {
+            (409, serde_json::json!({ "error": "SPACE_EXISTS" }).to_string(), vec![])
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MockSecretStore::default());
+        let key_store = SecretStoreSpaceKeyStore::new(secrets.clone());
+        let org = SpaceDeviceIdentity::generate().unwrap();
+        let store = SharedSpaceStore::open(dir.path()).unwrap();
+        let created = SharedSpaceAccessController::new(&store)
+            .create_space("Legacy Room", SpaceMode::Folder, &org, "Host", None, None, Some(&origin), 1_000)
+            .unwrap();
+        let space_id = created.document.space.space_id.clone();
+        let client = host_http_client().unwrap();
+
+        // Missing key: 409 succeeds as ExistingWithoutCredential, does NOT write to store.
+        let outcome = register_space(&client, &store, &org, &key_store, &created.invite_link, &origin, 1_001)
+            .await
+            .unwrap();
+        assert_eq!(outcome, HostRegistrationOutcome::ExistingWithoutCredential);
+        assert_eq!(secrets.save_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            inspect_host_credential(&store, &org, &key_store, &space_id, &origin),
+            HostCredentialStatus::Missing
+        );
+        assert_eq!(
+            compute_host_auth_proof(&store, &org, &key_store, &created.invite_link, &origin, &"b".repeat(64), 1_002)
+                .unwrap_err(),
+            HostControlError::CredentialMissing
+        );
+
+        // Unavailable secret store is strictly distinct from missing key.
+        secrets.fail_all.store(true, Ordering::SeqCst);
+        assert_eq!(
+            inspect_host_credential(&store, &org, &key_store, &space_id, &origin),
+            HostCredentialStatus::StoreUnavailable
+        );
+        assert_eq!(
+            register_space(&client, &store, &org, &key_store, &created.invite_link, &origin, 1_003)
+                .await
+                .unwrap_err(),
+            HostControlError::SecretStoreUnavailable
+        );
+        assert_eq!(
+            compute_host_auth_proof(&store, &org, &key_store, &created.invite_link, &origin, &"b".repeat(64), 1_004)
+                .unwrap_err(),
+            HostControlError::SecretStoreUnavailable
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn register_201_fails_without_fallback_if_secret_store_unavailable() {
+        let token = make_token(0x77);
+        let (origin, srv) = spawn_http_mock(move |_m, _p, _a, body| {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            (
+                201,
+                serde_json::json!({ "spaceId": parsed["spaceId"], "hostToken": token }).to_string(),
+                vec![],
+            )
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MockSecretStore::default());
+        secrets.fail_all.store(true, Ordering::SeqCst);
+        let key_store = SecretStoreSpaceKeyStore::new(secrets.clone());
+        let org = SpaceDeviceIdentity::generate().unwrap();
+        let store = SharedSpaceStore::open(dir.path()).unwrap();
+        let created = SharedSpaceAccessController::new(&store)
+            .create_space("No Fallback", SpaceMode::Folder, &org, "Host", None, None, Some(&origin), 1_000)
+            .unwrap();
+        let client = host_http_client().unwrap();
+
+        let err = register_space(&client, &store, &org, &key_store, &created.invite_link, &origin, 1_001)
+            .await
+            .unwrap_err();
+        assert_eq!(err, HostControlError::SecretStoreUnavailable);
+        assert!(!err.to_string().contains(&make_token(0x77)));
+        assert!(secrets.entries.lock().unwrap().is_empty());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_owner_wrong_origin_and_http_redirects() {
+        let redirect_hit = Arc::new(AtomicUsize::new(0));
+        let redirect_hit_srv = Arc::clone(&redirect_hit);
+        let (redirect_target, target_srv) = spawn_http_mock(move |_m, _p, _a, _b| {
+            redirect_hit_srv.fetch_add(1, Ordering::SeqCst);
+            (200, serde_json::json!({ "state": "paused" }).to_string(), vec![])
+        })
+        .await;
+        let target_loc = format!("{redirect_target}/steal");
+        let (origin, srv) = spawn_http_mock(move |_m, _p, _a, _b| {
+            (302, String::new(), vec![("Location".into(), target_loc.clone())])
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MockSecretStore::default());
+        let key_store = SecretStoreSpaceKeyStore::new(secrets.clone());
+        let org = SpaceDeviceIdentity::generate().unwrap();
+        let other = SpaceDeviceIdentity::generate().unwrap();
+        let store = SharedSpaceStore::open(dir.path()).unwrap();
+        let created = SharedSpaceAccessController::new(&store)
+            .create_space("Guard Room", SpaceMode::Folder, &org, "Host", None, None, Some(&origin), 1_000)
+            .unwrap();
+        let space_id = created.document.space.space_id.clone();
+        let client = host_http_client().unwrap();
+
+        // Wrong owner rejected on inspect and register.
+        assert_eq!(
+            inspect_host_credential(&store, &other, &key_store, &space_id, &origin),
+            HostCredentialStatus::OwnerMismatch
+        );
+        assert_eq!(
+            register_space(&client, &store, &other, &key_store, &created.invite_link, &origin, 1_001)
+                .await
+                .unwrap_err(),
+            HostControlError::Unauthorized
+        );
+
+        // Wrong origin rejected.
+        assert_eq!(
+            register_space(
+                &client,
+                &store,
+                &org,
+                &key_store,
+                &created.invite_link,
+                "https://evil.example",
+                1_001,
+            )
+            .await
+            .unwrap_err(),
+            HostControlError::OriginMismatch
+        );
+
+        // Redirect blocked on register and control without hitting Location target.
+        assert_eq!(
+            register_space(&client, &store, &org, &key_store, &created.invite_link, &origin, 1_001)
+                .await
+                .unwrap_err(),
+            HostControlError::RedirectBlocked
+        );
+        let cred = SpaceHostCredential {
+            origin: origin.clone(),
+            space_id: space_id.clone(),
+            organizer_device_id: org.device_id.clone(),
+            token: make_token(0x55),
+        };
+        assert_eq!(
+            control_space_remote(&client, &cred, &origin, SpaceControlAction::Pause)
+                .await
+                .unwrap_err(),
+            HostControlError::RedirectBlocked
+        );
+        assert_eq!(redirect_hit.load(Ordering::SeqCst), 0);
+
+        // Credential bound to wrong owner or wrong origin rejected.
+        let bad_owner_cred = SpaceHostCredential {
+            origin: origin.clone(),
+            space_id: space_id.clone(),
+            organizer_device_id: other.device_id.clone(),
+            token: make_token(0x55),
+        };
+        key_store.save_host_credential(&bad_owner_cred).unwrap();
+        assert_eq!(
+            inspect_host_credential(&store, &org, &key_store, &space_id, &origin),
+            HostCredentialStatus::OwnerMismatch
+        );
+        assert_eq!(
+            compute_host_auth_proof(&store, &org, &key_store, &created.invite_link, &origin, &"c".repeat(64), 1_002)
+                .unwrap_err(),
+            HostControlError::OwnerMismatch
+        );
+
+        let bad_origin_cred = SpaceHostCredential {
+            origin: "https://other.example".into(),
+            space_id: space_id.clone(),
+            organizer_device_id: org.device_id.clone(),
+            token: make_token(0x55),
+        };
+        key_store.save_host_credential(&bad_origin_cred).unwrap();
+        assert_eq!(
+            inspect_host_credential(&store, &org, &key_store, &space_id, &origin),
+            HostCredentialStatus::OriginMismatch
+        );
+        assert_eq!(
+            control_space_remote(&client, &bad_origin_cred, &origin, SpaceControlAction::Pause)
+                .await
+                .unwrap_err(),
+            HostControlError::OriginMismatch
+        );
+
+        // Non-canonical token rejected by validate.
+        assert_eq!(
+            SpaceHostCredential {
+                origin,
+                space_id,
+                organizer_device_id: org.device_id,
+                token: "not-a-valid-token".into(),
+            }
+            .host_auth_proof(&"d".repeat(64))
+            .unwrap_err(),
+            SpaceCryptoError::InvalidHostToken
+        );
+
+        srv.abort();
+        target_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn control_rejects_network_errors_and_does_not_leak_bearer_token() {
+        let token = make_token(0x99);
+        let cred = SpaceHostCredential {
+            origin: "http://127.0.0.1:1".into(),
+            space_id: "space-unreachable-1".into(),
+            organizer_device_id: "org-device-1".into(),
+            token: token.clone(),
+        };
+        let client = host_http_client().unwrap();
+        let err = control_space_remote(
+            &client,
+            &cred,
+            "http://127.0.0.1:1",
+            SpaceControlAction::Pause,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, HostControlError::NetworkError);
+        assert!(!err.to_string().contains(&token));
+    }
+}

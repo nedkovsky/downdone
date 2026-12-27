@@ -835,13 +835,22 @@ export type SharedSpaceAvailability =
 
 export type SharedSpaceSortOrder = 'name' | 'size' | 'updated_at' | 'owner';
 
+export type HostControlStatus =
+  | 'available'
+  | 'missing'
+  | 'unmanaged_remote'
+  | 'store_unavailable'
+  | 'owner_mismatch'
+  | 'origin_mismatch'
+  | 'invalid';
+
 export interface SharedSpaceSummaryDto {
   spaceId: string;
   title: string;
   organizerDeviceId: string;
   mode: 'folder' | 'board';
   preferredView: 'list' | 'board';
-  state: 'active' | 'expired' | 'closed';
+  state: 'active' | 'paused' | 'expired' | 'closed';
   manualApproval: boolean;
   createdAtMs: number;
   expiresAtMs: number | null;
@@ -850,6 +859,8 @@ export interface SharedSpaceSummaryDto {
   memberCount: number;
   activeInviteUrl: string | null;
   activeInviteId: string | null;
+  isLocalOrganizer: boolean;
+  hostControlStatus: HostControlStatus;
 }
 
 export interface SharedSpaceMemberDto {
