@@ -7,10 +7,18 @@ type Channel = {
   dc: RTCDataChannel;
   receive: (event: Extract<SpaceHostEvent, { type: 'answer' | 'ice' }>) => void;
   timer: ReturnType<typeof setTimeout>;
+  notified?: bigint;
 };
 export type PageRequest = {
   spaceId: string; peerId: string; peerKey: string; revision: string | null; offset: number; maxBytes: number;
 };
+
+type MoveRequest = Pick<PageRequest, 'spaceId' | 'peerId' | 'peerKey'> & { operationJson: string };
+
+function isRevision(value: unknown): value is string {
+  return typeof value === 'string' && /^(0|[1-9]\d{0,19})$/.test(value) &&
+    BigInt(value) <= 18446744073709551615n;
+}
 
 const relay = /\btyp\s+relay\b/i;
 
@@ -18,6 +26,7 @@ const relay = /\btyp\s+relay\b/i;
 export function hostCatalogChannels(
   spaceId: string, signal: Signal, page: (request: PageRequest) => Promise<string>,
   createPeer = (config: RTCConfiguration) => new RTCPeerConnection(config),
+  move?: (request: MoveRequest) => Promise<string>,
 ) {
   const channels = new Map<string, Channel>();
   let iceServers: RTCIceServer[] | undefined;
@@ -29,6 +38,18 @@ export function hostCatalogChannels(
     old.dc.close();
     old.pc.close();
   }
+  let latest = -1n;
+  // Announce only a revision. Each interested peer must pass native authorization
+  // again to fetch the actual content. Never notify a channel before its first page.
+  function announce(peerId: string, channel: Channel) {
+    if (channel.notified === undefined || channel.notified >= latest) return;
+    const { dc } = channel;
+    if (dc.readyState !== 'open' || dc.bufferedAmount > 262144) return remove(peerId);
+    try {
+      dc.send(utf8Encode(JSON.stringify({ type: 'SPACE_CATALOG_CHANGED', revision: String(latest) })));
+      channel.notified = latest;
+    } catch { remove(peerId); }
+  }
   function start(peerId: string, peerKey: string) {
     if (!iceServers) return;
     remove(peerId);
@@ -36,7 +57,8 @@ export function hostCatalogChannels(
     const dc = pc.createDataChannel('downdone-space-v1', { ordered: true });
     dc.binaryType = 'arraybuffer';
     let verified = false;
-    let busy = false;
+    let queued = 0;
+    let commands = Promise.resolve();
     let queue = Promise.resolve();
     const early: RTCIceCandidateInit[] = [];
     const active = () => channels.get(peerId)?.pc === pc;
@@ -71,28 +93,60 @@ export function hostCatalogChannels(
     pc.ondatachannel = e => e.channel.close();
     dc.onopen = () => clearTimeout(timer);
     dc.onclose = dc.onerror = stop;
-    dc.onmessage = async ({ data }) => {
+    async function processFrame(data: ArrayBuffer) {
       if (!active()) return;
-      if (!verified || busy || !(data instanceof ArrayBuffer) || data.byteLength > 4096 ||
-          dc.bufferedAmount > 262144) return stop();
-      busy = true;
-      try {
-        const request = JSON.parse(utf8Decode(new Uint8Array(data)));
-        const { type, revision, offset } = request;
-        if (type !== 'SPACE_SYNC_REQUEST') return stop();
-        if (revision !== undefined || offset !== undefined) {
-          if (typeof revision !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(revision) ||
-              !Number.isSafeInteger(offset) || offset < 0 || offset > 20000) return stop();
+      if (dc.readyState !== 'open' || dc.bufferedAmount > 262144) return stop();
+      const request = JSON.parse(utf8Decode(new Uint8Array(data)));
+      const { type, revision, offset } = request;
+      const maxBytes = Math.min(pc.sctp?.maxMessageSize || 65536, 65536);
+      if (type === 'SPACE_MOVE') {
+        if (!move || typeof request.operation !== 'string') return stop();
+        // The device and key come from the authenticated channel. Preserve the
+        // operation's JSON exactly, including UInt64 fields and signed payload.
+        const result = JSON.parse(await move({ spaceId, peerId, peerKey, operationJson: request.operation }));
+        const { id, status } = result;
+        if (result.type !== 'SPACE_MOVE_RESULT' || typeof id !== 'string' || !id ||
+            !['applied', 'duplicate', 'conflict', 'denied'].includes(status) ||
+            (status === 'applied' && !isRevision(result.revision))) return stop();
+        if (active()) {
+          const reply = utf8Encode(JSON.stringify({ type: 'SPACE_MOVE_RESULT', id, status }));
+          if (dc.readyState !== 'open' || reply.byteLength > Math.min(512, maxBytes)) stop();
+          else {
+            try { dc.send(reply); } catch { stop(); }
+          }
         }
-        // Do not carry privileges or catalog data between requests, including continuation pages.
-        const maxBytes = Math.min(pc.sctp?.maxMessageSize || 65536, 65536);
-        const payload = utf8Encode(await page({ spaceId, peerId, peerKey, revision: revision ?? null,
-          offset: offset ?? 0, maxBytes }));
-        if (!active()) return;
-        if (payload.byteLength > maxBytes || dc.readyState !== 'open') return stop();
-        dc.send(payload);
-      } catch { stop(); }
-      finally { busy = false; }
+        // Even if the sender disconnected while the move was being committed,
+        // notify remaining readers. Do not acknowledge a replaced connection.
+        if (status === 'applied' && BigInt(result.revision) > latest) {
+          latest = BigInt(result.revision);
+          for (const [id, channel] of channels) announce(id, channel);
+        }
+        return;
+      }
+      if (type !== 'SPACE_SYNC_REQUEST') return stop();
+      if (revision !== undefined || offset !== undefined) {
+        if (!isRevision(revision) || !Number.isSafeInteger(offset) || offset < 0 || offset > 20000) return stop();
+      }
+      const raw = await page({ spaceId, peerId, peerKey, revision: revision ?? null, offset: offset ?? 0, maxBytes });
+      if (!active()) return;
+      const payload = utf8Encode(raw);
+      if (payload.byteLength > maxBytes || dc.readyState !== 'open') return stop();
+      const snapshot = JSON.parse(raw);
+      if (snapshot.type !== 'SPACE_CATALOG_SNAPSHOT' || !isRevision(snapshot.revision)) return stop();
+      dc.send(payload);
+      const channel = channels.get(peerId)!;
+      const sent = BigInt(snapshot.revision);
+      if (channel.notified === undefined || sent > channel.notified) channel.notified = sent;
+      announce(peerId, channel);
+    }
+    dc.onmessage = ({ data }) => {
+      if (!active()) return;
+      if (!verified || !(data instanceof ArrayBuffer) || data.byteLength > 4096 || queued >= 16) return stop();
+      // A move and a resync may cross in flight. Preserve wire ordering while
+      // bounding the number of outstanding frames per connection.
+      queued++;
+      commands = commands.then(() => processFrame(data)).catch(stop).finally(() => { queued--; });
+      return commands;
     };
     queue = pc.createOffer().then(async offer => {
       if (!active()) return;

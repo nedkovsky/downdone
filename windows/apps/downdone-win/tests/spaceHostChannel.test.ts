@@ -7,7 +7,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const encode = msg => new TextEncoder().encode(JSON.stringify(msg)).buffer;
 const request = { type: 'SPACE_SYNC_REQUEST' };
 
-function setup(t, page) {
+function setup(t, page, move) {
   const sent = [], ice = [], offers = [];
   const dc = {
     readyState: 'open', bufferedAmount: 0,
@@ -29,7 +29,7 @@ function setup(t, page) {
   };
   const channels = hostCatalogChannels('space-test', {
     offer: (peer, sdp) => offers.push([peer, sdp]), sendIce: () => {},
-  }, page, cfg => { assert.deepEqual(cfg.iceServers, []); return pc; });
+  }, page, cfg => { assert.deepEqual(cfg.iceServers, []); return pc; }, move);
   t.after(channels.close);
   const event = (type, data) => channels.handle({ type, peerId: 'guest', ...data });
   event('ready', { iceServers: [] });
@@ -92,6 +92,7 @@ test('revocation while native read is in flight suppresses delivery and closes t
   const { pc, dc, sent, open, event } = setup(t, () => promise);
   await open();
   const pending = dc.onmessage({ data: encode(request) });
+  await tick();
   event('left');
   resolve('{}');
   await pending;
@@ -108,4 +109,93 @@ test('native policy rejection or oversized response terminates only that connect
     assert.ok(pc.closed);
     assert.equal(sent.length, 0);
   }
+});
+
+const decode = bytes => JSON.parse(new TextDecoder().decode(bytes));
+const operation = '{"op_id":"op-a","base_item_revision":9007199254740993}';
+const moveFrame = encode({ type: 'SPACE_MOVE', operation, peerId: 'fake', peerKey: 'fake' });
+const result = { type: 'SPACE_MOVE_RESULT', id: 'op-a' };
+const change = { type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740994' };
+const page = async () => JSON.stringify({ type: 'SPACE_CATALOG_SNAPSHOT', revision: '9007199254740993' });
+
+test('pinned identity and exact JSON reach native policy, only applied moves invalidate the catalog', async t => {
+  for (const status of ['denied', 'conflict', 'duplicate', 'applied']) {
+    const calls = [];
+    const { dc, open, sent } = setup(t, page, async params => {
+      calls.push(params);
+      return JSON.stringify({ ...result, status, ...(status === 'applied' && { revision: change.revision }) });
+    });
+    await open();
+    await dc.onmessage({ data: encode(request) });
+    await dc.onmessage({ data: moveFrame });
+    assert.deepEqual(calls, [{ spaceId: 'space-test', peerId: 'guest', peerKey: 'pinned-key', operationJson: operation }]);
+    assert.deepEqual(sent.slice(1).map(decode), [{ ...result, status }, ...(status === 'applied' ? [change] : [])]);
+    assert.equal(dc.readyState, 'open');
+  }
+});
+
+test('invalid move frame or invalid applied revision fails closed', async t => {
+  for (const [data, openFirst, count] of [
+    [moveFrame, false, 0], [encode({ type: 'SPACE_MOVE', operation: {} }), true, 0],
+    [moveFrame, true, 1],
+  ]) {
+    let calls = 0;
+    const { dc, open, sent } = setup(t, page, async () => {
+      calls++;
+      return JSON.stringify({ ...result, status: 'applied', revision: '18446744073709551616' });
+    });
+    if (openFirst) await open();
+    await dc.onmessage({ data });
+    assert.equal(calls, count);
+    assert.equal(sent.length, 0);
+    assert.equal(dc.readyState, 'closed');
+  }
+});
+
+test('confirmed move from a departing peer reaches only subscribed readers including a concurrent first page', async t => {
+  const peers = new Map();
+  const pending = Promise.withResolvers();
+  const moving = Promise.withResolvers();
+  let created;
+  const channels = hostCatalogChannels('space-test', { offer() {} },
+    params => params.peerId === 'loading' ? pending.promise : page(), () => ({
+      createDataChannel() {
+        const dc = {
+          readyState: 'open', bufferedAmount: 0, sent: [],
+          send(bytes) { this.sent.push(decode(bytes)); },
+          close() { this.readyState = 'closed'; },
+        };
+        peers.set(created, dc);
+        return dc;
+      },
+      async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+      async setLocalDescription(d) { this.localDescription = d; },
+      async setRemoteDescription() {}, close() {},
+    }), () => moving.promise);
+  t.after(channels.close);
+  channels.handle({ type: 'ready', iceServers: [] });
+  for (const peerId of ['writer', 'reader', 'loading', 'idle']) {
+    created = peerId;
+    channels.handle({ type: 'admitted', peerId, publicKeyB64: peerId });
+    channels.handle({ type: 'answer', peerId, sdp: 'v=0' });
+  }
+  await tick();
+  for (const peer of peers.values()) peer.onopen();
+  const read = id => peers.get(id).onmessage({ data: encode(request) });
+  await read('reader');
+  const loading = read('loading');
+  const writer = peers.get('writer');
+  const write = writer.onmessage({ data: moveFrame });
+  const queued = read('writer');
+  await tick();
+  channels.remove('writer');
+  moving.resolve(JSON.stringify({ ...result, status: 'applied', revision: change.revision }));
+  await Promise.all([write, queued]);
+  assert.deepEqual(writer.sent, []);
+  assert.deepEqual(peers.get('idle').sent, []);
+  assert.deepEqual(peers.get('reader').sent.slice(1), [change]);
+  assert.deepEqual(peers.get('loading').sent, []);
+  pending.resolve(await page());
+  await loading;
+  assert.deepEqual(peers.get('loading').sent.slice(1), [change]);
 });

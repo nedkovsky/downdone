@@ -18,7 +18,8 @@ export async function startNativeSpaceHost(spaceId: string, notify: (event: Spac
   const channels = hostCatalogChannels(spaceId, {
     offer: (peer, sdp) => host?.offer(peer, sdp),
     sendIce: (peer, candidate) => host?.sendIce(peer, candidate),
-  }, request => invoke<string>('spaces_host_catalog', request));
+  }, request => invoke<string>('spaces_host_catalog', request), undefined,
+  request => invoke<string>('spaces_host_move', request));
   const unlisten = await listen<[string, string]>('space-member-revoked', ({ payload: [id, peer] }) => {
     if (id !== spaceId) return;
     channels.remove(peer);
