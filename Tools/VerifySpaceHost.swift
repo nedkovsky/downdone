@@ -74,6 +74,71 @@ struct VerifySpaceHost {
                 precondition(world.x == 12.25 && world.y == -5.5)
                 try reply(["ok": "true"])
                 continue
+            case "seed-two-writers":
+                try apply(.createZone(zoneId: "shared-zone", title: "Shared Zone", boardPosition:
+                    SpaceBoardPosition(x: 100, y: 100, width: 360, height: 220, zIndex: 1)))
+                let child = try manager.createNote(spaceId: id, title: "ChildNote",
+                                                   noteText: "Owned by host",
+                                                   boardPosition: SpaceBoardPosition(x: 120, y: 130,
+                                                                                     width: 200, height: 100, zIndex: 2))
+                try apply(.putItemInZone(itemId: child.itemId, baseItemRevision: child.revision,
+                                         targetZoneId: "shared-zone", baseTargetZoneRevision: 1,
+                                         targetWorldOrigin: nil))
+                _ = try manager.createNote(spaceId: id, title: "LooseNote",
+                                           noteText: "Outside zone",
+                                           boardPosition: SpaceBoardPosition(x: 500, y: 100,
+                                                                             width: 200, height: 100, zIndex: 3))
+                let (link, pin) = await host.invitation()
+                manager.reloadFromStore()
+                let doc = manager.spaces.first!
+                let zone = doc.canvasZone("shared-zone")!
+                let storedChild = doc.items.first { $0.title == "ChildNote" }!
+                let world = doc.worldPosition(for: storedChild)!
+                try reply([
+                    "url": link.shareableURL.absoluteString,
+                    "pin": pin,
+                    "revision": String(doc.space.catalogRevision),
+                    "opLogCount": String(doc.opLog.count),
+                    "zoneX": String(zone.boardPosition.x),
+                    "zoneY": String(zone.boardPosition.y),
+                    "zoneRev": String(zone.revision),
+                    "childId": storedChild.itemId,
+                    "childX": String(world.x),
+                    "childY": String(world.y),
+                    "childRev": String(storedChild.revision),
+                    "childZone": storedChild.zoneId ?? "",
+                    "childAuthor": storedChild.authorDeviceId,
+                    "hostDeviceId": identity.deviceId,
+                ])
+                continue
+            case "inspect-two-writers":
+                manager.reloadFromStore()
+                let doc = manager.spaces.first!
+                let zone = doc.canvasZone("shared-zone")!
+                let storedChild = doc.items.first { $0.title == "ChildNote" }!
+                let world = doc.worldPosition(for: storedChild)!
+                let looseExists = doc.items.contains { $0.title == "LooseNote" && !$0.deleted }
+                try reply([
+                    "revision": String(doc.space.catalogRevision),
+                    "opLogCount": String(doc.opLog.count),
+                    "zoneX": String(zone.boardPosition.x),
+                    "zoneY": String(zone.boardPosition.y),
+                    "zoneRev": String(zone.revision),
+                    "childId": storedChild.itemId,
+                    "childX": String(world.x),
+                    "childY": String(world.y),
+                    "childRev": String(storedChild.revision),
+                    "childZone": storedChild.zoneId ?? "",
+                    "childAuthor": storedChild.authorDeviceId,
+                    "looseExists": looseExists ? "true" : "false",
+                    "hostDeviceId": identity.deviceId,
+                ])
+                continue
+            case let line where line.hasPrefix("revoke-device "):
+                let targetId = String(line.dropFirst("revoke-device ".count))
+                try await manager.revokeHostedDevice(spaceId: id, deviceId: targetId)
+                try reply(["revoked": "true"])
+                continue
             case "rotate": try await manager.rotateHostedInvite(spaceId: id)
             case "manual", "auto":
                 try await manager.setHostedManualApproval(command == "manual", spaceId: id)

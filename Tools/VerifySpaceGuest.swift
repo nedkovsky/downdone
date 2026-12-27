@@ -111,6 +111,10 @@ struct VerifySpaceGuest {
     }
 
     static func main() async throws {
+        if CommandLine.arguments.contains("--two-writer") {
+            try await runTwoWriter()
+            return
+        }
         let rtc = CommandLine.arguments.contains("--webrtc")
         let zoneReader = CommandLine.arguments.contains("--zone-reader")
         let zoneWriter = CommandLine.arguments.contains("--zone-writer")
@@ -243,9 +247,9 @@ struct VerifySpaceGuest {
                         precondition(dissolve.status == "applied" && dissolve.revision != nil && dissolve.synced)
 
                         print("PASS live WebRTC writer executed all 8 zone commands, duplicate replay, and foreign rename denial")
-                        await self.markDone()
+                        self.markDone()
                     } catch {
-                        await self.markFailed(error)
+                        self.markFailed(error)
                     }
                     await guest.stop()
                 }
@@ -268,5 +272,392 @@ struct VerifySpaceGuest {
         await state.waitFinished()
         if let err = await state.failure { throw err }
         guard await state.done else { throw Failure.rejected }
+    }
+
+    private final class ControllableRTCTransport: P2PDataChannelTransport, @unchecked Sendable {
+        let events: AsyncStream<P2PTransportEvent>
+        private let continuation: AsyncStream<P2PTransportEvent>.Continuation
+        private let base: any P2PDataChannelTransport
+        private let lock = NSLock()
+        private var pumpTask: Task<Void, Never>?
+        private var holdingChanges = false
+        private var heldChanges: [Data] = []
+        private var dropAfterNextCommand = false
+        private var droppingIncoming = false
+        var onCommandSent: (@Sendable () -> Void)?
+
+        init(base: any P2PDataChannelTransport) {
+            self.base = base
+            var cont: AsyncStream<P2PTransportEvent>.Continuation!
+            self.events = AsyncStream { cont = $0 }
+            self.continuation = cont
+            self.pumpTask = Task { [weak self] in
+                for await event in base.events {
+                    guard let self else { break }
+                    self.handleIncoming(event)
+                }
+                self?.continuation.finish()
+            }
+        }
+
+        private func handleIncoming(_ event: P2PTransportEvent) {
+            if case .dataChannelMessage(let data) = event {
+                let action: String
+                lock.lock()
+                if droppingIncoming {
+                    action = "drop"
+                } else if holdingChanges,
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          obj["type"] as? String == "SPACE_CATALOG_CHANGED" {
+                    heldChanges.append(data)
+                    action = "hold"
+                } else {
+                    action = "forward"
+                }
+                lock.unlock()
+                if action == "forward" {
+                    continuation.yield(event)
+                }
+                return
+            }
+            continuation.yield(event)
+        }
+
+        func setHoldChanges(_ hold: Bool) {
+            var toFlush: [Data] = []
+            lock.lock()
+            holdingChanges = hold
+            if !hold {
+                toFlush = heldChanges
+                heldChanges.removeAll()
+            }
+            lock.unlock()
+            for data in toFlush {
+                continuation.yield(.dataChannelMessage(data))
+            }
+        }
+
+        func armDropIncomingAfterSend() {
+            lock.lock()
+            dropAfterNextCommand = true
+            lock.unlock()
+        }
+
+        func forceClose() {
+            base.close()
+        }
+
+        var isOpen: Bool { base.isOpen }
+        var bufferedAmount: Int { base.bufferedAmount }
+        var negotiatedMaxMessageSize: Int { base.negotiatedMaxMessageSize }
+        var localSDP: String? { base.localSDP }
+        var remoteSDP: String? { base.remoteSDP }
+        var selectedRoute: P2PTransportRoute? { base.selectedRoute }
+        func startOffer(channelLabel: String) throws { try base.startOffer(channelLabel: channelLabel) }
+        func setRemoteDescription(sdp: String, type: String) throws { try base.setRemoteDescription(sdp: sdp, type: type) }
+        func addRemoteCandidate(candidate: String, sdpMid: String?) throws { try base.addRemoteCandidate(candidate: candidate, sdpMid: sdpMid) }
+        func setBufferedAmountLowThreshold(_ bytes: Int) { base.setBufferedAmountLowThreshold(bytes) }
+        func waitForDrain(timeoutSeconds: TimeInterval) async { await base.waitForDrain(timeoutSeconds: timeoutSeconds) }
+        func close() {
+            pumpTask?.cancel()
+            base.close()
+        }
+
+        func send(_ data: Data) throws {
+            lock.lock()
+            let shouldDrop = dropAfterNextCommand
+            lock.unlock()
+            if shouldDrop,
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               obj["type"] as? String == "SPACE_ZONE_COMMAND" {
+                try base.send(data)
+                lock.lock()
+                dropAfterNextCommand = false
+                droppingIncoming = true
+                let cb = onCommandSent
+                lock.unlock()
+                cb?()
+                return
+            }
+            try base.send(data)
+        }
+    }
+
+    private struct TwoWriterInit: Decodable {
+        let url: String
+        let pin: String
+        let name: String?
+    }
+
+    private struct EncodedPrepared: Codable {
+        let id: String
+        let frameB64: String
+        let spaceId: String
+        let deviceId: String
+        let publicKeyB64: String
+        let accessGeneration: String
+    }
+
+    private static func emitJSON(_ obj: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        FileHandle.standardOutput.write(data + Data([10]))
+    }
+
+    private static func runTwoWriter() async throws {
+        actor State {
+            var deviceId = ""
+            var latest: SharedSpaceGuestSession.Snapshot?
+            var announcedReady = false
+            var lastPrepared: SharedSpaceGuestSession.PreparedZoneCommand?
+            var waiters: [(UInt64, CheckedContinuation<SharedSpaceGuestSession.Snapshot, Error>)] = []
+            var wrapper: ControllableRTCTransport?
+            var endedCode: String?
+
+            func setDeviceId(_ id: String) { deviceId = id }
+            func setWrapper(_ w: ControllableRTCTransport) { wrapper = w }
+            func getWrapper() -> ControllableRTCTransport? { wrapper }
+            func setLastPrepared(_ p: SharedSpaceGuestSession.PreparedZoneCommand) { lastPrepared = p }
+            func getLastPrepared() -> SharedSpaceGuestSession.PreparedZoneCommand? { lastPrepared }
+
+            func onSnapshot(_ snap: SharedSpaceGuestSession.Snapshot) {
+                latest = snap
+                let ready = !announcedReady
+                if ready { announcedReady = true }
+                var remaining: [(UInt64, CheckedContinuation<SharedSpaceGuestSession.Snapshot, Error>)] = []
+                for (target, cont) in waiters {
+                    if snap.revision >= target { cont.resume(returning: snap) }
+                    else { remaining.append((target, cont)) }
+                }
+                waiters = remaining
+                if ready {
+                    VerifySpaceGuest.emitJSON(snapshotPayload(event: "READY", snap: snap, deviceId: deviceId))
+                }
+            }
+
+            func onEnded(_ code: String) {
+                endedCode = code
+                for (_, cont) in waiters {
+                    cont.resume(throwing: Failure.rejected)
+                }
+                waiters.removeAll()
+                VerifySpaceGuest.emitJSON(["event": "ENDED", "code": code, "deviceId": deviceId])
+            }
+
+            func currentState(canSend: Bool) -> Data {
+                var obj: [String: Any]
+                if let snap = latest {
+                    obj = snapshotPayload(event: "STATE", snap: snap, deviceId: deviceId)
+                } else {
+                    obj = ["event": "STATE", "deviceId": deviceId, "hasSnapshot": false]
+                }
+                obj["canSend"] = canSend
+                return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+            }
+
+            func waitForRevision(_ rev: UInt64) async throws -> Data {
+                if let snap = latest, snap.revision >= rev {
+                    let obj = snapshotPayload(event: "SYNCED", snap: snap, deviceId: deviceId)
+                    return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+                }
+                if endedCode != nil { throw Failure.rejected }
+                let snap = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<SharedSpaceGuestSession.Snapshot, Error>) in
+                    waiters.append((rev, cont))
+                }
+                let obj = snapshotPayload(event: "SYNCED", snap: snap, deviceId: deviceId)
+                return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+            }
+
+            private func snapshotPayload(event: String, snap: SharedSpaceGuestSession.Snapshot, deviceId: String) -> [String: Any] {
+                var obj: [String: Any] = [
+                    "event": event,
+                    "deviceId": deviceId,
+                    "revision": String(snap.revision),
+                    "supportsZoneCommands": snap.supportsZoneCommands,
+                    "accessGeneration": snap.accessGeneration.map(String.init) ?? "",
+                    "looseExists": snap.items.contains { $0.title == "LooseNote" },
+                ]
+                if let zone = snap.zones.first(where: { $0.zoneId == "shared-zone" }) {
+                    obj["zoneX"] = zone.boardX
+                    obj["zoneY"] = zone.boardY
+                    obj["zoneRev"] = zone.revision
+                }
+                if let child = snap.items.first(where: { $0.title == "ChildNote" }) {
+                    // Catalog v2 already delivers item board_x / board_y in world coordinates.
+                    obj["childId"] = child.itemId
+                    obj["childX"] = child.boardX ?? 0
+                    obj["childY"] = child.boardY ?? 0
+                    obj["childRev"] = child.itemRevision ?? ""
+                    obj["childZone"] = child.zoneId ?? ""
+                    obj["childAuthor"] = child.authorDeviceId
+                }
+                return obj
+            }
+        }
+
+        let state = State()
+        var lineIterator = FileHandle.standardInput.bytes.lines.makeAsyncIterator()
+        guard let initLine = try await lineIterator.next() else { throw Failure.invalidInput }
+        let initData = try JSONDecoder().decode(TwoWriterInit.self, from: Data(initLine.utf8))
+        let invite = try SharedSpaceInviteLink.parse(initData.url)
+        let guest = try SharedSpaceGuestSession(link: invite, name: initData.name ?? "TwoWriter", pin: initData.pin)
+
+        #if DEBUG
+        await guest.setDebugTransportWrapper { base in
+            let wrapped = ControllableRTCTransport(base: base)
+            wrapped.onCommandSent = {
+                emitJSON(["event": "CMD-SENT"])
+            }
+            Task { await state.setWrapper(wrapped) }
+            return wrapped
+        }
+        #endif
+
+        let runTask = Task {
+            do {
+                try await guest.runCatalog { event in
+                    switch event {
+                    case .admitted(let admission):
+                        await state.setDeviceId(admission.identity.deviceId)
+                    case .snapshot(let snap):
+                        await state.onSnapshot(snap)
+                    case .ended(let code):
+                        await state.onEnded(code)
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                await state.onEnded("ERROR")
+            }
+        }
+        defer { runTask.cancel() }
+
+        func encodePrepared(_ p: SharedSpaceGuestSession.PreparedZoneCommand) -> String {
+            let dto = EncodedPrepared(
+                id: p.id,
+                frameB64: p.frame.base64EncodedString(),
+                spaceId: p.spaceId,
+                deviceId: p.deviceId,
+                publicKeyB64: p.publicKeyB64,
+                accessGeneration: String(p.accessGeneration)
+            )
+            return (try! JSONEncoder().encode(dto)).base64EncodedString()
+        }
+
+        func emitOutcome(_ out: SharedSpaceGuestSession.ZoneCommandOutcome) async {
+            await state.setLastPrepared(out.prepared)
+            var payload: [String: Any] = [
+                "event": "RESULT",
+                "id": out.id,
+                "status": out.status,
+                "synced": out.synced,
+                "preparedB64": encodePrepared(out.prepared),
+            ]
+            if let rev = out.revision { payload["revision"] = String(rev) }
+            emitJSON(payload)
+        }
+
+        var activeOpTask: Task<Void, Never>?
+        while let cmd = try await lineIterator.next() {
+            let parts = cmd.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard let verb = parts.first else { continue }
+            switch verb {
+            case "hold-changes":
+                let hold = parts.count > 1 && parts[1] == "on"
+                await state.getWrapper()?.setHoldChanges(hold)
+                emitJSON(["event": "HOLD", "on": hold])
+            case "drop-incoming-after-send":
+                await state.getWrapper()?.armDropIncomingAfterSend()
+                emitJSON(["event": "DROP-ARMED"])
+            case "force-close":
+                await state.getWrapper()?.forceClose()
+                emitJSON(["event": "CLOSED"])
+            case "move-zone":
+                guard parts.count == 3, let x = Double(parts[1]), let y = Double(parts[2]) else { continue }
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.sendZoneCommand(
+                            .moveZone(zoneId: "shared-zone", worldOrigin: .init(x: x, y: y)),
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch {
+                        emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)])
+                    }
+                }
+            case "move-child":
+                guard parts.count == 4, let x = Double(parts[2]), let y = Double(parts[3]) else { continue }
+                let itemId = parts[1]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.sendZoneCommand(
+                            .moveCanvasItem(itemId: itemId, targetWorldOrigin: .init(x: x, y: y)),
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch {
+                        emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)])
+                    }
+                }
+            case "retry-last":
+                guard let saved = await state.getLastPrepared() else {
+                    emitJSON(["event": "RETRY-REJECTED", "reason": "missing"])
+                    continue
+                }
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.retryZoneCommand(saved, timeoutSeconds: 10, syncFallbackSeconds: 0.05)
+                        await emitOutcome(out)
+                    } catch {
+                        emitJSON(["event": "RETRY-REJECTED", "error": String(describing: error)])
+                    }
+                }
+            case "retry-prepared":
+                guard parts.count == 2,
+                      let raw = Data(base64Encoded: parts[1]),
+                      let dto = try? JSONDecoder().decode(EncodedPrepared.self, from: raw),
+                      let frame = Data(base64Encoded: dto.frameB64),
+                      let gen = UInt64(dto.accessGeneration) else {
+                    emitJSON(["event": "RETRY-REJECTED", "reason": "decode"])
+                    continue
+                }
+                let prepared = SharedSpaceGuestSession.PreparedZoneCommand(
+                    id: dto.id, frame: frame, spaceId: dto.spaceId,
+                    deviceId: dto.deviceId, publicKeyB64: dto.publicKeyB64, accessGeneration: gen
+                )
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.retryZoneCommand(prepared, timeoutSeconds: 10, syncFallbackSeconds: 0.05)
+                        await emitOutcome(out)
+                    } catch {
+                        emitJSON(["event": "RETRY-REJECTED", "error": String(describing: error)])
+                    }
+                }
+            case "state":
+                let canSend = await guest.canSendZoneCommands()
+                let data = await state.currentState(canSend: canSend)
+                FileHandle.standardOutput.write(data + Data([10]))
+            case "wait-rev":
+                guard parts.count == 2, let rev = UInt64(parts[1]) else { continue }
+                do {
+                    let data = try await state.waitForRevision(rev)
+                    FileHandle.standardOutput.write(data + Data([10]))
+                } catch {
+                    emitJSON(["event": "SYNC-ERROR"])
+                }
+            case "can-send":
+                emitJSON(["event": "CAN-SEND", "value": await guest.canSendZoneCommands()])
+            case "stop":
+                await activeOpTask?.value
+                await guest.stop()
+                _ = await runTask.result
+                return
+            default:
+                continue
+            }
+        }
+        await activeOpTask?.value
+        await guest.stop()
+        _ = await runTask.result
     }
 }

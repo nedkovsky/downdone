@@ -52,6 +52,12 @@ actor SharedSpaceGuestSession {
     private var zoneSigning = false
     private var pendingZone: PendingZone?
     private var activeSyncFallbackSeconds: Double = 0.05
+    #if DEBUG
+    private var debugTransportWrapper: (@Sendable (any P2PDataChannelTransport) -> any P2PDataChannelTransport)?
+    func setDebugTransportWrapper(_ wrapper: @escaping @Sendable (any P2PDataChannelTransport) -> any P2PDataChannelTransport) {
+        debugTransportWrapper = wrapper
+    }
+    #endif
 
     init(link: SharedSpaceInviteLink, name: String, pin: String) throws {
         guard pin.utf8.count == 4, pin.utf8.allSatisfy({ (48...57).contains($0) }) else {
@@ -962,7 +968,12 @@ extension SharedSpaceGuestSession {
                 case .guest(.waitingForApproval): await onEvent(.waitingForApproval)
                 case .guest(.admitted(let admission)):
                     guestRole = admission.role
-                    let peer = try P2PDefaultTransport.makeSpaceTransport(iceServers: admission.iceServers)
+                    let rawPeer = try P2PDefaultTransport.makeSpaceTransport(iceServers: admission.iceServers)
+                    #if DEBUG
+                    let peer = debugTransportWrapper?(rawPeer) ?? rawPeer
+                    #else
+                    let peer = rawPeer
+                    #endif
                     transport = peer
                     armTimeout(seconds: 30)
                     relay = Task {
