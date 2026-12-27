@@ -96,7 +96,8 @@ function hostEndedMessage(endedCode: string | null): string {
 export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   const [spaces, setSpaces] = useState<Awaited<ReturnType<typeof api.spacesList>>>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<SharedSpaceDetailDto | null>(null);
+  const [loadedDetail, setDetail] = useState<SharedSpaceDetailDto | null>(null);
+  const detail = loadedDetail?.summary.spaceId === selectedSpaceId ? loadedDetail : null;
   const [parentFolderId, setParentFolderId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortOrder, setSortOrder] = useState<SharedSpaceSortOrder>('name');
@@ -162,6 +163,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
 
   const loadDetail = useCallback(
     async (spaceId: string) => {
+      if (disposedRef.current || selectedSpaceIdRef.current !== spaceId) return;
       const seq = ++detailRequestSeqRef.current;
       const { parentFolderId: folderId, searchQuery: query, sortOrder: sort } = filterRef.current;
       const next = await api.spacesGetDetail(spaceId, folderId, query, sort, true);
@@ -230,6 +232,14 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   }, [selectedSpaceId, parentFolderId, searchQuery, sortOrder, loadDetail, onError]);
 
   useEffect(() => {
+    setConfirmSaveSpace(false);
+    setConfirmCloseSpace(false);
+    setEditingNoteId(null);
+    setNoteComposerOpen(false);
+    setLinkComposerOpen(false);
+  }, [selectedSpaceId]);
+
+  useEffect(() => {
     if (isHosting) {
       setConfirmSaveSpace(false);
       setConfirmCloseSpace(false);
@@ -294,8 +304,8 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
     const paths = Array.isArray(picked) ? picked : [picked];
     if (!paths.length) return;
     try {
-      const updated = await api.spacesPublishPaths(selectedSpaceId, paths, parentFolderId);
-      setDetail(updated);
+      await api.spacesPublishPaths(selectedSpaceId, paths, parentFolderId);
+      await loadDetail(selectedSpaceId);
       await loadList();
     } catch (e) {
       onError(e);
@@ -373,8 +383,9 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
       return;
     }
     try {
-      const next = await api.spacesCreateLink(selectedSpaceId, linkTitle, linkUrl, parentFolderId);
-      setDetail(next);
+      await api.spacesCreateLink(selectedSpaceId, linkTitle, linkUrl, parentFolderId);
+      if (selectedSpaceIdRef.current !== selectedSpaceId) return;
+      await loadDetail(selectedSpaceId);
       setLinkComposerOpen(false);
       setLinkTitle('');
       setLinkUrl('https://');
@@ -497,7 +508,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                       detail.summary.spaceId,
                       detail.summary.preferredView === 'list' ? 'board' : 'list',
                     )
-                    .then(setDetail)
+                    .then(() => loadDetail(detail.summary.spaceId))
                     .catch(onError)
                 }
               >
@@ -765,8 +776,9 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                     if (isHosting) return;
                     void api
                       .spacesSaveSpace(detail.summary.spaceId)
-                      .then((next) => {
-                        setDetail(next);
+                      .then(async () => {
+                        if (selectedSpaceIdRef.current !== detail.summary.spaceId) return loadList();
+                        await loadDetail(detail.summary.spaceId);
                         setConfirmSaveSpace(false);
                         setStatusMessage(
                           'Space saved as persistent Shared Folder. Temporary invites dropped.',
@@ -800,6 +812,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                     void api
                       .spacesCloseSpace(detail.summary.spaceId, 'Organizer closed space')
                       .then(() => {
+                        if (selectedSpaceIdRef.current !== detail.summary.spaceId) return loadList();
                         setConfirmCloseSpace(false);
                         setDetail(null);
                         setSelectedSpaceId(null);
