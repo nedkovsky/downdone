@@ -3,7 +3,7 @@
  * Strict CSP compliant (zero inline scripts/styles, DOM-only text nodes) and STUN-only WebRTC.
  */
 
-import { signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
+import { buildSpaceMove, canMoveCard, signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
 const SPACE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
@@ -141,6 +141,62 @@ export function computeGuestBoardBounds(items) {
   return { min_x: minX, min_y: minY, max_x: maxX, max_y: maxY };
 }
 
+// Only a drop or an arrow key submits a command. The preview never mutates the catalog.
+export function bindCardMove(handle, card, board, item, submit) {
+  let drag;
+  const destination = event => ({
+    x: Math.max(0, item.board_x + (event.clientX - drag.x) + (board.scrollLeft - drag.left)),
+    y: Math.max(0, item.board_y + (event.clientY - drag.y) + (board.scrollTop - drag.top)),
+  });
+  const cancel = () => {
+    if (!drag) return;
+    const { id } = drag;
+    drag = null;
+    card.style.transform = '';
+    if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
+  };
+  handle.classList.add('space-move-handle');
+  handle.tabIndex = 0;
+  handle.dataset.cardId = item.item_id;
+  handle.title = 'Drag or use arrow keys to move. Press Escape to cancel a drag.';
+  handle.addEventListener('pointerdown', event => {
+    if (drag || !event.isPrimary || event.button !== 0) return;
+    handle.focus({ preventScroll: true });
+    handle.setPointerCapture(event.pointerId);
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: board.scrollLeft, top: board.scrollTop };
+  });
+  handle.addEventListener('pointermove', event => {
+    if (drag?.id !== event.pointerId) return;
+    const { x, y } = destination(event);
+    card.style.transform = `translate(${x - item.board_x}px, ${y - item.board_y}px)`;
+  });
+  handle.addEventListener('pointerup', event => {
+    if (drag?.id !== event.pointerId) return;
+    const { x, y } = destination(event);
+    cancel();
+    if (x !== item.board_x || y !== item.board_y) submit(item, x, y);
+  });
+  for (const type of ['pointercancel', 'lostpointercapture']) {
+    handle.addEventListener(type, event => { if (drag?.id === event.pointerId) cancel(); });
+  }
+  handle.addEventListener('keydown', event => {
+    if (event.key === 'Escape') return cancel();
+    if (drag || event.altKey || event.ctrlKey || event.metaKey) return;
+    const step = event.shiftKey ? 10 : 1;
+    let x = item.board_x;
+    let y = item.board_y;
+    switch (event.key) {
+      case 'ArrowLeft': x -= step; break;
+      case 'ArrowRight': x += step; break;
+      case 'ArrowUp': y -= step; break;
+      case 'ArrowDown': y += step; break;
+      default: return;
+    }
+    event.preventDefault();
+    if (!event.repeat && x >= 0 && y >= 0) submit(item, x, y);
+  });
+}
+
 function formatSize(bytes) {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
   const units = ['KB', 'MB', 'GB', 'TB'];
@@ -240,6 +296,8 @@ async function initGuestApp() {
     pc: null,
     dc: null,
     pendingFileResolvers: new Map(),
+    role: 'viewer',
+    move: null,
   };
 
   const renderCatalog = () => {
@@ -349,6 +407,7 @@ async function initGuestApp() {
     }
 
     if (dom.boardContainer) {
+      const focused = document.activeElement?.dataset?.cardId;
       dom.boardContainer.replaceChildren();
       if (isBoard) {
         filtered.forEach((item, idx) => {
@@ -394,7 +453,11 @@ async function initGuestApp() {
           meta.className = 'space-muted';
           meta.textContent = String(item.owner_display_name || item.author_device_id || '');
           card.appendChild(meta);
+          if (state.move && canMoveCard(state.role, item)) {
+            bindCardMove(titleEl, card, dom.boardContainer, item, state.move);
+          }
           dom.boardContainer.appendChild(card);
+          if (focused && focused === item.item_id) titleEl.focus({ preventScroll: true });
         });
       }
     }
@@ -472,10 +535,14 @@ async function initGuestApp() {
     let rtcConfig;
     let organizerId;
     let challenged = false;
+    let movePending = null;
+    let moveTimeout;
     const candidates = [];
     const stop = (detail) => {
       if (state.ws !== ws) return;
       clearTimeout(timer);
+      clearTimeout(moveTimeout);
+      state.move = null;
       state.ws = null;
       ws.close();
       state.dc?.close();
@@ -526,6 +593,7 @@ async function initGuestApp() {
         clearTimeout(timer);
         timer = setTimeout(() => stop('Could not establish a direct connection to the organizer.'), 30000);
         organizerId = msg.organizerDeviceId;
+        state.role = msg.role;
         if (join.membership === 'enroll') {
           void rememberDevice(join).catch(() => {
             dom.transferStatus.textContent = 'Cannot remember this device. A new invitation will be required next time.';
@@ -572,6 +640,32 @@ async function initGuestApp() {
             timer = setTimeout(() => stop('Catalog timed out.'), 30000);
             dc.send(new TextEncoder().encode(JSON.stringify({ type: 'SPACE_SYNC_REQUEST' })));
           };
+          state.move = async (item, x, y) => {
+            if (state.ws !== ws || dc.readyState !== 'open' || movePending || awaiting ||
+                !state.items.includes(item) || !canMoveCard(state.role, item)) return;
+            movePending = {};
+            try {
+              const { id, frame } = await buildSpaceMove(join, state.role, item, x, y);
+              if (state.ws !== ws) return;
+              if (awaiting || !state.items.includes(item)) {
+                movePending = null;
+                dom.statusLine.textContent = 'The card changed. Try moving it again.';
+                return;
+              }
+              movePending.id = id;
+              dc.send(frame);
+              dom.statusLine.textContent = 'Waiting for the organizer to confirm the move…';
+              moveTimeout = setTimeout(() => {
+                movePending = null;
+                if (state.ws !== ws) return;
+                dom.statusLine.textContent = 'Move not confirmed. Refreshing the board.';
+                refresh();
+              }, 10000);
+            } catch {
+              movePending = null;
+              if (state.ws === ws) dom.statusLine.textContent = 'Could not send the move.';
+            }
+          };
           dc.addEventListener('close', () => {
             if (state.ws === ws) stop('Catalog connection closed.');
           });
@@ -586,6 +680,23 @@ async function initGuestApp() {
               if (state.ws !== ws) return;
               if (!(dcEv.data instanceof ArrayBuffer) || dcEv.data.byteLength > 262144) return stop('Invalid frame.');
               const inner = JSON.parse(new TextDecoder().decode(dcEv.data));
+              if (inner.type === 'SPACE_MOVE_RESULT') {
+                if (!movePending?.id || inner.id !== movePending.id) return;
+                clearTimeout(moveTimeout);
+                movePending = null;
+                if (inner.status === 'applied') {
+                  dom.statusLine.textContent = 'Move confirmed.';
+                } else if (inner.status === 'duplicate') {
+                  dom.statusLine.textContent = 'Move already received.';
+                  refresh();
+                } else if (inner.status === 'conflict' || inner.status === 'denied') {
+                  dom.statusLine.textContent = inner.status === 'conflict'
+                    ? 'The card changed. Refreshing the board.'
+                    : 'The organizer declined this move.';
+                  refresh();
+                } else stop('Invalid move response.');
+                return;
+              }
               if (inner.type === 'SPACE_CATALOG_CHANGED' || inner.type === 'SPACE_CATALOG_SNAPSHOT') {
                 if (typeof inner.revision !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(inner.revision) ||
                     BigInt(inner.revision) > 18446744073709551615n) return stop('Invalid revision.');

@@ -100,3 +100,51 @@ export async function signSpaceAnswer(join, nonce, sdp) {
   return base64url(new Uint8Array(await crypto.subtle.sign(
     { name: 'ECDSA', hash: 'SHA-256' }, sessionSigningKey(join), message)));
 }
+
+const isUint64 = value => typeof value === 'string' && /^(0|[1-9]\d{0,19})$/.test(value) &&
+  BigInt(value) <= 18446744073709551615n;
+
+export function canMoveCard(role, item) {
+  return role === 'member' && item?.zone_id == null && !item?.deleted &&
+    typeof item?.item_id === 'string' && item.item_id.length > 0 &&
+    !/[|\x00-\x1f\x7f]/.test(item.item_id) && utf8.encode(item.item_id).length <= 128 &&
+    isUint64(item.item_revision) && isUint64(item.access_generation) &&
+    Number.isFinite(item.board_x) && Number.isFinite(item.board_y) &&
+    Number.isFinite(item.board_width) && item.board_width > 0 &&
+    Number.isFinite(item.board_height) && item.board_height > 0 &&
+    Number.isSafeInteger(item.board_z_index);
+}
+
+export async function canonicalOperationBytes(op) {
+  const digest = await crypto.subtle.digest('SHA-256', utf8.encode(op.payload_json));
+  const hex = Array.from(new Uint8Array(digest), octet => octet.toString(16).padStart(2, '0')).join('');
+  const fields = [op.op_id, op.space_id, op.author_device_id, op.base_item_revision,
+    op.action, op.target_item_id ?? '', op.access_generation, op.created_at_ms, hex];
+  return utf8.encode('DownDone-Space-Op-v1\0' + fields.join('|'));
+}
+
+export async function buildSpaceMove(join, role, item, x, y) {
+  if (!canMoveCard(role, item) || !Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new Error('Card cannot be moved');
+  }
+  const position = {
+    x, y, width: item.board_width, height: item.board_height, z_index: item.board_z_index,
+  };
+  const fields = {
+    op_id: 'op-' + crypto.randomUUID(), space_id: join.spaceId,
+    author_device_id: join.deviceId, action: 'move_item', target_item_id: item.item_id,
+    created_at_ms: Date.now(), payload_json: JSON.stringify({ board_position: position }),
+  };
+  const base = item.item_revision;
+  const generation = item.access_generation;
+  const message = await canonicalOperationBytes({ ...fields, base_item_revision: base, access_generation: generation });
+  const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, sessionSigningKey(join), message);
+  fields.signature_b64 = base64url(new Uint8Array(signature));
+  // Native decoders expect numeric UInt64 fields. Emit only the two validated
+  // decimal strings verbatim to avoid rounding through a JS Number.
+  const operation = JSON.stringify(fields).slice(0, -1) +
+    `,"base_item_revision":${base},"access_generation":${generation}}`;
+  const frame = utf8.encode(JSON.stringify({ type: 'SPACE_MOVE', operation }));
+  if (frame.length > 4096) throw new Error('Move frame too large');
+  return { id: fields.op_id, frame };
+}
