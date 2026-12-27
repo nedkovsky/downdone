@@ -39,6 +39,8 @@ actor SharedSpaceGuestSession {
     private var timeout: Task<Void, Never>?
     private var organizer: String?
     private var challenge: String?
+    private var catalogTransport: (any P2PDataChannelTransport)?
+    private var moves = Set<String>()
 
     init(link: SharedSpaceInviteLink, name: String, pin: String) throws {
         guard pin.utf8.count == 4, pin.utf8.allSatisfy({ (48...57).contains($0) }) else {
@@ -215,6 +217,7 @@ extension SharedSpaceGuestSession {
         let itemId, authorDeviceId, title: String
         let kind: SpaceItemKind
         let noteText, linkUrl, ownerDisplayName, availability: String?
+        let itemRevision, accessGeneration, zoneId: String?
         let fileSizeBytes: Int64?
         let boardX, boardY, boardWidth, boardHeight: Double?
         let boardZIndex: Int?
@@ -247,6 +250,7 @@ extension SharedSpaceGuestSession {
         case checking, waitingForApproval
         case admitted(Admission)
         case snapshot(Snapshot)
+        case moveResult(id: String, status: String)
         case ended(String)
     }
 
@@ -321,6 +325,29 @@ extension SharedSpaceGuestSession {
         }
     }
 
+    @discardableResult
+    func move(_ item: CatalogItem, x: Double, y: Double) throws -> String {
+        guard let transport = catalogTransport, stopped == nil, transport.isOpen,
+              moves.count < 16, item.zoneId == nil, x.isFinite, y.isFinite,
+              let width = item.boardWidth, let height = item.boardHeight, let z = item.boardZIndex,
+              let revision = UInt64(item.itemRevision ?? ""),
+              let generation = UInt64(item.accessGeneration ?? "") else { throw Failure.invalidMessage }
+        let position = SpaceBoardPosition(x: x, y: y, width: width, height: height, zIndex: z)
+        let payload = SharedSpaceMoveItemPayload(parentFolderId: nil, boardPosition: position)
+        let op = try identity.signOperation(SpaceOperation(
+            opId: "op-" + UUID().uuidString.lowercased(), spaceId: spaceId, sequence: nil,
+            authorDeviceId: identity.deviceId, baseItemRevision: revision, action: .moveItem,
+            targetItemId: item.itemId, accessGeneration: generation,
+            createdAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            payloadJson: String(decoding: try JSONEncoder().encode(payload), as: UTF8.self), signatureB64: ""))
+        let frame = ["type": "SPACE_MOVE", "operation": String(decoding: try JSONEncoder().encode(op), as: UTF8.self)]
+        let data = try JSONEncoder().encode(frame)
+        guard data.count <= 4096 else { throw Failure.invalidMessage }
+        try transport.send(data)
+        moves.insert(op.opId)
+        return op.opId
+    }
+
     private struct Change: Decodable {
         let type: String
         let revision: String
@@ -347,6 +374,8 @@ extension SharedSpaceGuestSession {
             queue.finish()
             signals.cancel()
             relay?.cancel()
+            catalogTransport = nil
+            moves.removeAll()
             transport?.close()
             stop()
         }
@@ -406,9 +435,19 @@ extension SharedSpaceGuestSession {
                 case .channel(.dataChannelOpen):
                     guard let transport, offered, !opened else { throw Failure.invalidMessage }
                     opened = true
+                    catalogTransport = transport
                     try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
                 case .channel(.dataChannelMessage(let data)):
                     guard let transport, opened, stopped == nil else { throw Failure.invalidMessage }
+                    if data.count <= 512, let response = try? decoder.decode([String: String].self, from: data),
+                       response["type"] == "SPACE_MOVE_RESULT" {
+                        guard let id = response["id"], moves.remove(id) != nil, let status = response["status"],
+                              ["applied", "duplicate", "conflict", "denied"].contains(status) else {
+                            throw Failure.invalidMessage
+                        }
+                        await onEvent(.moveResult(id: id, status: status))
+                        continue
+                    }
                     if data.count <= 65536, let change = try? decoder.decode(Change.self, from: data),
                        change.type == "SPACE_CATALOG_CHANGED", let revision = UInt64(change.revision) {
                         wanted = max(wanted, revision)

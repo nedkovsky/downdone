@@ -7,6 +7,8 @@ struct VerifySpaceGuest {
     private actor Progress {
         var complete = false
         var receivedRevision: UInt64?
+        var original: SharedSpaceGuestSession.CatalogItem?
+        var moveApplied = false
         var checking = false
         var pending = false
         var admitted = false
@@ -14,7 +16,23 @@ struct VerifySpaceGuest {
         var ice = false
 
         func catalog(_ event: SharedSpaceGuestSession.CatalogEvent, guest: SharedSpaceGuestSession) async {
+            if case .moveResult(_, let status) = event {
+                if status == "applied" { moveApplied = true; return }
+                precondition(moveApplied && status == "conflict")
+                print("PASS stale move rejected")
+                complete = true
+                await guest.stop()
+                return
+            }
             guard case .snapshot(let snapshot) = event else { return }
+            if let original {
+                let moved = snapshot.items[0]
+                precondition(moveApplied && moved.authorDeviceId == original.authorDeviceId)
+                precondition(moved.boardX == 123 && moved.boardY == 456 && moved.noteText == original.noteText)
+                print("PASS guest moved host note, owner and text unchanged")
+                try! await guest.move(original, x: 99, y: 88)
+                return
+            }
             precondition(snapshot.items.count == 12 && snapshot.title == "Loopback")
             precondition(receivedRevision == nil ? snapshot.pageCount > 1 : snapshot.pageCount == 0)
             for (index, item) in snapshot.items.enumerated() {
@@ -31,8 +49,8 @@ struct VerifySpaceGuest {
             precondition(snapshot.revision > previous)
             print("PASS live edit applied without reloading pages")
             print("PASS Swift guest: direct WebRTC channel, paginated snapshot, 12 notes and coordinates")
-            complete = true
-            await guest.stop()
+            original = snapshot.items[0]
+            try! await guest.move(snapshot.items[0], x: 123, y: 456)
         }
 
         func signaling(_ event: SharedSpaceGuestSession.Event, guest: SharedSpaceGuestSession) async {

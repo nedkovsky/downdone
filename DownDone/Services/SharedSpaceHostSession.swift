@@ -256,9 +256,10 @@ actor SharedSpaceHostSession {
         return pendingRequests.remove(at: index)
     }
 
-    func approve(requestId: String) async throws {
+    func approve(requestId: String, role: SpaceRole = .member) async throws {
+        guard role == .member || role == .viewer else { throw Failure.invalidMessage }
         let request = try takeRequest(requestId)
-        try await admit(request, reportDenial: true)
+        try await admit(request, role: role, reportDenial: true)
     }
 
     func deny(requestId: String) async throws {
@@ -271,7 +272,7 @@ actor SharedSpaceHostSession {
         try await send(["type": "SPACE_DENY_PEER", "peerId": id, "requestId": nonce])
     }
 
-    private func admit(_ request: PendingRequest, reportDenial: Bool = false) async throws {
+    private func admit(_ request: PendingRequest, role: SpaceRole = .member, reportDenial: Bool = false) async throws {
         let id = request.deviceId
         let ms = Int64(Date().timeIntervalSince1970 * 1000)
         // Revalidate membership, capacity, expiry and invitation at decision time.
@@ -281,7 +282,7 @@ actor SharedSpaceHostSession {
                 publicKeyB64: request.publicKeyB64, displayName: request.displayName,
                 isTemporaryGuest: !request.remember, nowMs: ms)
             try access.admitPendingMember(spaceId: invite.spaceId, actorDeviceId: organizer,
-                                          targetDeviceId: id, assignedRole: .member, nowMs: ms)
+                                          targetDeviceId: id, assignedRole: role, nowMs: ms)
         } catch {
             try await reject(id: id, nonce: request.requestId)
             await notify?()
@@ -291,7 +292,7 @@ actor SharedSpaceHostSession {
         if !request.remember { guests[id] = request.requestId }
         do {
             try await send(["type": "SPACE_ADMIT_PEER", "peerId": id,
-                            "requestId": request.requestId, "role": "member"])
+                            "requestId": request.requestId, "role": role.rawValue])
         } catch {
             disconnect(id, nonce: request.requestId)
             throw error
@@ -427,7 +428,18 @@ actor SharedSpaceHostSession {
             case .dataChannelMessage(let data):
                 guard channel.verified, data.count <= 4096,
                       let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      request["type"] as? String == "SPACE_SYNC_REQUEST" else { throw Failure.invalidMessage }
+                      let type = request["type"] as? String else { throw Failure.invalidMessage }
+                if type == "SPACE_MOVE" {
+                    guard let encoded = request["operation"] as? String else { throw Failure.invalidMessage }
+                    let op = try JSONDecoder().decode(SpaceOperation.self, from: Data(encoded.utf8))
+                    let result = (try? access.applyGuestMove(spaceId: invite.spaceId, deviceId: id,
+                        operation: op, nowMs: Int64(Date().timeIntervalSince1970 * 1000))) ?? "denied"
+                    let response = ["type": "SPACE_MOVE_RESULT", "id": op.opId, "status": result]
+                    try channel.transport.send(JSONEncoder().encode(response))
+                    if result == "applied" { await notify?() }
+                    return true
+                }
+                guard type == "SPACE_SYNC_REQUEST" else { throw Failure.invalidMessage }
                 let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
                                                          nowMs: Int64(Date().timeIntervalSince1970 * 1000))
                 let revision = String(doc.space.catalogRevision)
@@ -477,6 +489,9 @@ actor SharedSpaceHostSession {
     private func catalogRow(_ item: SpaceItem, in doc: SharedSpaceDocument, owner: String?) -> [String: Any] {
         var row: [String: Any] = ["item_id": item.itemId, "kind": item.kind.rawValue,
                                   "author_device_id": item.authorDeviceId, "title": item.title]
+        row["item_revision"] = String(item.revision)
+        row["access_generation"] = String(doc.space.accessGeneration)
+        row["zone_id"] = item.zoneId
         row["owner_display_name"] = owner
         row["note_text"] = item.noteText
         row["link_url"] = item.linkURL

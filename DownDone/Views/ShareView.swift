@@ -2502,6 +2502,8 @@ private final class SpaceGuestEntryModel: ObservableObject {
         case .checking: status = L10n.t("Checking…")
         case .waitingForApproval: status = L10n.t("Waiting for recipient to accept…")
         case .admitted: status = L10n.t("Loading contents…")
+        case .moveResult(_, let result):
+            if result == "denied" { errorMessage = L10n.t("Access denied") }
         case .snapshot(let value):
             status = nil
             snapshot = value
