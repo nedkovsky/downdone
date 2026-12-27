@@ -143,11 +143,71 @@ struct VerifySpaceHost {
             case "rotate": try await manager.rotateHostedInvite(spaceId: id)
             case "manual", "auto":
                 try await manager.setHostedManualApproval(command == "manual", spaceId: id)
-            case "approve", "deny":
+            case "approve", "approve-viewer", "deny":
+                if command == "approve-viewer" {
+                    for _ in 0..<100 where (await host.pendingRequests).isEmpty {
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                }
                 let pending = await host.pendingRequests
                 precondition(pending.count == 1)
                 if command == "approve" { try await host.approve(requestId: pending[0].requestId) }
+                else if command == "approve-viewer" { try await host.approve(requestId: pending[0].requestId, role: .viewer) }
                 else { try await host.deny(requestId: pending[0].requestId) }
+            case "seed-browser-rtc":
+                try apply(.createZone(zoneId: "org-zone", title: "Owner Zone", boardPosition:
+                    SpaceBoardPosition(x: 600, y: 20, width: 320, height: 190, zIndex: 5)))
+                try apply(.createZone(zoneId: "shared-zone", title: "Shared Zone", boardPosition:
+                    SpaceBoardPosition(x: 100, y: 100, width: 360, height: 220, zIndex: 1)))
+                let child = try manager.createNote(spaceId: id, title: "ChildNote",
+                                                   noteText: "Owned by host",
+                                                   boardPosition: SpaceBoardPosition(x: 120, y: 130,
+                                                                                     width: 200, height: 100, zIndex: 2))
+                try apply(.putItemInZone(itemId: child.itemId, baseItemRevision: child.revision,
+                                         targetZoneId: "shared-zone", baseTargetZoneRevision: 1,
+                                         targetWorldOrigin: nil))
+                let loose = try manager.createNote(spaceId: id, title: "LooseNote",
+                                                   noteText: "Outside zone",
+                                                   boardPosition: SpaceBoardPosition(x: 500, y: 100,
+                                                                                     width: 200, height: 100, zIndex: 3))
+                let (link, pin) = await host.invitation()
+                manager.reloadFromStore()
+                let doc = manager.spaces.first!
+                let zone = doc.canvasZone("shared-zone")!
+                try reply([
+                    "url": link.shareableURL.absoluteString,
+                    "pin": pin,
+                    "revision": String(doc.space.catalogRevision),
+                    "opLogCount": String(doc.opLog.count),
+                    "zoneRev": String(zone.revision),
+                    "childId": child.itemId,
+                    "looseId": loose.itemId,
+                    "hostDeviceId": identity.deviceId,
+                ])
+                continue
+            case "inspect-browser-rtc":
+                manager.reloadFromStore()
+                let doc = manager.spaces.first!
+                let zones: [[String: Any]] = (doc.canvas?.zones ?? []).map { z in
+                    ["zone_id": z.zoneId, "title": z.title, "revision": String(z.revision),
+                     "x": z.boardPosition.x, "y": z.boardPosition.y]
+                }
+                let items: [[String: Any]] = doc.items.filter { !$0.deleted }.map { item in
+                    let world = doc.worldPosition(for: item)
+                    return ["item_id": item.itemId, "title": item.title,
+                            "zone_id": item.zoneId ?? "", "revision": String(item.revision),
+                            "x": world?.x ?? 0, "y": world?.y ?? 0, "author": item.authorDeviceId]
+                }
+                let zonesJson = String(decoding: try JSONSerialization.data(withJSONObject: zones), as: UTF8.self)
+                let itemsJson = String(decoding: try JSONSerialization.data(withJSONObject: items), as: UTF8.self)
+                try reply([
+                    "revision": String(doc.space.catalogRevision),
+                    "opLogCount": String(doc.opLog.count),
+                    "hostDeviceId": identity.deviceId,
+                    "zonesJson": zonesJson,
+                    "itemsJson": itemsJson,
+                ])
+                continue
             case "pause", "save":
                 try await manager.changeHostedSpace(command == "pause" ? .pause : .save, spaceId: id)
                 let space = manager.spaces.first!.space
