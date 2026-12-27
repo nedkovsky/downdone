@@ -5,6 +5,7 @@ enum SharedSpaceAccessError: Error, Equatable, Sendable {
     case spaceNotFound
     case spaceExpired
     case spaceClosed
+    case spacePaused
     case inviteNotFound
     case inviteRevoked
     case inviteExpired
@@ -15,6 +16,12 @@ enum SharedSpaceAccessError: Error, Equatable, Sendable {
     case staleAccessGeneration
     case cannotAssignOrganizerRole
     case memberNotFound
+}
+
+enum SpaceZonePermission: Sendable {
+    case createZone
+    case moveSharedObject
+    case manageZone
 }
 
 enum SharedSpaceAccessAction: Sendable {
@@ -579,7 +586,7 @@ final class SharedSpaceAccessController: @unchecked Sendable {
             default: return "denied"
             }
         } catch is SharedSpaceAccessError, is SharedSpaceCryptoError, is SharedSpaceSyncError,
-                is SharedSpaceValidationError {
+                is SharedSpaceValidationError, is SpaceCanvasError {
             return "denied"
         }
     }
@@ -623,7 +630,57 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         return doc
     }
 
-    private func loadActiveDocumentLocked(spaceId: String, nowMs: Int64, allowPaused: Bool = false) throws -> SharedSpaceDocument {
+    static func verifyMemberForWrite(
+        doc: SharedSpaceDocument,
+        spaceId: String,
+        deviceId: String,
+        expectedPublicKeyB64: String?,
+        opAccessGeneration: UInt64
+    ) throws -> SpaceDeviceMember {
+        guard doc.space.spaceId == spaceId else {
+            throw SharedSpaceAccessError.spaceNotFound
+        }
+        guard opAccessGeneration == doc.space.accessGeneration else {
+            throw SharedSpaceAccessError.staleAccessGeneration
+        }
+        guard let member = doc.members.first(where: { $0.deviceId == deviceId && $0.status == .approved }) else {
+            throw SharedSpaceAccessError.notAdmitted
+        }
+        guard member.accessGeneration == doc.space.accessGeneration else {
+            throw SharedSpaceAccessError.staleAccessGeneration
+        }
+        if let expectedPublicKeyB64, member.publicKeyB64 != expectedPublicKeyB64 {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        if member.role == .organizer && doc.space.organizerDeviceId != member.deviceId {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        return member
+    }
+
+    static func checkZonePermission(
+        actor: SpaceDeviceMember,
+        permission: SpaceZonePermission,
+        targetZoneAuthorId: String? = nil
+    ) throws {
+        switch actor.role {
+        case .viewer:
+            throw SharedSpaceAccessError.unauthorizedRole
+        case .organizer:
+            return
+        case .member:
+            switch permission {
+            case .createZone, .moveSharedObject:
+                return
+            case .manageZone:
+                guard targetZoneAuthorId == actor.deviceId else {
+                    throw SharedSpaceAccessError.unauthorizedRole
+                }
+            }
+        }
+    }
+
+    func loadActiveDocumentLocked(spaceId: String, nowMs: Int64, allowPaused: Bool = false) throws -> SharedSpaceDocument {
         if try store.isClosedSpace(spaceId: spaceId) {
             throw SharedSpaceAccessError.spaceClosed
         }
@@ -641,7 +698,9 @@ final class SharedSpaceAccessController: @unchecked Sendable {
             try store.saveSpaceDocument(doc)
             throw SharedSpaceAccessError.spaceExpired
         }
-        if !allowPaused && doc.space.state == .paused { throw SharedSpaceAccessError.spaceClosed }
+        if !allowPaused && doc.space.state == .paused {
+            throw SharedSpaceAccessError.spacePaused
+        }
         return doc
     }
 

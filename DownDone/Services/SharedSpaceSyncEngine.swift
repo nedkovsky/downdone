@@ -52,6 +52,381 @@ struct SharedSpaceUpdateFileVersionPayload: Codable, Equatable, Sendable {
     }
 }
 
+private struct AnyCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int?
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+
+    init?(intValue: Int) {
+        self.stringValue = String(intValue)
+        self.intValue = intValue
+    }
+}
+
+private func rejectUnknownKeys(in decoder: Decoder, allowed: Set<String>, context: String) throws {
+    let container = try decoder.container(keyedBy: AnyCodingKey.self)
+    for key in container.allKeys where !allowed.contains(key.stringValue) {
+        throw DecodingError.dataCorrupted(
+            DecodingError.Context(
+                codingPath: decoder.codingPath + [key],
+                debugDescription: "unknown field '\(key.stringValue)' in \(context)"
+            )
+        )
+    }
+}
+
+private func decodeStrictBoardPosition<K: CodingKey>(
+    from container: KeyedDecodingContainer<K>,
+    forKey key: K,
+    context: String
+) throws -> SpaceBoardPosition {
+    let nested = try container.nestedContainer(keyedBy: AnyCodingKey.self, forKey: key)
+    let allowed: Set<String> = ["x", "y", "width", "height", "z_index"]
+    for nestedKey in nested.allKeys where !allowed.contains(nestedKey.stringValue) {
+        throw DecodingError.dataCorrupted(
+            DecodingError.Context(
+                codingPath: nested.codingPath + [nestedKey],
+                debugDescription: "unknown field '\(nestedKey.stringValue)' in \(context)"
+            )
+        )
+    }
+    return try container.decode(SpaceBoardPosition.self, forKey: key)
+}
+
+private func decodeStrictCanvasPoint<K: CodingKey>(
+    from container: KeyedDecodingContainer<K>,
+    forKey key: K,
+    context: String
+) throws -> SpaceCanvasPoint {
+    let nested = try container.nestedContainer(keyedBy: AnyCodingKey.self, forKey: key)
+    let allowed: Set<String> = ["x", "y"]
+    for nestedKey in nested.allKeys where !allowed.contains(nestedKey.stringValue) {
+        throw DecodingError.dataCorrupted(
+            DecodingError.Context(
+                codingPath: nested.codingPath + [nestedKey],
+                debugDescription: "unknown field '\(nestedKey.stringValue)' in \(context)"
+            )
+        )
+    }
+    return try container.decode(SpaceCanvasPoint.self, forKey: key)
+}
+
+private func decodeOptionalStrictCanvasPoint<K: CodingKey>(
+    from container: KeyedDecodingContainer<K>,
+    forKey key: K,
+    context: String
+) throws -> SpaceCanvasPoint? {
+    guard container.contains(key), !(try container.decodeNil(forKey: key)) else {
+        return nil
+    }
+    return try decodeStrictCanvasPoint(from: container, forKey: key, context: context)
+}
+
+struct SharedSpaceCreateZonePayload: Codable, Equatable, Sendable {
+    let zoneId: String
+    let title: String
+    let boardPosition: SpaceBoardPosition
+
+    enum CodingKeys: String, CodingKey {
+        case zoneId = "zone_id"
+        case title
+        case boardPosition = "board_position"
+    }
+
+    init(zoneId: String, title: String, boardPosition: SpaceBoardPosition) {
+        self.zoneId = zoneId
+        self.title = title
+        self.boardPosition = boardPosition
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(in: decoder, allowed: ["zone_id", "title", "board_position"], context: "create_zone")
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.zoneId = try container.decode(String.self, forKey: .zoneId)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.boardPosition = try decodeStrictBoardPosition(from: container, forKey: .boardPosition, context: "create_zone.board_position")
+    }
+}
+
+struct SharedSpaceRenameZonePayload: Codable, Equatable, Sendable {
+    let zoneId: String
+    let baseZoneRevision: UInt64
+    let title: String
+
+    enum CodingKeys: String, CodingKey {
+        case zoneId = "zone_id"
+        case baseZoneRevision = "base_zone_revision"
+        case title
+    }
+
+    init(zoneId: String, baseZoneRevision: UInt64, title: String) {
+        self.zoneId = zoneId
+        self.baseZoneRevision = baseZoneRevision
+        self.title = title
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(in: decoder, allowed: ["zone_id", "base_zone_revision", "title"], context: "rename_zone")
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.zoneId = try container.decode(String.self, forKey: .zoneId)
+        self.baseZoneRevision = try container.decode(UInt64.self, forKey: .baseZoneRevision)
+        self.title = try container.decode(String.self, forKey: .title)
+    }
+}
+
+struct SharedSpaceMoveZonePayload: Codable, Equatable, Sendable {
+    let zoneId: String
+    let baseZoneRevision: UInt64
+    let worldOrigin: SpaceCanvasPoint
+
+    enum CodingKeys: String, CodingKey {
+        case zoneId = "zone_id"
+        case baseZoneRevision = "base_zone_revision"
+        case worldOrigin = "world_origin"
+    }
+
+    init(zoneId: String, baseZoneRevision: UInt64, worldOrigin: SpaceCanvasPoint) {
+        self.zoneId = zoneId
+        self.baseZoneRevision = baseZoneRevision
+        self.worldOrigin = worldOrigin
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(in: decoder, allowed: ["zone_id", "base_zone_revision", "world_origin"], context: "move_zone")
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.zoneId = try container.decode(String.self, forKey: .zoneId)
+        self.baseZoneRevision = try container.decode(UInt64.self, forKey: .baseZoneRevision)
+        self.worldOrigin = try decodeStrictCanvasPoint(from: container, forKey: .worldOrigin, context: "move_zone.world_origin")
+    }
+}
+
+struct SharedSpaceDissolveZonePayload: Codable, Equatable, Sendable {
+    let zoneId: String
+    let baseZoneRevision: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case zoneId = "zone_id"
+        case baseZoneRevision = "base_zone_revision"
+    }
+
+    init(zoneId: String, baseZoneRevision: UInt64) {
+        self.zoneId = zoneId
+        self.baseZoneRevision = baseZoneRevision
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(in: decoder, allowed: ["zone_id", "base_zone_revision"], context: "dissolve_zone")
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.zoneId = try container.decode(String.self, forKey: .zoneId)
+        self.baseZoneRevision = try container.decode(UInt64.self, forKey: .baseZoneRevision)
+    }
+}
+
+struct SharedSpacePutItemInZonePayload: Codable, Equatable, Sendable {
+    let targetZoneId: String
+    let baseTargetZoneRevision: UInt64
+    let targetWorldOrigin: SpaceCanvasPoint?
+
+    enum CodingKeys: String, CodingKey {
+        case targetZoneId = "target_zone_id"
+        case baseTargetZoneRevision = "base_target_zone_revision"
+        case targetWorldOrigin = "target_world_origin"
+    }
+
+    init(targetZoneId: String, baseTargetZoneRevision: UInt64, targetWorldOrigin: SpaceCanvasPoint?) {
+        self.targetZoneId = targetZoneId
+        self.baseTargetZoneRevision = baseTargetZoneRevision
+        self.targetWorldOrigin = targetWorldOrigin
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(
+            in: decoder,
+            allowed: ["target_zone_id", "base_target_zone_revision", "target_world_origin"],
+            context: "put_item_in_zone"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.targetZoneId = try container.decode(String.self, forKey: .targetZoneId)
+        self.baseTargetZoneRevision = try container.decode(UInt64.self, forKey: .baseTargetZoneRevision)
+        self.targetWorldOrigin = try decodeOptionalStrictCanvasPoint(
+            from: container,
+            forKey: .targetWorldOrigin,
+            context: "put_item_in_zone.target_world_origin"
+        )
+    }
+}
+
+struct SharedSpaceTransferItemZonePayload: Codable, Equatable, Sendable {
+    let sourceZoneId: String
+    let baseSourceZoneRevision: UInt64
+    let targetZoneId: String
+    let baseTargetZoneRevision: UInt64
+    let targetWorldOrigin: SpaceCanvasPoint?
+
+    enum CodingKeys: String, CodingKey {
+        case sourceZoneId = "source_zone_id"
+        case baseSourceZoneRevision = "base_source_zone_revision"
+        case targetZoneId = "target_zone_id"
+        case baseTargetZoneRevision = "base_target_zone_revision"
+        case targetWorldOrigin = "target_world_origin"
+    }
+
+    init(
+        sourceZoneId: String,
+        baseSourceZoneRevision: UInt64,
+        targetZoneId: String,
+        baseTargetZoneRevision: UInt64,
+        targetWorldOrigin: SpaceCanvasPoint?
+    ) {
+        self.sourceZoneId = sourceZoneId
+        self.baseSourceZoneRevision = baseSourceZoneRevision
+        self.targetZoneId = targetZoneId
+        self.baseTargetZoneRevision = baseTargetZoneRevision
+        self.targetWorldOrigin = targetWorldOrigin
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(
+            in: decoder,
+            allowed: [
+                "source_zone_id",
+                "base_source_zone_revision",
+                "target_zone_id",
+                "base_target_zone_revision",
+                "target_world_origin",
+            ],
+            context: "transfer_item_zone"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sourceZoneId = try container.decode(String.self, forKey: .sourceZoneId)
+        self.baseSourceZoneRevision = try container.decode(UInt64.self, forKey: .baseSourceZoneRevision)
+        self.targetZoneId = try container.decode(String.self, forKey: .targetZoneId)
+        self.baseTargetZoneRevision = try container.decode(UInt64.self, forKey: .baseTargetZoneRevision)
+        self.targetWorldOrigin = try decodeOptionalStrictCanvasPoint(
+            from: container,
+            forKey: .targetWorldOrigin,
+            context: "transfer_item_zone.target_world_origin"
+        )
+    }
+}
+
+struct SharedSpaceExtractItemFromZonePayload: Codable, Equatable, Sendable {
+    let sourceZoneId: String
+    let baseSourceZoneRevision: UInt64
+    let targetWorldOrigin: SpaceCanvasPoint?
+
+    enum CodingKeys: String, CodingKey {
+        case sourceZoneId = "source_zone_id"
+        case baseSourceZoneRevision = "base_source_zone_revision"
+        case targetWorldOrigin = "target_world_origin"
+    }
+
+    init(sourceZoneId: String, baseSourceZoneRevision: UInt64, targetWorldOrigin: SpaceCanvasPoint?) {
+        self.sourceZoneId = sourceZoneId
+        self.baseSourceZoneRevision = baseSourceZoneRevision
+        self.targetWorldOrigin = targetWorldOrigin
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(
+            in: decoder,
+            allowed: ["source_zone_id", "base_source_zone_revision", "target_world_origin"],
+            context: "extract_item_from_zone"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sourceZoneId = try container.decode(String.self, forKey: .sourceZoneId)
+        self.baseSourceZoneRevision = try container.decode(UInt64.self, forKey: .baseSourceZoneRevision)
+        self.targetWorldOrigin = try decodeOptionalStrictCanvasPoint(
+            from: container,
+            forKey: .targetWorldOrigin,
+            context: "extract_item_from_zone.target_world_origin"
+        )
+    }
+}
+
+struct SharedSpaceMoveCanvasItemPayload: Codable, Equatable, Sendable {
+    let expectedZoneId: String?
+    let baseZoneRevision: UInt64?
+    let targetWorldOrigin: SpaceCanvasPoint
+
+    enum CodingKeys: String, CodingKey {
+        case expectedZoneId = "expected_zone_id"
+        case baseZoneRevision = "base_zone_revision"
+        case targetWorldOrigin = "target_world_origin"
+    }
+
+    init(expectedZoneId: String?, baseZoneRevision: UInt64?, targetWorldOrigin: SpaceCanvasPoint) {
+        self.expectedZoneId = expectedZoneId
+        self.baseZoneRevision = baseZoneRevision
+        self.targetWorldOrigin = targetWorldOrigin
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(
+            in: decoder,
+            allowed: ["expected_zone_id", "base_zone_revision", "target_world_origin"],
+            context: "move_canvas_item"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.expectedZoneId = try container.decodeIfPresent(String.self, forKey: .expectedZoneId)
+        self.baseZoneRevision = try container.decodeIfPresent(UInt64.self, forKey: .baseZoneRevision)
+        self.targetWorldOrigin = try decodeStrictCanvasPoint(
+            from: container,
+            forKey: .targetWorldOrigin,
+            context: "move_canvas_item.target_world_origin"
+        )
+    }
+}
+
+enum SpaceZoneCommandKind: Equatable, Sendable {
+    case createZone(zoneId: String, title: String, boardPosition: SpaceBoardPosition)
+    case renameZone(zoneId: String, baseZoneRevision: UInt64, title: String)
+    case moveZone(zoneId: String, baseZoneRevision: UInt64, worldOrigin: SpaceCanvasPoint)
+    case dissolveZone(zoneId: String, baseZoneRevision: UInt64)
+    case putItemInZone(
+        itemId: String,
+        baseItemRevision: UInt64,
+        targetZoneId: String,
+        baseTargetZoneRevision: UInt64,
+        targetWorldOrigin: SpaceCanvasPoint?
+    )
+    case transferItemZone(
+        itemId: String,
+        baseItemRevision: UInt64,
+        sourceZoneId: String,
+        baseSourceZoneRevision: UInt64,
+        targetZoneId: String,
+        baseTargetZoneRevision: UInt64,
+        targetWorldOrigin: SpaceCanvasPoint?
+    )
+    case extractItemFromZone(
+        itemId: String,
+        baseItemRevision: UInt64,
+        sourceZoneId: String,
+        baseSourceZoneRevision: UInt64,
+        targetWorldOrigin: SpaceCanvasPoint?
+    )
+    case moveCanvasItem(
+        itemId: String,
+        baseItemRevision: UInt64,
+        expectedZoneId: String?,
+        baseZoneRevision: UInt64?,
+        targetWorldOrigin: SpaceCanvasPoint
+    )
+}
+
+struct SpaceZoneCommand: Equatable, Sendable {
+    let opId: String
+    let spaceId: String
+    let accessGeneration: UInt64
+    let createdAtMs: Int64
+    let kind: SpaceZoneCommandKind
+}
+
 struct SharedSpacePublishReport: Equatable, Sendable {
     let publishedItems: [SpaceItem]
     let createdBindings: [SpaceLocalFileBinding]
@@ -65,6 +440,13 @@ enum SharedSpaceOpOutcome: Equatable, Sendable {
     case noteConflict(itemId: String, serverRevision: UInt64, serverText: String, rejectedDraftText: String)
     case positionConflict(itemId: String, serverRevision: UInt64, acceptedPosition: SpaceBoardPosition?)
     case versionConflict(itemId: String, serverRevision: UInt64)
+    case zoneConflict(
+        zoneId: String,
+        serverZoneRevision: UInt64?,
+        itemId: String?,
+        serverItemRevision: UInt64?,
+        serverItemZoneId: String?
+    )
     case rejectedDeleted(itemId: String)
 }
 
@@ -332,6 +714,156 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         return (report, signedOps)
     }
 
+    static func signZoneCommand(
+        identity: SharedSpaceDeviceIdentity,
+        command: SpaceZoneCommand
+    ) throws -> SpaceOperation {
+        try SharedSpaceValidator.validateIdentifier(command.opId, field: "op_id")
+        let encoder = JSONEncoder()
+        let action: SpaceOperationAction
+        let targetItemId: String?
+        let baseItemRevision: UInt64
+        let payloadData: Data
+
+        switch command.kind {
+        case .createZone(let zoneId, let title, let boardPosition):
+            action = .createZone
+            targetItemId = nil
+            baseItemRevision = 0
+            payloadData = try encoder.encode(
+                SharedSpaceCreateZonePayload(zoneId: zoneId, title: title, boardPosition: boardPosition)
+            )
+        case .renameZone(let zoneId, let baseZoneRevision, let title):
+            action = .renameZone
+            targetItemId = nil
+            baseItemRevision = baseZoneRevision
+            payloadData = try encoder.encode(
+                SharedSpaceRenameZonePayload(zoneId: zoneId, baseZoneRevision: baseZoneRevision, title: title)
+            )
+        case .moveZone(let zoneId, let baseZoneRevision, let worldOrigin):
+            action = .moveZone
+            targetItemId = nil
+            baseItemRevision = baseZoneRevision
+            payloadData = try encoder.encode(
+                SharedSpaceMoveZonePayload(zoneId: zoneId, baseZoneRevision: baseZoneRevision, worldOrigin: worldOrigin)
+            )
+        case .dissolveZone(let zoneId, let baseZoneRevision):
+            action = .dissolveZone
+            targetItemId = nil
+            baseItemRevision = baseZoneRevision
+            payloadData = try encoder.encode(
+                SharedSpaceDissolveZonePayload(zoneId: zoneId, baseZoneRevision: baseZoneRevision)
+            )
+        case .putItemInZone(let itemId, let baseRev, let targetZoneId, let baseTargetZoneRevision, let targetWorldOrigin):
+            action = .putItemInZone
+            targetItemId = itemId
+            baseItemRevision = baseRev
+            payloadData = try encoder.encode(
+                SharedSpacePutItemInZonePayload(
+                    targetZoneId: targetZoneId,
+                    baseTargetZoneRevision: baseTargetZoneRevision,
+                    targetWorldOrigin: targetWorldOrigin
+                )
+            )
+        case .transferItemZone(let itemId, let baseRev, let sourceZoneId, let baseSourceZoneRevision, let targetZoneId, let baseTargetZoneRevision, let targetWorldOrigin):
+            action = .transferItemZone
+            targetItemId = itemId
+            baseItemRevision = baseRev
+            payloadData = try encoder.encode(
+                SharedSpaceTransferItemZonePayload(
+                    sourceZoneId: sourceZoneId,
+                    baseSourceZoneRevision: baseSourceZoneRevision,
+                    targetZoneId: targetZoneId,
+                    baseTargetZoneRevision: baseTargetZoneRevision,
+                    targetWorldOrigin: targetWorldOrigin
+                )
+            )
+        case .extractItemFromZone(let itemId, let baseRev, let sourceZoneId, let baseSourceZoneRevision, let targetWorldOrigin):
+            action = .extractItemFromZone
+            targetItemId = itemId
+            baseItemRevision = baseRev
+            payloadData = try encoder.encode(
+                SharedSpaceExtractItemFromZonePayload(
+                    sourceZoneId: sourceZoneId,
+                    baseSourceZoneRevision: baseSourceZoneRevision,
+                    targetWorldOrigin: targetWorldOrigin
+                )
+            )
+        case .moveCanvasItem(let itemId, let baseRev, let expectedZoneId, let baseZoneRevision, let targetWorldOrigin):
+            action = .moveCanvasItem
+            targetItemId = itemId
+            baseItemRevision = baseRev
+            payloadData = try encoder.encode(
+                SharedSpaceMoveCanvasItemPayload(
+                    expectedZoneId: expectedZoneId,
+                    baseZoneRevision: baseZoneRevision,
+                    targetWorldOrigin: targetWorldOrigin
+                )
+            )
+        }
+
+        guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
+            throw SharedSpaceSyncError.invalidOperationPayload("utf8")
+        }
+        let op = SpaceOperation(
+            opId: command.opId,
+            spaceId: command.spaceId,
+            sequence: nil,
+            authorDeviceId: identity.deviceId,
+            baseItemRevision: baseItemRevision,
+            action: action,
+            targetItemId: targetItemId,
+            accessGeneration: command.accessGeneration,
+            createdAtMs: command.createdAtMs,
+            payloadJson: payloadJson,
+            signatureB64: ""
+        )
+        return try identity.signOperation(op)
+    }
+
+    @discardableResult
+    func applyZoneCommand(
+        spaceId: String,
+        actor: SharedSpaceDeviceIdentity,
+        command: SpaceZoneCommand,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SharedSpaceOpOutcome {
+        guard command.spaceId == spaceId else {
+            throw SharedSpaceCryptoError.wrongSpace
+        }
+        let op = try Self.signZoneCommand(identity: actor, command: command)
+        return try applyOperation(
+            spaceId: spaceId,
+            operation: op,
+            guestDeviceId: nil,
+            authenticatedActor: (actor.deviceId, actor.publicKeyB64),
+            nowMs: nowMs
+        )
+    }
+
+    @discardableResult
+    func applyAuthenticatedZoneOperation(
+        spaceId: String,
+        actorDeviceId: String,
+        actorPublicKeyB64: String,
+        operation op: SpaceOperation,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SharedSpaceOpOutcome {
+        guard Self.isZoneAction(op.action),
+              op.authorDeviceId == actorDeviceId,
+              op.sequence == nil,
+              op.payloadJson.utf8.count <= limits.maxMessageBytes else {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        return try applyOperation(
+            spaceId: spaceId,
+            operation: op,
+            guestDeviceId: nil,
+            authenticatedActor: (actorDeviceId, actorPublicKeyB64),
+            nowMs: nowMs
+        )
+    }
+
     @discardableResult
     func applySignedOperation(
         spaceId: String,
@@ -339,54 +871,66 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         guestDeviceId: String? = nil,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> SharedSpaceOpOutcome {
+        try applyOperation(
+            spaceId: spaceId,
+            operation: op,
+            guestDeviceId: guestDeviceId,
+            authenticatedActor: nil,
+            nowMs: nowMs
+        )
+    }
+
+    private func applyOperation(
+        spaceId: String,
+        operation op: SpaceOperation,
+        guestDeviceId: String?,
+        authenticatedActor: (deviceId: String, publicKeyB64: String)?,
+        nowMs: Int64
+    ) throws -> SharedSpaceOpOutcome {
+        // A guest channel may submit only its own signed, position-only move.
+        if let guestDeviceId {
+            guard guestDeviceId == op.authorDeviceId, op.action == .moveItem, op.sequence == nil,
+                  op.payloadJson.utf8.count <= 4096 else { throw SharedSpaceAccessError.unauthorizedRole }
+        }
+        if let authenticatedActor, op.authorDeviceId != authenticatedActor.deviceId {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+
         lock.lock()
         defer { lock.unlock() }
 
         guard op.spaceId == spaceId else {
             throw SharedSpaceCryptoError.wrongSpace
         }
-        guard var doc = try store.loadSpaceDocument(spaceId: spaceId) else {
-            throw SharedSpaceAccessError.spaceNotFound
-        }
-        if try store.isClosedSpace(spaceId: spaceId) || doc.space.state == .closed || doc.space.state == .paused {
-            throw SharedSpaceAccessError.spaceClosed
-        }
-        if doc.space.state == .expired {
-            throw SharedSpaceAccessError.spaceExpired
-        }
-        if let exp = doc.space.expiresAtMs, nowMs >= exp {
-            doc.space.state = .expired
-            try store.saveSpaceDocument(doc)
-            throw SharedSpaceAccessError.spaceExpired
+        var doc = try access.loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        guard doc.space.spaceId == spaceId else {
+            throw SharedSpaceCryptoError.wrongSpace
         }
 
-        // A guest channel may submit only its own signed, position-only move.
-        if let guestDeviceId {
-            guard guestDeviceId == op.authorDeviceId, op.action == .moveItem, op.sequence == nil,
-                  op.payloadJson.utf8.count <= 4096 else { throw SharedSpaceAccessError.unauthorizedRole }
-        }
-        // Authenticate even retries before consulting the journal.
-        guard op.accessGeneration == doc.space.accessGeneration else {
-            throw SharedSpaceAccessError.staleAccessGeneration
-        }
-        guard let author = doc.members.first(where: { $0.deviceId == op.authorDeviceId }),
-              author.status == .approved,
-              author.accessGeneration == doc.space.accessGeneration else {
-            throw SharedSpaceAccessError.notAdmitted
-        }
+        let author = try SharedSpaceAccessController.verifyMemberForWrite(
+            doc: doc,
+            spaceId: spaceId,
+            deviceId: op.authorDeviceId,
+            expectedPublicKeyB64: authenticatedActor?.publicKeyB64,
+            opAccessGeneration: op.accessGeneration
+        )
         guard guestDeviceId == nil || author.role == .member else { throw SharedSpaceAccessError.unauthorizedRole }
         try SharedSpaceCrypto.verifyOperation(op, authorPublicKeyB64: author.publicKeyB64)
         if let existing = doc.opLog.first(where: { $0.opId == op.opId }) {
             guard try SharedSpaceCrypto.canonicalOperationBytes(existing) == SharedSpaceCrypto.canonicalOperationBytes(op)
-            else { throw SharedSpaceSyncError.invalidOperationPayload("op_id reused") }
+            else { throw SharedSpaceSyncError.invalidOperationPayload("operation ID reused for a different operation") }
             return .duplicate(existingSequence: existing.sequence ?? 0)
         }
 
         let previousSequence = doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0
-        guard previousSequence < UInt64.max, doc.space.catalogRevision < UInt64.max else {
+        let (nextSequence, seqOverflow) = previousSequence.addingReportingOverflow(1)
+        guard !seqOverflow else {
+            throw SharedSpaceSyncError.invalidOperationPayload("sequence exhausted")
+        }
+        let (nextCatalogRevision, catOverflow) = doc.space.catalogRevision.addingReportingOverflow(1)
+        guard !catOverflow else {
             throw SharedSpaceSyncError.invalidOperationPayload("revision exhausted")
         }
-        let nextSequence = previousSequence + 1
         var committedOp = op
         committedOp.sequence = nextSequence
 
@@ -517,6 +1061,9 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
                     acceptedPosition: doc.items[idx].boardPosition
                 )
             }
+            if guestDeviceId == nil && doc.items[idx].zoneId != nil && payload.boardPosition != nil {
+                throw SharedSpaceSyncError.invalidOperationPayload("cannot move zoned item without zone revision")
+            }
             if let parentFolderId = payload.parentFolderId {
                 doc.items[idx].parentFolderId = parentFolderId
             }
@@ -603,13 +1150,290 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
             doc.items[idx].revision += 1
             doc.items[idx].updatedAtMs = op.createdAtMs
 
+        case .createZone:
+            try SharedSpaceAccessController.checkZonePermission(actor: author, permission: .createZone)
+            guard op.targetItemId == nil else {
+                throw SharedSpaceSyncError.invalidOperationPayload("create_zone must not set target_item_id")
+            }
+            let payload = try decodePayload(SharedSpaceCreateZonePayload.self, from: op.payloadJson)
+            try doc.createZone(
+                zoneId: payload.zoneId,
+                title: payload.title,
+                authorDeviceId: author.deviceId,
+                boardPosition: payload.boardPosition
+            )
+
+        case .renameZone:
+            guard author.role != .viewer else {
+                throw SharedSpaceAccessError.unauthorizedRole
+            }
+            guard op.targetItemId == nil else {
+                throw SharedSpaceSyncError.invalidOperationPayload("rename_zone must not set target_item_id")
+            }
+            let payload = try decodePayload(SharedSpaceRenameZonePayload.self, from: op.payloadJson)
+            guard let zone = doc.canvasZone(payload.zoneId) else {
+                throw SpaceCanvasError.zoneNotFound(payload.zoneId)
+            }
+            try SharedSpaceAccessController.checkZonePermission(
+                actor: author,
+                permission: .manageZone,
+                targetZoneAuthorId: zone.authorDeviceId
+            )
+            if payload.baseZoneRevision != zone.revision {
+                return .zoneConflict(
+                    zoneId: payload.zoneId,
+                    serverZoneRevision: zone.revision,
+                    itemId: nil,
+                    serverItemRevision: nil,
+                    serverItemZoneId: nil
+                )
+            }
+            try doc.renameZone(zoneId: payload.zoneId, newTitle: payload.title)
+
+        case .moveZone:
+            try SharedSpaceAccessController.checkZonePermission(actor: author, permission: .moveSharedObject)
+            guard op.targetItemId == nil else {
+                throw SharedSpaceSyncError.invalidOperationPayload("move_zone must not set target_item_id")
+            }
+            let payload = try decodePayload(SharedSpaceMoveZonePayload.self, from: op.payloadJson)
+            guard let zone = doc.canvasZone(payload.zoneId) else {
+                throw SpaceCanvasError.zoneNotFound(payload.zoneId)
+            }
+            if payload.baseZoneRevision != zone.revision {
+                return .zoneConflict(
+                    zoneId: payload.zoneId,
+                    serverZoneRevision: zone.revision,
+                    itemId: nil,
+                    serverItemRevision: nil,
+                    serverItemZoneId: nil
+                )
+            }
+            try doc.moveZone(zoneId: payload.zoneId, worldOrigin: payload.worldOrigin)
+
+        case .dissolveZone:
+            guard author.role != .viewer else {
+                throw SharedSpaceAccessError.unauthorizedRole
+            }
+            guard op.targetItemId == nil else {
+                throw SharedSpaceSyncError.invalidOperationPayload("dissolve_zone must not set target_item_id")
+            }
+            let payload = try decodePayload(SharedSpaceDissolveZonePayload.self, from: op.payloadJson)
+            guard let zone = doc.canvasZone(payload.zoneId) else {
+                throw SpaceCanvasError.zoneNotFound(payload.zoneId)
+            }
+            try SharedSpaceAccessController.checkZonePermission(
+                actor: author,
+                permission: .manageZone,
+                targetZoneAuthorId: zone.authorDeviceId
+            )
+            if payload.baseZoneRevision != zone.revision {
+                return .zoneConflict(
+                    zoneId: payload.zoneId,
+                    serverZoneRevision: zone.revision,
+                    itemId: nil,
+                    serverItemRevision: nil,
+                    serverItemZoneId: nil
+                )
+            }
+            try doc.dissolveZone(zoneId: payload.zoneId, updatedAtMs: op.createdAtMs)
+
+        case .putItemInZone:
+            try SharedSpaceAccessController.checkZonePermission(actor: author, permission: .moveSharedObject)
+            guard let targetId = op.targetItemId,
+                  let item = doc.items.first(where: { $0.itemId == targetId }) else {
+                throw SharedSpaceSyncError.itemNotFound(op.targetItemId ?? "")
+            }
+            let payload = try decodePayload(SharedSpacePutItemInZonePayload.self, from: op.payloadJson)
+            guard item.spaceId == spaceId else {
+                throw SharedSpaceCryptoError.wrongSpace
+            }
+            if item.deleted {
+                return .rejectedDeleted(itemId: targetId)
+            }
+            guard let zone = doc.canvasZone(payload.targetZoneId) else {
+                throw SpaceCanvasError.zoneNotFound(payload.targetZoneId)
+            }
+            if op.baseItemRevision != item.revision || payload.baseTargetZoneRevision != zone.revision {
+                return .zoneConflict(
+                    zoneId: payload.targetZoneId,
+                    serverZoneRevision: zone.revision,
+                    itemId: targetId,
+                    serverItemRevision: item.revision,
+                    serverItemZoneId: item.zoneId
+                )
+            }
+            try doc.putItemInZone(
+                itemId: targetId,
+                targetZoneId: payload.targetZoneId,
+                targetWorldOrigin: payload.targetWorldOrigin,
+                updatedAtMs: op.createdAtMs
+            )
+
+        case .transferItemZone:
+            try SharedSpaceAccessController.checkZonePermission(actor: author, permission: .moveSharedObject)
+            guard let targetId = op.targetItemId else {
+                throw SharedSpaceSyncError.itemNotFound("")
+            }
+            let payload = try decodePayload(SharedSpaceTransferItemZonePayload.self, from: op.payloadJson)
+            guard payload.sourceZoneId != payload.targetZoneId else {
+                throw SpaceCanvasError.sameZoneTransfer(payload.sourceZoneId)
+            }
+            guard let item = doc.items.first(where: { $0.itemId == targetId }) else {
+                throw SharedSpaceSyncError.itemNotFound(targetId)
+            }
+            guard item.spaceId == spaceId else {
+                throw SharedSpaceCryptoError.wrongSpace
+            }
+            if item.deleted {
+                return .rejectedDeleted(itemId: targetId)
+            }
+            if op.baseItemRevision != item.revision || item.zoneId != payload.sourceZoneId {
+                return .zoneConflict(
+                    zoneId: payload.sourceZoneId,
+                    serverZoneRevision: doc.canvasZone(payload.sourceZoneId)?.revision,
+                    itemId: targetId,
+                    serverItemRevision: item.revision,
+                    serverItemZoneId: item.zoneId
+                )
+            }
+            guard let srcZone = doc.canvasZone(payload.sourceZoneId) else {
+                throw SpaceCanvasError.zoneNotFound(payload.sourceZoneId)
+            }
+            guard let dstZone = doc.canvasZone(payload.targetZoneId) else {
+                throw SpaceCanvasError.zoneNotFound(payload.targetZoneId)
+            }
+            if payload.baseSourceZoneRevision != srcZone.revision {
+                return .zoneConflict(
+                    zoneId: payload.sourceZoneId,
+                    serverZoneRevision: srcZone.revision,
+                    itemId: targetId,
+                    serverItemRevision: item.revision,
+                    serverItemZoneId: item.zoneId
+                )
+            }
+            if payload.baseTargetZoneRevision != dstZone.revision {
+                return .zoneConflict(
+                    zoneId: payload.targetZoneId,
+                    serverZoneRevision: dstZone.revision,
+                    itemId: targetId,
+                    serverItemRevision: item.revision,
+                    serverItemZoneId: item.zoneId
+                )
+            }
+            try doc.transferItemZone(
+                itemId: targetId,
+                sourceZoneId: payload.sourceZoneId,
+                targetZoneId: payload.targetZoneId,
+                targetWorldOrigin: payload.targetWorldOrigin,
+                updatedAtMs: op.createdAtMs
+            )
+
+        case .extractItemFromZone:
+            try SharedSpaceAccessController.checkZonePermission(actor: author, permission: .moveSharedObject)
+            guard let targetId = op.targetItemId else {
+                throw SharedSpaceSyncError.itemNotFound("")
+            }
+            let payload = try decodePayload(SharedSpaceExtractItemFromZonePayload.self, from: op.payloadJson)
+            guard let item = doc.items.first(where: { $0.itemId == targetId }) else {
+                throw SharedSpaceSyncError.itemNotFound(targetId)
+            }
+            guard item.spaceId == spaceId else {
+                throw SharedSpaceCryptoError.wrongSpace
+            }
+            if item.deleted {
+                return .rejectedDeleted(itemId: targetId)
+            }
+            if op.baseItemRevision != item.revision || item.zoneId != payload.sourceZoneId {
+                return .zoneConflict(
+                    zoneId: payload.sourceZoneId,
+                    serverZoneRevision: doc.canvasZone(payload.sourceZoneId)?.revision,
+                    itemId: targetId,
+                    serverItemRevision: item.revision,
+                    serverItemZoneId: item.zoneId
+                )
+            }
+            guard let srcZone = doc.canvasZone(payload.sourceZoneId) else {
+                throw SpaceCanvasError.zoneNotFound(payload.sourceZoneId)
+            }
+            if payload.baseSourceZoneRevision != srcZone.revision {
+                return .zoneConflict(
+                    zoneId: payload.sourceZoneId,
+                    serverZoneRevision: srcZone.revision,
+                    itemId: targetId,
+                    serverItemRevision: item.revision,
+                    serverItemZoneId: item.zoneId
+                )
+            }
+            try doc.extractItemFromZone(
+                itemId: targetId,
+                sourceZoneId: payload.sourceZoneId,
+                targetWorldOrigin: payload.targetWorldOrigin,
+                updatedAtMs: op.createdAtMs
+            )
+
+        case .moveCanvasItem:
+            try SharedSpaceAccessController.checkZonePermission(actor: author, permission: .moveSharedObject)
+            guard let targetId = op.targetItemId else {
+                throw SharedSpaceSyncError.itemNotFound("")
+            }
+            let payload = try decodePayload(SharedSpaceMoveCanvasItemPayload.self, from: op.payloadJson)
+            guard (payload.expectedZoneId != nil) == (payload.baseZoneRevision != nil) else {
+                throw SharedSpaceSyncError.invalidOperationPayload(
+                    "expected_zone_id and base_zone_revision must both be set or omitted"
+                )
+            }
+            guard let item = doc.items.first(where: { $0.itemId == targetId }) else {
+                throw SharedSpaceSyncError.itemNotFound(targetId)
+            }
+            guard item.spaceId == spaceId else {
+                throw SharedSpaceCryptoError.wrongSpace
+            }
+            if item.deleted {
+                return .rejectedDeleted(itemId: targetId)
+            }
+            if op.baseItemRevision != item.revision || item.zoneId != payload.expectedZoneId {
+                if let zid = item.zoneId ?? payload.expectedZoneId {
+                    return .zoneConflict(
+                        zoneId: zid,
+                        serverZoneRevision: doc.canvasZone(zid)?.revision,
+                        itemId: targetId,
+                        serverItemRevision: item.revision,
+                        serverItemZoneId: item.zoneId
+                    )
+                }
+                return .positionConflict(
+                    itemId: targetId,
+                    serverRevision: item.revision,
+                    acceptedPosition: item.boardPosition
+                )
+            }
+            if let zid = payload.expectedZoneId {
+                guard let zone = doc.canvasZone(zid) else {
+                    throw SpaceCanvasError.zoneNotFound(zid)
+                }
+                if payload.baseZoneRevision != zone.revision {
+                    return .zoneConflict(
+                        zoneId: zid,
+                        serverZoneRevision: zone.revision,
+                        itemId: targetId,
+                        serverItemRevision: item.revision,
+                        serverItemZoneId: item.zoneId
+                    )
+                }
+            }
+            try doc.moveCanvasItem(
+                itemId: targetId,
+                targetWorldOrigin: payload.targetWorldOrigin,
+                updatedAtMs: op.createdAtMs
+            )
+
         case .setMemberRole, .revokeMember, .saveSpace, .extendExpiry, .closeSpace:
             guard author.role == .organizer else {
                 throw SharedSpaceAccessError.unauthorizedRole
             }
         }
 
-        doc.space.catalogRevision += 1
+        doc.space.catalogRevision = nextCatalogRevision
         doc.space.lastSyncedAtMs = nowMs
         doc.opLog.append(committedOp)
         if doc.opLog.count > limits.maxOpLogEntries {
@@ -794,6 +1618,18 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         }
     }
 
+    private static func isZoneAction(_ action: SpaceOperationAction) -> Bool {
+        switch action {
+        case .createZone, .renameZone, .moveZone, .dissolveZone,
+             .putItemInZone, .transferItemZone, .extractItemFromZone, .moveCanvasItem:
+            return true
+        case .createItem, .updateNote, .updateLink, .moveItem, .renameItem,
+             .unpublishItem, .deleteItem, .updateFileState, .updateFileVersion,
+             .setMemberRole, .revokeMember, .saveSpace, .extendExpiry, .closeSpace:
+            return false
+        }
+    }
+
     private static func mimeTypeForExtension(_ ext: String) -> String {
         switch ext.lowercased() {
         case "jpg", "jpeg": "image/jpeg"
@@ -818,6 +1654,11 @@ final class SharedSpaceClientReplica: @unchecked Sendable {
     private(set) var deletedItemIds: Set<String> = []
     private(set) var appliedOpIds: Set<String> = []
     private(set) var lastSequence: UInt64 = 0
+    private(set) var requiresSnapshot: Bool = false
+
+    var isSynchronized: Bool {
+        space != nil && !requiresSnapshot
+    }
 
     func replaceWithSnapshotPages(_ pages: [SpaceSnapshotPage], atSequence sequence: UInt64) {
         guard let first = pages.first else { return }
@@ -836,20 +1677,19 @@ final class SharedSpaceClientReplica: @unchecked Sendable {
         self.itemsById = newItems
         self.deletedItemIds = newDeleted
         self.lastSequence = sequence
+        self.requiresSnapshot = false
     }
 
     func applyDeltaOperation(_ op: SpaceOperation) {
-        guard !appliedOpIds.contains(op.opId) else { return }
-        appliedOpIds.insert(op.opId)
-        if let seq = op.sequence, seq > lastSequence {
-            lastSequence = seq
-        }
+        guard !requiresSnapshot, !appliedOpIds.contains(op.opId) else { return }
         let decoder = JSONDecoder()
-        guard let data = op.payloadJson.data(using: .utf8) else { return }
 
         switch op.action {
         case .createItem:
-            guard let payload = try? decoder.decode(SharedSpaceCreateItemPayload.self, from: data) else { return }
+            appliedOpIds.insert(op.opId)
+            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
+            guard let data = op.payloadJson.data(using: .utf8),
+                  let payload = try? decoder.decode(SharedSpaceCreateItemPayload.self, from: data) else { return }
             let item = payload.item
             // Never resurrect a deleted/unpublished item from stale operations.
             if deletedItemIds.contains(item.itemId) {
@@ -857,52 +1697,70 @@ final class SharedSpaceClientReplica: @unchecked Sendable {
             }
             itemsById[item.itemId] = item
         case .updateNote:
-            guard let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
+            appliedOpIds.insert(op.opId)
+            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
+            guard let data = op.payloadJson.data(using: .utf8),
+                  let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
                   var item = itemsById[targetId],
                   let payload = try? decoder.decode(SharedSpaceUpdateNotePayload.self, from: data) else { return }
             item.noteText = payload.noteText
-            item.revision += 1
+            item.revision = item.revision < .max ? item.revision + 1 : .max
             item.updatedAtMs = op.createdAtMs
             itemsById[targetId] = item
         case .moveItem:
-            guard let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
+            appliedOpIds.insert(op.opId)
+            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
+            guard let data = op.payloadJson.data(using: .utf8),
+                  let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
                   var item = itemsById[targetId],
                   let payload = try? decoder.decode(SharedSpaceMoveItemPayload.self, from: data) else { return }
             if let p = payload.parentFolderId { item.parentFolderId = p }
             if let pos = payload.boardPosition { item.boardPosition = pos }
-            item.revision += 1
+            item.revision = item.revision < .max ? item.revision + 1 : .max
             item.updatedAtMs = op.createdAtMs
             itemsById[targetId] = item
         case .unpublishItem, .deleteItem:
+            appliedOpIds.insert(op.opId)
+            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
             guard let targetId = op.targetItemId else { return }
             deletedItemIds.insert(targetId)
             if var item = itemsById[targetId] {
                 item.deleted = true
                 item.file?.availability = .unpublished
-                item.revision += 1
+                item.revision = item.revision < .max ? item.revision + 1 : .max
                 item.updatedAtMs = op.createdAtMs
                 itemsById[targetId] = item
             }
         case .updateFileState:
-            guard let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
+            appliedOpIds.insert(op.opId)
+            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
+            guard let data = op.payloadJson.data(using: .utf8),
+                  let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
                   var item = itemsById[targetId],
                   let payload = try? decoder.decode(SharedSpaceUpdateFileStatePayload.self, from: data) else { return }
             item.file?.availability = payload.availability
-            item.revision += 1
+            item.revision = item.revision < .max ? item.revision + 1 : .max
             item.updatedAtMs = op.createdAtMs
             itemsById[targetId] = item
         case .updateFileVersion:
-            guard let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
+            appliedOpIds.insert(op.opId)
+            if let seq = op.sequence, seq > lastSequence { lastSequence = seq }
+            guard let data = op.payloadJson.data(using: .utf8),
+                  let targetId = op.targetItemId, !deletedItemIds.contains(targetId),
                   var item = itemsById[targetId],
                   let payload = try? decoder.decode(SharedSpaceUpdateFileVersionPayload.self, from: data) else { return }
             item.file?.sizeBytes = payload.sizeBytes
             item.file?.contentVersion = payload.contentVersion
             item.file?.sha256Hex = payload.sha256Hex
-            item.revision += 1
+            item.revision = item.revision < .max ? item.revision + 1 : .max
             item.updatedAtMs = op.createdAtMs
             itemsById[targetId] = item
-        default:
-            break
+        case .updateLink, .renameItem,
+             .createZone, .renameZone, .moveZone, .dissolveZone,
+             .putItemInZone, .transferItemZone, .extractItemFromZone, .moveCanvasItem,
+             .setMemberRole, .revokeMember, .saveSpace, .extendExpiry, .closeSpace:
+            // Do not claim synchronized or advance sequence when an operation is not applied.
+            requiresSnapshot = true
         }
     }
 

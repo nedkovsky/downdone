@@ -1,5 +1,6 @@
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -794,6 +795,764 @@ struct VerifyStage7Spaces {
         }
     }
 
+    private static func verifyCanvasZonesSync(check: (Bool, String) -> Void) throws {
+        // 1. Exact rawValue parity for all 8 zone actions
+        let expectedRawValues: [(SpaceOperationAction, String)] = [
+            (.createZone, "create_zone"),
+            (.renameZone, "rename_zone"),
+            (.moveZone, "move_zone"),
+            (.dissolveZone, "dissolve_zone"),
+            (.putItemInZone, "put_item_in_zone"),
+            (.transferItemZone, "transfer_item_zone"),
+            (.extractItemFromZone, "extract_item_from_zone"),
+            (.moveCanvasItem, "move_canvas_item"),
+        ]
+        check(
+            expectedRawValues.allSatisfy { $0.0.rawValue == $0.1 },
+            "all 8 SpaceOperationAction zone rawValues match Rust exactly"
+        )
+
+        final class SyncHarness {
+            let dir: URL
+            let store: SharedSpaceStore
+            let access: SharedSpaceAccessController
+            let sync: SharedSpaceSyncEngine
+            let spaceId: String
+            let organizer: SharedSpaceDeviceIdentity
+            let memberA: SharedSpaceDeviceIdentity
+            let memberB: SharedSpaceDeviceIdentity
+            let viewer: SharedSpaceDeviceIdentity
+            let pending: SharedSpaceDeviceIdentity
+
+            init(mode: SpaceMode = .folder) throws {
+                self.dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("VerifyStage7ZonesSync-\(UUID().uuidString)", isDirectory: true)
+                self.store = try SharedSpaceStore(directoryURL: dir)
+                self.access = SharedSpaceAccessController(store: store)
+                self.sync = SharedSpaceSyncEngine(store: store, access: access)
+                self.organizer = SharedSpaceDeviceIdentity()
+                self.memberA = SharedSpaceDeviceIdentity()
+                self.memberB = SharedSpaceDeviceIdentity()
+                self.viewer = SharedSpaceDeviceIdentity()
+                self.pending = SharedSpaceDeviceIdentity()
+
+                let created = try access.createSpace(
+                    title: "Zones Sync Room",
+                    mode: mode,
+                    organizerIdentity: organizer,
+                    organizerDisplayName: "Organizer",
+                    lifetimeSeconds: mode == .board ? 3_600 : nil,
+                    nowMs: 1_000
+                )
+                self.spaceId = created.document.space.spaceId
+                let link = created.inviteLink
+                let participants: [(SharedSpaceDeviceIdentity, String, SpaceRole?)] = [
+                    (memberA, "Member A", .member),
+                    (memberB, "Member B", .member),
+                    (viewer, "Viewer", .viewer),
+                    (pending, "Pending", nil),
+                ]
+                for (id, name, roleOpt) in participants {
+                    try access.submitJoinRequest(
+                        spaceId: spaceId,
+                        inviteId: link.inviteId,
+                        providedSecretHashHex: link.inviteSecretHashHex,
+                        deviceId: id.deviceId,
+                        publicKeyB64: id.publicKeyB64,
+                        displayName: name,
+                        isTemporaryGuest: false,
+                        nowMs: 1_010
+                    )
+                    if let role = roleOpt {
+                        try access.admitPendingMember(
+                            spaceId: spaceId,
+                            actorDeviceId: organizer.deviceId,
+                            targetDeviceId: id.deviceId,
+                            assignedRole: role,
+                            nowMs: 1_020
+                        )
+                    }
+                }
+            }
+
+            func cleanup() {
+                try? FileManager.default.removeItem(at: dir)
+            }
+
+            func doc() throws -> SharedSpaceDocument {
+                try store.loadSpaceDocument(spaceId: spaceId)!
+            }
+
+            func accessGen() throws -> UInt64 {
+                try doc().space.accessGeneration
+            }
+
+            func zoneRev(_ zoneId: String) throws -> UInt64 {
+                try doc().canvasZone(zoneId)!.revision
+            }
+
+            func itemRev(_ itemId: String) throws -> UInt64 {
+                try doc().items.first { $0.itemId == itemId }!.revision
+            }
+
+            func addNote(itemId: String, authorId: String, x: Double, y: Double, z: Int) throws {
+                var d = try doc()
+                d.items.append(
+                    SpaceItem(
+                        itemId: itemId,
+                        spaceId: spaceId,
+                        kind: .note,
+                        authorDeviceId: authorId,
+                        parentFolderId: "folder-root",
+                        title: "Note \(itemId)",
+                        noteText: "Content \(itemId)",
+                        linkURL: nil,
+                        file: nil,
+                        boardPosition: SpaceBoardPosition(x: x, y: y, width: 240, height: 160, zIndex: z),
+                        zoneId: nil,
+                        revision: 1,
+                        createdAtMs: 1_050,
+                        updatedAtMs: 1_050,
+                        deleted: false
+                    )
+                )
+                try store.saveSpaceDocument(d)
+            }
+
+            @discardableResult
+            func applyCmd(
+                actor: SharedSpaceDeviceIdentity,
+                opId: String,
+                kind: SpaceZoneCommandKind,
+                nowMs: Int64
+            ) throws -> SharedSpaceOpOutcome {
+                let cmd = SpaceZoneCommand(
+                    opId: opId,
+                    spaceId: spaceId,
+                    accessGeneration: try accessGen(),
+                    createdAtMs: nowMs,
+                    kind: kind
+                )
+                return try sync.applyZoneCommand(spaceId: spaceId, actor: actor, command: cmd, nowMs: nowMs)
+            }
+
+            func signRaw(
+                actor: SharedSpaceDeviceIdentity,
+                opId: String,
+                action: SpaceOperationAction,
+                targetItemId: String?,
+                baseItemRevision: UInt64,
+                payloadJson: String,
+                nowMs: Int64
+            ) throws -> SpaceOperation {
+                try actor.signOperation(
+                    SpaceOperation(
+                        opId: opId,
+                        spaceId: spaceId,
+                        sequence: nil,
+                        authorDeviceId: actor.deviceId,
+                        baseItemRevision: baseItemRevision,
+                        action: action,
+                        targetItemId: targetItemId,
+                        accessGeneration: try accessGen(),
+                        createdAtMs: nowMs,
+                        payloadJson: payloadJson,
+                        signatureB64: ""
+                    )
+                )
+            }
+        }
+
+        func zoneFrame(_ x: Double, _ y: Double) -> SpaceBoardPosition {
+            SpaceBoardPosition(x: x, y: y, width: 400, height: 300, zIndex: 1)
+        }
+
+        func isApplied(_ outcome: SharedSpaceOpOutcome) -> Bool {
+            if case .applied = outcome { return true }
+            return false
+        }
+
+        // 2. Rust-format JSON decoding and exact revision checks for all 8 commands
+        do {
+            let h = try SyncHarness()
+            defer { h.cleanup() }
+            try h.addNote(itemId: "json-card", authorId: h.organizer.deviceId, x: 10, y: 20, z: 2)
+
+            let rustSteps: [(String, SharedSpaceDeviceIdentity, SpaceOperationAction, String?, UInt64, String, () throws -> Bool)] = [
+                (
+                    "create_zone", h.memberA, .createZone, nil, 0,
+                    #"{"zone_id":"rz-a","title":"Rust A","board_position":{"x":-10.5,"y":20.25,"width":300,"height":200,"z_index":1}}"#,
+                    { let r = try h.zoneRev("rz-a"); let a = try h.doc().canvasZone("rz-a")?.authorDeviceId; return r == 1 && a == h.memberA.deviceId }
+                ),
+                (
+                    "create_zone_b", h.organizer, .createZone, nil, 0,
+                    #"{"zone_id":"rz-b","title":"Rust B","board_position":{"x":400,"y":-50,"width":300,"height":200,"z_index":2}}"#,
+                    { try h.zoneRev("rz-b") == 1 }
+                ),
+                (
+                    "rename_zone", h.memberA, .renameZone, nil, 1,
+                    #"{"zone_id":"rz-a","base_zone_revision":1,"title":"Rust A2"}"#,
+                    { let r = try h.zoneRev("rz-a"); let t = try h.doc().canvasZone("rz-a")?.title; return r == 2 && t == "Rust A2" }
+                ),
+                (
+                    "move_zone", h.memberB, .moveZone, nil, 2,
+                    #"{"zone_id":"rz-a","base_zone_revision":2,"world_origin":{"x":15.5,"y":-25.25}}"#,
+                    { let r = try h.zoneRev("rz-a"); let x = try h.doc().canvasZone("rz-a")?.boardPosition.x; return r == 3 && x == 15.5 }
+                ),
+                (
+                    "put_item_in_zone", h.memberA, .putItemInZone, "json-card", 1,
+                    #"{"target_zone_id":"rz-a","base_target_zone_revision":3}"#,
+                    { let ir = try h.itemRev("json-card"); let zr = try h.zoneRev("rz-a"); let zid = try h.doc().items[0].zoneId; return ir == 2 && zr == 4 && zid == "rz-a" }
+                ),
+                (
+                    "move_canvas_item", h.memberB, .moveCanvasItem, "json-card", 2,
+                    #"{"expected_zone_id":"rz-a","base_zone_revision":4,"target_world_origin":{"x":25.5,"y":-15.25}}"#,
+                    { let ir = try h.itemRev("json-card"); let zr = try h.zoneRev("rz-a"); let d = try h.doc(); return ir == 3 && zr == 5 && d.worldPosition(for: d.items[0])?.x == 25.5 }
+                ),
+                (
+                    "transfer_item_zone", h.memberA, .transferItemZone, "json-card", 3,
+                    #"{"source_zone_id":"rz-a","base_source_zone_revision":5,"target_zone_id":"rz-b","base_target_zone_revision":1,"target_world_origin":null}"#,
+                    { let ir = try h.itemRev("json-card"); let za = try h.zoneRev("rz-a"); let zb = try h.zoneRev("rz-b"); let zid = try h.doc().items[0].zoneId; return ir == 4 && za == 6 && zb == 2 && zid == "rz-b" }
+                ),
+                (
+                    "extract_item_from_zone", h.memberB, .extractItemFromZone, "json-card", 4,
+                    #"{"source_zone_id":"rz-b","base_source_zone_revision":2}"#,
+                    { let ir = try h.itemRev("json-card"); let zb = try h.zoneRev("rz-b"); let zid = try h.doc().items[0].zoneId; return ir == 5 && zb == 3 && zid == nil }
+                ),
+                (
+                    "dissolve_zone", h.organizer, .dissolveZone, nil, 6,
+                    #"{"zone_id":"rz-a","base_zone_revision":6}"#,
+                    { try h.doc().canvasZone("rz-a") == nil }
+                ),
+            ]
+            for (idx, step) in rustSteps.enumerated() {
+                let (label, actor, action, targetId, baseRev, json, verify) = step
+                let revBefore = try h.doc().space.catalogRevision
+                let logBefore = try h.doc().opLog.count
+                let op = try h.signRaw(
+                    actor: actor,
+                    opId: "op-rust-\(idx)",
+                    action: action,
+                    targetItemId: targetId,
+                    baseItemRevision: baseRev,
+                    payloadJson: json,
+                    nowMs: 2_000 + Int64(idx)
+                )
+                let outcome = try h.sync.applyAuthenticatedZoneOperation(
+                    spaceId: h.spaceId,
+                    actorDeviceId: actor.deviceId,
+                    actorPublicKeyB64: actor.publicKeyB64,
+                    operation: op,
+                    nowMs: 2_000 + Int64(idx)
+                )
+                let revAfter = try h.doc().space.catalogRevision
+                let logAfter = try h.doc().opLog.count
+                let verified = try verify()
+                check(
+                    isApplied(outcome) && revAfter == revBefore + 1 && logAfter == logBefore + 1 && verified,
+                    "Rust-format JSON command '\(label)' applies with exact revisions"
+                )
+            }
+
+            // Strict unknown field rejection & target_item_id rules
+            let badPayloads: [(String, SpaceOperationAction, String?, UInt64, String)] = [
+                ("injected author_device_id", .createZone, nil, 0,
+                 #"{"zone_id":"z-spoof","title":"S","board_position":{"x":0,"y":0,"width":10,"height":10,"z_index":1},"author_device_id":"evil"}"#),
+                ("unknown nested board_position key", .createZone, nil, 0,
+                 #"{"zone_id":"z-nest","title":"S","board_position":{"x":0,"y":0,"width":10,"height":10,"z_index":1,"extra":1}}"#),
+                ("unknown nested world_origin key", .moveZone, nil, 3,
+                 #"{"zone_id":"rz-b","base_zone_revision":3,"world_origin":{"x":1,"y":2,"z":3}}"#),
+                ("unknown nested target_world_origin key", .putItemInZone, "json-card", 5,
+                 #"{"target_zone_id":"rz-b","base_target_zone_revision":3,"target_world_origin":{"x":1,"y":2,"extra":0}}"#),
+                ("unpaired expected_zone_id", .moveCanvasItem, "json-card", 5,
+                 #"{"expected_zone_id":"rz-b","target_world_origin":{"x":1,"y":2}}"#),
+                ("unpaired base_zone_revision", .moveCanvasItem, "json-card", 5,
+                 #"{"base_zone_revision":3,"target_world_origin":{"x":1,"y":2}}"#),
+                ("target_item_id forbidden on create_zone", .createZone, "json-card", 0,
+                 #"{"zone_id":"z-tid","title":"T","board_position":{"x":0,"y":0,"width":10,"height":10,"z_index":1}}"#),
+                ("target_item_id forbidden on rename_zone", .renameZone, "json-card", 3,
+                 #"{"zone_id":"rz-b","base_zone_revision":3,"title":"T"}"#),
+                ("target_item_id forbidden on move_zone", .moveZone, "json-card", 3,
+                 #"{"zone_id":"rz-b","base_zone_revision":3,"world_origin":{"x":0,"y":0}}"#),
+                ("target_item_id forbidden on dissolve_zone", .dissolveZone, "json-card", 3,
+                 #"{"zone_id":"rz-b","base_zone_revision":3}"#),
+            ]
+            let beforeBad = try h.doc()
+            for (idx, item) in badPayloads.enumerated() {
+                let (label, action, targetId, baseRev, json) = item
+                let op = try h.signRaw(
+                    actor: h.organizer,
+                    opId: "op-bad-json-\(idx)",
+                    action: action,
+                    targetItemId: targetId,
+                    baseItemRevision: baseRev,
+                    payloadJson: json,
+                    nowMs: 2_500 + Int64(idx)
+                )
+                var rejected = false
+                do {
+                    _ = try h.sync.applyAuthenticatedZoneOperation(
+                        spaceId: h.spaceId,
+                        actorDeviceId: h.organizer.deviceId,
+                        actorPublicKeyB64: h.organizer.publicKeyB64,
+                        operation: op,
+                        nowMs: 2_500 + Int64(idx)
+                    )
+                } catch SharedSpaceSyncError.invalidOperationPayload {
+                    rejected = true
+                }
+                check(rejected, "rejects \(label)")
+            }
+            check(try h.doc() == beforeBad, "rejected zone payloads leave document unchanged")
+        }
+
+        // 3. Roles, ownership, spoofing, cross-space, and revocation
+        do {
+            let h = try SyncHarness()
+            defer { h.cleanup() }
+            try h.addNote(itemId: "org-card", authorId: h.organizer.deviceId, x: 10, y: 20, z: 2)
+            _ = try h.applyCmd(actor: h.memberA, opId: "op-create-a", kind: .createZone(zoneId: "zone-a", title: "A Zone", boardPosition: zoneFrame(-40, 20)), nowMs: 2_000)
+            _ = try h.applyCmd(actor: h.organizer, opId: "op-create-org", kind: .createZone(zoneId: "zone-org", title: "Org Zone", boardPosition: zoneFrame(300, -50)), nowMs: 2_010)
+            check(try h.doc().canvasZone("zone-a")?.authorDeviceId == h.memberA.deviceId, "member creates zone with verified author")
+
+            let beforeViewer = try h.doc()
+            let viewerCmds: [SpaceZoneCommandKind] = [
+                .createZone(zoneId: "zone-v", title: "V", boardPosition: zoneFrame(0, 0)),
+                .renameZone(zoneId: "zone-a", baseZoneRevision: 1, title: "No"),
+                .moveZone(zoneId: "zone-a", baseZoneRevision: 1, worldOrigin: SpaceCanvasPoint(x: 1, y: 2)),
+                .dissolveZone(zoneId: "zone-a", baseZoneRevision: 1),
+                .putItemInZone(itemId: "org-card", baseItemRevision: 1, targetZoneId: "zone-a", baseTargetZoneRevision: 1, targetWorldOrigin: nil),
+                .moveCanvasItem(itemId: "org-card", baseItemRevision: 1, expectedZoneId: nil, baseZoneRevision: nil, targetWorldOrigin: SpaceCanvasPoint(x: 1, y: 2)),
+                .transferItemZone(itemId: "org-card", baseItemRevision: 1, sourceZoneId: "zone-a", baseSourceZoneRevision: 1, targetZoneId: "zone-org", baseTargetZoneRevision: 1, targetWorldOrigin: nil),
+                .extractItemFromZone(itemId: "org-card", baseItemRevision: 1, sourceZoneId: "zone-a", baseSourceZoneRevision: 1, targetWorldOrigin: nil),
+            ]
+            var viewerDenied = 0
+            for (idx, kind) in viewerCmds.enumerated() {
+                do {
+                    _ = try h.applyCmd(actor: h.viewer, opId: "op-v-\(idx)", kind: kind, nowMs: 2_020)
+                } catch SharedSpaceAccessError.unauthorizedRole {
+                    viewerDenied += 1
+                }
+            }
+            let afterViewer = try h.doc()
+            check(viewerDenied == 8 && afterViewer == beforeViewer, "viewer denied on all 8 zone commands without mutation")
+
+            var pendingDenied = false
+            do {
+                _ = try h.applyCmd(actor: h.pending, opId: "op-pend", kind: .moveZone(zoneId: "zone-a", baseZoneRevision: 1, worldOrigin: SpaceCanvasPoint(x: 0, y: 0)), nowMs: 2_030)
+            } catch SharedSpaceAccessError.notAdmitted {
+                pendingDenied = true
+            }
+            check(pendingDenied, "pending member denied on zone command")
+
+            // Member A moves Organizer's zone and Organizer's card without changing author
+            _ = try h.applyCmd(actor: h.memberA, opId: "op-mv-org-z", kind: .moveZone(zoneId: "zone-org", baseZoneRevision: 1, worldOrigin: SpaceCanvasPoint(x: 320, y: -40)), nowMs: 2_040)
+            _ = try h.applyCmd(actor: h.memberA, opId: "op-put-org-c", kind: .putItemInZone(itemId: "org-card", baseItemRevision: 1, targetZoneId: "zone-a", baseTargetZoneRevision: 1, targetWorldOrigin: nil), nowMs: 2_050)
+            check(try h.doc().items[0].authorDeviceId == h.organizer.deviceId, "moving shared card preserves original author")
+
+            // Member B cannot rename or dissolve Member A's zone even with stale revision 999
+            let beforeUnauth = try h.doc()
+            var bDenied = 0
+            for (idx, kind) in [
+                SpaceZoneCommandKind.renameZone(zoneId: "zone-a", baseZoneRevision: 999, title: "Hijack"),
+                SpaceZoneCommandKind.dissolveZone(zoneId: "zone-a", baseZoneRevision: 999),
+            ].enumerated() {
+                do {
+                    _ = try h.applyCmd(actor: h.memberB, opId: "op-b-unauth-\(idx)", kind: kind, nowMs: 2_060)
+                } catch SharedSpaceAccessError.unauthorizedRole {
+                    bDenied += 1
+                }
+            }
+            let afterUnauth = try h.doc()
+            check(bDenied == 2 && afterUnauth == beforeUnauth, "member B denied rename/dissolve of member A's zone even with stale revision")
+
+            // Member A renames own zone; Organizer moderates (renames and dissolves)
+            _ = try h.applyCmd(actor: h.memberA, opId: "op-a-ren", kind: .renameZone(zoneId: "zone-a", baseZoneRevision: try h.zoneRev("zone-a"), title: "A Renamed"), nowMs: 2_070)
+            _ = try h.applyCmd(actor: h.organizer, opId: "op-org-ren", kind: .renameZone(zoneId: "zone-a", baseZoneRevision: try h.zoneRev("zone-a"), title: "Moderated"), nowMs: 2_080)
+            check(try h.doc().canvasZone("zone-a")?.title == "Moderated", "organizer moderates member zone title")
+
+            // Authenticated actor mismatch & forged keypair claiming organizer
+            let opByA = try SharedSpaceSyncEngine.signZoneCommand(
+                identity: h.memberA,
+                command: SpaceZoneCommand(opId: "op-mismatch", spaceId: h.spaceId, accessGeneration: try h.accessGen(), createdAtMs: 2_090, kind: .createZone(zoneId: "z-m", title: "M", boardPosition: zoneFrame(0, 0)))
+            )
+            var mismatchRejected = false
+            do {
+                _ = try h.sync.applyAuthenticatedZoneOperation(spaceId: h.spaceId, actorDeviceId: h.memberB.deviceId, actorPublicKeyB64: h.memberB.publicKeyB64, operation: opByA, nowMs: 2_090)
+            } catch SharedSpaceAccessError.unauthorizedRole {
+                mismatchRejected = true
+            }
+            check(mismatchRejected, "mismatched authenticated actor vs signed author rejected")
+
+            let imposter = SharedSpaceDeviceIdentity(deviceId: h.organizer.deviceId)
+            let imposterOp = try SharedSpaceSyncEngine.signZoneCommand(
+                identity: imposter,
+                command: SpaceZoneCommand(opId: "op-imp", spaceId: h.spaceId, accessGeneration: try h.accessGen(), createdAtMs: 2_100, kind: .createZone(zoneId: "z-imp", title: "Imp", boardPosition: zoneFrame(0, 0)))
+            )
+            var impKeyRejected = false
+            do {
+                _ = try h.sync.applyAuthenticatedZoneOperation(spaceId: h.spaceId, actorDeviceId: h.organizer.deviceId, actorPublicKeyB64: imposter.publicKeyB64, operation: imposterOp, nowMs: 2_100)
+            } catch SharedSpaceAccessError.unauthorizedRole {
+                impKeyRejected = true
+            }
+            var impSigRejected = false
+            do {
+                _ = try h.sync.applySignedOperation(spaceId: h.spaceId, operation: imposterOp, nowMs: 2_100)
+            } catch SharedSpaceCryptoError.invalidSignature {
+                impSigRejected = true
+            }
+            check(impKeyRejected && impSigRejected, "forged keypair claiming organizer rejected")
+
+            // Cross-space command rejected without mutating either space
+            let h2 = try SyncHarness()
+            defer { h2.cleanup() }
+            let doc1Before = try h.doc()
+            let doc2Before = try h2.doc()
+            var crossRejected = false
+            do {
+                _ = try h2.sync.applyZoneCommand(
+                    spaceId: h2.spaceId,
+                    actor: h.memberA,
+                    command: SpaceZoneCommand(opId: "op-cross", spaceId: h.spaceId, accessGeneration: try h.accessGen(), createdAtMs: 2_110, kind: .createZone(zoneId: "z-cross", title: "Cross", boardPosition: zoneFrame(0, 0))),
+                    nowMs: 2_110
+                )
+            } catch SharedSpaceCryptoError.wrongSpace {
+                crossRejected = true
+            }
+            let doc1After = try h.doc()
+            let doc2After = try h2.doc()
+            check(crossRejected && doc1After == doc1Before && doc2After == doc2Before, "cross-space command rejected without mutation")
+
+            // Revocation blocks old-gen retry and new-gen op
+            let oldGenOp = try SharedSpaceSyncEngine.signZoneCommand(
+                identity: h.memberA,
+                command: SpaceZoneCommand(opId: "op-a-ren", spaceId: h.spaceId, accessGeneration: try h.accessGen(), createdAtMs: 2_070, kind: .renameZone(zoneId: "zone-a", baseZoneRevision: 2, title: "A Renamed"))
+            )
+            try h.access.denyOrRevokeMember(spaceId: h.spaceId, actorDeviceId: h.organizer.deviceId, targetDeviceId: h.memberA.deviceId, nowMs: 2_120)
+            var staleGenRejected = false
+            do {
+                _ = try h.sync.applyAuthenticatedZoneOperation(spaceId: h.spaceId, actorDeviceId: h.memberA.deviceId, actorPublicKeyB64: h.memberA.publicKeyB64, operation: oldGenOp, nowMs: 2_130)
+            } catch SharedSpaceAccessError.staleAccessGeneration {
+                staleGenRejected = true
+            }
+            var revokedDenied = false
+            do {
+                _ = try h.applyCmd(actor: h.memberA, opId: "op-after-rev", kind: .moveZone(zoneId: "zone-org", baseZoneRevision: try h.zoneRev("zone-org"), worldOrigin: SpaceCanvasPoint(x: 0, y: 0)), nowMs: 2_130)
+            } catch SharedSpaceAccessError.notAdmitted {
+                revokedDenied = true
+            }
+            check(staleGenRejected && revokedDenied, "revoked member blocked on old-gen retry and new op")
+        }
+
+        // 4. Paused, expired, closed rooms + preserved invites/bindings/owners
+        do {
+            let h = try SyncHarness(mode: .board)
+            defer { h.cleanup() }
+            let invitesBefore = try h.doc().invites
+            _ = try h.applyCmd(actor: h.organizer, opId: "op-c1", kind: .createZone(zoneId: "z1", title: "Media", boardPosition: zoneFrame(-10, 20)), nowMs: 2_000)
+            let binding = SpaceLocalFileBinding(
+                itemId: "file-1",
+                spaceId: h.spaceId,
+                localPath: "/tmp/shot.png",
+                volumeIdentifier: "vol",
+                volumeName: "Main",
+                expectedSizeBytes: 1234,
+                expectedModifiedAtMs: 1,
+                verifiedContentVersion: "v1-1234-1",
+                bookmarkB64: nil,
+                readable: true,
+                lastCheckedAtMs: 1_100
+            )
+            try h.store.saveLocalBindings([binding], spaceId: h.spaceId)
+            let reopened = try SharedSpaceStore(directoryURL: h.dir)
+            let reloadedDoc = try reopened.loadSpaceDocument(spaceId: h.spaceId)
+            let reloadedBindings = try reopened.loadLocalBindings(spaceId: h.spaceId)
+            check(
+                reloadedDoc?.invites == invitesBefore && reloadedBindings == [binding],
+                "zone ops preserve invites and local bindings across store reopen"
+            )
+
+            try h.access.setPaused(true, spaceId: h.spaceId, actorDeviceId: h.organizer.deviceId, nowMs: 2_050)
+            var pausedErr = false
+            do {
+                _ = try h.applyCmd(actor: h.organizer, opId: "op-paused", kind: .moveZone(zoneId: "z1", baseZoneRevision: 1, worldOrigin: SpaceCanvasPoint(x: 0, y: 0)), nowMs: 2_060)
+            } catch SharedSpaceAccessError.spacePaused {
+                pausedErr = true
+            }
+            check(pausedErr, "paused room rejects zone ops with .spacePaused")
+
+            try h.access.setPaused(false, spaceId: h.spaceId, actorDeviceId: h.organizer.deviceId, nowMs: 2_070)
+            let exp = try h.doc().space.expiresAtMs!
+            var expErr = false
+            do {
+                _ = try h.applyCmd(actor: h.organizer, opId: "op-exp", kind: .moveZone(zoneId: "z1", baseZoneRevision: 1, worldOrigin: SpaceCanvasPoint(x: 0, y: 0)), nowMs: exp)
+            } catch SharedSpaceAccessError.spaceExpired {
+                expErr = true
+            }
+            check(expErr, "expired room rejects zone ops with .spaceExpired")
+
+            try h.store.recordTombstone(SpaceClosedTombstone(spaceId: h.spaceId, closedAtMs: exp + 1, accessGeneration: (try h.accessGen()) + 1, reason: "closed"))
+            var closedErr = false
+            do {
+                _ = try h.applyCmd(actor: h.organizer, opId: "op-closed", kind: .moveZone(zoneId: "z1", baseZoneRevision: 1, worldOrigin: SpaceCanvasPoint(x: 0, y: 0)), nowMs: exp + 2)
+            } catch SharedSpaceAccessError.spaceClosed {
+                closedErr = true
+            }
+            check(closedErr, "closed room rejects zone ops with .spaceClosed")
+        }
+
+        // 5. Old move_item and guest SPACE_MOVE protections
+        do {
+            let h = try SyncHarness()
+            defer { h.cleanup() }
+            try h.addNote(itemId: "card-1", authorId: h.organizer.deviceId, x: 20, y: 30, z: 2)
+            _ = try h.applyCmd(actor: h.organizer, opId: "op-z1", kind: .createZone(zoneId: "z1", title: "Z1", boardPosition: zoneFrame(0, 0)), nowMs: 2_000)
+            _ = try h.applyCmd(actor: h.organizer, opId: "op-put", kind: .putItemInZone(itemId: "card-1", baseItemRevision: 1, targetZoneId: "z1", baseTargetZoneRevision: 1, targetWorldOrigin: nil), nowMs: 2_010)
+            let before = try h.doc()
+            let cRev = try h.itemRev("card-1")
+
+            let movePosJSON = String(decoding: try JSONEncoder().encode(SharedSpaceMoveItemPayload(parentFolderId: nil, boardPosition: SpaceBoardPosition(x: 99, y: 99, width: 240, height: 160, zIndex: 2))), as: UTF8.self)
+            let orgMove = try h.signRaw(actor: h.organizer, opId: "op-old-mv", action: .moveItem, targetItemId: "card-1", baseItemRevision: cRev, payloadJson: movePosJSON, nowMs: 2_020)
+            var oldMoveRejected = false
+            do {
+                _ = try h.sync.applySignedOperation(spaceId: h.spaceId, operation: orgMove, nowMs: 2_020)
+            } catch SharedSpaceSyncError.invalidOperationPayload {
+                oldMoveRejected = true
+            }
+            let guestMove = try h.signRaw(actor: h.memberA, opId: "op-g-zoned", action: .moveItem, targetItemId: "card-1", baseItemRevision: cRev, payloadJson: movePosJSON, nowMs: 2_025)
+            let guestZoneOp = try SharedSpaceSyncEngine.signZoneCommand(
+                identity: h.memberA,
+                command: SpaceZoneCommand(opId: "op-g-zone", spaceId: h.spaceId, accessGeneration: try h.accessGen(), createdAtMs: 2_030, kind: .moveZone(zoneId: "z1", baseZoneRevision: 2, worldOrigin: SpaceCanvasPoint(x: 10, y: 10)))
+            )
+            let r1 = try h.access.applyGuestMove(spaceId: h.spaceId, deviceId: h.memberA.deviceId, operation: guestMove, nowMs: 2_025)
+            let r2 = try h.access.applyGuestMove(spaceId: h.spaceId, deviceId: h.memberA.deviceId, operation: guestZoneOp, nowMs: 2_030)
+            let docMatches = (try h.doc()) == before
+            check(oldMoveRejected && r1 == "denied" && r2 == "denied" && docMatches,
+                  "old move_item and guest SPACE_MOVE reject zoned cards and zone actions")
+
+            let folderOnlyJSON = String(decoding: try JSONEncoder().encode(SharedSpaceMoveItemPayload(parentFolderId: "folder-moved", boardPosition: nil)), as: UTF8.self)
+            let folderMove = try h.signRaw(actor: h.organizer, opId: "op-folder-only", action: .moveItem, targetItemId: "card-1", baseItemRevision: cRev, payloadJson: folderOnlyJSON, nowMs: 2_040)
+            let folderOutcome = try h.sync.applySignedOperation(spaceId: h.spaceId, operation: folderMove, nowMs: 2_040)
+            let updated = try h.doc()
+            check(
+                isApplied(folderOutcome)
+                    && updated.items[0].parentFolderId == "folder-moved"
+                    && updated.items[0].zoneId == "z1"
+                    && updated.items[0].boardPosition == before.items[0].boardPosition,
+                "folder-only move_item succeeds on zoned card without touching zone or position"
+            )
+        }
+
+        // 6. Conflicts in both orders, transfer dual-bump, dissolve invalidation, and dedup
+        do {
+            // Order A: MoveZone first, stale MoveCanvasItem conflicts
+            let hA = try SyncHarness()
+            defer { hA.cleanup() }
+            try hA.addNote(itemId: "card-1", authorId: hA.organizer.deviceId, x: 50, y: 60, z: 2)
+            _ = try hA.applyCmd(actor: hA.organizer, opId: "op-z1", kind: .createZone(zoneId: "z1", title: "Z1", boardPosition: zoneFrame(0, 0)), nowMs: 2_000)
+            _ = try hA.applyCmd(actor: hA.organizer, opId: "op-put", kind: .putItemInZone(itemId: "card-1", baseItemRevision: 1, targetZoneId: "z1", baseTargetZoneRevision: 1, targetWorldOrigin: nil), nowMs: 2_010)
+            let zA = try hA.zoneRev("z1"), cA = try hA.itemRev("card-1")
+            _ = try hA.applyCmd(actor: hA.memberA, opId: "op-mv-z", kind: .moveZone(zoneId: "z1", baseZoneRevision: zA, worldOrigin: SpaceCanvasPoint(x: 100, y: 50)), nowMs: 2_020)
+            let afterZA = try hA.doc()
+            let conflictA = try hA.applyCmd(actor: hA.memberB, opId: "op-mv-c-stale", kind: .moveCanvasItem(itemId: "card-1", baseItemRevision: cA, expectedZoneId: "z1", baseZoneRevision: zA, targetWorldOrigin: SpaceCanvasPoint(x: 75, y: 80)), nowMs: 2_030)
+            let hADocAfter = try hA.doc()
+            check(
+                conflictA == .zoneConflict(zoneId: "z1", serverZoneRevision: zA + 1, itemId: "card-1", serverItemRevision: cA, serverItemZoneId: "z1")
+                    && hADocAfter == afterZA,
+                "conflict order A: move_zone wins, stale move_canvas_item returns .zoneConflict"
+            )
+
+            // Order B: MoveCanvasItem first, stale MoveZone conflicts
+            let hB = try SyncHarness()
+            defer { hB.cleanup() }
+            try hB.addNote(itemId: "card-1", authorId: hB.organizer.deviceId, x: 50, y: 60, z: 2)
+            _ = try hB.applyCmd(actor: hB.organizer, opId: "op-z1", kind: .createZone(zoneId: "z1", title: "Z1", boardPosition: zoneFrame(0, 0)), nowMs: 2_000)
+            _ = try hB.applyCmd(actor: hB.organizer, opId: "op-put", kind: .putItemInZone(itemId: "card-1", baseItemRevision: 1, targetZoneId: "z1", baseTargetZoneRevision: 1, targetWorldOrigin: nil), nowMs: 2_010)
+            let zB = try hB.zoneRev("z1"), cB = try hB.itemRev("card-1")
+            _ = try hB.applyCmd(actor: hB.memberB, opId: "op-mv-c", kind: .moveCanvasItem(itemId: "card-1", baseItemRevision: cB, expectedZoneId: "z1", baseZoneRevision: zB, targetWorldOrigin: SpaceCanvasPoint(x: 75, y: 80)), nowMs: 2_020)
+            let afterCB = try hB.doc()
+            let conflictB = try hB.applyCmd(actor: hB.memberA, opId: "op-mv-z-stale", kind: .moveZone(zoneId: "z1", baseZoneRevision: zB, worldOrigin: SpaceCanvasPoint(x: 100, y: 50)), nowMs: 2_030)
+            let hBDocAfter = try hB.doc()
+            check(
+                conflictB == .zoneConflict(zoneId: "z1", serverZoneRevision: zB + 1, itemId: nil, serverItemRevision: nil, serverItemZoneId: nil)
+                    && hBDocAfter == afterCB,
+                "conflict order B: move_canvas_item wins, stale move_zone returns .zoneConflict"
+            )
+
+            // Transfer bumps both zones and item; dedup + op_id collision
+            _ = try hB.applyCmd(actor: hB.organizer, opId: "op-z2", kind: .createZone(zoneId: "z2", title: "Z2", boardPosition: zoneFrame(500, 0)), nowMs: 2_040)
+            let preZ1 = try hB.zoneRev("z1"), preZ2 = try hB.zoneRev("z2"), preC = try hB.itemRev("card-1")
+            let transferKind = SpaceZoneCommandKind.transferItemZone(itemId: "card-1", baseItemRevision: preC, sourceZoneId: "z1", baseSourceZoneRevision: preZ1, targetZoneId: "z2", baseTargetZoneRevision: preZ2, targetWorldOrigin: nil)
+            _ = try hB.applyCmd(actor: hB.memberA, opId: "op-xfer", kind: transferKind, nowMs: 2_050)
+            let afterXfer = try hB.doc()
+            let staleZ1 = try hB.applyCmd(actor: hB.organizer, opId: "op-stale-z1", kind: .renameZone(zoneId: "z1", baseZoneRevision: preZ1, title: "S1"), nowMs: 2_060)
+            let staleZ2 = try hB.applyCmd(actor: hB.organizer, opId: "op-stale-z2", kind: .moveZone(zoneId: "z2", baseZoneRevision: preZ2, worldOrigin: SpaceCanvasPoint(x: 600, y: 10)), nowMs: 2_070)
+            let dup = try hB.applyCmd(actor: hB.memberA, opId: "op-xfer", kind: transferKind, nowMs: 2_050)
+            var idCollision = false
+            do {
+                _ = try hB.applyCmd(actor: hB.memberA, opId: "op-xfer", kind: .renameZone(zoneId: "z1", baseZoneRevision: preZ1 + 1, title: "Collision"), nowMs: 2_050)
+            } catch SharedSpaceSyncError.invalidOperationPayload {
+                idCollision = true
+            }
+            let z1Now = try hB.zoneRev("z1")
+            let z2Now = try hB.zoneRev("z2")
+            let cNow = try hB.itemRev("card-1")
+            let hBXferAfter = try hB.doc()
+            check(
+                z1Now == preZ1 + 1
+                    && z2Now == preZ2 + 1
+                    && cNow == preC + 1
+                    && staleZ1 == .zoneConflict(zoneId: "z1", serverZoneRevision: preZ1 + 1, itemId: nil, serverItemRevision: nil, serverItemZoneId: nil)
+                    && staleZ2 == .zoneConflict(zoneId: "z2", serverZoneRevision: preZ2 + 1, itemId: nil, serverItemRevision: nil, serverItemZoneId: nil)
+                    && { if case .duplicate = dup { return true }; return false }()
+                    && idCollision
+                    && hBXferAfter == afterXfer,
+                "transfer invalidates both zones, retries dedup cleanly, and op_id reuse fails"
+            )
+
+            // Dissolve invalidates concurrent move and preserves deleted item revision/timestamp
+            var delDoc = try hB.doc()
+            delDoc.items.append(
+                SpaceItem(
+                    itemId: "del-in-z2", spaceId: hB.spaceId, kind: .note, authorDeviceId: hB.organizer.deviceId,
+                    parentFolderId: nil, title: "Gone", noteText: "Gone", linkURL: nil, file: nil,
+                    boardPosition: SpaceBoardPosition(x: 10, y: 10, width: 100, height: 80, zIndex: 9),
+                    zoneId: "z2", revision: 7, createdAtMs: 1_000, updatedAtMs: 1_234, deleted: true
+                )
+            )
+            try hB.store.saveSpaceDocument(delDoc)
+            let z2Rev = try hB.zoneRev("z2"), cRev = try hB.itemRev("card-1")
+            _ = try hB.applyCmd(actor: hB.organizer, opId: "op-dissolve", kind: .dissolveZone(zoneId: "z2", baseZoneRevision: z2Rev), nowMs: 2_080)
+            let afterDissolve = try hB.doc()
+            let delAfter = afterDissolve.items.first { $0.itemId == "del-in-z2" }!
+            let postDissolveConflict = try hB.applyCmd(actor: hB.memberA, opId: "op-post-diss", kind: .moveCanvasItem(itemId: "card-1", baseItemRevision: cRev, expectedZoneId: "z2", baseZoneRevision: z2Rev, targetWorldOrigin: SpaceCanvasPoint(x: 1, y: 2)), nowMs: 2_090)
+            let postDissDoc = try hB.doc()
+            check(
+                delAfter.deleted && delAfter.zoneId == nil && delAfter.revision == 7 && delAfter.updatedAtMs == 1_234
+                    && postDissolveConflict == .zoneConflict(zoneId: "z2", serverZoneRevision: nil, itemId: "card-1", serverItemRevision: cRev + 1, serverItemZoneId: nil)
+                    && postDissDoc == afterDissolve,
+                "dissolve preserves deleted tombstone rev/timestamp and invalidates concurrent move"
+            )
+        }
+
+        // 7. Moving a zone with 100 cards = 1 op, 1 catalog rev, untouched card local pos/rev/updatedAtMs
+        do {
+            let h = try SyncHarness()
+            defer { h.cleanup() }
+            var d = try (try h.doc()).migratedToCanvas()
+            try d.createZone(zoneId: "z-bulk", title: "Bulk 100", authorDeviceId: h.organizer.deviceId, boardPosition: zoneFrame(-50, 25))
+            for i in 0..<100 {
+                d.items.append(
+                    SpaceItem(
+                        itemId: String(format: "bulk-%03d", i),
+                        spaceId: h.spaceId,
+                        kind: .note,
+                        authorDeviceId: i % 2 == 0 ? h.organizer.deviceId : h.memberB.deviceId,
+                        parentFolderId: "folder-bulk",
+                        title: String(format: "Card %03d", i),
+                        noteText: "Body \(i)",
+                        linkURL: nil,
+                        file: nil,
+                        boardPosition: SpaceBoardPosition(x: Double(i) * 1.5 - 20, y: Double(i) * 0.75 + 10, width: 240, height: 160, zIndex: i + 1),
+                        zoneId: "z-bulk",
+                        revision: 3,
+                        createdAtMs: 1_500 + Int64(i),
+                        updatedAtMs: 1_500 + Int64(i),
+                        deleted: false
+                    )
+                )
+            }
+            try h.store.saveSpaceDocument(d)
+            let revBefore = d.space.catalogRevision
+            let logBefore = d.opLog.count
+            let beforeTuples = d.items.map { ($0.itemId, $0.boardPosition, $0.revision, $0.updatedAtMs) }
+
+            let dx = 175.5, dy = -60.25
+            let outcome = try h.applyCmd(actor: h.memberA, opId: "op-bulk-100", kind: .moveZone(zoneId: "z-bulk", baseZoneRevision: 1, worldOrigin: SpaceCanvasPoint(x: -50 + dx, y: 25 + dy)), nowMs: 3_000)
+            let reopened = try SharedSpaceStore(directoryURL: h.dir)
+            let after = try reopened.loadSpaceDocument(spaceId: h.spaceId)!
+            var allCardsMatch = after.items.count == 100
+            for (idx, item) in after.items.enumerated() {
+                let b = beforeTuples[idx]
+                let world = after.worldPosition(for: item)
+                if item.itemId != b.0 || item.boardPosition != b.1 || item.revision != b.2 || item.updatedAtMs != b.3
+                    || world?.x != -50 + dx + (Double(idx) * 1.5 - 20)
+                    || world?.y != 25 + dy + (Double(idx) * 0.75 + 10) {
+                    allCardsMatch = false
+                    break
+                }
+            }
+            check(
+                outcome == .applied(sequence: 1, catalogRevision: revBefore + 1)
+                    && after.space.catalogRevision == revBefore + 1
+                    && after.opLog.count == logBefore + 1
+                    && after.canvasZone("z-bulk")?.revision == 2
+                    && allCardsMatch,
+                "move_zone with 100 cards commits 1 op & 1 rev while keeping local positions, revisions, and timestamps unchanged"
+            )
+        }
+
+        // 8. Write failure leaves persisted doc unchanged and leaves zero .tmp files
+        do {
+            let h = try SyncHarness()
+            defer { h.cleanup() }
+            _ = try h.applyCmd(actor: h.organizer, opId: "op-z-wf", kind: .createZone(zoneId: "z1", title: "Original", boardPosition: zoneFrame(0, 0)), nowMs: 2_000)
+            let before = try h.doc()
+            let spacesDir = h.dir.appendingPathComponent("spaces", isDirectory: true)
+            let docURL = spacesDir.appendingPathComponent("\(h.spaceId).json", isDirectory: false)
+            // Use UF_IMMUTABLE on the destination file so writeJSONAtomic reaches temp-file creation
+            // and Darwin.rename failure (SecureFiles.ensurePrivateDirectory resets 0o500 -> 0o700).
+            check(Darwin.chflags(docURL.path, UInt32(UF_IMMUTABLE)) == 0, "set UF_IMMUTABLE on space document for write-failure test")
+            defer { _ = Darwin.chflags(docURL.path, 0) }
+
+            var writeFailed = false
+            do {
+                _ = try h.applyCmd(actor: h.organizer, opId: "op-wf-fail", kind: .renameZone(zoneId: "z1", baseZoneRevision: 1, title: "Should Fail"), nowMs: 2_010)
+            } catch SharedSpaceStoreError.ioFailed {
+                writeFailed = true
+            }
+            let cleared = Darwin.chflags(docURL.path, 0) == 0
+            let reopened = try SharedSpaceStore(directoryURL: h.dir)
+            let reloadedAfterFail = try reopened.loadSpaceDocument(spaceId: h.spaceId)
+            let entries = try FileManager.default.contentsOfDirectory(atPath: spacesDir.path)
+            check(
+                cleared
+                    && writeFailed
+                    && reloadedAfterFail == before
+                    && entries.allSatisfy { !$0.contains(".tmp") },
+                "write failure leaves persisted document intact with zero .tmp files"
+            )
+        }
+
+        // 9. Client replica does not claim synchronized on unsupported/zone delta ops
+        do {
+            let h = try SyncHarness()
+            defer { h.cleanup() }
+            let pages = try h.sync.buildAllSnapshotPages(spaceId: h.spaceId, requesterDeviceId: h.memberA.deviceId, nowMs: 2_000)
+            let replica = SharedSpaceClientReplica()
+            replica.replaceWithSnapshotPages(pages, atSequence: 5)
+            check(replica.isSynchronized && !replica.requiresSnapshot && replica.lastSequence == 5,
+                  "replica is synchronized after snapshot")
+
+            var zoneOp = try SharedSpaceSyncEngine.signZoneCommand(
+                identity: h.organizer,
+                command: SpaceZoneCommand(opId: "op-rep-zone", spaceId: h.spaceId, accessGeneration: try h.accessGen(), createdAtMs: 2_010, kind: .createZone(zoneId: "zr", title: "ZR", boardPosition: zoneFrame(0, 0)))
+            )
+            zoneOp.sequence = 6
+            replica.applyDeltaOperation(zoneOp)
+            var followUp = try h.signRaw(actor: h.organizer, opId: "op-rep-after", action: .updateNote, targetItemId: "none", baseItemRevision: 1, payloadJson: #"{"note_text":"x"}"#, nowMs: 2_020)
+            followUp.sequence = 7
+            replica.applyDeltaOperation(followUp)
+            check(
+                !replica.isSynchronized && replica.requiresSnapshot && replica.lastSequence == 5 && !replica.appliedOpIds.contains("op-rep-zone"),
+                "replica marks requiresSnapshot and stops advancing sequence on zone op"
+            )
+            replica.replaceWithSnapshotPages(pages, atSequence: 7)
+            check(replica.isSynchronized && !replica.requiresSnapshot && replica.lastSequence == 7,
+                  "replica recovers synchronized state after snapshot replacement")
+        }
+    }
+
     private static func verifyCatalogReader(check: (Bool, String) -> Void) throws {
         typealias Reader = SharedSpaceGuestSession.CatalogReader
         func page(_ ids: [String], offset: Int = 0, next: Int? = nil,
@@ -943,6 +1702,7 @@ struct VerifyStage7Spaces {
 
         try verifyCatalogReader(check: check)
         try verifyCanvasZonesGeometry(check: check)
+        try verifyCanvasZonesSync(check: check)
 
         let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("fixtures/stage7/space-fixtures.json")
