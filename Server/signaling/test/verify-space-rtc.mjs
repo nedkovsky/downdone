@@ -14,18 +14,22 @@ try {
   host.stdin.write('seed\n');
   const { value } = await lines.next();
   assert.ok(value);
-  guest = spawn(process.argv[3], ['--webrtc'], { stdio: ['pipe', 'pipe', 'inherit'] });
-  const done = once(guest, 'exit');
-  let edited = false;
-  createInterface({ input: guest.stdout }).on('line', line => {
-    if (line === 'READY') {
-      edited = true;
-      host.stdin.write('edit\n');
-    } else console.log(line);
-  });
-  guest.stdin.end(value + '\n');
-  assert.equal((await done)[0], 0);
-  assert.ok(edited);
+  for (const first of [true, false]) {
+    guest = spawn(process.argv[3], first ? ['--webrtc', '--first-visit'] : ['--webrtc'],
+      { stdio: ['pipe', 'pipe', 'inherit'] });
+    const done = once(guest, 'exit');
+    const commands = [];
+    createInterface({ input: guest.stdout }).on('line', line => {
+      const command = new Map([['MOVE-ZONE', 'move-zone'], ['DISSOLVE', 'dissolve'], ['READY', 'edit']]).get(line);
+      if (command) {
+        commands.push(command);
+        host.stdin.write(command + '\n');
+      } else console.log(line);
+    });
+    guest.stdin.end(value + '\n');
+    assert.equal((await done)[0], 0);
+    assert.deepEqual(commands, first ? ['move-zone'] : ['dissolve', 'edit']);
+  }
 } finally {
   if (host.exitCode === null && !host.signalCode) {
     const stopped = once(host, 'exit');

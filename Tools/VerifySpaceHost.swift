@@ -16,6 +16,18 @@ struct VerifySpaceHost {
         let id = manager.selectedSpaceId!
         let initial = manager.spaces.first!.space
         precondition(initial.expiresAtMs == initial.createdAtMs + 86_400_000)
+        let store = try SharedSpaceStore(directoryURL: root)
+        let sync = SharedSpaceSyncEngine(store: store, access: SharedSpaceAccessController(store: store))
+        let identity = try SharedSpaceDeviceIdentity.loadOrCreate(using: keys)
+        func apply(_ kind: SpaceZoneCommandKind) throws {
+            let doc = try store.loadSpaceDocument(spaceId: id)!
+            let command = SpaceZoneCommand(opId: "op-" + UUID().uuidString.lowercased(), spaceId: id,
+                accessGeneration: doc.space.accessGeneration, createdAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                kind: kind)
+            guard case .applied = try sync.applyZoneCommand(spaceId: id, actor: identity, command: command)
+            else { preconditionFailure("Zone command failed") }
+            manager.reloadFromStore()
+        }
         for try await command in FileHandle.standardInput.bytes.lines {
             switch command {
             case "stop":
@@ -31,6 +43,16 @@ struct VerifySpaceHost {
                                                boardPosition: SpaceBoardPosition(x: Double(index * 300), y: -42,
                                                                                 width: 250, height: 130, zIndex: index))
                 }
+                let note = manager.spaces.first!.items[1]
+                try apply(.createZone(zoneId: "group", title: "Монтаж", boardPosition:
+                    SpaceBoardPosition(x: 280, y: -62, width: 320, height: 190, zIndex: 3)))
+                try apply(.putItemInZone(itemId: note.itemId, baseItemRevision: note.revision,
+                    targetZoneId: "group", baseTargetZoneRevision: 1, targetWorldOrigin: nil))
+            case "move-zone":
+                try apply(.moveZone(zoneId: "group", baseZoneRevision: 2,
+                                    worldOrigin: SpaceCanvasPoint(x: -80.25, y: 55.5)))
+            case "dissolve":
+                try apply(.dissolveZone(zoneId: "group", baseZoneRevision: 3))
             case "rotate": try await manager.rotateHostedInvite(spaceId: id)
             case "manual", "auto":
                 try await manager.setHostedManualApproval(command == "manual", spaceId: id)

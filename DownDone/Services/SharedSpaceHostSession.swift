@@ -357,6 +357,10 @@ actor SharedSpaceHostSession {
         let transport: any P2PDataChannelTransport
         var candidates: [(String, String?)] = []
         var verified = false
+        var verifiedKey: String?
+        var catalogVersion: Int?
+        var nextOffset: Int?
+        var sentGeneration: UInt64?
         var sentRevision: UInt64?
         var sentSequence: UInt64?
     }
@@ -398,6 +402,7 @@ actor SharedSpaceHostSession {
             guard publicKey.isValidSignature(signature, for: Data(message.utf8)) else { throw Failure.invalidMessage }
             try channel.transport.setRemoteDescription(sdp: sdp, type: "answer")
             channels[id]?.verified = true
+            channels[id]?.verifiedKey = key
             for (candidate, mid) in channel.candidates {
                 try channel.transport.addRemoteCandidate(candidate: candidate, sdpMid: mid)
             }
@@ -442,9 +447,28 @@ actor SharedSpaceHostSession {
                 guard type == "SPACE_SYNC_REQUEST" else { throw Failure.invalidMessage }
                 let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
                                                          nowMs: Int64(Date().timeIntervalSince1970 * 1000))
-                let revision = String(doc.space.catalogRevision)
-                let offset = request["revision"] as? String == revision ? request["offset"] as? Int ?? 0 : 0
-                try sendSnapshot(doc, offset: offset, via: channel.transport)
+                guard doc.members.contains(where: { $0.deviceId == id && $0.publicKeyB64 == channel.verifiedKey }) else {
+                    throw Failure.invalidMessage
+                }
+                let sync = try JSONDecoder().decode(CatalogRequest.self, from: data)
+                let version = sync.catalog_version ?? 1
+                guard (version == 1 || version == 2),
+                      channel.catalogVersion == nil || channel.catalogVersion == version else { throw Failure.invalidMessage }
+                var offset = 0
+                if let cursor = sync.offset {
+                    guard cursor == channel.nextOffset, sync.revision == channel.sentRevision.map(String.init),
+                          version == 1 || sync.access_generation == channel.sentGeneration.map(String.init) else {
+                        throw Failure.invalidMessage
+                    }
+                    if channel.sentRevision == doc.space.catalogRevision,
+                       channel.sentGeneration == doc.space.accessGeneration { offset = cursor }
+                }
+                let page = try Self.catalogPage(doc, offset: offset, includeZones: version == 2,
+                                                maxBytes: channel.transport.negotiatedMaxMessageSize)
+                try channel.transport.send(page.data)
+                channels[id]?.catalogVersion = version
+                channels[id]?.nextOffset = page.next
+                channels[id]?.sentGeneration = doc.space.accessGeneration
                 channels[id]?.sentRevision = doc.space.catalogRevision
                 channels[id]?.sentSequence = doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0
             case .dataChannelClosed, .error: throw Failure.invalidMessage
@@ -464,14 +488,18 @@ actor SharedSpaceHostSession {
             do {
                 let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
                                                          nowMs: Int64(Date().timeIntervalSince1970 * 1000))
-                if doc.space.catalogRevision == sent + 1,
+                guard doc.members.contains(where: { $0.deviceId == id && $0.publicKeyB64 == channel.verifiedKey }) else {
+                    throw Failure.invalidMessage
+                }
+                if channel.nextOffset == nil, channel.sentGeneration == doc.space.accessGeneration,
+                   doc.space.catalogRevision == sent + 1,
                    let op = doc.opLog.last, let sequence = op.sequence, sequence > 0,
                    channel.sentSequence == sequence - 1,
                    op.action == .updateNote || op.action == .moveItem,
-                   let item = doc.items.first(where: { $0.itemId == op.targetItemId && !$0.deleted }) {
+                   let item = doc.items.first(where: { $0.itemId == op.targetItemId && !$0.deleted && $0.zoneId == nil }) {
                     let owner = doc.members.first { $0.deviceId == item.authorDeviceId }?.displayName
                     let frame: [String: Any] = ["type": "SPACE_CATALOG_CHANGED", "base": String(sent),
-                        "revision": String(doc.space.catalogRevision), "replacement": catalogRow(item, in: doc, owner: owner)]
+                        "revision": String(doc.space.catalogRevision), "replacement": Self.catalogRow(item, in: doc, owner: owner)]
                     let payload = try JSONSerialization.data(withJSONObject: frame)
                     if payload.count <= min(65536, channel.transport.negotiatedMaxMessageSize) {
                         try channel.transport.send(payload)
@@ -486,7 +514,7 @@ actor SharedSpaceHostSession {
         }
     }
 
-    private func catalogRow(_ item: SpaceItem, in doc: SharedSpaceDocument, owner: String?) -> [String: Any] {
+    private static func catalogRow(_ item: SpaceItem, in doc: SharedSpaceDocument, owner: String?) -> [String: Any] {
         var row: [String: Any] = ["item_id": item.itemId, "kind": item.kind.rawValue,
                                   "author_device_id": item.authorDeviceId, "title": item.title]
         row["item_revision"] = String(item.revision)
@@ -508,31 +536,73 @@ actor SharedSpaceHostSession {
         return row
     }
 
-    private func sendSnapshot(_ doc: SharedSpaceDocument, offset: Int, via transport: any P2PDataChannelTransport) throws {
+    private struct CatalogRequest: Decodable {
+        let catalog_version: Int?
+        let offset: Int?
+        let revision: String?
+        let access_generation: String?
+    }
+
+    /// V2 cursors enumerate zones first, then all item slots (including tombstones).
+    /// Only public fields are projected. In particular, positions are already world coordinates.
+    static func catalogPage(_ doc: SharedSpaceDocument, offset: Int, includeZones: Bool,
+                            maxBytes: Int) throws -> (data: Data, next: Int?) {
+        let limits = SharedSpaceLimits.current
+        let zones = includeZones ? doc.canvas?.zones ?? [] : []
+        guard zones.count <= limits.maxItemsPerSpace, doc.items.count <= limits.maxItemsPerSpace else {
+            throw Failure.invalidMessage
+        }
+        let count = zones.count + doc.items.count
+        guard (0...count).contains(offset) else { throw Failure.invalidMessage }
+        let limit = min(65_536, maxBytes, limits.maxMessageBytes)
         let names = Dictionary(doc.members.map { ($0.deviceId, $0.displayName) }, uniquingKeysWith: { first, _ in first })
-        guard (0...doc.items.count).contains(offset) else { throw Failure.invalidMessage }
-        let limit = min(65_536, transport.negotiatedMaxMessageSize)
-        var remaining = limit - 2048
+        let space = ["title": doc.space.title, "preferred_view": doc.space.preferredView.rawValue]
+        var frame: [String: Any] = ["type": "SPACE_CATALOG_SNAPSHOT", "space": space, "items": [],
+                                   "revision": String(doc.space.catalogRevision), "offset": offset]
+        if includeZones {
+            frame["catalog_version"] = 2
+            frame["space_id"] = doc.space.spaceId
+            frame["access_generation"] = String(doc.space.accessGeneration)
+            frame["zones"] = []
+        }
         var cursor = offset
         var items: [[String: Any]] = []
-        while cursor < doc.items.count && items.count < SharedSpaceLimits.current.snapshotPageSize {
-            let item = doc.items[cursor]
-            if item.deleted { cursor += 1; continue }
-            let row = catalogRow(item, in: doc, owner: names[item.authorDeviceId])
-            let size = try JSONSerialization.data(withJSONObject: row).count + 1
-            if size > remaining && !items.isEmpty { break }
-            items.append(row)
+        var zoneRows: [[String: Any]] = []
+        var used = try JSONSerialization.data(withJSONObject: frame).count
+        while cursor < count && items.count + zoneRows.count < limits.snapshotPageSize {
+            let row: [String: Any]
+            let isZone = cursor < zones.count
+            if isZone {
+                let zone = zones[cursor]
+                let pos = zone.boardPosition
+                row = ["zone_id": zone.zoneId, "title": zone.title, "revision": String(zone.revision),
+                       "board_x": pos.x, "board_y": pos.y, "board_width": pos.width,
+                       "board_height": pos.height, "board_z_index": pos.zIndex]
+            } else {
+                let item = doc.items[cursor - zones.count]
+                guard item.spaceId == doc.space.spaceId else { throw Failure.invalidMessage }
+                if item.deleted { cursor += 1; continue }
+                row = catalogRow(item, in: doc, owner: names[item.authorDeviceId])
+            }
+            let comma = (isZone ? zoneRows.isEmpty : items.isEmpty) ? 0 : 1
+            let size = try JSONSerialization.data(withJSONObject: row).count + comma
+            // Reserve the complete cursor field, including its comma, unless this is the final row.
+            let overhead = cursor + 1 == count ? 0 : #","next":"#.utf8.count + String(count).utf8.count
+            if used + size + overhead > limit {
+                guard !items.isEmpty || !zoneRows.isEmpty else { throw Failure.invalidMessage }
+                break
+            }
+            if isZone { zoneRows.append(row) } else { items.append(row) }
+            used += size
             cursor += 1
-            remaining -= size
         }
-        let space = ["title": doc.space.title, "preferred_view": doc.space.preferredView.rawValue]
-        var frame: [String: Any] = ["type": "SPACE_CATALOG_SNAPSHOT", "space": space, "items": items,
-                                    "revision": String(doc.space.catalogRevision), "offset": offset]
-        if cursor < doc.items.count { frame["next"] = cursor }
+        frame["items"] = items
+        if includeZones { frame["zones"] = zoneRows }
+        let next = cursor < count ? cursor : nil
+        frame["next"] = next
         let payload = try JSONSerialization.data(withJSONObject: frame)
-        guard payload.count <= min(SharedSpaceLimits.current.maxMessageBytes, transport.negotiatedMaxMessageSize)
-        else { throw Failure.invalidMessage }
-        try transport.send(payload)
+        guard payload.count <= limit else { throw Failure.invalidMessage }
+        return (payload, next)
     }
 
     func stop() {

@@ -2330,6 +2330,105 @@ struct VerifyStage7Spaces {
             _ = try partial.append(page(["a"], next: 1, revision: String(revision)))
         }
         try rejects(partial, page(["a"], revision: "9"), "unbounded revision restarts")
+
+        // The public v2 fixture is shared with the Windows and browser readers.
+        typealias Object = [String: Any]
+        let fixtureURL = URL(fileURLWithPath: "fixtures/stage7/catalog-zones-v2.json")
+        let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! Object
+        let frames = fixture["pages"] as! [Object]
+        func encode(_ object: Object) throws -> Data { try JSONSerialization.data(withJSONObject: object) }
+        let room = "space-network"
+        var v2 = Reader(expectedSpaceId: room)
+        let first = try encode(frames[0])
+        try rejects(Reader(expectedSpaceId: "other"), first, "page for another space")
+        guard case .request(let nextData) = try v2.append(first),
+              let continuation = try JSONSerialization.jsonObject(with: nextData) as? Object else {
+            check(false, "zones-only page must continue")
+            return
+        }
+        check(continuation["catalog_version"] as? Int == 2 && continuation["access_generation"] as? String == "7"
+              && continuation["offset"] as? Int == 1 && continuation["revision"] as? String == "9007199254740993",
+              "v2 continuation preserves exact revision and generation")
+        try rejects(v2, encode(frames[2]), "lost zone page")
+        var rotated = v2
+        var rotation = frames[0]
+        rotation["access_generation"] = "8"
+        rotation["zones"] = frames[1]["zones"]
+        rotation.removeValue(forKey: "next")
+        guard case .complete(let freshBoard) = try rotated.append(encode(rotation)) else {
+            check(false, "generation restart must complete")
+            return
+        }
+        check(freshBoard.accessGeneration == 8 && freshBoard.zones.map(\.zoneId) == ["zone-empty"],
+              "new generation at same revision discards all old pages")
+        try rejects(v2, page(["a"], offset: 1, revision: "9007199254740993"), "legacy downgrade mid-snapshot")
+        for (key, value) in [("revision", "9007199254740994"), ("access_generation", "8"),
+                             ("revision", "18446744073709551616"), ("space_id", "other")] {
+            var mixed = frames[1]
+            mixed[key] = value
+            try rejects(v2, encode(mixed), "mixed or invalid \(key) in v2")
+        }
+        var duplicate = frames[1]
+        duplicate["zones"] = frames[0]["zones"]
+        try rejects(v2, encode(duplicate), "duplicate zone across pages")
+        var invalid = frames[1]
+        var invalidZones = invalid["zones"] as! [Object]
+        invalidZones[0]["board_width"] = -1
+        invalid["zones"] = invalidZones
+        try rejects(v2, encode(invalid), "negative zone width")
+        _ = try v2.append(encode(frames[1]))
+        var unknown = frames[2]
+        var rows = unknown["items"] as! [Object]
+        rows[0]["zone_id"] = "unknown"
+        unknown["items"] = rows
+        try rejects(v2, encode(unknown), "item in missing zone")
+        guard case .complete(let board) = try v2.append(encode(frames[2])) else {
+            check(false, "incomplete v2 fixture")
+            return
+        }
+        check(board.zones.map(\.zoneId) == ["zone-a", "zone-empty"] && board.pageCount == 3
+              && board.items.first?.boardX == -80.25 && board.items.first?.boardY == 60.5,
+              "v2 guest keeps empty zones and does not double-add zone offset")
+
+        let space = SharedSpace(spaceId: room, title: "Studio", organizerDeviceId: "host-a", mode: .board,
+                                preferredView: .board, state: .active, createdAtMs: 1,
+                                catalogRevision: 9_007_199_254_740_993, accessGeneration: 7)
+        let note = SpaceItem(itemId: "note-a", spaceId: room, kind: .note, authorDeviceId: "host-a",
+                             title: "Take", noteText: "Scene 1",
+                             boardPosition: .init(x: 20, y: 20, width: 220, height: 120, zIndex: 2),
+                             zoneId: "zone-a", revision: 4, createdAtMs: 1, updatedAtMs: 1, deleted: false)
+        let zones = board.zones.map {
+            SpaceCanvasZone(zoneId: $0.zoneId, title: $0.title, authorDeviceId: "private-author", revision: 3,
+                            boardPosition: .init(x: $0.boardX, y: $0.boardY, width: 580, height: 290, zIndex: 1))
+        }
+        var doc = SharedSpaceDocument(space: space, members: [], items: [note], opLog: [], invites: [],
+                                      canvas: .init(schemaVersion: 1, zones: zones))
+        for (i, expected) in frames.enumerated() {
+            let limit = try encode(expected).count
+            let produced = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit)
+            let object = try JSONSerialization.jsonObject(with: produced.data) as! NSDictionary
+            check(object.isEqual(expected) && produced.data.count == limit, "v2 host matches exact public frame \(i)")
+        }
+        let legacy = try SharedSpaceHostSession.catalogPage(doc, offset: 0, includeZones: false, maxBytes: 65536)
+        var legacyReader = Reader(expectedSpaceId: room)
+        guard case .complete(let flat) = try legacyReader.append(legacy.data) else {
+            check(false, "incomplete legacy snapshot")
+            return
+        }
+        check(flat.zones.isEmpty && flat.accessGeneration == nil && flat.items.first?.boardX == -80.25,
+              "legacy guest gets a flat catalog in world coordinates")
+        do {
+            _ = try SharedSpaceHostSession.catalogPage(doc, offset: 0, includeZones: true, maxBytes: first.count - 1)
+            check(false, "oversized zone should fail")
+        } catch SharedSpaceHostSession.Failure.invalidMessage { check(true, "oversized zone fails without stalled cursor") }
+        doc.items = []
+        let zonesOnly = try SharedSpaceHostSession.catalogPage(doc, offset: 0, includeZones: true, maxBytes: 65536)
+        var zoneReader = Reader(expectedSpaceId: room)
+        guard case .complete(let zoneBoard) = try zoneReader.append(zonesOnly.data) else {
+            check(false, "incomplete zones-only board")
+            return
+        }
+        check(zoneBoard.zones.count == 2 && zoneBoard.items.isEmpty, "zones without any items survive")
     }
 
     private static func verifyGuestMoves(directory: URL, initial: SharedSpaceDocument,

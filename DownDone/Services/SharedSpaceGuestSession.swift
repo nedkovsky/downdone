@@ -218,11 +218,13 @@ extension SharedSpaceGuestSession {
         let kind: SpaceItemKind
         let noteText, linkUrl, ownerDisplayName, availability: String?
         let itemRevision, accessGeneration, zoneId: String?
+        let deleted: Bool?
         let fileSizeBytes: Int64?
         let boardX, boardY, boardWidth, boardHeight: Double?
         let boardZIndex: Int?
 
         fileprivate func validate() throws {
+            guard deleted != true else { throw Failure.invalidMessage }
             try SharedSpaceValidator.validateIdentifier(itemId, field: "item_id")
             try SharedSpaceValidator.validateIdentifier(authorDeviceId, field: "author_device_id")
             _ = try SharedSpaceValidator.validateTitle(title)
@@ -236,6 +238,30 @@ extension SharedSpaceGuestSession {
                                          zIndex: boardZIndex).isValidCanvasFrame else { throw Failure.invalidMessage }
             }
         }
+
+        fileprivate func canReplace(_ old: Self, generation: UInt64?) -> Bool {
+            guard zoneId == nil, old.zoneId == nil, authorDeviceId == old.authorDeviceId,
+                  kind == old.kind, (try? validate()) != nil else { return false }
+            guard let generation else { return true }
+            guard accessGeneration == String(generation), let raw = itemRevision,
+                  let value = UInt64(raw), String(value) == raw,
+                  let prior = old.itemRevision.flatMap(UInt64.init) else { return false }
+            return value > prior
+        }
+    }
+
+    struct CatalogZone: Decodable, Sendable {
+        let zoneId, title, revision: String
+        let boardX, boardY, boardWidth, boardHeight: Double
+        let boardZIndex: Int
+
+        fileprivate func validate() throws {
+            try SharedSpaceValidator.validateIdentifier(zoneId, field: "zone_id")
+            _ = try SharedSpaceValidator.validateTitle(title)
+            guard let value = UInt64(revision), value > 0, String(value) == revision,
+                  SpaceBoardPosition(x: boardX, y: boardY, width: boardWidth, height: boardHeight,
+                                     zIndex: boardZIndex).isValidCanvasFrame else { throw Failure.invalidMessage }
+        }
     }
 
     struct Snapshot: Sendable {
@@ -244,6 +270,8 @@ extension SharedSpaceGuestSession {
         let preferredView: SpaceViewMode
         let pageCount: Int
         let items: [CatalogItem]
+        let zones: [CatalogZone]
+        let accessGeneration: UInt64?
     }
 
     enum CatalogEvent: Sendable {
@@ -264,10 +292,16 @@ extension SharedSpaceGuestSession {
         let offset: Int
         let next: Int?
         let items: [CatalogItem]
+        let catalogVersion: Int?
+        let zones: [CatalogZone]?
+        let spaceId, accessGeneration: String?
     }
 
-    /// Offset counts source slots, including tombstones. Never join pages from two revisions.
+    /// A v2 offset counts zone slots before item slots (including tombstones).
     struct CatalogReader {
+        private let expectedSpaceId: String?
+        private var spaceId: String?
+        private var generation: UInt64?
         private var revision: UInt64?
         private var header: CatalogPage.Header?
         private var offset = 0
@@ -275,53 +309,95 @@ extension SharedSpaceGuestSession {
         private var restarts = 0
         private var bytes = 0
         private var ids = Set<String>()
+        private var zoneIds = Set<String>()
         private var items = [CatalogItem]()
+        private var zones = [CatalogZone]()
         private var finished = false
 
+        init(expectedSpaceId: String? = nil) { self.expectedSpaceId = expectedSpaceId }
+        static let firstRequest = Data(#"{"type":"SPACE_SYNC_REQUEST","catalog_version":2}"#.utf8)
         enum Result { case request(Data), complete(Snapshot) }
 
         mutating func append(_ data: Data) throws -> Result {
             let limits = SharedSpaceLimits.current
-            guard !finished, data.count <= limits.maxMessageBytes,
+            guard !finished, data.count <= min(limits.maxMessageBytes, 65_536),
                   data.count <= 16 * 1024 * 1024 - bytes else { throw Failure.invalidMessage }
             bytes += data.count
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             let frame = try decoder.decode(CatalogPage.self, from: data)
+            let incomingZones = frame.zones ?? []
+            let count = incomingZones.count + frame.items.count
             guard frame.type == "SPACE_CATALOG_SNAPSHOT",
                   let rev = UInt64(frame.revision), String(rev) == frame.revision,
-                  frame.items.count <= limits.snapshotPageSize else { throw Failure.invalidMessage }
-            if let previous = revision, previous != rev {
-                guard rev > previous, frame.offset == 0, restarts < 3 else { throw Failure.invalidMessage }
-                restarts += 1
-                ids.removeAll()
-                items.removeAll()
-                header = nil
-                pageCount = 0
-                offset = 0
+                  count <= limits.snapshotPageSize else { throw Failure.invalidMessage }
+            let access = frame.accessGeneration.flatMap(UInt64.init)
+            if let version = frame.catalogVersion {
+                guard version == 2, frame.zones != nil, let id = frame.spaceId,
+                      expectedSpaceId == nil || expectedSpaceId == id,
+                      let access, String(access) == frame.accessGeneration else { throw Failure.invalidMessage }
+                try SharedSpaceValidator.validateIdentifier(id, field: "space_id")
+            } else {
+                guard frame.zones == nil, frame.spaceId == nil, frame.accessGeneration == nil else {
+                    throw Failure.invalidMessage
+                }
             }
-            guard frame.offset == offset, offset <= limits.maxItemsPerSpace - frame.items.count,
-                  header == nil || header == frame.space else { throw Failure.invalidMessage }
+            if let previous = revision {
+                guard frame.spaceId == spaceId else { throw Failure.invalidMessage }
+                if previous != rev || generation != access {
+                    guard rev >= previous, (access ?? 0) >= (generation ?? 0),
+                          frame.offset == 0, restarts < 3 else { throw Failure.invalidMessage }
+                    restarts += 1
+                    ids.removeAll()
+                    zoneIds.removeAll()
+                    items.removeAll()
+                    zones.removeAll()
+                    header = nil
+                    pageCount = 0
+                    offset = 0
+                }
+            }
+            guard frame.offset == offset, header == nil || header == frame.space,
+                  incomingZones.isEmpty || offset == zones.count,
+                  zones.count + incomingZones.count <= limits.maxItemsPerSpace else { throw Failure.invalidMessage }
             _ = try SharedSpaceValidator.validateTitle(frame.space.title)
             header = frame.space
             revision = rev
+            generation = access
+            spaceId = frame.spaceId
             pageCount += 1
+            for zone in incomingZones {
+                try zone.validate()
+                guard zoneIds.insert(zone.zoneId).inserted else { throw Failure.invalidMessage }
+                zones.append(zone)
+            }
+            let cap = zones.count + limits.maxItemsPerSpace
+            guard offset + count <= cap else { throw Failure.invalidMessage }
             for item in frame.items {
                 try item.validate()
+                if access != nil {
+                    guard let raw = item.itemRevision, let value = UInt64(raw), String(value) == raw,
+                          item.accessGeneration == frame.accessGeneration else { throw Failure.invalidMessage }
+                    if let id = item.zoneId {
+                        guard zoneIds.contains(id), item.boardX != nil else { throw Failure.invalidMessage }
+                    }
+                }
                 guard ids.insert(item.itemId).inserted else { throw Failure.invalidMessage }
                 items.append(item)
             }
             if let next = frame.next {
-                guard !frame.items.isEmpty, next >= offset + frame.items.count,
-                      next < limits.maxItemsPerSpace else { throw Failure.invalidMessage }
+                guard count > 0, next >= offset + count, next < cap else { throw Failure.invalidMessage }
                 offset = next
-                return .request(try JSONSerialization.data(withJSONObject: [
-                    "type": "SPACE_SYNC_REQUEST", "offset": next, "revision": frame.revision
-                ]))
+                var request: [String: Any] = [
+                    "type": "SPACE_SYNC_REQUEST", "offset": next, "revision": frame.revision, "catalog_version": 2
+                ]
+                request["access_generation"] = frame.accessGeneration
+                return .request(try JSONSerialization.data(withJSONObject: request))
             }
             finished = true
             return .complete(Snapshot(revision: rev, title: frame.space.title,
-                                      preferredView: frame.space.preferredView, pageCount: pageCount, items: items))
+                                      preferredView: frame.space.preferredView, pageCount: pageCount,
+                                      items: items, zones: zones, accessGeneration: access))
         }
     }
 
@@ -382,13 +458,14 @@ extension SharedSpaceGuestSession {
         var candidates: [(String, String?)] = []
         var offered = false
         var opened = false
-        var reader = CatalogReader()
+        var reader = CatalogReader(expectedSpaceId: spaceId)
         var delivered: UInt64?
         var latest: Snapshot?
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         var refreshing = true
         var wanted: UInt64 = 0
+        var retries = 0
         do {
             for await input in events {
                 try Task.checkCancellation()
@@ -436,7 +513,7 @@ extension SharedSpaceGuestSession {
                     guard let transport, offered, !opened else { throw Failure.invalidMessage }
                     opened = true
                     catalogTransport = transport
-                    try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
+                    try transport.send(CatalogReader.firstRequest)
                 case .channel(.dataChannelMessage(let data)):
                     guard let transport, opened, stopped == nil else { throw Failure.invalidMessage }
                     if data.count <= 512, let response = try? decoder.decode([String: String].self, from: data),
@@ -449,44 +526,55 @@ extension SharedSpaceGuestSession {
                         continue
                     }
                     if data.count <= 65536, let change = try? decoder.decode(Change.self, from: data),
-                       change.type == "SPACE_CATALOG_CHANGED", let revision = UInt64(change.revision) {
+                       change.type == "SPACE_CATALOG_CHANGED", let revision = UInt64(change.revision), String(revision) == change.revision {
                         wanted = max(wanted, revision)
                         if !refreshing, let previous = latest, revision > 0, revision - 1 == previous.revision,
                            change.base == String(previous.revision), let item = change.replacement,
-                           let index = previous.items.firstIndex(where: { $0.itemId == item.itemId }) {
-                            try item.validate()
+                           let index = previous.items.firstIndex(where: { $0.itemId == item.itemId }),
+                           item.canReplace(previous.items[index], generation: previous.accessGeneration) {
                             var items = previous.items
                             items[index] = item
                             let snapshot = Snapshot(revision: revision, title: previous.title,
-                                preferredView: previous.preferredView, pageCount: 0, items: items)
+                                preferredView: previous.preferredView, pageCount: 0, items: items,
+                                zones: previous.zones, accessGeneration: previous.accessGeneration)
                             delivered = revision
                             latest = snapshot
                             await onEvent(.snapshot(snapshot))
                             continue
                         }
                         if !refreshing, let delivered, wanted > delivered {
-                            reader = CatalogReader()
+                            reader = CatalogReader(expectedSpaceId: spaceId)
                             refreshing = true
                             armTimeout(seconds: 30)
-                            try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
+                            try transport.send(CatalogReader.firstRequest)
                         }
                         continue
                     }
                     guard refreshing else { throw Failure.invalidMessage }
-                    switch try reader.append(data) {
-                    case .request(let request): try transport.send(request)
-                    case .complete(let snapshot):
-                        guard snapshot.revision >= (delivered ?? 0) else { throw Failure.invalidMessage }
-                        if snapshot.revision < wanted {
-                            reader = CatalogReader()
-                            try transport.send(Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8))
-                            continue
+                    do {
+                        switch try reader.append(data) {
+                        case .request(let request): try transport.send(request)
+                        case .complete(let snapshot):
+                            guard snapshot.revision >= max(wanted, delivered ?? 0) else { throw Failure.invalidMessage }
+                            if let latest {
+                                guard (latest.accessGeneration == nil) == (snapshot.accessGeneration == nil),
+                                      (snapshot.accessGeneration ?? 0) >= (latest.accessGeneration ?? 0) else {
+                                    throw Failure.invalidMessage
+                                }
+                            }
+                            latest = snapshot
+                            delivered = snapshot.revision
+                            refreshing = false
+                            retries = 0
+                            timeout?.cancel()
+                            await onEvent(.snapshot(snapshot))
                         }
-                        latest = snapshot
-                        delivered = snapshot.revision
-                        refreshing = false
-                        timeout?.cancel()
-                        await onEvent(.snapshot(snapshot))
+                    } catch {
+                        // Keep the previous complete snapshot visible while recovering a malformed page.
+                        guard retries < 3, stopped == nil, transport.isOpen else { throw Failure.invalidMessage }
+                        retries += 1
+                        reader = CatalogReader(expectedSpaceId: spaceId)
+                        try transport.send(CatalogReader.firstRequest)
                     }
                 case .channel(.error), .channel(.dataChannelClosed), .channel(.connectionStateChanged(.failed)):
                     throw Failure.invalidMessage

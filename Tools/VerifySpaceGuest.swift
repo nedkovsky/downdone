@@ -6,6 +6,8 @@ struct VerifySpaceGuest {
     struct Input: Decodable { let url: String; let pin: String }
     private actor Progress {
         var complete = false
+        let firstVisit = CommandLine.arguments.contains("--first-visit")
+        var zoneRevision: UInt64?
         var receivedRevision: UInt64?
         var original: SharedSpaceGuestSession.CatalogItem?
         var moveApplied = false
@@ -25,6 +27,36 @@ struct VerifySpaceGuest {
                 return
             }
             guard case .snapshot(let snapshot) = event else { return }
+            precondition(snapshot.items.count == 12 && snapshot.accessGeneration != nil)
+            let card = snapshot.items[1]
+            if let zone = snapshot.zones.first {
+                precondition(snapshot.zones.count == 1 && zone.zoneId == "group" && zone.title == "Монтаж")
+                precondition(snapshot.pageCount > 1 && card.zoneId == zone.zoneId)
+                precondition(zone.boardWidth == 320 && zone.boardHeight == 190 && zone.boardZIndex == 3)
+                if firstVisit && zoneRevision == nil {
+                    precondition(zone.revision == "2" && zone.boardX == 280 && zone.boardY == -62)
+                    precondition(card.boardX == 300 && card.boardY == -42)
+                    zoneRevision = snapshot.revision
+                    FileHandle.standardOutput.write(Data("MOVE-ZONE\n".utf8))
+                    return
+                }
+                precondition(zone.revision == "3" && zone.boardX == -80.25 && zone.boardY == 55.5)
+                precondition(card.boardX == -60.25 && card.boardY == 75.5)
+                if firstVisit {
+                    precondition(snapshot.revision > zoneRevision!)
+                    print("PASS zone moved live with world coordinates")
+                    complete = true
+                    await guest.stop()
+                } else {
+                    precondition(zoneRevision == nil)
+                    zoneRevision = snapshot.revision
+                    print("PASS fresh guest recovered moved zone")
+                    FileHandle.standardOutput.write(Data("DISSOLVE\n".utf8))
+                }
+                return
+            }
+            precondition(!firstVisit && snapshot.revision > zoneRevision!)
+            precondition(card.zoneId == nil && card.boardX == -60.25 && card.boardY == 75.5)
             if let original {
                 let moved = snapshot.items[0]
                 precondition(moveApplied && moved.authorDeviceId == original.authorDeviceId)
@@ -39,9 +71,10 @@ struct VerifySpaceGuest {
                 precondition(item.title == "Note \(index)" && item.kind == .note)
                 let edited = receivedRevision != nil && index == 0
                 precondition(item.noteText == (edited ? "Updated while connected" : String(repeating: "Ж", count: 12500)))
-                precondition(item.boardX == Double(index * 300) && item.boardY == -42)
+                if index != 1 { precondition(item.boardX == Double(index * 300) && item.boardY == -42) }
             }
             guard let previous = receivedRevision else {
+                print("PASS zone dissolved without losing or shifting card")
                 receivedRevision = snapshot.revision
                 FileHandle.standardOutput.write(Data("READY\n".utf8))
                 return
