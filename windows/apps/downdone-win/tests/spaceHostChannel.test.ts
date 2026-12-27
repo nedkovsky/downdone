@@ -299,3 +299,134 @@ test('onCatalogChanged fires only on confirmed applied moves with valid revision
   assert.deepEqual(hostRevisions, [change.revision]);
   assert.deepEqual(peers.get('reader').sent.slice(1), [change]);
 });
+
+test('notifyCatalogChanged fans out revisions only to subscribed readers without firing onCatalogChanged', async t => {
+  const peers = new Map();
+  const pendingFirstPage = Promise.withResolvers();
+  const hostCallbacks = [];
+  let created;
+  const channels = hostCatalogChannels(
+    'space-test',
+    { offer() {}, sendIce() {} },
+    params => params.peerId === 'loading' ? pendingFirstPage.promise : page(),
+    () => ({
+      createDataChannel() {
+        const dc = {
+          readyState: 'open',
+          bufferedAmount: 0,
+          sent: [],
+          send(bytes) { this.sent.push(decode(bytes)); },
+          close() { this.readyState = 'closed'; },
+        };
+        peers.set(created, dc);
+        return dc;
+      },
+      async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+      async setLocalDescription(d) { this.localDescription = d; },
+      async setRemoteDescription() {},
+      close() {},
+    }),
+    async () => JSON.stringify({ ...result, status: 'applied', revision: '9007199254740996' }),
+    rev => hostCallbacks.push(rev),
+  );
+  t.after(channels.close);
+  channels.handle({ type: 'ready', iceServers: [] });
+  for (const peerId of ['reader1', 'reader2', 'loading', 'idle']) {
+    created = peerId;
+    channels.handle({ type: 'admitted', peerId, publicKeyB64: peerId });
+    channels.handle({ type: 'answer', peerId, sdp: 'v=0' });
+  }
+  await tick();
+  for (const peer of peers.values()) peer.onopen();
+
+  await peers.get('reader1').onmessage({ data: encode(request) });
+  await peers.get('reader2').onmessage({ data: encode(request) });
+  const loadingPromise = peers.get('loading').onmessage({ data: encode(request) });
+
+  // Local edit above Number.MAX_SAFE_INTEGER notifies subscribed readers only, never fires onCatalogChanged
+  assert.equal(channels.notifyCatalogChanged('9007199254740994'), true);
+  assert.deepEqual(hostCallbacks, []);
+  assert.deepEqual(peers.get('idle').sent, []);
+  assert.deepEqual(peers.get('reader1').sent.slice(1), [{ type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740994' }]);
+  assert.deepEqual(peers.get('reader2').sent.slice(1), [{ type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740994' }]);
+  assert.deepEqual(peers.get('loading').sent, []);
+
+  // Duplicate, stale, and invalid revisions (including > u64::MAX) are ignored
+  for (const bad of ['9007199254740994', '9007199254740993', '09007199254740995', '-1', '18446744073709551616', '', 9007199254740995, null]) {
+    assert.equal(channels.notifyCatalogChanged(bad), false);
+  }
+  assert.equal(peers.get('reader1').sent.length, 2);
+
+  // Concurrent first-page reader catches up once its initial snapshot is sent
+  pendingFirstPage.resolve(await page());
+  await loadingPromise;
+  assert.deepEqual(peers.get('loading').sent.slice(1), [{ type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740994' }]);
+
+  // Guest move at rev ...996 notifies everyone AND fires onCatalogChanged once; duplicate notify is ignored
+  await peers.get('reader1').onmessage({ data: moveFrame });
+  assert.deepEqual(hostCallbacks, ['9007199254740996']);
+  assert.equal(channels.notifyCatalogChanged('9007199254740996'), false);
+  assert.deepEqual(
+    peers.get('reader2').sent.slice(1),
+    [
+      { type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740994' },
+      { type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740996' },
+    ],
+  );
+
+  // Exact u64::MAX compares accurately with BigInt
+  assert.equal(channels.notifyCatalogChanged('18446744073709551615'), true);
+  assert.deepEqual(
+    peers.get('reader2').sent.at(-1),
+    { type: 'SPACE_CATALOG_CHANGED', revision: '18446744073709551615' },
+  );
+
+  // After close(), notifyCatalogChanged is ignored
+  channels.close();
+  assert.equal(channels.notifyCatalogChanged('18446744073709551615'), false);
+});
+
+test('reader fetching a newer revision ahead of a local event does not suppress notifying older reader', async t => {
+  const peers = new Map();
+  let created;
+  let serveRevision = '5';
+  const channels = hostCatalogChannels(
+    'space-test',
+    { offer() {}, sendIce() {} },
+    async () => JSON.stringify({ type: 'SPACE_CATALOG_SNAPSHOT', revision: serveRevision }),
+    () => ({
+      createDataChannel() {
+        const dc = {
+          readyState: 'open',
+          bufferedAmount: 0,
+          sent: [],
+          send(bytes) { this.sent.push(decode(bytes)); },
+          close() { this.readyState = 'closed'; },
+        };
+        peers.set(created, dc);
+        return dc;
+      },
+      async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+      async setLocalDescription(d) { this.localDescription = d; },
+      async setRemoteDescription() {},
+      close() {},
+    }),
+  );
+  t.after(channels.close);
+  channels.handle({ type: 'ready', iceServers: [] });
+  for (const peerId of ['older', 'newer']) {
+    created = peerId;
+    channels.handle({ type: 'admitted', peerId, publicKeyB64: peerId });
+    channels.handle({ type: 'answer', peerId, sdp: 'v=0' });
+  }
+  await tick();
+  for (const peer of peers.values()) peer.onopen();
+
+  await peers.get('older').onmessage({ data: encode(request) });
+  serveRevision = '6';
+  await peers.get('newer').onmessage({ data: encode(request) });
+
+  assert.equal(channels.notifyCatalogChanged('6'), true);
+  assert.deepEqual(peers.get('older').sent.slice(1), [{ type: 'SPACE_CATALOG_CHANGED', revision: '6' }]);
+  assert.deepEqual(peers.get('newer').sent.slice(1), []);
+});

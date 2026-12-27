@@ -15,7 +15,7 @@ export type PageRequest = {
 
 type MoveRequest = Pick<PageRequest, 'spaceId' | 'peerId' | 'peerKey'> & { operationJson: string };
 
-function isRevision(value: unknown): value is string {
+export function isRevision(value: unknown): value is string {
   return typeof value === 'string' && /^(0|[1-9]\d{0,19})$/.test(value) &&
     BigInt(value) <= 18446744073709551615n;
 }
@@ -40,6 +40,7 @@ export function hostCatalogChannels(
     old.pc.close();
   }
   let latest = -1n;
+  let closed = false;
   // Announce only a revision. Each interested peer must pass native authorization
   // again to fetch the actual content. Never notify a channel before its first page.
   function announce(peerId: string, channel: Channel) {
@@ -50,6 +51,14 @@ export function hostCatalogChannels(
       dc.send(utf8Encode(JSON.stringify({ type: 'SPACE_CATALOG_CHANGED', revision: String(latest) })));
       channel.notified = latest;
     } catch { remove(peerId); }
+  }
+  function notifyCatalogChanged(revision: unknown): boolean {
+    if (closed || !isRevision(revision)) return false;
+    const next = BigInt(revision);
+    if (next <= latest) return false;
+    latest = next;
+    for (const [id, channel] of channels) announce(id, channel);
+    return true;
   }
   function start(peerId: string, peerKey: string) {
     if (!iceServers) return;
@@ -118,9 +127,7 @@ export function hostCatalogChannels(
         }
         // Even if the sender disconnected while the move was being committed,
         // notify remaining readers. Do not acknowledge a replaced connection.
-        if (status === 'applied' && BigInt(result.revision) > latest) {
-          latest = BigInt(result.revision);
-          for (const [id, channel] of channels) announce(id, channel);
+        if (status === 'applied' && notifyCatalogChanged(result.revision)) {
           if (iceServers !== undefined) {
             try { onCatalogChanged?.(result.revision); } catch {}
           }
@@ -163,6 +170,7 @@ export function hostCatalogChannels(
   }
 
   function close() {
+    closed = true;
     iceServers = undefined;
     for (const id of channels.keys()) remove(id);
   }
@@ -177,5 +185,5 @@ export function hostCatalogChannels(
       case 'ended': close(); break;
     }
   }
-  return { handle, close, remove };
+  return { handle, close, remove, notifyCatalogChanged };
 }

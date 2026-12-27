@@ -17,17 +17,66 @@ use downdone_core::spaces::{
     store::SharedSpaceDocument,
     sync::{
         default_board_position, sort_and_filter_items, SharedSpaceCreateItemPayload,
-        SharedSpaceMoveItemPayload, SharedSpaceSortOrder, SharedSpaceSyncEngine,
-        SharedSpaceUpdateNotePayload,
+        SharedSpaceMoveItemPayload, SharedSpaceOpOutcome, SharedSpaceSortOrder,
+        SharedSpaceSyncEngine, SharedSpaceUpdateNotePayload,
     },
+    store::SharedSpaceStore,
+    crypto::SpaceDeviceIdentity,
     thumbnails::generate_stripped_thumbnail_from_path,
     transfer::{SharedSpaceBindingHealth, SharedSpaceRelinkResult, SharedSpaceTransferEngine},
 };
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{Emitter, State};
 use uuid::Uuid;
+
+pub const SPACE_CATALOG_CHANGED_EVENT: &str = "space-catalog-changed";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceCatalogChangedEvent {
+    pub space_id: String,
+    pub revision: String,
+}
+
+impl SpaceCatalogChangedEvent {
+    pub fn new(space_id: impl Into<String>, catalog_revision: u64) -> Self {
+        Self {
+            space_id: space_id.into(),
+            revision: catalog_revision.to_string(),
+        }
+    }
+}
+
+fn notify_catalog_changed_with<E, F>(space_id: &str, catalog_revision: u64, emit: F)
+where
+    E: std::fmt::Display,
+    F: FnOnce(&SpaceCatalogChangedEvent) -> Result<(), E>,
+{
+    let payload = SpaceCatalogChangedEvent::new(space_id, catalog_revision);
+    if let Err(error) = emit(&payload) {
+        tracing::warn!("Failed to emit space catalog update for {space_id}: {error}");
+    }
+}
+
+fn emit_catalog_changed<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    space_id: &str,
+    catalog_revision: u64,
+) {
+    notify_catalog_changed_with(space_id, catalog_revision, |payload| {
+        app.emit_to("main", SPACE_CATALOG_CHANGED_EVENT, payload)
+    });
+}
+
+fn current_catalog_revision(store: &SharedSpaceStore, space_id: &str) -> Option<u64> {
+    store
+        .load_space_document(space_id)
+        .ok()
+        .flatten()
+        .map(|doc| doc.space.catalog_revision)
+}
 
 fn err(code: &str, msg: impl std::fmt::Display) -> CommandError {
     CommandError::new(code, msg.to_string())
@@ -332,34 +381,68 @@ pub fn spaces_get_detail(
     ))
 }
 
+fn publish_paths_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    paths: &[String],
+    parent_folder_id: Option<&str>,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let access = SharedSpaceAccessController::new(store);
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let transfer = SharedSpaceTransferEngine::new(store);
+    let path_refs: Vec<&Path> = paths.iter().map(|s| Path::new(s.as_str())).collect();
+    let (report, ops) = sync
+        .prepare_local_publish(space_id, identity, &path_refs, parent_folder_id, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    let mut last_revision: Option<u64> = None;
+    for op in &ops {
+        match sync.apply_signed_operation(space_id, op, now_ms) {
+            Ok(SharedSpaceOpOutcome::Applied {
+                catalog_revision, ..
+            }) => {
+                last_revision = Some(
+                    last_revision.map_or(catalog_revision, |prev| prev.max(catalog_revision)),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if let Some(rev) = last_revision {
+                    on_changed(space_id, rev);
+                }
+                return Err(err("spaces", e));
+            }
+        }
+    }
+    for b in &report.created_bindings {
+        let _ = transfer.cache_binding_sha256(space_id, &b.item_id);
+    }
+    if let Some(rev) = last_revision {
+        on_changed(space_id, rev);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn spaces_publish_paths(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
     paths: Vec<String>,
     parent_folder_id: Option<String>,
 ) -> Result<SharedSpaceDetailDto, CommandError> {
     let now_ms = Utc::now().timestamp_millis();
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
-    let transfer = SharedSpaceTransferEngine::new(&state.shared_spaces_store);
-    let path_refs: Vec<&Path> = paths.iter().map(|s| Path::new(s.as_str())).collect();
-    let (report, ops) = sync
-        .prepare_local_publish(
-            &space_id,
-            &state.shared_spaces_identity,
-            &path_refs,
-            parent_folder_id.as_deref(),
-            now_ms,
-        )
-        .map_err(|e| err("spaces", e))?;
-    for op in &ops {
-        sync.apply_signed_operation(&space_id, op, now_ms)
-            .map_err(|e| err("spaces", e))?;
-    }
-    for b in &report.created_bindings {
-        let _ = transfer.cache_binding_sha256(&space_id, &b.item_id);
-    }
+    publish_paths_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &paths,
+        parent_folder_id.as_deref(),
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
     spaces_get_detail(state, space_id, parent_folder_id, None, None, None)
 }
 
@@ -400,16 +483,16 @@ pub fn spaces_relink_item(
     })
 }
 
-#[tauri::command]
-pub fn spaces_unpublish_item(
-    state: State<'_, Arc<AppState>>,
-    space_id: String,
-    item_id: String,
-) -> Result<SharedSpaceDetailDto, CommandError> {
-    let now_ms = Utc::now().timestamp_millis();
-    let doc = state
-        .shared_spaces_store
-        .load_space_document(&space_id)
+fn unpublish_item_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    item_id: &str,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let doc = store
+        .load_space_document(space_id)
         .map_err(|e| err("spaces", e))?
         .ok_or_else(|| err("spaces", "Space not found"))?;
     let item = doc
@@ -417,26 +500,51 @@ pub fn spaces_unpublish_item(
         .iter()
         .find(|i| i.item_id == item_id)
         .ok_or_else(|| err("spaces", "Item not found"))?;
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
-    let op = state
-        .shared_spaces_identity
+    let access = SharedSpaceAccessController::new(store);
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let op = identity
         .sign_operation(SpaceOperation {
             op_id: format!("op-{}", Uuid::new_v4()),
-            space_id: space_id.clone(),
+            space_id: space_id.to_string(),
             sequence: None,
-            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            author_device_id: identity.device_id.clone(),
             base_item_revision: item.revision,
             action: SpaceOperationAction::UnpublishItem,
-            target_item_id: Some(item_id),
+            target_item_id: Some(item_id.to_string()),
             access_generation: doc.space.access_generation,
             created_at_ms: now_ms,
             payload_json: "{}".into(),
             signature_b64: String::new(),
         })
         .map_err(|e| err("spaces", e))?;
-    sync.apply_signed_operation(&space_id, &op, now_ms)
+    let outcome = sync
+        .apply_signed_operation(space_id, &op, now_ms)
         .map_err(|e| err("spaces", e))?;
+    if let SharedSpaceOpOutcome::Applied {
+        catalog_revision, ..
+    } = outcome
+    {
+        on_changed(space_id, catalog_revision);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn spaces_unpublish_item(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    item_id: String,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    unpublish_item_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &item_id,
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
     spaces_get_detail(state, space_id, None, None, None, None)
 }
 
@@ -494,22 +602,22 @@ pub fn spaces_parse_invite_link(raw_url: String) -> Result<SharedSpaceInvitePars
     })
 }
 
-#[tauri::command]
-pub fn spaces_create_note(
-    state: State<'_, Arc<AppState>>,
-    space_id: String,
-    title: String,
-    note_text: String,
-    parent_folder_id: Option<String>,
+fn create_note_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    title: &str,
+    note_text: &str,
+    parent_folder_id: Option<&str>,
     board_x: Option<f64>,
     board_y: Option<f64>,
-) -> Result<SharedSpaceDetailDto, CommandError> {
-    let now_ms = Utc::now().timestamp_millis();
-    let clean_title = validate_title(&title, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
-    validate_note_text(&note_text, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
-    let doc = state
-        .shared_spaces_store
-        .load_space_document(&space_id)
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let clean_title = validate_title(title, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    validate_note_text(note_text, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    let doc = store
+        .load_space_document(space_id)
         .map_err(|e| err("spaces", e))?
         .ok_or_else(|| err("spaces", "Space not found"))?;
     let mut pos = default_board_position(doc.items.iter().filter(|i| !i.deleted).count());
@@ -520,12 +628,12 @@ pub fn spaces_create_note(
     let item = SpaceItem {
         zone_id: None,
         item_id: format!("itm-{}", Uuid::new_v4()),
-        space_id: space_id.clone(),
+        space_id: space_id.to_string(),
         kind: SpaceItemKind::Note,
-        author_device_id: state.shared_spaces_identity.device_id.clone(),
-        parent_folder_id: parent_folder_id.clone(),
+        author_device_id: identity.device_id.clone(),
+        parent_folder_id: parent_folder_id.map(|s| s.to_string()),
         title: clean_title,
-        note_text: Some(note_text),
+        note_text: Some(note_text.to_string()),
         link_url: None,
         file: None,
         board_position: Some(pos),
@@ -536,15 +644,14 @@ pub fn spaces_create_note(
     };
     let payload_json = serde_json::to_string(&SharedSpaceCreateItemPayload { item: item.clone() })
         .map_err(|e| err("spaces", e))?;
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
-    let op = state
-        .shared_spaces_identity
+    let access = SharedSpaceAccessController::new(store);
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let op = identity
         .sign_operation(SpaceOperation {
             op_id: format!("op-{}", Uuid::new_v4()),
-            space_id: space_id.clone(),
+            space_id: space_id.to_string(),
             sequence: None,
-            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            author_device_id: identity.device_id.clone(),
             base_item_revision: 0,
             action: SpaceOperationAction::CreateItem,
             target_item_id: Some(item.item_id),
@@ -554,23 +661,57 @@ pub fn spaces_create_note(
             signature_b64: String::new(),
         })
         .map_err(|e| err("spaces", e))?;
-    sync.apply_signed_operation(&space_id, &op, now_ms)
+    let outcome = sync
+        .apply_signed_operation(space_id, &op, now_ms)
         .map_err(|e| err("spaces", e))?;
-    spaces_get_detail(state, space_id, parent_folder_id, None, None, None)
+    if let SharedSpaceOpOutcome::Applied {
+        catalog_revision, ..
+    } = outcome
+    {
+        on_changed(space_id, catalog_revision);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn spaces_update_note(
+pub fn spaces_create_note(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
-    item_id: String,
+    title: String,
     note_text: String,
+    parent_folder_id: Option<String>,
+    board_x: Option<f64>,
+    board_y: Option<f64>,
 ) -> Result<SharedSpaceDetailDto, CommandError> {
     let now_ms = Utc::now().timestamp_millis();
-    validate_note_text(&note_text, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
-    let doc = state
-        .shared_spaces_store
-        .load_space_document(&space_id)
+    create_note_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &title,
+        &note_text,
+        parent_folder_id.as_deref(),
+        board_x,
+        board_y,
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
+    spaces_get_detail(state, space_id, parent_folder_id, None, None, None)
+}
+
+fn update_note_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    item_id: &str,
+    note_text: &str,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    validate_note_text(note_text, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    let doc = store
+        .load_space_document(space_id)
         .map_err(|e| err("spaces", e))?
         .ok_or_else(|| err("spaces", "Space not found"))?;
     let item = doc
@@ -578,52 +719,81 @@ pub fn spaces_update_note(
         .iter()
         .find(|i| i.item_id == item_id && !i.deleted)
         .ok_or_else(|| err("spaces", "Item not found"))?;
-    let payload_json = serde_json::to_string(&SharedSpaceUpdateNotePayload { note_text })
-        .map_err(|e| err("spaces", e))?;
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
-    let op = state
-        .shared_spaces_identity
+    let payload_json = serde_json::to_string(&SharedSpaceUpdateNotePayload {
+        note_text: note_text.to_string(),
+    })
+    .map_err(|e| err("spaces", e))?;
+    let access = SharedSpaceAccessController::new(store);
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let op = identity
         .sign_operation(SpaceOperation {
             op_id: format!("op-{}", Uuid::new_v4()),
-            space_id: space_id.clone(),
+            space_id: space_id.to_string(),
             sequence: None,
-            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            author_device_id: identity.device_id.clone(),
             base_item_revision: item.revision,
             action: SpaceOperationAction::UpdateNote,
-            target_item_id: Some(item_id),
+            target_item_id: Some(item_id.to_string()),
             access_generation: doc.space.access_generation,
             created_at_ms: now_ms,
             payload_json,
             signature_b64: String::new(),
         })
         .map_err(|e| err("spaces", e))?;
-    sync.apply_signed_operation(&space_id, &op, now_ms)
+    let outcome = sync
+        .apply_signed_operation(space_id, &op, now_ms)
         .map_err(|e| err("spaces", e))?;
-    spaces_get_detail(state, space_id, None, None, None, None)
+    if let SharedSpaceOpOutcome::Applied {
+        catalog_revision, ..
+    } = outcome
+    {
+        on_changed(space_id, catalog_revision);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn spaces_create_link(
+pub fn spaces_update_note(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
-    title: String,
-    url: String,
-    parent_folder_id: Option<String>,
-    board_x: Option<f64>,
-    board_y: Option<f64>,
+    item_id: String,
+    note_text: String,
 ) -> Result<SharedSpaceDetailDto, CommandError> {
     let now_ms = Utc::now().timestamp_millis();
-    let valid_url = validate_link_url(&url, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
+    update_note_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &item_id,
+        &note_text,
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
+    spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+fn create_link_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    title: &str,
+    url: &str,
+    parent_folder_id: Option<&str>,
+    board_x: Option<f64>,
+    board_y: Option<f64>,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let valid_url = validate_link_url(url, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
     let effective_title = if title.trim().is_empty() {
         valid_url.host_str().unwrap_or(valid_url.as_str()).to_string()
     } else {
-        title
+        title.to_string()
     };
     let clean_title = validate_title(&effective_title, &SPACE_LIMITS).map_err(|e| err("spaces", e))?;
-    let doc = state
-        .shared_spaces_store
-        .load_space_document(&space_id)
+    let doc = store
+        .load_space_document(space_id)
         .map_err(|e| err("spaces", e))?
         .ok_or_else(|| err("spaces", "Space not found"))?;
     let mut pos = default_board_position(doc.items.iter().filter(|i| !i.deleted).count());
@@ -634,10 +804,10 @@ pub fn spaces_create_link(
     let item = SpaceItem {
         zone_id: None,
         item_id: format!("itm-{}", Uuid::new_v4()),
-        space_id: space_id.clone(),
+        space_id: space_id.to_string(),
         kind: SpaceItemKind::Link,
-        author_device_id: state.shared_spaces_identity.device_id.clone(),
-        parent_folder_id: parent_folder_id.clone(),
+        author_device_id: identity.device_id.clone(),
+        parent_folder_id: parent_folder_id.map(|s| s.to_string()),
         title: clean_title,
         note_text: None,
         link_url: Some(valid_url.to_string()),
@@ -650,15 +820,14 @@ pub fn spaces_create_link(
     };
     let payload_json = serde_json::to_string(&SharedSpaceCreateItemPayload { item: item.clone() })
         .map_err(|e| err("spaces", e))?;
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
-    let op = state
-        .shared_spaces_identity
+    let access = SharedSpaceAccessController::new(store);
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let op = identity
         .sign_operation(SpaceOperation {
             op_id: format!("op-{}", Uuid::new_v4()),
-            space_id: space_id.clone(),
+            space_id: space_id.to_string(),
             sequence: None,
-            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            author_device_id: identity.device_id.clone(),
             base_item_revision: 0,
             action: SpaceOperationAction::CreateItem,
             target_item_id: Some(item.item_id),
@@ -668,26 +837,61 @@ pub fn spaces_create_link(
             signature_b64: String::new(),
         })
         .map_err(|e| err("spaces", e))?;
-    sync.apply_signed_operation(&space_id, &op, now_ms)
+    let outcome = sync
+        .apply_signed_operation(space_id, &op, now_ms)
         .map_err(|e| err("spaces", e))?;
-    spaces_get_detail(state, space_id, parent_folder_id, None, None, None)
+    if let SharedSpaceOpOutcome::Applied {
+        catalog_revision, ..
+    } = outcome
+    {
+        on_changed(space_id, catalog_revision);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn spaces_move_board_item(
+pub fn spaces_create_link(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
-    item_id: String,
+    title: String,
+    url: String,
+    parent_folder_id: Option<String>,
+    board_x: Option<f64>,
+    board_y: Option<f64>,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    create_link_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &title,
+        &url,
+        parent_folder_id.as_deref(),
+        board_x,
+        board_y,
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
+    spaces_get_detail(state, space_id, parent_folder_id, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_board_item_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    item_id: &str,
     x: f64,
     y: f64,
     width: Option<f64>,
     height: Option<f64>,
     z_index: Option<i64>,
-) -> Result<SharedSpaceDetailDto, CommandError> {
-    let now_ms = Utc::now().timestamp_millis();
-    let doc = state
-        .shared_spaces_store
-        .load_space_document(&space_id)
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let doc = store
+        .load_space_document(space_id)
         .map_err(|e| err("spaces", e))?
         .ok_or_else(|| err("spaces", "Space not found"))?;
     let item = doc
@@ -711,26 +915,61 @@ pub fn spaces_move_board_item(
         board_position: Some(next_pos),
     })
     .map_err(|e| err("spaces", e))?;
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    let sync = SharedSpaceSyncEngine::new(&state.shared_spaces_store, &access);
-    let op = state
-        .shared_spaces_identity
+    let access = SharedSpaceAccessController::new(store);
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let op = identity
         .sign_operation(SpaceOperation {
             op_id: format!("op-{}", Uuid::new_v4()),
-            space_id: space_id.clone(),
+            space_id: space_id.to_string(),
             sequence: None,
-            author_device_id: state.shared_spaces_identity.device_id.clone(),
+            author_device_id: identity.device_id.clone(),
             base_item_revision: item.revision,
             action: SpaceOperationAction::MoveItem,
-            target_item_id: Some(item_id),
+            target_item_id: Some(item_id.to_string()),
             access_generation: doc.space.access_generation,
             created_at_ms: now_ms,
             payload_json,
             signature_b64: String::new(),
         })
         .map_err(|e| err("spaces", e))?;
-    sync.apply_signed_operation(&space_id, &op, now_ms)
+    let outcome = sync
+        .apply_signed_operation(space_id, &op, now_ms)
         .map_err(|e| err("spaces", e))?;
+    if let SharedSpaceOpOutcome::Applied {
+        catalog_revision, ..
+    } = outcome
+    {
+        on_changed(space_id, catalog_revision);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn spaces_move_board_item(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    item_id: String,
+    x: f64,
+    y: f64,
+    width: Option<f64>,
+    height: Option<f64>,
+    z_index: Option<i64>,
+) -> Result<SharedSpaceDetailDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    move_board_item_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &item_id,
+        x,
+        y,
+        width,
+        height,
+        z_index,
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
     spaces_get_detail(state, space_id, None, None, None, None)
 }
 
@@ -789,6 +1028,30 @@ pub fn spaces_approve_member(
     spaces_get_detail(state, space_id, None, None, None, None)
 }
 
+fn revoke_member_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    target_device_id: &str,
+    now_ms: i64,
+    on_revoked: impl FnOnce(&str, &str) -> Result<(), CommandError>,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let before_revision = current_catalog_revision(store, space_id);
+    let access = SharedSpaceAccessController::new(store);
+    access
+        .deny_or_revoke_member(space_id, &identity.device_id, target_device_id, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    on_revoked(space_id, target_device_id)?;
+    if let (Some(before), Some(after)) = (before_revision, current_catalog_revision(store, space_id))
+    {
+        if after > before {
+            on_changed(space_id, after);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn spaces_revoke_member(
     app: tauri::AppHandle,
@@ -797,63 +1060,112 @@ pub fn spaces_revoke_member(
     target_device_id: String,
 ) -> Result<SharedSpaceDetailDto, CommandError> {
     let now_ms = Utc::now().timestamp_millis();
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
+    revoke_member_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &target_device_id,
+        now_ms,
+        |id, peer| {
+            app.emit("space-member-revoked", (id, peer))
+                .map_err(|_| err("spaces", "Failed to notify space host"))
+        },
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
+    spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+fn change_member_role_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    target_device_id: &str,
+    new_role: &str,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let parsed_role = match new_role {
+        "member" => SpaceRole::Member,
+        "viewer" => SpaceRole::Viewer,
+        _ => return Err(err("spaces", "Invalid member role")),
+    };
+    let before_revision = current_catalog_revision(store, space_id);
+    let access = SharedSpaceAccessController::new(store);
     access
-        .deny_or_revoke_member(
-            &space_id,
-            &state.shared_spaces_identity.device_id,
-            &target_device_id,
+        .change_member_role(
+            space_id,
+            &identity.device_id,
+            target_device_id,
+            parsed_role,
             now_ms,
         )
         .map_err(|e| err("spaces", e))?;
-    use tauri::Emitter;
-    app.emit("space-member-revoked", (&space_id, &target_device_id))
-        .map_err(|_| err("spaces", "Failed to notify space host"))?;
-    spaces_get_detail(state, space_id, None, None, None, None)
+    if let (Some(before), Some(after)) = (before_revision, current_catalog_revision(store, space_id))
+    {
+        if after > before {
+            on_changed(space_id, after);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn spaces_change_member_role(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
     target_device_id: String,
     new_role: String,
 ) -> Result<SharedSpaceDetailDto, CommandError> {
     let now_ms = Utc::now().timestamp_millis();
-    let parsed_role = match new_role.as_str() {
-        "member" => SpaceRole::Member,
-        "viewer" => SpaceRole::Viewer,
-        _ => return Err(err("spaces", "Invalid member role")),
-    };
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    access
-        .change_member_role(
-            &space_id,
-            &state.shared_spaces_identity.device_id,
-            &target_device_id,
-            parsed_role,
-            now_ms,
-        )
-        .map_err(|e| err("spaces", e))?;
+    change_member_role_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &target_device_id,
+        &new_role,
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
     spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+fn save_space_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    keep_device_ids: &[String],
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let before_revision = current_catalog_revision(store, space_id);
+    let access = SharedSpaceAccessController::new(store);
+    let saved = access
+        .save_space(space_id, &identity.device_id, keep_device_ids, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    if before_revision.is_some_and(|before| saved.space.catalog_revision > before) {
+        on_changed(space_id, saved.space.catalog_revision);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn spaces_save_space(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
     keep_device_ids: Option<Vec<String>>,
 ) -> Result<SharedSpaceDetailDto, CommandError> {
     let now_ms = Utc::now().timestamp_millis();
-    let access = SharedSpaceAccessController::new(&state.shared_spaces_store);
-    access
-        .save_space(
-            &space_id,
-            &state.shared_spaces_identity.device_id,
-            &keep_device_ids.unwrap_or_default(),
-            now_ms,
-        )
-        .map_err(|e| err("spaces", e))?;
+    let keep = keep_device_ids.unwrap_or_default();
+    save_space_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &keep,
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )?;
     {
         let mut invites = state
             .shared_spaces_active_invites
@@ -964,20 +1276,55 @@ pub fn spaces_host_admit(
         .map_err(|e| err("spaces", e))
 }
 
+fn host_disconnect_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    let doc = store
+        .load_space_document(space_id)
+        .map_err(|e| err("spaces", e))?
+        .ok_or_else(|| err("spaces", "Unknown space"))?;
+    if doc.space.organizer_device_id != identity.device_id
+        || !doc.members.iter().any(|m| {
+            m.device_id == peer_id
+                && m.is_temporary_guest
+                && m.status == MembershipStatus::Approved
+        })
+    {
+        return Ok(());
+    }
+    let before_revision = doc.space.catalog_revision;
+    SharedSpaceAccessController::new(store)
+        .leave_space(space_id, peer_id, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    if let Some(after) = current_catalog_revision(store, space_id) {
+        if after > before_revision {
+            on_changed(space_id, after);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn spaces_host_disconnect(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     space_id: String,
     peer_id: String,
 ) -> Result<(), CommandError> {
-    let doc = state.shared_spaces_store.load_space_document(&space_id)
-        .map_err(|e| err("spaces", e))?.ok_or_else(|| err("spaces", "Unknown space"))?;
-    if doc.space.organizer_device_id != state.shared_spaces_identity.device_id ||
-        !doc.members.iter().any(|m| m.device_id == peer_id && m.is_temporary_guest && m.status == MembershipStatus::Approved) {
-        return Ok(());
-    }
-    SharedSpaceAccessController::new(&state.shared_spaces_store)
-        .leave_space(&space_id, &peer_id, Utc::now().timestamp_millis()).map_err(|e| err("spaces", e))
+    let now_ms = Utc::now().timestamp_millis();
+    host_disconnect_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &peer_id,
+        now_ms,
+        |id, rev| emit_catalog_changed(&app, id, rev),
+    )
 }
 
 #[tauri::command]
@@ -1004,6 +1351,9 @@ pub fn spaces_host_catalog(
     .map_err(|_| err("spaces", "Catalog unavailable"))
 }
 
+// Intentionally does NOT emit `space-catalog-changed`: `spaceHostChannel.ts`
+// broadcasts `SPACE_CATALOG_CHANGED` to open subscribed guests and triggers the
+// organizer panel refresh directly from the applied `SPACE_MOVE_RESULT`.
 #[tauri::command]
 pub fn spaces_host_move(
     state: State<'_, Arc<AppState>>,
@@ -1022,4 +1372,422 @@ pub fn spaces_host_move(
         Utc::now().timestamp_millis(),
     )
     .map_err(|_| err("spaces", "Invalid movement request"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    fn setup_space(mode: SpaceMode) -> (TempDir, SharedSpaceStore, SpaceDeviceIdentity, String, SharedSpaceInviteLink) {
+        let dir = TempDir::new().expect("temp dir");
+        let store = SharedSpaceStore::open(dir.path()).expect("open store");
+        let organizer = SpaceDeviceIdentity::generate().expect("organizer identity");
+        let access = SharedSpaceAccessController::new(&store);
+        let created = access
+            .create_space(
+                "Sync Test",
+                mode,
+                &organizer,
+                "Organizer PC",
+                Some("Windows"),
+                if mode == SpaceMode::Board { Some(86_400) } else { None },
+                None,
+                1_000,
+            )
+            .expect("create space");
+        let space_id = created.document.space.space_id.clone();
+        (dir, store, organizer, space_id, created.invite_link)
+    }
+
+    fn admit_guest(
+        store: &SharedSpaceStore,
+        organizer: &SpaceDeviceIdentity,
+        space_id: &str,
+        invite: &SharedSpaceInviteLink,
+        guest: &SpaceDeviceIdentity,
+        role: SpaceRole,
+        is_temporary_guest: bool,
+        now_ms: i64,
+    ) {
+        let access = SharedSpaceAccessController::new(store);
+        access
+            .submit_join_request(
+                space_id,
+                &invite.invite_id,
+                Some(&invite.invite_secret_hash_hex()),
+                &guest.device_id,
+                &guest.public_key_b64(),
+                "Guest",
+                Some("Browser"),
+                is_temporary_guest,
+                now_ms,
+            )
+            .expect("submit join");
+        access
+            .admit_pending_member(space_id, &organizer.device_id, &guest.device_id, role, now_ms)
+            .expect("admit guest");
+    }
+
+    #[test]
+    fn event_payload_serializes_exact_u64_string_without_secrets() {
+        let event = SpaceCatalogChangedEvent::new("space-abc", 9_007_199_254_740_993u64);
+        let json = serde_json::to_value(&event).expect("serialize");
+        let obj = json.as_object().expect("json object");
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj.get("spaceId"), Some(&serde_json::json!("space-abc")));
+        assert_eq!(
+            obj.get("revision"),
+            Some(&serde_json::json!("9007199254740993"))
+        );
+
+        let max_event = SpaceCatalogChangedEvent::new("space-max", u64::MAX);
+        let max_json = serde_json::to_value(&max_event).expect("serialize max");
+        assert_eq!(max_json["revision"], serde_json::json!(u64::MAX.to_string()));
+    }
+
+    #[test]
+    fn delivery_error_does_not_fail_persisted_write() {
+        let (_dir, store, organizer, space_id, _invite) = setup_space(SpaceMode::Board);
+        let mut attempted = 0usize;
+        create_note_inner(
+            &store,
+            &organizer,
+            &space_id,
+            "Persisted Note",
+            "hello",
+            None,
+            None,
+            None,
+            2_000,
+            |id, rev| {
+                attempted += 1;
+                notify_catalog_changed_with(id, rev, |_payload| Err::<(), &str>("ipc closed"));
+            },
+        )
+        .expect("saved write must succeed even if event delivery fails");
+        assert_eq!(attempted, 1);
+        let doc = store
+            .load_space_document(&space_id)
+            .expect("load")
+            .expect("exists");
+        assert_eq!(doc.items.len(), 1);
+        assert_eq!(doc.items[0].title, "Persisted Note");
+        assert_eq!(doc.space.catalog_revision, 2);
+    }
+
+    #[test]
+    fn revision_changing_commands_emit_and_noop_or_failed_writes_do_not() {
+        use std::cell::RefCell;
+        let (dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let events: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+        let mut record = |id: &str, rev: u64| events.borrow_mut().push((id.to_string(), rev.to_string()));
+
+        // Failed create_note (empty title) emits nothing
+        assert!(create_note_inner(
+            &store, &organizer, &space_id, "", "body", None, None, None, 2_000, &mut record
+        )
+        .is_err());
+        assert!(events.borrow().is_empty());
+
+        // create_note -> rev 2
+        create_note_inner(
+            &store,
+            &organizer,
+            &space_id,
+            "Note 1",
+            "v1",
+            None,
+            Some(10.0),
+            Some(20.0),
+            2_100,
+            &mut record,
+        )
+        .expect("create note");
+        let note_id = store
+            .load_space_document(&space_id)
+            .unwrap()
+            .unwrap()
+            .items[0]
+            .item_id
+            .clone();
+
+        // update_note -> rev 3
+        update_note_inner(&store, &organizer, &space_id, &note_id, "v2", 2_200, &mut record)
+            .expect("update note");
+
+        // create_link -> rev 4
+        create_link_inner(
+            &store,
+            &organizer,
+            &space_id,
+            "Example",
+            "https://example.com",
+            None,
+            None,
+            None,
+            2_300,
+            &mut record,
+        )
+        .expect("create link");
+
+        // move_board_item -> rev 5
+        move_board_item_inner(
+            &store,
+            &organizer,
+            &space_id,
+            &note_id,
+            100.0,
+            200.0,
+            None,
+            None,
+            None,
+            2_400,
+            &mut record,
+        )
+        .expect("move item");
+
+        // publish_paths (folder + file) -> emits once with final rev 7
+        let sub = dir.path().join("batch");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_path = sub.join("hello.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        publish_paths_inner(
+            &store,
+            &organizer,
+            &space_id,
+            &[sub.to_string_lossy().into_owned()],
+            None,
+            2_500,
+            &mut record,
+        )
+        .expect("publish paths");
+        let pub_rev = current_catalog_revision(&store, &space_id).unwrap();
+        assert_eq!(pub_rev, 7);
+
+        // unpublish_item -> rev 8
+        unpublish_item_inner(&store, &organizer, &space_id, &note_id, 2_600, &mut record)
+            .expect("unpublish");
+        // duplicate unpublish_item -> no emit
+        let count_before_dup = events.borrow().len();
+        unpublish_item_inner(&store, &organizer, &space_id, &note_id, 2_650, &mut record)
+            .expect("duplicate unpublish");
+        assert_eq!(events.borrow().len(), count_before_dup);
+
+        // Admit guests for role change, revoke, and disconnect tests
+        let guest_a = SpaceDeviceIdentity::generate().unwrap();
+        let guest_b = SpaceDeviceIdentity::generate().unwrap();
+        let guest_pending = SpaceDeviceIdentity::generate().unwrap();
+        admit_guest(&store, &organizer, &space_id, &invite, &guest_a, SpaceRole::Viewer, false, 2_700);
+        admit_guest(&store, &organizer, &space_id, &invite, &guest_b, SpaceRole::Member, true, 2_750);
+        SharedSpaceAccessController::new(&store)
+            .submit_join_request(
+                &space_id,
+                &invite.invite_id,
+                Some(&invite.invite_secret_hash_hex()),
+                &guest_pending.device_id,
+                &guest_pending.public_key_b64(),
+                "Pending",
+                None,
+                true,
+                2_760,
+            )
+            .unwrap();
+
+        // Upgrade Viewer -> Member does NOT bump catalog_revision or emit
+        let count_before_upgrade = events.borrow().len();
+        change_member_role_inner(
+            &store,
+            &organizer,
+            &space_id,
+            &guest_a.device_id,
+            "member",
+            2_800,
+            &mut record,
+        )
+        .expect("upgrade");
+        assert_eq!(events.borrow().len(), count_before_upgrade);
+
+        // Downgrade Member -> Viewer DOES invalidate access and bump rev 9
+        change_member_role_inner(
+            &store,
+            &organizer,
+            &space_id,
+            &guest_a.device_id,
+            "viewer",
+            2_850,
+            &mut record,
+        )
+        .expect("downgrade");
+
+        // Revoking a pending member does NOT bump catalog_revision or emit
+        let count_before_pending_revoke = events.borrow().len();
+        let mut revoked_calls = Vec::new();
+        revoke_member_inner(
+            &store,
+            &organizer,
+            &space_id,
+            &guest_pending.device_id,
+            2_900,
+            |id, peer| {
+                revoked_calls.push((id.to_string(), peer.to_string()));
+                Ok(())
+            },
+            &mut record,
+        )
+        .expect("revoke pending");
+        assert_eq!(events.borrow().len(), count_before_pending_revoke);
+
+        // Revoking an approved member emits revoke FIRST, then catalog changed (rev 10)
+        let order: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        revoke_member_inner(
+            &store,
+            &organizer,
+            &space_id,
+            &guest_a.device_id,
+            2_950,
+            |id, peer| {
+                order.borrow_mut().push(format!("revoke:{id}:{peer}"));
+                Ok(())
+            },
+            |id, rev| {
+                order.borrow_mut().push(format!("catalog:{id}:{rev}"));
+                record(id, rev);
+            },
+        )
+        .expect("revoke approved");
+        assert_eq!(
+            *order.borrow(),
+            vec![
+                format!("revoke:{space_id}:{}", guest_a.device_id),
+                format!("catalog:{space_id}:10"),
+            ]
+        );
+
+        // host_disconnect for non-guest emits nothing
+        let count_before_noop_disc = events.borrow().len();
+        host_disconnect_inner(&store, &organizer, &space_id, "unknown", 3_000, &mut record)
+            .expect("noop disconnect");
+        assert_eq!(events.borrow().len(), count_before_noop_disc);
+
+        // host_disconnect for approved temporary guest bumps rev 11 and emits
+        host_disconnect_inner(
+            &store,
+            &organizer,
+            &space_id,
+            &guest_b.device_id,
+            3_050,
+            &mut record,
+        )
+        .expect("guest disconnect");
+
+        // guest_move (spaces_host_move path) increments catalog_revision WITHOUT emitting local event
+        let guest_c = SpaceDeviceIdentity::generate().unwrap();
+        let access = SharedSpaceAccessController::new(&store);
+        let new_invite = access
+            .rotate_invite(&space_id, &organizer.device_id, None, 3_100)
+            .expect("rotate");
+        admit_guest(&store, &organizer, &space_id, &new_invite, &guest_c, SpaceRole::Member, true, 3_150);
+        let doc_before_move = store.load_space_document(&space_id).unwrap().unwrap();
+        let link_item = doc_before_move
+            .items
+            .iter()
+            .find(|i| !i.deleted && i.kind == SpaceItemKind::Link)
+            .unwrap();
+        let mut pos = link_item.board_position.clone().unwrap();
+        pos.x += 50.0;
+        let move_op = guest_c
+            .sign_operation(SpaceOperation {
+                op_id: "op-guest-move-1".into(),
+                space_id: space_id.clone(),
+                sequence: None,
+                author_device_id: guest_c.device_id.clone(),
+                base_item_revision: link_item.revision,
+                action: SpaceOperationAction::MoveItem,
+                target_item_id: Some(link_item.item_id.clone()),
+                access_generation: doc_before_move.space.access_generation,
+                created_at_ms: 3_200,
+                payload_json: serde_json::to_string(&SharedSpaceMoveItemPayload {
+                    parent_folder_id: None,
+                    board_position: Some(pos),
+                })
+                .unwrap(),
+                signature_b64: String::new(),
+            })
+            .unwrap();
+        let move_reply = host::guest_move(
+            &store,
+            &organizer,
+            &space_id,
+            &guest_c.device_id,
+            &guest_c.public_key_b64(),
+            &serde_json::to_string(&move_op).unwrap(),
+            3_200,
+        )
+        .expect("guest move");
+        let move_json: serde_json::Value = serde_json::from_str(&move_reply).unwrap();
+        assert_eq!(move_json["status"], "applied");
+        assert_eq!(move_json["revision"], "12");
+        assert_eq!(events.borrow().last().map(|(_, r)| r.as_str()), Some("11"));
+
+        // save_space Board -> Folder emits (rev 13); saving again as Folder does not emit
+        save_space_inner(&store, &organizer, &space_id, &[], 3_300, &mut record)
+            .expect("save board");
+        let count_after_save = events.borrow().len();
+        save_space_inner(&store, &organizer, &space_id, &[], 3_350, &mut record)
+            .expect("save folder noop");
+        assert_eq!(events.borrow().len(), count_after_save);
+
+        let recorded = events.borrow();
+        let revisions: Vec<&str> = recorded.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(revisions, vec!["2", "3", "4", "5", "7", "8", "9", "10", "11", "13"]);
+        assert!(recorded.iter().all(|(id, _)| id == &space_id));
+    }
+
+    #[test]
+    fn emit_catalog_changed_targets_main_window_only() {
+        use tauri::{
+            test::{mock_builder, mock_context, noop_assets},
+            Listener, WebviewUrl, WebviewWindowBuilder,
+        };
+
+        // No windows yet: must not panic or error
+        let empty_app = mock_builder().build(mock_context(noop_assets())).expect("mock app");
+        emit_catalog_changed(&empty_app.handle(), "space-empty", 2);
+
+        let app = mock_builder().build(mock_context(noop_assets())).expect("mock app");
+        let main_win = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
+            .build()
+            .expect("main window");
+        let qr_win = WebviewWindowBuilder::new(&app, "phone-qr", WebviewUrl::default())
+            .build()
+            .expect("qr window");
+
+        let main_received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let qr_received = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let main_sink = Arc::clone(&main_received);
+        main_win.listen(SPACE_CATALOG_CHANGED_EVENT, move |event| {
+            main_sink.lock().unwrap().push(event.payload().to_string());
+        });
+        let qr_sink = Arc::clone(&qr_received);
+        qr_win.listen(SPACE_CATALOG_CHANGED_EVENT, move |event| {
+            qr_sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        emit_catalog_changed(&app.handle(), "space-target", 9_007_199_254_740_995u64);
+
+        let main_msgs = main_received.lock().unwrap();
+        let qr_msgs = qr_received.lock().unwrap();
+        assert_eq!(main_msgs.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&main_msgs[0]).unwrap(),
+            serde_json::json!({
+                "spaceId": "space-target",
+                "revision": "9007199254740995"
+            })
+        );
+        assert!(qr_msgs.is_empty());
+    }
 }
