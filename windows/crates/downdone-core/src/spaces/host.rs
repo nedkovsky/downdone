@@ -161,85 +161,172 @@ pub fn catalog_page(
     max_bytes: usize,
     now: i64,
 ) -> Result<String, Error> {
+    catalog_page_for_request(
+        store,
+        identity,
+        space_id,
+        peer_id,
+        peer_key,
+        CatalogRequest {
+            catalog_version: None,
+            access_generation: None,
+            revision,
+            offset,
+        },
+        max_bytes,
+        now,
+    )
+}
+
+pub struct CatalogRequest<'a> {
+    pub catalog_version: Option<u8>,
+    pub access_generation: Option<&'a str>,
+    pub revision: Option<&'a str>,
+    pub offset: usize,
+}
+
+/// Version 2 counts zones first, then item slots (including tombstones). Version 1
+/// keeps its item-only cursor, even when reading a document that contains zones.
+#[allow(clippy::too_many_arguments)]
+pub fn catalog_page_for_request(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    request: CatalogRequest<'_>,
+    max_bytes: usize,
+    now: i64,
+) -> Result<String, Error> {
     use super::limits::SPACE_LIMITS;
     use serde_json::json;
     let doc =
         SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
     check_channel(&doc, identity, space_id, peer_id, peer_key)?;
     let current = doc.space.catalog_revision.to_string();
-    let start = if revision == Some(current.as_str()) {
-        offset
+    let generation = doc.space.access_generation.to_string();
+    let v2 = request.catalog_version == Some(2);
+    if v2
+        && (request.revision.is_some() != request.access_generation.is_some()
+            || (request.offset > 0 && request.revision.is_none()))
+    {
+        return Err(Error::Store("Incomplete catalog cursor".into()));
+    }
+    let start = if request.revision == Some(current.as_str())
+        && (!v2 || request.access_generation == Some(generation.as_str()))
+    {
+        request.offset
     } else {
         0
     };
-    if start > doc.items.len() || doc.items.len() > SPACE_LIMITS.max_items_per_space {
+    let zones = doc
+        .canvas
+        .as_ref()
+        .filter(|_| v2)
+        .map(|canvas| canvas.zones.as_slice())
+        .unwrap_or_default();
+    let total = zones.len() + doc.items.len();
+    if start > total
+        || (v2 && start > 0 && start == total)
+        || doc.items.len() > SPACE_LIMITS.max_items_per_space
+        || zones.len() > SPACE_LIMITS.max_items_per_space
+    {
         return Err(Error::Store("Invalid catalog cursor".into()));
     }
     let limit = max_bytes.min(65536).min(SPACE_LIMITS.max_message_bytes);
     let mut frame = json!({
         "type": "SPACE_CATALOG_SNAPSHOT",
         "space": {"title": doc.space.title, "preferred_view": doc.space.preferred_view},
-        "items": [], "revision": current, "offset": start, "next": doc.items.len()
+        "items": [], "revision": current, "offset": start
     });
+    if v2 {
+        frame["catalog_version"] = json!(2);
+        frame["space_id"] = json!(space_id);
+        frame["access_generation"] = json!(generation);
+        frame["zones"] = json!([]);
+    }
     let mut used = frame.to_string().len();
     let mut rows = Vec::new();
+    let mut zone_rows = Vec::new();
     let mut cursor = start;
-    while cursor < doc.items.len() && rows.len() < SPACE_LIMITS.snapshot_page_size {
-        let item = &doc.items[cursor];
-        if item.deleted {
-            cursor += 1;
-            continue;
-        }
-        if item.space_id != space_id {
-            return Err(Error::Store("Cross-space item".into()));
-        }
-        let mut row = json!({
-            "item_id": item.item_id, "kind": item.kind, "author_device_id": item.author_device_id,
-            "title": item.title, "item_revision": item.revision.to_string(),
-            "access_generation": doc.space.access_generation.to_string()
-        });
-        if let Some(zone) = &item.zone_id {
-            row["zone_id"] = json!(zone);
-        }
-        if let Some(owner) = doc
-            .members
-            .iter()
-            .find(|m| m.device_id == item.author_device_id)
-        {
-            row["owner_display_name"] = json!(owner.display_name);
-        }
-        if let Some(note) = &item.note_text {
-            row["note_text"] = json!(note);
-        }
-        if let Some(url) = &item.link_url {
-            row["link_url"] = json!(url);
-        }
-        if let Some(file) = &item.file {
-            row["file_size_bytes"] = json!(file.size_bytes);
-            row["availability"] = json!("offline");
-        }
-        if let Some(pos) = doc.world_position(item) {
-            row["board_x"] = json!(pos.x);
-            row["board_y"] = json!(pos.y);
-            row["board_width"] = json!(pos.width);
-            row["board_height"] = json!(pos.height);
-            row["board_z_index"] = json!(pos.z_index);
-        }
-        used += row.to_string().len() + usize::from(!rows.is_empty());
-        if used > limit {
-            if rows.is_empty() {
-                return Err(Error::Store("Catalog item too large".into()));
+    while cursor < total && rows.len() + zone_rows.len() < SPACE_LIMITS.snapshot_page_size {
+        let (row, dest) = if let Some(zone) = zones.get(cursor) {
+            let pos = &zone.board_position;
+            (
+                json!({
+                    "zone_id": zone.zone_id, "title": zone.title, "revision": zone.revision.to_string(),
+                    "board_x": pos.x, "board_y": pos.y, "board_width": pos.width,
+                    "board_height": pos.height, "board_z_index": pos.z_index
+                }),
+                &mut zone_rows,
+            )
+        } else {
+            let item = &doc.items[cursor - zones.len()];
+            if item.deleted {
+                cursor += 1;
+                continue;
+            }
+            if item.space_id != space_id {
+                return Err(Error::Store("Cross-space item".into()));
+            }
+            let mut row = json!({
+                "item_id": item.item_id, "kind": item.kind, "author_device_id": item.author_device_id,
+                "title": item.title, "item_revision": item.revision.to_string(),
+                "access_generation": doc.space.access_generation.to_string()
+            });
+            if let Some(zone) = &item.zone_id {
+                row["zone_id"] = json!(zone);
+            }
+            if let Some(owner) = doc
+                .members
+                .iter()
+                .find(|m| m.device_id == item.author_device_id)
+            {
+                row["owner_display_name"] = json!(owner.display_name);
+            }
+            if let Some(note) = &item.note_text {
+                row["note_text"] = json!(note);
+            }
+            if let Some(url) = &item.link_url {
+                row["link_url"] = json!(url);
+            }
+            if let Some(file) = &item.file {
+                row["file_size_bytes"] = json!(file.size_bytes);
+                row["availability"] = json!("offline");
+            }
+            if let Some(pos) = doc.world_position(item) {
+                row["board_x"] = json!(pos.x);
+                row["board_y"] = json!(pos.y);
+                row["board_width"] = json!(pos.width);
+                row["board_height"] = json!(pos.height);
+                row["board_z_index"] = json!(pos.z_index);
+            }
+            (row, &mut rows)
+        };
+        // Include separators and the cursor in the UTF-8 budget. The next cursor
+        // can skip tombstones, so reserve enough digits even across powers of ten.
+        let candidate = used + row.to_string().len() + usize::from(!dest.is_empty());
+        let next_bytes = if cursor + 1 < total {
+            r#","next":"#.len() + total.to_string().len()
+        } else {
+            0
+        };
+        if candidate + next_bytes > limit {
+            if rows.is_empty() && zone_rows.is_empty() {
+                return Err(Error::Store("Catalog row too large".into()));
             }
             break;
         }
-        rows.push(row);
+        used = candidate;
+        dest.push(row);
         cursor += 1;
     }
+    if v2 {
+        frame["zones"] = serde_json::Value::Array(zone_rows);
+    }
     frame["items"] = serde_json::Value::Array(rows);
-    if cursor < doc.items.len() {
+    if cursor < total {
         frame["next"] = json!(cursor);
-    } else if let Some(fields) = frame.as_object_mut() {
-        fields.remove("next");
     }
     let page = frame.to_string();
     if page.len() > limit {

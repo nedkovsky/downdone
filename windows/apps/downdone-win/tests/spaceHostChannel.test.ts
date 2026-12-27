@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { hostCatalogChannels } from '../src/p2p/spaceHostChannel.ts';
 import { catalogReader } from '../src/p2p/spaceGuestChannel.ts';
 
@@ -7,7 +8,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const encode = msg => new TextEncoder().encode(JSON.stringify(msg)).buffer;
 const request = { type: 'SPACE_SYNC_REQUEST' };
 
-function setup(t, page, move, onCatalogChanged) {
+function setup(t, page, move, onCatalogChanged, spaceId = 'space-test') {
   const sent = [], ice = [], offers = [];
   const dc = {
     readyState: 'open', bufferedAmount: 0,
@@ -27,7 +28,7 @@ function setup(t, page, move, onCatalogChanged) {
     async addIceCandidate(c) { assert.ok(this.remoteDescription); ice.push(c.candidate); },
     close() { this.closed = true; },
   };
-  const channels = hostCatalogChannels('space-test', {
+  const channels = hostCatalogChannels(spaceId, {
     offer: (peer, sdp) => offers.push([peer, sdp]), sendIce: () => {},
   }, page, cfg => { assert.deepEqual(cfg.iceServers, []); return pc; }, move, onCatalogChanged);
   t.after(channels.close);
@@ -46,7 +47,7 @@ function setup(t, page, move, onCatalogChanged) {
   return { pc, dc, event, open, sent, channels };
 }
 
-test('host catalog → guest reader: fetch every page against native identity and negotiated size', async t => {
+test('legacy catalog → guest reader: fetch every page against native identity and negotiated size', async t => {
   const calls = [];
   const { dc, sent, open } = setup(t, async params => {
     calls.push(params);
@@ -60,7 +61,11 @@ test('host catalog → guest reader: fetch every page against native identity an
   await open();
   const results = [];
   let delivery;
-  const reader = catalogReader(bytes => { delivery = dc.onmessage({ data: bytes.buffer }); }, page => results.push(page));
+  const reader = catalogReader(bytes => {
+    // Emulate a v1 guest, which never advertises support for zones.
+    const { catalog_version, ...legacy } = decode(bytes);
+    delivery = dc.onmessage({ data: encode(legacy) });
+  }, page => results.push(page));
   reader.refresh();
   await delivery;
   reader.read(sent[0].buffer);
@@ -70,6 +75,52 @@ test('host catalog → guest reader: fetch every page against native identity an
   assert.deepEqual(results[0].items, [{ item_id: '0' }, { item_id: '7' }]);
   const base = { spaceId: 'space-test', peerId: 'guest', peerKey: 'pinned-key', maxBytes: 16384 };
   assert.deepEqual(calls, [{ ...base, revision: null, offset: 0 }, { ...base, revision: '27', offset: 7 }]);
+});
+
+const { pages } = JSON.parse(readFileSync(new URL('../../../../fixtures/stage7/catalog-zones-v2.json', import.meta.url)));
+
+test('v2 reader negotiates every page, preserves UInt64 and delivers zones atomically', async t => {
+  const calls = [];
+  const { dc, sent, open } = setup(t, async params => {
+    calls.push(params);
+    return JSON.stringify(pages[params.offset]);
+  }, undefined, undefined, 'space-network');
+  await open();
+  const results = [];
+  let delivery;
+  const reader = catalogReader(bytes => { delivery = dc.onmessage({ data: bytes.buffer }); },
+    catalog => results.push(catalog), undefined, 'space-network');
+  reader.refresh();
+  for (const [offset, expected] of pages.entries()) {
+    await delivery;
+    assert.deepEqual(calls[offset], {
+      spaceId: 'space-network', peerId: 'guest', peerKey: 'pinned-key', maxBytes: 16384,
+      catalogVersion: 2, accessGeneration: offset ? '7' : undefined,
+      revision: offset ? '9007199254740993' : null, offset,
+    });
+    assert.equal(results.length, 0);
+    assert.deepEqual(decode(sent[offset]), expected);
+    reader.read(sent[offset].buffer);
+  }
+  assert.equal(results.length, 1);
+  assert.deepEqual(results[0].zones, pages.flatMap(p => p.zones));
+  assert.deepEqual(results[0].items, pages.flatMap(p => p.items));
+});
+
+test('v2 host rejects skipped pages, stale generation and downgrade before native lookup', async t => {
+  const cursor = { ...request, catalog_version: 2, offset: 1, revision: pages[0].revision, access_generation: '7' };
+  for (const change of [{ offset: 2 }, { access_generation: '6' }, { revision: '0' }, { catalog_version: 1 },
+                        { access_generation: undefined }, { revision: 9007199254740992 }]) {
+    let calls = 0;
+    const { dc, sent, open } = setup(t, async () => { calls++; return JSON.stringify(pages[0]); },
+      undefined, undefined, 'space-network');
+    await open();
+    await dc.onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+    await dc.onmessage({ data: encode({ ...cursor, ...change }) });
+    assert.equal(calls, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(dc.readyState, 'closed');
+  }
 });
 
 test('no pre-answer reads, no malformed offsets, no unbounded frames or TURN', async t => {

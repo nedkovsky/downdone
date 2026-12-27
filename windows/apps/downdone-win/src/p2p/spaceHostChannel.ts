@@ -11,6 +11,7 @@ type Channel = {
 };
 export type PageRequest = {
   spaceId: string; peerId: string; peerKey: string; revision: string | null; offset: number; maxBytes: number;
+  catalogVersion?: 2; accessGeneration?: string;
 };
 
 type MoveRequest = Pick<PageRequest, 'spaceId' | 'peerId' | 'peerKey'> & { operationJson: string };
@@ -67,6 +68,8 @@ export function hostCatalogChannels(
     const dc = pc.createDataChannel('downdone-space-v1', { ordered: true });
     dc.binaryType = 'arraybuffer';
     let verified = false;
+    let catalogVersion: 1 | 2 | undefined;
+    let continuation: { revision: string; offset: number; generation?: string } | undefined;
     let queued = 0;
     let commands = Promise.resolve();
     let queue = Promise.resolve();
@@ -135,15 +138,32 @@ export function hostCatalogChannels(
         return;
       }
       if (type !== 'SPACE_SYNC_REQUEST') return stop();
-      if (revision !== undefined || offset !== undefined) {
-        if (!isRevision(revision) || !Number.isSafeInteger(offset) || offset < 0 || offset > 20000) return stop();
+      const version = request.catalog_version === undefined ? 1 : request.catalog_version;
+      if ((version !== 1 && version !== 2) || (catalogVersion !== undefined && catalogVersion !== version)) return stop();
+      const generation = request.access_generation;
+      if (revision !== undefined || offset !== undefined || generation !== undefined) {
+        // Bind each cursor to the last page on this authenticated connection.
+        if (!continuation || revision !== continuation.revision || offset !== continuation.offset ||
+            generation !== continuation.generation) return stop();
       }
-      const raw = await page({ spaceId, peerId, peerKey, revision: revision ?? null, offset: offset ?? 0, maxBytes });
+      const raw = await page({
+        spaceId, peerId, peerKey, revision: revision ?? null, offset: offset ?? 0, maxBytes,
+        ...(version === 2 && { catalogVersion: 2 as const, accessGeneration: generation }),
+      });
       if (!active()) return;
       const payload = utf8Encode(raw);
       if (payload.byteLength > maxBytes || dc.readyState !== 'open') return stop();
       const snapshot = JSON.parse(raw);
       if (snapshot.type !== 'SPACE_CATALOG_SNAPSHOT' || !isRevision(snapshot.revision)) return stop();
+      if (version === 2 && (snapshot.catalog_version !== 2 || snapshot.space_id !== spaceId ||
+          !isRevision(snapshot.access_generation) || !Array.isArray(snapshot.zones))) return stop();
+      if (version === 1 && (snapshot.catalog_version === 2 || snapshot.zones !== undefined)) return stop();
+      const { next } = snapshot;
+      if (next !== undefined && (!Number.isSafeInteger(next) || next <= snapshot.offset ||
+          next > (version === 2 ? 40000 : 20000))) return stop();
+      catalogVersion = version;
+      continuation = next === undefined ? undefined :
+        { revision: snapshot.revision, offset: next, generation: snapshot.access_generation };
       dc.send(payload);
       const channel = channels.get(peerId)!;
       const sent = BigInt(snapshot.revision);

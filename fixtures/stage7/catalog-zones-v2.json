@@ -1,0 +1,86 @@
+{
+  "pages": [
+    {
+      "type": "SPACE_CATALOG_SNAPSHOT",
+      "catalog_version": 2,
+      "space_id": "space-network",
+      "revision": "9007199254740993",
+      "access_generation": "7",
+      "space": {
+        "title": "Studio",
+        "preferred_view": "board"
+      },
+      "items": [],
+      "zones": [
+        {
+          "zone_id": "zone-a",
+          "title": "Монтаж 🎞",
+          "revision": "3",
+          "board_x": -100.25,
+          "board_y": 40.5,
+          "board_width": 580,
+          "board_height": 290,
+          "board_z_index": 1
+        }
+      ],
+      "offset": 0,
+      "next": 1
+    },
+    {
+      "type": "SPACE_CATALOG_SNAPSHOT",
+      "catalog_version": 2,
+      "space_id": "space-network",
+      "revision": "9007199254740993",
+      "access_generation": "7",
+      "space": {
+        "title": "Studio",
+        "preferred_view": "board"
+      },
+      "items": [],
+      "zones": [
+        {
+          "zone_id": "zone-empty",
+          "title": "Empty",
+          "revision": "3",
+          "board_x": 600,
+          "board_y": 40.5,
+          "board_width": 580,
+          "board_height": 290,
+          "board_z_index": 1
+        }
+      ],
+      "offset": 1,
+      "next": 2
+    },
+    {
+      "type": "SPACE_CATALOG_SNAPSHOT",
+      "catalog_version": 2,
+      "space_id": "space-network",
+      "revision": "9007199254740993",
+      "access_generation": "7",
+      "space": {
+        "title": "Studio",
+        "preferred_view": "board"
+      },
+      "items": [
+        {
+          "item_id": "note-a",
+          "author_device_id": "host-a",
+          "kind": "note",
+          "title": "Take",
+          "note_text": "Scene 1",
+          "zone_id": "zone-a",
+          "item_revision": "4",
+          "access_generation": "7",
+          "board_x": -80.25,
+          "board_y": 60.5,
+          "board_width": 220,
+          "board_height": 120,
+          "board_z_index": 2
+        }
+      ],
+      "zones": [],
+      "offset": 2
+    }
+  ]
+}

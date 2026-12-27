@@ -1652,17 +1652,23 @@ pub fn spaces_host_catalog(
     peer_id: String,
     peer_key: String,
     revision: Option<String>,
+    catalog_version: Option<u8>,
+    access_generation: Option<String>,
     offset: usize,
     max_bytes: usize,
 ) -> Result<String, CommandError> {
-    host::catalog_page(
+    host::catalog_page_for_request(
         &state.shared_spaces_store,
         &state.shared_spaces_identity,
         &space_id,
         &peer_id,
         &peer_key,
-        revision.as_deref(),
-        offset,
+        host::CatalogRequest {
+            catalog_version,
+            access_generation: access_generation.as_deref(),
+            revision: revision.as_deref(),
+            offset,
+        },
         max_bytes,
         Utc::now().timestamp_millis(),
     )

@@ -1920,3 +1920,165 @@ mod host_credentials_tests {
         srv_b.abort();
     }
 }
+
+#[test]
+fn catalog_v2_projects_paginated_world_geometry_and_rechecks_each_cursor() {
+    use downdone_core::spaces::{
+        host::{catalog_page_for_request, CatalogRequest},
+        SpaceBoardPosition, SpaceCanvasLayout, SpaceCanvasZone, SpaceItem, SpaceItemKind,
+        SpaceViewMode,
+    };
+    use serde_json::{json, Value};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = SharedSpaceStore::open(root.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let org = SpaceDeviceIdentity::generate().unwrap();
+    let guest = SpaceDeviceIdentity::generate().unwrap();
+    let link = access
+        .create_space(
+            "Studio",
+            SpaceMode::Board,
+            &org,
+            "Host",
+            None,
+            None,
+            None,
+            1,
+        )
+        .unwrap()
+        .invite_link;
+    let mut doc = store.load_space_document(&link.space_id).unwrap().unwrap();
+    let sid = "space-network";
+    let rev = "9007199254740993";
+    doc.space.space_id = sid.into();
+    doc.space.catalog_revision = rev.parse().unwrap();
+    doc.space.preferred_view = SpaceViewMode::Board;
+    doc.space.access_generation = 7;
+    doc.members[0].access_generation = 7;
+    let mut reader = doc.members[0].clone();
+    reader.device_id = guest.device_id.clone();
+    reader.public_key_b64 = guest.public_key_b64();
+    reader.role = SpaceRole::Viewer;
+    doc.members.push(reader);
+
+    let zone = |id: &str, title: &str, x| SpaceCanvasZone {
+        zone_id: id.into(),
+        title: title.into(),
+        author_device_id: org.device_id.clone(),
+        revision: 3,
+        board_position: SpaceBoardPosition {
+            x,
+            y: 40.5,
+            width: 580.,
+            height: 290.,
+            z_index: 1,
+        },
+    };
+    doc.canvas = Some(SpaceCanvasLayout {
+        schema_version: 1,
+        zones: vec![
+            zone("zone-a", "Монтаж 🎞", -100.25),
+            zone("zone-empty", "Empty", 600.),
+        ],
+    });
+    doc.items.push(SpaceItem {
+        item_id: "note-a".into(),
+        space_id: sid.into(),
+        author_device_id: "host-a".into(),
+        parent_folder_id: None,
+        zone_id: Some("zone-a".into()),
+        title: "Take".into(),
+        note_text: Some("Scene 1".into()),
+        kind: SpaceItemKind::Note,
+        link_url: None,
+        file: None,
+        board_position: Some(SpaceBoardPosition {
+            x: 20.,
+            y: 20.,
+            width: 220.,
+            height: 120.,
+            z_index: 2,
+        }),
+        revision: 4,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        deleted: false,
+    });
+    store.save_space_document(&doc).unwrap();
+    let read = |version, revision: Option<&str>, generation: Option<&str>, offset, max| {
+        catalog_page_for_request(
+            &store,
+            &org,
+            sid,
+            &guest.device_id,
+            &guest.public_key_b64(),
+            CatalogRequest {
+                catalog_version: version,
+                access_generation: generation,
+                revision,
+                offset,
+            },
+            max,
+            100,
+        )
+        .map(|s| {
+            assert!(s.len() <= max.min(65536));
+            serde_json::from_str::<Value>(&s).unwrap()
+        })
+    };
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/stage7/catalog-zones-v2.json"
+    ))
+    .unwrap();
+    for (index, page) in fixture["pages"].as_array().unwrap().iter().enumerate() {
+        let mut expected = page.clone();
+        // JSON integer literals and integral coordinates encoded as f64 are equivalent.
+        for key in ["zones", "items"] {
+            for row in expected[key].as_array_mut().unwrap() {
+                for field in ["board_x", "board_y", "board_width", "board_height"] {
+                    row[field] = json!(row[field].as_f64().unwrap());
+                }
+            }
+        }
+        let budget = expected.to_string().len();
+        let after = (index > 0).then_some(rev);
+        let generation = after.map(|_| "7");
+        assert_eq!(
+            read(Some(2), after, generation, index, budget).unwrap(),
+            expected
+        );
+        assert!(read(Some(2), after, generation, index, budget - 1).is_err());
+    }
+    let flat = read(None, None, None, 0, 65536).unwrap();
+    assert!(flat.get("zones").is_none() && flat.get("catalog_version").is_none());
+    assert_eq!(flat["items"][0]["board_x"], -80.25);
+    assert!(read(Some(2), Some(rev), None, 1, 65536).is_err());
+    assert!(read(Some(2), Some(rev), Some("7"), 4, 65536).is_err());
+    assert_eq!(
+        read(Some(2), Some(rev), Some("6"), 1, 65536).unwrap()["offset"],
+        0
+    );
+
+    // More than a page of zones and no cards. An old cursor must restart at zero.
+    doc.items.clear();
+    doc.space.catalog_revision += 1;
+    doc.canvas.as_mut().unwrap().zones = (0..251)
+        .map(|i| zone(&format!("z-{i}"), "Empty", 0.))
+        .collect();
+    store.save_space_document(&doc).unwrap();
+    let first = read(Some(2), Some(rev), Some("7"), 1, 65536).unwrap();
+    assert_eq!(first["offset"], 0);
+    assert_eq!(first["next"], 250);
+    assert_eq!(first["zones"].as_array().unwrap().len(), 250);
+    let next = || read(Some(2), first["revision"].as_str(), Some("7"), 250, 65536);
+    assert_eq!(next().unwrap()["zones"][0]["zone_id"], "z-250");
+    access.pause_space(sid, &org.device_id, 20).unwrap();
+    assert!(next().is_err());
+    access.reopen_space(sid, &org.device_id, 21).unwrap();
+    assert_eq!(next().unwrap()["offset"], 0);
+    access
+        .deny_or_revoke_member(sid, &org.device_id, &guest.device_id, 22)
+        .unwrap();
+    assert!(next().is_err());
+}
