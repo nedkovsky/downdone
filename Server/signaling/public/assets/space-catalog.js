@@ -30,7 +30,7 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
   let current, latest, version;
   let expected = 0, bytes = 0, restarts = 0;
   let committed = -1n, wanted = -1n, generationFloor = -1n;
-  let awaiting = false;
+  let awaiting = false, draftZoneCommands = false;
   const items = new Set(), zones = new Set();
 
   function request() {
@@ -44,6 +44,7 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
   function resetDraft() {
     current = undefined;
     expected = 0;
+    draftZoneCommands = false;
     items.clear();
     zones.clear();
   }
@@ -95,9 +96,11 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
             ++restarts > 3) invalid();
       }
       resetDraft();
+      draftZoneCommands = v2 && page.zone_commands_version === 1;
       current = { revision, space: { title: space.title, preferred_view: space.preferred_view }, items: [], zones: [],
         ...(v2 && { catalog_version: 2, space_id: page.space_id, access_generation: generation }) };
     }
+    if (!v2 || page.zone_commands_version !== 1) draftZoneCommands = false;
     if (!current || offset !== expected || revision !== current.revision || generation !== current.access_generation ||
         (v2 && page.space_id !== current.space_id) || current.space.title !== space.title ||
         current.space.preferred_view !== space.preferred_view || (pageZones.length && offset !== zones.size) ||
@@ -127,6 +130,10 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
 
   return {
     currentItem(item) { return !awaiting && latest?.items.includes(item) === true; },
+    currentCatalog() { return !awaiting ? latest : undefined; },
+    canSendZoneCommands() {
+      return !awaiting && latest?.catalog_version === 2 && latest?.zone_commands_version === 1;
+    },
     refresh() { if (!awaiting) request(); },
     read(data) {
       if (!(data instanceof ArrayBuffer) || data.byteLength > 262144) invalid();
@@ -153,7 +160,7 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
       }
       if (page.next !== undefined) return request();
       if (BigInt(page.revision) < wanted) return restart();
-      latest = current;
+      latest = draftZoneCommands ? { ...current, zone_commands_version: 1 } : current;
       resetDraft();
       awaiting = false;
       bytes = restarts = 0;

@@ -518,3 +518,320 @@ export async function buildSpaceZoneCommand(join, role, catalog, command) {
   if (frame.length > 4096) throw new Error('Zone command frame too large');
   return { id: opId, frame };
 }
+
+/**
+ * @typedef {{
+ *   id: string,
+ *   frame: Uint8Array,
+ *   spaceId: string,
+ *   deviceId: string,
+ *   publicKeyB64: string,
+ *   accessGeneration: string,
+ * }} PreparedSpaceZoneCommand
+ * @typedef {{
+ *   id: string,
+ *   status: 'applied' | 'duplicate' | 'conflict' | 'denied' | 'timeout' | 'unknown',
+ *   revision?: string,
+ *   prepared: PreparedSpaceZoneCommand,
+ *   synced: boolean,
+ * }} SpaceZoneCommandOutcome
+ */
+
+const ZONE_RESULT_STATUSES = new Set(['applied', 'duplicate', 'conflict', 'denied']);
+
+function parseZoneResult(msg, byteLength) {
+  if (!isPlainObject(msg) || msg.type !== 'SPACE_ZONE_RESULT') return null;
+  if (typeof byteLength !== 'number' || !Number.isFinite(byteLength) || byteLength > 512) return null;
+  if (!isNonBlankIdentifier(msg.id) || typeof msg.status !== 'string' || !ZONE_RESULT_STATUSES.has(msg.status)) {
+    return null;
+  }
+  if (msg.status === 'denied') {
+    if ('revision' in msg) return null;
+    return { id: msg.id, status: 'denied' };
+  }
+  if (!isUint64(msg.revision)) return null;
+  return { id: msg.id, status: msg.status, revision: msg.revision };
+}
+
+function resolveZoneFrameLimit(getMaxMessageSize) {
+  const raw = typeof getMaxMessageSize === 'function' ? getMaxMessageSize() : undefined;
+  const sctp = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 65536;
+  return Math.min(4096, sctp);
+}
+
+/**
+ * Coordinate single-flight sending, ACK correlation, catalog synchronization,
+ * and explicit idempotent retry for guest canvas zone commands.
+ */
+export function createSpaceZoneSender({
+  getSession,
+  getRole,
+  getChannel,
+  getMaxMessageSize,
+  reader,
+  timeoutMs = 10000,
+  syncFallbackMs = 50,
+}) {
+  let epoch = 0;
+  let signing = false;
+  let pending = null;
+  let latestRevision = -1n;
+
+  function clearTimers(entry) {
+    if (!entry) return;
+    if (entry.ackTimer !== undefined) clearTimeout(entry.ackTimer);
+    if (entry.syncTimer !== undefined) clearTimeout(entry.syncTimer);
+    entry.ackTimer = entry.syncTimer = undefined;
+  }
+
+  function settle(entry, outcome) {
+    if (pending !== entry) return;
+    clearTimers(entry);
+    pending = null;
+    entry.resolve(outcome);
+  }
+
+  function requestRefreshSafe() {
+    try { reader?.refresh(); } catch {}
+  }
+
+  function sessionSnapshot() {
+    const join = getSession?.();
+    if (!isPlainObject(join)) return null;
+    if (!isNonBlankIdentifier(join.spaceId) || !isNonBlankIdentifier(join.deviceId) ||
+        typeof join.publicKeyB64 !== 'string' || !join.publicKeyB64) {
+      return null;
+    }
+    return { join, spaceId: join.spaceId, deviceId: join.deviceId, publicKeyB64: join.publicKeyB64 };
+  }
+
+  function matchesIdentity(prepared, session, catalog) {
+    return prepared.spaceId === session.spaceId &&
+      prepared.deviceId === session.deviceId &&
+      prepared.publicKeyB64 === session.publicKeyB64 &&
+      prepared.accessGeneration === catalog.access_generation;
+  }
+
+  function canSend() {
+    const session = sessionSnapshot();
+    const dc = getChannel?.();
+    return !!session && getRole?.() === 'member' && dc?.readyState === 'open' &&
+      !signing && !pending && reader?.canSendZoneCommands?.() === true;
+  }
+
+  function dispatchPrepared(prepared, channel, startEpoch) {
+    const limit = resolveZoneFrameLimit(getMaxMessageSize);
+    if (prepared.frame.byteLength === 0 || prepared.frame.byteLength > limit) {
+      throw new Error('Zone command frame exceeds channel limit');
+    }
+    if (epoch !== startEpoch || getChannel?.() !== channel || channel.readyState !== 'open') {
+      throw new Error('Channel changed before send');
+    }
+    return new Promise((resolve, reject) => {
+      const entry = {
+        id: prepared.id,
+        channel,
+        prepared,
+        ack: null,
+        targetRevision: -1n,
+        ackTimer: undefined,
+        syncTimer: undefined,
+        resolve,
+      };
+      pending = entry;
+      try {
+        channel.send(prepared.frame);
+      } catch (err) {
+        if (pending === entry) pending = null;
+        reject(err);
+        return;
+      }
+      entry.ackTimer = setTimeout(() => {
+        if (pending !== entry) return;
+        requestRefreshSafe();
+        if (entry.ack) {
+          settle(entry, {
+            id: entry.id,
+            status: entry.ack.status,
+            revision: entry.ack.revision,
+            prepared: entry.prepared,
+            synced: latestRevision >= entry.targetRevision,
+          });
+        } else {
+          settle(entry, {
+            id: entry.id,
+            status: 'timeout',
+            prepared: entry.prepared,
+            synced: false,
+          });
+        }
+      }, timeoutMs);
+    });
+  }
+
+  async function send(command) {
+    const session = sessionSnapshot();
+    const dc = getChannel?.();
+    const catalog = reader?.currentCatalog?.();
+    if (!session || getRole?.() !== 'member' || dc?.readyState !== 'open' ||
+        signing || pending || reader?.canSendZoneCommands?.() !== true || !catalog) {
+      throw new Error('Zone commands are unavailable');
+    }
+    const startEpoch = epoch;
+    const accessGeneration = catalog.access_generation;
+    signing = true;
+    let built;
+    try {
+      built = await buildSpaceZoneCommand(session.join, 'member', catalog, command);
+    } finally {
+      signing = false;
+    }
+    const currentSession = sessionSnapshot();
+    const currentCatalog = reader?.currentCatalog?.();
+    if (epoch !== startEpoch || !currentSession || getRole?.() !== 'member' ||
+        getChannel?.() !== dc || dc.readyState !== 'open' || pending ||
+        reader?.canSendZoneCommands?.() !== true || !currentCatalog ||
+        currentSession.spaceId !== session.spaceId ||
+        currentSession.deviceId !== session.deviceId ||
+        currentSession.publicKeyB64 !== session.publicKeyB64 ||
+        currentCatalog.access_generation !== accessGeneration) {
+      throw new Error('Session or catalog changed during signing');
+    }
+    /** @type {PreparedSpaceZoneCommand} */
+    const prepared = {
+      id: built.id,
+      frame: new Uint8Array(built.frame),
+      spaceId: session.spaceId,
+      deviceId: session.deviceId,
+      publicKeyB64: session.publicKeyB64,
+      accessGeneration,
+    };
+    return dispatchPrepared(prepared, dc, startEpoch);
+  }
+
+  async function retry(prepared) {
+    if (!isPlainObject(prepared) || !isNonBlankIdentifier(prepared.id) ||
+        !(prepared.frame instanceof Uint8Array) ||
+        !isNonBlankIdentifier(prepared.spaceId) || !isNonBlankIdentifier(prepared.deviceId) ||
+        typeof prepared.publicKeyB64 !== 'string' || !prepared.publicKeyB64 ||
+        !isUint64(prepared.accessGeneration)) {
+      throw new Error('Invalid prepared zone command');
+    }
+    const session = sessionSnapshot();
+    const dc = getChannel?.();
+    const catalog = reader?.currentCatalog?.();
+    if (!session || getRole?.() !== 'member' || dc?.readyState !== 'open' ||
+        signing || pending || reader?.canSendZoneCommands?.() !== true || !catalog) {
+      throw new Error('Zone commands are unavailable');
+    }
+    if (!matchesIdentity(prepared, session, catalog)) {
+      throw new Error('Prepared zone command does not match the active session');
+    }
+    /** @type {PreparedSpaceZoneCommand} */
+    const snapshot = {
+      id: prepared.id,
+      frame: new Uint8Array(prepared.frame),
+      spaceId: prepared.spaceId,
+      deviceId: prepared.deviceId,
+      publicKeyB64: prepared.publicKeyB64,
+      accessGeneration: prepared.accessGeneration,
+    };
+    return dispatchPrepared(snapshot, dc, epoch);
+  }
+
+  function handleResult(msg, sourceChannel, byteLength) {
+    const parsed = parseZoneResult(msg, byteLength);
+    if (!parsed) return false;
+    const entry = pending;
+    if (!entry || entry.ack || sourceChannel !== entry.channel || parsed.id !== entry.id) {
+      return false;
+    }
+    if (parsed.status === 'denied') {
+      settle(entry, {
+        id: entry.id,
+        status: 'denied',
+        prepared: entry.prepared,
+        synced: true,
+      });
+      return true;
+    }
+    const targetRev = BigInt(parsed.revision);
+    if (parsed.status === 'conflict') {
+      const synced = latestRevision >= targetRev;
+      if (!synced) requestRefreshSafe();
+      settle(entry, {
+        id: entry.id,
+        status: 'conflict',
+        revision: parsed.revision,
+        prepared: entry.prepared,
+        synced,
+      });
+      return true;
+    }
+    if (latestRevision >= targetRev) {
+      settle(entry, {
+        id: entry.id,
+        status: parsed.status,
+        revision: parsed.revision,
+        prepared: entry.prepared,
+        synced: true,
+      });
+      return true;
+    }
+    entry.ack = parsed;
+    entry.targetRevision = targetRev;
+    if (parsed.status === 'duplicate') {
+      requestRefreshSafe();
+    } else {
+      entry.syncTimer = setTimeout(() => {
+        if (pending === entry && entry.ack && latestRevision < entry.targetRevision) {
+          requestRefreshSafe();
+        }
+      }, syncFallbackMs);
+    }
+    return true;
+  }
+
+  function onCatalogPublished(catalog) {
+    if (isPlainObject(catalog) && isUint64(catalog.revision)) {
+      const rev = BigInt(catalog.revision);
+      if (rev > latestRevision) latestRevision = rev;
+    }
+    const entry = pending;
+    if (entry?.ack && latestRevision >= entry.targetRevision) {
+      settle(entry, {
+        id: entry.id,
+        status: entry.ack.status,
+        revision: entry.ack.revision,
+        prepared: entry.prepared,
+        synced: true,
+      });
+    }
+  }
+
+  function reset() {
+    epoch += 1;
+    latestRevision = -1n;
+    const entry = pending;
+    if (entry) {
+      if (entry.ack) {
+        settle(entry, {
+          id: entry.id,
+          status: entry.ack.status,
+          revision: entry.ack.revision,
+          prepared: entry.prepared,
+          synced: false,
+        });
+      } else {
+        settle(entry, {
+          id: entry.id,
+          status: 'unknown',
+          prepared: entry.prepared,
+          synced: false,
+        });
+      }
+    }
+  }
+
+  return { canSend, send, retry, handleResult, onCatalogPublished, reset };
+}

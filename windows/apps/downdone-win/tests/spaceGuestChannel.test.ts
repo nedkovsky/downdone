@@ -293,3 +293,245 @@ test('v2 generation can advance without a catalog edit, but cannot roll back acr
   reader.read(frame({ ...header, access_generation: '8' }));
   assert.equal(results[0].access_generation, '8');
 });
+
+test('catalogReader tracks zone_commands_version strictly across pages and single-card replacements', () => {
+  const toBuf = (obj: unknown) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(obj));
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  };
+  const v2Base = {
+    type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, space_id: 'space-zone',
+    revision: '10', access_generation: '7', offset: 0,
+    space: { title: 'Zones', preferred_view: 'board' }, zones: [],
+    items: [{
+      item_id: 'c1', author_device_id: 'host', kind: 'note', title: 'Card',
+      item_revision: '1', access_generation: '7',
+      board_x: 0, board_y: 0, board_width: 120, board_height: 80, board_z_index: 1,
+    }],
+  };
+  for (const badFlag of [undefined, '1', true, 2, 0, null, {}]) {
+    const out: SpaceCatalog[] = [];
+    const r = catalogReader(() => {}, s => out.push(s), undefined, 'space-zone');
+    r.refresh();
+    r.read(toBuf({ ...v2Base, ...(badFlag === undefined ? {} : { zone_commands_version: badFlag }) }));
+    assert.equal(out.length, 1);
+    assert.equal(out[0].zone_commands_version, undefined);
+    assert.equal(r.canSendZoneCommands(), false);
+  }
+  const mixedOut: SpaceCatalog[] = [];
+  const mixed = catalogReader(() => {}, s => mixedOut.push(s), undefined, 'space-zone');
+  mixed.refresh();
+  mixed.read(toBuf({ ...v2Base, next: 1, zone_commands_version: 1 }));
+  assert.equal(mixed.canSendZoneCommands(), false);
+  mixed.read(toBuf({ ...v2Base, offset: 1, items: [] }));
+  assert.equal(mixedOut.length, 1);
+  assert.equal(mixed.canSendZoneCommands(), false);
+
+  const okOut: SpaceCatalog[] = [];
+  const ok = catalogReader(() => {}, s => okOut.push(s), undefined, 'space-zone');
+  ok.refresh();
+  ok.read(toBuf({ ...v2Base, next: 1, zone_commands_version: 1 }));
+  assert.equal(ok.canSendZoneCommands(), false);
+  ok.read(toBuf({ ...v2Base, offset: 1, items: [], zone_commands_version: 1 }));
+  assert.equal(okOut[0].zone_commands_version, 1);
+  assert.equal(ok.canSendZoneCommands(), true);
+  ok.read(toBuf({
+    type: 'SPACE_CATALOG_CHANGED', base: '10', revision: '11',
+    replacement: { ...v2Base.items[0], item_revision: '2', title: 'Updated' },
+  }));
+  assert.equal(okOut[1].zone_commands_version, 1);
+  assert.equal(ok.canSendZoneCommands(), true);
+  ok.refresh();
+  assert.equal(ok.canSendZoneCommands(), false);
+  assert.equal(ok.currentCatalog(), undefined);
+  ok.read(toBuf({ ...v2Base, revision: '12', offset: 0 }));
+  assert.equal(ok.canSendZoneCommands(), false);
+
+  // Invalid SPACE_ZONE_RESULT frames are ignored without closing/throwing.
+  const zResults: unknown[] = [];
+  const zr = catalogReader(() => {}, () => {}, undefined, 'space-zone', 65536, res => zResults.push(res));
+  zr.read(toBuf({ type: 'SPACE_ZONE_RESULT', id: 'op-1', status: 'applied' }));
+  zr.read(toBuf({ type: 'SPACE_ZONE_RESULT', id: 'op-1', status: 'denied', revision: '5' }));
+  zr.read(toBuf({ type: 'SPACE_ZONE_RESULT', id: 'op-1', status: 'applied', revision: 5 }));
+  zr.read(toBuf({ type: 'SPACE_ZONE_RESULT', id: 'op-1', status: 'applied', revision: '5', pad: 'x'.repeat(520) }));
+  assert.equal(zResults.length, 0);
+  zr.read(toBuf({ type: 'SPACE_ZONE_RESULT', id: 'op-1', status: 'denied' }));
+  zr.read(toBuf({ type: 'SPACE_ZONE_RESULT', id: 'op-2', status: 'duplicate', revision: '18446744073709551615' }));
+  assert.deepEqual(zResults, [
+    { id: 'op-1', status: 'denied' },
+    { id: 'op-2', status: 'duplicate', revision: '18446744073709551615' },
+  ]);
+});
+
+test('Windows guest signs and sends all 8 zone actions, verifies signatures above 2^53, handles races/retry/revoke',
+  { timeout: 10000 }, async t => {
+    const { canonicalOperationBytes } = await import('../../../../Server/signaling/public/assets/space-join.js');
+    const toBuf = (obj: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(obj));
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    };
+    const makeGuest = async (role: 'member' | 'viewer' = 'member', maxMessageSize = 65536, zoneTimeoutMs = 150) => {
+      const events: unknown[] = [];
+      const writes: Array<Record<string, unknown>> = [];
+      const rawFrames: Uint8Array[] = [];
+      const bus = new EventEmitter();
+      const outgoing = on(bus, 'join');
+      const socket = { send: (raw: string) => bus.emit('join', JSON.parse(raw)), close() {} };
+      const incoming = (msg: unknown) => (socket as unknown as { onmessage: (e: { data: string }) => void }).onmessage({ data: JSON.stringify(msg) });
+      const peer = { sctp: { maxMessageSize }, close() {}, ondatachannel: (_e: unknown) => {} };
+      const channel = {
+        label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null,
+        readyState: 'open', binaryType: '',
+        onopen: () => {}, onmessage: (_e: { data: ArrayBuffer }) => {}, onclose: () => {}, onerror: () => {},
+        close() { this.readyState = 'closed'; },
+        send(data: Uint8Array) {
+          rawFrames.push(new Uint8Array(data));
+          writes.push(parse(data));
+        },
+      };
+      const guest = connectSpaceGuest(
+        'https://dd.denbych.com/space/space-zwin?i=demo#' + randomBytes(32).toString('base64url'),
+        'WinGuest', '0023', e => events.push(e),
+        () => peer as unknown as RTCPeerConnection,
+        () => socket as unknown as WebSocket,
+        { zoneTimeoutMs, zoneSyncFallbackMs: 20 },
+      );
+      t.after(guest.close);
+      incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+      const { deviceId, publicKeyB64 } = (await outgoing.next()).value[0];
+      incoming({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+      incoming({ type: 'SPACE_ADMITTED', peerId: deviceId, role, organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+      peer.ondatachannel({ channel });
+      const publish = (rev: string, gen = '18446744073709551615', extra: Record<string, unknown> = {}) => {
+        channel.onmessage({
+          data: toBuf({
+            type: 'SPACE_CATALOG_SNAPSHOT',
+            catalog_version: 2,
+            zone_commands_version: 1,
+            space_id: 'space-zwin',
+            revision: rev,
+            access_generation: gen,
+            offset: 0,
+            space: { title: 'Zones', preferred_view: 'board' },
+            zones: [
+              { zone_id: 'z-a', title: 'Alpha', revision: '9007199254740993', board_x: 0, board_y: 0, board_width: 400, board_height: 300, board_z_index: 1 },
+              { zone_id: 'z-b', title: 'Beta', revision: '5', board_x: 500, board_y: 0, board_width: 400, board_height: 300, board_z_index: 2 },
+            ],
+            items: [
+              { item_id: 'i-free', author_device_id: 'host', kind: 'note', title: 'Free', item_revision: '0', access_generation: gen, board_x: 10, board_y: 10, board_width: 100, board_height: 60, board_z_index: 3 },
+              { item_id: 'i-in-a', author_device_id: 'host', kind: 'note', title: 'In A', zone_id: 'z-a', item_revision: '9007199254740995', access_generation: gen, board_x: 20, board_y: 20, board_width: 100, board_height: 60, board_z_index: 4 },
+            ],
+            ...extra,
+          }),
+        });
+      };
+      const notifyAndPublish = (rev: string, gen = '18446744073709551615') => {
+        channel.onmessage({ data: toBuf({ type: 'SPACE_CATALOG_CHANGED', revision: rev }) });
+        publish(rev, gen);
+      };
+      return { guest, events, writes, rawFrames, channel, incoming, deviceId, publicKeyB64, publish, notifyAndPublish };
+    };
+
+    const g = await makeGuest('member');
+    assert.equal(g.guest.canSendZoneCommands(), false);
+    g.publish('10');
+    assert.equal(g.guest.canSendZoneCommands(), true);
+    const key = await crypto.subtle.importKey('raw', Buffer.from(g.publicKeyB64, 'base64url'),
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+
+    const actions = [
+      { action: 'create_zone' as const, zone_id: 'z-c', title: 'Gamma', board_position: { x: 0, y: 400, width: 200, height: 150, z_index: 5 } },
+      { action: 'rename_zone' as const, zone_id: 'z-a', title: 'Alpha 2' },
+      { action: 'move_zone' as const, zone_id: 'z-a', world_origin: { x: -12.5, y: 34.25 } },
+      { action: 'put_item_in_zone' as const, item_id: 'i-free', target_zone_id: 'z-a' },
+      { action: 'transfer_item_zone' as const, item_id: 'i-in-a', source_zone_id: 'z-a', target_zone_id: 'z-b' },
+      { action: 'extract_item_from_zone' as const, item_id: 'i-in-a', source_zone_id: 'z-a' },
+      { action: 'move_canvas_item' as const, item_id: 'i-in-a', target_world_origin: { x: 55, y: 66 } },
+      { action: 'dissolve_zone' as const, zone_id: 'z-b' },
+    ];
+    let rev = 10n;
+    for (const cmd of actions) {
+      rev += 1n;
+      const before = g.writes.length;
+      const promise = g.guest.sendZoneCommand(cmd);
+      assert.equal(g.guest.canSendZoneCommands(), false);
+      while (g.writes.length === before) await new Promise(r => setTimeout(r, 1));
+      const msg = g.writes.at(-1)!;
+      assert.equal(msg.type, 'SPACE_ZONE_COMMAND');
+      const rawOp = msg.operation as string;
+      const op = JSON.parse(rawOp);
+      assert.equal(op.action, cmd.action);
+      assert.equal(op.space_id, 'space-zwin');
+      assert.equal(op.author_device_id, g.deviceId);
+      assert.ok(!('sequence' in op));
+      assert.match(rawOp, /"access_generation":18446744073709551615/);
+      const isZoneLevel = ['create_zone', 'rename_zone', 'move_zone', 'dissolve_zone'].includes(cmd.action);
+      assert.equal('target_item_id' in op, !isZoneLevel);
+      const baseDigits = (/"base_item_revision":(0|[1-9]\d{0,19})/.exec(rawOp) ?? [])[1];
+      const genDigits = (/"access_generation":(0|[1-9]\d{0,19})/.exec(rawOp) ?? [])[1];
+      const canonical = await canonicalOperationBytes({
+        ...op, base_item_revision: baseDigits, access_generation: genDigits,
+      });
+      assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key,
+        Buffer.from(op.signature_b64, 'base64url'), canonical));
+      // Foreign / malformed results are ignored.
+      g.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id: 'foreign', status: 'applied', revision: String(rev) }) });
+      g.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied' }) });
+      g.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'denied', revision: String(rev) }) });
+      g.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied', revision: String(rev) }) });
+      g.notifyAndPublish(String(rev));
+      const out = await promise;
+      assert.equal(out.status, 'applied');
+      assert.equal(out.revision, String(rev));
+      assert.equal(out.synced, true);
+    }
+
+    // Foreign rename denied without revision, conflict without auto-retry, timeout, revoke -> unknown.
+    {
+      const before = g.writes.length;
+      const p = g.guest.sendZoneCommand({ action: 'rename_zone', zone_id: 'z-a', title: 'Other' });
+      while (g.writes.length === before) await new Promise(r => setTimeout(r, 1));
+      const id = JSON.parse(g.writes.at(-1)!.operation as string).op_id;
+      g.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id, status: 'denied' }) });
+      const out = await p;
+      assert.equal(out.status, 'denied');
+      assert.equal(out.revision, undefined);
+      assert.equal(out.synced, true);
+    }
+    {
+      const before = g.writes.length;
+      const p = g.guest.sendZoneCommand({ action: 'move_zone', zone_id: 'z-a', world_origin: { x: 1, y: 2 } });
+      while (g.writes.length === before) await new Promise(r => setTimeout(r, 1));
+      const id = JSON.parse(g.writes.at(-1)!.operation as string).op_id;
+      g.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id, status: 'conflict', revision: '99' }) });
+      const out = await p;
+      assert.equal(out.status, 'conflict');
+      assert.equal(out.revision, '99');
+      assert.equal(out.synced, false);
+      assert.deepEqual(g.writes.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
+      g.publish('99');
+    }
+    // Revoke before ACK produces unknown and rejects retry on a new temporary guest session.
+    {
+      const before = g.writes.length;
+      const p = g.guest.sendZoneCommand({ action: 'dissolve_zone', zone_id: 'z-a' });
+      while (g.writes.length === before) await new Promise(r => setTimeout(r, 1));
+      g.incoming({ type: 'SPACE_PEER_REVOKED', peerId: g.deviceId });
+      const out = await p;
+      assert.equal(out.status, 'unknown');
+      assert.equal(out.synced, false);
+      const second = await makeGuest('member');
+      second.publish('99');
+      await assert.rejects(() => second.guest.retryZoneCommand(out.prepared));
+    }
+
+    // Viewer and small SCTP limit reject sending.
+    const viewer = await makeGuest('viewer');
+    viewer.publish('1');
+    assert.equal(viewer.guest.canSendZoneCommands(), false);
+    await assert.rejects(() => viewer.guest.sendZoneCommand({ action: 'dissolve_zone', zone_id: 'z-a' }));
+
+    const tiny = await makeGuest('member', 80);
+    tiny.publish('1');
+    await assert.rejects(() => tiny.guest.sendZoneCommand({ action: 'dissolve_zone', zone_id: 'z-a' }));
+  });

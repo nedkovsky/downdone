@@ -3,6 +3,7 @@ export interface SpaceCatalog {
   space: { title: string; preferred_view: 'board' | 'list' };
   items: Array<Record<string, unknown> & { item_id: string }>;
   catalog_version?: 2;
+  zone_commands_version?: 1;
   space_id?: string;
   access_generation?: string;
   zones: Array<{
@@ -22,6 +23,8 @@ export function createCatalogReader(
   spaceId?: string, maxFrameBytes?: number,
 ): {
   currentItem(item: SpaceCatalog['items'][number]): boolean;
+  currentCatalog(): SpaceCatalog | undefined;
+  canSendZoneCommands(): boolean;
   refresh(): void;
   read(data: unknown): unknown;
 };

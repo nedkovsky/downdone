@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash, webcrypto } from 'node:crypto';
 import {
-  buildSpaceJoin, buildSpaceMove, buildSpaceZoneCommand, canMoveCard,
+  buildSpaceJoin, buildSpaceMove, buildSpaceZoneCommand, canMoveCard, createSpaceZoneSender,
 } from '../public/assets/space-join.js';
+import { createCatalogReader } from '../public/assets/space-catalog.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -516,3 +517,375 @@ console.log('PASS  Moving a zone with 100 cards emits one compact frame without 
   await assert.rejects(() => buildSpaceMove(join, 'member', zoned, 0, 0));
 }
 console.log('PASS  Legacy buildSpaceMove outside zones still works');
+
+// 10. Shared createCatalogReader zone_commands_version flag matrix.
+{
+  const toBuf = obj => {
+    const bytes = encoder.encode(JSON.stringify(obj));
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  };
+  const v2Page = (extra = {}) => ({
+    type: 'SPACE_CATALOG_SNAPSHOT',
+    catalog_version: 2,
+    space_id: fixture.catalog.space_id,
+    revision: '10',
+    access_generation: '7',
+    offset: 0,
+    space: { title: 'Board', preferred_view: 'board' },
+    zones: [],
+    items: [{
+      item_id: 'c1', author_device_id: 'host', kind: 'note', title: 'Card 1',
+      item_revision: '1', access_generation: '7',
+      board_x: 0, board_y: 0, board_width: 100, board_height: 60, board_z_index: 1,
+    }],
+    ...extra,
+  });
+
+  // v1 disables zone commands.
+  {
+    let pub;
+    const r = createCatalogReader(() => {}, s => pub = s, fixture.catalog.space_id);
+    r.refresh();
+    assert.equal(r.canSendZoneCommands(), false);
+    r.read(toBuf({
+      type: 'SPACE_CATALOG_SNAPSHOT', revision: '1', offset: 0,
+      space: { title: 'Board', preferred_view: 'board' }, items: [{ item_id: 'c1' }],
+    }));
+    assert.equal(pub.zone_commands_version, undefined);
+    assert.equal(r.canSendZoneCommands(), false);
+  }
+
+  // v2 missing flag and invalid flag types keep read working and disable writes.
+  for (const flagValue of [undefined, '1', true, 2, 0, 1.5, null, {}]) {
+    let pub;
+    const r = createCatalogReader(() => {}, s => pub = s, fixture.catalog.space_id);
+    r.refresh();
+    const page = v2Page(flagValue === undefined ? {} : { zone_commands_version: flagValue });
+    r.read(toBuf(page));
+    assert.ok(pub, `Expected read to succeed for flag=${JSON.stringify(flagValue)}`);
+    assert.equal(pub.zone_commands_version, undefined);
+    assert.equal(r.canSendZoneCommands(), false);
+  }
+
+  // Mixed pages ([1, undefined] and [undefined, 1]) disable writes.
+  for (const [first, second] of [[1, undefined], [undefined, 1], [1, '1'], [1, true], [1, 2]]) {
+    let pub;
+    const r = createCatalogReader(() => {}, s => pub = s, fixture.catalog.space_id);
+    r.refresh();
+    r.read(toBuf(v2Page({
+      next: 1,
+      ...(first !== undefined ? { zone_commands_version: first } : {}),
+    })));
+    assert.equal(r.canSendZoneCommands(), false);
+    r.read(toBuf(v2Page({
+      offset: 1, items: [],
+      ...(second !== undefined ? { zone_commands_version: second } : {}),
+    })));
+    assert.ok(pub);
+    assert.equal(r.canSendZoneCommands(), false);
+  }
+
+  // All pages === 1 enables writes, stays false while refreshing, resets on offset 0, preserves on replacement.
+  {
+    const published = [];
+    const r = createCatalogReader(() => {}, s => published.push(s), fixture.catalog.space_id);
+    r.refresh();
+    r.read(toBuf(v2Page({ next: 1, zone_commands_version: 1 })));
+    assert.equal(r.canSendZoneCommands(), false, 'Partial snapshot must not enable writes');
+    r.read(toBuf(v2Page({ offset: 1, items: [], zone_commands_version: 1 })));
+    assert.equal(published.length, 1);
+    assert.equal(published[0].zone_commands_version, 1);
+    assert.equal(r.canSendZoneCommands(), true);
+
+    // Single-card replacement preserves zone_commands_version: 1.
+    r.read(toBuf({
+      type: 'SPACE_CATALOG_CHANGED', base: '10', revision: '11',
+      replacement: { ...v2Page().items[0], item_revision: '2', title: 'Renamed' },
+    }));
+    assert.equal(published.length, 2);
+    assert.equal(published[1].zone_commands_version, 1);
+    assert.equal(r.canSendZoneCommands(), true);
+
+    // Starting a refresh disables writes until the new snapshot finishes.
+    r.refresh();
+    assert.equal(r.canSendZoneCommands(), false);
+    assert.equal(r.currentCatalog(), undefined);
+
+    // Restart with offset:0 without flag clears the previous flag.
+    r.read(toBuf(v2Page({ revision: '12', next: 1, zone_commands_version: 1 })));
+    r.read(toBuf(v2Page({ revision: '13', offset: 0 })));
+    assert.equal(r.canSendZoneCommands(), false);
+    assert.equal(published.at(-1).zone_commands_version, undefined);
+  }
+}
+console.log('PASS  createCatalogReader zone_commands_version matrix and replacement preservation');
+
+// 11. createSpaceZoneSender full lifecycle across all 8 actions, races, errors, timeouts, and retry.
+{
+  const toBuf = obj => {
+    const bytes = encoder.encode(JSON.stringify(obj));
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  };
+  const makeHarness = async ({ role = 'member', maxMessageSize = 65536, timeoutMs = 150, syncFallbackMs = 20 } = {}) => {
+    const session = await buildSpaceJoin({
+      spaceId: fixture.catalog.space_id,
+      inviteId: TEST_INVITE,
+      secretB64: TEST_SECRET,
+      nonce: 'nonce-sender',
+      displayName: 'Sender',
+      pin: TEST_PIN,
+    });
+    const sent = [];
+    const requests = [];
+    let currentRole = role;
+    let activeSession = session;
+    let currentMax = maxMessageSize;
+    const dc = {
+      readyState: 'open',
+      send(frame) { sent.push(new Uint8Array(frame)); },
+      close() { this.readyState = 'closed'; },
+    };
+    let activeDc = dc;
+    let sender;
+    const reader = createCatalogReader(
+      frame => requests.push(JSON.parse(decoder.decode(frame))),
+      catalog => sender?.onCatalogPublished(catalog),
+      fixture.catalog.space_id,
+      maxMessageSize,
+    );
+    sender = createSpaceZoneSender({
+      getSession: () => activeSession,
+      getRole: () => currentRole,
+      getChannel: () => activeDc,
+      getMaxMessageSize: () => currentMax,
+      reader,
+      timeoutMs,
+      syncFallbackMs,
+    });
+    const publishSnapshot = (extra = {}) => {
+      reader.refresh();
+      const base = clone(fixture.catalog);
+      reader.read(toBuf({
+        type: 'SPACE_CATALOG_SNAPSHOT',
+        catalog_version: 2,
+        zone_commands_version: 1,
+        space_id: base.space_id,
+        revision: extra.revision ?? '10',
+        access_generation: extra.access_generation ?? base.access_generation,
+        offset: 0,
+        space: { title: 'Board', preferred_view: 'board' },
+        zones: extra.zones ?? base.zones,
+        items: extra.items ?? base.items,
+        ...(extra.extra ?? {}),
+      }));
+    };
+    const emitResult = (obj, source = dc, overrideBytes) => {
+      const raw = overrideBytes ?? encoder.encode(JSON.stringify(obj));
+      return sender.handleResult(obj, source, raw.byteLength);
+    };
+    return {
+      session, dc, sent, requests, reader, sender, publishSnapshot, emitResult,
+      setRole: v => { currentRole = v; },
+      setSession: v => { activeSession = v; },
+      setChannel: v => { activeDc = v; },
+      setMax: v => { currentMax = v; },
+    };
+  };
+
+  // All 8 actions succeed through sender with applied + catalog sync.
+  {
+    const h = await makeHarness();
+    h.publishSnapshot({ revision: '10' });
+    let rev = 10n;
+    const commands = [
+      { action: 'create_zone', zone_id: 'zone-new', title: 'New', board_position: { x: 0, y: 0, width: 100, height: 80, z_index: 1 } },
+      { action: 'rename_zone', zone_id: 'zone-alpha', title: 'Alpha 2' },
+      { action: 'move_zone', zone_id: 'zone-alpha', world_origin: { x: 5, y: 6 } },
+      { action: 'put_item_in_zone', item_id: 'note-unzoned', target_zone_id: 'zone-alpha' },
+      { action: 'transfer_item_zone', item_id: 'note-in-alpha', source_zone_id: 'zone-alpha', target_zone_id: 'zone-beta' },
+      { action: 'extract_item_from_zone', item_id: 'note-in-alpha', source_zone_id: 'zone-alpha' },
+      { action: 'move_canvas_item', item_id: 'note-unzoned', target_world_origin: { x: 1, y: 2 } },
+      { action: 'dissolve_zone', zone_id: 'zone-alpha' },
+    ];
+    for (const cmd of commands) {
+      rev += 1n;
+      const pending = h.sender.send(cmd);
+      assert.equal(h.sender.canSend(), false);
+      // Wait for async signing + send.
+      while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+      const frame = h.sent.pop();
+      const env = JSON.parse(decoder.decode(frame));
+      const op = JSON.parse(env.operation);
+      assert.equal(env.type, 'SPACE_ZONE_COMMAND');
+      assert.equal(op.action, cmd.action);
+      // Ignore invalid / foreign / wrong-channel / oversized results before real ACK.
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: 'other-id', status: 'applied', revision: String(rev) }), false);
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied', revision: String(rev) }, {}), false);
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied' }), false);
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied', revision: Number(rev) }), false);
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'denied', revision: String(rev) }), false);
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'unknown', revision: String(rev) }), false);
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied', revision: String(rev) }, h.dc, new Uint8Array(513)), false);
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied', revision: String(rev) }), true);
+      // Second duplicate ACK while awaiting sync is ignored.
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'duplicate', revision: String(rev) }), false);
+      h.publishSnapshot({ revision: String(rev) });
+      const out = await pending;
+      assert.equal(out.status, 'applied');
+      assert.equal(out.revision, String(rev));
+      assert.equal(out.synced, true);
+      assert.equal(h.sender.canSend(), true);
+    }
+  }
+
+  // Viewer cannot send.
+  {
+    const h = await makeHarness({ role: 'viewer' });
+    h.publishSnapshot({ revision: '1' });
+    assert.equal(h.sender.canSend(), false);
+    await assert.rejects(() => h.sender.send({ action: 'dissolve_zone', zone_id: 'zone-alpha' }));
+  }
+
+  // Foreign rename/dissolve returns denied without revision and leaves model intact.
+  {
+    const h = await makeHarness();
+    h.publishSnapshot({ revision: '20' });
+    for (const cmd of [
+      { action: 'rename_zone', zone_id: 'zone-alpha', title: 'Hijack' },
+      { action: 'dissolve_zone', zone_id: 'zone-alpha' },
+    ]) {
+      const p = h.sender.send(cmd);
+      while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+      const id = JSON.parse(JSON.parse(decoder.decode(h.sent.pop())).operation).op_id;
+      const reqCountBefore = h.requests.length;
+      assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id, status: 'denied' }), true);
+      const out = await p;
+      assert.equal(out.status, 'denied');
+      assert.equal(out.revision, undefined);
+      assert.equal(out.synced, true);
+      assert.equal(h.requests.length, reqCountBefore);
+    }
+  }
+
+  // Large UInt64 ACK + missed SPACE_CATALOG_CHANGED triggers fallback refresh.
+  {
+    const h = await makeHarness({ syncFallbackMs: 15, timeoutMs: 300 });
+    h.publishSnapshot({ revision: OVER_SAFE });
+    const p = h.sender.send({ action: 'move_zone', zone_id: 'zone-alpha', world_origin: { x: 1, y: 2 } });
+    while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+    const id = JSON.parse(JSON.parse(decoder.decode(h.sent.pop())).operation).op_id;
+    const reqBefore = h.requests.length;
+    assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id, status: 'applied', revision: UINT64_MAX }), true);
+    await new Promise(r => setTimeout(r, 35));
+    assert(h.requests.length > reqBefore, 'Expected fallback refresh when SPACE_CATALOG_CHANGED is missed');
+    h.reader.read(toBuf({
+      type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
+      space_id: fixture.catalog.space_id, revision: UINT64_MAX, access_generation: '7',
+      offset: 0, space: { title: 'Board', preferred_view: 'board' },
+      zones: fixture.catalog.zones, items: fixture.catalog.items,
+    }));
+    const out = await p;
+    assert.equal(out.status, 'applied');
+    assert.equal(out.revision, UINT64_MAX);
+    assert.equal(out.synced, true);
+  }
+
+  // SPACE_CATALOG_CHANGED / snapshot reaching target revision BEFORE ACK resolves immediately.
+  {
+    const h = await makeHarness();
+    h.publishSnapshot({ revision: '10' });
+    const p = h.sender.send({ action: 'move_zone', zone_id: 'zone-alpha', world_origin: { x: 1, y: 2 } });
+    while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+    const id = JSON.parse(JSON.parse(decoder.decode(h.sent.pop())).operation).op_id;
+    h.publishSnapshot({ revision: '11' });
+    assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id, status: 'applied', revision: '11' }), true);
+    const out = await p;
+    assert.equal(out.status, 'applied');
+    assert.equal(out.revision, '11');
+    assert.equal(out.synced, true);
+  }
+
+  // Conflict triggers refresh and returns conflict without auto-retry.
+  {
+    const h = await makeHarness();
+    h.publishSnapshot({ revision: '10' });
+    const p = h.sender.send({ action: 'move_zone', zone_id: 'zone-alpha', world_origin: { x: 3, y: 4 } });
+    while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+    const id = JSON.parse(JSON.parse(decoder.decode(h.sent.pop())).operation).op_id;
+    const reqBefore = h.requests.length;
+    assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id, status: 'conflict', revision: '12' }), true);
+    const out = await p;
+    assert.equal(out.status, 'conflict');
+    assert.equal(out.revision, '12');
+    assert.equal(out.synced, false);
+    assert.equal(h.sent.length, 0, 'Must not auto-retry on conflict');
+    assert(h.requests.length > reqBefore, 'Must refresh catalog on conflict');
+  }
+
+  // Single-flight, SCTP cap, timeout, disconnect unknown + explicit retry on same vs new identity/generation.
+  {
+    const h = await makeHarness({ timeoutMs: 30, syncFallbackMs: 10 });
+    h.publishSnapshot({ revision: '10' });
+    h.setMax(100);
+    await assert.rejects(() => h.sender.send({ action: 'dissolve_zone', zone_id: 'zone-alpha' }));
+    h.setMax(65536);
+
+    const p1 = h.sender.send({ action: 'move_zone', zone_id: 'zone-alpha', world_origin: { x: 9, y: 9 } });
+    await assert.rejects(() => h.sender.send({ action: 'dissolve_zone', zone_id: 'zone-alpha' }));
+    while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+    const originalFrame = h.sent.pop();
+    const timedOut = await p1;
+    assert.equal(timedOut.status, 'timeout');
+    assert.equal(timedOut.synced, false);
+    // Timeout triggered refresh(); complete the snapshot before next send.
+    h.reader.read(toBuf({
+      type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
+      space_id: fixture.catalog.space_id, revision: '10', access_generation: '7',
+      offset: 0, space: { title: 'Board', preferred_view: 'board' },
+      zones: fixture.catalog.zones, items: fixture.catalog.items,
+    }));
+
+    // Disconnect before ACK yields unknown.
+    const p2 = h.sender.send({ action: 'rename_zone', zone_id: 'zone-alpha', title: 'RetryMe' });
+    while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+    const retryFrame = h.sent.pop();
+    h.sender.reset();
+    const unk = await p2;
+    assert.equal(unk.status, 'unknown');
+    assert.equal(unk.synced, false);
+
+    // Explicit retry on same identity/generation resends exact bytes & id and accepts duplicate.
+    h.publishSnapshot({ revision: '10' });
+    const pRetry = h.sender.retry(unk.prepared);
+    assert.equal(h.sent.length, 1);
+    assert.deepEqual(h.sent.pop(), retryFrame);
+    assert.notDeepEqual(retryFrame, originalFrame);
+    const reqBefore = h.requests.length;
+    assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id: unk.prepared.id, status: 'duplicate', revision: '11' }), true);
+    assert(h.requests.length > reqBefore, 'Duplicate below revision must refresh');
+    h.reader.read(toBuf({
+      type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
+      space_id: fixture.catalog.space_id, revision: '11', access_generation: '7',
+      offset: 0, space: { title: 'Board', preferred_view: 'board' },
+      zones: fixture.catalog.zones, items: fixture.catalog.items,
+    }));
+    const dupOut = await pRetry;
+    assert.equal(dupOut.status, 'duplicate');
+    assert.equal(dupOut.revision, '11');
+    assert.equal(dupOut.synced, true);
+
+    // Retry rejected when generation changes.
+    h.publishSnapshot({ revision: '12', access_generation: '8' });
+    await assert.rejects(() => h.sender.retry(unk.prepared));
+
+    // Retry rejected on a new session identity.
+    h.publishSnapshot({ revision: '13', access_generation: '8' });
+    const otherSession = await buildSpaceJoin({
+      spaceId: fixture.catalog.space_id, inviteId: TEST_INVITE, secretB64: TEST_SECRET,
+      nonce: 'nonce-other', displayName: 'Other', pin: TEST_PIN,
+    });
+    h.setSession(otherSession);
+    await assert.rejects(() => h.sender.retry(unk.prepared));
+  }
+}
+console.log('PASS  createSpaceZoneSender lifecycle, races, denial, duplicate, conflict, timeout, and retry');

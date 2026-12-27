@@ -3,7 +3,7 @@
  * Strict CSP compliant (zero inline scripts/styles, DOM-only text nodes) and STUN-only WebRTC.
  */
 
-import { buildSpaceMove, canMoveCard, signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
+import { buildSpaceMove, canMoveCard, createSpaceZoneSender, signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
 import { createCatalogReader } from './space-catalog.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
@@ -539,12 +539,17 @@ async function initGuestApp() {
     let challenged = false;
     let movePending = null;
     let moveTimeout;
+    let zoneSender = null;
     const candidates = [];
     const stop = (detail) => {
       if (state.ws !== ws) return;
       clearTimeout(timer);
       clearTimeout(moveTimeout);
+      zoneSender?.reset();
+      zoneSender = null;
       state.move = null;
+      state.sendZoneCommand = null;
+      state.retryZoneCommand = null;
       state.items = [];
       state.zones = [];
       state.thumbnails.clear();
@@ -648,10 +653,20 @@ async function initGuestApp() {
             clearTimeout(timer);
             state.items = catalog.items;
             state.zones = catalog.zones;
+            zoneSender?.onCatalogPublished(catalog);
             if (dom.heading) dom.heading.textContent = catalog.space.title;
             if (catalog.space.preferred_view === 'board') state.viewMode = 'board';
             renderCatalog();
           }, parsed.spaceId, pc.sctp?.maxMessageSize || 65536);
+          zoneSender = createSpaceZoneSender({
+            getSession: () => (state.ws === ws && organizerId ? join : null),
+            getRole: () => state.role,
+            getChannel: () => state.dc,
+            getMaxMessageSize: () => pc.sctp?.maxMessageSize,
+            reader,
+          });
+          state.sendZoneCommand = (command) => zoneSender.send(command);
+          state.retryZoneCommand = (prepared) => zoneSender.retry(prepared);
           const refresh = () => reader.refresh();
           state.move = async (item, x, y) => {
             if (state.ws !== ws || dc.readyState !== 'open' || movePending ||
@@ -694,6 +709,10 @@ async function initGuestApp() {
               if (state.ws !== ws) return;
               const inner = reader.read(dcEv.data);
               if (inner === undefined) return;
+              if (inner.type === 'SPACE_ZONE_RESULT') {
+                zoneSender?.handleResult(inner, dc, dcEv.data instanceof ArrayBuffer ? dcEv.data.byteLength : Infinity);
+                return;
+              }
               if (inner.type === 'SPACE_MOVE_RESULT') {
                 if (!movePending?.id || inner.id !== movePending.id) return;
                 clearTimeout(moveTimeout);
