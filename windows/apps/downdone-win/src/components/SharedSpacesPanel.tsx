@@ -13,6 +13,15 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api/tauri';
+import type { createTranslator } from '../i18n/translations';
+import { startNativeSpaceHost } from '../p2p/nativeSpaceHost';
+import {
+  copyHostText,
+  initialSpaceHostState,
+  isSpaceActionBlockedWhileHosting,
+  SpaceHostController,
+} from '../p2p/spaceHostController';
+import type { SpaceHostErrorCode, SpaceHostSessionState } from '../p2p/spaceHostController';
 import { formatBytes } from '../utils/format';
 import {
   availabilityBadgeMeta,
@@ -30,10 +39,61 @@ import type {
 } from '../types/ipc';
 
 export interface SharedSpacesPanelProps {
+  t: ReturnType<typeof createTranslator>;
   onError: (e: unknown) => void;
 }
 
-export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
+function hostErrorMessage(
+  errorCode: SpaceHostErrorCode | null,
+  t: ReturnType<typeof createTranslator>,
+): string {
+  switch (errorCode) {
+    case 'ROTATE_REQUIRED':
+      return 'Rotate the invitation before starting a live session.';
+    case 'UNAUTHORIZED':
+      return 'Only the organizer can host this Shared Space.';
+    case 'INVITE_INVALID':
+      return 'The current invitation was revoked or expired. Rotate Invite and try again.';
+    case 'SPACE_UNAVAILABLE':
+      return 'This Shared Space is not active right now.';
+    case 'REGISTRATION_FAILED':
+      return 'Could not register this Shared Space with the signaling server.';
+    case 'INVALID_INVITATION':
+      return 'Invalid host invitation. Rotate Invite and try again.';
+    case 'HOST_AUTH_FAILED':
+      return 'Host authentication failed.';
+    case 'TIMEOUT':
+      return 'Connection timed out while starting the live session.';
+    case 'CONNECTION_FAILED':
+    case 'DISCONNECTED':
+      return 'Connection to the signaling server was interrupted.';
+    case 'DECISION_FAILED':
+      return 'Could not submit the guest join decision.';
+    case 'STORE_FAILED':
+      return 'Local Shared Space storage failed.';
+    case 'UNAVAILABLE':
+      return 'Live Shared Spaces hosting is only available in development builds.';
+    default:
+      return t('statusFailed');
+  }
+}
+
+function hostEndedMessage(endedCode: string | null): string {
+  switch (endedCode) {
+    case 'SPACE_PAUSED':
+      return 'Session ended by server (space paused).';
+    case 'SPACE_SAVED':
+      return 'Session ended by server (space saved).';
+    case 'SPACE_CLOSED':
+      return 'Session ended by server (space closed).';
+    case 'SPACE_EXPIRED':
+      return 'Session ended because the space expired.';
+    default:
+      return 'Local host session stopped. This does not pause, save, or delete the space on the server.';
+  }
+}
+
+export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   const [spaces, setSpaces] = useState<Awaited<ReturnType<typeof api.spacesList>>>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SharedSpaceDetailDto | null>(null);
@@ -69,10 +129,31 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
   const [showParticipants, setShowParticipants] = useState(false);
   const [confirmSaveSpace, setConfirmSaveSpace] = useState(false);
   const [confirmCloseSpace, setConfirmCloseSpace] = useState(false);
+  const [hostState, setHostState] = useState<SpaceHostSessionState>(initialSpaceHostState);
+  const [copiedField, setCopiedField] = useState<'link' | 'pin' | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const controllerRef = useRef<SpaceHostController | null>(null);
+  const disposedRef = useRef(false);
+  const selectedSpaceIdRef = useRef<string | null>(null);
+  const filterRef = useRef({ parentFolderId, searchQuery, sortOrder });
+  const detailRequestSeqRef = useRef(0);
+  const listRequestSeqRef = useRef(0);
+  const copyResetTimerRef = useRef<number | null>(null);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  filterRef.current = { parentFolderId, searchQuery, sortOrder };
+  selectedSpaceIdRef.current = selectedSpaceId;
+
+  const isHosting = isSpaceActionBlockedWhileHosting(hostState.phase);
+  const isHostForSelectedSpace = Boolean(selectedSpaceId && hostState.spaceId === selectedSpaceId);
+  const activeHostState = isHostForSelectedSpace ? hostState : initialSpaceHostState;
 
   const loadList = useCallback(async () => {
+    const seq = ++listRequestSeqRef.current;
     const list = await api.spacesList();
+    if (disposedRef.current || seq !== listRequestSeqRef.current) return;
     setSpaces(list);
     setSelectedSpaceId((prev) =>
       prev && list.some((s) => s.spaceId === prev) ? prev : (list[0]?.spaceId ?? null),
@@ -81,23 +162,88 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
 
   const loadDetail = useCallback(
     async (spaceId: string) => {
-      const next = await api.spacesGetDetail(spaceId, parentFolderId, searchQuery, sortOrder, true);
+      const seq = ++detailRequestSeqRef.current;
+      const { parentFolderId: folderId, searchQuery: query, sortOrder: sort } = filterRef.current;
+      const next = await api.spacesGetDetail(spaceId, folderId, query, sort, true);
+      if (
+        disposedRef.current
+        || seq !== detailRequestSeqRef.current
+        || selectedSpaceIdRef.current !== spaceId
+      ) {
+        return;
+      }
       setDetail(next);
     },
-    [parentFolderId, searchQuery, sortOrder],
+    [],
   );
+
+  const loadDetailRef = useRef(loadDetail);
+  loadDetailRef.current = loadDetail;
+
+  useEffect(() => {
+    disposedRef.current = false;
+    const controller = new SpaceHostController(startNativeSpaceHost, {
+      isDev: import.meta.env.DEV,
+      onChange: (next) => {
+        if (!disposedRef.current) setHostState(next);
+      },
+      onMembersChanged: (spaceId) => {
+        if (disposedRef.current || selectedSpaceIdRef.current !== spaceId) return;
+        void loadDetailRef.current(spaceId).catch((err) => {
+          if (!disposedRef.current) onErrorRef.current(err);
+        });
+      },
+      onCatalogChanged: (spaceId) => {
+        if (disposedRef.current || selectedSpaceIdRef.current !== spaceId) return;
+        void loadDetailRef.current(spaceId).catch((err) => {
+          if (!disposedRef.current) onErrorRef.current(err);
+        });
+      },
+    });
+    controllerRef.current = controller;
+    return () => {
+      disposedRef.current = true;
+      controllerRef.current = null;
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
+      controller.dispose();
+    };
+  }, []);
 
   useEffect(() => {
     void loadList().catch(onError);
   }, [loadList, onError]);
 
   useEffect(() => {
+    const stopped = controllerRef.current?.switchSpace(selectedSpaceId) ?? false;
+    if (stopped) {
+      setStatusMessage('Live host session stopped because you switched spaces.');
+    }
     if (!selectedSpaceId) {
+      detailRequestSeqRef.current += 1;
       setDetail(null);
       return;
     }
     void loadDetail(selectedSpaceId).catch(onError);
-  }, [selectedSpaceId, loadDetail, onError]);
+  }, [selectedSpaceId, parentFolderId, searchQuery, sortOrder, loadDetail, onError]);
+
+  useEffect(() => {
+    if (isHosting) {
+      setConfirmSaveSpace(false);
+      setConfirmCloseSpace(false);
+    }
+  }, [isHosting]);
+
+  useEffect(() => {
+    setCopiedField(null);
+    setCopyError(null);
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+  }, [hostState.phase, hostState.inviteUrl, hostState.pin]);
 
   useEffect(() => {
     if (!detail) return;
@@ -126,9 +272,13 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
     if (!trimmed) return;
     try {
       const created = await api.spacesCreate(trimmed, newMode, newMode === 'board' ? 86400 : null);
+      if (controllerRef.current?.switchSpace(created.summary.spaceId)) {
+        setStatusMessage('Live host session stopped because you switched spaces.');
+      }
       setNewTitle('');
       setCreating(false);
       setParentFolderId(null);
+      selectedSpaceIdRef.current = created.summary.spaceId;
       setSelectedSpaceId(created.summary.spaceId);
       setDetail(created);
       await loadList();
@@ -173,16 +323,16 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
     if (!selectedSpaceId) return;
     try {
       if (editingNoteId) {
-        const next = await api.spacesUpdateNote(selectedSpaceId, editingNoteId, noteText);
-        setDetail(next);
+        await api.spacesUpdateNote(selectedSpaceId, editingNoteId, noteText);
+        await loadDetail(selectedSpaceId);
       } else {
-        const next = await api.spacesCreateNote(
+        await api.spacesCreateNote(
           selectedSpaceId,
           noteTitle,
           noteText,
           parentFolderId,
         );
-        setDetail(next);
+        await loadDetail(selectedSpaceId);
       }
       setNoteComposerOpen(false);
       setEditingNoteId(null);
@@ -191,6 +341,29 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
     } catch (e) {
       onError(e);
     }
+  };
+
+  const handleCopyHostField = async (field: 'link' | 'pin', value: string | null) => {
+    setCopyError(null);
+    const ok = await copyHostText(value);
+    if (disposedRef.current) return;
+    if (!ok) {
+      setCopiedField(null);
+      setCopyError(
+        field === 'link'
+          ? 'Could not copy the invite link to the clipboard.'
+          : 'Could not copy the PIN to the clipboard.',
+      );
+      return;
+    }
+    setCopiedField(field);
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+    }
+    copyResetTimerRef.current = window.setTimeout(() => {
+      copyResetTimerRef.current = null;
+      if (!disposedRef.current) setCopiedField((curr) => (curr === field ? null : curr));
+    }, 2200);
   };
 
   const handleCreateLink = async () => {
@@ -246,8 +419,13 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                 aria-label="Select Space"
                 value={selectedSpaceId ?? ''}
                 onChange={(e) => {
+                  const nextId = e.target.value;
+                  if (controllerRef.current?.switchSpace(nextId)) {
+                    setStatusMessage('Live host session stopped because you switched spaces.');
+                  }
                   setParentFolderId(null);
-                  setSelectedSpaceId(e.target.value);
+                  selectedSpaceIdRef.current = nextId;
+                  setSelectedSpaceId(nextId);
                 }}
               >
                 {spaces.map((s) => (
@@ -360,39 +538,34 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
               >
                 <RefreshCw size={14} aria-hidden="true" /> Recheck
               </button>
-              {detail.summary.activeInviteUrl && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(detail.summary.activeInviteUrl!);
-                    setStatusMessage('Invite link copied.');
-                  }}
-                >
-                  <Copy size={14} aria-hidden="true" /> Copy Invite
-                </button>
-              )}
               <button
                 type="button"
-                onClick={() =>
+                disabled={isHosting}
+                title={isHosting ? 'Stop the live session before rotating the invite.' : undefined}
+                onClick={() => {
+                  if (isHosting) return;
                   void api
                     .spacesRotateInvite(detail.summary.spaceId)
-                    .then((next) => {
-                      setDetail(next);
+                    .then(() => loadDetail(detail.summary.spaceId))
+                    .then(() => {
                       setStatusMessage('Previous invite revoked and rotated.');
                     })
-                    .catch(onError)
-                }
+                    .catch(onError);
+                }}
               >
                 Rotate Invite
               </button>
               <button type="button" onClick={() => setShowParticipants((v) => !v)}>
                 Participants (
-                {detail.members.filter((m) => m.status === 'pending').length} pending)
+                {detail.members.filter((m) => m.status === 'pending').length + activeHostState.pendingRequests.length} pending)
               </button>
               {detail.summary.mode === 'board' && detail.summary.state === 'active' && (
                 <button
                   type="button"
+                  disabled={isHosting}
+                  title={isHosting ? 'Stop the live session before saving the space.' : undefined}
                   onClick={() => {
+                    if (isHosting) return;
                     setConfirmSaveSpace((v) => !v);
                     setConfirmCloseSpace(false);
                   }}
@@ -403,7 +576,10 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
               {detail.summary.state === 'active' && (
                 <button
                   type="button"
+                  disabled={isHosting}
+                  title={isHosting ? 'Stop the live session before closing the space for all.' : undefined}
                   onClick={() => {
+                    if (isHosting) return;
                     setConfirmCloseSpace((v) => !v);
                     setConfirmSaveSpace(false);
                   }}
@@ -413,6 +589,164 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
               )}
             </div>
           </div>
+
+          {import.meta.env.DEV && (() => {
+            const isOrganizer = detail.members.some(
+              (m) => m.deviceId === detail.summary.organizerDeviceId && m.role === 'organizer',
+            );
+            const hasLocalInvite = Boolean(detail.summary.activeInviteUrl);
+            const canStartHost =
+              !isHosting
+              && detail.summary.state === 'active'
+              && isOrganizer
+              && hasLocalInvite;
+            const livePhase = activeHostState.phase;
+            const readySecrets =
+              livePhase === 'ready' && activeHostState.inviteUrl && activeHostState.pin
+                ? { inviteUrl: activeHostState.inviteUrl, pin: activeHostState.pin }
+                : null;
+            const phaseLabel =
+              livePhase === 'starting'
+                ? t('p2pStatusConnecting')
+                : livePhase === 'ready'
+                  ? t('active')
+                  : livePhase === 'stopped'
+                    ? t('p2pStatusCancelled')
+                    : livePhase === 'error'
+                      ? t('statusFailed')
+                      : 'Offline';
+
+            return (
+              <div className="space-create-box" aria-label="Live session">
+                <div className="share-section-heading">
+                  <div>
+                    <strong>Live Session (DEV)</strong>{' '}
+                    <span className="badge">{phaseLabel}</span>
+                    {livePhase === 'ready' && (
+                      <small className="muted">
+                        {' '}· {activeHostState.connectedPeers.length} connected
+                      </small>
+                    )}
+                  </div>
+                  <div className="share-row-actions">
+                    {!isHosting ? (
+                      <button
+                        type="button"
+                        disabled={!canStartHost}
+                        onClick={() => {
+                          setStatusMessage(null);
+                          void controllerRef.current?.start(detail.summary.spaceId);
+                        }}
+                      >
+                        {livePhase === 'error' ? t('retry') : t('startSharing')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          controllerRef.current?.stop();
+                        }}
+                      >
+                        {t('stopSharing')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <small className="muted">
+                  Switching spaces or leaving this panel stops the live session automatically.
+                  Stopping closes only your local connection and does not pause, save, or delete
+                  the space on the server.
+                </small>
+
+                {isHosting && (
+                  <small className="muted">
+                    Rotate Invite, Save Space, and Close for All are blocked while the live session
+                    is active.
+                  </small>
+                )}
+
+                {!isHosting && detail.summary.state === 'active' && !isOrganizer && (
+                  <small className="muted">Only the organizer can host this Shared Space.</small>
+                )}
+
+                {!isHosting && detail.summary.state === 'active' && isOrganizer && !hasLocalInvite && (
+                  <small className="muted">
+                    No active invite is loaded in this session. Click Rotate Invite to create one
+                    before starting.
+                  </small>
+                )}
+
+                {livePhase === 'stopped' && (
+                  <small className="muted">{hostEndedMessage(activeHostState.endedCode)}</small>
+                )}
+
+                {livePhase === 'error' && (
+                  <small className="error-text" role="alert">
+                    {hostErrorMessage(activeHostState.errorCode, t)}
+                  </small>
+                )}
+
+                {readySecrets && (
+                  <div className="share-row-actions">
+                    <span className="badge" aria-label="PIN">
+                      PIN: <code>{readySecrets.pin}</code>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyHostField('link', readySecrets.inviteUrl)}
+                    >
+                      <Copy size={14} aria-hidden="true" />{' '}
+                      {copiedField === 'link' ? t('copied') : t('copyLink')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyHostField('pin', readySecrets.pin)}
+                    >
+                      <Copy size={14} aria-hidden="true" />{' '}
+                      {copiedField === 'pin' ? t('copied') : 'Copy PIN'}
+                    </button>
+                  </div>
+                )}
+
+                {copyError && (
+                  <small className="error-text" role="alert">{copyError}</small>
+                )}
+
+                {activeHostState.pendingRequests.length > 0 && (
+                  <div className="space-create-box">
+                    <strong>Pending join requests</strong>
+                    <ul className="share-rows">
+                      {activeHostState.pendingRequests.map((req) => (
+                        <li className="share-row" key={req.requestId}>
+                          <div className="share-row-copy">
+                            <strong>{req.displayName}</strong>
+                            <small className="muted">{t('p2pStatusWaiting')}</small>
+                          </div>
+                          <div className="share-row-actions">
+                            <button
+                              type="button"
+                              disabled={req.deciding}
+                              onClick={() => void controllerRef.current?.decide(req.requestId, true)}
+                            >
+                              {t('accept')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={req.deciding}
+                              onClick={() => void controllerRef.current?.decide(req.requestId, false)}
+                            >
+                              {t('decline')}
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {confirmSaveSpace && (
             <div className="space-create-box">
@@ -426,7 +760,9 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  disabled={isHosting}
+                  onClick={() => {
+                    if (isHosting) return;
                     void api
                       .spacesSaveSpace(detail.summary.spaceId)
                       .then((next) => {
@@ -437,8 +773,8 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                         );
                         return loadList();
                       })
-                      .catch(onError)
-                  }
+                      .catch(onError);
+                  }}
                 >
                   Confirm Save Space
                 </button>
@@ -458,7 +794,9 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  disabled={isHosting}
+                  onClick={() => {
+                    if (isHosting) return;
                     void api
                       .spacesCloseSpace(detail.summary.spaceId, 'Organizer closed space')
                       .then(() => {
@@ -470,8 +808,8 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                         );
                         return loadList();
                       })
-                      .catch(onError)
-                  }
+                      .catch(onError);
+                  }}
                 >
                   Confirm Close for All
                 </button>
@@ -483,13 +821,18 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
             <div className="space-create-box">
               <strong>Participants</strong>
               <ul className="share-rows">
-                {detail.members.map((m) => (
+                {detail.members.map((m) => {
+                  const isLiveConnected = activeHostState.connectedPeers.some(
+                    (peer) => peer.peerId === m.deviceId,
+                  );
+                  return (
                   <li className="share-row" key={m.deviceId}>
                     <div className="share-row-copy">
                       <strong>{m.displayName}</strong>
                       <small className="muted">
                         {m.role} · {m.status}
                         {m.isTemporaryGuest ? ' · Guest' : ''}
+                        {isLiveConnected ? ' · Live' : ''}
                       </small>
                     </div>
                     {m.status === 'pending' ? (
@@ -499,7 +842,7 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                           onClick={() =>
                             void api
                               .spacesApproveMember(detail.summary.spaceId, m.deviceId, 'viewer')
-                              .then(setDetail)
+                              .then(() => loadDetail(detail.summary.spaceId))
                               .catch(onError)
                           }
                         >
@@ -510,7 +853,7 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                           onClick={() =>
                             void api
                               .spacesApproveMember(detail.summary.spaceId, m.deviceId, 'member')
-                              .then(setDetail)
+                              .then(() => loadDetail(detail.summary.spaceId))
                               .catch(onError)
                           }
                         >
@@ -521,7 +864,7 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                           onClick={() =>
                             void api
                               .spacesRevokeMember(detail.summary.spaceId, m.deviceId)
-                              .then(setDetail)
+                              .then(() => loadDetail(detail.summary.spaceId))
                               .catch(onError)
                           }
                         >
@@ -542,7 +885,7 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                                   m.deviceId,
                                   e.target.value as 'member' | 'viewer',
                                 )
-                                .then(setDetail)
+                                .then(() => loadDetail(detail.summary.spaceId))
                                 .catch(onError)
                             }
                           >
@@ -554,7 +897,7 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                             onClick={() =>
                               void api
                                 .spacesRevokeMember(detail.summary.spaceId, m.deviceId)
-                                .then(setDetail)
+                                .then(() => loadDetail(detail.summary.spaceId))
                                 .catch(onError)
                             }
                           >
@@ -564,7 +907,8 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                       )
                     )}
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             </div>
           )}
@@ -699,7 +1043,7 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                   setDragState(null);
                   void api
                     .spacesMoveBoardItem(detail.summary.spaceId, movedId, nextX, nextY)
-                    .then(setDetail)
+                    .then(() => loadDetail(detail.summary.spaceId))
                     .catch(onError);
                 }}
               >
@@ -829,7 +1173,7 @@ export function SharedSpacesPanel({ onError }: SharedSpacesPanelProps) {
                       onClick={() =>
                         void api
                           .spacesUnpublishItem(detail.summary.spaceId, item.itemId)
-                          .then(setDetail)
+                          .then(() => loadDetail(detail.summary.spaceId))
                           .catch(onError)
                       }
                     >

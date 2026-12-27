@@ -27,6 +27,7 @@ export function hostCatalogChannels(
   spaceId: string, signal: Signal, page: (request: PageRequest) => Promise<string>,
   createPeer = (config: RTCConfiguration) => new RTCPeerConnection(config),
   move?: (request: MoveRequest) => Promise<string>,
+  onCatalogChanged?: (revision: string) => void,
 ) {
   const channels = new Map<string, Channel>();
   let iceServers: RTCIceServer[] | undefined;
@@ -120,6 +121,9 @@ export function hostCatalogChannels(
         if (status === 'applied' && BigInt(result.revision) > latest) {
           latest = BigInt(result.revision);
           for (const [id, channel] of channels) announce(id, channel);
+          if (iceServers !== undefined) {
+            try { onCatalogChanged?.(result.revision); } catch {}
+          }
         }
         return;
       }

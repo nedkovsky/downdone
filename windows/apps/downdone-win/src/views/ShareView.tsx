@@ -472,7 +472,7 @@ export function ShareView({
         <>
           {pendingInvite ? (
             <SpaceGuestPanel key={pendingInvite} link={pendingInvite} t={t} dismiss={dismissInvite} />
-          ) : <SharedSpacesPanel onError={onError} />}
+          ) : <SharedSpacesPanel t={t} onError={onError} />}
         </>
       ) : (
       <>

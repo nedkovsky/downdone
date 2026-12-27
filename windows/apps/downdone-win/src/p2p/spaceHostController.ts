@@ -1,0 +1,435 @@
+import type { SpaceHostEvent } from './spaceHost.ts';
+
+export type SpaceHostPhase = 'idle' | 'starting' | 'ready' | 'stopped' | 'error';
+
+export type SpaceHostErrorCode =
+  | 'UNAVAILABLE'
+  | 'ROTATE_REQUIRED'
+  | 'UNAUTHORIZED'
+  | 'INVITE_INVALID'
+  | 'SPACE_UNAVAILABLE'
+  | 'REGISTRATION_FAILED'
+  | 'INVALID_INVITATION'
+  | 'DECISION_FAILED'
+  | 'START_FAILED'
+  | 'ENDED'
+  | 'TIMEOUT'
+  | 'CONNECTION_FAILED'
+  | 'DISCONNECTED'
+  | 'HOST_AUTH_FAILED'
+  | 'SIGNALING_ERROR'
+  | 'INVALID_CHALLENGE'
+  | 'INVALID_MESSAGE'
+  | 'CROSS_SPACE'
+  | 'INVALID_ROLE'
+  | 'STORE_FAILED';
+
+export interface PendingJoinRequest {
+  requestId: string;
+  displayName: string;
+  deciding: boolean;
+}
+
+export interface ConnectedGuest {
+  peerId: string;
+  role: 'viewer' | 'member';
+}
+
+export interface SpaceHostSessionState {
+  phase: SpaceHostPhase;
+  spaceId: string | null;
+  inviteUrl: string | null;
+  pin: string | null;
+  pendingRequests: readonly PendingJoinRequest[];
+  connectedPeers: readonly ConnectedGuest[];
+  endedCode: string | null;
+  errorCode: SpaceHostErrorCode | null;
+}
+
+export const initialSpaceHostState: SpaceHostSessionState = {
+  phase: 'idle',
+  spaceId: null,
+  inviteUrl: null,
+  pin: null,
+  pendingRequests: [],
+  connectedPeers: [],
+  endedCode: null,
+  errorCode: null,
+};
+
+export interface SpaceHostHandle {
+  close(): void;
+  decide(requestId: string, approve: boolean): Promise<void>;
+}
+
+export type SpaceHostStarter = (
+  spaceId: string,
+  notify: (event: SpaceHostEvent) => void,
+  options?: { onCatalogChanged?: (revision: string) => void },
+) => Promise<SpaceHostHandle>;
+
+export interface SpaceHostControllerOptions {
+  isDev: boolean;
+  onChange: (state: SpaceHostSessionState) => void;
+  onMembersChanged?: (spaceId: string) => void;
+  onCatalogChanged?: (spaceId: string, revision: string) => void;
+}
+
+const KNOWN_ENDED_CODES = new Set<string>([
+  'CANCELLED',
+  'SPACE_PAUSED',
+  'SPACE_SAVED',
+  'SPACE_CLOSED',
+  'SPACE_EXPIRED',
+  'TIMEOUT',
+  'CONNECTION_FAILED',
+  'DISCONNECTED',
+  'HOST_AUTH_FAILED',
+  'SIGNALING_ERROR',
+  'INVALID_CHALLENGE',
+  'INVALID_MESSAGE',
+  'CROSS_SPACE',
+  'INVALID_ROLE',
+  'STORE_FAILED',
+  'DECISION_FAILED',
+]);
+
+const STOPPED_ENDED_CODES = new Set<string>([
+  'CANCELLED',
+  'SPACE_PAUSED',
+  'SPACE_SAVED',
+  'SPACE_CLOSED',
+  'SPACE_EXPIRED',
+]);
+
+function extractMessage(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'object' && error !== null && 'message' in error) {
+    const message = (error as { message: unknown }).message;
+    if (typeof message === 'string') return message;
+  }
+  return '';
+}
+
+export function sanitizeStartError(error: unknown): SpaceHostErrorCode {
+  const message = extractMessage(error);
+  if (message.includes('Shared spaces unavailable')) return 'UNAVAILABLE';
+  if (message.includes('Rotate invitation')) return 'ROTATE_REQUIRED';
+  if (/unauthorized role/i.test(message) || message.includes('UnauthorizedRole')) {
+    return 'UNAUTHORIZED';
+  }
+  if (/invite revoked|invite expired/i.test(message) || message.includes('InviteRevoked')) {
+    return 'INVITE_INVALID';
+  }
+  if (/space expired|space closed|space paused|space not found/i.test(message)
+    || /SpaceExpired|SpaceClosed|SpacePaused|SpaceNotFound/.test(message)) {
+    return 'SPACE_UNAVAILABLE';
+  }
+  if (message.includes('Cannot register space')) return 'REGISTRATION_FAILED';
+  if (message.includes('Invalid host invitation') || message.includes('Invalid invite key')) {
+    return 'INVALID_INVITATION';
+  }
+  return 'START_FAILED';
+}
+
+export function sanitizeEndedCode(code: unknown): string {
+  return typeof code === 'string' && KNOWN_ENDED_CODES.has(code) ? code : 'ENDED';
+}
+
+export function isHostSessionActive(phase: SpaceHostPhase): boolean {
+  return phase === 'starting' || phase === 'ready';
+}
+
+export function isSpaceActionBlockedWhileHosting(phase: SpaceHostPhase): boolean {
+  return isHostSessionActive(phase);
+}
+
+export async function copyHostText(
+  value: string | null,
+  writeText?: (text: string) => Promise<void>,
+): Promise<boolean> {
+  if (!value) return false;
+  const writer = writeText
+    ?? (typeof navigator !== 'undefined' && navigator.clipboard?.writeText
+      ? (text: string) => navigator.clipboard.writeText(text)
+      : undefined);
+  if (!writer) return false;
+  try {
+    await writer(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface ActiveRun {
+  id: number;
+  spaceId: string;
+  handle: SpaceHostHandle | null;
+  cancelled: boolean;
+  ended: boolean;
+  decidingIds: Set<string>;
+}
+
+function safeClose(handle: SpaceHostHandle): void {
+  try { handle.close(); } catch {}
+}
+
+export class SpaceHostController {
+  private readonly starter: SpaceHostStarter;
+  private readonly isDev: boolean;
+  private readonly onChange: (state: SpaceHostSessionState) => void;
+  private readonly onMembersChanged?: (spaceId: string) => void;
+  private readonly onCatalogChanged?: (spaceId: string, revision: string) => void;
+
+  private state: SpaceHostSessionState = { ...initialSpaceHostState };
+  private activeRun: ActiveRun | null = null;
+  private nextRunId = 1;
+  private disposed = false;
+
+  constructor(starter: SpaceHostStarter, options: SpaceHostControllerOptions) {
+    this.starter = starter;
+    this.isDev = options.isDev;
+    this.onChange = options.onChange;
+    this.onMembersChanged = options.onMembersChanged;
+    this.onCatalogChanged = options.onCatalogChanged;
+  }
+
+  getState(): SpaceHostSessionState {
+    return this.state;
+  }
+
+  private emit(next: SpaceHostSessionState): void {
+    if (this.disposed) return;
+    this.state = next;
+    this.onChange(this.state);
+  }
+
+  private clearToPhase(
+    phase: SpaceHostPhase,
+    spaceId: string | null,
+    endedCode: string | null,
+    errorCode: SpaceHostErrorCode | null,
+  ): void {
+    this.emit({
+      phase,
+      spaceId,
+      inviteUrl: null,
+      pin: null,
+      pendingRequests: [],
+      connectedPeers: [],
+      endedCode,
+      errorCode,
+    });
+  }
+
+  private isRunCurrent(run: ActiveRun): boolean {
+    return !this.disposed && this.activeRun === run && !run.cancelled && !run.ended;
+  }
+
+  async start(spaceId: string): Promise<boolean> {
+    if (this.disposed || !spaceId || this.activeRun !== null) return false;
+    if (!this.isDev) {
+      this.clearToPhase('error', spaceId, null, 'UNAVAILABLE');
+      return false;
+    }
+
+    const run: ActiveRun = {
+      id: this.nextRunId++,
+      spaceId,
+      handle: null,
+      cancelled: false,
+      ended: false,
+      decidingIds: new Set<string>(),
+    };
+    this.activeRun = run;
+    this.clearToPhase('starting', spaceId, null, null);
+
+    try {
+      const handle = await this.starter(
+        spaceId,
+        event => this.handleEvent(run, event),
+        { onCatalogChanged: revision => this.handleCatalogChanged(run, revision) },
+      );
+      if (!this.isRunCurrent(run)) {
+        safeClose(handle);
+        return false;
+      }
+      run.handle = handle;
+      return true;
+    } catch (error) {
+      if (!this.isRunCurrent(run)) return false;
+      this.activeRun = null;
+      this.clearToPhase('error', spaceId, null, sanitizeStartError(error));
+      return false;
+    }
+  }
+
+  private handleEvent(run: ActiveRun, event: SpaceHostEvent): void {
+    if (!this.isRunCurrent(run)) return;
+
+    switch (event.type) {
+      case 'ready': {
+        const validUrl = typeof event.inviteUrl === 'string' && event.inviteUrl.length > 0;
+        const validPin = typeof event.pin === 'string' && /^[0-9]{4}$/.test(event.pin);
+        if (!validUrl || !validPin) {
+          run.ended = true;
+          this.activeRun = null;
+          const handle = run.handle;
+          this.clearToPhase('error', run.spaceId, null, 'INVALID_INVITATION');
+          if (handle) safeClose(handle);
+          return;
+        }
+        this.emit({
+          ...this.state,
+          phase: 'ready',
+          inviteUrl: event.inviteUrl,
+          pin: event.pin,
+          endedCode: null,
+          errorCode: null,
+        });
+        return;
+      }
+      case 'pending': {
+        if (
+          run.decidingIds.has(event.requestId)
+          || this.state.pendingRequests.some(req => req.requestId === event.requestId)
+        ) {
+          return;
+        }
+        this.emit({
+          ...this.state,
+          pendingRequests: [
+            ...this.state.pendingRequests,
+            { requestId: event.requestId, displayName: event.displayName, deciding: false },
+          ],
+        });
+        return;
+      }
+      case 'admitted': {
+        // Never correlate pendingRequests by displayName; admitted carries no requestId.
+        const existingIndex = this.state.connectedPeers.findIndex(p => p.peerId === event.peerId);
+        const nextPeers = existingIndex >= 0
+          ? this.state.connectedPeers.map((p, i) =>
+            i === existingIndex ? { peerId: event.peerId, role: event.role } : p)
+          : [...this.state.connectedPeers, { peerId: event.peerId, role: event.role }];
+        this.emit({ ...this.state, connectedPeers: nextPeers });
+        this.onMembersChanged?.(run.spaceId);
+        return;
+      }
+      case 'left': {
+        const nextPending = this.state.pendingRequests.filter(req => req.requestId !== event.requestId);
+        const nextPeers = this.state.connectedPeers.filter(peer => peer.peerId !== event.peerId);
+        const pendingChanged = nextPending.length !== this.state.pendingRequests.length;
+        const peersChanged = nextPeers.length !== this.state.connectedPeers.length;
+        if (pendingChanged || peersChanged) {
+          this.emit({
+            ...this.state,
+            pendingRequests: nextPending,
+            connectedPeers: nextPeers,
+          });
+        }
+        if (peersChanged) {
+          this.onMembersChanged?.(run.spaceId);
+        }
+        return;
+      }
+      case 'ended': {
+        run.ended = true;
+        this.activeRun = null;
+        const hadConnected = this.state.connectedPeers.length > 0;
+        const code = sanitizeEndedCode(event.code);
+        if (STOPPED_ENDED_CODES.has(code)) {
+          this.clearToPhase('stopped', run.spaceId, code, null);
+        } else {
+          this.clearToPhase('error', run.spaceId, code, code as SpaceHostErrorCode);
+        }
+        if (hadConnected && !this.disposed) {
+          this.onMembersChanged?.(run.spaceId);
+        }
+        return;
+      }
+      case 'answer':
+      case 'ice':
+        return;
+    }
+  }
+
+  private handleCatalogChanged(run: ActiveRun, revision: string): void {
+    if (!this.isRunCurrent(run)) return;
+    this.onCatalogChanged?.(run.spaceId, revision);
+  }
+
+  async decide(requestId: string, approve: boolean): Promise<boolean> {
+    const run = this.activeRun;
+    if (this.disposed || !run || run.cancelled || run.ended || !run.handle) return false;
+    if (run.decidingIds.has(requestId)) return false;
+    if (!this.state.pendingRequests.some(req => req.requestId === requestId)) return false;
+
+    run.decidingIds.add(requestId);
+    this.emit({
+      ...this.state,
+      pendingRequests: this.state.pendingRequests.filter(req => req.requestId !== requestId),
+    });
+
+    try {
+      await run.handle.decide(requestId, approve);
+      return true;
+    } catch {
+      if (this.isRunCurrent(run)) {
+        run.ended = true;
+        this.activeRun = null;
+        const handle = run.handle;
+        this.clearToPhase('error', run.spaceId, 'DECISION_FAILED', 'DECISION_FAILED');
+        if (handle) safeClose(handle);
+      }
+      return false;
+    }
+  }
+
+  stop(): boolean {
+    const run = this.activeRun;
+    if (this.disposed || !run) return false;
+
+    run.cancelled = true;
+    this.activeRun = null;
+    const { handle, spaceId } = run;
+    const hadConnected = this.state.connectedPeers.length > 0;
+    this.clearToPhase('stopped', spaceId, 'CANCELLED', null);
+    if (handle) safeClose(handle);
+    if (hadConnected && !this.disposed) {
+      this.onMembersChanged?.(spaceId);
+    }
+    return true;
+  }
+
+  switchSpace(nextSpaceId: string | null): boolean {
+    if (this.disposed) return false;
+    if (this.activeRun && this.activeRun.spaceId !== nextSpaceId) {
+      const run = this.activeRun;
+      run.cancelled = true;
+      this.activeRun = null;
+      this.emit({ ...initialSpaceHostState, spaceId: nextSpaceId });
+      if (run.handle) safeClose(run.handle);
+      return true;
+    }
+    if (!this.activeRun && this.state.spaceId !== nextSpaceId) {
+      this.emit({ ...initialSpaceHostState, spaceId: nextSpaceId });
+      return false;
+    }
+    return false;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const run = this.activeRun;
+    this.activeRun = null;
+    this.state = { ...initialSpaceHostState };
+    if (run) {
+      run.cancelled = true;
+      if (run.handle) safeClose(run.handle);
+    }
+  }
+}

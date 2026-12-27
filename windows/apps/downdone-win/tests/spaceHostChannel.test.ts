@@ -7,7 +7,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const encode = msg => new TextEncoder().encode(JSON.stringify(msg)).buffer;
 const request = { type: 'SPACE_SYNC_REQUEST' };
 
-function setup(t, page, move) {
+function setup(t, page, move, onCatalogChanged) {
   const sent = [], ice = [], offers = [];
   const dc = {
     readyState: 'open', bufferedAmount: 0,
@@ -29,7 +29,7 @@ function setup(t, page, move) {
   };
   const channels = hostCatalogChannels('space-test', {
     offer: (peer, sdp) => offers.push([peer, sdp]), sendIce: () => {},
-  }, page, cfg => { assert.deepEqual(cfg.iceServers, []); return pc; }, move);
+  }, page, cfg => { assert.deepEqual(cfg.iceServers, []); return pc; }, move, onCatalogChanged);
   t.after(channels.close);
   const event = (type, data) => channels.handle({ type, peerId: 'guest', ...data });
   event('ready', { iceServers: [] });
@@ -43,7 +43,7 @@ function setup(t, page, move) {
     assert.deepEqual(ice, ['candidate:1 typ host']);
     dc.onopen();
   };
-  return { pc, dc, event, open, sent };
+  return { pc, dc, event, open, sent, channels };
 }
 
 test('host catalog → guest reader: fetch every page against native identity and negotiated size', async t => {
@@ -198,4 +198,104 @@ test('confirmed move from a departing peer reaches only subscribed readers inclu
   pending.resolve(await page());
   await loading;
   assert.deepEqual(peers.get('loading').sent.slice(1), [change]);
+});
+
+test('onCatalogChanged fires only on confirmed applied moves with valid revision and stops after close()', async t => {
+  for (const status of ['denied', 'conflict', 'duplicate']) {
+    const revisions = [];
+    const { dc, open } = setup(
+      t,
+      page,
+      async () => JSON.stringify({ ...result, status, revision: change.revision }),
+      rev => revisions.push(rev),
+    );
+    await open();
+    await dc.onmessage({ data: moveFrame });
+    assert.deepEqual(revisions, []);
+  }
+
+  const invalidRevisions = [];
+  const invalidSetup = setup(
+    t,
+    page,
+    async () => JSON.stringify({ ...result, status: 'applied', revision: '18446744073709551616' }),
+    rev => invalidRevisions.push(rev),
+  );
+  await invalidSetup.open();
+  await invalidSetup.dc.onmessage({ data: moveFrame });
+  assert.deepEqual(invalidRevisions, []);
+
+  const appliedRevisions = [];
+  const okSetup = setup(
+    t,
+    page,
+    async () => JSON.stringify({ ...result, status: 'applied', revision: change.revision }),
+    rev => appliedRevisions.push(rev),
+  );
+  await okSetup.open();
+  await okSetup.dc.onmessage({ data: moveFrame });
+  assert.deepEqual(appliedRevisions, [change.revision]);
+
+  // Same revision must not re-fire
+  await okSetup.dc.onmessage({ data: moveFrame });
+  assert.deepEqual(appliedRevisions, [change.revision]);
+
+  // Closing channels suppresses late callback after an in-flight move resolves
+  const moving = Promise.withResolvers();
+  const closedRevisions = [];
+  const closingSetup = setup(t, page, () => moving.promise, rev => closedRevisions.push(rev));
+  await closingSetup.open();
+  const inFlight = closingSetup.dc.onmessage({ data: moveFrame });
+  await tick();
+  closingSetup.channels.close();
+  moving.resolve(JSON.stringify({ ...result, status: 'applied', revision: '9007199254740995' }));
+  await inFlight;
+  assert.deepEqual(closedRevisions, []);
+
+  // Departing writer mid-commit still notifies organizer and remaining readers while host stays open
+  const peers = new Map();
+  const writerMoving = Promise.withResolvers();
+  const hostRevisions = [];
+  let created;
+  const channels = hostCatalogChannels(
+    'space-test',
+    { offer() {}, sendIce() {} },
+    page,
+    () => ({
+      createDataChannel() {
+        const dc = {
+          readyState: 'open',
+          bufferedAmount: 0,
+          sent: [],
+          send(bytes) { this.sent.push(decode(bytes)); },
+          close() { this.readyState = 'closed'; },
+        };
+        peers.set(created, dc);
+        return dc;
+      },
+      async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+      async setLocalDescription(d) { this.localDescription = d; },
+      async setRemoteDescription() {},
+      close() {},
+    }),
+    () => writerMoving.promise,
+    rev => hostRevisions.push(rev),
+  );
+  t.after(channels.close);
+  channels.handle({ type: 'ready', iceServers: [] });
+  for (const peerId of ['writer', 'reader']) {
+    created = peerId;
+    channels.handle({ type: 'admitted', peerId, publicKeyB64: peerId });
+    channels.handle({ type: 'answer', peerId, sdp: 'v=0' });
+  }
+  await tick();
+  for (const peer of peers.values()) peer.onopen();
+  await peers.get('reader').onmessage({ data: encode(request) });
+  const write = peers.get('writer').onmessage({ data: moveFrame });
+  await tick();
+  channels.remove('writer');
+  writerMoving.resolve(JSON.stringify({ ...result, status: 'applied', revision: change.revision }));
+  await write;
+  assert.deepEqual(hostRevisions, [change.revision]);
+  assert.deepEqual(peers.get('reader').sent.slice(1), [change]);
 });
