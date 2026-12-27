@@ -1388,6 +1388,10 @@ struct VerifyStage7Spaces {
             let staleZ1 = try hB.applyCmd(actor: hB.organizer, opId: "op-stale-z1", kind: .renameZone(zoneId: "z1", baseZoneRevision: preZ1, title: "S1"), nowMs: 2_060)
             let staleZ2 = try hB.applyCmd(actor: hB.organizer, opId: "op-stale-z2", kind: .moveZone(zoneId: "z2", baseZoneRevision: preZ2, worldOrigin: SpaceCanvasPoint(x: 600, y: 10)), nowMs: 2_070)
             let dup = try hB.applyCmd(actor: hB.memberA, opId: "op-xfer", kind: transferKind, nowMs: 2_050)
+            for _ in 0..<8 {
+                let retry = try hB.applyCmd(actor: hB.memberA, opId: "op-xfer", kind: transferKind, nowMs: 2_050)
+                check(retry == dup, "re-encoded transfer retry preserves the original sequence")
+            }
             var idCollision = false
             do {
                 _ = try hB.applyCmd(actor: hB.memberA, opId: "op-xfer", kind: .renameZone(zoneId: "z1", baseZoneRevision: preZ1 + 1, title: "Collision"), nowMs: 2_050)
@@ -1522,6 +1526,19 @@ struct VerifyStage7Spaces {
                     && entries.allSatisfy { !$0.contains(".tmp") },
                 "write failure leaves persisted document intact with zero .tmp files"
             )
+        }
+
+        // The same file metadata decoder is used for snapshots and create_item.
+        do {
+            let base = #"{"source_device_id":"owner","display_name":"a","relative_path":"a","size_bytes":1,"mime_type":"text/plain","content_version":"v1","availability":"available"}"#
+            let decoder = JSONDecoder()
+            _ = try decoder.decode(SpaceFileMetadata.self, from: Data(base.utf8))
+            for (key, value) in [("thumbnail_bytes", -1), ("thumbnail_width", -1), ("thumbnail_height", -1),
+                                 ("thumbnail_width", 4294967296), ("thumbnail_height", 4294967296)] {
+                let json = String(base.dropLast()) + ",\"\(key)\":\(value)}"
+                check((try? decoder.decode(SpaceFileMetadata.self, from: Data(json.utf8))) == nil,
+                      "reject out-of-range \(key) = \(value)")
+            }
         }
 
         // 9. Client replica applies valid zone deltas and demands snapshot on gap/corrupt/lifecycle ops

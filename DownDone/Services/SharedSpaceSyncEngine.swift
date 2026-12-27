@@ -745,6 +745,8 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
     ) throws -> SpaceOperation {
         try SharedSpaceValidator.validateIdentifier(command.opId, field: "op_id")
         let encoder = JSONEncoder()
+        // Retrying a local command must reproduce the original payload bytes.
+        encoder.outputFormatting = [.sortedKeys]
         let action: SpaceOperationAction
         let targetItemId: String?
         let baseItemRevision: UInt64

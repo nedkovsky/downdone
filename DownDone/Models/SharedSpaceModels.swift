@@ -314,9 +314,9 @@ struct SpaceFileMetadata: Codable, Equatable, Sendable {
     var sha256Hex: String?
     var availability: SpaceFileAvailability
     var thumbnailRef: String?
-    var thumbnailWidth: Int?
-    var thumbnailHeight: Int?
-    var thumbnailBytes: Int?
+    var thumbnailWidth: UInt32?
+    var thumbnailHeight: UInt32?
+    var thumbnailBytes: UInt?
 
     enum CodingKeys: String, CodingKey {
         case sourceDeviceId = "source_device_id"
