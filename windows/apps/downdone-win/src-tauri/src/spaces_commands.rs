@@ -157,6 +157,7 @@ fn build_summary(
         mode: mode_str(doc.space.mode),
         preferred_view: view_str(doc.space.preferred_view),
         state: state_str(doc.space.state),
+        manual_approval: doc.space.manual_approval,
         created_at_ms: doc.space.created_at_ms,
         expires_at_ms: doc.space.expires_at_ms,
         catalog_revision: doc.space.catalog_revision,
@@ -590,6 +591,44 @@ pub fn spaces_set_view_mode(
         .save_space_document(&doc)
         .map_err(|e| err("spaces", e))?;
     spaces_get_detail(state, space_id, None, None, None, None)
+}
+
+fn set_manual_approval_with_invites(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    enabled: bool,
+    now_ms: i64,
+    build: impl FnOnce(&SharedSpaceDocument) -> SharedSpaceSummaryDto,
+) -> Result<SharedSpaceSummaryDto, CommandError> {
+    let access = SharedSpaceAccessController::new(store);
+    let doc = access
+        .set_manual_approval(space_id, &identity.device_id, enabled, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    Ok(build(&doc))
+}
+
+#[tauri::command]
+pub fn spaces_set_manual_approval(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    enabled: bool,
+) -> Result<SharedSpaceSummaryDto, CommandError> {
+    let now_ms = Utc::now().timestamp_millis();
+    set_manual_approval_with_invites(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        enabled,
+        now_ms,
+        |doc| {
+            let invites = state
+                .shared_spaces_active_invites
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            build_summary(doc, &invites)
+        },
+    )
 }
 
 #[tauri::command]
@@ -1789,5 +1828,136 @@ mod tests {
             })
         );
         assert!(qr_msgs.is_empty());
+    }
+
+    #[test]
+    fn manual_approval_defaults_persists_isolates_boards_and_rejects_non_organizer() {
+        let (dir, store, organizer, board_a, invite_a) = setup_space(SpaceMode::Board);
+        let access = SharedSpaceAccessController::new(&store);
+        let created_b = access
+            .create_space(
+                "Board B",
+                SpaceMode::Board,
+                &organizer,
+                "Organizer PC",
+                Some("Windows"),
+                Some(86_400),
+                None,
+                1_100,
+            )
+            .expect("create board b");
+        let board_b = created_b.document.space.space_id.clone();
+
+        let mut active_invites = HashMap::new();
+        active_invites.insert(board_a.clone(), invite_a.clone());
+        active_invites.insert(board_b.clone(), created_b.invite_link.clone());
+
+        let doc_a_before = store.load_space_document(&board_a).unwrap().unwrap();
+        let summary_a_initial = build_summary(&doc_a_before, &active_invites);
+        assert!(!summary_a_initial.manual_approval);
+        let summary_json = serde_json::to_value(&summary_a_initial).unwrap();
+        assert_eq!(summary_json["manualApproval"], serde_json::json!(false));
+
+        let other_device = SpaceDeviceIdentity::generate().unwrap();
+        assert!(set_manual_approval_with_invites(
+            &store,
+            &other_device,
+            &board_a,
+            true,
+            1_200,
+            |doc| build_summary(doc, &active_invites),
+        )
+        .is_err());
+        let reopened_after_denied = SharedSpaceStore::open(dir.path()).unwrap();
+        assert!(
+            !reopened_after_denied
+                .load_space_document(&board_a)
+                .unwrap()
+                .unwrap()
+                .space
+                .manual_approval
+        );
+
+        let enabled_summary = set_manual_approval_with_invites(
+            &reopened_after_denied,
+            &organizer,
+            &board_a,
+            true,
+            1_300,
+            |doc| build_summary(doc, &active_invites),
+        )
+        .expect("organizer enables manual approval");
+        assert!(enabled_summary.manual_approval);
+        assert_eq!(
+            enabled_summary.active_invite_url.as_deref(),
+            Some(invite_a.shareable_url().as_str())
+        );
+        assert_eq!(
+            enabled_summary.active_invite_id.as_deref(),
+            Some(invite_a.invite_id.as_str())
+        );
+
+        let reopened_enabled = SharedSpaceStore::open(dir.path()).unwrap();
+        let doc_a_enabled = reopened_enabled.load_space_document(&board_a).unwrap().unwrap();
+        let doc_b_enabled = reopened_enabled.load_space_document(&board_b).unwrap().unwrap();
+        assert!(doc_a_enabled.space.manual_approval);
+        assert!(!doc_b_enabled.space.manual_approval);
+        assert_eq!(doc_a_enabled.space.expires_at_ms, doc_a_before.space.expires_at_ms);
+        assert_eq!(doc_a_enabled.members, doc_a_before.members);
+        assert_eq!(doc_a_enabled.invites, doc_a_before.invites);
+        assert_eq!(
+            doc_a_enabled.space.access_generation,
+            doc_a_before.space.access_generation
+        );
+        assert_eq!(
+            doc_a_enabled.space.catalog_revision,
+            doc_a_before.space.catalog_revision
+        );
+
+        // Non-organizer cannot turn manual approval back off either.
+        assert!(set_manual_approval_with_invites(
+            &reopened_enabled,
+            &other_device,
+            &board_a,
+            false,
+            1_400,
+            |doc| build_summary(doc, &active_invites),
+        )
+        .is_err());
+        assert!(
+            SharedSpaceStore::open(dir.path())
+                .unwrap()
+                .load_space_document(&board_a)
+                .unwrap()
+                .unwrap()
+                .space
+                .manual_approval
+        );
+
+        let disabled_summary = set_manual_approval_with_invites(
+            &reopened_enabled,
+            &organizer,
+            &board_a,
+            false,
+            1_500,
+            |doc| build_summary(doc, &active_invites),
+        )
+        .expect("organizer disables manual approval");
+        assert!(!disabled_summary.manual_approval);
+
+        let reopened_disabled = SharedSpaceStore::open(dir.path()).unwrap();
+        let doc_a_disabled = reopened_disabled.load_space_document(&board_a).unwrap().unwrap();
+        assert!(!doc_a_disabled.space.manual_approval);
+        assert_eq!(doc_a_disabled.space.expires_at_ms, doc_a_before.space.expires_at_ms);
+        assert_eq!(doc_a_disabled.members, doc_a_before.members);
+        assert_eq!(doc_a_disabled.invites, doc_a_before.invites);
+        assert_eq!(
+            doc_a_disabled.space.access_generation,
+            doc_a_before.space.access_generation
+        );
+        assert_eq!(
+            doc_a_disabled.space.catalog_revision,
+            doc_a_before.space.catalog_revision
+        );
     }
 }

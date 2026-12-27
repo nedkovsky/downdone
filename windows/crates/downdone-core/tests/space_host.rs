@@ -159,3 +159,141 @@ fn pages_recheck_identity_membership_and_revision_and_omit_private_metadata() {
         .unwrap();
     assert!(read(Some(revision), 251, &key, 65536).is_err());
 }
+
+#[test]
+fn manual_approval_defaults_persists_toggles_and_isolates_boards() {
+    let root = tempfile::tempdir().unwrap();
+    let org = SpaceDeviceIdentity::generate().unwrap();
+    let auto_guest = SpaceDeviceIdentity::generate().unwrap();
+    let manual_guest = SpaceDeviceIdentity::generate().unwrap();
+    let trusted = SpaceDeviceIdentity::generate().unwrap();
+    let auto_guest_after_off = SpaceDeviceIdentity::generate().unwrap();
+
+    let signed_join = |device: &SpaceDeviceIdentity, space_id: &str, purpose: &str, invite: &str| {
+        let peer_id = device.device_id.clone();
+        let public_key_b64 = device.public_key_b64();
+        let request_id = "2".repeat(64);
+        let text = format!(
+            "dd-space-device-v1:{purpose}:{space_id}:{invite}:{request_id}:{peer_id}:{public_key_b64}"
+        );
+        VerifiedJoin {
+            invite_id: invite.into(),
+            request_id,
+            peer_id,
+            public_key_b64,
+            display_name: "Participant".into(),
+            membership: Some(purpose.into()),
+            signature: Some(device.sign(text.as_bytes()).unwrap()),
+        }
+    };
+
+    let (link_a, link_b, before_a) = {
+        let store = SharedSpaceStore::open(root.path()).unwrap();
+        let access = SharedSpaceAccessController::new(&store);
+        let board_a = access
+            .create_space("Board A", SpaceMode::Board, &org, "Host", None, Some(86_400), None, 10)
+            .unwrap();
+        let board_b = access
+            .create_space("Board B", SpaceMode::Board, &org, "Host", None, Some(86_400), None, 11)
+            .unwrap();
+        let link_a = board_a.invite_link;
+        let link_b = board_b.invite_link;
+        assert!(!describe(&store, &org, &link_a, 12).unwrap().manual_approval);
+        assert!(!describe(&store, &org, &link_b, 12).unwrap().manual_approval);
+
+        // Default OFF admits a valid new guest automatically.
+        let guest_join = VerifiedJoin {
+            invite_id: link_a.invite_id.clone(),
+            request_id: "0".repeat(64),
+            peer_id: auto_guest.device_id.clone(),
+            public_key_b64: auto_guest.public_key_b64(),
+            display_name: "Auto Guest".into(),
+            membership: None,
+            signature: None,
+        };
+        assert_eq!(
+            admit(&store, &org, &link_a, &guest_join, false, 13).unwrap(),
+            SpaceRole::Member
+        );
+
+        // Enroll a trusted device before turning manual approval ON.
+        let enroll = signed_join(&trusted, &link_a.space_id, "enroll", &link_a.invite_id);
+        assert_eq!(
+            admit(&store, &org, &link_a, &enroll, false, 14).unwrap(),
+            SpaceRole::Member
+        );
+
+        let before_a = store.load_space_document(&link_a.space_id).unwrap().unwrap();
+        access
+            .set_manual_approval(&link_a.space_id, &org.device_id, true, 15)
+            .unwrap();
+        (link_a, link_b, before_a)
+    };
+
+    // Reopen store to confirm persistence, isolation, and invariant preservation.
+    let link_a_reopened = {
+        let store = SharedSpaceStore::open(root.path()).unwrap();
+        assert!(describe(&store, &org, &link_a, 16).unwrap().manual_approval);
+        assert!(!describe(&store, &org, &link_b, 16).unwrap().manual_approval);
+
+        let after_a = store.load_space_document(&link_a.space_id).unwrap().unwrap();
+        assert_eq!(after_a.space.expires_at_ms, before_a.space.expires_at_ms);
+        assert_eq!(after_a.members, before_a.members);
+        assert_eq!(after_a.invites, before_a.invites);
+        assert_eq!(after_a.space.access_generation, before_a.space.access_generation);
+        assert_eq!(after_a.space.catalog_revision, before_a.space.catalog_revision);
+
+        // Trusted device resume bypasses manual approval even when ON.
+        let resume = signed_join(&trusted, &link_a.space_id, "resume", "resume");
+        assert_eq!(
+            admit(&store, &org, &link_a, &resume, false, 17).unwrap(),
+            SpaceRole::Member
+        );
+
+        // Invite secret hashes are in-memory; rotate to admit a new guest after reopen.
+        let access = SharedSpaceAccessController::new(&store);
+        let rotated = access
+            .rotate_invite(&link_a.space_id, &org.device_id, None, 18)
+            .unwrap();
+        let new_guest = VerifiedJoin {
+            invite_id: rotated.invite_id.clone(),
+            request_id: "3".repeat(64),
+            peer_id: manual_guest.device_id.clone(),
+            public_key_b64: manual_guest.public_key_b64(),
+            display_name: "Manual Guest".into(),
+            membership: None,
+            signature: None,
+        };
+        assert!(admit(&store, &org, &rotated, &new_guest, false, 19).is_err());
+        assert_eq!(
+            admit(&store, &org, &rotated, &new_guest, true, 20).unwrap(),
+            SpaceRole::Member
+        );
+
+        access
+            .set_manual_approval(&link_a.space_id, &org.device_id, false, 21)
+            .unwrap();
+        rotated
+    };
+
+    // Reopen again after turning manual approval OFF and confirm automatic admission returns.
+    let store = SharedSpaceStore::open(root.path()).unwrap();
+    assert!(!describe(&store, &org, &link_a_reopened, 22).unwrap().manual_approval);
+    let access = SharedSpaceAccessController::new(&store);
+    let final_link = access
+        .rotate_invite(&link_a.space_id, &org.device_id, None, 23)
+        .unwrap();
+    let final_guest = VerifiedJoin {
+        invite_id: final_link.invite_id.clone(),
+        request_id: "4".repeat(64),
+        peer_id: auto_guest_after_off.device_id.clone(),
+        public_key_b64: auto_guest_after_off.public_key_b64(),
+        display_name: "Auto Again".into(),
+        membership: None,
+        signature: None,
+    };
+    assert_eq!(
+        admit(&store, &org, &final_link, &final_guest, false, 24).unwrap(),
+        SpaceRole::Member
+    );
+}

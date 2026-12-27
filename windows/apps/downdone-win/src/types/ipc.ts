@@ -842,6 +842,7 @@ export interface SharedSpaceSummaryDto {
   mode: 'folder' | 'board';
   preferredView: 'list' | 'board';
   state: 'active' | 'expired' | 'closed';
+  manualApproval: boolean;
   createdAtMs: number;
   expiresAtMs: number | null;
   catalogRevision: number;

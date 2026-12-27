@@ -546,6 +546,7 @@ pub struct SharedSpaceSummaryDto {
     pub mode: String,
     pub preferred_view: String,
     pub state: String,
+    pub manual_approval: bool,
     pub created_at_ms: i64,
     pub expires_at_ms: Option<i64>,
     pub catalog_revision: u64,

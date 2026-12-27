@@ -682,6 +682,8 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_set_view_mode,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_set_manual_approval,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_parse_invite_link,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_create_note,

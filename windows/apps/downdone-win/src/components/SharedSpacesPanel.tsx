@@ -17,11 +17,18 @@ import type { createTranslator } from '../i18n/translations';
 import { startNativeSpaceHost } from '../p2p/nativeSpaceHost';
 import {
   copyHostText,
+  initialManualApprovalState,
   initialSpaceHostState,
   isSpaceActionBlockedWhileHosting,
   SpaceHostController,
+  SpaceManualApprovalController,
 } from '../p2p/spaceHostController';
-import type { SpaceHostErrorCode, SpaceHostSessionState } from '../p2p/spaceHostController';
+import type {
+  ManualApprovalErrorCode,
+  ManualApprovalState,
+  SpaceHostErrorCode,
+  SpaceHostSessionState,
+} from '../p2p/spaceHostController';
 import { formatBytes } from '../utils/format';
 import {
   availabilityBadgeMeta,
@@ -93,6 +100,19 @@ function hostEndedMessage(endedCode: string | null): string {
   }
 }
 
+function manualApprovalErrorMessage(code: ManualApprovalErrorCode | null): string {
+  switch (code) {
+    case 'UNAUTHORIZED':
+      return 'Only the organizer can change manual approval for this space.';
+    case 'SPACE_UNAVAILABLE':
+      return 'This Shared Space is not active right now.';
+    case 'UNAVAILABLE':
+      return 'Manual approval is only available in development builds.';
+    default:
+      return 'Could not save the manual approval setting. Your previous setting was kept; try again.';
+  }
+}
+
 export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   const [spaces, setSpaces] = useState<Awaited<ReturnType<typeof api.spacesList>>>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
@@ -131,13 +151,18 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   const [confirmSaveSpace, setConfirmSaveSpace] = useState(false);
   const [confirmCloseSpace, setConfirmCloseSpace] = useState(false);
   const [hostState, setHostState] = useState<SpaceHostSessionState>(initialSpaceHostState);
+  const [manualApprovalState, setManualApprovalState] = useState<ManualApprovalState>(
+    initialManualApprovalState,
+  );
   const [copiedField, setCopiedField] = useState<'link' | 'pin' | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<SpaceHostController | null>(null);
+  const approvalControllerRef = useRef<SpaceManualApprovalController | null>(null);
   const disposedRef = useRef(false);
   const selectedSpaceIdRef = useRef<string | null>(null);
+  const loadedDetailSpaceIdRef = useRef<string | null>(null);
   const filterRef = useRef({ parentFolderId, searchQuery, sortOrder });
   const detailRequestSeqRef = useRef(0);
   const listRequestSeqRef = useRef(0);
@@ -146,6 +171,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   onErrorRef.current = onError;
   filterRef.current = { parentFolderId, searchQuery, sortOrder };
   selectedSpaceIdRef.current = selectedSpaceId;
+  loadedDetailSpaceIdRef.current = loadedDetail?.summary.spaceId ?? null;
 
   const isHosting = isSpaceActionBlockedWhileHosting(hostState.phase);
   const isHostForSelectedSpace = Boolean(selectedSpaceId && hostState.spaceId === selectedSpaceId);
@@ -184,8 +210,35 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
 
   useEffect(() => {
     disposedRef.current = false;
+    const approvalController = new SpaceManualApprovalController({
+      isDev: import.meta.env.DEV,
+      save: (spaceId, enabled) => api.spacesSetManualApproval(spaceId, enabled),
+      isBlocked: () => isSpaceActionBlockedWhileHosting(controllerRef.current?.getState().phase ?? 'idle'),
+      onChange: (next) => {
+        if (!disposedRef.current) setManualApprovalState(next);
+      },
+      onSaved: (summary) => {
+        if (disposedRef.current || selectedSpaceIdRef.current !== summary.spaceId) return;
+        setSpaces((prev) => prev.map((s) => (s.spaceId === summary.spaceId ? summary : s)));
+        if (loadedDetailSpaceIdRef.current === summary.spaceId) {
+          detailRequestSeqRef.current += 1;
+          setDetail((prev) =>
+            prev && prev.summary.spaceId === summary.spaceId ? { ...prev, summary } : prev,
+          );
+        } else {
+          void loadDetailRef.current(summary.spaceId).catch((err) => {
+            if (!disposedRef.current) onErrorRef.current(err);
+          });
+        }
+      },
+    });
+    approvalControllerRef.current = approvalController;
+    if (selectedSpaceIdRef.current) {
+      approvalController.switchSpace(selectedSpaceIdRef.current);
+    }
     const controller = new SpaceHostController(startNativeSpaceHost, {
       isDev: import.meta.env.DEV,
+      canStart: (spaceId) => !(approvalControllerRef.current?.isSaving(spaceId) ?? false),
       onChange: (next) => {
         if (!disposedRef.current) setHostState(next);
       },
@@ -206,10 +259,12 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
     return () => {
       disposedRef.current = true;
       controllerRef.current = null;
+      approvalControllerRef.current = null;
       if (copyResetTimerRef.current !== null) {
         window.clearTimeout(copyResetTimerRef.current);
         copyResetTimerRef.current = null;
       }
+      approvalController.dispose();
       controller.dispose();
     };
   }, []);
@@ -220,6 +275,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
 
   useEffect(() => {
     const stopped = controllerRef.current?.switchSpace(selectedSpaceId) ?? false;
+    approvalControllerRef.current?.switchSpace(selectedSpaceId);
     if (stopped) {
       setStatusMessage('Live host session stopped because you switched spaces.');
     }
@@ -285,6 +341,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
       if (controllerRef.current?.switchSpace(created.summary.spaceId)) {
         setStatusMessage('Live host session stopped because you switched spaces.');
       }
+      approvalControllerRef.current?.switchSpace(created.summary.spaceId);
       setNewTitle('');
       setCreating(false);
       setParentFolderId(null);
@@ -434,6 +491,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                   if (controllerRef.current?.switchSpace(nextId)) {
                     setStatusMessage('Live host session stopped because you switched spaces.');
                   }
+                  approvalControllerRef.current?.switchSpace(nextId);
                   setParentFolderId(null);
                   selectedSpaceIdRef.current = nextId;
                   setSelectedSpaceId(nextId);
@@ -606,11 +664,23 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
               (m) => m.deviceId === detail.summary.organizerDeviceId && m.role === 'organizer',
             );
             const hasLocalInvite = Boolean(detail.summary.activeInviteUrl);
+            const isSavingManualApproval =
+              manualApprovalState.spaceId === detail.summary.spaceId && manualApprovalState.saving;
+            const manualApprovalErrorCode =
+              manualApprovalState.spaceId === detail.summary.spaceId
+                ? manualApprovalState.errorCode
+                : null;
             const canStartHost =
               !isHosting
+              && !isSavingManualApproval
               && detail.summary.state === 'active'
               && isOrganizer
               && hasLocalInvite;
+            const canEditManualApproval =
+              isOrganizer
+              && detail.summary.state === 'active'
+              && !isHosting
+              && !isSavingManualApproval;
             const livePhase = activeHostState.phase;
             const readySecrets =
               livePhase === 'ready' && activeHostState.inviteUrl && activeHostState.pin
@@ -645,6 +715,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                         type="button"
                         disabled={!canStartHost}
                         onClick={() => {
+                          if (approvalControllerRef.current?.isSaving(detail.summary.spaceId)) return;
                           setStatusMessage(null);
                           void controllerRef.current?.start(detail.summary.spaceId);
                         }}
@@ -669,6 +740,43 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                   Stopping closes only your local connection and does not pause, save, or delete
                   the space on the server.
                 </small>
+
+                {isOrganizer && (
+                  <div className="space-create-box">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={detail.summary.manualApproval}
+                        disabled={!canEditManualApproval}
+                        onChange={(e) => {
+                          void approvalControllerRef.current?.setEnabled(
+                            detail.summary.spaceId,
+                            e.target.checked,
+                          );
+                        }}
+                      />{' '}
+                      Approve new participants manually
+                    </label>
+                    <small className="muted">
+                      When enabled, new guests with a valid invite, name, and PIN wait for your
+                      approval. When disabled, they join automatically. Previously trusted devices
+                      can still reconnect automatically.
+                    </small>
+                    {isSavingManualApproval && (
+                      <small className="muted">Saving manual approval setting…</small>
+                    )}
+                    {isHosting && (
+                      <small className="muted">
+                        Locked while the live session is starting or active; policy is read on start.
+                      </small>
+                    )}
+                    {manualApprovalErrorCode && (
+                      <small className="error-text" role="alert">
+                        {manualApprovalErrorMessage(manualApprovalErrorCode)}
+                      </small>
+                    )}
+                  </div>
+                )}
 
                 {isHosting && (
                   <small className="muted">

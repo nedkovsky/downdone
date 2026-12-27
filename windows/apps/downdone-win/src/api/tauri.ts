@@ -355,6 +355,8 @@ export const api = {
     invoke<SharedSpaceDetailDto>('spaces_rotate_invite', { spaceId }),
   spacesSetViewMode: (spaceId: string, view: 'list' | 'board') =>
     invoke<SharedSpaceDetailDto>('spaces_set_view_mode', { spaceId, view }),
+  spacesSetManualApproval: (spaceId: string, enabled: boolean) =>
+    invoke<SharedSpaceSummaryDto>('spaces_set_manual_approval', { spaceId, enabled }),
   spacesParseInviteLink: (rawUrl: string) =>
     invoke<SharedSpaceInviteParsedDto>('spaces_parse_invite_link', { rawUrl }),
   spacesCreateNote: (

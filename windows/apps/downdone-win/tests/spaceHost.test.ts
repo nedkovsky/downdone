@@ -108,3 +108,154 @@ test('host refuses relay ICE and never advertises an invitation on failed authen
   socket.onmessage({ data: JSON.stringify({ type: 'CHALLENGE', nonce: '0'.repeat(64) }) });
   assert.deepEqual(await events.next(), { type: 'ended', code: 'INVALID_MESSAGE' });
 });
+
+function createLocalTransport(port: number) {
+  return {
+    post: (url: string, init: RequestInit) => {
+      assert.equal(url, 'https://dd.denbych.com/api/v1/spaces');
+      return fetch('http://127.0.0.1:' + port + '/api/v1/spaces', init);
+    },
+    socket: (url: string) => {
+      assert.equal(url, 'wss://dd.denbych.com/ws/v1/spaces');
+      return new WebSocket('ws://127.0.0.1:' + port + '/ws/v1/spaces');
+    },
+  };
+}
+
+test('manual approval denial rejects pending guest without calling admit', { timeout: 10000 }, async t => {
+  const server = createSignalingServer({ sweepIntervalMs: 0 });
+  const { port } = await server.start(0, '127.0.0.1');
+  const transport = createLocalTransport(port);
+  const hostEvents = inbox(), guestEvents = inbox();
+  let storedToken = '', admissionCount = 0;
+  let host: Awaited<ReturnType<typeof startSpaceHost>> | undefined;
+  let guest: ReturnType<typeof joinSpaceGuest> | undefined;
+  t.after(async () => { guest?.close(); host?.close(); await server.stop(); });
+
+  host = await startSpaceHost(spaceId, {
+    describe: async () => ({ ...descriptor, manualApproval: true }),
+    proof: async (id, nonce, token) => {
+      if (token) storedToken = token;
+      return createHmac('sha256', createHash('sha256').update(storedToken).digest())
+        .update('dd-space-host-v1:' + id + ':' + nonce).digest('hex');
+    },
+    admit: async () => { admissionCount++; return 'member'; },
+    disconnect: async () => {},
+  }, hostEvents.notify, transport);
+
+  const ready = await hostEvents.next();
+  assert.equal(ready.type, 'ready');
+  guest = joinSpaceGuest(inviteUrl, 'New Guest', ready.pin, guestEvents.notify, transport.socket);
+  assert.equal((await guestEvents.next()).type, 'checking');
+  assert.equal((await guestEvents.next()).type, 'waitingForApproval');
+  const pending = await hostEvents.next();
+  assert.equal(pending.type, 'pending');
+  await host.decide(pending.requestId, false);
+  assert.deepEqual(await guestEvents.next(), { type: 'ended', code: 'SPACE_ACCESS_DENIED' });
+  assert.equal(admissionCount, 0);
+});
+
+test('manual approval OFF admits valid guest automatically without pending prompt', { timeout: 10000 }, async t => {
+  const server = createSignalingServer({ sweepIntervalMs: 0 });
+  const { port } = await server.start(0, '127.0.0.1');
+  const transport = createLocalTransport(port);
+  const hostEvents = inbox(), guestEvents = inbox();
+  const admitCalls: Array<{ manual: boolean; inviteId: string }> = [];
+  let storedToken = '';
+  let host: Awaited<ReturnType<typeof startSpaceHost>> | undefined;
+  let guest: ReturnType<typeof joinSpaceGuest> | undefined;
+  t.after(async () => { guest?.close(); host?.close(); await server.stop(); });
+
+  host = await startSpaceHost(spaceId, {
+    describe: async () => ({ ...descriptor, manualApproval: false }),
+    proof: async (id, nonce, token) => {
+      if (token) storedToken = token;
+      return createHmac('sha256', createHash('sha256').update(storedToken).digest())
+        .update('dd-space-host-v1:' + id + ':' + nonce).digest('hex');
+    },
+    admit: async (_id, join, manual) => {
+      admitCalls.push({ manual, inviteId: join.inviteId });
+      return 'member';
+    },
+    disconnect: async () => {},
+  }, hostEvents.notify, transport);
+
+  const ready = await hostEvents.next();
+  assert.equal(ready.type, 'ready');
+  guest = joinSpaceGuest(inviteUrl, 'Auto Guest', ready.pin, guestEvents.notify, transport.socket);
+  assert.equal((await guestEvents.next()).type, 'checking');
+  const hostEvent = await hostEvents.next();
+  assert.equal(hostEvent.type, 'admitted');
+  const guestEvent = await guestEvents.next();
+  assert.equal(guestEvent.type, 'admitted');
+  assert.equal(guestEvent.role, 'member');
+  assert.deepEqual(admitCalls, [{ manual: false, inviteId: 'sample' }]);
+});
+
+test('trusted resume bypasses manual approval when manualApproval is ON', { timeout: 10000 }, async t => {
+  const server = createSignalingServer({ sweepIntervalMs: 0 });
+  const { port } = await server.start(0, '127.0.0.1');
+  const transport = createLocalTransport(port);
+  const hostEvents = inbox(), resumeEvents = inbox();
+  const admitCalls: Array<{ manual: boolean; membership?: string; inviteId: string }> = [];
+  let storedToken = '';
+  let host: Awaited<ReturnType<typeof startSpaceHost>> | undefined;
+  let ws: WebSocket | undefined;
+  t.after(async () => { ws?.close(); host?.close(); await server.stop(); });
+
+  host = await startSpaceHost(spaceId, {
+    describe: async () => ({ ...descriptor, manualApproval: true }),
+    proof: async (id, nonce, token) => {
+      if (token) storedToken = token;
+      return createHmac('sha256', createHash('sha256').update(storedToken).digest())
+        .update('dd-space-host-v1:' + id + ':' + nonce).digest('hex');
+    },
+    admit: async (_id, join, manual) => {
+      admitCalls.push({ manual, membership: join.membership, inviteId: join.inviteId });
+      return 'viewer';
+    },
+    disconnect: async () => {},
+  }, hostEvents.notify, transport);
+
+  const ready = await hostEvents.next();
+  assert.equal(ready.type, 'ready');
+
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const pubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  const publicKeyB64 = Buffer.from(pubRaw).toString('base64url');
+  const deviceId = 'trusted-device-1';
+  ws = transport.socket('wss://dd.denbych.com/ws/v1/spaces');
+  ws.onmessage = async ({ data }) => {
+    const msg = JSON.parse(String(data));
+    resumeEvents.notify(msg);
+    if (msg.type === 'CHALLENGE') {
+      const payload = `dd-space-device-v1:resume:${spaceId}:resume:${msg.nonce}:${deviceId}:${publicKeyB64}`;
+      const sig = await crypto.subtle.sign(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        pair.privateKey,
+        new TextEncoder().encode(payload),
+      );
+      ws?.send(JSON.stringify({
+        type: 'SPACE_JOIN',
+        spaceId,
+        inviteId: 'resume',
+        deviceId,
+        displayName: 'Trusted Device',
+        isGuest: false,
+        publicKeyB64,
+        membership: 'resume',
+        signature: Buffer.from(sig).toString('base64url'),
+      }));
+    }
+  };
+
+  assert.equal((await resumeEvents.next()).type, 'CHALLENGE');
+  assert.equal((await resumeEvents.next()).type, 'SPACE_JOIN_PENDING');
+  const admittedMsg = await resumeEvents.next();
+  assert.equal(admittedMsg.type, 'SPACE_ADMITTED');
+  assert.equal(admittedMsg.role, 'viewer');
+  const hostEvent = await hostEvents.next();
+  assert.equal(hostEvent.type, 'admitted');
+  assert.equal(hostEvent.peerId, deviceId);
+  assert.deepEqual(admitCalls, [{ manual: false, membership: 'resume', inviteId: 'resume' }]);
+});

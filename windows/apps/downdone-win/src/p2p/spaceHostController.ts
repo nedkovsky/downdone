@@ -1,4 +1,5 @@
 import type { SpaceHostEvent } from './spaceHost.ts';
+import type { SharedSpaceSummaryDto } from '../types/ipc.ts';
 
 export type SpaceHostPhase = 'idle' | 'starting' | 'ready' | 'stopped' | 'error';
 
@@ -73,6 +74,7 @@ export interface SpaceHostControllerOptions {
   onChange: (state: SpaceHostSessionState) => void;
   onMembersChanged?: (spaceId: string) => void;
   onCatalogChanged?: (spaceId: string, revision: string) => void;
+  canStart?: (spaceId: string) => boolean;
 }
 
 const KNOWN_ENDED_CODES = new Set<string>([
@@ -182,6 +184,7 @@ export class SpaceHostController {
   private readonly onChange: (state: SpaceHostSessionState) => void;
   private readonly onMembersChanged?: (spaceId: string) => void;
   private readonly onCatalogChanged?: (spaceId: string, revision: string) => void;
+  private readonly canStart?: (spaceId: string) => boolean;
 
   private state: SpaceHostSessionState = { ...initialSpaceHostState };
   private activeRun: ActiveRun | null = null;
@@ -194,6 +197,7 @@ export class SpaceHostController {
     this.onChange = options.onChange;
     this.onMembersChanged = options.onMembersChanged;
     this.onCatalogChanged = options.onCatalogChanged;
+    this.canStart = options.canStart;
   }
 
   getState(): SpaceHostSessionState {
@@ -230,6 +234,7 @@ export class SpaceHostController {
 
   async start(spaceId: string): Promise<boolean> {
     if (this.disposed || !spaceId || this.activeRun !== null) return false;
+    if (this.canStart && !this.canStart(spaceId)) return false;
     if (!this.isDev) {
       this.clearToPhase('error', spaceId, null, 'UNAVAILABLE');
       return false;
@@ -431,5 +436,135 @@ export class SpaceHostController {
       run.cancelled = true;
       if (run.handle) safeClose(run.handle);
     }
+  }
+}
+
+export type ManualApprovalErrorCode =
+  | 'UNAVAILABLE'
+  | 'UNAUTHORIZED'
+  | 'SPACE_UNAVAILABLE'
+  | 'SAVE_FAILED';
+
+export interface ManualApprovalState {
+  spaceId: string | null;
+  saving: boolean;
+  errorCode: ManualApprovalErrorCode | null;
+}
+
+export const initialManualApprovalState: ManualApprovalState = {
+  spaceId: null,
+  saving: false,
+  errorCode: null,
+};
+
+export function sanitizeManualApprovalError(error: unknown): ManualApprovalErrorCode {
+  const message = extractMessage(error);
+  if (message.includes('Shared spaces unavailable')) return 'UNAVAILABLE';
+  if (/unauthorized role/i.test(message) || message.includes('UnauthorizedRole')) {
+    return 'UNAUTHORIZED';
+  }
+  if (/space expired|space closed|space not found/i.test(message)
+    || /SpaceExpired|SpaceClosed|SpaceNotFound/.test(message)) {
+    return 'SPACE_UNAVAILABLE';
+  }
+  return 'SAVE_FAILED';
+}
+
+export interface SpaceManualApprovalControllerOptions {
+  isDev: boolean;
+  save: (spaceId: string, enabled: boolean) => Promise<SharedSpaceSummaryDto>;
+  isBlocked: () => boolean;
+  onChange: (state: ManualApprovalState) => void;
+  onSaved: (summary: SharedSpaceSummaryDto) => void;
+}
+
+export class SpaceManualApprovalController {
+  private readonly isDev: boolean;
+  private readonly save: (spaceId: string, enabled: boolean) => Promise<SharedSpaceSummaryDto>;
+  private readonly isBlocked: () => boolean;
+  private readonly onChange: (state: ManualApprovalState) => void;
+  private readonly onSaved: (summary: SharedSpaceSummaryDto) => void;
+
+  private state: ManualApprovalState = { ...initialManualApprovalState };
+  private activeSpaceId: string | null = null;
+  private readonly inFlight = new Set<string>();
+  private disposed = false;
+
+  constructor(options: SpaceManualApprovalControllerOptions) {
+    this.isDev = options.isDev;
+    this.save = options.save;
+    this.isBlocked = options.isBlocked;
+    this.onChange = options.onChange;
+    this.onSaved = options.onSaved;
+  }
+
+  getState(): ManualApprovalState {
+    return this.state;
+  }
+
+  isSaving(spaceId: string | null): boolean {
+    return Boolean(spaceId && this.inFlight.has(spaceId));
+  }
+
+  private emit(next: ManualApprovalState): void {
+    if (this.disposed) return;
+    this.state = next;
+    this.onChange(this.state);
+  }
+
+  switchSpace(nextSpaceId: string | null): void {
+    if (this.disposed) return;
+    if (this.activeSpaceId === nextSpaceId && this.state.spaceId === nextSpaceId) return;
+    this.activeSpaceId = nextSpaceId;
+    this.emit({
+      spaceId: nextSpaceId,
+      saving: Boolean(nextSpaceId && this.inFlight.has(nextSpaceId)),
+      errorCode: null,
+    });
+  }
+
+  async setEnabled(spaceId: string, enabled: boolean): Promise<boolean> {
+    if (
+      this.disposed
+      || !spaceId
+      || this.activeSpaceId !== spaceId
+      || this.inFlight.has(spaceId)
+      || this.isBlocked()
+    ) {
+      return false;
+    }
+    if (!this.isDev) {
+      this.emit({ spaceId, saving: false, errorCode: 'UNAVAILABLE' });
+      return false;
+    }
+
+    this.inFlight.add(spaceId);
+    this.emit({ spaceId, saving: true, errorCode: null });
+
+    try {
+      const summary = await this.save(spaceId, enabled);
+      this.inFlight.delete(spaceId);
+      if (this.disposed || this.activeSpaceId !== spaceId) return false;
+      if (!summary || summary.spaceId !== spaceId || typeof summary.manualApproval !== 'boolean') {
+        this.emit({ spaceId, saving: false, errorCode: 'SAVE_FAILED' });
+        return false;
+      }
+      this.emit({ spaceId, saving: false, errorCode: null });
+      this.onSaved(summary);
+      return true;
+    } catch (error) {
+      this.inFlight.delete(spaceId);
+      if (this.disposed || this.activeSpaceId !== spaceId) return false;
+      this.emit({ spaceId, saving: false, errorCode: sanitizeManualApprovalError(error) });
+      return false;
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.inFlight.clear();
+    this.activeSpaceId = null;
+    this.state = { ...initialManualApprovalState };
   }
 }

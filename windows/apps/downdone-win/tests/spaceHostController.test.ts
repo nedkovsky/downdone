@@ -3,15 +3,19 @@ import assert from 'node:assert/strict';
 import {
   copyHostText,
   isSpaceActionBlockedWhileHosting,
+  sanitizeManualApprovalError,
   sanitizeStartError,
   SpaceHostController,
+  SpaceManualApprovalController,
 } from '../src/p2p/spaceHostController.ts';
 import type { SpaceHostEvent } from '../src/p2p/spaceHost.ts';
 import type {
+  ManualApprovalState,
   SpaceHostHandle,
   SpaceHostSessionState,
   SpaceHostStarter,
 } from '../src/p2p/spaceHostController.ts';
+import type { SharedSpaceSummaryDto } from '../src/types/ipc.ts';
 
 function createFakeStarter() {
   const calls: Array<{
@@ -333,4 +337,190 @@ test('copyHostText copies link and PIN separately and swallows clipboard failure
     }),
     false,
   );
+});
+
+function makeSummary(spaceId: string, manualApproval: boolean): SharedSpaceSummaryDto {
+  return {
+    spaceId,
+    title: spaceId,
+    organizerDeviceId: 'org-1',
+    mode: 'board',
+    preferredView: 'board',
+    state: 'active',
+    manualApproval,
+    createdAtMs: 1_000,
+    expiresAtMs: 87_400,
+    catalogRevision: 1,
+    itemCount: 0,
+    memberCount: 1,
+    activeInviteUrl: VALID_URL,
+    activeInviteId: 'inv1',
+  };
+}
+
+function createApprovalHarness(isDev = true) {
+  const fake = createFakeStarter();
+  const saveCalls: Array<{
+    spaceId: string;
+    enabled: boolean;
+    deferred: ReturnType<typeof Promise.withResolvers<SharedSpaceSummaryDto>>;
+  }> = [];
+  const approvalStates: ManualApprovalState[] = [];
+  const savedSummaries: SharedSpaceSummaryDto[] = [];
+  const hostStates: SpaceHostSessionState[] = [];
+
+  let hostController!: SpaceHostController;
+  const approvalController = new SpaceManualApprovalController({
+    isDev,
+    save: (spaceId, enabled) => {
+      const deferred = Promise.withResolvers<SharedSpaceSummaryDto>();
+      saveCalls.push({ spaceId, enabled, deferred });
+      return deferred.promise;
+    },
+    isBlocked: () => isSpaceActionBlockedWhileHosting(hostController.getState().phase),
+    onChange: state => approvalStates.push(state),
+    onSaved: summary => savedSummaries.push(summary),
+  });
+  hostController = new SpaceHostController(fake.starter, {
+    isDev,
+    canStart: spaceId => !approvalController.isSaving(spaceId),
+    onChange: state => hostStates.push(state),
+  });
+  approvalController.switchSpace('space-1');
+
+  return {
+    approvalController,
+    hostController,
+    saveCalls,
+    approvalStates,
+    savedSummaries,
+    hostStates,
+    starterCalls: fake.calls,
+  };
+}
+
+test('manual approval prevents double clicks and blocks start while saving', async () => {
+  const h = createApprovalHarness();
+
+  const p1 = h.approvalController.setEnabled('space-1', true);
+  assert.equal(await h.approvalController.setEnabled('space-1', false), false);
+  assert.equal(h.saveCalls.length, 1);
+  assert.equal(h.approvalController.getState().saving, true);
+
+  // Start is blocked synchronously while saving is in flight.
+  assert.equal(await h.hostController.start('space-1'), false);
+  assert.equal(h.starterCalls.length, 0);
+  assert.equal(h.hostController.getState().phase, 'idle');
+
+  h.saveCalls[0].deferred.resolve(makeSummary('space-1', true));
+  assert.equal(await p1, true);
+  assert.equal(h.approvalController.getState().saving, false);
+  assert.equal(h.savedSummaries.length, 1);
+  assert.equal(h.savedSummaries[0].manualApproval, true);
+
+  // After save settles, starting succeeds.
+  const startPromise = h.hostController.start('space-1');
+  assert.equal(h.starterCalls.length, 1);
+  assert.equal(h.hostController.getState().phase, 'starting');
+
+  // Toggle is blocked while starting.
+  assert.equal(await h.approvalController.setEnabled('space-1', false), false);
+  assert.equal(h.saveCalls.length, 1);
+
+  h.starterCalls[0].deferred.resolve(h.starterCalls[0].handle);
+  assert.equal(await startPromise, true);
+  h.starterCalls[0].notify({ type: 'ready', inviteUrl: VALID_URL, pin: '0042', iceServers: [] });
+  assert.equal(h.hostController.getState().phase, 'ready');
+
+  // Toggle is blocked while ready.
+  assert.equal(await h.approvalController.setEnabled('space-1', false), false);
+  assert.equal(h.saveCalls.length, 1);
+
+  // Stopping unblocks toggling again.
+  h.hostController.stop();
+  const p2 = h.approvalController.setEnabled('space-1', false);
+  assert.equal(h.saveCalls.length, 2);
+  h.saveCalls[1].deferred.resolve(makeSummary('space-1', false));
+  assert.equal(await p2, true);
+  assert.equal(h.savedSummaries[1].manualApproval, false);
+});
+
+test('manual approval sanitizes errors, keeps confirmed value, and permits retry', async () => {
+  assert.equal(sanitizeManualApprovalError(new Error('UnauthorizedRole')), 'UNAUTHORIZED');
+  assert.equal(sanitizeManualApprovalError(new Error('space expired')), 'SPACE_UNAVAILABLE');
+  assert.equal(
+    sanitizeManualApprovalError(new Error(`db error ${VALID_URL} pin=0042`)),
+    'SAVE_FAILED',
+  );
+
+  const h = createApprovalHarness();
+  const p1 = h.approvalController.setEnabled('space-1', true);
+  h.saveCalls[0].deferred.reject(new Error(`boom ${VALID_URL} pin=0042`));
+  assert.equal(await p1, false);
+  assert.equal(h.approvalController.getState().saving, false);
+  assert.equal(h.approvalController.getState().errorCode, 'SAVE_FAILED');
+  assert.ok(!JSON.stringify(h.approvalController.getState()).includes('0042'));
+  assert.equal(h.savedSummaries.length, 0);
+
+  // Retry succeeds and clears error.
+  const p2 = h.approvalController.setEnabled('space-1', true);
+  h.saveCalls[1].deferred.resolve(makeSummary('space-1', true));
+  assert.equal(await p2, true);
+  assert.equal(h.approvalController.getState().errorCode, null);
+  assert.equal(h.savedSummaries.length, 1);
+  assert.equal(h.savedSummaries[0].manualApproval, true);
+});
+
+test('manual approval isolates two boards, ignores late responses, and guards non-DEV/dispose', async () => {
+  const nonDev = createApprovalHarness(false);
+  assert.equal(await nonDev.approvalController.setEnabled('space-1', true), false);
+  assert.equal(nonDev.approvalController.getState().errorCode, 'UNAVAILABLE');
+  assert.equal(nonDev.saveCalls.length, 0);
+
+  const h = createApprovalHarness(true);
+  const pSpace1 = h.approvalController.setEnabled('space-1', true);
+  assert.equal(h.approvalController.isSaving('space-1'), true);
+
+  // Switching to space-2 resets visible state and allows independent save.
+  h.approvalController.switchSpace('space-2');
+  assert.deepEqual(h.approvalController.getState(), {
+    spaceId: 'space-2',
+    saving: false,
+    errorCode: null,
+  });
+
+  const pSpace2 = h.approvalController.setEnabled('space-2', true);
+  assert.equal(h.saveCalls.length, 2);
+
+  // Switching back to space-1 while space-1 save is still in flight keeps saving guard.
+  h.approvalController.switchSpace('space-1');
+  assert.equal(h.approvalController.getState().saving, true);
+  assert.equal(await h.approvalController.setEnabled('space-1', false), false);
+  assert.equal(await h.hostController.start('space-1'), false);
+
+  // Late response for space-2 is dropped while space-1 is active.
+  h.saveCalls[1].deferred.resolve(makeSummary('space-2', true));
+  assert.equal(await pSpace2, false);
+  assert.equal(h.savedSummaries.length, 0);
+  assert.equal(h.approvalController.getState().spaceId, 'space-1');
+  assert.equal(h.approvalController.getState().saving, true);
+
+  // Switch back to space-2 before space-1 fails: late error must not touch space-2.
+  h.approvalController.switchSpace('space-2');
+  h.saveCalls[0].deferred.reject(new Error('UnauthorizedRole'));
+  assert.equal(await pSpace1, false);
+  assert.deepEqual(h.approvalController.getState(), {
+    spaceId: 'space-2',
+    saving: false,
+    errorCode: null,
+  });
+
+  // Dispose ignores late resolve/reject.
+  const pDisposed = h.approvalController.setEnabled('space-2', false);
+  const countBeforeDispose = h.approvalStates.length;
+  h.approvalController.dispose();
+  h.saveCalls[2].deferred.resolve(makeSummary('space-2', false));
+  assert.equal(await pDisposed, false);
+  assert.equal(h.approvalStates.length, countBeforeDispose);
+  assert.equal(h.savedSummaries.length, 0);
 });
