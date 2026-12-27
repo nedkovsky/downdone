@@ -2983,6 +2983,7 @@ struct VerifyStage7Spaces {
                              member: m1Id, viewer: m2Id, now: baseNow + 525, check: check)
 
         try await verifyGuestZoneHost(check: check)
+        try await verifyGuestZoneClient(check: check)
 
         // Expiration boundary cases & restart check
         for ec in inviteCases.expiryCases {
@@ -4744,5 +4745,514 @@ struct VerifyStage7Spaces {
         private var value = 0
         var count: Int { lock.lock(); defer { lock.unlock() }; return value }
         func increment() { lock.lock(); value += 1; lock.unlock() }
+    }
+
+    private static func verifyGuestZoneClient(check: @MainActor (Bool, String) -> Void) async throws {
+        func jsonData(_ obj: [String: Any]) -> Data {
+            try! JSONSerialization.data(withJSONObject: obj)
+        }
+        let sid = "space-swift-guest"
+        func v2Page(
+            revision: String = "10",
+            gen: String = "7",
+            offset: Int = 0,
+            next: Int? = nil,
+            zones: [[String: Any]] = [],
+            items: [[String: Any]]? = nil,
+            flag: Any? = NSNull(),
+            includeFlag: Bool = false
+        ) -> Data {
+            let defaultItems: [[String: Any]] = [[
+                "item_id": "c1", "author_device_id": "host", "kind": "note", "title": "Card 1",
+                "item_revision": "1", "access_generation": gen,
+                "board_x": 0.0, "board_y": 0.0, "board_width": 120.0, "board_height": 80.0, "board_z_index": 1
+            ]]
+            var dict: [String: Any] = [
+                "type": "SPACE_CATALOG_SNAPSHOT",
+                "catalog_version": 2,
+                "space_id": sid,
+                "revision": revision,
+                "access_generation": gen,
+                "offset": offset,
+                "space": ["title": "Zones", "preferred_view": "board"],
+                "zones": zones,
+                "items": items ?? defaultItems
+            ]
+            if let next { dict["next"] = next }
+            if includeFlag, let flag { dict["zone_commands_version"] = flag }
+            return jsonData(dict)
+        }
+
+        // 1. CatalogReader zone_commands_version flag matrix (including Bool true vs Int 1 trap on Darwin).
+        do {
+            // v1 snapshot disables zone commands.
+            var r1 = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+            if case .complete(let snap) = try r1.append(jsonData([
+                "type": "SPACE_CATALOG_SNAPSHOT", "revision": "1", "offset": 0,
+                "space": ["title": "Legacy", "preferred_view": "board"],
+                "items": [["item_id": "c1", "author_device_id": "h", "kind": "note", "title": "Old"]]
+            ])) {
+                await check(!snap.supportsZoneCommands, "CatalogReader v1 disables zone commands")
+            } else { await check(false, "CatalogReader v1 should complete") }
+
+            // v2 missing and invalid flag types keep reading working and disable writes.
+            let invalidFlags: [(String, Any, Bool)] = [
+                ("missing", NSNull(), false),
+                ("string \"1\"", "1", true),
+                ("bool true", true, true),
+                ("int 2", 2, true),
+                ("int 0", 0, true),
+                ("float 1.5", 1.5, true),
+                ("null", NSNull(), true),
+                ("object", ["v": 1], true),
+            ]
+            for (label, flagVal, inc) in invalidFlags {
+                var r = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+                if case .complete(let snap) = try r.append(v2Page(flag: flagVal, includeFlag: inc)) {
+                    await check(!snap.supportsZoneCommands, "CatalogReader disables writes for flag \(label)")
+                } else {
+                    await check(false, "CatalogReader must decode page cleanly for flag \(label)")
+                }
+            }
+
+            // Mixed pages ([1, missing], [missing, 1], [1, "1"], [1, true]) disable writes.
+            let mixedCases: [(String, Any?, Bool, Any?, Bool)] = [
+                ("1 then missing", 1, true, nil, false),
+                ("missing then 1", nil, false, 1, true),
+                ("1 then string", 1, true, "1", true),
+                ("1 then bool true", 1, true, true, true),
+                ("1 then 2", 1, true, 2, true),
+            ]
+            for (label, f1, i1, f2, i2) in mixedCases {
+                var r = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+                guard case .request = try r.append(v2Page(next: 1, flag: f1, includeFlag: i1)) else {
+                    await check(false, "expected page 1 request for \(label)"); continue
+                }
+                guard case .complete(let snap) = try r.append(v2Page(offset: 1, items: [], flag: f2, includeFlag: i2)) else {
+                    await check(false, "expected page 2 complete for \(label)"); continue
+                }
+                await check(!snap.supportsZoneCommands, "CatalogReader mixed pages disable writes: \(label)")
+            }
+
+            // All pages === 1 enables writes; restart with offset 0 without flag clears it.
+            var rOk = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+            guard case .request = try rOk.append(v2Page(revision: "10", next: 1, flag: 1, includeFlag: true)),
+                  case .complete(let snapOk) = try rOk.append(v2Page(revision: "10", offset: 1, items: [], flag: 1, includeFlag: true))
+            else { await check(false, "expected all-1 v2 snapshot"); return }
+            await check(snapOk.supportsZoneCommands, "CatalogReader all-1 pages enable zone commands")
+
+            var rRestart = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+            guard case .request = try rRestart.append(v2Page(revision: "10", next: 1, flag: 1, includeFlag: true)),
+                  case .complete(let snapRestart) = try rRestart.append(v2Page(revision: "11", offset: 0, includeFlag: false))
+            else { await check(false, "expected restart v2 snapshot"); return }
+            await check(!snapRestart.supportsZoneCommands, "CatalogReader restart at offset 0 resets zone_commands_version")
+        }
+
+        #if DEBUG
+        final class MockGuestTransport: P2PDataChannelTransport, @unchecked Sendable {
+            let events: AsyncStream<P2PTransportEvent>
+            private let continuation: AsyncStream<P2PTransportEvent>.Continuation
+            private let lock = NSLock()
+            private var open = true
+            private var maxMsg = 65_536
+            private var sentFrames: [Data] = []
+            var onSend: ((Data) -> Void)?
+
+            init(maxMessageSize: Int = 65_536) {
+                var cont: AsyncStream<P2PTransportEvent>.Continuation!
+                self.events = AsyncStream { cont = $0 }
+                self.continuation = cont
+                self.maxMsg = maxMessageSize
+            }
+            var isOpen: Bool { lock.lock(); defer { lock.unlock() }; return open }
+            var bufferedAmount: Int { 0 }
+            var negotiatedMaxMessageSize: Int { lock.lock(); defer { lock.unlock() }; return maxMsg }
+            func setMaxMessageSize(_ value: Int) { lock.lock(); maxMsg = value; lock.unlock() }
+            var localSDP: String? { nil }
+            var remoteSDP: String? { nil }
+            var selectedRoute: P2PTransportRoute? { nil }
+            func startOffer(channelLabel: String) throws {}
+            func setRemoteDescription(sdp: String, type: String) throws {}
+            func addRemoteCandidate(candidate: String, sdpMid: String?) throws {}
+            func setBufferedAmountLowThreshold(_ bytes: Int) {}
+            func waitForDrain(timeoutSeconds: TimeInterval) async {}
+            func createOffer() throws {}
+            func send(_ data: Data) throws {
+                lock.lock()
+                let isOpenNow = open
+                if isOpenNow { sentFrames.append(data) }
+                let handler = onSend
+                lock.unlock()
+                guard isOpenNow else { throw SharedSpaceGuestSession.Failure.invalidMessage }
+                handler?(data)
+            }
+            func close() {
+                lock.lock()
+                let wasOpen = open
+                open = false
+                lock.unlock()
+                if wasOpen { continuation.yield(.dataChannelClosed); continuation.finish() }
+            }
+            func deliver(_ data: Data) { continuation.yield(.dataChannelMessage(data)) }
+            func popSent() -> [Data] {
+                lock.lock(); defer { lock.unlock() }
+                let copy = sentFrames; sentFrames.removeAll(); return copy
+            }
+        }
+
+        // Helper to build a loopback invite link for SharedSpaceGuestSession.
+        let secret = P2PCrypto.base64UrlEncode(Data(repeating: 0x33, count: 32))
+        let invite = try SharedSpaceInviteLink.parse("http://127.0.0.1:8080/space/\(sid)?i=testinv#\(secret)")
+
+        // Set up host store/access to verify real Swift guest signatures with zero re-signing.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("dd-swift-guest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let store = try SharedSpaceStore(directoryURL: root)
+        let access = SharedSpaceAccessController(store: store)
+        let owner = SharedSpaceDeviceIdentity()
+        let created = try access.createSpace(title: "GuestTest", mode: .board, organizerIdentity: owner,
+                                             organizerDisplayName: "Owner", nowMs: nowMs)
+        var doc = try created.document.migratedToCanvas()
+        doc.space = SharedSpace(spaceId: sid, title: "GuestTest", organizerDeviceId: owner.deviceId,
+                                mode: .board, preferredView: .board, state: .active,
+                                createdAtMs: nowMs, catalogRevision: 9_007_199_254_740_993, accessGeneration: 7)
+        doc.members[0].accessGeneration = 7
+        doc.canvas?.zones = [
+            SpaceCanvasZone(zoneId: "org-zone", title: "OwnerZone", authorDeviceId: owner.deviceId, revision: 1,
+                            boardPosition: .init(x: 0, y: 0, width: 300, height: 200, zIndex: 0))
+        ]
+        doc.items = [
+            SpaceItem(itemId: "note-1", spaceId: sid, kind: .note, authorDeviceId: owner.deviceId,
+                      title: "Note 1", noteText: "Hello",
+                      boardPosition: .init(x: 10, y: 10, width: 120, height: 80, zIndex: 1),
+                      zoneId: nil, revision: 2, createdAtMs: nowMs, updatedAtMs: nowMs, deleted: false)
+        ]
+        try store.saveSpaceDocument(doc)
+
+        func snapshotJSON(from doc: SharedSpaceDocument, flag: Any? = 1) -> Data {
+            let zones: [[String: Any]] = (doc.canvas?.zones ?? []).map { z in
+                ["zone_id": z.zoneId, "title": z.title, "revision": String(z.revision),
+                 "board_x": z.boardPosition.x, "board_y": z.boardPosition.y,
+                 "board_width": z.boardPosition.width, "board_height": z.boardPosition.height,
+                 "board_z_index": z.boardPosition.zIndex]
+            }
+            let items: [[String: Any]] = doc.items.filter { !$0.deleted }.map { item in
+                var d: [String: Any] = [
+                    "item_id": item.itemId, "author_device_id": item.authorDeviceId,
+                    "kind": item.kind.rawValue, "title": item.title,
+                    "item_revision": String(item.revision), "access_generation": String(doc.space.accessGeneration),
+                    "board_x": item.boardPosition!.x, "board_y": item.boardPosition!.y,
+                    "board_width": item.boardPosition!.width, "board_height": item.boardPosition!.height,
+                    "board_z_index": item.boardPosition!.zIndex
+                ]
+                if let z = item.zoneId { d["zone_id"] = z }
+                return d
+            }
+            var page: [String: Any] = [
+                "type": "SPACE_CATALOG_SNAPSHOT", "catalog_version": 2, "space_id": doc.space.spaceId,
+                "revision": String(doc.space.catalogRevision), "access_generation": String(doc.space.accessGeneration),
+                "offset": 0, "space": ["title": doc.space.title, "preferred_view": "board"],
+                "zones": zones, "items": items
+            ]
+            if let flag { page["zone_commands_version"] = flag }
+            return jsonData(page)
+        }
+
+        // 2. Full mock-transport member test: all 8 actions applied on host without re-signing + invalid/late/foreign ignored + duplicate + conflict + denial + replacement preservation + retry.
+        do {
+            let guest = try SharedSpaceGuestSession(link: invite, name: "SwiftWriter", pin: "0429")
+            let transport = MockGuestTransport()
+            let runTask = Task { try? await guest.runCatalogForTesting(role: .member, transport: transport) }
+            defer { Task { await guest.stop() }; runTask.cancel() }
+
+            // Wait for initial SPACE_SYNC_REQUEST
+            for _ in 0..<50 where transport.popSent().isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            transport.deliver(snapshotJSON(from: doc, flag: 1))
+            for _ in 0..<50 where !(await guest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+            await check(await guest.canSendZoneCommands(), "DEBUG guest enables zone commands on v2 snapshot with flag 1")
+
+            // Single-card replacement preserves supportsZoneCommands.
+            var replacedDoc = doc
+            replacedDoc.space.catalogRevision += 1
+            replacedDoc.items[0].revision += 1
+            replacedDoc.items[0].title = "Note 1 Edited"
+            transport.deliver(jsonData([
+                "type": "SPACE_CATALOG_CHANGED",
+                "base": String(doc.space.catalogRevision),
+                "revision": String(replacedDoc.space.catalogRevision),
+                "replacement": [
+                    "item_id": "note-1", "author_device_id": owner.deviceId,
+                    "kind": "note", "title": "Note 1 Edited",
+                    "item_revision": String(replacedDoc.items[0].revision),
+                    "access_generation": String(doc.space.accessGeneration),
+                    "board_x": 10.0, "board_y": 10.0, "board_width": 120.0, "board_height": 80.0, "board_z_index": 1
+                ]
+            ]))
+            try await Task.sleep(for: .milliseconds(15))
+            await check(await guest.canSendZoneCommands(), "single-card replacement preserves supportsZoneCommands")
+            doc = replacedDoc
+            try store.saveSpaceDocument(doc)
+
+            let actions: [(String, SharedSpaceGuestSession.ZoneCommandInput)] = [
+                ("create_zone a", .createZone(zoneId: "z-a", title: "Alpha", boardPosition: .init(x: 0, y: 0, width: 300, height: 200, zIndex: 1))),
+                ("create_zone b", .createZone(zoneId: "z-b", title: "Beta", boardPosition: .init(x: 400, y: 0, width: 300, height: 200, zIndex: 2))),
+                ("rename_zone", .renameZone(zoneId: "z-a", title: "Alpha 2")),
+                ("move_zone", .moveZone(zoneId: "z-a", worldOrigin: .init(x: -50.25, y: 25.5))),
+                ("put_item_in_zone", .putItemInZone(itemId: "note-1", targetZoneId: "z-a", targetWorldOrigin: nil)),
+                ("move_canvas_item in zone", .moveCanvasItem(itemId: "note-1", targetWorldOrigin: .init(x: 5, y: 6))),
+                ("transfer_item_zone", .transferItemZone(itemId: "note-1", sourceZoneId: "z-a", targetZoneId: "z-b", targetWorldOrigin: nil)),
+                ("extract_item_from_zone", .extractItemFromZone(itemId: "note-1", sourceZoneId: "z-b", targetWorldOrigin: nil)),
+                ("move_canvas_item outside", .moveCanvasItem(itemId: "note-1", targetWorldOrigin: .init(x: 12.25, y: -5.5))),
+                ("dissolve_zone", .dissolveZone(zoneId: "z-a")),
+            ]
+
+            func waitForZoneCommandFrame(_ tr: MockGuestTransport) async -> Data? {
+                for _ in 0..<100 {
+                    for candidate in tr.popSent() {
+                        if let obj = (try? JSONSerialization.jsonObject(with: candidate)) as? [String: Any],
+                           obj["type"] as? String == "SPACE_ZONE_COMMAND" {
+                            return candidate
+                        }
+                    }
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                return nil
+            }
+
+            var lastPrepared: SharedSpaceGuestSession.PreparedZoneCommand?
+            for (label, input) in actions {
+                _ = transport.popSent()
+                let sendTask = Task { try await guest.sendZoneCommand(input, timeoutSeconds: 2, syncFallbackSeconds: 0.02) }
+                guard let frame = await waitForZoneCommandFrame(transport) else {
+                    await check(false, "no frame sent for \(label)"); sendTask.cancel(); break
+                }
+                // Concurrent second send must fail (single-flight).
+                var blocked = false
+                do { _ = try await guest.sendZoneCommand(.dissolveZone(zoneId: "z-b")) } catch { blocked = true }
+                await check(blocked, "single-flight blocks concurrent send during \(label)")
+
+                let env = try JSONSerialization.jsonObject(with: frame) as! [String: String]
+                let opJson = env["operation"]!
+                let op = try JSONDecoder().decode(SpaceOperation.self, from: Data(opJson.utf8))
+                // Ignore invalid / oversized / foreign results before sending real ACK.
+                let nextRev = (try store.loadSpaceDocument(spaceId: sid)!).space.catalogRevision + 1
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": "foreign", "status": "applied", "revision": String(nextRev)]))
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "applied"]))
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "denied", "revision": String(nextRev)]))
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "applied", "revision": String(nextRev), "pad": String(repeating: "x", count: 520)]))
+                // Simulate host applied + SPACE_CATALOG_CHANGED + snapshot.
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "applied", "revision": String(nextRev)]))
+                // Update in-test doc using host state model via fake ACK revision bump + snapshot delivery
+                var d = try store.loadSpaceDocument(spaceId: sid)!
+                d.space.catalogRevision = nextRev
+                switch input {
+                case .createZone(let zid, let t, let p):
+                    d.canvas?.zones.append(SpaceCanvasZone(zoneId: zid, title: t, authorDeviceId: op.authorDeviceId, revision: 1, boardPosition: p))
+                case .renameZone(let zid, let t):
+                    if let idx = d.canvas?.zones.firstIndex(where: { $0.zoneId == zid }) {
+                        d.canvas!.zones[idx].title = t; d.canvas!.zones[idx].revision += 1
+                    }
+                case .moveZone(let zid, let o):
+                    if let idx = d.canvas?.zones.firstIndex(where: { $0.zoneId == zid }) {
+                        let old = d.canvas!.zones[idx].boardPosition
+                        d.canvas!.zones[idx].boardPosition = SpaceBoardPosition(x: o.x, y: o.y, width: old.width, height: old.height, zIndex: old.zIndex)
+                        d.canvas!.zones[idx].revision += 1
+                    }
+                case .putItemInZone(let iid, let tz, _):
+                    if let idx = d.items.firstIndex(where: { $0.itemId == iid }) {
+                        d.items[idx].zoneId = tz; d.items[idx].revision += 1
+                    }
+                    if let zidx = d.canvas?.zones.firstIndex(where: { $0.zoneId == tz }) {
+                        d.canvas!.zones[zidx].revision += 1
+                    }
+                case .moveCanvasItem(let iid, let o):
+                    if let idx = d.items.firstIndex(where: { $0.itemId == iid }) {
+                        let old = d.items[idx].boardPosition!
+                        d.items[idx].boardPosition = SpaceBoardPosition(x: o.x, y: o.y, width: old.width, height: old.height, zIndex: old.zIndex)
+                        d.items[idx].revision += 1
+                        if let z = d.items[idx].zoneId, let zidx = d.canvas?.zones.firstIndex(where: { $0.zoneId == z }) {
+                            d.canvas!.zones[zidx].revision += 1
+                        }
+                    }
+                case .transferItemZone(let iid, let sz, let tz, _):
+                    if let idx = d.items.firstIndex(where: { $0.itemId == iid }) {
+                        d.items[idx].zoneId = tz; d.items[idx].revision += 1
+                    }
+                    if let sidx = d.canvas?.zones.firstIndex(where: { $0.zoneId == sz }) { d.canvas!.zones[sidx].revision += 1 }
+                    if let tidx = d.canvas?.zones.firstIndex(where: { $0.zoneId == tz }) { d.canvas!.zones[tidx].revision += 1 }
+                case .extractItemFromZone(let iid, let sz, _):
+                    if let idx = d.items.firstIndex(where: { $0.itemId == iid }) {
+                        d.items[idx].zoneId = nil; d.items[idx].revision += 1
+                    }
+                    if let sidx = d.canvas?.zones.firstIndex(where: { $0.zoneId == sz }) { d.canvas!.zones[sidx].revision += 1 }
+                case .dissolveZone(let zid):
+                    d.canvas?.zones.removeAll(where: { $0.zoneId == zid })
+                }
+                try store.saveSpaceDocument(d)
+                transport.deliver(jsonData(["type": "SPACE_CATALOG_CHANGED", "revision": String(nextRev)]))
+                transport.deliver(snapshotJSON(from: d, flag: 1))
+                let out = try await sendTask.value
+                try SharedSpaceCrypto.verifyOperation(op, authorPublicKeyB64: out.prepared.publicKeyB64)
+                await check(out.status == "applied" && out.revision == nextRev && out.synced, "Swift guest \(label) applied, signed & synced")
+                lastPrepared = out.prepared
+            }
+
+            // Explicit retry with exact saved bytes returns duplicate and verifies exact frame reuse.
+            if let saved = lastPrepared {
+                _ = transport.popSent()
+                let dupTask = Task { try await guest.retryZoneCommand(saved, timeoutSeconds: 2, syncFallbackSeconds: 0.02) }
+                let dupFrame = await waitForZoneCommandFrame(transport)
+                await check(dupFrame == saved.frame, "retryZoneCommand reuses exact saved frame bytes")
+                let curRev = (try store.loadSpaceDocument(spaceId: sid)!).space.catalogRevision
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": saved.id, "status": "duplicate", "revision": String(curRev)]))
+                let dupOut = try await dupTask.value
+                await check(dupOut.status == "duplicate" && dupOut.revision == curRev && dupOut.synced, "duplicate retry synced cleanly")
+            }
+
+            // Missed SPACE_CATALOG_CHANGED triggers fallback refresh and syncs once snapshot arrives.
+            do {
+                _ = transport.popSent()
+                let baseDoc = try store.loadSpaceDocument(spaceId: sid)!
+                let targetRev = baseDoc.space.catalogRevision + 1
+                let fbTask = Task { try await guest.sendZoneCommand(.renameZone(zoneId: "z-b", title: "Beta Fallback"), timeoutSeconds: 2, syncFallbackSeconds: 0.02) }
+                guard let fbFrame = await waitForZoneCommandFrame(transport) else {
+                    await check(false, "no frame sent for missed-change fallback"); fbTask.cancel(); return
+                }
+                let fbOp = try JSONDecoder().decode(SpaceOperation.self, from: Data((try JSONSerialization.jsonObject(with: fbFrame) as! [String: String])["operation"]!.utf8))
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": fbOp.opId, "status": "applied", "revision": String(targetRev)]))
+                var sawRefresh = false
+                for _ in 0..<50 {
+                    if transport.popSent().contains(SharedSpaceGuestSession.CatalogReader.firstRequest) {
+                        sawRefresh = true
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                await check(sawRefresh, "missed SPACE_CATALOG_CHANGED triggers fallback catalog refresh")
+                var fbDoc = baseDoc
+                fbDoc.space.catalogRevision = targetRev
+                if let idx = fbDoc.canvas?.zones.firstIndex(where: { $0.zoneId == "z-b" }) {
+                    fbDoc.canvas!.zones[idx].title = "Beta Fallback"
+                    fbDoc.canvas!.zones[idx].revision += 1
+                }
+                try store.saveSpaceDocument(fbDoc)
+                transport.deliver(snapshotJSON(from: fbDoc, flag: 1))
+                let fbOut = try await fbTask.value
+                await check(fbOut.status == "applied" && fbOut.revision == targetRev && fbOut.synced, "missed-change fallback synced cleanly")
+            }
+
+            // SPACE_CATALOG_CHANGED + snapshot arriving BEFORE SPACE_ZONE_RESULT resolves immediately as synced.
+            do {
+                _ = transport.popSent()
+                let baseDoc = try store.loadSpaceDocument(spaceId: sid)!
+                let targetRev = baseDoc.space.catalogRevision + 1
+                let preTask = Task { try await guest.sendZoneCommand(.renameZone(zoneId: "z-b", title: "Beta PreAck"), timeoutSeconds: 2, syncFallbackSeconds: 0.5) }
+                guard let preFrame = await waitForZoneCommandFrame(transport) else {
+                    await check(false, "no frame sent for pre-ACK race"); preTask.cancel(); return
+                }
+                let preOp = try JSONDecoder().decode(SpaceOperation.self, from: Data((try JSONSerialization.jsonObject(with: preFrame) as! [String: String])["operation"]!.utf8))
+                var preDoc = baseDoc
+                preDoc.space.catalogRevision = targetRev
+                if let idx = preDoc.canvas?.zones.firstIndex(where: { $0.zoneId == "z-b" }) {
+                    preDoc.canvas!.zones[idx].title = "Beta PreAck"
+                    preDoc.canvas!.zones[idx].revision += 1
+                }
+                try store.saveSpaceDocument(preDoc)
+                transport.deliver(jsonData(["type": "SPACE_CATALOG_CHANGED", "revision": String(targetRev)]))
+                for _ in 0..<50 {
+                    if transport.popSent().contains(SharedSpaceGuestSession.CatalogReader.firstRequest) { break }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                transport.deliver(snapshotJSON(from: preDoc, flag: 1))
+                for _ in 0..<50 where !(await guest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": preOp.opId, "status": "applied", "revision": String(targetRev)]))
+                let preOut = try await preTask.value
+                await check(preOut.status == "applied" && preOut.revision == targetRev && preOut.synced, "pre-ACK catalog advance resolves immediately as synced")
+            }
+
+            // Foreign rename_zone denied without revision.
+            _ = transport.popSent()
+            let denyTask = Task { try await guest.sendZoneCommand(.renameZone(zoneId: "org-zone", title: "Hijack"), timeoutSeconds: 2) }
+            guard let denyFrame = await waitForZoneCommandFrame(transport) else {
+                await check(false, "no frame sent for foreign rename"); denyTask.cancel(); return
+            }
+            let denyOp = try JSONDecoder().decode(SpaceOperation.self, from: Data((try JSONSerialization.jsonObject(with: denyFrame) as! [String: String])["operation"]!.utf8))
+            transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": denyOp.opId, "status": "denied"]))
+            let denyOut = try await denyTask.value
+            await check(denyOut.status == "denied" && denyOut.revision == nil && denyOut.synced, "foreign rename_zone denied without revision")
+
+            // Conflict triggers refresh without auto-retry.
+            _ = transport.popSent()
+            let curDoc = try store.loadSpaceDocument(spaceId: sid)!
+            let cfTask = Task { try await guest.sendZoneCommand(.moveZone(zoneId: "z-b", worldOrigin: .init(x: 1, y: 2)), timeoutSeconds: 2) }
+            guard let cfFrame = await waitForZoneCommandFrame(transport) else {
+                await check(false, "no frame sent for conflict test"); cfTask.cancel(); return
+            }
+            let cfOp = try JSONDecoder().decode(SpaceOperation.self, from: Data((try JSONSerialization.jsonObject(with: cfFrame) as! [String: String])["operation"]!.utf8))
+            transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": cfOp.opId, "status": "conflict", "revision": String(curDoc.space.catalogRevision + 5)]))
+            let cfOut = try await cfTask.value
+            await check(cfOut.status == "conflict" && cfOut.revision == curDoc.space.catalogRevision + 5 && !cfOut.synced,
+                  "conflict returns revision without auto-retry")
+            let afterCfFrames = transport.popSent()
+            await check(afterCfFrames.contains { $0 == SharedSpaceGuestSession.CatalogReader.firstRequest }, "conflict triggers catalog refresh")
+            var refreshedDoc = curDoc
+            refreshedDoc.space.catalogRevision += 5
+            transport.deliver(snapshotJSON(from: refreshedDoc, flag: 1))
+            for _ in 0..<50 where !(await guest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+
+            // Timeout yields timeout status and refreshes.
+            _ = transport.popSent()
+            let toTask = Task { try await guest.sendZoneCommand(.moveZone(zoneId: "z-b", worldOrigin: .init(x: 3, y: 4)), timeoutSeconds: 0.05) }
+            let toOut = try await toTask.value
+            await check(toOut.status == "timeout" && !toOut.synced, "timeout yields timeout status")
+            transport.deliver(snapshotJSON(from: refreshedDoc, flag: 1))
+            for _ in 0..<50 where !(await guest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+
+            // SCTP limit blocks oversized frame.
+            transport.setMaxMessageSize(80)
+            var capped = false
+            do { _ = try await guest.sendZoneCommand(.dissolveZone(zoneId: "z-b")) } catch { capped = true }
+            await check(capped, "SCTP limit blocks oversized zone command frame")
+            transport.setMaxMessageSize(65_536)
+
+            // Disconnect before ACK yields unknown; retry rejected on new temporary guest session.
+            _ = transport.popSent()
+            let unkTask = Task { try await guest.sendZoneCommand(.dissolveZone(zoneId: "z-b"), timeoutSeconds: 2) }
+            _ = await waitForZoneCommandFrame(transport)
+            transport.close()
+            let unkOut = try await unkTask.value
+            await check(unkOut.status == "unknown" && !unkOut.synced, "disconnect before ACK yields unknown")
+
+            let newGuest = try SharedSpaceGuestSession(link: invite, name: "NewTemp", pin: "0429")
+            let newTransport = MockGuestTransport()
+            let newRun = Task { try? await newGuest.runCatalogForTesting(role: .member, transport: newTransport) }
+            defer { Task { await newGuest.stop() }; newRun.cancel() }
+            for _ in 0..<50 where newTransport.popSent().isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            newTransport.deliver(snapshotJSON(from: refreshedDoc, flag: 1))
+            for _ in 0..<50 where !(await newGuest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+            var crossRejected = false
+            do { _ = try await newGuest.retryZoneCommand(unkOut.prepared) } catch { crossRejected = true }
+            await check(crossRejected, "retryZoneCommand rejected on a new temporary guest session")
+            await newGuest.stop()
+        }
+
+        // 3. Viewer cannot send.
+        do {
+            let viewer = try SharedSpaceGuestSession(link: invite, name: "Viewer", pin: "0429")
+            let vt = MockGuestTransport()
+            let vRun = Task { try? await viewer.runCatalogForTesting(role: .viewer, transport: vt) }
+            defer { Task { await viewer.stop() }; vRun.cancel() }
+            for _ in 0..<50 where vt.popSent().isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            vt.deliver(snapshotJSON(from: doc, flag: 1))
+            try await Task.sleep(for: .milliseconds(15))
+            await check(!(await viewer.canSendZoneCommands()), "viewer cannot send zone commands")
+            var viewerRejected = false
+            do { _ = try await viewer.sendZoneCommand(.dissolveZone(zoneId: "org-zone")) } catch { viewerRejected = true }
+            await check(viewerRejected, "viewer sendZoneCommand throws")
+            await viewer.stop()
+        }
+        #endif
     }
 }

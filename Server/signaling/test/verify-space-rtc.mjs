@@ -46,22 +46,37 @@ try {
   const { port: zPort } = await zoneServer.start(0, '127.0.0.1');
   const zHost = spawn(process.argv[2], [String(zPort)], { stdio: ['pipe', 'pipe', 'inherit'] });
   const zLines = createInterface({ input: zHost.stdout })[Symbol.asyncIterator]();
-  const zTimer = setTimeout(() => { zHost.kill(); }, 30000);
+  let reader;
+  let writer;
+  const zTimer = setTimeout(() => {
+    zHost.kill();
+    reader?.kill();
+    writer?.kill();
+  }, 30000);
   try {
     zHost.stdin.write('seed-zone-rtc\n');
     const { value: inviteLine } = await zLines.next();
     assert.ok(inviteLine);
-    const reader = spawn(process.argv[3], ['--zone-reader'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    reader = spawn(process.argv[3], ['--zone-reader'], { stdio: ['pipe', 'pipe', 'inherit'] });
     const readerDone = once(reader, 'exit');
-    const readerReady = new Promise(resolve => {
-      createInterface({ input: reader.stdout }).on('line', line => {
-        if (line === 'READER-READY') resolve();
-        else console.log(line);
+    const readerReady = new Promise((resolve, reject) => {
+      let settled = false;
+      const rl = createInterface({ input: reader.stdout });
+      rl.on('line', line => {
+        if (line === 'READER-READY') {
+          if (!settled) { settled = true; resolve(); }
+        } else console.log(line);
+      });
+      reader.once('exit', (code, signal) => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`zone reader exited before READER-READY (code=${code}, signal=${signal})`));
+        }
       });
     });
     reader.stdin.end(inviteLine + '\n');
     await readerReady;
-    const writer = spawn(process.argv[3], ['--zone-writer'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    writer = spawn(process.argv[3], ['--zone-writer'], { stdio: ['pipe', 'pipe', 'inherit'] });
     const writerDone = once(writer, 'exit');
     createInterface({ input: writer.stdout }).on('line', line => console.log(line));
     writer.stdin.end(inviteLine + '\n');
@@ -71,6 +86,8 @@ try {
     const { value: checkLine } = await zLines.next();
     assert.equal(JSON.parse(checkLine).ok, 'true');
   } finally {
+    if (reader && reader.exitCode === null && !reader.signalCode) reader.kill();
+    if (writer && writer.exitCode === null && !writer.signalCode) writer.kill();
     if (zHost.exitCode === null && !zHost.signalCode) {
       const stopped = once(zHost, 'exit');
       zHost.stdin.end('stop\n');

@@ -41,6 +41,15 @@ actor SharedSpaceGuestSession {
     private var challenge: String?
     private var catalogTransport: (any P2PDataChannelTransport)?
     private var moves = Set<String>()
+    private var guestRole: SpaceRole?
+    private var activeReader: CatalogReader?
+    private var latestSnapshot: Snapshot?
+    private var latestRevision: UInt64?
+    private var catalogRefreshing = true
+    private var catalogEpoch: UInt64 = 0
+    private var zoneSigning = false
+    private var pendingZone: PendingZone?
+    private var activeSyncFallbackSeconds: Double = 0.05
 
     init(link: SharedSpaceInviteLink, name: String, pin: String) throws {
         guard pin.utf8.count == 4, pin.utf8.allSatisfy({ (48...57).contains($0) }) else {
@@ -75,6 +84,7 @@ actor SharedSpaceGuestSession {
         timeout?.cancel()
         credentials = nil
         organizer = nil
+        resetZoneState()
         socket.cancel(with: .goingAway, reason: nil)
         session.invalidateAndCancel()
     }
@@ -272,6 +282,27 @@ extension SharedSpaceGuestSession {
         let items: [CatalogItem]
         let zones: [CatalogZone]
         let accessGeneration: UInt64?
+        let supportsZoneCommands: Bool
+
+        init(
+            revision: UInt64,
+            title: String,
+            preferredView: SpaceViewMode,
+            pageCount: Int,
+            items: [CatalogItem],
+            zones: [CatalogZone],
+            accessGeneration: UInt64?,
+            supportsZoneCommands: Bool = false
+        ) {
+            self.revision = revision
+            self.title = title
+            self.preferredView = preferredView
+            self.pageCount = pageCount
+            self.items = items
+            self.zones = zones
+            self.accessGeneration = accessGeneration
+            self.supportsZoneCommands = supportsZoneCommands
+        }
     }
 
     enum CatalogEvent: Sendable {
@@ -279,7 +310,25 @@ extension SharedSpaceGuestSession {
         case admitted(Admission)
         case snapshot(Snapshot)
         case moveResult(id: String, status: String)
+        case zoneResult(id: String, status: String, revision: UInt64?)
         case ended(String)
+    }
+
+    /// Tolerant decoder for optional `zone_commands_version`.
+    /// Checks `Bool` before `Int` so Darwin JSONDecoder cannot bridge `true` to `1`,
+    /// and ignores invalid types (strings, floats, null, objects) without failing page decode.
+    private struct OptionalZoneCommandsVersion: Decodable {
+        let isV1: Bool
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if (try? container.decode(Bool.self)) != nil {
+                isV1 = false
+            } else if let number = try? container.decode(Int.self) {
+                isV1 = (number == 1)
+            } else {
+                isV1 = false
+            }
+        }
     }
 
     private struct CatalogPage: Decodable {
@@ -293,6 +342,7 @@ extension SharedSpaceGuestSession {
         let next: Int?
         let items: [CatalogItem]
         let catalogVersion: Int?
+        let zoneCommandsVersion: OptionalZoneCommandsVersion?
         let zones: [CatalogZone]?
         let spaceId, accessGeneration: String?
     }
@@ -308,6 +358,7 @@ extension SharedSpaceGuestSession {
         private var pageCount = 0
         private var restarts = 0
         private var bytes = 0
+        private var draftZoneCommands = false
         private var ids = Set<String>()
         private var zoneIds = Set<String>()
         private var items = [CatalogItem]()
@@ -348,6 +399,7 @@ extension SharedSpaceGuestSession {
                     guard rev >= previous, (access ?? 0) >= (generation ?? 0),
                           frame.offset == 0, restarts < 3 else { throw Failure.invalidMessage }
                     restarts += 1
+                    draftZoneCommands = false
                     ids.removeAll()
                     zoneIds.removeAll()
                     items.removeAll()
@@ -360,6 +412,12 @@ extension SharedSpaceGuestSession {
             guard frame.offset == offset, header == nil || header == frame.space,
                   incomingZones.isEmpty || offset == zones.count,
                   zones.count + incomingZones.count <= limits.maxItemsPerSpace else { throw Failure.invalidMessage }
+            if frame.offset == 0 {
+                draftZoneCommands = (frame.catalogVersion == 2) && (frame.zoneCommandsVersion?.isV1 == true)
+            }
+            if frame.catalogVersion != 2 || frame.zoneCommandsVersion?.isV1 != true {
+                draftZoneCommands = false
+            }
             _ = try SharedSpaceValidator.validateTitle(frame.space.title)
             header = frame.space
             revision = rev
@@ -397,8 +455,421 @@ extension SharedSpaceGuestSession {
             finished = true
             return .complete(Snapshot(revision: rev, title: frame.space.title,
                                       preferredView: frame.space.preferredView, pageCount: pageCount,
-                                      items: items, zones: zones, accessGeneration: access))
+                                      items: items, zones: zones, accessGeneration: access,
+                                      supportsZoneCommands: draftZoneCommands))
         }
+    }
+
+    struct PreparedZoneCommand: Sendable {
+        let id: String
+        let frame: Data
+        let spaceId: String
+        let deviceId: String
+        let publicKeyB64: String
+        let accessGeneration: UInt64
+    }
+
+    enum ZoneCommandStatus: String, Sendable {
+        case applied, duplicate, conflict, denied
+    }
+
+    struct ZoneCommandOutcome: Sendable {
+        let id: String
+        let status: String
+        let revision: UInt64?
+        let prepared: PreparedZoneCommand
+        let synced: Bool
+    }
+
+    enum ZoneCommandInput: Sendable {
+        case createZone(zoneId: String, title: String, boardPosition: SpaceBoardPosition)
+        case renameZone(zoneId: String, title: String)
+        case moveZone(zoneId: String, worldOrigin: SpaceCanvasPoint)
+        case dissolveZone(zoneId: String)
+        case putItemInZone(itemId: String, targetZoneId: String, targetWorldOrigin: SpaceCanvasPoint?)
+        case transferItemZone(itemId: String, sourceZoneId: String, targetZoneId: String, targetWorldOrigin: SpaceCanvasPoint?)
+        case extractItemFromZone(itemId: String, sourceZoneId: String, targetWorldOrigin: SpaceCanvasPoint?)
+        case moveCanvasItem(itemId: String, targetWorldOrigin: SpaceCanvasPoint)
+    }
+
+    private final class PendingZone: @unchecked Sendable {
+        let id: String
+        let prepared: PreparedZoneCommand
+        let epoch: UInt64
+        var ack: (status: ZoneCommandStatus, revision: UInt64?)?
+        var ackTimer: Task<Void, Never>?
+        var syncTimer: Task<Void, Never>?
+        var continuation: CheckedContinuation<ZoneCommandOutcome, Never>?
+
+        init(id: String, prepared: PreparedZoneCommand, epoch: UInt64) {
+            self.id = id
+            self.prepared = prepared
+            self.epoch = epoch
+        }
+    }
+
+    private func resetZoneState() {
+        catalogEpoch &+= 1
+        catalogRefreshing = true
+        latestSnapshot = nil
+        latestRevision = nil
+        guestRole = nil
+        activeReader = nil
+        if let pending = pendingZone {
+            pending.ackTimer?.cancel()
+            pending.syncTimer?.cancel()
+            pendingZone = nil
+            pending.continuation?.resume(returning: ZoneCommandOutcome(
+                id: pending.id,
+                status: pending.ack?.status.rawValue ?? "unknown",
+                revision: pending.ack?.revision,
+                prepared: pending.prepared,
+                synced: false
+            ))
+            pending.continuation = nil
+        }
+    }
+
+    private func settlePendingZone(_ entry: PendingZone, outcome: ZoneCommandOutcome) {
+        guard pendingZone === entry else { return }
+        entry.ackTimer?.cancel()
+        entry.syncTimer?.cancel()
+        pendingZone = nil
+        let cont = entry.continuation
+        entry.continuation = nil
+        cont?.resume(returning: outcome)
+    }
+
+    private func triggerCatalogRefresh() {
+        guard let transport = catalogTransport, stopped == nil, transport.isOpen else { return }
+        guard !catalogRefreshing else { return }
+        activeReader = CatalogReader(expectedSpaceId: spaceId)
+        catalogRefreshing = true
+        armTimeout(seconds: 30)
+        try? transport.send(CatalogReader.firstRequest)
+    }
+
+    private static func isNonBlankIdentifier(_ raw: String) -> Bool {
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return (try? SharedSpaceValidator.validateIdentifier(raw, field: "id")) != nil
+    }
+
+    private static func parseZoneResult(data: Data, object: [String: Any]) -> (id: String, status: ZoneCommandStatus, revision: UInt64?)? {
+        guard data.count <= 512,
+              let id = object["id"] as? String, isNonBlankIdentifier(id),
+              let statusRaw = object["status"] as? String,
+              let status = ZoneCommandStatus(rawValue: statusRaw) else {
+            return nil
+        }
+        if status == .denied {
+            guard !object.keys.contains("revision") else { return nil }
+            return (id, .denied, nil)
+        }
+        guard let rawRev = object["revision"] as? String,
+              let rev = UInt64(rawRev), String(rev) == rawRev else {
+            return nil
+        }
+        return (id, status, rev)
+    }
+
+    private static func findUniqueZone(_ zones: [CatalogZone], id: String) throws -> (zoneId: String, revision: UInt64) {
+        guard isNonBlankIdentifier(id) else { throw Failure.invalidMessage }
+        let matches = zones.filter { $0.zoneId == id }
+        guard matches.count == 1, let zone = matches.first,
+              let rev = UInt64(zone.revision), rev > 0, String(rev) == zone.revision else {
+            throw Failure.invalidMessage
+        }
+        return (zone.zoneId, rev)
+    }
+
+    private static func findUniqueItem(_ items: [CatalogItem], id: String, generation: UInt64) throws -> (itemId: String, revision: UInt64, zoneId: String?) {
+        try SharedSpaceValidator.validateIdentifier(id, field: "item_id")
+        let matches = items.filter { $0.itemId == id }
+        guard matches.count == 1, let item = matches.first,
+              item.deleted != true,
+              let rawRev = item.itemRevision, let rev = UInt64(rawRev), String(rev) == rawRev,
+              item.accessGeneration == String(generation),
+              let bx = item.boardX, let by = item.boardY, let bw = item.boardWidth,
+              let bh = item.boardHeight, let bz = item.boardZIndex,
+              SpaceBoardPosition(x: bx, y: by, width: bw, height: bh, zIndex: bz).isValidCanvasFrame else {
+            throw Failure.invalidMessage
+        }
+        if let z = item.zoneId, !isNonBlankIdentifier(z) {
+            throw Failure.invalidMessage
+        }
+        return (item.itemId, rev, item.zoneId)
+    }
+
+    private static func buildZoneCommandKind(_ input: ZoneCommandInput, snapshot: Snapshot) throws -> SpaceZoneCommandKind {
+        guard let generation = snapshot.accessGeneration else { throw Failure.invalidMessage }
+        switch input {
+        case .createZone(let zoneId, let title, let boardPosition):
+            guard isNonBlankIdentifier(zoneId),
+                  !snapshot.zones.contains(where: { $0.zoneId == zoneId }),
+                  boardPosition.isValidCanvasFrame else { throw Failure.invalidMessage }
+            let cleanTitle = try SharedSpaceValidator.validateTitle(title)
+            return .createZone(zoneId: zoneId, title: cleanTitle, boardPosition: boardPosition)
+        case .renameZone(let zoneId, let title):
+            let zone = try findUniqueZone(snapshot.zones, id: zoneId)
+            let cleanTitle = try SharedSpaceValidator.validateTitle(title)
+            return .renameZone(zoneId: zone.zoneId, baseZoneRevision: zone.revision, title: cleanTitle)
+        case .moveZone(let zoneId, let worldOrigin):
+            let zone = try findUniqueZone(snapshot.zones, id: zoneId)
+            guard worldOrigin.x.isFinite, worldOrigin.y.isFinite else { throw Failure.invalidMessage }
+            return .moveZone(zoneId: zone.zoneId, baseZoneRevision: zone.revision, worldOrigin: worldOrigin)
+        case .dissolveZone(let zoneId):
+            let zone = try findUniqueZone(snapshot.zones, id: zoneId)
+            return .dissolveZone(zoneId: zone.zoneId, baseZoneRevision: zone.revision)
+        case .putItemInZone(let itemId, let targetZoneId, let targetWorldOrigin):
+            let item = try findUniqueItem(snapshot.items, id: itemId, generation: generation)
+            guard item.zoneId == nil else { throw Failure.invalidMessage }
+            let target = try findUniqueZone(snapshot.zones, id: targetZoneId)
+            if let origin = targetWorldOrigin, (!origin.x.isFinite || !origin.y.isFinite) { throw Failure.invalidMessage }
+            return .putItemInZone(itemId: item.itemId, baseItemRevision: item.revision,
+                                  targetZoneId: target.zoneId, baseTargetZoneRevision: target.revision,
+                                  targetWorldOrigin: targetWorldOrigin)
+        case .transferItemZone(let itemId, let sourceZoneId, let targetZoneId, let targetWorldOrigin):
+            let item = try findUniqueItem(snapshot.items, id: itemId, generation: generation)
+            guard sourceZoneId != targetZoneId, item.zoneId == sourceZoneId else { throw Failure.invalidMessage }
+            let source = try findUniqueZone(snapshot.zones, id: sourceZoneId)
+            let target = try findUniqueZone(snapshot.zones, id: targetZoneId)
+            if let origin = targetWorldOrigin, (!origin.x.isFinite || !origin.y.isFinite) { throw Failure.invalidMessage }
+            return .transferItemZone(itemId: item.itemId, baseItemRevision: item.revision,
+                                     sourceZoneId: source.zoneId, baseSourceZoneRevision: source.revision,
+                                     targetZoneId: target.zoneId, baseTargetZoneRevision: target.revision,
+                                     targetWorldOrigin: targetWorldOrigin)
+        case .extractItemFromZone(let itemId, let sourceZoneId, let targetWorldOrigin):
+            let item = try findUniqueItem(snapshot.items, id: itemId, generation: generation)
+            guard item.zoneId == sourceZoneId else { throw Failure.invalidMessage }
+            let source = try findUniqueZone(snapshot.zones, id: sourceZoneId)
+            if let origin = targetWorldOrigin, (!origin.x.isFinite || !origin.y.isFinite) { throw Failure.invalidMessage }
+            return .extractItemFromZone(itemId: item.itemId, baseItemRevision: item.revision,
+                                        sourceZoneId: source.zoneId, baseSourceZoneRevision: source.revision,
+                                        targetWorldOrigin: targetWorldOrigin)
+        case .moveCanvasItem(let itemId, let targetWorldOrigin):
+            let item = try findUniqueItem(snapshot.items, id: itemId, generation: generation)
+            guard targetWorldOrigin.x.isFinite, targetWorldOrigin.y.isFinite else { throw Failure.invalidMessage }
+            var expectedZoneId: String?
+            var baseZoneRev: UInt64?
+            if let z = item.zoneId {
+                let zone = try findUniqueZone(snapshot.zones, id: z)
+                expectedZoneId = zone.zoneId
+                baseZoneRev = zone.revision
+            }
+            return .moveCanvasItem(itemId: item.itemId, baseItemRevision: item.revision,
+                                   expectedZoneId: expectedZoneId, baseZoneRevision: baseZoneRev,
+                                   targetWorldOrigin: targetWorldOrigin)
+        }
+    }
+
+    func canSendZoneCommands() -> Bool {
+        guard stopped == nil, guestRole == .member, let transport = catalogTransport, transport.isOpen,
+              !catalogRefreshing, !zoneSigning, pendingZone == nil,
+              let snapshot = latestSnapshot, snapshot.accessGeneration != nil,
+              snapshot.supportsZoneCommands else {
+            return false
+        }
+        return true
+    }
+
+    private func zoneFrameLimit(for transport: any P2PDataChannelTransport) -> Int {
+        let negotiated = transport.negotiatedMaxMessageSize
+        return negotiated > 0 ? min(4096, negotiated) : 4096
+    }
+
+    private func dispatchPreparedZone(
+        _ prepared: PreparedZoneCommand,
+        transport: any P2PDataChannelTransport,
+        startEpoch: UInt64,
+        timeoutSeconds: Double,
+        syncFallbackSeconds: Double
+    ) async throws -> ZoneCommandOutcome {
+        guard stopped == nil, catalogEpoch == startEpoch, catalogTransport === transport, transport.isOpen,
+              pendingZone == nil, !prepared.frame.isEmpty,
+              prepared.frame.count <= zoneFrameLimit(for: transport) else {
+            throw Failure.invalidMessage
+        }
+        let entry = PendingZone(id: prepared.id, prepared: prepared, epoch: startEpoch)
+        pendingZone = entry
+        do {
+            try transport.send(prepared.frame)
+        } catch {
+            if pendingZone === entry { pendingZone = nil }
+            throw error
+        }
+        return await withCheckedContinuation { continuation in
+            entry.continuation = continuation
+            entry.ackTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
+                await self?.handleZoneTimeout(entry)
+            }
+            entry.syncTimer = nil
+            // Store fallback duration in a local capture inside handleZoneResult.
+            _ = syncFallbackSeconds
+        }
+    }
+
+    private func handleZoneTimeout(_ entry: PendingZone) {
+        guard pendingZone === entry else { return }
+        triggerCatalogRefresh()
+        let synced: Bool
+        if let rev = entry.ack?.revision, let latestRevision {
+            synced = latestRevision >= rev
+        } else {
+            synced = false
+        }
+        settlePendingZone(entry, outcome: ZoneCommandOutcome(
+            id: entry.id,
+            status: entry.ack?.status.rawValue ?? "timeout",
+            revision: entry.ack?.revision,
+            prepared: entry.prepared,
+            synced: synced
+        ))
+    }
+
+    private func handleZoneSyncFallback(_ entry: PendingZone) {
+        guard pendingZone === entry, let ack = entry.ack, let rev = ack.revision else { return }
+        if let latestRevision, latestRevision >= rev { return }
+        triggerCatalogRefresh()
+    }
+
+    private func handleZoneResult(_ result: (id: String, status: ZoneCommandStatus, revision: UInt64?), sourceEpoch: UInt64) {
+        guard let entry = pendingZone, entry.ack == nil, entry.epoch == sourceEpoch, entry.id == result.id else {
+            return
+        }
+        if result.status == .denied {
+            settlePendingZone(entry, outcome: ZoneCommandOutcome(
+                id: entry.id, status: "denied", revision: nil, prepared: entry.prepared, synced: true
+            ))
+            return
+        }
+        guard let rev = result.revision else { return }
+        if result.status == .conflict {
+            let synced = (latestRevision.map { $0 >= rev } ?? false)
+            if !synced { triggerCatalogRefresh() }
+            settlePendingZone(entry, outcome: ZoneCommandOutcome(
+                id: entry.id, status: "conflict", revision: rev, prepared: entry.prepared, synced: synced
+            ))
+            return
+        }
+        if let latestRevision, latestRevision >= rev {
+            settlePendingZone(entry, outcome: ZoneCommandOutcome(
+                id: entry.id, status: result.status.rawValue, revision: rev, prepared: entry.prepared, synced: true
+            ))
+            return
+        }
+        entry.ack = (result.status, rev)
+        if result.status == .duplicate {
+            triggerCatalogRefresh()
+        } else {
+            let fallback = activeSyncFallbackSeconds
+            entry.syncTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(fallback)) } catch { return }
+                await self?.handleZoneSyncFallback(entry)
+            }
+        }
+    }
+
+    private func handleZoneCatalogPublished(_ revision: UInt64) {
+        if let latest = latestRevision {
+            latestRevision = max(latest, revision)
+        } else {
+            latestRevision = revision
+        }
+        guard let entry = pendingZone, let ack = entry.ack, let targetRev = ack.revision,
+              let latest = latestRevision, latest >= targetRev else { return }
+        settlePendingZone(entry, outcome: ZoneCommandOutcome(
+            id: entry.id, status: ack.status.rawValue, revision: targetRev, prepared: entry.prepared, synced: true
+        ))
+    }
+
+    /// Sign and send a canvas zone command from the current verified v2 snapshot.
+    /// Call from a separate Task — never synchronously inside `runCatalog`'s `onEvent` callback.
+    func sendZoneCommand(
+        _ input: ZoneCommandInput,
+        timeoutSeconds: Double = 10,
+        syncFallbackSeconds: Double = 0.05
+    ) async throws -> ZoneCommandOutcome {
+        guard canSendZoneCommands(),
+              let snapshot = latestSnapshot,
+              let generation = snapshot.accessGeneration,
+              let transport = catalogTransport else {
+            throw Failure.invalidMessage
+        }
+        let startEpoch = catalogEpoch
+        activeSyncFallbackSeconds = syncFallbackSeconds
+        zoneSigning = true
+        let prepared: PreparedZoneCommand
+        do {
+            let kind = try Self.buildZoneCommandKind(input, snapshot: snapshot)
+            let opId = "op-" + UUID().uuidString.lowercased()
+            let op = try SharedSpaceSyncEngine.signZoneCommand(
+                identity: identity,
+                command: SpaceZoneCommand(
+                    opId: opId,
+                    spaceId: spaceId,
+                    accessGeneration: generation,
+                    createdAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    kind: kind
+                )
+            )
+            let opData = try JSONEncoder().encode(op)
+            let frameObj: [String: String] = [
+                "type": "SPACE_ZONE_COMMAND",
+                "operation": String(decoding: opData, as: UTF8.self)
+            ]
+            let frame = try JSONEncoder().encode(frameObj)
+            guard frame.count <= zoneFrameLimit(for: transport) else {
+                throw Failure.invalidMessage
+            }
+            guard stopped == nil, catalogEpoch == startEpoch, guestRole == .member,
+                  catalogTransport === transport, transport.isOpen, !catalogRefreshing,
+                  latestSnapshot?.accessGeneration == generation,
+                  latestSnapshot?.supportsZoneCommands == true, pendingZone == nil else {
+                throw Failure.invalidMessage
+            }
+            prepared = PreparedZoneCommand(
+                id: op.opId,
+                frame: frame,
+                spaceId: spaceId,
+                deviceId: identity.deviceId,
+                publicKeyB64: identity.publicKeyB64,
+                accessGeneration: generation
+            )
+        } catch {
+            zoneSigning = false
+            throw error
+        }
+        zoneSigning = false
+        return try await dispatchPreparedZone(
+            prepared, transport: transport, startEpoch: startEpoch,
+            timeoutSeconds: timeoutSeconds, syncFallbackSeconds: syncFallbackSeconds
+        )
+    }
+
+    /// Explicitly resend the exact saved bytes and id only when room, device, key, and generation still match.
+    func retryZoneCommand(
+        _ prepared: PreparedZoneCommand,
+        timeoutSeconds: Double = 10,
+        syncFallbackSeconds: Double = 0.05
+    ) async throws -> ZoneCommandOutcome {
+        guard Self.isNonBlankIdentifier(prepared.id),
+              !prepared.frame.isEmpty,
+              canSendZoneCommands(),
+              let snapshot = latestSnapshot,
+              let generation = snapshot.accessGeneration,
+              let transport = catalogTransport,
+              prepared.spaceId == spaceId,
+              prepared.deviceId == identity.deviceId,
+              prepared.publicKeyB64 == identity.publicKeyB64,
+              prepared.accessGeneration == generation else {
+            throw Failure.invalidMessage
+        }
+        activeSyncFallbackSeconds = syncFallbackSeconds
+        return try await dispatchPreparedZone(
+            prepared, transport: transport, startEpoch: catalogEpoch,
+            timeoutSeconds: timeoutSeconds, syncFallbackSeconds: syncFallbackSeconds
+        )
     }
 
     @discardableResult
@@ -452,20 +923,20 @@ extension SharedSpaceGuestSession {
             relay?.cancel()
             catalogTransport = nil
             moves.removeAll()
+            resetZoneState()
             transport?.close()
             stop()
         }
         var candidates: [(String, String?)] = []
         var offered = false
         var opened = false
-        var reader = CatalogReader(expectedSpaceId: spaceId)
         var delivered: UInt64?
-        var latest: Snapshot?
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        var refreshing = true
         var wanted: UInt64 = 0
         var retries = 0
+        activeReader = CatalogReader(expectedSpaceId: spaceId)
+        catalogRefreshing = true
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
         do {
             for await input in events {
                 try Task.checkCancellation()
@@ -473,6 +944,7 @@ extension SharedSpaceGuestSession {
                 case .guest(.checking): await onEvent(.checking)
                 case .guest(.waitingForApproval): await onEvent(.waitingForApproval)
                 case .guest(.admitted(let admission)):
+                    guestRole = admission.role
                     let peer = try P2PDefaultTransport.makeSpaceTransport(iceServers: admission.iceServers)
                     transport = peer
                     armTimeout(seconds: 30)
@@ -513,69 +985,15 @@ extension SharedSpaceGuestSession {
                     guard let transport, offered, !opened else { throw Failure.invalidMessage }
                     opened = true
                     catalogTransport = transport
+                    catalogRefreshing = true
+                    activeReader = CatalogReader(expectedSpaceId: spaceId)
                     try transport.send(CatalogReader.firstRequest)
                 case .channel(.dataChannelMessage(let data)):
                     guard let transport, opened, stopped == nil else { throw Failure.invalidMessage }
-                    if data.count <= 512, let response = try? decoder.decode([String: String].self, from: data),
-                       response["type"] == "SPACE_MOVE_RESULT" {
-                        guard let id = response["id"], moves.remove(id) != nil, let status = response["status"],
-                              ["applied", "duplicate", "conflict", "denied"].contains(status) else {
-                            throw Failure.invalidMessage
-                        }
-                        await onEvent(.moveResult(id: id, status: status))
-                        continue
-                    }
-                    if data.count <= 65536, let change = try? decoder.decode(Change.self, from: data),
-                       change.type == "SPACE_CATALOG_CHANGED", let revision = UInt64(change.revision), String(revision) == change.revision {
-                        wanted = max(wanted, revision)
-                        if !refreshing, let previous = latest, revision > 0, revision - 1 == previous.revision,
-                           change.base == String(previous.revision), let item = change.replacement,
-                           let index = previous.items.firstIndex(where: { $0.itemId == item.itemId }),
-                           item.canReplace(previous.items[index], generation: previous.accessGeneration) {
-                            var items = previous.items
-                            items[index] = item
-                            let snapshot = Snapshot(revision: revision, title: previous.title,
-                                preferredView: previous.preferredView, pageCount: 0, items: items,
-                                zones: previous.zones, accessGeneration: previous.accessGeneration)
-                            delivered = revision
-                            latest = snapshot
-                            await onEvent(.snapshot(snapshot))
-                            continue
-                        }
-                        if !refreshing, let delivered, wanted > delivered {
-                            reader = CatalogReader(expectedSpaceId: spaceId)
-                            refreshing = true
-                            armTimeout(seconds: 30)
-                            try transport.send(CatalogReader.firstRequest)
-                        }
-                        continue
-                    }
-                    guard refreshing else { throw Failure.invalidMessage }
-                    do {
-                        switch try reader.append(data) {
-                        case .request(let request): try transport.send(request)
-                        case .complete(let snapshot):
-                            guard snapshot.revision >= max(wanted, delivered ?? 0) else { throw Failure.invalidMessage }
-                            if let latest {
-                                guard (latest.accessGeneration == nil) == (snapshot.accessGeneration == nil),
-                                      (snapshot.accessGeneration ?? 0) >= (latest.accessGeneration ?? 0) else {
-                                    throw Failure.invalidMessage
-                                }
-                            }
-                            latest = snapshot
-                            delivered = snapshot.revision
-                            refreshing = false
-                            retries = 0
-                            timeout?.cancel()
-                            await onEvent(.snapshot(snapshot))
-                        }
-                    } catch {
-                        // Keep the previous complete snapshot visible while recovering a malformed page.
-                        guard retries < 3, stopped == nil, transport.isOpen else { throw Failure.invalidMessage }
-                        retries += 1
-                        reader = CatalogReader(expectedSpaceId: spaceId)
-                        try transport.send(CatalogReader.firstRequest)
-                    }
+                    try await processCatalogMessage(
+                        data, transport: transport, decoder: decoder,
+                        delivered: &delivered, wanted: &wanted, retries: &retries, onEvent: onEvent
+                    )
                 case .channel(.error), .channel(.dataChannelClosed), .channel(.connectionStateChanged(.failed)):
                     throw Failure.invalidMessage
                 default: break
@@ -589,4 +1007,137 @@ extension SharedSpaceGuestSession {
             throw error
         }
     }
+
+    private func processCatalogMessage(
+        _ data: Data,
+        transport: any P2PDataChannelTransport,
+        decoder: JSONDecoder,
+        delivered: inout UInt64?,
+        wanted: inout UInt64,
+        retries: inout Int,
+        onEvent: @Sendable (CatalogEvent) async -> Void
+    ) async throws {
+        // Handle SPACE_ZONE_RESULT before Change and CatalogReader.append; invalid/oversized/foreign replies are ignored.
+        if let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           rawObj["type"] as? String == "SPACE_ZONE_RESULT" {
+            if let parsed = Self.parseZoneResult(data: data, object: rawObj) {
+                handleZoneResult(parsed, sourceEpoch: catalogEpoch)
+                await onEvent(.zoneResult(id: parsed.id, status: parsed.status.rawValue, revision: parsed.revision))
+            }
+            return
+        }
+        if data.count <= 512, let response = try? decoder.decode([String: String].self, from: data),
+           response["type"] == "SPACE_MOVE_RESULT" {
+            guard let id = response["id"], moves.remove(id) != nil, let status = response["status"],
+                  ["applied", "duplicate", "conflict", "denied"].contains(status) else {
+                throw Failure.invalidMessage
+            }
+            await onEvent(.moveResult(id: id, status: status))
+            return
+        }
+        if data.count <= 65536, let change = try? decoder.decode(Change.self, from: data),
+           change.type == "SPACE_CATALOG_CHANGED", let revision = UInt64(change.revision), String(revision) == change.revision {
+            wanted = max(wanted, revision)
+            if !catalogRefreshing, let previous = latestSnapshot, revision > 0, revision - 1 == previous.revision,
+               change.base == String(previous.revision), let item = change.replacement,
+               let index = previous.items.firstIndex(where: { $0.itemId == item.itemId }),
+               item.canReplace(previous.items[index], generation: previous.accessGeneration) {
+                var items = previous.items
+                items[index] = item
+                let snapshot = Snapshot(revision: revision, title: previous.title,
+                    preferredView: previous.preferredView, pageCount: 0, items: items,
+                    zones: previous.zones, accessGeneration: previous.accessGeneration,
+                    supportsZoneCommands: previous.supportsZoneCommands)
+                delivered = revision
+                latestSnapshot = snapshot
+                handleZoneCatalogPublished(revision)
+                await onEvent(.snapshot(snapshot))
+                return
+            }
+            if !catalogRefreshing, let delivered, wanted > delivered {
+                triggerCatalogRefresh()
+            }
+            return
+        }
+        guard catalogRefreshing, var reader = activeReader else { throw Failure.invalidMessage }
+        do {
+            let result = try reader.append(data)
+            activeReader = reader
+            switch result {
+            case .request(let request):
+                try transport.send(request)
+            case .complete(let snapshot):
+                guard snapshot.revision >= max(wanted, delivered ?? 0) else { throw Failure.invalidMessage }
+                if let latest = latestSnapshot {
+                    guard (latest.accessGeneration == nil) == (snapshot.accessGeneration == nil),
+                          (snapshot.accessGeneration ?? 0) >= (latest.accessGeneration ?? 0) else {
+                        throw Failure.invalidMessage
+                    }
+                }
+                latestSnapshot = snapshot
+                delivered = snapshot.revision
+                catalogRefreshing = false
+                activeReader = nil
+                retries = 0
+                timeout?.cancel()
+                handleZoneCatalogPublished(snapshot.revision)
+                await onEvent(.snapshot(snapshot))
+            }
+        } catch {
+            // Keep the previous complete snapshot visible while recovering a malformed page.
+            guard retries < 3, stopped == nil, transport.isOpen else { throw Failure.invalidMessage }
+            retries += 1
+            activeReader = CatalogReader(expectedSpaceId: spaceId)
+            catalogRefreshing = true
+            try transport.send(CatalogReader.firstRequest)
+        }
+    }
+
+    #if DEBUG
+    /// Deterministic test harness exercising the exact production `runCatalog` message loop on a mock transport.
+    func runCatalogForTesting(
+        role: SpaceRole,
+        transport: any P2PDataChannelTransport,
+        onEvent: @Sendable (CatalogEvent) async -> Void = { _ in }
+    ) async throws {
+        guard !started, stopped == nil else { throw Failure.alreadyStarted }
+        started = true
+        guestRole = role
+        catalogTransport = transport
+        activeReader = CatalogReader(expectedSpaceId: spaceId)
+        catalogRefreshing = true
+        var delivered: UInt64?
+        var wanted: UInt64 = 0
+        var retries = 0
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        defer {
+            catalogTransport = nil
+            moves.removeAll()
+            resetZoneState()
+            transport.close()
+            stop()
+        }
+        try transport.send(CatalogReader.firstRequest)
+        for await event in transport.events {
+            guard stopped == nil else { break }
+            try Task.checkCancellation()
+            switch event {
+            case .dataChannelMessage(let data):
+                try await processCatalogMessage(
+                    data, transport: transport, decoder: decoder,
+                    delivered: &delivered, wanted: &wanted, retries: &retries, onEvent: onEvent
+                )
+            case .error, .dataChannelClosed, .connectionStateChanged(.failed):
+                end("CHANNEL_CLOSED")
+                await onEvent(.ended("CHANNEL_CLOSED"))
+                return
+            default:
+                break
+            }
+        }
+        end("CANCELLED")
+        await onEvent(.ended(stopped ?? "CANCELLED"))
+    }
+    #endif
 }
