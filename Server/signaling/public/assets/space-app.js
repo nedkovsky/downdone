@@ -545,6 +545,7 @@ async function initGuestApp() {
       if (state.ws !== ws) return;
       clearTimeout(timer);
       clearTimeout(moveTimeout);
+      movePending = null;
       zoneSender?.reset();
       zoneSender = null;
       state.move = null;
@@ -659,7 +660,7 @@ async function initGuestApp() {
             renderCatalog();
           }, parsed.spaceId, pc.sctp?.maxMessageSize || 65536);
           zoneSender = createSpaceZoneSender({
-            getSession: () => (state.ws === ws && organizerId ? join : null),
+            getSession: () => (state.ws === ws && organizerId && !movePending ? join : null),
             getRole: () => state.role,
             getChannel: () => state.dc,
             getMaxMessageSize: () => pc.sctp?.maxMessageSize,
@@ -669,12 +670,19 @@ async function initGuestApp() {
           state.retryZoneCommand = (prepared) => zoneSender.retry(prepared);
           const refresh = () => reader.refresh();
           state.move = async (item, x, y) => {
-            if (state.ws !== ws || dc.readyState !== 'open' || movePending ||
+            if (state.ws !== ws || dc.readyState !== 'open' || movePending || zoneSender?.isBusy() ||
                 !reader.currentItem(item) || !canMoveCard(state.role, item)) return;
             movePending = {};
             try {
               const { id, frame } = await buildSpaceMove(join, state.role, item, x, y);
-              if (state.ws !== ws) return;
+              if (state.ws !== ws) {
+                movePending = null;
+                return;
+              }
+              if (zoneSender?.isBusy()) {
+                movePending = null;
+                return;
+              }
               if (!reader.currentItem(item)) {
                 movePending = null;
                 dom.statusLine.textContent = 'The card changed. Try moving it again.';

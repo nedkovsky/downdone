@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter, on } from 'node:events';
-import { catalogReader, connectSpaceGuest } from '../src/p2p/spaceGuestChannel.ts';
+import { catalogReader, connectSpaceGuest, type GuestChannelEvent } from '../src/p2p/spaceGuestChannel.ts';
 
 const row = id => ({ item_id: String(id), title: 'Каталог' });
 const frame = changes => new TextEncoder().encode(JSON.stringify({
@@ -371,7 +371,7 @@ test('Windows guest signs and sends all 8 zone actions, verifies signatures abov
       return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
     };
     const makeGuest = async (role: 'member' | 'viewer' = 'member', maxMessageSize = 65536, zoneTimeoutMs = 150) => {
-      const events: unknown[] = [];
+      const events: GuestChannelEvent[] = [];
       const writes: Array<Record<string, unknown>> = [];
       const rawFrames: Uint8Array[] = [];
       const bus = new EventEmitter();
@@ -449,11 +449,28 @@ test('Windows guest signs and sends all 8 zone actions, verifies signatures abov
       { action: 'move_canvas_item' as const, item_id: 'i-in-a', target_world_origin: { x: 55, y: 66 } },
       { action: 'dissolve_zone' as const, zone_id: 'z-b' },
     ];
+    const catalogEvent = g.events.find(
+      (e): e is Extract<GuestChannelEvent, { type: 'catalog' }> => e.type === 'catalog',
+    );
+    assert.ok(catalogEvent);
+    const free = catalogEvent.catalog.items[0];
+    // Bad coordinate error releases guard immediately.
+    await assert.rejects(() => g.guest.move(free, Infinity, 20));
+    assert.equal(g.guest.canSendZoneCommands(), true);
+    // Active SPACE_MOVE (signing + pending) blocks canSendZoneCommands and sendZoneCommand.
+    const move = g.guest.move(free, 14, 20);
+    await assert.rejects(() => g.guest.sendZoneCommand(actions[0]));
+    const moveId = await move;
+    assert.equal(g.guest.canSendZoneCommands(), false);
+    await assert.rejects(() => g.guest.sendZoneCommand(actions[0]));
+    g.channel.onmessage({ data: toBuf({ type: 'SPACE_MOVE_RESULT', id: moveId, status: 'applied' }) });
+    assert.equal(g.guest.canSendZoneCommands(), true);
     let rev = 10n;
     for (const cmd of actions) {
       rev += 1n;
       const before = g.writes.length;
       const promise = g.guest.sendZoneCommand(cmd);
+      if (cmd === actions[0]) await assert.rejects(g.guest.move(free, 14, 20));
       assert.equal(g.guest.canSendZoneCommands(), false);
       while (g.writes.length === before) await new Promise(r => setTimeout(r, 1));
       const msg = g.writes.at(-1)!;
@@ -511,6 +528,49 @@ test('Windows guest signs and sends all 8 zone actions, verifies signatures abov
       assert.deepEqual(g.writes.at(-1), { type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
       g.publish('99');
     }
+    // Timeout releases zone guard and retryZoneCommand blocks move while pending.
+    {
+      const timed = await makeGuest('member', 65536, 30);
+      timed.publish('10');
+      const cat = timed.events.find(
+        (e): e is Extract<GuestChannelEvent, { type: 'catalog' }> => e.type === 'catalog',
+      );
+      assert.ok(cat);
+      const card = cat.catalog.items[0];
+      const p = timed.guest.sendZoneCommand({ action: 'move_zone', zone_id: 'z-a', world_origin: { x: 2, y: 3 } });
+      await assert.rejects(() => timed.guest.move(card, 1, 2));
+      const timedOut = await p;
+      assert.equal(timedOut.status, 'timeout');
+      timed.publish('10');
+      assert.equal(timed.guest.canSendZoneCommands(), true);
+
+      // retryZoneCommand pending also blocks move() until reply arrives.
+      const before = timed.writes.length;
+      const retryPromise = timed.guest.retryZoneCommand(timedOut.prepared);
+      while (timed.writes.length === before) await new Promise(r => setTimeout(r, 1));
+      await assert.rejects(() => timed.guest.move(card, 1, 2));
+      timed.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id: timedOut.prepared.id, status: 'denied' }) });
+      const retryOut = await retryPromise;
+      assert.equal(retryOut.status, 'denied');
+      assert.equal(timed.guest.canSendZoneCommands(), true);
+
+      // Active move() also blocks retryZoneCommand().
+      const latestCatalog = timed.events.filter(
+        (e): e is Extract<GuestChannelEvent, { type: 'catalog' }> => e.type === 'catalog',
+      ).at(-1)!;
+      const freshCard = latestCatalog.catalog.items[0];
+      const mvId = await timed.guest.move(freshCard, 4, 5);
+      await assert.rejects(() => timed.guest.retryZoneCommand(timedOut.prepared));
+      timed.channel.onmessage({ data: toBuf({ type: 'SPACE_MOVE_RESULT', id: mvId, status: 'applied' }) });
+      assert.equal(timed.guest.canSendZoneCommands(), true);
+
+      // Bad zone command error releases guard so move() works.
+      await assert.rejects(() => timed.guest.sendZoneCommand({ action: 'dissolve_zone', zone_id: 'missing' }));
+      const mv2 = await timed.guest.move(freshCard, 6, 7);
+      timed.channel.onmessage({ data: toBuf({ type: 'SPACE_MOVE_RESULT', id: mv2, status: 'applied' }) });
+      assert.equal(timed.guest.canSendZoneCommands(), true);
+    }
+
     // Revoke before ACK produces unknown and rejects retry on a new temporary guest session.
     {
       const before = g.writes.length;

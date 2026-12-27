@@ -4964,7 +4964,12 @@ struct VerifyStage7Spaces {
         do {
             let guest = try SharedSpaceGuestSession(link: invite, name: "SwiftWriter", pin: "0429")
             let transport = MockGuestTransport()
-            let runTask = Task { try? await guest.runCatalogForTesting(role: .member, transport: transport) }
+            let resultCount = MockNotifyCounter()
+            let runTask = Task {
+                try? await guest.runCatalogForTesting(role: .member, transport: transport) { event in
+                    if case .zoneResult = event { resultCount.increment() }
+                }
+            }
             defer { Task { await guest.stop() }; runTask.cancel() }
 
             // Wait for initial SPACE_SYNC_REQUEST
@@ -5044,6 +5049,7 @@ struct VerifyStage7Spaces {
                 transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "applied", "revision": String(nextRev), "pad": String(repeating: "x", count: 520)]))
                 // Simulate host applied + SPACE_CATALOG_CHANGED + snapshot.
                 transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "applied", "revision": String(nextRev)]))
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "denied"]))
                 // Update in-test doc using host state model via fake ACK revision bump + snapshot delivery
                 var d = try store.loadSpaceDocument(spaceId: sid)!
                 d.space.catalogRevision = nextRev
@@ -5094,9 +5100,86 @@ struct VerifyStage7Spaces {
                 transport.deliver(jsonData(["type": "SPACE_CATALOG_CHANGED", "revision": String(nextRev)]))
                 transport.deliver(snapshotJSON(from: d, flag: 1))
                 let out = try await sendTask.value
+                // Late duplicate/denied reply after completion must not reach subscribers.
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "applied", "revision": String(nextRev)]))
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "denied"]))
+                try await Task.sleep(for: .milliseconds(5))
                 try SharedSpaceCrypto.verifyOperation(op, authorPublicKeyB64: out.prepared.publicKeyB64)
                 await check(out.status == "applied" && out.revision == nextRev && out.synced, "Swift guest \(label) applied, signed & synced")
                 lastPrepared = out.prepared
+            }
+
+            await check(resultCount.count == actions.count, "only matched first zone replies reach event subscribers")
+
+            // Mutual exclusion between SPACE_MOVE and SPACE_ZONE_COMMAND + bounded SPACE_MOVE timeout recovery.
+            do {
+                let latestDoc = try store.loadSpaceDocument(spaceId: sid)!
+                guard let snapItem = (try JSONSerialization.jsonObject(with: snapshotJSON(from: latestDoc, flag: 1)) as? [String: Any])?["items"] as? [[String: Any]],
+                      let firstRaw = snapItem.first else {
+                    await check(false, "missing item for move exclusion test"); return
+                }
+                let dec = JSONDecoder()
+                dec.keyDecodingStrategy = .convertFromSnakeCase
+                let moveItem = try dec.decode(SharedSpaceGuestSession.CatalogItem.self, from: jsonData(firstRaw))
+
+                // Active SPACE_MOVE blocks canSendZoneCommands, sendZoneCommand, and retryZoneCommand.
+                _ = transport.popSent()
+                let moveId = try await guest.move(moveItem, x: 25, y: 35, timeoutSeconds: 0.05)
+                await check(!(await guest.canSendZoneCommands()), "active SPACE_MOVE disables canSendZoneCommands")
+                var zoneBlockedByMove = false
+                do { _ = try await guest.sendZoneCommand(.dissolveZone(zoneId: "z-b")) } catch { zoneBlockedByMove = true }
+                await check(zoneBlockedByMove, "active SPACE_MOVE blocks sendZoneCommand")
+                if let saved = lastPrepared {
+                    var retryBlockedByMove = false
+                    do { _ = try await guest.retryZoneCommand(saved) } catch { retryBlockedByMove = true }
+                    await check(retryBlockedByMove, "active SPACE_MOVE blocks retryZoneCommand")
+                }
+
+                // Lost SPACE_MOVE_RESULT times out, refreshes catalog, re-enables zone commands, and ignores late reply.
+                var sawMoveTimeoutRefresh = false
+                for _ in 0..<50 {
+                    if transport.popSent().contains(SharedSpaceGuestSession.CatalogReader.firstRequest) {
+                        sawMoveTimeoutRefresh = true
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                await check(sawMoveTimeoutRefresh, "lost SPACE_MOVE_RESULT times out and triggers catalog refresh")
+                transport.deliver(snapshotJSON(from: latestDoc, flag: 1))
+                for _ in 0..<50 where !(await guest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+                await check(await guest.canSendZoneCommands(), "zone commands resume after SPACE_MOVE timeout recovery")
+                transport.deliver(jsonData(["type": "SPACE_MOVE_RESULT", "id": moveId, "status": "applied"]))
+                try await Task.sleep(for: .milliseconds(10))
+                await check(await guest.canSendZoneCommands(), "late SPACE_MOVE_RESULT after timeout does not close channel")
+
+                // Active sendZoneCommand blocks move() and releases on denial.
+                _ = transport.popSent()
+                let zTask = Task { try await guest.sendZoneCommand(.renameZone(zoneId: "org-zone", title: "BlockMove"), timeoutSeconds: 2) }
+                guard let zFrame = await waitForZoneCommandFrame(transport) else {
+                    await check(false, "no zone frame for move exclusion"); zTask.cancel(); return
+                }
+                let zOp = try JSONDecoder().decode(SpaceOperation.self, from: Data((try JSONSerialization.jsonObject(with: zFrame) as! [String: String])["operation"]!.utf8))
+                var moveBlockedByZone = false
+                do { _ = try await guest.move(moveItem, x: 40, y: 50) } catch { moveBlockedByZone = true }
+                await check(moveBlockedByZone, "active sendZoneCommand blocks SPACE_MOVE")
+                transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": zOp.opId, "status": "denied"]))
+                _ = try await zTask.value
+                let move2 = try await guest.move(moveItem, x: 40, y: 50, timeoutSeconds: 2)
+                transport.deliver(jsonData(["type": "SPACE_MOVE_RESULT", "id": move2, "status": "applied"]))
+                for _ in 0..<50 where !(await guest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+                await check(await guest.canSendZoneCommands(), "SPACE_MOVE reply releases guard for zone commands")
+
+                // Active retryZoneCommand also blocks move().
+                if let saved = lastPrepared {
+                    _ = transport.popSent()
+                    let rTask = Task { try await guest.retryZoneCommand(saved, timeoutSeconds: 2) }
+                    _ = await waitForZoneCommandFrame(transport)
+                    var moveBlockedByRetry = false
+                    do { _ = try await guest.move(moveItem, x: 45, y: 55) } catch { moveBlockedByRetry = true }
+                    await check(moveBlockedByRetry, "active retryZoneCommand blocks SPACE_MOVE")
+                    transport.deliver(jsonData(["type": "SPACE_ZONE_RESULT", "id": saved.id, "status": "denied"]))
+                    _ = try await rTask.value
+                }
             }
 
             // Explicit retry with exact saved bytes returns duplicate and verifies exact frame reuse.

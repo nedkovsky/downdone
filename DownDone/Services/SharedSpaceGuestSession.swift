@@ -41,6 +41,8 @@ actor SharedSpaceGuestSession {
     private var challenge: String?
     private var catalogTransport: (any P2PDataChannelTransport)?
     private var moves = Set<String>()
+    private var moveTimers = [String: Task<Void, Never>]()
+    private var expiredMoves = Set<String>()
     private var guestRole: SpaceRole?
     private var activeReader: CatalogReader?
     private var latestSnapshot: Snapshot?
@@ -515,6 +517,10 @@ extension SharedSpaceGuestSession {
         latestRevision = nil
         guestRole = nil
         activeReader = nil
+        for task in moveTimers.values { task.cancel() }
+        moveTimers.removeAll()
+        moves.removeAll()
+        expiredMoves.removeAll()
         if let pending = pendingZone {
             pending.ackTimer?.cancel()
             pending.syncTimer?.cancel()
@@ -664,7 +670,7 @@ extension SharedSpaceGuestSession {
 
     func canSendZoneCommands() -> Bool {
         guard stopped == nil, guestRole == .member, let transport = catalogTransport, transport.isOpen,
-              !catalogRefreshing, !zoneSigning, pendingZone == nil,
+              !catalogRefreshing, !zoneSigning, pendingZone == nil, moves.isEmpty,
               let snapshot = latestSnapshot, snapshot.accessGeneration != nil,
               snapshot.supportsZoneCommands else {
             return false
@@ -733,10 +739,7 @@ extension SharedSpaceGuestSession {
         triggerCatalogRefresh()
     }
 
-    private func handleZoneResult(_ result: (id: String, status: ZoneCommandStatus, revision: UInt64?), sourceEpoch: UInt64) {
-        guard let entry = pendingZone, entry.ack == nil, entry.epoch == sourceEpoch, entry.id == result.id else {
-            return
-        }
+    private func handleZoneResult(_ result: (id: String, status: ZoneCommandStatus, revision: UInt64?), entry: PendingZone) {
         if result.status == .denied {
             settlePendingZone(entry, outcome: ZoneCommandOutcome(
                 id: entry.id, status: "denied", revision: nil, prepared: entry.prepared, synced: true
@@ -872,10 +875,18 @@ extension SharedSpaceGuestSession {
         )
     }
 
+    private func handleMoveTimeout(id: String, epoch: UInt64) {
+        guard catalogEpoch == epoch, moves.remove(id) != nil else { return }
+        moveTimers.removeValue(forKey: id)?.cancel()
+        if expiredMoves.count > 64 { expiredMoves.removeAll() }
+        expiredMoves.insert(id)
+        triggerCatalogRefresh()
+    }
+
     @discardableResult
-    func move(_ item: CatalogItem, x: Double, y: Double) throws -> String {
+    func move(_ item: CatalogItem, x: Double, y: Double, timeoutSeconds: Double = 10) throws -> String {
         guard let transport = catalogTransport, stopped == nil, transport.isOpen,
-              moves.count < 16, item.zoneId == nil, x.isFinite, y.isFinite,
+              !zoneSigning, pendingZone == nil, moves.count < 16, item.zoneId == nil, x.isFinite, y.isFinite,
               let width = item.boardWidth, let height = item.boardHeight, let z = item.boardZIndex,
               let revision = UInt64(item.itemRevision ?? ""),
               let generation = UInt64(item.accessGeneration ?? "") else { throw Failure.invalidMessage }
@@ -891,8 +902,14 @@ extension SharedSpaceGuestSession {
         let data = try JSONEncoder().encode(frame)
         guard data.count <= 4096 else { throw Failure.invalidMessage }
         try transport.send(data)
-        moves.insert(op.opId)
-        return op.opId
+        let opId = op.opId
+        let startEpoch = catalogEpoch
+        moves.insert(opId)
+        moveTimers[opId] = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
+            await self?.handleMoveTimeout(id: opId, epoch: startEpoch)
+        }
+        return opId
     }
 
     private struct Change: Decodable {
@@ -1020,19 +1037,28 @@ extension SharedSpaceGuestSession {
         // Handle SPACE_ZONE_RESULT before Change and CatalogReader.append; invalid/oversized/foreign replies are ignored.
         if let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
            rawObj["type"] as? String == "SPACE_ZONE_RESULT" {
-            if let parsed = Self.parseZoneResult(data: data, object: rawObj) {
-                handleZoneResult(parsed, sourceEpoch: catalogEpoch)
+            if let parsed = Self.parseZoneResult(data: data, object: rawObj),
+               let entry = pendingZone, entry.ack == nil,
+               entry.epoch == catalogEpoch, entry.id == parsed.id {
+                handleZoneResult(parsed, entry: entry)
                 await onEvent(.zoneResult(id: parsed.id, status: parsed.status.rawValue, revision: parsed.revision))
             }
             return
         }
         if data.count <= 512, let response = try? decoder.decode([String: String].self, from: data),
            response["type"] == "SPACE_MOVE_RESULT" {
-            guard let id = response["id"], moves.remove(id) != nil, let status = response["status"],
+            guard let id = response["id"], let status = response["status"],
                   ["applied", "duplicate", "conflict", "denied"].contains(status) else {
                 throw Failure.invalidMessage
             }
-            await onEvent(.moveResult(id: id, status: status))
+            if moves.remove(id) != nil {
+                moveTimers.removeValue(forKey: id)?.cancel()
+                await onEvent(.moveResult(id: id, status: status))
+            } else if expiredMoves.remove(id) != nil {
+                return
+            } else {
+                throw Failure.invalidMessage
+            }
             return
         }
         if data.count <= 65536, let change = try? decoder.decode(Change.self, from: data),

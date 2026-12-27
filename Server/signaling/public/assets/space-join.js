@@ -833,5 +833,5 @@ export function createSpaceZoneSender({
     }
   }
 
-  return { canSend, send, retry, handleResult, onCatalogPublished, reset };
+  return { canSend, isBusy: () => signing || !!pending, send, retry, handleResult, onCatalogPublished, reset };
 }

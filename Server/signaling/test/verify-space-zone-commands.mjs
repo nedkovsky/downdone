@@ -887,5 +887,52 @@ console.log('PASS  createCatalogReader zone_commands_version matrix and replacem
     h.setSession(otherSession);
     await assert.rejects(() => h.sender.retry(unk.prepared));
   }
+
+  // isBusy() lifecycle and mutual exclusion with SPACE_MOVE (via getSession returning null while movePending).
+  {
+    const h = await makeHarness({ timeoutMs: 30, syncFallbackMs: 10 });
+    h.publishSnapshot({ revision: '10' });
+    assert.equal(h.sender.isBusy(), false);
+
+    // Signing error releases isBusy().
+    await assert.rejects(() => h.sender.send({ action: 'dissolve_zone', zone_id: 'missing-zone' }));
+    assert.equal(h.sender.isBusy(), false);
+
+    // dc.send error releases isBusy().
+    const origSend = h.dc.send;
+    h.dc.send = () => { throw new Error('boom'); };
+    await assert.rejects(() => h.sender.send({ action: 'dissolve_zone', zone_id: 'zone-alpha' }));
+    assert.equal(h.sender.isBusy(), false);
+    h.dc.send = origSend;
+
+    // Pending signing + ACK + post-ACK sync keeps isBusy() true until settled.
+    const p = h.sender.send({ action: 'move_zone', zone_id: 'zone-alpha', world_origin: { x: 1, y: 2 } });
+    assert.equal(h.sender.isBusy(), true);
+    while (h.sent.length === 0) await new Promise(r => setTimeout(r, 1));
+    assert.equal(h.sender.isBusy(), true);
+    const id = JSON.parse(JSON.parse(decoder.decode(h.sent.pop())).operation).op_id;
+    assert.equal(h.emitResult({ type: 'SPACE_ZONE_RESULT', id, status: 'applied', revision: '11' }), true);
+    assert.equal(h.sender.isBusy(), true, 'Still busy while awaiting catalog sync');
+    h.publishSnapshot({ revision: '11' });
+    const out = await p;
+    assert.equal(out.synced, true);
+    assert.equal(h.sender.isBusy(), false);
+
+    // retry() marks isBusy() true until denied / reset releases it.
+    const pr = h.sender.retry(out.prepared);
+    assert.equal(h.sender.isBusy(), true);
+    h.sender.reset();
+    assert.equal((await pr).status, 'unknown');
+    assert.equal(h.sender.isBusy(), false);
+
+    // Simulated movePending (getSession -> null) blocks canSend(), send(), and retry().
+    h.publishSnapshot({ revision: '11' });
+    h.setSession(null);
+    assert.equal(h.sender.canSend(), false);
+    await assert.rejects(() => h.sender.send({ action: 'dissolve_zone', zone_id: 'zone-alpha' }));
+    await assert.rejects(() => h.sender.retry(out.prepared));
+    h.setSession(h.session);
+    assert.equal(h.sender.canSend(), true);
+  }
 }
 console.log('PASS  createSpaceZoneSender lifecycle, races, denial, duplicate, conflict, timeout, and retry');

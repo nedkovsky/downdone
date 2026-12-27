@@ -280,13 +280,15 @@ export function connectSpaceGuest(
     if (!ended) notify({ type: 'moveResult', id, status });
   }
   async function move(item: SpaceCatalog['items'][number], x: number, y: number) {
-    if (ended || signing || pendingMove || channel?.readyState !== 'open' || !reader?.currentItem(item)) {
+    if (ended || signing || pendingMove || zoneSigning || pendingZone || channel?.readyState !== 'open' || !reader?.currentItem(item)) {
       throw new Error('Card is unavailable or a move is pending');
     }
     signing = true;
     try {
       const { id, frame } = await signal.signMove(item, x, y);
-      if (ended || channel.readyState !== 'open' || !reader.currentItem(item)) throw new Error('Card changed');
+      if (ended || zoneSigning || pendingZone || channel.readyState !== 'open' || !reader.currentItem(item)) {
+        throw new Error('Card changed');
+      }
       pendingMove = { id, timer: setTimeout(() => finishMove(id, 'timeout'), 10000) };
       try { channel.send(frame); } catch (error) {
         clearTimeout(pendingMove.timer);
@@ -336,13 +338,13 @@ export function connectSpaceGuest(
   }
   function canSendZoneCommands() {
     return !ended && role === 'member' && channel?.readyState === 'open' &&
-      !zoneSigning && !pendingZone && !!signal.sessionIdentity() && reader?.canSendZoneCommands() === true;
+      !signing && !pendingMove && !zoneSigning && !pendingZone && !!signal.sessionIdentity() && reader?.canSendZoneCommands() === true;
   }
   function dispatchPreparedZone(prepared: PreparedSpaceZoneCommand, dc: RTCDataChannel, startEpoch: number): Promise<SpaceZoneCommandOutcome> {
     if (prepared.frame.byteLength === 0 || prepared.frame.byteLength > zoneFrameLimit()) {
       throw new Error('Zone command frame exceeds channel limit');
     }
-    if (ended || epoch !== startEpoch || channel !== dc || dc.readyState !== 'open') {
+    if (ended || signing || pendingMove || epoch !== startEpoch || channel !== dc || dc.readyState !== 'open') {
       throw new Error('Channel changed before send');
     }
     return new Promise((resolve, reject) => {
@@ -383,7 +385,7 @@ export function connectSpaceGuest(
     const dc = channel;
     const catalog = reader?.currentCatalog();
     if (ended || role !== 'member' || !identity || dc?.readyState !== 'open' ||
-        zoneSigning || pendingZone || reader?.canSendZoneCommands() !== true || !catalog) {
+        signing || pendingMove || zoneSigning || pendingZone || reader?.canSendZoneCommands() !== true || !catalog) {
       throw new Error('Zone commands are unavailable');
     }
     const startEpoch = epoch;
@@ -397,7 +399,7 @@ export function connectSpaceGuest(
     }
     const currentIdentity = signal.sessionIdentity();
     const currentCatalog = reader?.currentCatalog();
-    if (ended || epoch !== startEpoch || role !== 'member' || !currentIdentity ||
+    if (ended || signing || pendingMove || epoch !== startEpoch || role !== 'member' || !currentIdentity ||
         channel !== dc || dc.readyState !== 'open' || pendingZone ||
         reader?.canSendZoneCommands() !== true || !currentCatalog ||
         currentIdentity.spaceId !== identity.spaceId ||
@@ -423,7 +425,7 @@ export function connectSpaceGuest(
     const dc = channel;
     const catalog = reader?.currentCatalog();
     if (ended || role !== 'member' || !identity || dc?.readyState !== 'open' ||
-        zoneSigning || pendingZone || reader?.canSendZoneCommands() !== true || !catalog) {
+        signing || pendingMove || zoneSigning || pendingZone || reader?.canSendZoneCommands() !== true || !catalog) {
       throw new Error('Zone commands are unavailable');
     }
     if (prepared.spaceId !== identity.spaceId || prepared.deviceId !== identity.deviceId ||
