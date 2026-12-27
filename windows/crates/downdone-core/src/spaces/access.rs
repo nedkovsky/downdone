@@ -859,3 +859,63 @@ fn invalidate_access(doc: &mut SharedSpaceDocument, removed: &[String]) -> Resul
     }
     Ok(())
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ZonePermission {
+    CreateZone,
+    MoveSharedObject,
+    ManageZone,
+}
+
+pub(super) fn verify_member_for_write(
+    doc: &SharedSpaceDocument,
+    space_id: &str,
+    device_id: &str,
+    expected_public_key_b64: Option<&str>,
+    op_access_generation: u64,
+) -> Result<SpaceDeviceMember, SharedSpaceAccessError> {
+    if doc.space.space_id != space_id {
+        return Err(SharedSpaceAccessError::SpaceNotFound);
+    }
+    if op_access_generation != doc.space.access_generation {
+        return Err(SharedSpaceAccessError::StaleAccessGeneration);
+    }
+    let member = doc
+        .members
+        .iter()
+        .find(|m| m.device_id == device_id && m.status == MembershipStatus::Approved)
+        .ok_or(SharedSpaceAccessError::NotAdmitted)?;
+    if member.access_generation != doc.space.access_generation {
+        return Err(SharedSpaceAccessError::StaleAccessGeneration);
+    }
+    if let Some(expected_key) = expected_public_key_b64 {
+        if member.public_key_b64 != expected_key {
+            return Err(SharedSpaceAccessError::UnauthorizedRole);
+        }
+    }
+    if member.role == SpaceRole::Organizer && doc.space.organizer_device_id != member.device_id {
+        return Err(SharedSpaceAccessError::UnauthorizedRole);
+    }
+    Ok(member.clone())
+}
+
+pub(super) fn check_zone_permission(
+    actor: &SpaceDeviceMember,
+    permission: ZonePermission,
+    target_zone_author_id: Option<&str>,
+) -> Result<(), SharedSpaceAccessError> {
+    match actor.role {
+        SpaceRole::Viewer => Err(SharedSpaceAccessError::UnauthorizedRole),
+        SpaceRole::Organizer => Ok(()),
+        SpaceRole::Member => match permission {
+            ZonePermission::CreateZone | ZonePermission::MoveSharedObject => Ok(()),
+            ZonePermission::ManageZone => {
+                if target_zone_author_id == Some(actor.device_id.as_str()) {
+                    Ok(())
+                } else {
+                    Err(SharedSpaceAccessError::UnauthorizedRole)
+                }
+            }
+        },
+    }
+}

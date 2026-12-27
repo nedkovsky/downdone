@@ -1,9 +1,13 @@
-use super::access::{SharedSpaceAccessController, SharedSpaceAccessError};
+use super::access::{
+    check_zone_permission, verify_member_for_write, SharedSpaceAccessController,
+    SharedSpaceAccessError, ZonePermission,
+};
+use super::canvas::{CanvasPoint, SpaceCanvasError};
 use super::crypto::{canonical_operation_bytes, verify_operation, SpaceCryptoError, SpaceDeviceIdentity};
 use super::limits::{SharedSpaceLimits, SPACE_LIMITS};
 use super::models::{
-    validate_link_url, validate_note_text, validate_relative_path, validate_title,
-    MembershipStatus, SharedSpace, SpaceBoardPosition, SpaceDeviceMember, SpaceFileAvailability,
+    validate_identifier, validate_link_url, validate_note_text, validate_relative_path,
+    validate_title, SharedSpace, SpaceBoardPosition, SpaceDeviceMember, SpaceFileAvailability,
     SpaceFileMetadata, SpaceItem, SpaceItemKind, SpaceLocalFileBinding, SpaceOperation,
     SpaceOperationAction, SpaceRole, SpaceSnapshotPage,
 };
@@ -60,6 +64,138 @@ pub struct SharedSpaceUpdateFileVersionPayload {
     pub sha256_hex: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpaceCreateZonePayload {
+    pub zone_id: String,
+    pub title: String,
+    pub board_position: SpaceBoardPosition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpaceRenameZonePayload {
+    pub zone_id: String,
+    pub base_zone_revision: u64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpaceMoveZonePayload {
+    pub zone_id: String,
+    pub base_zone_revision: u64,
+    pub world_origin: CanvasPoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpaceDissolveZonePayload {
+    pub zone_id: String,
+    pub base_zone_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpacePutItemInZonePayload {
+    pub target_zone_id: String,
+    pub base_target_zone_revision: u64,
+    #[serde(default)]
+    pub target_world_origin: Option<CanvasPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpaceTransferItemZonePayload {
+    pub source_zone_id: String,
+    pub base_source_zone_revision: u64,
+    pub target_zone_id: String,
+    pub base_target_zone_revision: u64,
+    #[serde(default)]
+    pub target_world_origin: Option<CanvasPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpaceExtractItemFromZonePayload {
+    pub source_zone_id: String,
+    pub base_source_zone_revision: u64,
+    #[serde(default)]
+    pub target_world_origin: Option<CanvasPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpaceMoveCanvasItemPayload {
+    #[serde(default)]
+    pub expected_zone_id: Option<String>,
+    #[serde(default)]
+    pub base_zone_revision: Option<u64>,
+    pub target_world_origin: CanvasPoint,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpaceZoneCommandKind {
+    CreateZone {
+        zone_id: String,
+        title: String,
+        board_position: SpaceBoardPosition,
+    },
+    RenameZone {
+        zone_id: String,
+        base_zone_revision: u64,
+        title: String,
+    },
+    MoveZone {
+        zone_id: String,
+        base_zone_revision: u64,
+        world_origin: CanvasPoint,
+    },
+    DissolveZone {
+        zone_id: String,
+        base_zone_revision: u64,
+    },
+    PutItemInZone {
+        item_id: String,
+        base_item_revision: u64,
+        target_zone_id: String,
+        base_target_zone_revision: u64,
+        target_world_origin: Option<CanvasPoint>,
+    },
+    TransferItemZone {
+        item_id: String,
+        base_item_revision: u64,
+        source_zone_id: String,
+        base_source_zone_revision: u64,
+        target_zone_id: String,
+        base_target_zone_revision: u64,
+        target_world_origin: Option<CanvasPoint>,
+    },
+    ExtractItemFromZone {
+        item_id: String,
+        base_item_revision: u64,
+        source_zone_id: String,
+        base_source_zone_revision: u64,
+        target_world_origin: Option<CanvasPoint>,
+    },
+    MoveCanvasItem {
+        item_id: String,
+        base_item_revision: u64,
+        expected_zone_id: Option<String>,
+        base_zone_revision: Option<u64>,
+        target_world_origin: CanvasPoint,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpaceZoneCommand {
+    pub op_id: String,
+    pub space_id: String,
+    pub access_generation: u64,
+    pub created_at_ms: i64,
+    pub kind: SpaceZoneCommandKind,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedSpacePublishReport {
     pub published_items: Vec<SpaceItem>,
@@ -91,6 +227,13 @@ pub enum SharedSpaceOpOutcome {
     VersionConflict {
         item_id: String,
         server_revision: u64,
+    },
+    ZoneConflict {
+        zone_id: String,
+        server_zone_revision: Option<u64>,
+        item_id: Option<String>,
+        server_item_revision: Option<u64>,
+        server_item_zone_id: Option<String>,
     },
     RejectedDeleted {
         item_id: String,
@@ -129,6 +272,8 @@ pub enum SharedSpaceSyncError {
     Store(String),
     #[error("validation error: {0}")]
     Validation(#[from] super::models::SharedSpaceValidationError),
+    #[error("canvas error: {0}")]
+    Canvas(#[from] SpaceCanvasError),
 }
 
 pub struct SharedSpaceSyncEngine<'a> {
@@ -429,7 +574,201 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         op: &SpaceOperation,
         now_ms: i64,
     ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
-        self.apply_operation(space_id, op, None, None, now_ms)
+        self.apply_operation(space_id, op, None, None, None, now_ms)
+    }
+
+    pub fn sign_zone_command(
+        identity: &SpaceDeviceIdentity,
+        cmd: &SpaceZoneCommand,
+    ) -> Result<SpaceOperation, SharedSpaceSyncError> {
+        validate_identifier(&cmd.op_id, "op_id", 128)?;
+        let (action, target_item_id, base_item_revision, payload_json) = match &cmd.kind {
+            SpaceZoneCommandKind::CreateZone {
+                zone_id,
+                title,
+                board_position,
+            } => (
+                SpaceOperationAction::CreateZone,
+                None,
+                0,
+                serde_json::to_string(&SharedSpaceCreateZonePayload {
+                    zone_id: zone_id.clone(),
+                    title: title.clone(),
+                    board_position: board_position.clone(),
+                }),
+            ),
+            SpaceZoneCommandKind::RenameZone {
+                zone_id,
+                base_zone_revision,
+                title,
+            } => (
+                SpaceOperationAction::RenameZone,
+                None,
+                *base_zone_revision,
+                serde_json::to_string(&SharedSpaceRenameZonePayload {
+                    zone_id: zone_id.clone(),
+                    base_zone_revision: *base_zone_revision,
+                    title: title.clone(),
+                }),
+            ),
+            SpaceZoneCommandKind::MoveZone {
+                zone_id,
+                base_zone_revision,
+                world_origin,
+            } => (
+                SpaceOperationAction::MoveZone,
+                None,
+                *base_zone_revision,
+                serde_json::to_string(&SharedSpaceMoveZonePayload {
+                    zone_id: zone_id.clone(),
+                    base_zone_revision: *base_zone_revision,
+                    world_origin: *world_origin,
+                }),
+            ),
+            SpaceZoneCommandKind::DissolveZone {
+                zone_id,
+                base_zone_revision,
+            } => (
+                SpaceOperationAction::DissolveZone,
+                None,
+                *base_zone_revision,
+                serde_json::to_string(&SharedSpaceDissolveZonePayload {
+                    zone_id: zone_id.clone(),
+                    base_zone_revision: *base_zone_revision,
+                }),
+            ),
+            SpaceZoneCommandKind::PutItemInZone {
+                item_id,
+                base_item_revision,
+                target_zone_id,
+                base_target_zone_revision,
+                target_world_origin,
+            } => (
+                SpaceOperationAction::PutItemInZone,
+                Some(item_id.clone()),
+                *base_item_revision,
+                serde_json::to_string(&SharedSpacePutItemInZonePayload {
+                    target_zone_id: target_zone_id.clone(),
+                    base_target_zone_revision: *base_target_zone_revision,
+                    target_world_origin: *target_world_origin,
+                }),
+            ),
+            SpaceZoneCommandKind::TransferItemZone {
+                item_id,
+                base_item_revision,
+                source_zone_id,
+                base_source_zone_revision,
+                target_zone_id,
+                base_target_zone_revision,
+                target_world_origin,
+            } => (
+                SpaceOperationAction::TransferItemZone,
+                Some(item_id.clone()),
+                *base_item_revision,
+                serde_json::to_string(&SharedSpaceTransferItemZonePayload {
+                    source_zone_id: source_zone_id.clone(),
+                    base_source_zone_revision: *base_source_zone_revision,
+                    target_zone_id: target_zone_id.clone(),
+                    base_target_zone_revision: *base_target_zone_revision,
+                    target_world_origin: *target_world_origin,
+                }),
+            ),
+            SpaceZoneCommandKind::ExtractItemFromZone {
+                item_id,
+                base_item_revision,
+                source_zone_id,
+                base_source_zone_revision,
+                target_world_origin,
+            } => (
+                SpaceOperationAction::ExtractItemFromZone,
+                Some(item_id.clone()),
+                *base_item_revision,
+                serde_json::to_string(&SharedSpaceExtractItemFromZonePayload {
+                    source_zone_id: source_zone_id.clone(),
+                    base_source_zone_revision: *base_source_zone_revision,
+                    target_world_origin: *target_world_origin,
+                }),
+            ),
+            SpaceZoneCommandKind::MoveCanvasItem {
+                item_id,
+                base_item_revision,
+                expected_zone_id,
+                base_zone_revision,
+                target_world_origin,
+            } => (
+                SpaceOperationAction::MoveCanvasItem,
+                Some(item_id.clone()),
+                *base_item_revision,
+                serde_json::to_string(&SharedSpaceMoveCanvasItemPayload {
+                    expected_zone_id: expected_zone_id.clone(),
+                    base_zone_revision: *base_zone_revision,
+                    target_world_origin: *target_world_origin,
+                }),
+            ),
+        };
+        let payload_json =
+            payload_json.map_err(|e| SharedSpaceSyncError::InvalidOperationPayload(e.to_string()))?;
+        let op = SpaceOperation {
+            op_id: cmd.op_id.clone(),
+            space_id: cmd.space_id.clone(),
+            sequence: None,
+            author_device_id: identity.device_id.clone(),
+            base_item_revision,
+            action,
+            target_item_id,
+            access_generation: cmd.access_generation,
+            created_at_ms: cmd.created_at_ms,
+            payload_json,
+            signature_b64: String::new(),
+        };
+        Ok(identity.sign_operation(op)?)
+    }
+
+    pub fn apply_zone_command(
+        &self,
+        space_id: &str,
+        actor: &SpaceDeviceIdentity,
+        cmd: &SpaceZoneCommand,
+        now_ms: i64,
+    ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
+        if cmd.space_id != space_id {
+            return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
+        }
+        let op = Self::sign_zone_command(actor, cmd)?;
+        let actor_key = actor.public_key_b64();
+        self.apply_operation(
+            space_id,
+            &op,
+            None,
+            None,
+            Some((actor.device_id.as_str(), actor_key.as_str())),
+            now_ms,
+        )
+    }
+
+    pub fn apply_authenticated_zone_operation(
+        &self,
+        space_id: &str,
+        actor_device_id: &str,
+        actor_public_key_b64: &str,
+        op: &SpaceOperation,
+        now_ms: i64,
+    ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
+        if !is_zone_action(op.action)
+            || op.author_device_id != actor_device_id
+            || op.sequence.is_some()
+            || op.payload_json.len() > self.limits.max_message_bytes
+        {
+            return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+        }
+        self.apply_operation(
+            space_id,
+            op,
+            None,
+            None,
+            Some((actor_device_id, actor_public_key_b64)),
+            now_ms,
+        )
     }
 
     /// Bind guest operations to the already authenticated DataChannel identity.
@@ -440,7 +779,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         op: &SpaceOperation,
         now_ms: i64,
     ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
-        self.apply_operation(space_id, op, Some(guest_device_id), None, now_ms)
+        self.apply_operation(space_id, op, Some(guest_device_id), None, None, now_ms)
     }
 
     pub(super) fn apply_channel_move(
@@ -457,6 +796,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             op,
             Some(guest_device_id),
             Some((identity, peer_key)),
+            None,
             now_ms,
         )
     }
@@ -467,6 +807,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         op: &SpaceOperation,
         guest_device_id: Option<&str>,
         channel: Option<(&SpaceDeviceIdentity, &str)>,
+        authenticated_actor: Option<(&str, &str)>,
         now_ms: i64,
     ) -> Result<SharedSpaceOpOutcome, SharedSpaceSyncError> {
         if guest_device_id.is_some_and(|id| {
@@ -477,25 +818,27 @@ impl<'a> SharedSpaceSyncEngine<'a> {
         }) {
             return Err(SharedSpaceAccessError::UnauthorizedRole.into());
         }
+        if let Some((actor_id, _)) = authenticated_actor {
+            if op.author_device_id != actor_id {
+                return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+            }
+        }
         let _guard = self.lock.lock().expect("sync lock");
         if op.space_id != space_id {
             return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
         }
         let mut doc = self.access.load_active_document_locked(space_id, now_ms)?;
-
-        if op.access_generation != doc.space.access_generation {
-            return Err(SharedSpaceAccessError::StaleAccessGeneration.into());
+        if doc.space.space_id != space_id {
+            return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
         }
-        let author = doc
-            .members
-            .iter()
-            .find(|m| m.device_id == op.author_device_id)
-            .filter(|m| {
-                m.status == MembershipStatus::Approved
-                    && m.access_generation == doc.space.access_generation
-            })
-            .cloned()
-            .ok_or(SharedSpaceAccessError::NotAdmitted)?;
+
+        let author = verify_member_for_write(
+            &doc,
+            space_id,
+            &op.author_device_id,
+            authenticated_actor.map(|(_, key)| key),
+            op.access_generation,
+        )?;
 
         // Bind both ends under the same catalog lock as the operation commit.
         if let Some((identity, key)) = channel {
@@ -527,6 +870,11 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| SharedSpaceSyncError::InvalidOperationPayload("sequence exhausted".into()))?;
+        let next_catalog_rev = doc
+            .space
+            .catalog_revision
+            .checked_add(1)
+            .ok_or_else(|| SharedSpaceSyncError::InvalidOperationPayload("revision exhausted".into()))?;
         let mut committed = op.clone();
         committed.sequence = Some(next_seq);
 
@@ -678,6 +1026,11 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                     });
                 }
                 let item = &doc.items[idx];
+                if guest_device_id.is_none() && item.zone_id.is_some() && payload.board_position.is_some() {
+                    return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                        "cannot move zoned item without zone revision".into(),
+                    ));
+                }
                 if guest_device_id.is_some() {
                     // A guest may only translate an existing card in world coordinates.
                     let (Some(old), Some(new)) = (&item.board_position, &payload.board_position) else {
@@ -831,6 +1184,333 @@ impl<'a> SharedSpaceSyncEngine<'a> {
                 doc.items[idx].revision += 1;
                 doc.items[idx].updated_at_ms = op.created_at_ms;
             }
+            SpaceOperationAction::CreateZone => {
+                check_zone_permission(&author, ZonePermission::CreateZone, None)?;
+                if op.target_item_id.is_some() {
+                    return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                        "create_zone must not set target_item_id".into(),
+                    ));
+                }
+                let payload: SharedSpaceCreateZonePayload = decode_payload(&op.payload_json)?;
+                doc.create_zone(
+                    &payload.zone_id,
+                    &payload.title,
+                    &author.device_id,
+                    payload.board_position,
+                )?;
+            }
+            SpaceOperationAction::RenameZone => {
+                if author.role == SpaceRole::Viewer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                if op.target_item_id.is_some() {
+                    return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                        "rename_zone must not set target_item_id".into(),
+                    ));
+                }
+                let payload: SharedSpaceRenameZonePayload = decode_payload(&op.payload_json)?;
+                let zone = doc
+                    .canvas_zone(&payload.zone_id)
+                    .ok_or_else(|| SpaceCanvasError::ZoneNotFound(payload.zone_id.clone()))?;
+                check_zone_permission(
+                    &author,
+                    ZonePermission::ManageZone,
+                    Some(&zone.author_device_id),
+                )?;
+                if payload.base_zone_revision != zone.revision {
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.zone_id,
+                        server_zone_revision: Some(zone.revision),
+                        item_id: None,
+                        server_item_revision: None,
+                        server_item_zone_id: None,
+                    });
+                }
+                doc.rename_zone(&payload.zone_id, &payload.title)?;
+            }
+            SpaceOperationAction::MoveZone => {
+                check_zone_permission(&author, ZonePermission::MoveSharedObject, None)?;
+                if op.target_item_id.is_some() {
+                    return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                        "move_zone must not set target_item_id".into(),
+                    ));
+                }
+                let payload: SharedSpaceMoveZonePayload = decode_payload(&op.payload_json)?;
+                let zone = doc
+                    .canvas_zone(&payload.zone_id)
+                    .ok_or_else(|| SpaceCanvasError::ZoneNotFound(payload.zone_id.clone()))?;
+                if payload.base_zone_revision != zone.revision {
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.zone_id,
+                        server_zone_revision: Some(zone.revision),
+                        item_id: None,
+                        server_item_revision: None,
+                        server_item_zone_id: None,
+                    });
+                }
+                doc.move_zone(&payload.zone_id, payload.world_origin)?;
+            }
+            SpaceOperationAction::DissolveZone => {
+                if author.role == SpaceRole::Viewer {
+                    return Err(SharedSpaceAccessError::UnauthorizedRole.into());
+                }
+                if op.target_item_id.is_some() {
+                    return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                        "dissolve_zone must not set target_item_id".into(),
+                    ));
+                }
+                let payload: SharedSpaceDissolveZonePayload = decode_payload(&op.payload_json)?;
+                let zone = doc
+                    .canvas_zone(&payload.zone_id)
+                    .ok_or_else(|| SpaceCanvasError::ZoneNotFound(payload.zone_id.clone()))?;
+                check_zone_permission(
+                    &author,
+                    ZonePermission::ManageZone,
+                    Some(&zone.author_device_id),
+                )?;
+                if payload.base_zone_revision != zone.revision {
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.zone_id,
+                        server_zone_revision: Some(zone.revision),
+                        item_id: None,
+                        server_item_revision: None,
+                        server_item_zone_id: None,
+                    });
+                }
+                doc.dissolve_zone(&payload.zone_id, Some(op.created_at_ms))?;
+            }
+            SpaceOperationAction::PutItemInZone => {
+                check_zone_permission(&author, ZonePermission::MoveSharedObject, None)?;
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let payload: SharedSpacePutItemInZonePayload = decode_payload(&op.payload_json)?;
+                let item = doc
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if item.space_id != space_id {
+                    return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
+                }
+                if item.deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                let zone = doc
+                    .canvas_zone(&payload.target_zone_id)
+                    .ok_or_else(|| SpaceCanvasError::ZoneNotFound(payload.target_zone_id.clone()))?;
+                if op.base_item_revision != item.revision
+                    || payload.base_target_zone_revision != zone.revision
+                {
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.target_zone_id,
+                        server_zone_revision: Some(zone.revision),
+                        item_id: Some(target_id.to_string()),
+                        server_item_revision: Some(item.revision),
+                        server_item_zone_id: item.zone_id.clone(),
+                    });
+                }
+                doc.put_item_in_zone(
+                    target_id,
+                    &payload.target_zone_id,
+                    payload.target_world_origin,
+                    Some(op.created_at_ms),
+                )?;
+            }
+            SpaceOperationAction::TransferItemZone => {
+                check_zone_permission(&author, ZonePermission::MoveSharedObject, None)?;
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let payload: SharedSpaceTransferItemZonePayload = decode_payload(&op.payload_json)?;
+                if payload.source_zone_id == payload.target_zone_id {
+                    return Err(SpaceCanvasError::SameZoneTransfer(payload.source_zone_id).into());
+                }
+                let item = doc
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if item.space_id != space_id {
+                    return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
+                }
+                if item.deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                if op.base_item_revision != item.revision
+                    || item.zone_id.as_deref() != Some(payload.source_zone_id.as_str())
+                {
+                    let server_zone_revision = doc
+                        .canvas_zone(&payload.source_zone_id)
+                        .map(|z| z.revision);
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.source_zone_id,
+                        server_zone_revision,
+                        item_id: Some(target_id.to_string()),
+                        server_item_revision: Some(item.revision),
+                        server_item_zone_id: item.zone_id.clone(),
+                    });
+                }
+                let src_zone = doc
+                    .canvas_zone(&payload.source_zone_id)
+                    .ok_or_else(|| SpaceCanvasError::ZoneNotFound(payload.source_zone_id.clone()))?;
+                let dst_zone = doc
+                    .canvas_zone(&payload.target_zone_id)
+                    .ok_or_else(|| SpaceCanvasError::ZoneNotFound(payload.target_zone_id.clone()))?;
+                if payload.base_source_zone_revision != src_zone.revision {
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.source_zone_id,
+                        server_zone_revision: Some(src_zone.revision),
+                        item_id: Some(target_id.to_string()),
+                        server_item_revision: Some(item.revision),
+                        server_item_zone_id: item.zone_id.clone(),
+                    });
+                }
+                if payload.base_target_zone_revision != dst_zone.revision {
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.target_zone_id,
+                        server_zone_revision: Some(dst_zone.revision),
+                        item_id: Some(target_id.to_string()),
+                        server_item_revision: Some(item.revision),
+                        server_item_zone_id: item.zone_id.clone(),
+                    });
+                }
+                doc.transfer_item_zone(
+                    target_id,
+                    &payload.source_zone_id,
+                    &payload.target_zone_id,
+                    payload.target_world_origin,
+                    Some(op.created_at_ms),
+                )?;
+            }
+            SpaceOperationAction::ExtractItemFromZone => {
+                check_zone_permission(&author, ZonePermission::MoveSharedObject, None)?;
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let payload: SharedSpaceExtractItemFromZonePayload =
+                    decode_payload(&op.payload_json)?;
+                let item = doc
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if item.space_id != space_id {
+                    return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
+                }
+                if item.deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                if op.base_item_revision != item.revision
+                    || item.zone_id.as_deref() != Some(payload.source_zone_id.as_str())
+                {
+                    let server_zone_revision = doc
+                        .canvas_zone(&payload.source_zone_id)
+                        .map(|z| z.revision);
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.source_zone_id,
+                        server_zone_revision,
+                        item_id: Some(target_id.to_string()),
+                        server_item_revision: Some(item.revision),
+                        server_item_zone_id: item.zone_id.clone(),
+                    });
+                }
+                let src_zone = doc
+                    .canvas_zone(&payload.source_zone_id)
+                    .ok_or_else(|| SpaceCanvasError::ZoneNotFound(payload.source_zone_id.clone()))?;
+                if payload.base_source_zone_revision != src_zone.revision {
+                    return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                        zone_id: payload.source_zone_id,
+                        server_zone_revision: Some(src_zone.revision),
+                        item_id: Some(target_id.to_string()),
+                        server_item_revision: Some(item.revision),
+                        server_item_zone_id: item.zone_id.clone(),
+                    });
+                }
+                doc.extract_item_from_zone(
+                    target_id,
+                    &payload.source_zone_id,
+                    payload.target_world_origin,
+                    Some(op.created_at_ms),
+                )?;
+            }
+            SpaceOperationAction::MoveCanvasItem => {
+                check_zone_permission(&author, ZonePermission::MoveSharedObject, None)?;
+                let target_id = op
+                    .target_item_id
+                    .as_deref()
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(String::new()))?;
+                let payload: SharedSpaceMoveCanvasItemPayload = decode_payload(&op.payload_json)?;
+                if payload.expected_zone_id.is_some() != payload.base_zone_revision.is_some() {
+                    return Err(SharedSpaceSyncError::InvalidOperationPayload(
+                        "expected_zone_id and base_zone_revision must both be set or omitted"
+                            .into(),
+                    ));
+                }
+                let item = doc
+                    .items
+                    .iter()
+                    .find(|i| i.item_id == target_id)
+                    .ok_or_else(|| SharedSpaceSyncError::ItemNotFound(target_id.to_string()))?;
+                if item.space_id != space_id {
+                    return Err(SharedSpaceSyncError::Crypto(SpaceCryptoError::WrongSpace));
+                }
+                if item.deleted {
+                    return Ok(SharedSpaceOpOutcome::RejectedDeleted {
+                        item_id: target_id.to_string(),
+                    });
+                }
+                if op.base_item_revision != item.revision || item.zone_id != payload.expected_zone_id
+                {
+                    if let Some(zid) = item
+                        .zone_id
+                        .clone()
+                        .or_else(|| payload.expected_zone_id.clone())
+                    {
+                        let server_zone_revision = doc.canvas_zone(&zid).map(|z| z.revision);
+                        return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                            zone_id: zid,
+                            server_zone_revision,
+                            item_id: Some(target_id.to_string()),
+                            server_item_revision: Some(item.revision),
+                            server_item_zone_id: item.zone_id.clone(),
+                        });
+                    }
+                    return Ok(SharedSpaceOpOutcome::PositionConflict {
+                        item_id: target_id.to_string(),
+                        server_revision: item.revision,
+                        accepted_position: item.board_position.clone(),
+                    });
+                }
+                if let Some(zid) = payload.expected_zone_id.as_deref() {
+                    let zone = doc
+                        .canvas_zone(zid)
+                        .ok_or_else(|| SpaceCanvasError::ZoneNotFound(zid.to_string()))?;
+                    if payload.base_zone_revision != Some(zone.revision) {
+                        return Ok(SharedSpaceOpOutcome::ZoneConflict {
+                            zone_id: zid.to_string(),
+                            server_zone_revision: Some(zone.revision),
+                            item_id: Some(target_id.to_string()),
+                            server_item_revision: Some(item.revision),
+                            server_item_zone_id: item.zone_id.clone(),
+                        });
+                    }
+                }
+                doc.move_canvas_item(
+                    target_id,
+                    payload.target_world_origin,
+                    Some(op.created_at_ms),
+                )?;
+            }
             SpaceOperationAction::SetMemberRole
             | SpaceOperationAction::RevokeMember
             | SpaceOperationAction::SaveSpace
@@ -842,8 +1522,7 @@ impl<'a> SharedSpaceSyncEngine<'a> {
             }
         }
 
-        doc.space.catalog_revision = doc.space.catalog_revision.checked_add(1)
-            .ok_or_else(|| SharedSpaceSyncError::InvalidOperationPayload("revision exhausted".into()))?;
+        doc.space.catalog_revision = next_catalog_rev;
         doc.space.last_synced_at_ms = Some(now_ms);
         doc.op_log.push(committed);
         if doc.op_log.len() > self.limits.max_op_log_entries {
@@ -1044,6 +1723,20 @@ fn make_file_entry(
         last_checked_at_ms: now_ms,
     };
     (item, binding)
+}
+
+fn is_zone_action(action: SpaceOperationAction) -> bool {
+    matches!(
+        action,
+        SpaceOperationAction::CreateZone
+            | SpaceOperationAction::RenameZone
+            | SpaceOperationAction::MoveZone
+            | SpaceOperationAction::DissolveZone
+            | SpaceOperationAction::PutItemInZone
+            | SpaceOperationAction::TransferItemZone
+            | SpaceOperationAction::ExtractItemFromZone
+            | SpaceOperationAction::MoveCanvasItem
+    )
 }
 
 fn decode_payload<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T, SharedSpaceSyncError> {
