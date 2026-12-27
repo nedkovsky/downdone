@@ -74,6 +74,7 @@ export function hostCatalogChannels(
     dc.binaryType = 'arraybuffer';
     let verified = false;
     let catalogVersion: 1 | 2 | undefined;
+    let zoneCommandsAdvertised = false;
     let continuation: { revision: string; offset: number; generation?: string } | undefined;
     let queued = 0;
     let commands = Promise.resolve();
@@ -143,7 +144,7 @@ export function hostCatalogChannels(
         return;
       }
       if (type === 'SPACE_ZONE_COMMAND') {
-        if (!zone || catalogVersion !== 2 || typeof request.operation !== 'string' ||
+        if (!zone || catalogVersion !== 2 || !zoneCommandsAdvertised || typeof request.operation !== 'string' ||
             utf8Encode(request.operation).byteLength > 4096) return stop();
         // Preserve the operation's raw JSON string verbatim so signed UInt64
         // values and payload_json are never re-serialized through JS Number.
@@ -198,6 +199,9 @@ export function hostCatalogChannels(
       if (next !== undefined && (!Number.isSafeInteger(next) || next <= snapshot.offset ||
           next > (version === 2 ? 40000 : 20000))) return stop();
       catalogVersion = version;
+      // Offset zero starts a new snapshot, including a restart after a stale cursor.
+      zoneCommandsAdvertised = snapshot.zone_commands_version === 1 &&
+        (snapshot.offset === 0 || zoneCommandsAdvertised);
       continuation = next === undefined ? undefined :
         { revision: snapshot.revision, offset: next, generation: snapshot.access_generation };
       dc.send(payload);

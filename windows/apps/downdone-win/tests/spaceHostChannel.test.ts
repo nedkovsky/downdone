@@ -572,6 +572,31 @@ test('host rejects invalid zone_commands_version and blocks SPACE_ZONE_COMMAND b
   }
 });
 
+test('v2 without zone support on any page stays readable but never dispatches a zone write', async t => {
+  for (const versions of [[undefined], [1, undefined], [undefined, 1], [1, 1]]) {
+    let calls = 0;
+    const { dc, sent, open } = setupZone(t, ({ offset }) => v2Page({
+      offset, next: offset + 1 < versions.length ? offset + 1 : undefined,
+      zone_commands_version: versions[offset],
+    }), async () => {
+      calls++;
+      return JSON.stringify({ ...zoneResultBase, status: 'denied' });
+    });
+    await open();
+    const sync = { ...request, catalog_version: 2 };
+    await dc.onmessage({ data: encode(sync) });
+    if (versions.length === 2) {
+      await dc.onmessage({ data: encode({ ...sync, offset: 1, revision: '9007199254740993', access_generation: '7' }) });
+    }
+    assert.equal(sent.length, versions.length);
+    assert.equal(dc.readyState, 'open');
+    await dc.onmessage({ data: zoneFrame });
+    const supported = versions.every(version => version === 1);
+    assert.equal(calls, supported ? 1 : 0);
+    assert.equal(dc.readyState, supported ? 'open' : 'closed');
+  }
+});
+
 test('SPACE_ZONE_COMMAND preserves raw JSON, enforces status/revision rules, and orders result before change', async t => {
   for (const status of ['applied', 'duplicate', 'conflict', 'denied'] as const) {
     const calls: any[] = [];
