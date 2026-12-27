@@ -1,3 +1,4 @@
+import { SpaceGuestPanel } from '../components/SpaceGuestPanel';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { ask } from '@tauri-apps/plugin-dialog';
@@ -450,7 +451,10 @@ export function ShareView({
           role="tab"
           aria-selected={sectionTab === 'direct'}
           className={sectionTab === 'direct' ? 'is-active' : ''}
-          onClick={() => setSectionTab('direct')}
+          onClick={() => {
+            if (pendingInvite) dismissInvite?.();
+            setSectionTab('direct');
+          }}
         >
           {t('directP2p')}
         </button>
@@ -466,13 +470,9 @@ export function ShareView({
       </div>}
       {import.meta.env.DEV && sectionTab === 'spaces' ? (
         <>
-          {pendingInvite && (
-            <div className="share-row-actions" role="status">
-              <span>{t('spaces')} · {new URL(pendingInvite).pathname.slice('/space/'.length)}</span>
-              <button type="button" onClick={dismissInvite}>{t('cancel')}</button>
-            </div>
-          )}
-          <SharedSpacesPanel onError={onError} />
+          {pendingInvite ? (
+            <SpaceGuestPanel key={pendingInvite} link={pendingInvite} t={t} dismiss={dismissInvite} />
+          ) : <SharedSpacesPanel onError={onError} />}
         </>
       ) : (
       <>

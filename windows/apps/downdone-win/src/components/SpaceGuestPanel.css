@@ -1,0 +1,26 @@
+.space-guest .guest-board {
+  position: relative;
+  isolation: isolate;
+  height: 380px;
+  overflow: auto;
+  background: radial-gradient(circle, #8885 1px, transparent 1px) 0 0 / 18px 18px;
+}
+.space-guest article {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  padding: 10px;
+  overflow-wrap: anywhere;
+  border: 1px solid #8885;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+.space-guest .guest-board article {
+  overflow: hidden;
+  background: Canvas;
+  color: CanvasText;
+}
+.space-guest article.movable { cursor: grab; touch-action: none; user-select: none; }
+.space-guest article.movable:active { cursor: grabbing; }
+.space-guest article small { opacity: .75; }
+.space-guest article span { white-space: pre-wrap; }
