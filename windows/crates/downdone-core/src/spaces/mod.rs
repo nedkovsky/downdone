@@ -1,4 +1,5 @@
 pub mod access;
+pub mod availability;
 pub mod canvas;
 pub mod crypto;
 pub mod drag;
@@ -12,6 +13,15 @@ pub mod thumbnails;
 pub mod transfer;
 
 pub use access::{CreatedSharedSpaceResult, SharedSpaceAccessAction, SharedSpaceAccessController, SharedSpaceAccessError};
+pub use availability::{
+    binding_fingerprint, inspect_binding_with_source, verify_owned_original,
+    verify_owned_original_async, SpaceFileAvailabilityReason, SpaceFileAvailabilityResolution,
+    SpaceFileAvailabilityTracker, SpaceFileCatalogIndex, SpaceFileIdentity, SpaceFileReadStream,
+    SpaceFileSourceError, SpaceFileStat, SpaceFileVerificationReport, SpaceFileVerificationState,
+    SpaceLocalFileSource, SpaceOwnerConnectionSession, SpaceOwnerOriginalCheckOutcome,
+    SpaceOwnerOriginalVerificationDetail, SpaceVerificationApplyOutcome,
+    SpaceVerificationRejectionReason, SystemSpaceLocalFileSource,
+};
 pub use canvas::{
     CanvasItemPlacement, CanvasPoint, SpaceCanvasError, SpaceCanvasLayout, SpaceCanvasZone,
 };

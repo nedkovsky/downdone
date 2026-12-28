@@ -1,12 +1,22 @@
 import CryptoKit
 import Foundation
 
-enum SharedSpaceBindingHealth: Equatable, Sendable {
+enum SharedSpaceBindingHealth: String, Codable, Equatable, Sendable {
     case available
-    case volumeDisconnected
-    case fileMoved
-    case versionChanged
-    case accessDenied
+    case volumeDisconnected = "volume_disconnected"
+    case fileMoved = "file_moved"
+    case versionChanged = "version_changed"
+    case accessDenied = "access_denied"
+
+    var asFileAvailability: SpaceFileAvailability {
+        switch self {
+        case .available: return .available
+        case .volumeDisconnected: return .volumeDisconnected
+        case .fileMoved: return .fileMoved
+        case .versionChanged: return .versionChanged
+        case .accessDenied: return .accessDenied
+        }
+    }
 }
 
 enum SharedSpaceRelinkResult: Equatable, Sendable {
@@ -17,6 +27,7 @@ enum SharedSpaceRelinkResult: Equatable, Sendable {
 enum SharedSpaceTransferError: Error, Equatable, Sendable {
     case unauthorized(String)
     case itemUnavailable(SpaceFileAvailability)
+    case verificationPending
     case concurrencyLimitReached
     case leaseExpiredPaused
     case revokedDuringTransfer(latencyMs: Double)
@@ -97,13 +108,16 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
         guard var doc = try store.loadSpaceDocument(spaceId: spaceId) else {
             throw SharedSpaceTransferError.unauthorized("space_not_found")
         }
-        if doc.space.state == .closed || doc.space.state == .paused {
+        if doc.space.state == .closed {
             throw SharedSpaceTransferError.unauthorized("space_closed")
         }
         if doc.space.state == .expired || (doc.space.expiresAtMs.map { nowMs >= $0 } ?? false) {
             doc.space.state = .expired
             try store.saveSpaceDocument(doc)
             throw SharedSpaceTransferError.unauthorized("space_expired")
+        }
+        if doc.space.state == .paused {
+            throw SharedSpaceTransferError.unauthorized("space_paused")
         }
         guard doc.space.organizerDeviceId == organizerIdentity.deviceId else {
             throw SharedSpaceTransferError.unauthorized("not_organizer")
@@ -163,44 +177,180 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
         return bindings[idx]
     }
 
+    /// Read-only preparation step that evaluates effective availability without modifying the document.
+    func prepareDownload(
+        spaceId: String,
+        itemId: String,
+        requesterDeviceId: String,
+        availabilityTracker: SharedSpaceFileAvailabilityTracker,
+        organizerOnline: Bool? = nil,
+        expectedBindingId: String? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SpaceFileAvailabilityResolution {
+        if try store.isClosedSpace(spaceId: spaceId) {
+            return SpaceFileAvailabilityResolution(
+                effectiveAvailability: .accessDenied,
+                verificationState: .notApplicable,
+                failedHealth: nil,
+                reason: .spaceClosed,
+                canRequestDownload: false
+            )
+        }
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId) else {
+            throw SharedSpaceTransferError.unauthorized("space_not_found")
+        }
+        let index = SpaceFileCatalogIndex(document: doc, spaceClosed: false)
+        return availabilityTracker.evaluate(
+            itemId: itemId,
+            in: index,
+            requesterDeviceId: requesterDeviceId,
+            organizerOnline: organizerOnline,
+            expectedBindingId: expectedBindingId,
+            nowMs: nowMs
+        )
+    }
+
+    /// Organizer issues a short-lived signed `SpaceTransferGrant` (`<= 120s`) only when the
+    /// live availability tracker confirms the specific owner session and version are verified.
+    /// Never issues a grant solely on stored `availability == .available`.
+    func issueVerifiedTransferGrant(
+        spaceId: String,
+        itemId: String,
+        requesterDeviceId: String,
+        availabilityTracker: SharedSpaceFileAvailabilityTracker,
+        organizerOnline: Bool? = nil,
+        expectedBindingId: String? = nil,
+        transferId: String = "xfer-\(UUID().uuidString.lowercased())",
+        organizerIdentity: SharedSpaceDeviceIdentity,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SpaceTransferGrant {
+        if try store.isClosedSpace(spaceId: spaceId) {
+            throw SharedSpaceTransferError.unauthorized("space_closed")
+        }
+        guard let doc = try store.loadSpaceDocument(spaceId: spaceId) else {
+            throw SharedSpaceTransferError.unauthorized("space_not_found")
+        }
+        let index = SpaceFileCatalogIndex(document: doc, spaceClosed: false)
+        let resolution = availabilityTracker.evaluate(
+            itemId: itemId,
+            in: index,
+            requesterDeviceId: requesterDeviceId,
+            organizerOnline: organizerOnline,
+            expectedBindingId: expectedBindingId,
+            nowMs: nowMs
+        )
+        guard resolution.canRequestDownload else {
+            switch resolution.reason {
+            case .spaceClosed:
+                throw SharedSpaceTransferError.unauthorized("space_closed")
+            case .spaceExpired:
+                throw SharedSpaceTransferError.unauthorized("space_expired")
+            case .spacePaused:
+                throw SharedSpaceTransferError.unauthorized("space_paused")
+            case .requesterAccessDenied:
+                throw SharedSpaceTransferError.unauthorized("requester_not_admitted")
+            case .ownerAccessDenied:
+                throw SharedSpaceTransferError.unauthorized("owner_revoked")
+            case .verificationPending:
+                throw SharedSpaceTransferError.verificationPending
+            case .notFileItem, .itemDeleted, .missingFileMetadata, .unpublished:
+                throw SharedSpaceTransferError.itemUnavailable(.unpublished)
+            case .storedUnavailable, .organizerOffline, .ownerOffline, .verificationFailed, .available:
+                throw SharedSpaceTransferError.itemUnavailable(resolution.effectiveAvailability ?? .ownerOffline)
+            }
+        }
+        guard doc.space.organizerDeviceId == organizerIdentity.deviceId else {
+            throw SharedSpaceTransferError.unauthorized("not_organizer")
+        }
+        guard let item = index.itemsById[itemId], !item.deleted, let fileMeta = item.file else {
+            throw SharedSpaceTransferError.itemUnavailable(.unpublished)
+        }
+        let unsigned = SpaceTransferGrant(
+            grantId: "g-\(UUID().uuidString.lowercased())",
+            spaceId: spaceId,
+            accessGeneration: doc.space.accessGeneration,
+            organizerDeviceId: organizerIdentity.deviceId,
+            requesterDeviceId: requesterDeviceId,
+            ownerDeviceId: fileMeta.sourceDeviceId,
+            itemId: itemId,
+            contentVersion: fileMeta.contentVersion,
+            transferId: transferId,
+            issuedAtMs: nowMs,
+            expiresAtMs: nowMs + limits.transferLeaseTTLSeconds * 1000,
+            signatureB64: ""
+        )
+        return try organizerIdentity.signTransferGrant(unsigned)
+    }
+
+    func verifyAndReportLocalOriginal(
+        spaceId: String,
+        item: SpaceItem,
+        localDeviceId: String,
+        binding: SpaceLocalFileBinding,
+        connectionId: String,
+        accessGeneration: UInt64,
+        checkSequence: UInt64,
+        currentVolumeId: String? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        fileSource: any SpaceLocalFileSource = SystemSpaceLocalFileSource()
+    ) -> SpaceOwnerOriginalCheckOutcome {
+        SharedSpaceOriginalVerifier.verifyOwnedOriginal(
+            spaceId: spaceId,
+            item: item,
+            localDeviceId: localDeviceId,
+            binding: binding,
+            connectionId: connectionId,
+            accessGeneration: accessGeneration,
+            checkSequence: checkSequence,
+            currentVolumeId: currentVolumeId,
+            nowMs: nowMs,
+            fileSource: fileSource
+        )
+    }
+
+    func verifyAndReportLocalOriginalAsync(
+        spaceId: String,
+        item: SpaceItem,
+        localDeviceId: String,
+        binding: SpaceLocalFileBinding,
+        connectionId: String,
+        accessGeneration: UInt64,
+        checkSequence: UInt64,
+        currentVolumeId: String? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        fileSource: any SpaceLocalFileSource = SystemSpaceLocalFileSource()
+    ) async -> SpaceOwnerOriginalCheckOutcome {
+        await SharedSpaceOriginalVerifier.verifyOwnedOriginalAsync(
+            spaceId: spaceId,
+            item: item,
+            localDeviceId: localDeviceId,
+            binding: binding,
+            connectionId: connectionId,
+            accessGeneration: accessGeneration,
+            checkSequence: checkSequence,
+            currentVolumeId: currentVolumeId,
+            nowMs: nowMs,
+            fileSource: fileSource
+        )
+    }
+
     func inspectLocalBinding(
         _ binding: SpaceLocalFileBinding,
         currentVolumeId: String? = nil
     ) -> SharedSpaceBindingHealth {
-        if let currentVolumeId, currentVolumeId != binding.volumeIdentifier {
-            return .volumeDisconnected
-        }
-        if binding.localPath.hasPrefix("/Volumes/") {
-            let comps = binding.localPath.split(separator: "/", omittingEmptySubsequences: true)
-            if comps.count >= 2 {
-                let mountPath = "/Volumes/\(comps[1])"
-                if !FileManager.default.fileExists(atPath: mountPath) {
-                    return .volumeDisconnected
-                }
-            }
-        }
+        inspectLocalBinding(binding, currentVolumeId: currentVolumeId, fileSource: SystemSpaceLocalFileSource())
+    }
 
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: binding.localPath) else {
-            return .fileMoved
-        }
-        guard fm.isReadableFile(atPath: binding.localPath) else {
-            return .accessDenied
-        }
-        guard let attrs = try? fm.attributesOfItem(atPath: binding.localPath) else {
-            return .accessDenied
-        }
-        let actualSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let actualMtimeMs = Int64(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000)
-        if actualSize != binding.expectedSizeBytes || actualMtimeMs != binding.expectedModifiedAtMs {
-            return .versionChanged
-        }
-        if let expectedSha = binding.verifiedSha256Hex,
-           let actualSha = try? Self.sha256HexOfFile(at: URL(fileURLWithPath: binding.localPath)),
-           expectedSha.lowercased() != actualSha.lowercased() {
-            return .versionChanged
-        }
-        return .available
+    func inspectLocalBinding(
+        _ binding: SpaceLocalFileBinding,
+        currentVolumeId: String?,
+        fileSource: any SpaceLocalFileSource
+    ) -> SharedSpaceBindingHealth {
+        SharedSpaceOriginalVerifier.inspectBinding(
+            binding,
+            currentVolumeId: currentVolumeId,
+            fileSource: fileSource
+        ).health
     }
 
     func relinkLocalFile(
@@ -312,8 +462,19 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
         try acquireTransferSlot(peerKey: grant.ownerDeviceId)
         defer { releaseTransferSlot(peerKey: grant.ownerDeviceId) }
 
-        // Validate owner local binding before reading any byte
-        let health = inspectLocalBinding(ownerBinding, currentVolumeId: ownerCurrentVolumeId)
+        // Validate owner local binding & metadata consistency before reading any byte
+        guard fileMetadata.availability == .available else {
+            throw SharedSpaceTransferError.itemUnavailable(fileMetadata.availability)
+        }
+        let health = SharedSpaceOriginalVerifier.inspectBinding(
+            ownerBinding,
+            expectedSpaceId: expectedSpaceId,
+            expectedItemId: grant.itemId,
+            expectedContentVersion: fileMetadata.contentVersion,
+            expectedSizeBytes: fileMetadata.sizeBytes,
+            metadataSha256Hex: fileMetadata.sha256Hex,
+            currentVolumeId: ownerCurrentVolumeId
+        ).health
         switch health {
         case .available: break
         case .volumeDisconnected: throw SharedSpaceTransferError.itemUnavailable(.volumeDisconnected)

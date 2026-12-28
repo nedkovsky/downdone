@@ -1,0 +1,1184 @@
+{
+  "version": 1,
+  "now_ms": 1700000000000,
+  "base_space": {
+    "space_id": "sp-s41-test",
+    "title": "S4.1 Availability Space",
+    "organizer_device_id": "dev-org",
+    "mode": "folder",
+    "preferred_view": "list",
+    "state": "active",
+    "manual_approval": false,
+    "created_at_ms": 1699999000000,
+    "expires_at_ms": null,
+    "catalog_revision": 10,
+    "access_generation": 2,
+    "last_synced_at_ms": 1699999900000
+  },
+  "base_members": [
+    {
+      "device_id": "dev-org",
+      "public_key_b64": "org-pub-key",
+      "display_name": "Organizer",
+      "role": "organizer",
+      "status": "approved",
+      "is_temporary_guest": false,
+      "joined_at_ms": 1699999000000,
+      "last_seen_at_ms": 1699999900000,
+      "access_generation": 2
+    },
+    {
+      "device_id": "dev-owner-a",
+      "public_key_b64": "owner-a-pub-key",
+      "display_name": "Owner A",
+      "role": "member",
+      "status": "approved",
+      "is_temporary_guest": false,
+      "joined_at_ms": 1699999001000,
+      "last_seen_at_ms": 1699999900000,
+      "access_generation": 2
+    },
+    {
+      "device_id": "dev-owner-b",
+      "public_key_b64": "owner-b-pub-key",
+      "display_name": "Owner B",
+      "role": "member",
+      "status": "approved",
+      "is_temporary_guest": false,
+      "joined_at_ms": 1699999002000,
+      "last_seen_at_ms": 1699999900000,
+      "access_generation": 2
+    },
+    {
+      "device_id": "dev-viewer",
+      "public_key_b64": "viewer-pub-key",
+      "display_name": "Viewer",
+      "role": "viewer",
+      "status": "approved",
+      "is_temporary_guest": false,
+      "joined_at_ms": 1699999003000,
+      "last_seen_at_ms": 1699999900000,
+      "access_generation": 2
+    }
+  ],
+  "base_file_item": {
+    "item_id": "itm-file-1",
+    "space_id": "sp-s41-test",
+    "kind": "file",
+    "author_device_id": "dev-owner-a",
+    "title": "clip.bin",
+    "file": {
+      "source_device_id": "dev-owner-a",
+      "display_name": "clip.bin",
+      "relative_path": "clip.bin",
+      "size_bytes": 4096,
+      "mime_type": "application/octet-stream",
+      "content_version": "v1-4096-1000",
+      "sha256_hex": null,
+      "availability": "available"
+    },
+    "revision": 3,
+    "created_at_ms": 1699999100000,
+    "updated_at_ms": 1699999200000,
+    "deleted": false
+  },
+  "static_vectors": [
+    {
+      "id": "p1_note_ignores_offline_and_revoked",
+      "description": "Priority 1: note item ignores closed space, revoked requester, offline organizer/owner",
+      "space_closed": true,
+      "requester_device_id": "dev-missing",
+      "organizer_online": false,
+      "item_override": {
+        "item_id": "itm-note-1",
+        "kind": "note",
+        "note_text": "hello",
+        "file": null,
+        "deleted": true
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": null,
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "not_file_item",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p1_link_ignores_offline",
+      "description": "Priority 1: link item is unaffected by owner/organizer offline",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "item_override": {
+        "item_id": "itm-link-1",
+        "kind": "link",
+        "link_url": "https://example.com",
+        "file": null
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": null,
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "not_file_item",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p2_space_closed_flag_beats_offline_and_unpublished",
+      "description": "Priority 2: space_closed=true overrides expired/paused/requester/unpublished/offline",
+      "space_closed": true,
+      "space_override": {
+        "state": "expired",
+        "expires_at_ms": 1699999999999
+      },
+      "requester_device_id": "dev-missing",
+      "organizer_online": false,
+      "item_override": {
+        "deleted": true,
+        "file_availability": "unpublished"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "space_closed",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p2_space_state_closed",
+      "description": "Priority 2: space.state == closed",
+      "space_closed": false,
+      "space_override": {
+        "state": "closed"
+      },
+      "requester_device_id": "dev-org",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "available",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "space_closed",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p3_space_expired_state_beats_paused_and_offline",
+      "description": "Priority 3: space.state == expired beats offline and unpublished",
+      "space_closed": false,
+      "space_override": {
+        "state": "expired"
+      },
+      "requester_device_id": "dev-missing",
+      "organizer_online": false,
+      "item_override": {
+        "deleted": true
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "space_expired",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p3_space_expired_by_timestamp",
+      "description": "Priority 3: expires_at_ms <= now_ms marks space expired",
+      "space_closed": false,
+      "space_override": {
+        "state": "active",
+        "expires_at_ms": 1700000000000
+      },
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "available",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "space_expired",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p4_space_paused_beats_requester_and_offline",
+      "description": "Priority 4: space.state == paused beats offline and requester denial",
+      "space_closed": false,
+      "space_override": {
+        "state": "paused"
+      },
+      "requester_device_id": "dev-missing",
+      "organizer_online": false,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "space_paused",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p5_requester_missing_beats_offline",
+      "description": "Priority 5: unknown requester is access_denied even when organizer and owner are offline",
+      "space_closed": false,
+      "requester_device_id": "dev-stranger",
+      "organizer_online": false,
+      "item_override": {
+        "deleted": true,
+        "file_availability": "unpublished"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "requester_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p5_requester_revoked_not_masked_by_offline",
+      "description": "Priority 5: revoked requester is never masked by organizer_offline or owner_offline",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-viewer",
+          "status": "revoked"
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "requester_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p5_requester_pending_denied",
+      "description": "Priority 5: pending requester is access_denied",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-viewer",
+          "status": "pending"
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "requester_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p5_requester_left_denied",
+      "description": "Priority 5: left requester is access_denied",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-viewer",
+          "status": "left"
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "requester_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p5_requester_stale_generation_denied",
+      "description": "Priority 5: requester with stale access_generation is access_denied",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-viewer",
+          "access_generation": 1
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "requester_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p5_requester_spoofed_organizer_role_denied",
+      "description": "Priority 5: member claiming organizer role without matching organizer_device_id is denied",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-viewer",
+          "role": "organizer"
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "requester_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p6_item_deleted_beats_offline",
+      "description": "Priority 6: deleted item reports unpublished even when organizer and owner are offline",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "item_override": {
+        "deleted": true,
+        "file_availability": "available"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "unpublished",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "item_deleted",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p6_item_wrong_space_id_treated_as_deleted",
+      "description": "Priority 6: cross-space item is treated as unpublished/item_deleted",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "space_id": "sp-other-space"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "unpublished",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "item_deleted",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p7_missing_file_metadata",
+      "description": "Priority 7: file item with null file metadata is unpublished",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "item_override": {
+        "file": null
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "unpublished",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "missing_file_metadata",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p7_empty_source_device_id",
+      "description": "Priority 7: file metadata with empty source_device_id is missing_file_metadata",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "file_source_device_id": ""
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "unpublished",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "missing_file_metadata",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p7_empty_content_version",
+      "description": "Priority 7: file metadata with empty content_version is missing_file_metadata",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "file_content_version": ""
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "unpublished",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "missing_file_metadata",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p8_stored_unpublished_not_masked_by_offline",
+      "description": "Priority 8: unpublished file is never masked by organizer/owner offline or revoked owner",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-owner-a",
+          "status": "revoked"
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "item_override": {
+        "file_availability": "unpublished"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "unpublished",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "unpublished",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p9_owner_revoked_not_masked_by_offline",
+      "description": "Priority 9: revoked owner is access_denied even when organizer and owner are offline",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-owner-a",
+          "status": "revoked"
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "owner_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p9_owner_stale_generation_denied",
+      "description": "Priority 9: owner with stale access_generation is access_denied",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-owner-a",
+          "access_generation": 1
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "owner_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p9_owner_source_author_mismatch_denied",
+      "description": "Priority 9: file.source_device_id != item.author_device_id is owner_access_denied",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "author_device_id": "dev-owner-b",
+        "file_source_device_id": "dev-owner-a"
+      },
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "available",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "owner_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p9_owner_spoofed_organizer_role_denied",
+      "description": "Priority 9: owner with organizer role but mismatched organizer_device_id is denied",
+      "space_closed": false,
+      "member_overrides": [
+        {
+          "device_id": "dev-owner-a",
+          "role": "organizer"
+        }
+      ],
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "owner_access_denied",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p10_stored_version_changed_beats_offline",
+      "description": "Priority 10: stored version_changed beats organizer_offline and owner_offline",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "item_override": {
+        "file_availability": "version_changed"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "version_changed",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "stored_unavailable",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p10_stored_volume_disconnected",
+      "description": "Priority 10: stored volume_disconnected propagates verbatim",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "file_availability": "volume_disconnected"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "volume_disconnected",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "stored_unavailable",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p10_stored_file_moved",
+      "description": "Priority 10: stored file_moved propagates verbatim",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "file_availability": "file_moved"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "file_moved",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "stored_unavailable",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p10_stored_access_denied",
+      "description": "Priority 10: stored access_denied propagates verbatim",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "file_availability": "access_denied"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "stored_unavailable",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p10_stored_owner_offline",
+      "description": "Priority 10: stored owner_offline blocks even when live owner session verified",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "file_availability": "owner_offline"
+      },
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "available",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "owner_offline",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "stored_unavailable",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p10_stored_organizer_offline",
+      "description": "Priority 10: stored organizer_offline blocks download",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "item_override": {
+        "file_availability": "organizer_offline"
+      },
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "organizer_offline",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "stored_unavailable",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p11_organizer_offline_beats_owner_offline",
+      "description": "Priority 11: organizer offline beats owner offline and pending verification",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": false,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "organizer_offline",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "organizer_offline",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p12_owner_offline",
+      "description": "Priority 12: owner with no active connection session is owner_offline",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": null,
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "owner_offline",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "owner_offline",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p12_owner_session_stale_generation_treated_offline",
+      "description": "Priority 12: owner connection session from previous access_generation counts as offline",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a-old",
+        "access_generation": 1,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "owner_offline",
+        "verification_state": "not_applicable",
+        "failed_health": null,
+        "reason": "owner_offline",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p13_verification_pending_blocks_stored_available",
+      "description": "Priority 13: owner online without verification is pending and cannot be downloaded",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": null,
+      "expected": {
+        "effective_availability": "owner_offline",
+        "verification_state": "pending",
+        "failed_health": null,
+        "reason": "verification_pending",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p14_verification_failed_volume_disconnected",
+      "description": "Priority 14: failed check with volume_disconnected",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "volume_disconnected",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "volume_disconnected",
+        "verification_state": "failed",
+        "failed_health": "volume_disconnected",
+        "reason": "verification_failed",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p14_verification_failed_file_moved",
+      "description": "Priority 14: failed check with file_moved",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "file_moved",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "file_moved",
+        "verification_state": "failed",
+        "failed_health": "file_moved",
+        "reason": "verification_failed",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p14_verification_failed_version_changed",
+      "description": "Priority 14: failed check with version_changed",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "version_changed",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "version_changed",
+        "verification_state": "failed",
+        "failed_health": "version_changed",
+        "reason": "verification_failed",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p14_verification_failed_access_denied",
+      "description": "Priority 14: failed check with access_denied",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "access_denied",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "access_denied",
+        "verification_state": "failed",
+        "failed_health": "access_denied",
+        "reason": "verification_failed",
+        "can_request_download": false
+      }
+    },
+    {
+      "id": "p15_available_for_viewer",
+      "description": "Priority 15: verified available file can be requested by viewer",
+      "space_closed": false,
+      "requester_device_id": "dev-viewer",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "available",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "available",
+        "verification_state": "verified",
+        "failed_health": null,
+        "reason": "available",
+        "can_request_download": true
+      }
+    },
+    {
+      "id": "p15_available_for_member",
+      "description": "Priority 15: verified available file can be requested by member",
+      "space_closed": false,
+      "requester_device_id": "dev-owner-b",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "available",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "available",
+        "verification_state": "verified",
+        "failed_health": null,
+        "reason": "available",
+        "can_request_download": true
+      }
+    },
+    {
+      "id": "p15_available_for_organizer",
+      "description": "Priority 15: verified available file can be requested by organizer",
+      "space_closed": false,
+      "requester_device_id": "dev-org",
+      "organizer_online": true,
+      "owner_session": {
+        "owner_device_id": "dev-owner-a",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "connected_at_ms": 1699999950000
+      },
+      "verification_report": {
+        "space_id": "sp-s41-test",
+        "item_id": "itm-file-1",
+        "owner_device_id": "dev-owner-a",
+        "content_version": "v1-4096-1000",
+        "connection_id": "conn-a1",
+        "access_generation": 2,
+        "check_sequence": 1,
+        "health": "available",
+        "checked_at_ms": 1699999960000,
+        "binding_fingerprint": null
+      },
+      "expected": {
+        "effective_availability": "available",
+        "verification_state": "verified",
+        "failed_health": null,
+        "reason": "available",
+        "can_request_download": true
+      }
+    }
+  ],
+  "session_scenarios": [
+    {
+      "id": "multi_file_disconnect_reconnect_same_generation",
+      "description": "Disconnect/reconnect of Owner A affects all Owner A files, leaves Owner B and notes untouched, rejects stale connection reports and stale disconnects",
+      "access_generation": 2,
+      "items": [
+        { "item_id": "itm-a1", "kind": "file", "owner_device_id": "dev-owner-a", "content_version": "v1" },
+        { "item_id": "itm-a2", "kind": "file", "owner_device_id": "dev-owner-a", "content_version": "v1" },
+        { "item_id": "itm-b1", "kind": "file", "owner_device_id": "dev-owner-b", "content_version": "v1" },
+        { "item_id": "itm-note", "kind": "note", "owner_device_id": "dev-owner-a", "content_version": null }
+      ],
+      "steps": [
+        { "op": "set_organizer_online", "online": true },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-a1", "access_generation": 2, "expected_ok": true },
+        { "op": "connect", "owner_device_id": "dev-owner-b", "connection_id": "conn-b1", "access_generation": 2, "expected_ok": true },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-a1", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-a1", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "accepted" },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-a2", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-a1", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "accepted" },
+        { "op": "report", "sender_device_id": "dev-owner-b", "item_id": "itm-b1", "owner_device_id": "dev-owner-b", "content_version": "v1", "connection_id": "conn-b1", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "accepted" },
+        { "op": "evaluate", "item_id": "itm-a1", "requester_device_id": "dev-viewer", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true },
+        { "op": "evaluate", "item_id": "itm-a2", "requester_device_id": "dev-viewer", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true },
+        { "op": "disconnect", "owner_device_id": "dev-owner-a", "connection_id": "conn-a1", "expected_ok": true },
+        { "op": "evaluate", "item_id": "itm-a1", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "not_applicable", "expected_reason": "owner_offline", "expected_can_download": false },
+        { "op": "evaluate", "item_id": "itm-a2", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "not_applicable", "expected_reason": "owner_offline", "expected_can_download": false },
+        { "op": "evaluate", "item_id": "itm-b1", "requester_device_id": "dev-viewer", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true },
+        { "op": "evaluate", "item_id": "itm-note", "requester_device_id": "dev-viewer", "expected_availability": null, "expected_state": "not_applicable", "expected_reason": "not_file_item", "expected_can_download": false },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-a1", "access_generation": 2, "expected_ok": false },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-a2", "access_generation": 2, "expected_ok": true },
+        { "op": "evaluate", "item_id": "itm-a1", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "pending", "expected_reason": "verification_pending", "expected_can_download": false },
+        { "op": "evaluate", "item_id": "itm-a2", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "pending", "expected_reason": "verification_pending", "expected_can_download": false },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-a1", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-a1", "access_generation": 2, "check_sequence": 2, "health": "available", "expected_outcome": "stale_connection" },
+        { "op": "disconnect", "owner_device_id": "dev-owner-a", "connection_id": "conn-a1", "expected_ok": false },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-a1", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-a2", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "accepted" },
+        { "op": "evaluate", "item_id": "itm-a1", "requester_device_id": "dev-viewer", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true },
+        { "op": "evaluate", "item_id": "itm-a2", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "pending", "expected_reason": "verification_pending", "expected_can_download": false }
+      ]
+    },
+    {
+      "id": "two_versions_late_report_rejected",
+      "description": "Verifying v1 does not activate v2; late v1 report is rejected; fresh v2 report activates",
+      "access_generation": 2,
+      "items": [
+        { "item_id": "itm-ver", "kind": "file", "owner_device_id": "dev-owner-a", "content_version": "v1" }
+      ],
+      "steps": [
+        { "op": "set_organizer_online", "online": true },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-v1", "access_generation": 2, "expected_ok": true },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-ver", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-v1", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "accepted" },
+        { "op": "evaluate", "item_id": "itm-ver", "requester_device_id": "dev-viewer", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true },
+        { "op": "bump_item_version", "item_id": "itm-ver", "content_version": "v2" },
+        { "op": "evaluate", "item_id": "itm-ver", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "pending", "expected_reason": "verification_pending", "expected_can_download": false },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-ver", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-v1", "access_generation": 2, "check_sequence": 2, "health": "available", "expected_outcome": "version_mismatch" },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-ver", "owner_device_id": "dev-owner-a", "content_version": "v2", "connection_id": "conn-v1", "access_generation": 2, "check_sequence": 3, "health": "available", "expected_outcome": "accepted" },
+        { "op": "evaluate", "item_id": "itm-ver", "requester_device_id": "dev-viewer", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true }
+      ]
+    },
+    {
+      "id": "spoofed_sender_and_owner_rejected",
+      "description": "Reject reports from non-owner, organizer, or with mismatched owner claim",
+      "access_generation": 2,
+      "items": [
+        { "item_id": "itm-a", "kind": "file", "owner_device_id": "dev-owner-a", "content_version": "v1" },
+        { "item_id": "itm-b", "kind": "file", "owner_device_id": "dev-owner-b", "content_version": "v1" }
+      ],
+      "steps": [
+        { "op": "set_organizer_online", "online": true },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-a1", "access_generation": 2, "expected_ok": true },
+        { "op": "connect", "owner_device_id": "dev-owner-b", "connection_id": "conn-b1", "access_generation": 2, "expected_ok": true },
+        { "op": "report", "sender_device_id": "dev-owner-b", "item_id": "itm-a", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-a1", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "sender_not_owner" },
+        { "op": "report", "sender_device_id": "dev-org", "item_id": "itm-a", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-a1", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "sender_not_owner" },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-a", "owner_device_id": "dev-owner-b", "content_version": "v1", "connection_id": "conn-a1", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "owner_mismatch" },
+        { "op": "evaluate", "item_id": "itm-a", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "pending", "expected_reason": "verification_pending", "expected_can_download": false },
+        { "op": "evaluate", "item_id": "itm-b", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "pending", "expected_reason": "verification_pending", "expected_can_download": false }
+      ]
+    },
+    {
+      "id": "binding_change_invalidates_previous_report",
+      "description": "Changing expected_binding_id drops file to pending and rejects stale or null binding reports",
+      "access_generation": 2,
+      "items": [
+        { "item_id": "itm-bind", "kind": "file", "owner_device_id": "dev-owner-a", "content_version": "v1" }
+      ],
+      "steps": [
+        { "op": "set_organizer_online", "online": true },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-b1", "access_generation": 2, "expected_ok": true },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-bind", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-b1", "access_generation": 2, "check_sequence": 1, "health": "available", "binding_fingerprint": "bind-1", "expected_binding_id": "bind-1", "expected_outcome": "accepted" },
+        { "op": "evaluate", "item_id": "itm-bind", "requester_device_id": "dev-viewer", "expected_binding_id": "bind-1", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true },
+        { "op": "evaluate", "item_id": "itm-bind", "requester_device_id": "dev-viewer", "expected_binding_id": "bind-2", "expected_availability": "owner_offline", "expected_state": "pending", "expected_reason": "verification_pending", "expected_can_download": false },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-bind", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-b1", "access_generation": 2, "check_sequence": 2, "health": "available", "binding_fingerprint": "bind-1", "expected_binding_id": "bind-2", "expected_outcome": "binding_mismatch" },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-bind", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-b1", "access_generation": 2, "check_sequence": 2, "health": "available", "binding_fingerprint": null, "expected_binding_id": "bind-2", "expected_outcome": "binding_mismatch" },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-bind", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-b1", "access_generation": 2, "check_sequence": 2, "health": "available", "binding_fingerprint": "bind-2", "expected_binding_id": "bind-2", "expected_outcome": "accepted" },
+        { "op": "evaluate", "item_id": "itm-bind", "requester_device_id": "dev-viewer", "expected_binding_id": "bind-2", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true }
+      ]
+    },
+    {
+      "id": "generation_bump_and_owner_revocation",
+      "description": "Access generation bump invalidates old session/report; late report after owner revocation is rejected",
+      "access_generation": 2,
+      "items": [
+        { "item_id": "itm-gen", "kind": "file", "owner_device_id": "dev-owner-a", "content_version": "v1" }
+      ],
+      "steps": [
+        { "op": "set_organizer_online", "online": true },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-g2", "access_generation": 2, "expected_ok": true },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-gen", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-g2", "access_generation": 2, "check_sequence": 1, "health": "available", "expected_outcome": "accepted" },
+        { "op": "bump_access_generation", "access_generation": 3 },
+        { "op": "evaluate", "item_id": "itm-gen", "requester_device_id": "dev-viewer", "expected_availability": "owner_offline", "expected_state": "not_applicable", "expected_reason": "owner_offline", "expected_can_download": false },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-gen", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-g2", "access_generation": 2, "check_sequence": 2, "health": "available", "expected_outcome": "stale_access_generation" },
+        { "op": "revoke_member", "device_id": "dev-owner-a" },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-g3", "access_generation": 3, "expected_ok": true },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-gen", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-g3", "access_generation": 3, "check_sequence": 1, "health": "available", "expected_outcome": "owner_not_authorized" },
+        { "op": "evaluate", "item_id": "itm-gen", "requester_device_id": "dev-viewer", "expected_availability": "access_denied", "expected_state": "not_applicable", "expected_reason": "owner_access_denied", "expected_can_download": false },
+        { "op": "revoke_member", "device_id": "dev-viewer" },
+        { "op": "set_organizer_online", "online": false },
+        { "op": "evaluate", "item_id": "itm-gen", "requester_device_id": "dev-viewer", "expected_availability": "access_denied", "expected_state": "not_applicable", "expected_reason": "requester_access_denied", "expected_can_download": false }
+      ]
+    },
+    {
+      "id": "out_of_order_check_sequence_rejected",
+      "description": "Older or duplicate check_sequence on same connection is rejected; newer updates health",
+      "access_generation": 2,
+      "items": [
+        { "item_id": "itm-seq", "kind": "file", "owner_device_id": "dev-owner-a", "content_version": "v1" }
+      ],
+      "steps": [
+        { "op": "set_organizer_online", "online": true },
+        { "op": "connect", "owner_device_id": "dev-owner-a", "connection_id": "conn-s1", "access_generation": 2, "expected_ok": true },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-seq", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-s1", "access_generation": 2, "check_sequence": 5, "health": "available", "expected_outcome": "accepted" },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-seq", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-s1", "access_generation": 2, "check_sequence": 4, "health": "file_moved", "expected_outcome": "stale_sequence" },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-seq", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-s1", "access_generation": 2, "check_sequence": 5, "health": "file_moved", "expected_outcome": "stale_sequence" },
+        { "op": "evaluate", "item_id": "itm-seq", "requester_device_id": "dev-viewer", "expected_availability": "available", "expected_state": "verified", "expected_reason": "available", "expected_can_download": true },
+        { "op": "report", "sender_device_id": "dev-owner-a", "item_id": "itm-seq", "owner_device_id": "dev-owner-a", "content_version": "v1", "connection_id": "conn-s1", "access_generation": 2, "check_sequence": 6, "health": "version_changed", "expected_outcome": "accepted" },
+        { "op": "evaluate", "item_id": "itm-seq", "requester_device_id": "dev-viewer", "expected_availability": "version_changed", "expected_state": "failed", "expected_reason": "verification_failed", "expected_can_download": false }
+      ]
+    }
+  ]
+}

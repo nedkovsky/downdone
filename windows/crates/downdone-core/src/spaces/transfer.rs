@@ -1,3 +1,9 @@
+use super::availability::{
+    inspect_binding_with_source, verify_owned_original, verify_owned_original_async,
+    SpaceFileAvailabilityReason, SpaceFileAvailabilityResolution, SpaceFileAvailabilityTracker,
+    SpaceFileCatalogIndex, SpaceFileVerificationState, SpaceLocalFileSource,
+    SpaceOwnerOriginalCheckOutcome, SystemSpaceLocalFileSource,
+};
 use super::crypto::{
     verify_transfer_grant, SpaceCryptoError, SpaceDeviceIdentity, SpaceGrantReplayGuard,
 };
@@ -21,13 +27,26 @@ use uuid::Uuid;
 pub const DEFAULT_CHUNK_SIZE: usize = 65_536;
 pub const TAIL_HASH_LENGTH: usize = 65_536;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SharedSpaceBindingHealth {
     Available,
     VolumeDisconnected,
     FileMoved,
     VersionChanged,
     AccessDenied,
+}
+
+impl SharedSpaceBindingHealth {
+    pub fn as_file_availability(self) -> SpaceFileAvailability {
+        match self {
+            Self::Available => SpaceFileAvailability::Available,
+            Self::VolumeDisconnected => SpaceFileAvailability::VolumeDisconnected,
+            Self::FileMoved => SpaceFileAvailability::FileMoved,
+            Self::VersionChanged => SpaceFileAvailability::VersionChanged,
+            Self::AccessDenied => SpaceFileAvailability::AccessDenied,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +65,8 @@ pub enum SharedSpaceTransferError {
     Unauthorized(String),
     #[error("item unavailable: {0:?}")]
     ItemUnavailable(SpaceFileAvailability),
+    #[error("file verification pending")]
+    VerificationPending,
     #[error("concurrency limit reached")]
     ConcurrencyLimitReached,
     #[error("transfer lease expired; paused")]
@@ -247,46 +268,246 @@ impl<'a> SharedSpaceTransferEngine<'a> {
         Ok(updated)
     }
 
+    /// Read-only preparation step that evaluates effective availability without modifying the document.
+    pub fn prepare_download(
+        &self,
+        space_id: &str,
+        item_id: &str,
+        requester_device_id: &str,
+        availability_tracker: &SpaceFileAvailabilityTracker,
+        organizer_online: Option<bool>,
+        expected_binding_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SpaceFileAvailabilityResolution, SharedSpaceTransferError> {
+        if self
+            .store
+            .is_closed_space(space_id)
+            .map_err(|e| SharedSpaceTransferError::IoFailed(e.to_string()))?
+        {
+            return Ok(SpaceFileAvailabilityResolution {
+                effective_availability: Some(SpaceFileAvailability::AccessDenied),
+                verification_state: SpaceFileVerificationState::NotApplicable,
+                failed_health: None,
+                reason: SpaceFileAvailabilityReason::SpaceClosed,
+                can_request_download: false,
+            });
+        }
+        let doc = self
+            .store
+            .load_space_document(space_id)
+            .map_err(|e| SharedSpaceTransferError::IoFailed(e.to_string()))?
+            .ok_or_else(|| SharedSpaceTransferError::Unauthorized("space_not_found".into()))?;
+        let index = SpaceFileCatalogIndex::from_document(&doc, false);
+        Ok(availability_tracker.evaluate(
+            item_id,
+            &index,
+            requester_device_id,
+            organizer_online,
+            expected_binding_id,
+            now_ms,
+        ))
+    }
+
+    /// Organizer issues a short-lived signed `SpaceTransferGrant` (`<= 120s`) only when the
+    /// live availability tracker confirms the specific owner session and version are verified.
+    /// Never issues a grant solely on stored `availability == Available`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_verified_transfer_grant(
+        &self,
+        space_id: &str,
+        item_id: &str,
+        requester_device_id: &str,
+        availability_tracker: &SpaceFileAvailabilityTracker,
+        organizer_online: Option<bool>,
+        expected_binding_id: Option<&str>,
+        transfer_id: Option<&str>,
+        organizer_identity: &SpaceDeviceIdentity,
+        now_ms: i64,
+    ) -> Result<SpaceTransferGrant, SharedSpaceTransferError> {
+        let _guard = self.store.catalog_lock.lock().expect("catalog lock");
+        if self
+            .store
+            .is_closed_space(space_id)
+            .map_err(|e| SharedSpaceTransferError::IoFailed(e.to_string()))?
+        {
+            return Err(SharedSpaceTransferError::Unauthorized("space_closed".into()));
+        }
+        let doc = self
+            .store
+            .load_space_document(space_id)
+            .map_err(|e| SharedSpaceTransferError::IoFailed(e.to_string()))?
+            .ok_or_else(|| SharedSpaceTransferError::Unauthorized("space_not_found".into()))?;
+        let index = SpaceFileCatalogIndex::from_document(&doc, false);
+        let resolution = availability_tracker.evaluate(
+            item_id,
+            &index,
+            requester_device_id,
+            organizer_online,
+            expected_binding_id,
+            now_ms,
+        );
+        if !resolution.can_request_download {
+            return match resolution.reason {
+                SpaceFileAvailabilityReason::SpaceClosed => {
+                    Err(SharedSpaceTransferError::Unauthorized("space_closed".into()))
+                }
+                SpaceFileAvailabilityReason::SpaceExpired => {
+                    Err(SharedSpaceTransferError::Unauthorized("space_expired".into()))
+                }
+                SpaceFileAvailabilityReason::SpacePaused => {
+                    Err(SharedSpaceTransferError::Unauthorized("space_paused".into()))
+                }
+                SpaceFileAvailabilityReason::RequesterAccessDenied => Err(
+                    SharedSpaceTransferError::Unauthorized("requester_not_admitted".into()),
+                ),
+                SpaceFileAvailabilityReason::OwnerAccessDenied => {
+                    Err(SharedSpaceTransferError::Unauthorized("owner_revoked".into()))
+                }
+                SpaceFileAvailabilityReason::VerificationPending => {
+                    Err(SharedSpaceTransferError::VerificationPending)
+                }
+                SpaceFileAvailabilityReason::NotFileItem
+                | SpaceFileAvailabilityReason::ItemDeleted
+                | SpaceFileAvailabilityReason::MissingFileMetadata
+                | SpaceFileAvailabilityReason::Unpublished => Err(
+                    SharedSpaceTransferError::ItemUnavailable(SpaceFileAvailability::Unpublished),
+                ),
+                SpaceFileAvailabilityReason::StoredUnavailable
+                | SpaceFileAvailabilityReason::OrganizerOffline
+                | SpaceFileAvailabilityReason::OwnerOffline
+                | SpaceFileAvailabilityReason::VerificationFailed
+                | SpaceFileAvailabilityReason::Available => {
+                    Err(SharedSpaceTransferError::ItemUnavailable(
+                        resolution
+                            .effective_availability
+                            .unwrap_or(SpaceFileAvailability::OwnerOffline),
+                    ))
+                }
+            };
+        }
+        if doc.space.organizer_device_id != organizer_identity.device_id {
+            return Err(SharedSpaceTransferError::Unauthorized("not_organizer".into()));
+        }
+        let item = index
+            .items_by_id
+            .get(item_id)
+            .filter(|i| !i.deleted)
+            .ok_or(SharedSpaceTransferError::ItemUnavailable(
+                SpaceFileAvailability::Unpublished,
+            ))?;
+        let file_meta = item
+            .file
+            .as_ref()
+            .ok_or(SharedSpaceTransferError::ItemUnavailable(
+                SpaceFileAvailability::Unpublished,
+            ))?;
+        let grant = SpaceTransferGrant {
+            grant_id: format!("g-{}", Uuid::new_v4()),
+            space_id: space_id.to_string(),
+            access_generation: doc.space.access_generation,
+            organizer_device_id: organizer_identity.device_id.clone(),
+            requester_device_id: requester_device_id.to_string(),
+            owner_device_id: file_meta.source_device_id.clone(),
+            item_id: item_id.to_string(),
+            content_version: file_meta.content_version.clone(),
+            transfer_id: transfer_id
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("xfer-{}", Uuid::new_v4())),
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + self.limits.transfer_lease_ttl_seconds * 1000,
+            signature_b64: String::new(),
+        };
+        organizer_identity
+            .sign_transfer_grant(grant)
+            .map_err(|e| SharedSpaceTransferError::Unauthorized(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_report_local_original(
+        &self,
+        space_id: &str,
+        item: &super::models::SpaceItem,
+        local_device_id: &str,
+        binding: &SpaceLocalFileBinding,
+        connection_id: &str,
+        access_generation: u64,
+        check_sequence: u64,
+        current_volume_id: Option<&str>,
+        now_ms: i64,
+        file_source: &dyn SpaceLocalFileSource,
+    ) -> SpaceOwnerOriginalCheckOutcome {
+        verify_owned_original(
+            space_id,
+            item,
+            local_device_id,
+            binding,
+            connection_id,
+            access_generation,
+            check_sequence,
+            current_volume_id,
+            now_ms,
+            file_source,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn verify_and_report_local_original_async(
+        &self,
+        space_id: String,
+        item: super::models::SpaceItem,
+        local_device_id: String,
+        binding: SpaceLocalFileBinding,
+        connection_id: String,
+        access_generation: u64,
+        check_sequence: u64,
+        current_volume_id: Option<String>,
+        now_ms: i64,
+        file_source: std::sync::Arc<dyn SpaceLocalFileSource>,
+    ) -> Result<SpaceOwnerOriginalCheckOutcome, tokio::task::JoinError> {
+        verify_owned_original_async(
+            space_id,
+            item,
+            local_device_id,
+            binding,
+            connection_id,
+            access_generation,
+            check_sequence,
+            current_volume_id,
+            now_ms,
+            file_source,
+        )
+        .await
+    }
+
     pub fn inspect_local_binding(
         &self,
         binding: &SpaceLocalFileBinding,
         current_volume_id: Option<&str>,
     ) -> SharedSpaceBindingHealth {
-        if let Some(vid) = current_volume_id {
-            if vid != binding.volume_identifier {
-                return SharedSpaceBindingHealth::VolumeDisconnected;
-            }
-        }
-        let path = Path::new(&binding.local_path);
-        if !path.exists() {
-            return SharedSpaceBindingHealth::FileMoved;
-        }
-        let Ok(meta) = fs::metadata(path) else {
-            return SharedSpaceBindingHealth::AccessDenied;
-        };
-        if File::open(path).is_err() {
-            return SharedSpaceBindingHealth::AccessDenied;
-        }
-        let actual_size = meta.len();
-        let actual_mod = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        if actual_size != binding.expected_size_bytes
-            || actual_mod != binding.expected_modified_at_ms
-        {
-            return SharedSpaceBindingHealth::VersionChanged;
-        }
-        if let Some(expected_sha) = binding.verified_sha256_hex.as_deref() {
-            if let Ok(actual_sha) = sha256_hex_of_file(path) {
-                if !expected_sha.eq_ignore_ascii_case(&actual_sha) {
-                    return SharedSpaceBindingHealth::VersionChanged;
-                }
-            }
-        }
-        SharedSpaceBindingHealth::Available
+        self.inspect_local_binding_with_source(
+            binding,
+            current_volume_id,
+            &SystemSpaceLocalFileSource,
+        )
+    }
+
+    pub fn inspect_local_binding_with_source(
+        &self,
+        binding: &SpaceLocalFileBinding,
+        current_volume_id: Option<&str>,
+        file_source: &dyn SpaceLocalFileSource,
+    ) -> SharedSpaceBindingHealth {
+        inspect_binding_with_source(
+            binding,
+            None,
+            None,
+            None,
+            None,
+            None,
+            current_volume_id,
+            file_source,
+        )
+        .health
     }
 
     pub fn relink_local_file(
@@ -420,7 +641,22 @@ impl<'a> SharedSpaceTransferEngine<'a> {
             peer_key: grant.owner_device_id.clone(),
         };
 
-        match self.inspect_local_binding(owner_binding, owner_current_volume_id) {
+        if file_metadata.availability != SpaceFileAvailability::Available {
+            return Err(SharedSpaceTransferError::ItemUnavailable(
+                file_metadata.availability,
+            ));
+        }
+        let detail = inspect_binding_with_source(
+            owner_binding,
+            Some(expected_space_id),
+            Some(&grant.item_id),
+            Some(&file_metadata.content_version),
+            Some(file_metadata.size_bytes),
+            file_metadata.sha256_hex.as_deref(),
+            owner_current_volume_id,
+            &SystemSpaceLocalFileSource,
+        );
+        match detail.health {
             SharedSpaceBindingHealth::Available => {}
             SharedSpaceBindingHealth::VolumeDisconnected => {
                 return Err(SharedSpaceTransferError::ItemUnavailable(
