@@ -259,6 +259,10 @@ async function main() {
     const cursorModule = await httpRequest(port, 'GET', '/assets/space-cursor.js');
     assert.equal(cursorModule.status, 200);
     assert.match(cursorModule.headers['content-type'], /javascript/);
+    const dragModule = await httpRequest(port, 'GET', '/assets/space-drag.js');
+    assert.equal(dragModule.status, 200);
+    assert.match(dragModule.headers['content-type'], /javascript/);
+    assert.match(dragModule.text, /export function createDragGuest/);
     const catalogModule = await httpRequest(port, 'GET', '/assets/space-catalog.js');
     assert.equal(catalogModule.status, 200);
     assert.match(catalogModule.headers['content-type'], /javascript/);

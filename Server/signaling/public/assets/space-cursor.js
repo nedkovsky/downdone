@@ -200,7 +200,7 @@ export function createCursorGuest({ selfId, role, current, send, onCursor }, clo
 
 // The guest initiates DCEP only after the host advertises support on the full
 // snapshot. Failure of this optional stream never ends the reliable channel.
-export function connectCursorGuest({ pc, selfId, role, spaceId, current, onCursor }) {
+export function connectCursorGuest({ pc, selfId, role, spaceId, current, onCursor, onMessage, onDetach }) {
   let generation, stream, handle, closed = false;
   function detach() {
     const previous = stream, guest = handle;
@@ -210,6 +210,9 @@ export function connectCursorGuest({ pc, selfId, role, spaceId, current, onCurso
       try { previous.close(); } catch {}
     }
     guest?.close();
+    if (previous || guest) {
+      try { onDetach?.(); } catch { /* Isolate optional consumers from the catalog. */ }
+    }
   }
   function sync(catalog) {
     if (closed) return;
@@ -242,12 +245,37 @@ export function connectCursorGuest({ pc, selfId, role, spaceId, current, onCurso
         },
       });
       handle = guest;
-      dc.onmessage = ({ data }) => guest.receive(data);
+      dc.onmessage = ({ data }) => {
+        if (stream !== dc || closed || !current()) return;
+        if (onMessage) {
+          try { if (onMessage(data)) return; } catch { /* Isolate optional consumers from the catalog. */ }
+        }
+        guest.receive(data);
+      };
       dc.onclose = dc.onerror = () => { if (stream === dc) detach(); };
     } catch { detach(); }
   }
+  function sendUnordered(bytes) {
+    if (closed || !stream || stream.readyState !== 'open' || !current() ||
+        !(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
+      return false;
+    }
+    if (stream.bufferedAmount + bytes.byteLength > 4096 ||
+        bytes.byteLength > (pc.sctp?.maxMessageSize || maxBytes)) {
+      return false;
+    }
+    try {
+      stream.send(bytes);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   return {
     sync,
+    isAttached: () => !closed && Boolean(stream && handle),
+    isOpen: () => !closed && Boolean(stream && stream.readyState === 'open' && current()),
+    sendUnordered,
     publish: (x, y) => handle?.publish(x, y) ?? false,
     hide: () => handle?.hide() ?? false,
     close() { closed = true; detach(); },

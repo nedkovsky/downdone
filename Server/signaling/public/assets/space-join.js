@@ -123,9 +123,16 @@ export async function canonicalOperationBytes(op) {
   return utf8.encode('DownDone-Space-Op-v1\0' + fields.join('|'));
 }
 
-export async function buildSpaceMove(join, role, item, x, y) {
+export async function buildSpaceMove(join, role, item, x, y, dragToken = undefined) {
   if (!canMoveCard(role, item) || !Number.isFinite(x) || !Number.isFinite(y)) {
     throw new Error('Card cannot be moved');
+  }
+  const hasToken = dragToken !== undefined && dragToken !== null;
+  if (hasToken) {
+    if (typeof dragToken !== 'string' || !/^[1-9]\d{0,15}$/.test(dragToken) ||
+        !Number.isSafeInteger(Number(dragToken)) || Math.abs(x) > 1e7 || Math.abs(y) > 1e7) {
+      throw new Error('Invalid drag finish parameters');
+    }
   }
   const position = {
     x, y, width: item.board_width, height: item.board_height, z_index: item.board_z_index,
@@ -144,7 +151,8 @@ export async function buildSpaceMove(join, role, item, x, y) {
   // decimal strings verbatim to avoid rounding through a JS Number.
   const operation = JSON.stringify(fields).slice(0, -1) +
     `,"base_item_revision":${base},"access_generation":${generation}}`;
-  const frame = utf8.encode(JSON.stringify({ type: 'SPACE_MOVE', operation }));
+  const envelope = hasToken ? { type: 'SPACE_MOVE', operation, drag_token: dragToken } : { type: 'SPACE_MOVE', operation };
+  const frame = utf8.encode(JSON.stringify(envelope));
   if (frame.length > 4096) throw new Error('Move frame too large');
   return { id: fields.op_id, frame };
 }

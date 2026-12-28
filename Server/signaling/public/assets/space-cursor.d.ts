@@ -37,6 +37,11 @@ export function connectCursorGuest(options: {
   spaceId: string;
   current(): boolean;
   onCursor(event: CursorEvent): void;
+  onMessage?: (bytes: ArrayBuffer | Uint8Array) => boolean;
+  onDetach?: () => void;
 }): Pick<CursorHandle, 'publish' | 'hide' | 'close'> & {
   sync(catalog: import('./space-catalog.js').SpaceCatalog): void;
+  isAttached(): boolean;
+  isOpen(): boolean;
+  sendUnordered(bytes: Uint8Array<ArrayBuffer>): boolean;
 };

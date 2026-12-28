@@ -187,7 +187,7 @@ let chromeProc;
 const phaseTimer = setTimeout(() => {
   for (const p of children) if (p.exitCode === null && !p.signalCode) p.kill();
   if (chromeProc && chromeProc.exitCode === null && !chromeProc.signalCode) chromeProc.kill();
-}, 90000);
+}, 120000);
 
 try {
   const hostProc = spawn(process.argv[2], [String(port)], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -283,6 +283,63 @@ try {
       return true;
     })()`, tab.sessionId);
 
+    // Attach listener to production space-app.js CustomEvent('space-drag') and verify Swift drag events arrive cleanly without writes.
+    await cdp.eval(`(() => {
+      window.__ddDragEvents = [];
+      document.getElementById('space-board-container').addEventListener('space-drag', ev => {
+        window.__ddDragEvents.push(ev.detail);
+      });
+      return true;
+    })()`, tab.sessionId);
+    host.send('inspect-browser-rtc');
+    const pre2ADrag = await host.next(m => m.zonesJson !== undefined);
+    swift.send(`wait-rev ${pre2ADrag.revision}`);
+    await swift.next(m => m.event === 'SYNCED');
+    swift.send('cursor-ready');
+    assert.equal((await swift.next(m => m.event === 'CURSOR-READY')).ok, true);
+    // Give production space-app.js a moment to finish DCEP cursor open and SPACE_DRAG_SUBSCRIBE.
+    await new Promise(r => setTimeout(r, 150));
+    const waitForBoardDrag = (status, token) => cdp.eval(`(async () => {
+      for (let i = 0; i < 60; i++) {
+        if (window.__ddDragEvents.some(e => e.status === ${JSON.stringify(status)} &&
+            e.token === ${JSON.stringify(token)})) return true;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      return false;
+    })()`, tab.sessionId);
+    swift.send('drag-begin');
+    const swift2AGrant = await swift.next(m => m.event === 'DRAG' && m.status === 'granted', 6000);
+    // Grant and release use a different SCTP stream from previews.
+    assert.ok(await waitForBoardDrag('granted', swift2AGrant.token));
+    swift.send(`drag-preview ${swift2AGrant.token} 540.5 112.25`);
+    assert.equal((await swift.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+    assert.ok(await waitForBoardDrag('preview', swift2AGrant.token));
+    swift.send(`drag-cancel ${swift2AGrant.token}`);
+    await swift.next(m => m.event === 'DRAG' && m.status === 'released' && m.token === swift2AGrant.token, 6000);
+    const uiDragEvents = await cdp.eval(`(async () => {
+      for (let i = 0; i < 100; i++) {
+        const list = window.__ddDragEvents;
+        if (list.some(e => e.status === 'granted') &&
+            list.some(e => e.status === 'preview') &&
+            list.some(e => e.status === 'released')) {
+          return list;
+        }
+        await new Promise(r => setTimeout(r, 25));
+      }
+      return window.__ddDragEvents;
+    })()`, tab.sessionId);
+    const uiGrant = uiDragEvents.find(e => e.status === 'granted' && e.token === swift2AGrant.token);
+    const uiPreview = uiDragEvents.find(e => e.status === 'preview' && e.token === swift2AGrant.token);
+    const uiRelease = uiDragEvents.find(e => e.status === 'released' && e.token === swift2AGrant.token);
+    assert.ok(uiGrant, `space-app.js missing drag granted event: ${JSON.stringify(uiDragEvents)}`);
+    assert.equal(uiGrant.item_id, seed.looseId);
+    assert.deepEqual(uiPreview?.point, { x: 540.5, y: 112.25 });
+    assert.ok(uiRelease, 'space-app.js missing drag released event');
+    host.send('inspect-browser-rtc');
+    const post2ADrag = await host.next(m => m.zonesJson !== undefined);
+    assert.equal(post2ADrag.opLogCount, pre2ADrag.opLogCount, 'drag preview/cancel must not write opLog');
+    console.log('PASS Part 2A-drag: unmodified space-app.js received Swift granted, preview, released with 0 writes');
+
     // SwiftPeer moves shared-zone live; verify full space-app.js stays healthy and receives update.
     swift.send('move-zone 140 120');
     const mvRes = await swift.next(m => m.event === 'RESULT');
@@ -314,14 +371,20 @@ try {
     const joinMod = await import('/assets/space-join.js');
     const catMod = await import('/assets/space-catalog.js');
     const { connectCursorGuest } = await import('/assets/space-cursor.js');
+    const dragMod = await import('/assets/space-drag.js');
     window.__dd = {
-      joinMod, catMod,
+      joinMod, catMod, dragMod,
       connectClient: async ({ spaceId, inviteId, secretB64, displayName, pin, remember = false, resume = false }) => {
         const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(wsProto + '//' + location.host + '/ws/v1/spaces');
         let join, rtcConfig, organizerId, role, pc, dc, reader, sender, latestCatalog;
-        let cursors;
+        let cursors, drags;
+        let dropPreview = false;
+        let droppedPreviews = 0;
         const cursorEvents = [];
+        const dragEvents = [];
+        const moveWaiters = new Map();
+        const dragWaiters = [];
         let rememberPromise = Promise.resolve();
         let challenged;
         const candidates = [];
@@ -335,13 +398,26 @@ try {
             }
           }
         };
+        const resolveDragWaiters = (ev) => {
+          for (let i = dragWaiters.length - 1; i >= 0; i--) {
+            if (dragWaiters[i].pred(ev)) {
+              const w = dragWaiters.splice(i, 1)[0];
+              clearTimeout(w.t);
+              w.resolve(ev);
+            }
+          }
+        };
         let resolveReady, rejectReady;
         const readyPromise = new Promise((res, rej) => { resolveReady = res; rejectReady = rej; });
         const readyTimer = setTimeout(() => rejectReady(new Error('client connect timeout')), 15000);
         const closeAll = () => {
           clearTimeout(readyTimer);
+          drags?.close();
           cursors?.close();
           sender?.reset();
+          for (const w of moveWaiters.values()) { clearTimeout(w.t); w.reject(new Error('closed')); }
+          moveWaiters.clear();
+          for (const w of dragWaiters.splice(0)) { clearTimeout(w.t); w.reject(new Error('closed')); }
           try { dc?.close(); } catch {}
           try { pc?.close(); } catch {}
           try { ws.close(); } catch {}
@@ -379,13 +455,45 @@ try {
               pc.addEventListener('datachannel', e => {
                 dc = e.channel;
                 dc.binaryType = 'arraybuffer';
+                const counters = { syncRequests: 0, snapshotPages: 0, catalogChanges: 0, zoneDeltas: 0, catalogBytes: 0, dragSubscribes: 0 };
+                const origSend = dc.send.bind(dc);
+                const sendControl = frame => {
+                  if (ws.readyState !== WebSocket.OPEN || dc.readyState !== 'open') return false;
+                  try {
+                    const sentObj = JSON.parse(new TextDecoder().decode(frame));
+                    if (sentObj.type === 'SPACE_DRAG_SUBSCRIBE') counters.dragSubscribes += 1;
+                  } catch {}
+                  origSend(frame);
+                  return true;
+                };
                 cursors = connectCursorGuest({
                   pc, selfId: join.deviceId, role, spaceId,
                   current: () => ws.readyState === WebSocket.OPEN && dc.readyState === 'open',
                   onCursor: event => cursorEvents.push(event),
+                  onMessage: data => (drags ? (drags.receivePreview(data) || dragMod.isDragPreviewFrame(data)) : false),
+                  onDetach: () => drags?.reset(),
                 });
-                const counters = { syncRequests: 0, snapshotPages: 0, catalogChanges: 0, zoneDeltas: 0, catalogBytes: 0 };
-                const origSend = dc.send.bind(dc);
+                drags = dragMod.createDragGuest({
+                  selfId: join.deviceId,
+                  role: () => role,
+                  spaceId,
+                  current: () => ws.readyState === WebSocket.OPEN && dc.readyState === 'open',
+                  sendControl,
+                  sendPreview: bytes => {
+                    if (dropPreview) {
+                      dropPreview = false;
+                      droppedPreviews += 1;
+                      return true;
+                    }
+                    return cursors.sendUnordered(bytes);
+                  },
+                  isPreviewOpen: () => cursors.isOpen(),
+                  isUnorderedAttached: () => cursors.isAttached(),
+                  onDrag: event => {
+                    dragEvents.push(event);
+                    resolveDragWaiters(event);
+                  },
+                });
                 reader = catMod.createCatalogReader(
                   frame => {
                     try {
@@ -397,10 +505,15 @@ try {
                   catalog => {
                     latestCatalog = catalog;
                     cursors.sync(catalog);
+                    drags.sync(catalog);
                     sender?.onCatalogPublished(catalog);
                     resolveWaiters();
                     clearTimeout(readyTimer);
-                    resolveReady({ role, deviceId: join.deviceId, revision: catalog.revision, supportsZone: reader.canSendZoneCommands() });
+                    resolveReady({
+                      role, deviceId: join.deviceId, revision: catalog.revision,
+                      supportsZone: reader.canSendZoneCommands(),
+                      supportsDrag: catalog.drag_version === 1,
+                    });
                   },
                   spaceId,
                   pc.sctp?.maxMessageSize || 65536,
@@ -416,6 +529,7 @@ try {
                 if (dc.readyState === 'open') start();
                 else dc.addEventListener('open', start, { once: true });
                 dc.addEventListener('message', dcEv => {
+                  if (drags && (drags.receiveEvent(dcEv.data) || dragMod.isDragEventFrame(dcEv.data))) return;
                   if (dcEv.data instanceof ArrayBuffer) {
                     try {
                       const msgObj = JSON.parse(new TextDecoder().decode(dcEv.data));
@@ -432,6 +546,13 @@ try {
                   const inner = reader.read(dcEv.data);
                   if (inner && inner.type === 'SPACE_ZONE_RESULT') {
                     sender.handleResult(inner, dc, dcEv.data instanceof ArrayBuffer ? dcEv.data.byteLength : Infinity);
+                  } else if (inner && inner.type === 'SPACE_MOVE_RESULT') {
+                    const waiter = moveWaiters.get(inner.id);
+                    if (waiter) {
+                      moveWaiters.delete(inner.id);
+                      clearTimeout(waiter.t);
+                      waiter.resolve(inner);
+                    }
                   }
                 });
                 dc.__ddCounters = counters;
@@ -461,11 +582,51 @@ try {
         await rememberPromise;
         return {
           ready,
-          cursors, cursorEvents,
+          cursors, cursorEvents, drags, dragEvents,
           role: () => role,
           canSend: () => sender.canSend(),
           catalog: () => latestCatalog,
-          stats: () => ({ ...(dc?.__ddCounters || {}) }),
+          stats: () => ({ ...(dc?.__ddCounters || {}), droppedPreviews }),
+          refresh: () => reader.refresh(),
+          dragSubscribed: () => drags?.subscribed() ?? false,
+          dragPosition: itemOrId => drags?.displayPosition(itemOrId) ?? null,
+          beginDrag: item => drags?.begin(item) ?? false,
+          previewDrag: (token, x, y) => drags?.preview(token, x, y) ?? false,
+          cancelDrag: token => drags?.cancel(token) ?? false,
+          armDropPreview: () => { dropPreview = true; },
+          waitDrag: (status, itemId, token = null, fromIndex = 0, timeoutMs = 6000) => {
+            for (let i = fromIndex; i < dragEvents.length; i++) {
+              const e = dragEvents[i];
+              if (e.status === status && e.item_id === itemId && (token === null || e.token === token)) {
+                return Promise.resolve(e);
+              }
+            }
+            return new Promise((resolve, reject) => {
+              const w = {
+                pred: e => e.status === status && e.item_id === itemId && (token === null || e.token === token),
+                resolve,
+                reject,
+                t: setTimeout(() => {
+                  const idx = dragWaiters.indexOf(w);
+                  if (idx >= 0) dragWaiters.splice(idx, 1);
+                  reject(new Error('waitDrag timeout for ' + status));
+                }, timeoutMs),
+              };
+              dragWaiters.push(w);
+            });
+          },
+          move: async (item, x, y, dragToken = undefined) => {
+            const { id, frame } = await joinMod.buildSpaceMove(join, role, item, x, y, dragToken);
+            const resPromise = new Promise((resolve, reject) => {
+              const t = setTimeout(() => {
+                moveWaiters.delete(id);
+                reject(new Error('move timeout'));
+              }, 10000);
+              moveWaiters.set(id, { resolve, reject, t });
+            });
+            dc.send(frame);
+            return resPromise;
+          },
           waitRev: target => {
             if (latestCatalog && BigInt(latestCatalog.revision) >= BigInt(target)) return Promise.resolve(latestCatalog);
             return new Promise((res, rej) => {
@@ -756,9 +917,338 @@ try {
   assert.equal(freshTemp.rejected, true);
   assert.ok(BigInt(freshTemp.revision) >= lastRev);
   await assertCleanTab(tabB.sessionId, 'Part 2B');
+  console.log('PASS Part 2B.5: trusted IndexedDB resume wrote cleanly; new temp identity rejected old retry; zero CSP violations');
+
+  // =========================================================================
+  // Part 2C: Real Chrome <-> Swift live drag on LooseNote
+  // Bidirectional motion, contention, viewer isolation, cancel, expiry + late
+  // finish, lost preview, single commit, revision/opLog/convergence checks
+  // =========================================================================
+  const dragMemberInfo = await cdp.eval(`(async () => {
+    const c = await window.__dd.connectClient({
+      spaceId: ${JSON.stringify(spaceId)},
+      inviteId: ${JSON.stringify(inviteId)},
+      secretB64: ${JSON.stringify(secretB64)},
+      displayName: 'ChromeDragMember',
+      pin: ${JSON.stringify(pin)},
+      remember: false,
+    });
+    window.__dragMember = c;
+    return c.ready;
+  })()`, tabB.sessionId);
+  assert.equal(dragMemberInfo.role, 'member');
+  assert.equal(dragMemberInfo.supportsDrag, true);
+
+  host.send('manual');
+  await host.next(m => m.url && m.pin);
+  const viewerDragPromise = cdp.eval(`(async () => {
+    const v = await window.__dd.connectClient({
+      spaceId: ${JSON.stringify(spaceId)},
+      inviteId: ${JSON.stringify(inviteId)},
+      secretB64: ${JSON.stringify(secretB64)},
+      displayName: 'ChromeDragViewer',
+      pin: ${JSON.stringify(pin)},
+      remember: false,
+    });
+    window.__dragViewer = v;
+    return v.ready;
+  })()`, tabB.sessionId);
+  host.send('approve-viewer');
+  await host.next(m => m.url && m.pin);
+  const dragViewerInfo = await viewerDragPromise;
+  assert.equal(dragViewerInfo.role, 'viewer');
+  assert.equal(dragViewerInfo.supportsDrag, true);
+  host.send('auto');
+  await host.next(m => m.url && m.pin);
+
+  // Sync all three participants to the latest revision so every peer has subscribed for this generation.
+  host.send('inspect-browser-rtc');
+  const dragBaseline = await host.next(m => m.zonesJson !== undefined);
+  const baseRev = BigInt(dragBaseline.revision);
+  const baseOpLog = BigInt(dragBaseline.opLogCount);
+  const baseLoose = JSON.parse(dragBaseline.itemsJson).find(i => i.item_id === seed.looseId);
+  const baseLooseRev = BigInt(baseLoose.revision);
+
+  swift.send(`wait-rev ${dragBaseline.revision}`);
+  await swift.next(m => m.event === 'SYNCED');
+  swift.send('cursor-ready');
+  assert.equal((await swift.next(m => m.event === 'CURSOR-READY')).ok, true);
+
+  await cdp.eval(`(async () => {
+    await window.__dragMember.waitRev(${JSON.stringify(dragBaseline.revision)});
+    await window.__dragViewer.waitRev(${JSON.stringify(dragBaseline.revision)});
+    for (let i = 0; i < 150; i++) {
+      if (window.__dragMember.cursors.isOpen() && window.__dragViewer.cursors.isOpen() &&
+          window.__dragMember.dragSubscribed() && window.__dragViewer.dragSubscribed()) return true;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error('Chrome drag/cursor channels not ready');
+  })()`, tabB.sessionId);
+  // Brief settle for SPACE_DRAG_SUBSCRIBE frames to reach Swift host.
+  await new Promise(r => setTimeout(r, 100));
+
+  const inspectLoose = async () => {
+    host.send('inspect-browser-rtc');
+    const st = await host.next(m => m.zonesJson !== undefined);
+    const items = JSON.parse(st.itemsJson);
+    const loose = items.find(i => i.item_id === seed.looseId);
+    return { revision: BigInt(st.revision), opLogCount: BigInt(st.opLogCount), loose };
+  };
+  const waitSwiftDrag = (status, token = null) => swift.next(
+    m => m.event === 'DRAG' && m.itemId === seed.looseId && m.status === status && (token === null || m.token === token),
+    6000,
+  );
+  const marks = async () => cdp.eval(`({
+    m: window.__dragMember.dragEvents.length,
+    v: window.__dragViewer.dragEvents.length,
+  })`, tabB.sessionId);
+  const viewerBeginBlocked = await cdp.eval(`(() => {
+    const loose = window.__dragViewer.catalog().items.find(i => i.item_id === ${JSON.stringify(seed.looseId)});
+    return window.__dragViewer.beginDrag(loose);
+  })()`, tabB.sessionId);
+  assert.equal(viewerBeginBlocked, false);
+
+  // 2C.1: Swift -> Chrome drag + contention + normal move blocked + preview + cancel (0 writes)
+  {
+    const idx = await marks();
+    swift.send('drag-begin');
+    const swGrant = await waitSwiftDrag('granted');
+    const chGrants = await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('granted', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${idx.m}),
+      window.__dragViewer.waitDrag('granted', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${idx.v}),
+    ])`, tabB.sessionId);
+    for (const g of chGrants) assert.equal(g.peer_id, swiftReady.deviceId);
+
+    // Contention: Chrome member begin denied; normal SPACE_MOVE without token denied.
+    const chContend = await cdp.eval(`(async () => {
+      const m = window.__dragMember;
+      const loose = m.catalog().items.find(i => i.item_id === ${JSON.stringify(seed.looseId)});
+      const fromIdx = m.dragEvents.length;
+      if (!m.beginDrag(loose)) throw new Error('beginDrag returned false');
+      const deniedEv = await m.waitDrag('denied', loose.item_id, '0', fromIdx);
+      const bypassRes = await m.move(loose, 610, 110);
+      return { deniedEv, bypassRes };
+    })()`, tabB.sessionId);
+    assert.equal(chContend.deniedEv.token, '0');
+    assert.equal(chContend.bypassRes.status, 'denied');
+
+    // Swift sends preview -> both Chrome member and viewer receive it while confirmed catalog is unchanged.
+    const pIdx = await marks();
+    swift.send(`drag-preview ${swGrant.token} 532.5 148.25`);
+    assert.equal((await swift.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+    const chPreviews = await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('preview', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${pIdx.m}),
+      window.__dragViewer.waitDrag('preview', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${pIdx.v}),
+    ]).then(evs => ({
+      evs,
+      posM: window.__dragMember.dragPosition(${JSON.stringify(seed.looseId)}),
+      posV: window.__dragViewer.dragPosition(${JSON.stringify(seed.looseId)}),
+      catX: window.__dragMember.catalog().items.find(i => i.item_id === ${JSON.stringify(seed.looseId)}).board_x,
+    }))`, tabB.sessionId);
+    assert.deepEqual(chPreviews.evs[0].point, { x: 532.5, y: 148.25 });
+    assert.deepEqual(chPreviews.evs[1].point, { x: 532.5, y: 148.25 });
+    assert.equal(chPreviews.posM.x, 532.5);
+    assert.equal(chPreviews.posV.y, 148.25);
+    assert.equal(chPreviews.catX, baseLoose.x);
+
+    // Swift cancels -> released on all 3, displayPosition rolled back, 0 writes.
+    const rIdx = await marks();
+    swift.send(`drag-cancel ${swGrant.token}`);
+    await waitSwiftDrag('released', swGrant.token);
+    const rollback = await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('released', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${rIdx.m}),
+      window.__dragViewer.waitDrag('released', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${rIdx.v}),
+    ]).then(() => ({
+      posM: window.__dragMember.dragPosition(${JSON.stringify(seed.looseId)}),
+      posV: window.__dragViewer.dragPosition(${JSON.stringify(seed.looseId)}),
+    }))`, tabB.sessionId);
+    assert.equal(rollback.posM.x, baseLoose.x);
+    assert.equal(rollback.posM.dragging, false);
+    assert.equal(rollback.posV.y, baseLoose.y);
+    const afterCancel = await inspectLoose();
+    assert.equal(afterCancel.opLogCount, baseOpLog);
+    assert.equal(afterCancel.revision, baseRev);
+    console.log('PASS Part 2C.1: Swift -> Chrome drag, contention, normal move denied, preview, cancel & rollback (0 writes)');
+  }
+
+  // 2C.2: Chrome -> Swift drag + contention + preview + host 2s expiry + late finish denied (0 writes)
+  let oldChromeToken;
+  {
+    const idx = await marks();
+    await cdp.eval(`(() => {
+      const m = window.__dragMember;
+      const loose = m.catalog().items.find(i => i.item_id === ${JSON.stringify(seed.looseId)});
+      if (!m.beginDrag(loose)) throw new Error('Chrome beginDrag failed');
+      return true;
+    })()`, tabB.sessionId);
+    const swGrant = await waitSwiftDrag('granted');
+    oldChromeToken = swGrant.token;
+    const chGrants = await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('granted', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(oldChromeToken)}, ${idx.m}),
+      window.__dragViewer.waitDrag('granted', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(oldChromeToken)}, ${idx.v}),
+    ])`, tabB.sessionId);
+    for (const g of chGrants) assert.equal(g.peer_id, dragMemberInfo.deviceId);
+
+    // Contention from SwiftPeer -> denied with token "0".
+    swift.send('drag-begin');
+    assert.equal((await waitSwiftDrag('denied', '0')).token, '0');
+
+    // Chrome sends preview -> SwiftPeer and ChromeDragViewer receive it.
+    const pIdx = await marks();
+    const sentPrev = await cdp.eval(`window.__dragMember.previewDrag(${JSON.stringify(oldChromeToken)}, -215.5, 91.25)`, tabB.sessionId);
+    assert.equal(sentPrev, true);
+    const swPrev = await waitSwiftDrag('preview', oldChromeToken);
+    assert.equal(swPrev.x, -215.5);
+    assert.equal(swPrev.y, 91.25);
+    const vwPrev = await cdp.eval(
+      `window.__dragViewer.waitDrag('preview', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(oldChromeToken)}, ${pIdx.v})`,
+      tabB.sessionId,
+    );
+    assert.deepEqual(vwPrev.point, { x: -215.5, y: 91.25 });
+
+    // Wait for host 2s expiry without cancel/finish.
+    const rIdx = await marks();
+    await waitSwiftDrag('released', oldChromeToken);
+    const expiredRollback = await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('released', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(oldChromeToken)}, ${rIdx.m}),
+      window.__dragViewer.waitDrag('released', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(oldChromeToken)}, ${rIdx.v}),
+    ]).then(() => window.__dragMember.dragPosition(${JSON.stringify(seed.looseId)}))`, tabB.sessionId);
+    assert.equal(expiredRollback.x, baseLoose.x);
+    assert.equal(expiredRollback.dragging, false);
+
+    // Late finish with expired token is denied by host and writes nothing.
+    const lateRes = await cdp.eval(`(async () => {
+      const m = window.__dragMember;
+      const loose = m.catalog().items.find(i => i.item_id === ${JSON.stringify(seed.looseId)});
+      return m.move(loose, 900, 900, ${JSON.stringify(oldChromeToken)});
+    })()`, tabB.sessionId);
+    assert.equal(lateRes.status, 'denied');
+    const afterExpiry = await inspectLoose();
+    assert.equal(afterExpiry.opLogCount, baseOpLog);
+    assert.equal(afterExpiry.revision, baseRev);
+    console.log('PASS Part 2C.2: Chrome -> Swift drag, contention, preview, 2s expiry, late finish denied (0 writes)');
+  }
+
+  // 2C.3: Chrome -> Swift lost preview + single signed commit (1 write, convergence on all 3)
+  {
+    const idx = await marks();
+    await cdp.eval(`(() => {
+      const m = window.__dragMember;
+      const loose = m.catalog().items.find(i => i.item_id === ${JSON.stringify(seed.looseId)});
+      if (!m.beginDrag(loose)) throw new Error('Chrome beginDrag failed');
+      return true;
+    })()`, tabB.sessionId);
+    const swGrant = await waitSwiftDrag('granted');
+    const newToken = swGrant.token;
+    assert.notEqual(newToken, oldChromeToken);
+    await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('granted', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(newToken)}, ${idx.m}),
+      window.__dragViewer.waitDrag('granted', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(newToken)}, ${idx.v}),
+    ])`, tabB.sessionId);
+
+    // Drop intermediate preview frame, then commit to an independent final coordinate.
+    const rIdx = await marks();
+    const commit = await cdp.eval(`(async () => {
+      const m = window.__dragMember;
+      m.armDropPreview();
+      const prevOk = m.previewDrag(${JSON.stringify(newToken)}, 640, 22);
+      const loose = m.catalog().items.find(i => i.item_id === ${JSON.stringify(seed.looseId)});
+      const res = await m.move(loose, 777.25, -44.5, ${JSON.stringify(newToken)});
+      return { prevOk, res, dropped: m.stats().droppedPreviews };
+    })()`, tabB.sessionId);
+    assert.equal(commit.prevOk, true);
+    assert.equal(commit.dropped, 1);
+    assert.equal(commit.res.status, 'applied');
+    await waitSwiftDrag('released', newToken);
+    await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('released', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(newToken)}, ${rIdx.m}),
+      window.__dragViewer.waitDrag('released', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(newToken)}, ${rIdx.v}),
+    ])`, tabB.sessionId);
+
+    const expectedRev = baseRev + 1n;
+    const st1 = await inspectLoose();
+    assert.equal(st1.revision, expectedRev);
+    assert.equal(st1.opLogCount, baseOpLog + 1n);
+    assert.equal(BigInt(st1.loose.revision), baseLooseRev + 1n);
+    assert.equal(st1.loose.x, 777.25);
+    assert.equal(st1.loose.y, -44.5);
+    assert.equal(st1.loose.author, hostDeviceId);
+
+    swift.send(`wait-rev ${expectedRev}`);
+    const swSynced = await swift.next(m => m.event === 'SYNCED');
+    assert.equal(swSynced.looseX, 777.25);
+    assert.equal(swSynced.looseY, -44.5);
+    assert.equal(BigInt(swSynced.looseRev), baseLooseRev + 1n);
+    const chSynced = await cdp.eval(`Promise.all([
+      window.__dragMember.waitRev(${JSON.stringify(String(expectedRev))}),
+      window.__dragViewer.waitRev(${JSON.stringify(String(expectedRev))}),
+    ]).then(cats => cats.map(c => c.items.find(i => i.item_id === ${JSON.stringify(seed.looseId)})))`, tabB.sessionId);
+    for (const item of chSynced) {
+      assert.equal(item.board_x, 777.25);
+      assert.equal(item.board_y, -44.5);
+      assert.equal(BigInt(item.item_revision), baseLooseRev + 1n);
+      assert.equal(item.author_device_id, hostDeviceId);
+    }
+    console.log('PASS Part 2C.3: Chrome -> Swift lost preview + single write converged across all 3 peers');
+  }
+
+  // 2C.4: Swift -> Chrome lost preview + single signed commit (1 write, convergence on all 3)
+  {
+    const idx = await marks();
+    swift.send('drag-begin');
+    const swGrant = await waitSwiftDrag('granted');
+    await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('granted', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${idx.m}),
+      window.__dragViewer.waitDrag('granted', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${idx.v}),
+    ])`, tabB.sessionId);
+    swift.send(`drag-drop-preview ${swGrant.token} 611 99`);
+    assert.equal((await swift.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+    await swift.next(m => m.event === 'PREVIEW-DROPPED');
+    const rIdx = await marks();
+    swift.send(`drag-finish ${swGrant.token} 812.5 64.25`);
+    const mvSent = await swift.next(m => m.event === 'MOVE-SENT');
+    const mvRes = await swift.next(m => m.event === 'MOVE-RESULT' && m.id === mvSent.id);
+    assert.equal(mvRes.status, 'applied');
+    await waitSwiftDrag('released', swGrant.token);
+    await cdp.eval(`Promise.all([
+      window.__dragMember.waitDrag('released', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${rIdx.m}),
+      window.__dragViewer.waitDrag('released', ${JSON.stringify(seed.looseId)}, ${JSON.stringify(swGrant.token)}, ${rIdx.v}),
+    ])`, tabB.sessionId);
+
+    const expectedRev = baseRev + 2n;
+    const st2 = await inspectLoose();
+    assert.equal(st2.revision, expectedRev);
+    assert.equal(st2.opLogCount, baseOpLog + 2n);
+    assert.equal(BigInt(st2.loose.revision), baseLooseRev + 2n);
+    assert.equal(st2.loose.x, 812.5);
+    assert.equal(st2.loose.y, 64.25);
+    assert.equal(st2.loose.author, hostDeviceId);
+
+    const chSynced = await cdp.eval(`Promise.all([
+      window.__dragMember.waitRev(${JSON.stringify(String(expectedRev))}),
+      window.__dragViewer.waitRev(${JSON.stringify(String(expectedRev))}),
+    ]).then(cats => cats.map(c => c.items.find(i => i.item_id === ${JSON.stringify(seed.looseId)})))`, tabB.sessionId);
+    for (const item of chSynced) {
+      assert.equal(item.board_x, 812.5);
+      assert.equal(item.board_y, 64.25);
+      assert.equal(BigInt(item.item_revision), baseLooseRev + 2n);
+      assert.equal(item.author_device_id, hostDeviceId);
+    }
+    const subCounts = await cdp.eval(`({
+      m: window.__dragMember.stats().dragSubscribes,
+      v: window.__dragViewer.stats().dragSubscribes,
+    })`, tabB.sessionId);
+    // ChromeDragMember subscribes once on admission and once again after ChromeDragViewer admission bumps accessGeneration.
+    assert.ok(subCounts.m === 1 || subCounts.m === 2, `unexpected Chrome member subscribe count: ${subCounts.m}`);
+    assert.equal(subCounts.v, 1, 'Chrome viewer must subscribe once per generation');
+    console.log('PASS Part 2C.4: Swift -> Chrome lost preview + single write converged across all 3 peers');
+  }
+
+  await cdp.eval(`window.__dragMember.close(); window.__dragViewer.close(); true`, tabB.sessionId);
+  await assertCleanTab(tabB.sessionId, 'Part 2C');
   assert.deepEqual(cdp.cspViolations, [], `CDP CSP violations: ${JSON.stringify(cdp.cspViolations)}`);
   assert.deepEqual(cdp.exceptions, [], `Uncaught browser exceptions: ${JSON.stringify(cdp.exceptions)}`);
-  console.log('PASS Part 2B.5: trusted IndexedDB resume wrote cleanly; new temp identity rejected old retry; zero CSP violations');
+  console.log('PASS Part 2C: zero CSP violations and zero uncaught exceptions');
 
   await swift.stop();
   await host.stop();

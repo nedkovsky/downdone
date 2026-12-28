@@ -100,3 +100,392 @@ export function createDragHost() {
     expire,
   };
 }
+
+// Guest drag protocol client. Never duplicates host arbitration or touches storage.
+const maxPreviewBytes = 1024;
+const maxActiveDrags = 32;
+const previewIntervalMs = 50;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: true });
+const dragEventTag = encoder.encode('SPACE_DRAG_EVENT');
+const dragPreviewTag = encoder.encode('SPACE_DRAG_PREVIEW');
+const decimalPositiveRe = /^[1-9]\d{0,15}$/;
+const decimalUint64Re = /^(0|[1-9]\d{0,19})$/;
+const decimalCoordRe = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const dragStatuses = new Set(['granted', 'denied', 'released']);
+const guestRoles = new Set(['member', 'viewer']);
+const monotonicClock = { now: () => performance.now() };
+
+function normalizeCoordinate(value) {
+  if (typeof value !== 'number' || !coordinate(value)) return null;
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function parseCounter(raw) {
+  if (typeof raw !== 'string' || !decimalPositiveRe.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 ? value : null;
+}
+
+function parseCoordinate(raw) {
+  if (typeof raw !== 'string' || !decimalCoordRe.test(raw)) return null;
+  return normalizeCoordinate(Number(raw));
+}
+
+function isUint64(raw) {
+  return typeof raw === 'string' && decimalUint64Re.test(raw) && BigInt(raw) <= 18446744073709551615n;
+}
+
+function wireIdentifier(raw) {
+  return typeof raw === 'string' && raw.trim().length > 0 &&
+    !/[|\x00-\x1f\x7f\ud800-\udfff]/u.test(raw) && encoder.encode(raw).byteLength <= 128;
+}
+
+function validGeometry(row) {
+  return Number.isFinite(row?.board_x) && Number.isFinite(row?.board_y) &&
+    Number.isFinite(row?.board_width) && row.board_width > 0 &&
+    Number.isFinite(row?.board_height) && row.board_height > 0 &&
+    Number.isSafeInteger(row?.board_z_index);
+}
+
+function toBytes(input) {
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (input instanceof Uint8Array) return input;
+  return null;
+}
+
+function containsAscii(haystack, needle) {
+  const limit = haystack.byteLength - needle.byteLength;
+  outer: for (let i = 0; i <= limit; i++) {
+    if (haystack[i] !== needle[0]) continue;
+    for (let j = 1; j < needle.byteLength; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function parseFrameObject(bytes) {
+  if (!bytes || bytes.byteLength === 0 || bytes.byteLength > maxPreviewBytes) return null;
+  let frame;
+  try { frame = JSON.parse(decoder.decode(bytes)); } catch { return null; }
+  return frame !== null && typeof frame === 'object' && !Array.isArray(frame) ? frame : null;
+}
+
+function isDragFrameType(input, typeName, tag) {
+  const bytes = toBytes(input);
+  if (!bytes || bytes.byteLength === 0 || bytes.byteLength > 262144) return false;
+  if (bytes.byteLength <= maxPreviewBytes) {
+    const frame = parseFrameObject(bytes);
+    return frame?.type === typeName;
+  }
+  // Large catalog pages can contain protocol names inside user text.
+  // Only an actual oversized drag frame should bypass the catalog reader.
+  if (!containsAscii(bytes, tag)) return false;
+  try { return JSON.parse(decoder.decode(bytes))?.type === typeName; }
+  catch { return false; }
+}
+
+export function isDragEventFrame(bytes) {
+  return isDragFrameType(bytes, 'SPACE_DRAG_EVENT', dragEventTag);
+}
+
+export function isDragPreviewFrame(bytes) {
+  return isDragFrameType(bytes, 'SPACE_DRAG_PREVIEW', dragPreviewTag);
+}
+
+export function decodeDragEvent(input) {
+  const frame = parseFrameObject(toBytes(input));
+  if (!frame || frame.type !== 'SPACE_DRAG_EVENT' || Object.keys(frame).length !== 5) return null;
+  if (typeof frame.status !== 'string' || !dragStatuses.has(frame.status)) return null;
+  if (!wireIdentifier(frame.item_id) || !wireIdentifier(frame.peer_id) || typeof frame.token !== 'string') return null;
+  if (frame.status === 'denied') {
+    if (frame.token !== '0') return null;
+  } else if (parseCounter(frame.token) === null) {
+    return null;
+  }
+  return {
+    type: 'SPACE_DRAG_EVENT',
+    status: frame.status,
+    item_id: frame.item_id,
+    peer_id: frame.peer_id,
+    token: frame.token,
+  };
+}
+
+export function decodeDragPreview(input) {
+  const frame = parseFrameObject(toBytes(input));
+  if (!frame || frame.type !== 'SPACE_DRAG_PREVIEW' || Object.keys(frame).length !== 5) return null;
+  if (parseCounter(frame.token) === null) return null;
+  const seq = parseCounter(frame.seq);
+  const x = parseCoordinate(frame.x);
+  const y = parseCoordinate(frame.y);
+  if (seq === null || x === null || y === null) return null;
+  return { type: 'SPACE_DRAG_PREVIEW', token: frame.token, seq, x, y };
+}
+
+export function createDragGuest({
+  selfId,
+  role,
+  spaceId,
+  current,
+  sendControl,
+  sendPreview,
+  isPreviewOpen,
+  isUnorderedAttached,
+  onDrag,
+}, clock = monotonicClock) {
+  if (!wireIdentifier(selfId) || !wireIdentifier(spaceId) ||
+      typeof current !== 'function' || typeof sendControl !== 'function' || typeof sendPreview !== 'function' ||
+      (typeof role !== 'function' && !guestRoles.has(role))) {
+    throw new Error('Invalid drag guest');
+  }
+  let closed = false, subscribed = false, generation, catalogRef;
+  const active = new Map();
+  // Grants arrive on the ordered catalog stream. The host never reuses a
+  // token during the session, even when the access generation changes.
+  let highestGrant = 0;
+
+  function resolveRole() {
+    const value = typeof role === 'function' ? role() : role;
+    return typeof value === 'string' && guestRoles.has(value) ? value : null;
+  }
+
+  function emit(event) {
+    try { onDrag?.(event); } catch { /* Isolate optional consumers from the catalog. */ }
+  }
+
+  function releaseEntry(token, drag) {
+    active.delete(token);
+    emit({ status: 'released', item_id: drag.itemId, peer_id: drag.peerId, token, point: null });
+  }
+
+  function releaseSelfIfNotMember() {
+    if (resolveRole() === 'member') return;
+    for (const [token, drag] of [...active.entries()]) {
+      if (drag.peerId === selfId) releaseEntry(token, drag);
+    }
+  }
+
+  function clearActive() {
+    const snapshot = [...active.entries()];
+    active.clear();
+    for (const [token, drag] of snapshot) {
+      emit({ status: 'released', item_id: drag.itemId, peer_id: drag.peerId, token, point: null });
+    }
+  }
+
+  function reset() {
+    clearActive();
+    subscribed = false;
+    generation = undefined;
+    catalogRef = undefined;
+  }
+
+  function sendJsonControl(payload) {
+    const bytes = encoder.encode(JSON.stringify(payload));
+    try {
+      return sendControl(bytes) !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  function findConfirmedLooseItem(item) {
+    if (!catalogRef || !Array.isArray(catalogRef.items) || !item || typeof item !== 'object') return null;
+    if (item.deleted || item.zone_id != null || !wireIdentifier(item.item_id)) return null;
+    if (item.space_id !== undefined && item.space_id !== spaceId) return null;
+    const cur = catalogRef.items.find(row => row?.item_id === item.item_id);
+    if (!cur || cur.deleted || cur.zone_id != null) return null;
+    if (!isUint64(cur.item_revision) || cur.item_revision !== item.item_revision) return null;
+    if (cur.access_generation !== generation || item.access_generation !== generation) return null;
+    if (!validGeometry(cur)) return null;
+    return cur;
+  }
+
+  function findActiveForItem(itemId) {
+    for (const drag of active.values()) {
+      if (drag.itemId === itemId) return drag;
+    }
+    return null;
+  }
+
+  return {
+    sync(catalog) {
+      if (closed || !current() || !catalog ||
+          catalog.catalog_version !== 2 || catalog.cursor_version !== 1 || catalog.drag_version !== 1 ||
+          catalog.space_id !== spaceId || !isUint64(catalog.access_generation) ||
+          (isUnorderedAttached && !isUnorderedAttached()) || resolveRole() === null) {
+        reset();
+        return false;
+      }
+      if (generation !== undefined && generation !== catalog.access_generation) {
+        clearActive();
+        subscribed = false;
+      }
+      generation = catalog.access_generation;
+      catalogRef = catalog;
+      releaseSelfIfNotMember();
+      if (!subscribed) {
+        if (!sendJsonControl({ type: 'SPACE_DRAG_SUBSCRIBE' })) {
+          reset();
+          return false;
+        }
+        subscribed = true;
+      }
+      return true;
+    },
+
+    subscribed: () => !closed && subscribed && current(),
+    generation: () => (!closed && subscribed && current() ? generation : undefined),
+
+    activeDrags() {
+      return [...active.values()].map(d => ({
+        token: d.token,
+        item_id: d.itemId,
+        peer_id: d.peerId,
+        preview: d.preview ? { x: d.preview.x, y: d.preview.y } : null,
+      }));
+    },
+
+    displayPosition(itemOrId) {
+      const itemId = typeof itemOrId === 'string' ? itemOrId : itemOrId?.item_id;
+      if (!wireIdentifier(itemId)) return null;
+      const confirmed = Array.isArray(catalogRef?.items)
+        ? catalogRef.items.find(row => row?.item_id === itemId && !row.deleted)
+        : undefined;
+      const fallback = typeof itemOrId === 'object' && itemOrId !== null && !itemOrId.deleted ? itemOrId : undefined;
+      const item = confirmed ?? fallback;
+      const drag = findActiveForItem(itemId);
+      if (drag?.preview) {
+        return { x: drag.preview.x, y: drag.preview.y, dragging: true, token: drag.token, peer_id: drag.peerId };
+      }
+      if (item && Number.isFinite(item.board_x) && Number.isFinite(item.board_y)) {
+        return {
+          x: item.board_x,
+          y: item.board_y,
+          dragging: Boolean(drag),
+          token: drag?.token ?? null,
+          peer_id: drag?.peerId ?? null,
+        };
+      }
+      return null;
+    },
+
+    begin(item) {
+      releaseSelfIfNotMember();
+      if (closed || !current() || !subscribed || resolveRole() !== 'member') return false;
+      const cur = findConfirmedLooseItem(item);
+      if (!cur) return false;
+      return sendJsonControl({ type: 'SPACE_DRAG_BEGIN', item_id: cur.item_id, revision: cur.item_revision });
+    },
+
+    preview(token, x, y) {
+      releaseSelfIfNotMember();
+      if (closed || !current() || !subscribed || resolveRole() !== 'member') return false;
+      if (isPreviewOpen && !isPreviewOpen()) return false;
+      if (parseCounter(token) === null) return false;
+      const drag = active.get(token);
+      if (!drag || drag.peerId !== selfId) return false;
+      const nx = normalizeCoordinate(x);
+      const ny = normalizeCoordinate(y);
+      if (nx === null || ny === null) return false;
+      const now = clock.now();
+      if (!Number.isFinite(now) || now < drag.nextSendAt || drag.sentSeq >= Number.MAX_SAFE_INTEGER) return false;
+      const nextSeq = drag.sentSeq + 1;
+      const bytes = encoder.encode(JSON.stringify({
+        type: 'SPACE_DRAG_PREVIEW',
+        token,
+        seq: String(nextSeq),
+        x: String(nx),
+        y: String(ny),
+      }));
+      if (bytes.byteLength > maxPreviewBytes) return false;
+      let sent = false;
+      try { sent = sendPreview(bytes) === true; } catch { sent = false; }
+      if (!sent) return false;
+      drag.sentSeq = nextSeq;
+      drag.nextSendAt = now + previewIntervalMs;
+      drag.preview = Object.freeze({ x: nx, y: ny });
+      return true;
+    },
+
+    cancel(token) {
+      releaseSelfIfNotMember();
+      if (closed || !current() || !subscribed || resolveRole() !== 'member') return false;
+      if (parseCounter(token) === null) return false;
+      const drag = active.get(token);
+      if (!drag || drag.peerId !== selfId) return false;
+      return sendJsonControl({ type: 'SPACE_DRAG_CANCEL', token });
+    },
+
+    canFinish(item, x, y, token) {
+      releaseSelfIfNotMember();
+      if (closed || !current() || !subscribed || resolveRole() !== 'member') return false;
+      // Released/expired tokens are still sent for host arbitration of late finishes.
+      if (parseCounter(token) === null) return false;
+      if (normalizeCoordinate(x) === null || normalizeCoordinate(y) === null) return false;
+      return Boolean(findConfirmedLooseItem(item));
+    },
+
+    receiveEvent(input) {
+      if (closed || !current() || !subscribed) return false;
+      const frame = decodeDragEvent(input);
+      if (!frame) return false;
+      if (frame.status === 'granted') {
+        if (Number(frame.token) <= highestGrant || active.size >= maxActiveDrags) return false;
+        if (findActiveForItem(frame.item_id)) return false;
+        highestGrant = Number(frame.token);
+        active.set(frame.token, {
+          token: frame.token,
+          itemId: frame.item_id,
+          peerId: frame.peer_id,
+          receivedSeq: 0,
+          sentSeq: 0,
+          nextSendAt: -Infinity,
+          preview: null,
+        });
+      } else if (frame.status === 'released') {
+        const drag = active.get(frame.token);
+        if (!drag || drag.itemId !== frame.item_id || drag.peerId !== frame.peer_id) return false;
+        active.delete(frame.token);
+      } else if (frame.status === 'denied') {
+        if (frame.token !== '0' || frame.peer_id !== selfId) return false;
+      }
+      emit({
+        status: frame.status,
+        item_id: frame.item_id,
+        peer_id: frame.peer_id,
+        token: frame.token,
+        point: null,
+      });
+      return true;
+    },
+
+    receivePreview(input) {
+      if (closed || !current() || !subscribed) return false;
+      const frame = decodeDragPreview(input);
+      if (!frame) return false;
+      const drag = active.get(frame.token);
+      if (!drag || drag.peerId === selfId || frame.seq <= drag.receivedSeq) return false;
+      drag.receivedSeq = frame.seq;
+      drag.preview = Object.freeze({ x: frame.x, y: frame.y });
+      emit({
+        status: 'preview',
+        item_id: drag.itemId,
+        peer_id: drag.peerId,
+        token: frame.token,
+        point: { x: frame.x, y: frame.y },
+      });
+      return true;
+    },
+
+    reset,
+    close() {
+      if (closed) return;
+      closed = true;
+      reset();
+    },
+  };
+}

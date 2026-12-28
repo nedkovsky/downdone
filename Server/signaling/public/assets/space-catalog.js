@@ -30,7 +30,7 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
   let current, latest, version;
   let expected = 0, bytes = 0, restarts = 0;
   let committed = -1n, wanted = -1n, generationFloor = -1n;
-  let awaiting = false, draftZoneCommands = false, draftCursors = false;
+  let awaiting = false, draftZoneCommands = false, draftCursors = false, draftDrag = false;
   const items = new Set(), zones = new Set();
 
   function request() {
@@ -46,6 +46,7 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
     expected = 0;
     draftZoneCommands = false;
     draftCursors = false;
+    draftDrag = false;
     items.clear();
     zones.clear();
   }
@@ -150,11 +151,13 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
       }
       resetDraft();
       draftCursors = v2 && page.cursor_version === 1;
+      draftDrag = draftCursors && page.drag_version === 1;
       draftZoneCommands = v2 && page.zone_commands_version === 1;
       current = { revision, space: { title: space.title, preferred_view: space.preferred_view }, items: [], zones: [],
         ...(v2 && { catalog_version: 2, space_id: page.space_id, access_generation: generation }) };
     }
     if (!v2 || page.cursor_version !== 1) draftCursors = false;
+    if (!draftCursors || page.drag_version !== 1) draftDrag = false;
     if (!v2 || page.zone_commands_version !== 1) draftZoneCommands = false;
     if (!current || offset !== expected || revision !== current.revision || generation !== current.access_generation ||
         (v2 && page.space_id !== current.space_id) || current.space.title !== space.title ||
@@ -216,6 +219,7 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
       if (page.next !== undefined) return request();
       if (BigInt(page.revision) < wanted) return restart();
       if (draftCursors) current.cursor_version = 1;
+      if (draftDrag) current.drag_version = 1;
       latest = draftZoneCommands ? { ...current, zone_commands_version: 1 } : current;
       resetDraft();
       awaiting = false;

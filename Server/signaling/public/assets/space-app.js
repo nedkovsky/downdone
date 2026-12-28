@@ -5,6 +5,7 @@
 
 import { buildSpaceMove, canMoveCard, createSpaceZoneSender, signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
 import { connectCursorGuest } from './space-cursor.js';
+import { createDragGuest, isDragEventFrame, isDragPreviewFrame } from './space-drag.js';
 import { createCatalogReader } from './space-catalog.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
@@ -301,6 +302,8 @@ async function initGuestApp() {
     pendingFileResolvers: new Map(),
     role: 'viewer',
     move: null,
+    beginDrag: null, previewDrag: null, cancelDrag: null, finishDrag: null,
+    dragPosition: null, activeDrags: null, dragSubscribed: null, onDrag: null,
     publishCursor: null, hideCursor: null, onCursor: null,
   };
 
@@ -543,14 +546,25 @@ async function initGuestApp() {
     let moveTimeout;
     let zoneSender = null;
     let cursors;
+    let drags = null;
     const candidates = [];
+    const settleMove = (result) => {
+      const pending = movePending;
+      if (!pending) return;
+      clearTimeout(moveTimeout);
+      movePending = null;
+      pending.resolve?.(result);
+    };
     const stop = (detail) => {
       if (state.ws !== ws) return;
       clearTimeout(timer);
-      clearTimeout(moveTimeout);
-      movePending = null;
+      settleMove({ id: movePending?.id ?? null, status: 'ended' });
+      drags?.close();
+      drags = null;
       cursors?.close();
       state.publishCursor = state.hideCursor = null;
+      state.beginDrag = state.previewDrag = state.cancelDrag = state.finishDrag = null;
+      state.dragPosition = state.activeDrags = state.dragSubscribed = null;
       zoneSender?.reset();
       zoneSender = null;
       state.move = null;
@@ -655,9 +669,35 @@ async function initGuestApp() {
             pc, selfId: join.deviceId, role: state.role, spaceId: parsed.spaceId,
             current: () => state.ws === ws && state.dc === dc && dc.readyState === 'open',
             onCursor: frame => state.onCursor?.(frame),
+            onMessage: data => (drags ? (drags.receivePreview(data) || isDragPreviewFrame(data)) : false),
+            onDetach: () => drags?.reset(),
+          });
+          drags = createDragGuest({
+            selfId: join.deviceId,
+            role: () => state.role,
+            spaceId: parsed.spaceId,
+            current: () => state.ws === ws && state.dc === dc && dc.readyState === 'open',
+            sendControl: frame => {
+              if (state.ws !== ws || state.dc !== dc || dc.readyState !== 'open') return false;
+              dc.send(frame);
+              return true;
+            },
+            sendPreview: bytes => cursors.sendUnordered(bytes),
+            isPreviewOpen: () => cursors.isOpen(),
+            isUnorderedAttached: () => cursors.isAttached(),
+            onDrag: event => {
+              state.onDrag?.(event);
+              dom.boardContainer?.dispatchEvent(new CustomEvent('space-drag', { detail: { ...event } }));
+            },
           });
           state.publishCursor = cursors.publish;
           state.hideCursor = cursors.hide;
+          state.beginDrag = item => drags?.begin(item) ?? false;
+          state.previewDrag = (token, x, y) => drags?.preview(token, x, y) ?? false;
+          state.cancelDrag = token => drags?.cancel(token) ?? false;
+          state.dragPosition = itemOrId => drags?.displayPosition(itemOrId) ?? null;
+          state.activeDrags = () => drags?.activeDrags() ?? [];
+          state.dragSubscribed = () => drags?.subscribed() ?? false;
           const reader = createCatalogReader(frame => {
             clearTimeout(timer);
             timer = setTimeout(() => stop('Catalog timed out.'), 30000);
@@ -667,6 +707,7 @@ async function initGuestApp() {
             state.items = catalog.items;
             state.zones = catalog.zones;
             cursors.sync(catalog);
+            drags?.sync(catalog);
             zoneSender?.onCatalogPublished(catalog);
             if (dom.heading) dom.heading.textContent = catalog.space.title;
             if (catalog.space.preferred_view === 'board') state.viewMode = 'board';
@@ -682,39 +723,58 @@ async function initGuestApp() {
           state.sendZoneCommand = (command) => zoneSender.send(command);
           state.retryZoneCommand = (prepared) => zoneSender.retry(prepared);
           const refresh = () => reader.refresh();
-          state.move = async (item, x, y) => {
-            if (state.ws !== ws || dc.readyState !== 'open' || movePending || zoneSender?.isBusy() ||
-                !reader.currentItem(item) || !canMoveCard(state.role, item)) return;
-            movePending = {};
+          const resolveMoveItem = (item) => {
+            const catalog = reader.currentCatalog();
+            if (!catalog || !item || item.deleted || item.zone_id != null) return null;
+            const cur = catalog.items.find(row => row?.item_id === item.item_id);
+            if (!cur || cur.deleted || cur.zone_id != null ||
+                cur.item_revision !== item.item_revision ||
+                cur.access_generation !== item.access_generation ||
+                !canMoveCard(state.role, cur)) return null;
+            return cur;
+          };
+          const submitMove = async (item, x, y, dragToken = undefined) => {
+            if (state.ws !== ws || dc.readyState !== 'open' || movePending || zoneSender?.isBusy()) return null;
+            const cur = resolveMoveItem(item);
+            if (!cur) return null;
+            if (dragToken !== undefined && !drags?.canFinish(cur, x, y, dragToken)) return null;
+            let resolveResult;
+            const resultPromise = new Promise(resolve => { resolveResult = resolve; });
+            movePending = { id: null, resolve: resolveResult };
             try {
-              const { id, frame } = await buildSpaceMove(join, state.role, item, x, y);
-              if (state.ws !== ws) {
-                movePending = null;
-                return;
+              const { id, frame } = await buildSpaceMove(join, state.role, cur, x, y, dragToken);
+              if (state.ws !== ws || dc.readyState !== 'open' || zoneSender?.isBusy()) {
+                settleMove(null);
+                return null;
               }
-              if (zoneSender?.isBusy()) {
-                movePending = null;
-                return;
-              }
-              if (!reader.currentItem(item)) {
-                movePending = null;
+              const stillCurrent = resolveMoveItem(cur);
+              if (!stillCurrent || (dragToken !== undefined && !drags?.canFinish(stillCurrent, x, y, dragToken))) {
+                settleMove(null);
                 dom.statusLine.textContent = 'The card changed. Try moving it again.';
-                return;
+                return null;
               }
               movePending.id = id;
               dc.send(frame);
               dom.statusLine.textContent = 'Waiting for the organizer to confirm the move…';
               moveTimeout = setTimeout(() => {
-                movePending = null;
-                if (state.ws !== ws) return;
+                if (state.ws !== ws) {
+                  settleMove({ id, status: 'ended' });
+                  return;
+                }
+                settleMove({ id, status: 'timeout' });
                 dom.statusLine.textContent = 'Move not confirmed. Refreshing the board.';
                 refresh();
               }, 10000);
+              return await resultPromise;
             } catch {
-              movePending = null;
+              settleMove(null);
               if (state.ws === ws) dom.statusLine.textContent = 'Could not send the move.';
+              return null;
             }
           };
+          state.move = (item, x, y) => submitMove(item, x, y);
+          state.finishDrag = (item, x, y, dragToken) =>
+            typeof dragToken === 'string' ? submitMove(item, x, y, dragToken) : Promise.resolve(null);
           dc.addEventListener('close', () => {
             if (state.ws === ws) stop('Catalog connection closed.');
           });
@@ -728,6 +788,7 @@ async function initGuestApp() {
           dc.addEventListener('message', (dcEv) => {
             try {
               if (state.ws !== ws) return;
+              if (drags && (drags.receiveEvent(dcEv.data) || isDragEventFrame(dcEv.data))) return;
               const inner = reader.read(dcEv.data);
               if (inner === undefined) return;
               if (inner.type === 'SPACE_ZONE_RESULT') {
@@ -736,14 +797,16 @@ async function initGuestApp() {
               }
               if (inner.type === 'SPACE_MOVE_RESULT') {
                 if (!movePending?.id || inner.id !== movePending.id) return;
-                clearTimeout(moveTimeout);
-                movePending = null;
+                const moveId = movePending.id;
                 if (inner.status === 'applied') {
+                  settleMove({ id: moveId, status: 'applied' });
                   dom.statusLine.textContent = 'Move confirmed.';
                 } else if (inner.status === 'duplicate') {
+                  settleMove({ id: moveId, status: 'duplicate' });
                   dom.statusLine.textContent = 'Move already received.';
                   refresh();
                 } else if (inner.status === 'conflict' || inner.status === 'denied') {
+                  settleMove({ id: moveId, status: inner.status });
                   dom.statusLine.textContent = inner.status === 'conflict'
                     ? 'The card changed. Refreshing the board.'
                     : 'The organizer declined this move.';
