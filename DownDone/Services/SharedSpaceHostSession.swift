@@ -364,11 +364,137 @@ actor SharedSpaceHostSession {
         var sentRevision: UInt64?
         var sentSequence: UInt64?
         var notifiedRevision: UInt64?
+        var cursorBinding: SpaceCursor.Binding?
+        var cursorTask: Task<Void, Never>?
     }
     private var channels: [String: Channel] = [:]
     private var iceServers: [String] = []
 
+    // Only a complete authorized snapshot may enroll a peer. The session actor
+    // serializes cursor delivery with revocation, replacement and shutdown.
+    private var cursorRelay = SpaceCursor.Relay()
+    private var cursorGeneration: UInt64?
+    private var cursorOwner: SpaceCursor.Binding?
+    private var cursorOwnerSequence: UInt64 = 0
+    private var cursorReceiver = SpaceCursor.Receiver()
+    private var cursorWake: Task<Void, Never>?
+    private var cursorDeadline: UInt64?
+    private var cursorHandler: (@Sendable (String, SpaceCursor.Frame?) -> Void)?
+
+    func setCursorHandler(_ handler: (@Sendable (String, SpaceCursor.Frame?) -> Void)?) {
+        cursorHandler = handler
+    }
+
+    @discardableResult
+    func publishCursor(_ point: SpaceCursor.Point?) -> Bool {
+        guard let owner = cursorOwner, cursorRelay.active(owner),
+              point?.valid != false, cursorOwnerSequence < SpaceCursor.maxCounter else { return false }
+        cursorOwnerSequence += 1
+        guard let bytes = SpaceCursor.Frame(seq: cursorOwnerSequence, point: point, identity: nil).encoded() else { return false }
+        routeCursor(bytes, from: owner)
+        return cursorRelay.active(owner)
+    }
+
+    private func updateCursorGeneration(_ generation: UInt64) {
+        guard cursorGeneration != generation else { return }
+        cursorGeneration = generation
+        cursorRelay.clear()
+        cursorOwner = nil
+        for id in cursorReceiver.expire(at: UInt64.max) { cursorHandler?(id, nil) }
+        scheduleCursors()
+    }
+
+    private func enableCursors(_ id: String, document doc: SharedSpaceDocument) {
+        let room = invite.spaceId, generation = doc.space.accessGeneration
+        guard let ch = channels[id], ch.verified, ch.catalogVersion == 2, ch.nextOffset == nil,
+              let transport = ch.transport as? any SpaceCursorTransport,
+              let peer = doc.members.first(where: { $0.deviceId == id && $0.status == .approved &&
+                  $0.accessGeneration == generation && $0.publicKeyB64 == ch.verifiedKey && $0.role != .organizer }),
+              let owner = doc.members.first(where: { $0.deviceId == organizer && $0.status == .approved &&
+                  $0.accessGeneration == generation && $0.role == .organizer }) else { return }
+        let expiry = doc.space.expiresAtMs.map { limit in
+            SpaceCursor.now + UInt64(max(0, limit - Int64(Date().timeIntervalSince1970 * 1000)))
+        }
+        cursorRelay.activate(room: room, generation: generation, expiresAt: expiry)
+        if cursorOwner.map({ cursorRelay.active($0) }) != true {
+            cursorOwner = cursorRelay.admit(peerID: organizer, name: owner.displayName,
+                                           canWrite: true, room: room, generation: generation)
+        }
+        if let binding = ch.cursorBinding, cursorRelay.active(binding) { return }
+        do { try transport.enableCursorChannel(initiator: false) } catch { return }
+        guard let binding = cursorRelay.admit(peerID: id, name: peer.displayName,
+                                              canWrite: peer.role == .member, room: room, generation: generation) else { return }
+        channels[id]?.cursorBinding = binding
+        if ch.cursorTask != nil { return }
+        let nonce = ch.nonce
+        channels[id]?.cursorTask = Task { [weak self] in
+            for await bytes in transport.cursorMessages {
+                guard !Task.isCancelled, let self else { return }
+                await self.receiveCursor(bytes, id: id, nonce: nonce)
+            }
+            await self?.detachCursor(id, nonce: nonce)
+        }
+    }
+
+    private func receiveCursor(_ bytes: Data, id: String, nonce: String) {
+        guard let ch = channels[id], ch.nonce == nonce, ch.nextOffset == nil, ch.catalogVersion == 2,
+              let binding = ch.cursorBinding else { return }
+        routeCursor(bytes, from: binding)
+    }
+
+    private func routeCursor(_ bytes: Data, from binding: SpaceCursor.Binding) {
+        if let delivery = cursorRelay.receive(bytes, from: binding, at: SpaceCursor.now) {
+            deliverCursor(delivery)
+        }
+        scheduleCursors()
+    }
+
+    private func deliverCursor(_ delivery: SpaceCursor.Delivery) {
+        guard let data = delivery.frame.encoded(), let author = delivery.frame.identity else { return }
+        for target in delivery.recipients where cursorRelay.active(target) {
+            if target == cursorOwner {
+                if let frame = cursorReceiver.receive(data, selfID: organizer, at: SpaceCursor.now) {
+                    cursorHandler?(author.peerID, frame.point == nil ? nil : frame)
+                }
+            } else if let ch = channels[target.peerID], ch.cursorBinding == target, ch.nextOffset == nil, ch.catalogVersion == 2,
+                      let transport = ch.transport as? any SpaceCursorTransport {
+                _ = transport.sendCursor(data)
+            }
+        }
+    }
+
+    private func scheduleCursors() {
+        let next = [cursorRelay.nextDeadline, cursorReceiver.nextDeadline].compactMap { $0 }.min()
+        guard let next, cursorDeadline.map({ $0 > next }) ?? true else { return }
+        cursorWake?.cancel()
+        cursorDeadline = next
+        cursorWake = Task { [weak self] in
+            let now = SpaceCursor.now
+            if next > now { try? await Task.sleep(for: .milliseconds(Int64(next - now))) }
+            guard !Task.isCancelled else { return }
+            await self?.flushCursors()
+        }
+    }
+
+    private func flushCursors() {
+        cursorDeadline = nil
+        cursorWake = nil
+        let now = SpaceCursor.now
+        for delivery in cursorRelay.flush(at: now) { deliverCursor(delivery) }
+        for id in cursorReceiver.expire(at: now) { cursorHandler?(id, nil) }
+        scheduleCursors()
+    }
+
+    private func detachCursor(_ id: String, nonce: String) {
+        guard let ch = channels[id], ch.nonce == nonce else { return }
+        ch.cursorTask?.cancel()
+        channels[id]?.cursorTask = nil
+        channels[id]?.cursorBinding = nil
+        if let binding = ch.cursorBinding, let hide = cursorRelay.revoke(binding) { deliverCursor(hide) }
+    }
+
     private func closeChannel(_ id: String) {
+        if let nonce = channels[id]?.nonce { detachCursor(id, nonce: nonce) }
         channels.removeValue(forKey: id)?.transport.close()
     }
 
@@ -479,6 +605,13 @@ actor SharedSpaceHostSession {
                     case .denied:
                         response["status"] = "denied"
                     }
+                    // The guest starts a 50 ms recovery timer at ACK. Read the
+                    // sender's authorized snapshot first, then send ACK and its
+                    // change consecutively, before loading any other reader.
+                    let senderDocument = appliedRevision.flatMap { _ in
+                        try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
+                                                       nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+                    }
                     if let active = channels[id], active.nonce == nonce {
                         do {
                             let replyData = try JSONEncoder().encode(response)
@@ -492,7 +625,7 @@ actor SharedSpaceHostSession {
                         }
                     }
                     if let rev = appliedRevision {
-                        catalogChanged(rev)
+                        publishChanges(rev, sender: id, senderDocument: senderDocument)
                         await notify?()
                     }
                     return channels[id]?.nonce == nonce
@@ -524,7 +657,7 @@ actor SharedSpaceHostSession {
                 }
                 let page = try Self.catalogPage(doc, offset: offset, includeZones: version == 2,
                                                 maxBytes: channel.transport.negotiatedMaxMessageSize)
-                try channel.transport.send(page.data)
+                updateCursorGeneration(doc.space.accessGeneration)
                 channels[id]?.catalogVersion = version
                 channels[id]?.nextOffset = page.next
                 channels[id]?.sentGeneration = doc.space.accessGeneration
@@ -532,6 +665,8 @@ actor SharedSpaceHostSession {
                 channels[id]?.sentSequence = doc.opLog.last?.sequence ?? doc.compactedThroughSequence ?? 0
                 let prevNotified = channels[id]?.notifiedRevision ?? 0
                 channels[id]?.notifiedRevision = max(prevNotified, doc.space.catalogRevision)
+                if page.next == nil && version == 2 { enableCursors(id, document: doc) }
+                try channel.transport.send(page.data)
             case .dataChannelClosed, .error: throw Failure.invalidMessage
             default: break
             }
@@ -603,15 +738,22 @@ actor SharedSpaceHostSession {
 
     // No catalog metadata is sent until a verified guest has requested its first page.
     func catalogChanged(_ revision: UInt64) {
-        for (id, channel) in channels {
-            guard channel.verified, let sent = channel.sentRevision,
+        publishChanges(revision, sender: nil, senderDocument: nil)
+    }
+
+    private func publishChanges(_ revision: UInt64, sender: String?, senderDocument: SharedSpaceDocument?) {
+        var ids = Array(channels.keys)
+        if let sender, let index = ids.firstIndex(of: sender) { ids.swapAt(0, index) }
+        for id in ids {
+            guard let channel = channels[id], channel.verified, let sent = channel.sentRevision,
                   max(sent, channel.notifiedRevision ?? 0) < revision else { continue }
             do {
-                let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
-                                                         nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+                let doc = try (id == sender ? senderDocument : nil) ?? access.authorizedDocument(
+                    spaceId: invite.spaceId, requesterDeviceId: id, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
                 guard doc.members.contains(where: { $0.deviceId == id && $0.publicKeyB64 == channel.verifiedKey }) else {
                     throw Failure.invalidMessage
                 }
+                updateCursorGeneration(doc.space.accessGeneration)
                 let maxFrameBytes = min(65_536, channel.transport.negotiatedMaxMessageSize,
                                         SharedSpaceLimits.current.maxMessageBytes)
                 if channel.nextOffset == nil, channel.catalogVersion == 2,
@@ -698,6 +840,7 @@ actor SharedSpaceHostSession {
         if includeZones {
             frame["catalog_version"] = 2
             frame["zone_commands_version"] = 1
+            frame["cursor_version"] = 1
             frame["space_id"] = doc.space.spaceId
             frame["access_generation"] = String(doc.space.accessGeneration)
             frame["zones"] = []
@@ -744,6 +887,14 @@ actor SharedSpaceHostSession {
 
     func stop() {
         for id in Array(channels.keys) { closeChannel(id) }
+        cursorWake?.cancel()
+        cursorWake = nil
+        cursorDeadline = nil
+        cursorOwner = nil
+        cursorRelay.clear()
+        for id in cursorReceiver.expire(at: UInt64.max) { cursorHandler?(id, nil) }
+        cursorReceiver = SpaceCursor.Receiver()
+        cursorHandler = nil
         socket.cancel(with: .goingAway, reason: nil)
         notify = nil
         pendingRequests.removeAll()

@@ -124,6 +124,15 @@ protocol P2PDataChannelTransport: AnyObject, Sendable {
     func close()
 }
 
+/// Optional, lossy side channel on an existing space connection. Only the guest
+/// initiates it, after catalog negotiation. Failure never closes the catalog.
+protocol SpaceCursorTransport: P2PDataChannelTransport {
+    func enableCursorChannel(initiator: Bool) throws
+    var cursorMessages: AsyncStream<Data> { get }
+    func sendCursor(_ data: Data) -> Bool
+    var cursorOpen: Bool { get }
+}
+
 extension P2PDataChannelTransport {
     var selectedRoute: P2PTransportRoute? { nil }
 
@@ -156,6 +165,7 @@ enum P2PDefaultTransport {
     }
 
     static let spaceLabel = "downdone-space-v1"
+    static let cursorLabel = "downdone-space-cursor-v1"
 
     static func makeSpaceTransport(iceServers: [String]) throws -> any P2PDataChannelTransport {
         #if DOWNDONE_WEBRTC_LINKED

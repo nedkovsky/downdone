@@ -40,6 +40,13 @@ actor SharedSpaceGuestSession {
     private var organizer: String?
     private var challenge: String?
     private var catalogTransport: (any P2PDataChannelTransport)?
+    private var cursorHandler: (@Sendable (String, SpaceCursor.Frame?) -> Void)?
+    private var cursorStream: Task<Void, Never>?
+    private var cursorTimer: Task<Void, Never>?
+    private var cursorDeadline: UInt64?
+    private var cursorSender = SpaceCursor.Publisher()
+    private var cursorReceiver = SpaceCursor.Receiver()
+    private var cursorGeneration: UInt64?
     private var moves = Set<String>()
     private var moveTimers = [String: Task<Void, Never>]()
     private var expiredMoves = Set<String>()
@@ -302,6 +309,7 @@ extension SharedSpaceGuestSession {
         let zones: [CatalogZone]
         let accessGeneration: UInt64?
         let supportsZoneCommands: Bool
+        let supportsCursors: Bool
 
         init(
             revision: UInt64,
@@ -311,7 +319,7 @@ extension SharedSpaceGuestSession {
             items: [CatalogItem],
             zones: [CatalogZone],
             accessGeneration: UInt64?,
-            supportsZoneCommands: Bool = false
+            supportsZoneCommands: Bool = false, supportsCursors: Bool = false
         ) {
             self.revision = revision
             self.title = title
@@ -321,6 +329,7 @@ extension SharedSpaceGuestSession {
             self.zones = zones
             self.accessGeneration = accessGeneration
             self.supportsZoneCommands = supportsZoneCommands
+            self.supportsCursors = supportsCursors
         }
     }
 
@@ -362,6 +371,7 @@ extension SharedSpaceGuestSession {
         let items: [CatalogItem]
         let catalogVersion: Int?
         let zoneCommandsVersion: OptionalZoneCommandsVersion?
+        let cursorVersion: OptionalZoneCommandsVersion?
         let zones: [CatalogZone]?
         let spaceId, accessGeneration: String?
     }
@@ -378,6 +388,7 @@ extension SharedSpaceGuestSession {
         private var restarts = 0
         private var bytes = 0
         private var draftZoneCommands = false
+        private var draftCursors = false
         private var ids = Set<String>()
         private var zoneIds = Set<String>()
         private var items = [CatalogItem]()
@@ -432,8 +443,10 @@ extension SharedSpaceGuestSession {
                   incomingZones.isEmpty || offset == zones.count,
                   zones.count + incomingZones.count <= limits.maxItemsPerSpace else { throw Failure.invalidMessage }
             if frame.offset == 0 {
+                draftCursors = true
                 draftZoneCommands = (frame.catalogVersion == 2) && (frame.zoneCommandsVersion?.isV1 == true)
             }
+            draftCursors = draftCursors && frame.catalogVersion == 2 && frame.cursorVersion?.isV1 == true
             if frame.catalogVersion != 2 || frame.zoneCommandsVersion?.isV1 != true {
                 draftZoneCommands = false
             }
@@ -475,7 +488,7 @@ extension SharedSpaceGuestSession {
             return .complete(Snapshot(revision: rev, title: frame.space.title,
                                       preferredView: frame.space.preferredView, pageCount: pageCount,
                                       items: items, zones: zones, accessGeneration: access,
-                                      supportsZoneCommands: draftZoneCommands))
+                                      supportsZoneCommands: draftZoneCommands, supportsCursors: draftCursors))
         }
     }
 
@@ -527,7 +540,99 @@ extension SharedSpaceGuestSession {
         }
     }
 
+    func setCursorHandler(_ handler: (@Sendable (String, SpaceCursor.Frame?) -> Void)?) {
+        cursorHandler = handler
+    }
+
+    private func clearCursors() {
+        cursorTimer?.cancel()
+        cursorTimer = nil
+        cursorDeadline = nil
+        cursorGeneration = nil
+        // The same DCEP channel survives a generation refresh. Keep counter and
+        // replay protection until the entire transport ends.
+        cursorSender.discardPending()
+        for peer in cursorReceiver.expire(at: UInt64.max) { cursorHandler?(peer, nil) }
+    }
+
+    private func configureCursors(_ snapshot: Snapshot) {
+        guard let transport = catalogTransport as? any SpaceCursorTransport,
+              let generation = snapshot.accessGeneration, snapshot.supportsCursors,
+              stopped == nil else { clearCursors(); return }
+        if cursorGeneration != generation {
+            clearCursors()
+            cursorGeneration = generation
+        }
+        guard cursorStream == nil else { return }
+        do { try transport.enableCursorChannel(initiator: true) }
+        catch { clearCursors(); return }
+        cursorStream = Task { [weak self] in
+            for await data in transport.cursorMessages {
+                guard !Task.isCancelled, let self else { return }
+                await self.receiveCursor(data)
+            }
+            await self?.clearCursors()
+        }
+    }
+
+    private func receiveCursor(_ data: Data) {
+        guard stopped == nil, cursorGeneration != nil,
+              let frame = cursorReceiver.receive(data, selfID: identity.deviceId, at: SpaceCursor.now),
+              let author = frame.identity else { return }
+        cursorHandler?(author.peerID, frame.point == nil ? nil : frame)
+        scheduleCursorTimer()
+    }
+
+    func canPublishCursor() -> Bool {
+        stopped == nil && guestRole == .member && cursorGeneration != nil &&
+            (catalogTransport as? any SpaceCursorTransport)?.cursorOpen == true
+    }
+
+    @discardableResult
+    func publishCursor(_ point: SpaceCursor.Point?) -> Bool {
+        guard point?.valid != false, canPublishCursor() else { return false }
+        cursorSender.offer(point, at: SpaceCursor.now)
+        return flushCursors()
+    }
+
+    @discardableResult
+    private func flushCursors() -> Bool {
+        let time = SpaceCursor.now
+        for peer in cursorReceiver.expire(at: time) { cursorHandler?(peer, nil) }
+        defer { scheduleCursorTimer() }
+        guard let frame = cursorSender.take(at: time) else { return true }
+        guard canPublishCursor(), let data = frame.encoded(),
+              let transport = catalogTransport as? any SpaceCursorTransport else { return false }
+        return transport.sendCursor(data)
+    }
+
+    private func scheduleCursorTimer() {
+        let deadline = [cursorSender.nextDeadline, cursorReceiver.nextDeadline].compactMap { $0 }.min()
+        guard deadline != cursorDeadline else { return }
+        cursorTimer?.cancel()
+        cursorDeadline = deadline
+        guard let deadline else { cursorTimer = nil; return }
+        let time = SpaceCursor.now
+        cursorTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(deadline > time ? deadline - time : 0)) }
+            catch { return }
+            guard !Task.isCancelled, let self else { return }
+            await self.cursorTimerFired()
+        }
+    }
+
+    private func cursorTimerFired() {
+        cursorDeadline = nil
+        flushCursors()
+    }
+
     private func resetZoneState() {
+        cursorStream?.cancel()
+        cursorStream = nil
+        clearCursors()
+        cursorSender = SpaceCursor.Publisher()
+        cursorReceiver = SpaceCursor.Receiver()
+        cursorHandler = nil
         catalogEpoch &+= 1
         catalogRefreshing = true
         latestSnapshot = nil
@@ -1080,7 +1185,7 @@ extension SharedSpaceGuestSession {
             items: nextItems,
             zones: nextZones,
             accessGeneration: previous.accessGeneration,
-            supportsZoneCommands: previous.supportsZoneCommands
+            supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors
         )
     }
 
@@ -1271,7 +1376,7 @@ extension SharedSpaceGuestSession {
                     let snapshot = Snapshot(revision: revision, title: previous.title,
                         preferredView: previous.preferredView, pageCount: 0, items: items,
                         zones: previous.zones, accessGeneration: previous.accessGeneration,
-                        supportsZoneCommands: previous.supportsZoneCommands)
+                        supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors)
                     delivered = revision
                     latestSnapshot = snapshot
                     handleZoneCatalogPublished(revision)
@@ -1300,6 +1405,7 @@ extension SharedSpaceGuestSession {
                     }
                 }
                 latestSnapshot = snapshot
+                configureCursors(snapshot)
                 delivered = snapshot.revision
                 catalogRefreshing = false
                 activeReader = nil

@@ -2406,6 +2406,7 @@ struct VerifyStage7Spaces {
         for (i, expected) in frames.enumerated() {
             var withCaps = expected
             withCaps["zone_commands_version"] = 1
+            withCaps["cursor_version"] = 1
             let limit = try encode(withCaps).count
             let produced = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit)
             let object = try JSONSerialization.jsonObject(with: produced.data) as! NSDictionary
@@ -4228,7 +4229,17 @@ struct VerifyStage7Spaces {
         }
     }
 
-    private final class MockZoneTransport: P2PDataChannelTransport, @unchecked Sendable {
+    private final class MockZoneTransport: SpaceCursorTransport, @unchecked Sendable {
+        let cursorPipe = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        var cursorMessages: AsyncStream<Data> { cursorPipe.stream }
+        var cursorOpen: Bool { isOpen }
+        private var cursorFrames: [Data] = []
+        func enableCursorChannel(initiator: Bool) throws {}
+        func sendCursor(_ data: Data) -> Bool {
+            lock.withLock { cursorFrames.append(data) }
+            return true
+        }
+        func cursors() -> [Data] { lock.withLock { cursorFrames } }
         let events: AsyncStream<P2PTransportEvent>
         private let lock = NSLock()
         private(set) var open = true
@@ -4616,6 +4627,18 @@ struct VerifyStage7Spaces {
         check(await host.deliverTestEvent(.dataChannelMessage(syncV2), id: m1.deviceId, nonce: "n1"), "m1 v2 sync ok")
         check(await host.deliverTestEvent(.dataChannelMessage(syncV2), id: m2.deviceId, nonce: "n2"), "m2 v2 sync ok")
         t1.clear(); t2.clear()
+
+        let sample = try encodeFrame(["type": "SPACE_CURSOR", "v": 1, "seq": 1, "x": 42, "y": -3])
+        t1.cursorPipe.continuation.yield(sample)
+        for _ in 0..<100 where t2.cursors().isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let cursor = t2.cursors().first.flatMap { SpaceCursor.Frame.decode($0, fromHost: true) }
+        check(cursor?.identity?.peerID == m1.deviceId && cursor?.point?.x == 42,
+              "cursor relay supplies verified peer identity")
+        check(t1.cursors().isEmpty && tv1.cursors().isEmpty && t1.snapshot().isEmpty && t2.snapshot().isEmpty,
+              "cursor skips sender, uninitialized reader and reliable channels")
+        t1.cursorPipe.continuation.finish()
+        for _ in 0..<100 where t2.cursors().count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        check(t2.cursors().count == 2 && t1.isOpen, "cursor disconnect hides peer and keeps catalog open")
 
         let opEnc = String(decoding: try JSONEncoder().encode(validMove), as: UTF8.self)
         let cmdFrame = try encodeFrame(["type": "SPACE_ZONE_COMMAND", "operation": opEnc])

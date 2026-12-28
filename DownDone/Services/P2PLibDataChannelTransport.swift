@@ -63,7 +63,7 @@ private enum P2PRtcGlobalLogger {
 /// Производственная обёртка над `libdatachannel` (v0.24.8, C API `rtc/rtc.h`).
 /// Строго STUN-only, потокобезопасная таблица хендлов, защита от дублирующегося DataChannel,
 /// проверка `rtcIsOpen`, backpressure и безопасный teardown.
-final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Sendable {
+final class P2PLibDataChannelTransport: SpaceCursorTransport, @unchecked Sendable {
     static let configuredMaxMessageSize: Int32 = 262_144
 
     private let lock = NSLock()
@@ -72,6 +72,14 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
 
     private var pc: Int32 = -1
     private var dc: Int32 = -1
+    // Serialize native cursor operations with teardown. C callbacks only take
+    // the state lock, since callbacks may run synchronously during setup.
+    private let cursorOperations = NSLock()
+    private var cursorDC: Int32 = -1
+    private var cursorInitiator: Bool?
+    private var cursorEnded = false
+    private let cursorPipe = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(32))
+    var cursorMessages: AsyncStream<Data> { cursorPipe.stream }
     private var _isClosed = false
     private var _isDeleted = false
     private var didFireOpen = false
@@ -396,6 +404,104 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
         destroyResources()
     }
 
+    // MARK: - Ephemeral space cursor channel
+
+    func enableCursorChannel(initiator: Bool) throws {
+        cursorOperations.lock()
+        defer { cursorOperations.unlock() }
+        let handle = try lock.withLock { () throws -> Int32 in
+            guard expectedLabel == P2PDefaultTransport.spaceLabel, !_isClosed, !cursorEnded,
+                  pc >= 0, dc >= 0, didFireOpen else { throw P2PShareError.transportUnavailable }
+            if let cursorInitiator {
+                guard cursorInitiator == initiator else { throw P2PShareError.transportUnavailable }
+                return -1
+            }
+            cursorInitiator = initiator
+            return pc
+        }
+        guard initiator, handle >= 0 else { return }
+        var options = rtcDataChannelInit()
+        options.reliability.unordered = true
+        options.reliability.unreliable = true
+        options.reliability.maxRetransmits = 0
+        let id = P2PDefaultTransport.cursorLabel.withCString { rtcCreateDataChannelEx(handle, $0, &options) }
+        guard id >= 0, attachCursor(id, initiatedLocally: true) else {
+            lock.withLock { cursorEnded = true }
+            cursorPipe.continuation.finish()
+            throw P2PShareError.transportUnavailable
+        }
+    }
+
+    private var activeCursor: Int32 {
+        lock.withLock { _isClosed || cursorEnded ? -1 : cursorDC }
+    }
+
+    var cursorOpen: Bool {
+        cursorOperations.withLock {
+            let id = activeCursor
+            return id >= 0 && rtcIsOpen(id)
+        }
+    }
+
+    func sendCursor(_ data: Data) -> Bool {
+        guard (1...1024).contains(data.count) else { return false }
+        return cursorOperations.withLock {
+            let id = activeCursor
+            guard id >= 0, rtcIsOpen(id), (0..<8192).contains(rtcGetBufferedAmount(id)),
+                  rtcMaxMessageSize(id) >= Int32(data.count) else { return false }
+            return data.withUnsafeBytes {
+                rtcSendMessage(id, $0.bindMemory(to: CChar.self).baseAddress, Int32(data.count)) >= 0
+            }
+        }
+    }
+
+    private func finishCursor(_ id: Int32) {
+        let finish = lock.withLock {
+            guard cursorDC == id, !cursorEnded else { return false }
+            cursorEnded = true
+            return true
+        }
+        if finish { cursorPipe.continuation.finish() }
+    }
+
+    /// Called with cursorOperations held. Keep an accepted handle until
+    /// teardown, including after a remote close, so it cannot be replaced.
+    private func attachCursor(_ id: Int32, initiatedLocally: Bool) -> Bool {
+        var options = rtcReliability()
+        guard rtcGetDataChannelReliability(id, &options) >= 0,
+              options.unordered, options.unreliable,
+              options.maxPacketLifeTime == 0, options.maxRetransmits == 0,
+              lock.withLock({
+                  guard !_isClosed, !cursorEnded, cursorDC < 0,
+                        cursorInitiator == initiatedLocally else { return false }
+                  cursorDC = id
+                  return true
+              }) else {
+            _ = rtcClose(id)
+            _ = rtcDeleteDataChannel(id)
+            return false
+        }
+        P2PRtcHandleTable.shared.register(handle: id, transport: self)
+        let closed = rtcSetClosedCallback(id) { handle, _ in
+            P2PRtcHandleTable.shared.lookup(handle: handle)?.finishCursor(handle)
+        }
+        let error = rtcSetErrorCallback(id) { handle, _, _ in
+            P2PRtcHandleTable.shared.lookup(handle: handle)?.finishCursor(handle)
+        }
+        let message = rtcSetMessageCallback(id) { handle, bytes, size, _ in
+            guard size > 0, size <= 1024, let bytes,
+                  let transport = P2PRtcHandleTable.shared.lookup(handle: handle),
+                  transport.activeCursor == handle else { return }
+            transport.cursorPipe.continuation.yield(Data(bytes: bytes, count: Int(size)))
+        }
+        guard closed >= 0, error >= 0, message >= 0, !rtcIsClosed(id) else {
+            finishCursor(id)
+            _ = rtcClose(id)
+            return false
+        }
+        return true
+    }
+
     // MARK: - Internal Callbacks
 
     private func applyRemoteCandidate(pcId: Int32, candidate: String, mid: String) {
@@ -452,6 +558,11 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
         let label = labelLen > 0
             ? String(decoding: labelBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
             : ""
+
+        if label == P2PDefaultTransport.cursorLabel {
+            cursorOperations.withLock { _ = attachCursor(dcId, initiatedLocally: false) }
+            return
+        }
 
         lock.lock()
         let reject = _isClosed || dc >= 0 || label != expectedLabel
@@ -577,14 +688,18 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
     }
 
     private func destroyResources() {
+        cursorOperations.lock()
         lock.lock()
         if _isDeleted {
             lock.unlock()
+            cursorOperations.unlock()
             return
         }
         _isClosed = true
         _isDeleted = true
         let dcId = dc
+        let cursorId = cursorDC
+        cursorDC = -1
         let pcId = pc
         let mappingTask = portMappingTask
         let leasesToRelease = portLeases
@@ -594,6 +709,14 @@ final class P2PLibDataChannelTransport: P2PDataChannelTransport, @unchecked Send
         portLeases.removeAll()
         pendingRemoteCandidates.removeAll()
         lock.unlock()
+        cursorOperations.unlock()
+
+        cursorPipe.continuation.finish()
+        if cursorId >= 0 {
+            P2PRtcHandleTable.shared.unregister(handle: cursorId)
+            _ = rtcClose(cursorId)
+            _ = rtcDeleteDataChannel(cursorId)
+        }
 
         mappingTask?.cancel()
         if !leasesToRelease.isEmpty {

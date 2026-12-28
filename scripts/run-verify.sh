@@ -269,6 +269,8 @@ run_tool verify-stage6-cloud-links \
     "${BROWSER_CORE[@]}"
 
 # 25в. Этап 7: Общие пространства — модели, крипто-подписи, хранилище и совместимость фикстур
+run_tool verify-space-cursor Tools/VerifySpaceCursor.swift DownDone/Services/SpaceCursor.swift
+
 run_tool verify-stage7-spaces \
     Tools/VerifyStage7Spaces.swift \
     "${ALL_CORE[@]}"
