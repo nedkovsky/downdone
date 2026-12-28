@@ -94,3 +94,71 @@ test('Windows temporary guest → local signaling: PIN, manual approval, SDP and
   assert.deepEqual(await next(), { type: 'ended', code: 'SPACE_PAUSED' });
   assert.throws(() => guest.answer('v=0'), /Not admitted/);
 });
+
+test('signMove attaches drag_token only in outer envelope and preserves canonical Swift signature bytes',
+  { timeout: 5000 }, async t => {
+    const { canonicalOperationBytes } = await import('../../../../Server/signaling/public/assets/space-join.js');
+    const { isDragToken } = await import('../src/p2p/spaceGuest.ts');
+    const bus = new EventEmitter();
+    const outgoing = on(bus, 'msg');
+    const socket = { send: (raw: string) => bus.emit('msg', JSON.parse(raw)), close() {} };
+    const incoming = (msg: unknown) => (socket as unknown as { onmessage: (e: { data: string }) => void })
+      .onmessage({ data: JSON.stringify(msg) });
+    const guest = joinSpaceGuest(link, 'Member', '0021', () => {}, () => socket as unknown as WebSocket);
+    t.after(guest.close);
+    incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+    const { deviceId, publicKeyB64 } = (await outgoing.next()).value[0];
+    incoming({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+    incoming({ type: 'SPACE_ADMITTED', role: 'member', peerId: deviceId, organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+
+    const card = {
+      item_id: 'loose-1',
+      item_revision: '9007199254740993',
+      access_generation: '18446744073709551615',
+      board_x: 100,
+      board_y: 200,
+      board_width: 240,
+      board_height: 120,
+      board_z_index: 3,
+    };
+    assert.equal(isDragToken('1'), true);
+    assert.equal(isDragToken('9007199254740991'), true);
+    for (const bad of [undefined, null, '', '0', '01', '9007199254740992', 42, '1 ', '-1']) {
+      assert.equal(isDragToken(bad), false);
+    }
+
+    const plain = await guest.signMove(card, 12.5, -4.25);
+    const plainEnv = JSON.parse(new TextDecoder().decode(plain.frame));
+    assert.equal(plainEnv.type, 'SPACE_MOVE');
+    assert.equal('drag_token' in plainEnv, false);
+
+    const dragged = await guest.signMove(card, -0, 321.5, '42');
+    const dragEnv = JSON.parse(new TextDecoder().decode(dragged.frame));
+    assert.equal(dragEnv.type, 'SPACE_MOVE');
+    assert.equal(dragEnv.drag_token, '42');
+    assert.match(dragEnv.operation, /"base_item_revision":9007199254740993,"access_generation":18446744073709551615}/);
+    const op = JSON.parse(dragEnv.operation);
+    assert.equal('drag_token' in op, false);
+    assert.equal('sequence' in op, false);
+    assert.deepEqual(JSON.parse(op.payload_json), {
+      board_position: { x: 0, y: 321.5, width: 240, height: 120, z_index: 3 },
+    });
+    const canonical = await canonicalOperationBytes({
+      ...op, base_item_revision: card.item_revision, access_generation: card.access_generation,
+    });
+    const pub = await crypto.subtle.importKey('raw', Buffer.from(publicKeyB64, 'base64url'),
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+    assert.equal(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub,
+      Buffer.from(op.signature_b64, 'base64url'), canonical), true);
+
+    for (const [it, x, y, tok] of [
+      [{ ...card, zone_id: 'z-1' }, 1, 2, '42'],
+      [card, 1, 2, '0'],
+      [card, 1, 2, '01'],
+      [card, 1, 2, '9007199254740992'],
+      [card, 10000001, 2, '42'],
+      [card, 1, -10000001, '42'],
+    ] as const) {
+      await assert.rejects(() => guest.signMove(it, x, y, tok));
+    }
+  });

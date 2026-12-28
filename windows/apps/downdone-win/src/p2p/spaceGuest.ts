@@ -208,6 +208,12 @@ function findUniqueActiveItem(items: Card[], itemId: unknown, spaceId: string, a
   };
 }
 
+export function isDragToken(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[1-9]\d{0,15}$/.test(value)) return false;
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num >= 1;
+}
+
 export function canMoveCard(role: string, item: Card) {
   return role === 'member' && item?.zone_id == null && !item?.deleted &&
     typeof item?.item_id === 'string' && item.item_id.length > 0 &&
@@ -537,12 +543,23 @@ export function joinSpaceGuest(
       if (frame.byteLength > 4096) throw new Error('Zone command frame too large');
       return { id: opId, frame, spaceId, deviceId, publicKeyB64: activePub, accessGeneration };
     },
-    async signMove(item: Card, x: number, y: number) {
+    async signMove(item: Card, x: number, y: number, dragToken?: string) {
       if (ended || !organizerId || !signingKey || !canMoveCard(role, item) ||
           !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('Card cannot be moved');
+      if (dragToken !== undefined && (!isDragToken(dragToken) || Math.abs(x) > 1e7 || Math.abs(y) > 1e7)) {
+        throw new Error('Invalid drag finish parameters');
+      }
+      const activeKey = signingKey;
+      const activePub = publicKeyB64;
       const base = item.item_revision;
       const generation = item.access_generation;
-      const position = { x, y, width: item.board_width, height: item.board_height, z_index: item.board_z_index };
+      const position = {
+        x: normalizeZero(x),
+        y: normalizeZero(y),
+        width: item.board_width,
+        height: item.board_height,
+        z_index: item.board_z_index,
+      };
       const fields = {
         op_id: 'op-' + crypto.randomUUID(), space_id: spaceId, author_device_id: deviceId,
         action: 'move_item', target_item_id: item.item_id, created_at_ms: Date.now(),
@@ -551,14 +568,19 @@ export function joinSpaceGuest(
       const digest = await crypto.subtle.digest('SHA-256', utf8Encode(fields.payload_json));
       const canonical = [fields.op_id, spaceId, deviceId, base, fields.action, fields.target_item_id,
         generation, fields.created_at_ms, bytesToHex(new Uint8Array(digest))].join('|');
-      const signed = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signingKey,
+      const signed = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, activeKey,
         utf8Encode('DownDone-Space-Op-v1\0' + canonical));
-      if (ended) throw new Error('Guest disconnected');
+      if (ended || !organizerId || signingKey !== activeKey || publicKeyB64 !== activePub || role !== 'member') {
+        throw new Error('Guest disconnected');
+      }
       const signature_b64 = base64UrlEncode(new Uint8Array(signed));
       // Preserve the exact decimal bytes for native UInt64 fields, even above Number.MAX_SAFE_INTEGER.
       const operation = JSON.stringify({ ...fields, signature_b64 }).slice(0, -1) +
         `,"base_item_revision":${base},"access_generation":${generation}}`;
-      const frame = utf8Encode(JSON.stringify({ type: 'SPACE_MOVE', operation }));
+      const envelope = dragToken !== undefined
+        ? { type: 'SPACE_MOVE', operation, drag_token: dragToken }
+        : { type: 'SPACE_MOVE', operation };
+      const frame = utf8Encode(JSON.stringify(envelope));
       if (frame.byteLength > 4096) throw new Error('Move frame too large');
       return { id: fields.op_id, frame };
     },

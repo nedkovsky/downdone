@@ -1,6 +1,15 @@
 import { connectCursorGuest, type CursorEvent } from '../../../../../Server/signaling/public/assets/space-cursor.js';
 import { createCatalogReader, type SpaceCatalog } from '../../../../../Server/signaling/public/assets/space-catalog.js';
-import { joinSpaceGuest } from './spaceGuest.ts';
+import {
+  createDragGuest,
+  isDragEventFrame,
+  isDragPreviewFrame,
+  type DragActiveSnapshot,
+  type DragClock,
+  type DragDisplayPosition,
+  type DragGuestEvent,
+} from '../../../../../Server/signaling/public/assets/space-drag.js';
+import { canMoveCard, isDragToken, joinSpaceGuest } from './spaceGuest.ts';
 import type {
   PreparedSpaceZoneCommand,
   SpaceBoardPosition,
@@ -11,6 +20,10 @@ import type {
 
 export { canMoveCard } from './spaceGuest.ts';
 export type {
+  DragActiveSnapshot,
+  DragClock,
+  DragDisplayPosition,
+  DragGuestEvent,
   PreparedSpaceZoneCommand,
   SpaceBoardPosition,
   SpaceCanvasPoint,
@@ -30,12 +43,15 @@ export interface SpaceZoneCommandOutcome {
 export interface SpaceGuestOptions {
   zoneTimeoutMs?: number;
   zoneSyncFallbackMs?: number;
+  moveTimeoutMs?: number;
+  dragClock?: DragClock;
 }
 export type GuestChannelEvent =
   | { type: 'checking' | 'waitingForApproval' }
   | { type: 'admitted'; role: 'member' | 'viewer' }
   | { type: 'catalog'; catalog: SpaceCatalog }
   | { type: 'cursor'; cursor: CursorEvent }
+  | { type: 'drag'; drag: DragGuestEvent }
   | { type: 'moveResult'; id: string; status: MoveStatus | 'timeout' }
   | { type: 'zoneResult'; id: string; status: SpaceZoneCommandStatus | 'timeout' | 'unknown'; revision?: string; synced: boolean }
   | { type: 'ended'; code: string };
@@ -111,10 +127,13 @@ export function connectSpaceGuest(
 ) {
   const zoneTimeoutMs = options?.zoneTimeoutMs ?? 10000;
   const zoneSyncFallbackMs = options?.zoneSyncFallbackMs ?? 50;
+  const moveTimeoutMs = options?.moveTimeoutMs ?? 10000;
   let pc: RTCPeerConnection | undefined;
   let channel: RTCDataChannel | undefined;
   let cursors: ReturnType<typeof connectCursorGuest> | undefined;
+  let drags: ReturnType<typeof createDragGuest> | undefined;
   let reader: ReturnType<typeof catalogReader> | undefined;
+  let latestCatalog: SpaceCatalog | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let role: 'member' | 'viewer' = 'viewer';
   let signing = false;
@@ -166,10 +185,21 @@ export function connectSpaceGuest(
     pendingMove = undefined;
     const activeZone = pendingZone;
     early.length = 0;
-    cursors?.close();
+    latestCatalog = undefined;
+    // Close drags before cursors so active drags emit rollback events once.
+    const activeDragsHandle = drags;
+    drags = undefined;
+    activeDragsHandle?.close();
+    const activeCursors = cursors;
+    cursors = undefined;
+    activeCursors?.close();
     reader = undefined;
-    channel?.close();
-    pc?.close();
+    const prevChannel = channel;
+    channel = undefined;
+    prevChannel?.close();
+    const prevPeer = pc;
+    pc = undefined;
+    prevPeer?.close();
     signal.close();
     if (activeZone) {
       settleZone(activeZone, {
@@ -195,17 +225,20 @@ export function connectSpaceGuest(
     channel = dc;
     dc.binaryType = 'arraybuffer';
     const open = () => {
-      if (ended || reader) return;
+      if (ended || channel !== dc || reader) return;
       reader = catalogReader(frame => {
         watch();
         dc.send(frame);
       }, catalog => {
+        if (ended || channel !== dc) return;
         clearTimeout(timer);
         if (isUint64(catalog.revision)) {
           const rev = BigInt(catalog.revision);
           if (rev > latestRevision) latestRevision = rev;
         }
+        latestCatalog = catalog;
         cursors?.sync(catalog);
+        drags?.sync(catalog);
         notify({ type: 'catalog', catalog });
         const entry = pendingZone;
         if (entry?.ack && latestRevision >= entry.targetRevision) {
@@ -224,14 +257,17 @@ export function connectSpaceGuest(
     };
     dc.onopen = open;
     dc.onmessage = ({ data }) => {
-      if (ended) return;
+      if (ended || channel !== dc) return;
+      if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
+        if (drags?.receiveEvent(data) || isDragEventFrame(data)) return;
+      }
       try {
         if (!reader) invalid();
         reader.read(data);
       } catch { end('INVALID_CATALOG'); }
     };
-    dc.onclose = () => end('CHANNEL_CLOSED');
-    dc.onerror = () => end('CHANNEL_ERROR');
+    dc.onclose = () => { if (channel === dc) end('CHANNEL_CLOSED'); };
+    dc.onerror = () => { if (channel === dc) end('CHANNEL_ERROR'); };
     if (dc.readyState === 'open') open();
   }
   function refresh() {
@@ -242,6 +278,7 @@ export function connectSpaceGuest(
     if (event.type === 'ended') return end(event.code);
     if (event.type === 'checking' || event.type === 'waitingForApproval') return notify(event);
     if (event.type === 'admitted') {
+      if (pc) return;
       watch();
       role = event.role;
       // joinSpaceGuest validates all ICE servers before emitting admission.
@@ -249,15 +286,33 @@ export function connectSpaceGuest(
       pc = peer;
       cursors = connectCursorGuest({
         pc: peer, selfId: event.deviceId, role, spaceId: signal.spaceId,
-        current: () => !ended && pc === peer && channel?.readyState === 'open',
+        current: () => !ended && pc === peer && channel !== undefined && channel.readyState === 'open',
         onCursor: cursor => notify({ type: 'cursor', cursor }),
+        onMessage: data => (ended || pc !== peer || !drags ? false : (drags.receivePreview(data) || isDragPreviewFrame(data))),
+        onDetach: () => { drags?.reset(); },
       });
-      peer.ondatachannel = e => accept(e.channel);
+      drags = createDragGuest({
+        selfId: event.deviceId,
+        role: () => role,
+        spaceId: signal.spaceId,
+        current: () => !ended && pc === peer && channel !== undefined && channel.readyState === 'open',
+        sendControl: frame => {
+          if (ended || pc !== peer || !channel || channel.readyState !== 'open') return false;
+          channel.send(frame);
+          return true;
+        },
+        sendPreview: bytes => cursors?.sendUnordered(bytes) ?? false,
+        isPreviewOpen: () => cursors?.isOpen() ?? false,
+        isUnorderedAttached: () => cursors?.isAttached() ?? false,
+        onDrag: drag => { notify({ type: 'drag', drag }); },
+      }, options?.dragClock);
+      peer.ondatachannel = e => { if (!ended && pc === peer) accept(e.channel); };
       peer.onconnectionstatechange = () => {
+        if (ended || pc !== peer) return;
         if (peer.connectionState === 'failed' || peer.connectionState === 'closed') end('CONNECTION_FAILED');
       };
       peer.onicecandidate = ({ candidate }) => {
-        if (ended || !candidate?.candidate || relay.test(candidate.candidate)) return;
+        if (ended || pc !== peer || !candidate?.candidate || relay.test(candidate.candidate)) return;
         try { signal.sendIce(candidate); } catch { end('SIGNALING_ERROR'); }
       };
       return notify({ type: 'admitted', role: event.role });
@@ -289,18 +344,35 @@ export function connectSpaceGuest(
     if (status !== 'applied') refresh();
     if (!ended) notify({ type: 'moveResult', id, status });
   }
+  function resolveCurrentLooseCard(item: SpaceCatalog['items'][number]) {
+    const catalog = reader?.currentCatalog();
+    if (!catalog || !item || item.deleted || item.zone_id != null ||
+        (item.space_id !== undefined && item.space_id !== signal.spaceId)) return null;
+    const cur = catalog.items.find(row => row?.item_id === item.item_id);
+    if (!cur || cur.deleted || cur.zone_id != null ||
+        cur.item_revision !== item.item_revision ||
+        cur.access_generation !== item.access_generation ||
+        !canMoveCard(role, cur)) {
+      return null;
+    }
+    return cur;
+  }
   async function move(item: SpaceCatalog['items'][number], x: number, y: number) {
-    if (ended || signing || pendingMove || zoneSigning || pendingZone || channel?.readyState !== 'open' || !reader?.currentItem(item)) {
+    const startDc = channel;
+    const startEpoch = epoch;
+    if (ended || signing || pendingMove || zoneSigning || pendingZone || !startDc ||
+        startDc.readyState !== 'open' || !reader?.currentItem(item)) {
       throw new Error('Card is unavailable or a move is pending');
     }
     signing = true;
     try {
       const { id, frame } = await signal.signMove(item, x, y);
-      if (ended || zoneSigning || pendingZone || channel.readyState !== 'open' || !reader.currentItem(item)) {
+      if (ended || epoch !== startEpoch || role !== 'member' || channel !== startDc ||
+          zoneSigning || pendingZone || startDc.readyState !== 'open' || !reader.currentItem(item)) {
         throw new Error('Card changed');
       }
-      pendingMove = { id, timer: setTimeout(() => finishMove(id, 'timeout'), 10000) };
-      try { channel.send(frame); } catch (error) {
+      pendingMove = { id, timer: setTimeout(() => finishMove(id, 'timeout'), moveTimeoutMs) };
+      try { startDc.send(frame); } catch (error) {
         clearTimeout(pendingMove.timer);
         pendingMove = undefined;
         throw error;
@@ -309,6 +381,81 @@ export function connectSpaceGuest(
     } finally {
       signing = false;
     }
+  }
+  function beginDrag(item: SpaceCatalog['items'][number]) {
+    if (ended || role !== 'member' || !channel || channel.readyState !== 'open' || !drags) return false;
+    const cur = resolveCurrentLooseCard(item);
+    if (!cur) return false;
+    return drags.begin(cur);
+  }
+  function previewDrag(token: string, x: number, y: number) {
+    if (ended || role !== 'member' || !channel || channel.readyState !== 'open' || !drags) return false;
+    return drags.preview(token, x, y);
+  }
+  function cancelDrag(token: string) {
+    if (ended || role !== 'member' || !channel || channel.readyState !== 'open' || !drags) return false;
+    return drags.cancel(token);
+  }
+  async function finishDrag(item: SpaceCatalog['items'][number], x: number, y: number, dragToken: string) {
+    if (!isDragToken(dragToken)) {
+      throw new Error('Invalid drag token');
+    }
+    const startDc = channel;
+    const startDrags = drags;
+    const startEpoch = epoch;
+    if (ended || role !== 'member' || signing || pendingMove || zoneSigning || pendingZone ||
+        !startDc || startDc.readyState !== 'open' || !startDrags || !startDrags.subscribed()) {
+      throw new Error('Drag finish is unavailable');
+    }
+    const cur = resolveCurrentLooseCard(item);
+    const startGen = startDrags.generation();
+    if (!cur || !startGen || !startDrags.canFinish(cur, x, y, dragToken)) {
+      throw new Error('Card cannot finish drag');
+    }
+    signing = true;
+    try {
+      const { id, frame } = await signal.signMove(cur, x, y, dragToken);
+      const still = resolveCurrentLooseCard(cur);
+      if (ended || epoch !== startEpoch || role !== 'member' || channel !== startDc ||
+          startDc.readyState !== 'open' || pendingMove || zoneSigning || pendingZone ||
+          drags !== startDrags || !startDrags.subscribed() || startDrags.generation() !== startGen ||
+          !still || still.item_revision !== cur.item_revision || still.access_generation !== startGen ||
+          !startDrags.canFinish(still, x, y, dragToken) ||
+          frame.byteLength === 0 || frame.byteLength > zoneFrameLimit()) {
+        throw new Error('Session or card changed during drag finish signing');
+      }
+      pendingMove = { id, timer: setTimeout(() => finishMove(id, 'timeout'), moveTimeoutMs) };
+      try { startDc.send(frame); } catch (error) {
+        clearTimeout(pendingMove.timer);
+        pendingMove = undefined;
+        throw error;
+      }
+      return id;
+    } finally {
+      signing = false;
+    }
+  }
+  function activeDrags(): DragActiveSnapshot[] {
+    return ended || !drags ? [] : drags.activeDrags();
+  }
+  function dragPosition(itemOrId: string | SpaceCatalog['items'][number]): DragDisplayPosition | null {
+    if (ended) return null;
+    // A retained row may no longer exist in the current room or snapshot.
+    if (typeof itemOrId !== 'string' && itemOrId?.space_id !== undefined &&
+        itemOrId.space_id !== signal.spaceId) return null;
+    const itemId = typeof itemOrId === 'string' ? itemOrId : itemOrId?.item_id;
+    const item = latestCatalog?.items.find(row => row.item_id === itemId && !row.deleted);
+    if (!item) return null;
+    const pos = drags?.displayPosition(item);
+    if (pos) return pos;
+    if (typeof item.board_x === 'number' && Number.isFinite(item.board_x) &&
+        typeof item.board_y === 'number' && Number.isFinite(item.board_y)) {
+      return { x: item.board_x, y: item.board_y, dragging: false, token: null, peer_id: null };
+    }
+    return null;
+  }
+  function dragSubscribed() {
+    return !ended && (drags?.subscribed() ?? false);
   }
   function finishZone(sourceChannel: RTCDataChannel, result: { id: string; status: SpaceZoneCommandStatus; revision?: string }) {
     const entry = pendingZone;
@@ -455,6 +602,7 @@ export function connectSpaceGuest(
   }
   return {
     close: () => end('CANCELLED'), refresh, move, canSendZoneCommands, sendZoneCommand, retryZoneCommand,
+    beginDrag, previewDrag, cancelDrag, finishDrag, activeDrags, dragPosition, dragSubscribed,
     publishCursor: (x: number, y: number) => cursors?.publish(x, y) ?? false,
     hideCursor: () => cursors?.hide() ?? false,
   };
