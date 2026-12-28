@@ -2006,6 +2006,14 @@ fn catalog_v2_projects_paginated_world_geometry_and_rechecks_each_cursor() {
         deleted: false,
     });
     store.save_space_document(&doc).unwrap();
+    let authorize = |key: &str| downdone_core::spaces::host::cursor_participants(
+        &store, &org, sid, &guest.device_id, key, 100,
+    );
+    let info = authorize(&guest.public_key_b64()).unwrap();
+    assert_eq!(info["generation"], "7");
+    assert_eq!(info["role"], "viewer");
+    assert_eq!(info["ownerId"], org.device_id);
+    assert!(authorize(&org.public_key_b64()).is_err());
     let read = |version, revision: Option<&str>, generation: Option<&str>, offset, max| {
         catalog_page_for_request(
             &store,
@@ -2042,6 +2050,7 @@ fn catalog_v2_projects_paginated_world_geometry_and_rechecks_each_cursor() {
             }
         }
         expected["zone_commands_version"] = json!(1);
+        expected["cursor_version"] = json!(1);
         let budget = expected.to_string().len();
         let after = (index > 0).then_some(rev);
         let generation = after.map(|_| "7");

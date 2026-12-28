@@ -1789,6 +1789,19 @@ pub fn spaces_host_catalog(
 }
 
 #[tauri::command]
+pub fn spaces_host_cursor_participants(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    peer_id: String,
+    peer_key: String,
+) -> Result<serde_json::Value, CommandError> {
+    host::cursor_participants(
+        &state.shared_spaces_store, &state.shared_spaces_identity,
+        &space_id, &peer_id, &peer_key, Utc::now().timestamp_millis(),
+    ).map_err(|_| err("spaces", "Cursor unavailable"))
+}
+
+#[tauri::command]
 pub fn spaces_host_change(
     state: State<'_, Arc<AppState>>,
     space_id: String,

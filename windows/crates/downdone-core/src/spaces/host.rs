@@ -272,6 +272,7 @@ pub fn catalog_page_for_request_with_cursor(
     if v2 {
         frame["catalog_version"] = json!(2);
         frame["zone_commands_version"] = json!(1);
+        frame["cursor_version"] = json!(1);
         frame["space_id"] = json!(space_id);
         frame["access_generation"] = json!(generation);
         frame["zones"] = json!([]);
@@ -509,6 +510,28 @@ pub fn catalog_change_for_request(
             op_sequence: seq,
         }),
     })
+}
+
+/// Capture verified names and policy once when binding a cursor channel, never per sample.
+pub fn cursor_participants(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    now: i64,
+) -> Result<serde_json::Value, Error> {
+    let doc = SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
+    check_channel(&doc, identity, space_id, peer_id, peer_key)?;
+    let member = |id: &str| doc.members.iter().find(|m| m.device_id == id).ok_or(Error::UnauthorizedRole);
+    let peer = member(peer_id)?;
+    let owner = member(&identity.device_id)?;
+    Ok(serde_json::json!({
+        "generation": doc.space.access_generation.to_string(),
+        "expiresAtMs": doc.space.expires_at_ms,
+        "name": peer.display_name, "role": peer.role,
+        "ownerId": identity.device_id, "ownerName": owner.display_name
+    }))
 }
 
 pub(super) fn check_channel(

@@ -667,7 +667,23 @@ test('zone_delta v1 vectors apply atomically on Windows catalogReader and cancel
     const outgoing = on(bus, 'join');
     const socket = { send: (raw: string) => bus.emit('join', JSON.parse(raw)), close() {} };
     const incoming = (msg: unknown) => (socket as unknown as { onmessage: (e: { data: string }) => void }).onmessage({ data: JSON.stringify(msg) });
-    const peer = { close() {}, ondatachannel: (_e: { channel: unknown }) => {} };
+    const cursorWrites: Record<string, unknown>[] = [];
+    const cursor = {
+      readyState: 'open', bufferedAmount: 0,
+      send(bytes: Uint8Array) { cursorWrites.push(decode(bytes)); },
+      close() { this.readyState = 'closed'; },
+      onmessage: (_e: { data: ArrayBuffer }) => {}, onerror() {},
+    };
+    let opened = 0;
+    const peer = {
+      close() {}, ondatachannel: (_e: { channel: unknown }) => {},
+      createDataChannel(label: string, config: RTCDataChannelInit) {
+        opened++;
+        assert.equal(label, 'downdone-space-cursor-v1');
+        assert.deepEqual(config, { ordered: false, maxRetransmits: 0 });
+        return cursor;
+      },
+    };
     const channel = {
       label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null,
       readyState: 'open', binaryType: '',
@@ -684,11 +700,21 @@ test('zone_delta v1 vectors apply atomically on Windows catalogReader and cancel
     incoming({ type: 'SPACE_ADMITTED', peerId: deviceId, role: 'member', organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
     peer.ondatachannel({ channel });
     const base = dv.fallback_base_snapshot;
+    assert.equal(opened, 0);
+    assert.equal(guest.publishCursor(1, 2), false);
     channel.onmessage({ data: toBuf({
       type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
-      space_id: dv.space_id, revision: base.revision, access_generation: base.access_generation,
+      cursor_version: 1, space_id: dv.space_id, revision: base.revision, access_generation: base.access_generation,
       space: base.space, offset: 0, zones: base.zones, items: base.items,
     }) });
+    assert.equal(opened, 1);
+    assert.equal(guest.publishCursor(12, -3.5), true);
+    assert.deepEqual(cursorWrites, [{ type: 'SPACE_CURSOR', v: 1, seq: 1, x: 12, y: -3.5 }]);
+    const relayed = { type: 'SPACE_CURSOR', v: 1, seq: 2, epoch: 1, peer_id: 'host', name: 'Owner', color: 1, x: 15, y: -12 };
+    cursor.onmessage({ data: toBuf(relayed) });
+    cursor.onmessage({ data: toBuf(relayed) });
+    assert.deepEqual(events.filter(e => e.type === 'cursor'), [{ type: 'cursor', cursor: relayed }]);
+    assert.equal(writes.some(w => w.type === 'SPACE_CURSOR'), false);
     const syncBefore = writes.filter(w => w.type === 'SPACE_SYNC_REQUEST').length;
     const p = guest.sendZoneCommand({ action: 'move_zone', zone_id: 'z-a', world_origin: { x: 25, y: -35 } });
     while (!writes.some(w => w.type === 'SPACE_ZONE_COMMAND')) await new Promise(r => setTimeout(r, 1));
@@ -708,4 +734,10 @@ test('zone_delta v1 vectors apply atomically on Windows catalogReader and cancel
     assert.equal(out.synced, true);
     await new Promise(r => setTimeout(r, 110));
     assert.equal(writes.filter(w => w.type === 'SPACE_SYNC_REQUEST').length, syncBefore);
+    assert.equal(opened, 1);
+    assert.ok(guest.hideCursor());
+    cursor.onerror();
+    assert.equal(guest.publishCursor(1, 2), false);
+    assert.ok(guest.canSendZoneCommands());
+    assert.equal(channel.readyState, 'open');
   });

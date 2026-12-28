@@ -1,3 +1,4 @@
+import type { CursorPolicy } from './spaceCursorHost.ts';
 import { listen } from '@tauri-apps/api/event';
 import { hostCatalogChannels, isRevision } from './spaceHostChannel.ts';
 import { invoke } from '@tauri-apps/api/core';
@@ -13,6 +14,7 @@ export interface SpaceCatalogChangedPayload {
 }
 
 export interface NativeSpaceHostOptions {
+  onCursor?: CursorPolicy['onCursor'];
   onCatalogChanged?: (revision: string) => void;
 }
 
@@ -54,7 +56,7 @@ export async function startNativeSpaceHostWithDeps(
   notify: (event: SpaceHostEvent) => void,
   options: NativeSpaceHostOptions | undefined,
   deps: NativeSpaceHostDeps,
-): Promise<HostHandle> {
+): Promise<HostHandle & { publishCursor(x: number, y: number): boolean; hideCursor(): boolean }> {
   if (!deps.isDev) throw new Error('Shared spaces unavailable');
   let host: HostHandle | undefined;
   let ended = false;
@@ -79,6 +81,7 @@ export async function startNativeSpaceHostWithDeps(
     revision => { if (!ended) options?.onCatalogChanged?.(revision); },
     request => deps.invoke<string>('spaces_host_zone', request),
     request => deps.invoke<string>('spaces_host_change', request),
+    { participants: request => deps.invoke('spaces_host_cursor_participants', request), onCursor: options?.onCursor },
   );
   const startHost = deps.startHost ?? startSpaceHost;
   try {
@@ -122,6 +125,8 @@ export async function startNativeSpaceHostWithDeps(
           channels.close();
         }
       },
+      publishCursor: channels.publishCursor,
+      hideCursor: channels.hideCursor,
       revoke: peerId => activeHost.revoke(peerId),
       decide: (requestId, approve) => activeHost.decide(requestId, approve),
       offer: (peerId, sdp) => activeHost.offer(peerId, sdp),

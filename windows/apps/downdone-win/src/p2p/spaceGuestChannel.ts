@@ -1,3 +1,4 @@
+import { connectCursorGuest, type CursorEvent } from '../../../../../Server/signaling/public/assets/space-cursor.js';
 import { createCatalogReader, type SpaceCatalog } from '../../../../../Server/signaling/public/assets/space-catalog.js';
 import { joinSpaceGuest } from './spaceGuest.ts';
 import type {
@@ -34,6 +35,7 @@ export type GuestChannelEvent =
   | { type: 'checking' | 'waitingForApproval' }
   | { type: 'admitted'; role: 'member' | 'viewer' }
   | { type: 'catalog'; catalog: SpaceCatalog }
+  | { type: 'cursor'; cursor: CursorEvent }
   | { type: 'moveResult'; id: string; status: MoveStatus | 'timeout' }
   | { type: 'zoneResult'; id: string; status: SpaceZoneCommandStatus | 'timeout' | 'unknown'; revision?: string; synced: boolean }
   | { type: 'ended'; code: string };
@@ -111,6 +113,7 @@ export function connectSpaceGuest(
   const zoneSyncFallbackMs = options?.zoneSyncFallbackMs ?? 50;
   let pc: RTCPeerConnection | undefined;
   let channel: RTCDataChannel | undefined;
+  let cursors: ReturnType<typeof connectCursorGuest> | undefined;
   let reader: ReturnType<typeof catalogReader> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let role: 'member' | 'viewer' = 'viewer';
@@ -163,6 +166,7 @@ export function connectSpaceGuest(
     pendingMove = undefined;
     const activeZone = pendingZone;
     early.length = 0;
+    cursors?.close();
     reader = undefined;
     channel?.close();
     pc?.close();
@@ -201,6 +205,7 @@ export function connectSpaceGuest(
           const rev = BigInt(catalog.revision);
           if (rev > latestRevision) latestRevision = rev;
         }
+        cursors?.sync(catalog);
         notify({ type: 'catalog', catalog });
         const entry = pendingZone;
         if (entry?.ack && latestRevision >= entry.targetRevision) {
@@ -242,6 +247,11 @@ export function connectSpaceGuest(
       // joinSpaceGuest validates all ICE servers before emitting admission.
       const peer = createPeer({ iceServers: event.iceServers });
       pc = peer;
+      cursors = connectCursorGuest({
+        pc: peer, selfId: event.deviceId, role, spaceId: signal.spaceId,
+        current: () => !ended && pc === peer && channel?.readyState === 'open',
+        onCursor: cursor => notify({ type: 'cursor', cursor }),
+      });
       peer.ondatachannel = e => accept(e.channel);
       peer.onconnectionstatechange = () => {
         if (peer.connectionState === 'failed' || peer.connectionState === 'closed') end('CONNECTION_FAILED');
@@ -443,5 +453,9 @@ export function connectSpaceGuest(
     };
     return dispatchPreparedZone(snapshot, dc, epoch);
   }
-  return { close: () => end('CANCELLED'), refresh, move, canSendZoneCommands, sendZoneCommand, retryZoneCommand };
+  return {
+    close: () => end('CANCELLED'), refresh, move, canSendZoneCommands, sendZoneCommand, retryZoneCommand,
+    publishCursor: (x: number, y: number) => cursors?.publish(x, y) ?? false,
+    hideCursor: () => cursors?.hide() ?? false,
+  };
 }

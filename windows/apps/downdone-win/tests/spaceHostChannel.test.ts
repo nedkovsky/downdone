@@ -8,7 +8,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const encode = msg => new TextEncoder().encode(JSON.stringify(msg)).buffer;
 const request = { type: 'SPACE_SYNC_REQUEST' };
 
-function setup(t, page, move, onCatalogChanged, spaceId = 'space-test') {
+function setup(t, page, move, onCatalogChanged, spaceId = 'space-test', cursorPolicy = undefined) {
   const sent = [], ice = [], offers = [];
   const dc = {
     readyState: 'open', bufferedAmount: 0,
@@ -30,7 +30,7 @@ function setup(t, page, move, onCatalogChanged, spaceId = 'space-test') {
   };
   const channels = hostCatalogChannels(spaceId, {
     offer: (peer, sdp) => offers.push([peer, sdp]), sendIce: () => {},
-  }, page, cfg => { assert.deepEqual(cfg.iceServers, []); return pc; }, move, onCatalogChanged);
+  }, page, cfg => { assert.deepEqual(cfg.iceServers, []); return pc; }, move, onCatalogChanged, undefined, undefined, cursorPolicy);
   t.after(channels.close);
   const event = (type, data) => channels.handle({ type, peerId: 'guest', ...data });
   event('ready', { iceServers: [] });
@@ -795,4 +795,59 @@ test('hostCatalogChannels emits zone_delta to completed v2 peers, preserves ACK 
   assert.equal(peers.get('writer').readyState, 'closed');
   assert.equal(peers.get('reader').readyState, 'open');
   assert.equal(peers.get('reader').sent.at(-1).zone_delta?.kind, 'move_zone');
+});
+
+test('cursor DCEP requires complete v2, native identity and a current connection', async t => {
+  let generation = "7";
+  const events = [], auth = [];
+  const { pc, dc, open, channels, sent } = setup(t, () => v2Page({ cursor_version: 1, access_generation: generation }),
+    undefined, undefined, 'space-network', {
+      async participants(request) {
+        auth.push(request);
+        return { ownerId: 'org', ownerName: 'Owner', name: 'Den', role: 'member',
+          generation, expiresAtMs: null };
+      },
+      onCursor: frame => events.push(frame),
+    });
+  const side = () => ({
+    label: 'downdone-space-cursor-v1', ordered: false, maxRetransmits: 0, maxPacketLifeTime: null,
+    readyState: 'open', bufferedAmount: 0, sent: [],
+    send(bytes) { this.sent.push(decode(bytes)); },
+    close() { this.readyState = 'closed'; },
+  });
+  await open();
+  const early = side();
+  pc.ondatachannel({ channel: early });
+  assert.equal(early.readyState, 'closed');
+  await dc.onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  const reliable = { ...side(), ordered: true };
+  pc.ondatachannel({ channel: reliable });
+  assert.equal(reliable.readyState, 'closed');
+  const stream = side();
+  pc.ondatachannel({ channel: stream });
+  await tick();
+  assert.deepEqual(auth, [{ spaceId: 'space-network', peerId: 'guest', peerKey: 'pinned-key' }]);
+  const point = { type: 'SPACE_CURSOR', v: 1, seq: 1, x: 1.25, y: -3 };
+  stream.onmessage({ data: encode({ ...point, name: 'Fake' }) });
+  stream.onmessage({ data: encode(point) });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].name, 'Den');
+  assert.equal(events[0].peer_id, 'guest');
+  assert.equal(channels.publishCursor(12, 34), true);
+  assert.equal(stream.sent[0].peer_id, 'org');
+  assert.equal(sent.length, 1);
+  const stale = stream.onmessage;
+  generation = "8";
+  await dc.onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  await tick();
+  assert.equal(stream.readyState, 'open');
+  stale({ data: encode({ ...point, seq: 3 }) });
+  stream.onmessage({ data: encode({ ...point, seq: 2 }) });
+  assert.equal(events.at(-1).seq, 2);
+  channels.remove('guest');
+  assert.equal(stream.readyState, 'closed');
+  assert.equal(events.at(-1).hide, true);
+  stale({ data: encode({ ...point, seq: 2 }) });
+  assert.equal(events.length, 4);
+  assert.equal(auth.length, 2);
 });

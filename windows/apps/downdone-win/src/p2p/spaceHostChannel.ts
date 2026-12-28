@@ -1,3 +1,4 @@
+import { createSpaceCursorHost, type CursorLink, type CursorPolicy } from './spaceCursorHost.ts';
 import { utf8Decode, utf8Encode, validateStunOnlyIceServers } from './crypto.ts';
 import type { SpaceHostEvent, startSpaceHost } from './spaceHost.ts';
 
@@ -9,6 +10,8 @@ type Channel = {
   receive: (event: Extract<SpaceHostEvent, { type: 'answer' | 'ice' }>) => void;
   timer: ReturnType<typeof setTimeout>;
   notified?: bigint;
+  cursor?: CursorLink;
+  cursorSupported?: boolean;
   completed?: boolean;
   sentRevision?: bigint;
   sentGeneration?: string;
@@ -45,13 +48,16 @@ export function hostCatalogChannels(
   onCatalogChanged?: (revision: string) => void,
   zone?: (request: MoveRequest) => Promise<string>,
   change?: (request: ChangeRequest) => Promise<string>,
+  cursorPolicy?: CursorPolicy,
 ) {
+  const cursors = createSpaceCursorHost(spaceId, cursorPolicy);
   const channels = new Map<string, Channel>();
   let iceServers: RTCIceServer[] | undefined;
   function remove(id: string) {
     const old = channels.get(id);
     if (!old) return;
     channels.delete(id);
+    old.cursor?.close();
     clearTimeout(old.timer);
     old.dc.close();
     old.pc.close();
@@ -180,7 +186,17 @@ export function hostCatalogChannels(
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'closed' || pc.connectionState === 'failed') stop();
     };
-    pc.ondatachannel = e => e.channel.close();
+    pc.ondatachannel = ({ channel: side }) => {
+      const ch = channels.get(peerId);
+      const generation = ch?.sentGeneration;
+      if (!active() || !verified || !ch?.completed || !generation || !ch.cursorSupported || ch.cursor) {
+        side.close();
+        return;
+      }
+      ch.cursor = cursors.accept(side, peerId, peerKey, generation,
+        () => active() && ch.completed === true &&
+          ch.cursorSupported === true && dc.readyState === 'open', pc.sctp?.maxMessageSize || 65536);
+    };
     dc.onopen = () => clearTimeout(timer);
     dc.onclose = dc.onerror = stop;
     async function processFrame(data: ArrayBuffer) {
@@ -286,10 +302,17 @@ export function hostCatalogChannels(
       const channel = channels.get(peerId)!;
       const sent = BigInt(snapshot.revision);
       channel.catalogVersion = version;
+      channel.cursorSupported = version === 2 && snapshot.cursor_version === 1 &&
+        (snapshot.offset === 0 || channel.cursorSupported === true);
+      if (!channel.cursorSupported) {
+        channel.cursor?.close();
+        channel.cursor = undefined;
+      }
       if (next === undefined && version === 2) {
         channel.completed = true;
         channel.sentRevision = sent;
         channel.sentGeneration = snapshot.access_generation;
+        channel.cursor?.refresh(snapshot.access_generation);
       } else {
         channel.completed = false;
         channel.sentRevision = undefined;
@@ -319,6 +342,7 @@ export function hostCatalogChannels(
 
   function close() {
     closed = true;
+    cursors.close();
     iceServers = undefined;
     for (const id of channels.keys()) remove(id);
   }
@@ -333,5 +357,5 @@ export function hostCatalogChannels(
       case 'ended': close(); break;
     }
   }
-  return { handle, close, remove, notifyCatalogChanged };
+  return { handle, close, remove, notifyCatalogChanged, publishCursor: cursors.publishCursor, hideCursor: cursors.hideCursor };
 }
