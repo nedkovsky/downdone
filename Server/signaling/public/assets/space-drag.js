@@ -91,6 +91,9 @@ export function createDragHost() {
       return grant ? [grant] : [];
     },
 
+    lease: binding => active.get(binding) ?? null,
+    occupied: target => validTarget(target) && [...active.values()].some(grant => conflicts(grant.target, target)),
+
     clear() {
       const released = [...active.values()];
       active.clear();

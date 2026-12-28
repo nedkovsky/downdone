@@ -273,6 +273,7 @@ pub fn catalog_page_for_request_with_cursor(
         frame["catalog_version"] = json!(2);
         frame["zone_commands_version"] = json!(1);
         frame["cursor_version"] = json!(1);
+        frame["drag_version"] = json!(1);
         frame["space_id"] = json!(space_id);
         frame["access_generation"] = json!(generation);
         frame["zones"] = json!([]);
@@ -531,6 +532,50 @@ pub fn cursor_participants(
         "expiresAtMs": doc.space.expires_at_ms,
         "name": peer.display_name, "role": peer.role,
         "ownerId": identity.device_id, "ownerName": owner.display_name
+    }))
+}
+
+/// Read-only authorization check for initiating a loose-card drag lease.
+/// Never mutates the document or writes to disk.
+#[allow(clippy::too_many_arguments)]
+pub fn drag_target(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    item_id: &str,
+    revision: &str,
+    now: i64,
+) -> Result<serde_json::Value, Error> {
+    super::models::validate_identifier(item_id, "item_id", 128)?;
+    let doc = SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
+    check_channel(&doc, identity, space_id, peer_id, peer_key)?;
+    let is_member = doc
+        .members
+        .iter()
+        .any(|m| m.device_id == peer_id && m.role == SpaceRole::Member);
+    let eligible_item = is_member
+        && doc.items.iter().any(|item| {
+            item.item_id == item_id
+                && item.space_id == space_id
+                && !item.deleted
+                && item.zone_id.is_none()
+                && item.revision.to_string() == revision
+                && doc.world_position(item).is_some_and(|p| {
+                    p.x.is_finite()
+                        && p.y.is_finite()
+                        && p.width.is_finite()
+                        && p.width > 0.0
+                        && p.height.is_finite()
+                        && p.height > 0.0
+                })
+        });
+    Ok(serde_json::json!({
+        "allowed": eligible_item,
+        "generation": doc.space.access_generation.to_string(),
+        "expiresAtMs": doc.space.expires_at_ms,
+        "version": revision,
     }))
 }
 

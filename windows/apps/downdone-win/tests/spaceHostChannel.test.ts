@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { hostCatalogChannels } from '../src/p2p/spaceHostChannel.ts';
-import { catalogReader } from '../src/p2p/spaceGuestChannel.ts';
+import { catalogReader, type GuestChannelEvent } from '../src/p2p/spaceGuestChannel.ts';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const encode = msg => new TextEncoder().encode(JSON.stringify(msg)).buffer;
@@ -850,4 +850,671 @@ test('cursor DCEP requires complete v2, native identity and a current connection
   stale({ data: encode({ ...point, seq: 2 }) });
   assert.equal(events.length, 4);
   assert.equal(auth.length, 2);
+});
+
+test('Windows host drag: Phase 4 parity with real connectSpaceGuest, contention, expiry, lost preview, races and cap',
+  { timeout: 10000 }, async t => {
+    const { connectSpaceGuest } = await import('../src/p2p/spaceGuestChannel.ts');
+    const { canonicalOperationBytes } = await import('../../../../Server/signaling/public/assets/space-join.js');
+    const { randomBytes } = await import('node:crypto');
+    const { EventEmitter, on } = await import('node:events');
+
+    let hostNow = 1000;
+    let timerSeq = 0;
+    const timers = new Map<number, { fn: () => void; at: number }>();
+    const advanceHost = (ms: number) => {
+      hostNow += ms;
+      for (const [id, job] of [...timers.entries()]) {
+        if (job.at <= hostNow) {
+          timers.delete(id);
+          job.fn();
+        }
+      }
+    };
+
+    const spaceId = 'space-host-drag';
+    let docRevision = 10n;
+    let docGeneration = '7';
+    let opLogCount = 0;
+    const appliedOpIds = new Set<string>();
+    const loose = {
+      item_id: 'loose-1',
+      author_device_id: 'org',
+      kind: 'note',
+      title: 'LooseNote',
+      item_revision: '9007199254740993',
+      access_generation: '7',
+      board_x: 500,
+      board_y: 100,
+      board_width: 200,
+      board_height: 100,
+      board_z_index: 3,
+    };
+    const freeTwo = {
+      item_id: 'loose-2',
+      author_device_id: 'org',
+      kind: 'note',
+      title: 'LooseTwo',
+      item_revision: '1',
+      access_generation: '7',
+      board_x: 10,
+      board_y: 20,
+      board_width: 180,
+      board_height: 90,
+      board_z_index: 1,
+    };
+    const zoneItem = {
+      zone_id: 'z-1', title: 'Zone', revision: '1',
+      board_x: 0, board_y: 0, board_width: 300, board_height: 200, board_z_index: 0,
+    };
+    const peerMeta = new Map<string, { role: 'member' | 'viewer'; name: string; key: string }>();
+    const dragTargetCalls: Array<Record<string, unknown>> = [];
+    const cursorAuthCalls: Array<Record<string, unknown>> = [];
+    const moveCalls: Array<Record<string, unknown>> = [];
+    const zoneCalls: Array<Record<string, unknown>> = [];
+    let delayNextMove: PromiseWithResolvers<void> | undefined;
+    let delayNextDragTarget: PromiseWithResolvers<void> | undefined;
+    let forceZoneDenied = false;
+
+    const waitFor = async (pred: () => boolean, label: string) => {
+      for (let i = 0; i < 200; i++) {
+        if (pred()) return;
+        await tick();
+      }
+      assert.fail(`Timed out waiting for: ${label}`);
+    };
+    const hostSideCatalog = new Map<string, { dc: any; pc: any; side?: any }>();
+    let pendingCreatedId = '';
+
+    const channels = hostCatalogChannels(
+      spaceId,
+      { offer() {}, sendIce() {} },
+      async req => {
+        const items = [
+          { ...loose, access_generation: docGeneration },
+          { ...freeTwo, access_generation: docGeneration },
+        ];
+        if (req.catalogVersion === 2) {
+          return JSON.stringify({
+            type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2,
+            zone_commands_version: 1, cursor_version: 1, drag_version: 1,
+            space_id: spaceId, revision: String(docRevision), access_generation: docGeneration,
+            space: { title: 'HostDrag', preferred_view: 'board' }, offset: 0,
+            zones: [zoneItem], items,
+          });
+        }
+        return JSON.stringify({
+          type: 'SPACE_CATALOG_SNAPSHOT', revision: String(docRevision),
+          space: { title: 'HostDrag', preferred_view: 'board' }, offset: 0,
+          items: items.map(({ item_id }) => ({ item_id })),
+        });
+      },
+      () => {
+        const id = pendingCreatedId;
+        const dc: any = {
+          readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer',
+          onopen: null, onclose: null, onerror: null, onmessage: null,
+          send(bytes: Uint8Array) {
+            const wire = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            hostSideCatalog.get(id)?.guestDc?.onmessage?.({ data: wire });
+          },
+          close() { this.readyState = 'closed'; },
+        };
+        const pc: any = {
+          sctp: { maxMessageSize: 16384 },
+          closed: false,
+          ondatachannel: null,
+          createDataChannel(label: string) {
+            assert.equal(label, 'downdone-space-v1');
+            return dc;
+          },
+          async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+          async setLocalDescription(d: any) { this.localDescription = d; },
+          async setRemoteDescription(d: any) { this.remoteDescription = d; },
+          async addIceCandidate() {},
+          close() { this.closed = true; },
+        };
+        hostSideCatalog.set(id, { dc, pc });
+        return pc;
+      },
+      async req => {
+        moveCalls.push(req);
+        if (delayNextMove) {
+          const gate = delayNextMove;
+          delayNextMove = undefined;
+          await gate.promise;
+        }
+        const meta = peerMeta.get(req.peerId);
+        if (!meta || meta.role !== 'member' || meta.key !== req.peerKey) {
+          return JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: JSON.parse(req.operationJson).op_id, status: 'denied' });
+        }
+        const op = JSON.parse(req.operationJson);
+        if (appliedOpIds.has(op.op_id)) {
+          return JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: op.op_id, status: 'duplicate' });
+        }
+        const baseDigits = (/"base_item_revision":(0|[1-9]\d{0,19})/.exec(req.operationJson) ?? [])[1];
+        const genDigits = (/"access_generation":(0|[1-9]\d{0,19})/.exec(req.operationJson) ?? [])[1];
+        const key = await crypto.subtle.importKey('raw', Buffer.from(meta.key, 'base64url'),
+          { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+        const canonical = await canonicalOperationBytes({
+          ...op, base_item_revision: baseDigits, access_generation: genDigits,
+        });
+        const sigOk = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key,
+          Buffer.from(op.signature_b64, 'base64url'), canonical);
+        if (!sigOk || genDigits !== docGeneration || op.author_device_id !== req.peerId) {
+          return JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: op.op_id, status: 'denied' });
+        }
+        const target = op.target_item_id === 'loose-1' ? loose : freeTwo;
+        if (baseDigits !== target.item_revision) {
+          return JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: op.op_id, status: 'conflict' });
+        }
+        const bp = JSON.parse(op.payload_json).board_position;
+        target.board_x = bp.x;
+        target.board_y = bp.y;
+        target.item_revision = String(BigInt(target.item_revision) + 1n);
+        docRevision += 1n;
+        opLogCount += 1;
+        appliedOpIds.add(op.op_id);
+        return JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: op.op_id, status: 'applied', revision: String(docRevision) });
+      },
+      undefined,
+      async req => {
+        zoneCalls.push(req);
+        const op = JSON.parse(req.operationJson);
+        if (forceZoneDenied) return JSON.stringify({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'denied' });
+        return JSON.stringify({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'denied' });
+      },
+      undefined,
+      {
+        async participants(req) {
+          cursorAuthCalls.push(req);
+          const meta = peerMeta.get(req.peerId)!;
+          return {
+            ownerId: 'org', ownerName: 'Owner', name: meta.name, role: meta.role,
+            generation: docGeneration, expiresAtMs: null,
+          };
+        },
+      },
+      {
+        clock: {
+          now: () => hostNow,
+          schedule: (fn, ms) => {
+            const id = ++timerSeq;
+            timers.set(id, { fn, at: hostNow + ms });
+            return id as unknown as ReturnType<typeof setTimeout>;
+          },
+          cancel: id => { timers.delete(id as unknown as number); },
+        },
+        async target(req) {
+          dragTargetCalls.push(req);
+          if (delayNextDragTarget) {
+            const gate = delayNextDragTarget;
+            delayNextDragTarget = undefined;
+            await gate.promise;
+          }
+          const meta = peerMeta.get(req.peerId);
+          const target = req.itemId === 'loose-1' ? loose : req.itemId === 'loose-2' ? freeTwo : undefined;
+          const allowed = Boolean(meta && meta.role === 'member' && meta.key === req.peerKey &&
+            target && target.item_revision === req.revision);
+          return {
+            allowed,
+            generation: docGeneration,
+            expiresAtMs: null,
+            version: req.revision,
+          };
+        },
+      },
+    );
+    t.after(channels.close);
+    channels.handle({ type: 'ready', iceServers: [] });
+
+    const connectGuestPeer = async (name: string, role: 'member' | 'viewer') => {
+      const events: GuestChannelEvent[] = [];
+      const bus = new EventEmitter();
+      const outgoing = on(bus, 'join');
+      const socket = { send: (raw: string) => bus.emit('join', JSON.parse(raw)), close() {} };
+      const incoming = (msg: unknown) => (socket as unknown as { onmessage: (e: { data: string }) => void })
+        .onmessage({ data: JSON.stringify(msg) });
+      let guestCursor: any;
+      let hostCursor: any;
+      let guestClock = 1000;
+      let dropNextPreview = false;
+      let peerId = '';
+      let publicKeyB64 = '';
+      let hostDc: any;
+      let hostPc: any;
+
+      const guestDc: any = {
+        label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null,
+        readyState: 'open', binaryType: 'arraybuffer',
+        onopen: null, onclose: null, onerror: null, onmessage: null,
+        send(bytes: Uint8Array) {
+          const copy = new Uint8Array(bytes);
+          void hostDc.onmessage({ data: copy.buffer });
+        },
+        close() { this.readyState = 'closed'; },
+      };
+      const guestPc: any = {
+        sctp: { maxMessageSize: 16384 },
+        ondatachannel: null,
+        close() { this.closed = true; },
+        createDataChannel(label: string, config: RTCDataChannelInit) {
+          assert.equal(label, 'downdone-space-cursor-v1');
+          assert.deepEqual(config, { ordered: false, maxRetransmits: 0 });
+          guestCursor = {
+            readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer',
+            onmessage: null, onclose: null, onerror: null,
+            send(bytes: Uint8Array) {
+              if (dropNextPreview) {
+                dropNextPreview = false;
+                return;
+              }
+              const copy = new Uint8Array(bytes);
+              hostCursor?.onmessage?.({ data: copy.buffer });
+            },
+            close() { this.readyState = 'closed'; hostCursor?.onclose?.(); },
+          };
+          hostCursor = {
+            label: 'downdone-space-cursor-v1', ordered: false, maxRetransmits: 0, maxPacketLifeTime: null,
+            readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer',
+            onmessage: null, onclose: null, onerror: null,
+            send(bytes: Uint8Array) {
+              const copy = new Uint8Array(bytes);
+              guestCursor?.onmessage?.({ data: copy.buffer });
+            },
+            close() { this.readyState = 'closed'; },
+          };
+          hostPc.ondatachannel({ channel: hostCursor });
+          return guestCursor;
+        },
+      };
+
+      const guest = connectSpaceGuest(
+        `https://dd.denbych.com/space/${spaceId}?i=test#${randomBytes(32).toString('base64url')}`,
+        name, '0023', e => events.push(e),
+        () => guestPc as unknown as RTCPeerConnection,
+        () => socket as unknown as WebSocket,
+        { dragClock: { now: () => guestClock } },
+      );
+      t.after(guest.close);
+      incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+      const req = (await outgoing.next()).value[0];
+      peerId = req.deviceId;
+      publicKeyB64 = req.publicKeyB64;
+      peerMeta.set(peerId, { role, name, key: publicKeyB64 });
+      pendingCreatedId = peerId;
+      channels.handle({ type: 'admitted', peerId, publicKeyB64 });
+      channels.handle({ type: 'answer', peerId, sdp: 'v=0' });
+      await tick();
+      const entry = hostSideCatalog.get(peerId)!;
+      hostDc = entry.dc;
+      hostPc = entry.pc;
+      (entry as any).guestDc = guestDc;
+      hostDc.onopen();
+      incoming({ type: 'SPACE_JOIN_PENDING', peerId, iceServers: [] });
+      incoming({ type: 'SPACE_ADMITTED', peerId, role, organizerDeviceId: 'org', organizerPublicKeyB64: 'org-key' });
+      guestPc.ondatachannel({ channel: guestDc });
+      await tick();
+      await tick();
+      await tick();
+      const catalog = () => events.filter((e): e is Extract<GuestChannelEvent, { type: 'catalog' }> => e.type === 'catalog').at(-1)!.catalog;
+      const dragEvents = () => events.filter((e): e is Extract<GuestChannelEvent, { type: 'drag' }> => e.type === 'drag').map(e => e.drag);
+      const moveResults = () => events.filter((e): e is Extract<GuestChannelEvent, { type: 'moveResult' }> => e.type === 'moveResult');
+      return {
+        guest, events, catalog, dragEvents, moveResults,
+        peerId, hostDc, guestDc,
+        dropNextPreview: () => { dropNextPreview = true; },
+        advanceClock: (ms: number) => { guestClock += ms; },
+        sendRaw: (msg: unknown) => hostDc.onmessage({ data: encode(msg) }),
+        sendRawPreview: (msg: unknown) => hostCursor?.onmessage?.({ data: encode(msg) }),
+        latestLoose: () => catalog().items.find(i => i.item_id === 'loose-1')!,
+        latestTwo: () => catalog().items.find(i => i.item_id === 'loose-2')!,
+      };
+    };
+
+    const a = await connectGuestPeer('WriterA', 'member');
+    const b = await connectGuestPeer('WriterB', 'member');
+    const obs = await connectGuestPeer('Viewer', 'viewer');
+
+    // Connect an unsubscribed v2 peer to confirm it receives zero drag events or previews.
+    pendingCreatedId = 'unsub';
+    peerMeta.set('unsub', { role: 'member', name: 'Unsub', key: 'k-unsub' });
+    channels.handle({ type: 'admitted', peerId: 'unsub', publicKeyB64: 'k-unsub' });
+    channels.handle({ type: 'answer', peerId: 'unsub', sdp: 'v=0' });
+    await tick();
+    const unsubEntry = hostSideCatalog.get('unsub')!;
+    const unsubSent: Record<string, unknown>[] = [];
+    (unsubEntry as any).guestDc = { onmessage: ({ data }: { data: ArrayBuffer }) => unsubSent.push(decode(data)) };
+    unsubEntry.dc.onopen();
+    await unsubEntry.dc.onmessage({ data: encode({ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 }) });
+    // Raw BEGIN from unsubscribed peer is ignored.
+    await unsubEntry.dc.onmessage({ data: encode({ type: 'SPACE_DRAG_BEGIN', item_id: 'loose-1', revision: loose.item_revision }) });
+    assert.equal(unsubSent.some(m => m.type === 'SPACE_DRAG_EVENT'), false);
+
+    // Connect a legacy v1 member peer to confirm drag_version/cursor_version are omitted and drag messages ignored.
+    pendingCreatedId = 'legacy-v1';
+    peerMeta.set('legacy-v1', { role: 'member', name: 'LegacyV1', key: 'k-legacy-v1' });
+    channels.handle({ type: 'admitted', peerId: 'legacy-v1', publicKeyB64: 'k-legacy-v1' });
+    channels.handle({ type: 'answer', peerId: 'legacy-v1', sdp: 'v=0' });
+    await tick();
+    const legacyEntry = hostSideCatalog.get('legacy-v1')!;
+    const legacySent: Record<string, unknown>[] = [];
+    (legacyEntry as any).guestDc = { onmessage: ({ data }: { data: ArrayBuffer }) => legacySent.push(decode(data)) };
+    legacyEntry.dc.onopen();
+    await legacyEntry.dc.onmessage({ data: encode({ type: 'SPACE_SYNC_REQUEST', catalog_version: 1 }) });
+    const legacySnapshot = legacySent.find(m => m.type === 'SPACE_CATALOG_SNAPSHOT');
+    assert.ok(legacySnapshot);
+    assert.equal('drag_version' in legacySnapshot, false);
+    assert.equal('cursor_version' in legacySnapshot, false);
+    await legacyEntry.dc.onmessage({ data: encode({ type: 'SPACE_DRAG_SUBSCRIBE' }) });
+    await legacyEntry.dc.onmessage({ data: encode({ type: 'SPACE_DRAG_BEGIN', item_id: 'loose-1', revision: loose.item_revision }) });
+    assert.equal(legacySent.some(m => m.type === 'SPACE_DRAG_EVENT'), false);
+
+    // 1. WriterA granted, WriterB denied only to WriterB, Viewer raw begin denied only to Viewer,
+    // ordinary move & zone command on locked card denied, zero writes during preview.
+    assert.equal(a.guest.dragSubscribed(), true);
+    assert.equal(b.guest.dragSubscribed(), true);
+    assert.equal(obs.guest.dragSubscribed(), true);
+    assert.equal(a.guest.beginDrag(a.latestLoose()), true);
+    await tick(); await tick();
+    const oldToken = a.dragEvents().find(e => e.status === 'granted')!.token;
+    assert.match(oldToken, /^[1-9]\d*$/);
+    assert.equal(b.dragEvents().find(e => e.status === 'granted')?.token, oldToken);
+    assert.equal(obs.dragEvents().find(e => e.status === 'granted')?.token, oldToken);
+    assert.equal(unsubSent.some(m => m.type === 'SPACE_DRAG_EVENT'), false);
+
+    assert.equal(b.guest.beginDrag(b.latestLoose()), true);
+    await tick(); await tick();
+    assert.equal(b.dragEvents().at(-1)?.status, 'denied');
+    assert.equal(b.dragEvents().at(-1)?.token, '0');
+    assert.equal(a.dragEvents().some(e => e.status === 'denied'), false);
+    assert.equal(obs.dragEvents().some(e => e.status === 'denied'), false);
+
+    // Raw SPACE_DRAG_BEGIN from Viewer -> denied only to Viewer.
+    obs.sendRaw({ type: 'SPACE_DRAG_BEGIN', item_id: 'loose-1', revision: loose.item_revision });
+    await tick(); await tick();
+    assert.equal(obs.dragEvents().at(-1)?.status, 'denied');
+    assert.equal(obs.dragEvents().at(-1)?.token, '0');
+
+    // Ordinary move without drag_token on locked card -> denied (0 Rust move calls).
+    const moveCallsBefore = moveCalls.length;
+    const bypassId = await b.guest.move(b.latestLoose(), 600, 120);
+    await tick(); await tick();
+    assert.deepEqual(b.moveResults().at(-1), { type: 'moveResult', id: bypassId, status: 'denied' });
+    assert.equal(moveCalls.length, moveCallsBefore);
+
+    // Zone command targeting locked card -> denied without revision (0 Rust zone calls).
+    const zoneCallsBefore = zoneCalls.length;
+    const zoneBlockedId = 'op-zone-blocked';
+    b.sendRaw({
+      type: 'SPACE_ZONE_COMMAND',
+      operation: JSON.stringify({ op_id: zoneBlockedId, target_item_id: 'loose-1', action: 'move_canvas_item' }),
+    });
+    await tick();
+    assert.equal(zoneCalls.length, zoneCallsBefore);
+
+    // Preview relay with 50 ms throttle, ±1e7, zero IPC/doc reads, zero opLog writes.
+    const authBefore = cursorAuthCalls.length;
+    const targetCallsBefore = dragTargetCalls.length;
+    assert.equal(a.guest.previewDrag(oldToken, -500.25, 145.5), true);
+    assert.equal(a.guest.previewDrag(oldToken, 1, 2), false); // guest-side 50 ms throttle
+    // Raw preview flood at same host millisecond is also dropped by host 50 ms limiter.
+    a.sendRawPreview({ type: 'SPACE_DRAG_PREVIEW', token: oldToken, seq: '9', x: '999', y: '999' });
+    assert.equal(obs.dragEvents().at(-1)?.status, 'preview');
+    assert.deepEqual(obs.dragEvents().at(-1)?.point, { x: -500.25, y: 145.5 });
+    assert.equal(cursorAuthCalls.length, authBefore);
+    assert.equal(dragTargetCalls.length, targetCallsBefore);
+    assert.equal(opLogCount, 0);
+
+    // 2. Host 2000 ms expiry broadcasts released, rolls back viewer, 0 writes.
+    assert.equal(timers.size, 1);
+    advanceHost(1999);
+    assert.equal(obs.guest.activeDrags().length, 1);
+    advanceHost(1);
+    assert.equal(a.dragEvents().at(-1)?.status, 'released');
+    assert.equal(b.dragEvents().at(-1)?.status, 'released');
+    assert.equal(obs.dragEvents().at(-1)?.status, 'released');
+    assert.equal(obs.guest.dragPosition('loose-1')?.x, 500);
+    assert.equal(opLogCount, 0);
+
+    // 3. WriterB gets newToken; WriterA sends late finishDrag with oldToken -> denied without harming WriterB.
+    assert.equal(b.guest.beginDrag(b.latestLoose()), true);
+    await tick(); await tick();
+    const newToken = b.dragEvents().filter(e => e.status === 'granted').at(-1)!.token;
+    assert.notEqual(newToken, oldToken);
+    const lateId = await a.guest.finishDrag(a.latestLoose(), 751.5, -88.25, oldToken);
+    await tick(); await tick();
+    assert.deepEqual(a.moveResults().at(-1), { type: 'moveResult', id: lateId, status: 'denied' });
+    assert.equal(b.guest.activeDrags().length, 1);
+    assert.equal(opLogCount, 0);
+
+    // 4. WriterB loses intermediate preview frame -> finishDrag commits once, all converge, replay denied.
+    b.dropNextPreview();
+    assert.equal(b.guest.previewDrag(newToken, 645, 77), true);
+    const commitId = await b.guest.finishDrag(b.latestLoose(), 751.5, -88.25, newToken);
+    await waitFor(() => b.moveResults().some(r => r.id === commitId), 'commitId moveResult');
+    assert.deepEqual(b.moveResults().at(-1), { type: 'moveResult', id: commitId, status: 'applied' });
+    await waitFor(() => obs.latestLoose().board_x === 751.5 && a.latestLoose().board_x === 751.5 && b.latestLoose().board_x === 751.5, 'all peers converged');
+    assert.equal(opLogCount, 1);
+    assert.equal(loose.board_x, 751.5);
+    assert.equal(loose.board_y, -88.25);
+    assert.equal(a.guest.activeDrags().length, 0);
+    assert.equal(obs.guest.dragPosition('loose-1')?.x, 751.5);
+    assert.equal(obs.latestLoose().board_x, 751.5);
+
+    // Replaying released token fails closed even though card is unoccupied.
+    const moveCallsAfterCommit = moveCalls.length;
+    const replayId = await b.guest.finishDrag(b.latestLoose(), 100, 100, newToken);
+    await waitFor(() => b.moveResults().some(r => r.id === replayId), 'replayId moveResult');
+    assert.deepEqual(b.moveResults().at(-1), { type: 'moveResult', id: replayId, status: 'denied' });
+    assert.equal(moveCalls.length, moveCallsAfterCommit);
+    assert.equal(opLogCount, 1);
+    await waitFor(() => a.latestLoose().board_x === 751.5 && b.latestLoose().board_x === 751.5, 'post-replay refresh');
+
+    // 5. Cancel and disconnect while dragging -> released to remaining, 0 extra writes.
+    assert.equal(a.guest.beginDrag(a.latestLoose()), true);
+    await waitFor(() => a.dragEvents().filter(e => e.status === 'granted' && e.peer_id === a.peerId).length === 2, 'cancel grant');
+    const cancelToken = a.dragEvents().filter(e => e.status === 'granted' && e.peer_id === a.peerId).at(-1)!.token;
+    assert.equal(a.guest.cancelDrag(cancelToken), true);
+    await waitFor(() => obs.dragEvents().some(e => e.status === 'released' && e.token === cancelToken), 'cancel released');
+    assert.equal(obs.dragEvents().at(-1)?.status, 'released');
+    assert.equal(obs.dragEvents().at(-1)?.token, cancelToken);
+    assert.equal(opLogCount, 1);
+
+    assert.equal(a.guest.beginDrag(a.latestLoose()), true);
+    await waitFor(() => a.dragEvents().filter(e => e.status === 'granted' && e.peer_id === a.peerId).length === 3, 'disconnect grant');
+    const discToken = a.dragEvents().filter(e => e.status === 'granted' && e.peer_id === a.peerId).at(-1)!.token;
+    channels.remove(a.peerId);
+    assert.equal(b.dragEvents().at(-1)?.status, 'released');
+    assert.equal(b.dragEvents().at(-1)?.token, discToken);
+    assert.equal(obs.dragEvents().at(-1)?.status, 'released');
+    assert.equal(opLogCount, 1);
+
+    // 6. Contention during delayed async move write serializes cleanly (0 races, 1 write).
+    const c = await connectGuestPeer('WriterC', 'member');
+    assert.equal(b.guest.beginDrag(b.latestTwo()), true);
+    await waitFor(() => b.dragEvents().filter(e => e.status === 'granted' && e.item_id === 'loose-2' && e.peer_id === b.peerId).length === 1, 'race grant');
+    const raceToken = b.dragEvents().filter(e => e.status === 'granted' && e.item_id === 'loose-2' && e.peer_id === b.peerId).at(-1)!.token;
+    const opsBefore = opLogCount;
+    const moveGate = Promise.withResolvers<void>();
+    delayNextMove = moveGate;
+    // Capture the exact signed SPACE_MOVE frame sent by b and all raw SPACE_MOVE_RESULT frames returned to b.
+    let capturedRaceFrame: Uint8Array | undefined;
+    const origBSend = b.guestDc.send.bind(b.guestDc);
+    b.guestDc.send = (bytes: Uint8Array) => {
+      const msg = decode(bytes);
+      if (msg.type === 'SPACE_MOVE' && msg.drag_token === raceToken) capturedRaceFrame = bytes.slice();
+      origBSend(bytes);
+    };
+    const bRawMoveResults: Record<string, unknown>[] = [];
+    const origBOnMessage = b.guestDc.onmessage;
+    b.guestDc.onmessage = (event: { data: ArrayBuffer }) => {
+      const msg = decode(event.data);
+      if (msg.type === 'SPACE_MOVE_RESULT') bRawMoveResults.push(msg);
+      origBOnMessage?.(event);
+    };
+    const raceMove = await b.guest.finishDrag(b.latestTwo(), 44, 55, raceToken);
+    b.guestDc.send = origBSend;
+    assert.ok(capturedRaceFrame);
+    await tick();
+    // During in-flight Rust commit, release already arrived before SPACE_MOVE_RESULT.
+    assert.equal(b.dragEvents().some(e => e.status === 'released' && e.token === raceToken), true);
+    assert.equal(b.moveResults().some(r => r.id === raceMove), false);
+    assert.equal(opLogCount, opsBefore);
+    const moveCallsInFlight = moveCalls.length;
+    // Competing begin, competing ordinary move, and exact packet replay while write is held.
+    c.sendRaw({ type: 'SPACE_DRAG_BEGIN', item_id: 'loose-2', revision: '1' });
+    const competingMovePromise = c.guest.move(c.latestTwo(), 99, 99);
+    const replayBuf = capturedRaceFrame.buffer.slice(capturedRaceFrame.byteOffset, capturedRaceFrame.byteOffset + capturedRaceFrame.byteLength);
+    void b.hostDc.onmessage({ data: replayBuf });
+    await tick();
+    assert.equal(opLogCount, opsBefore);
+    assert.equal(moveCalls.length, moveCallsInFlight);
+    moveGate.resolve();
+    const competingMoveId = await competingMovePromise;
+    await waitFor(() => bRawMoveResults.filter(r => r.id === raceMove).length === 2, 'raceMove and replay results');
+    await waitFor(() => c.moveResults().some(r => r.id === competingMoveId), 'competingMove result');
+    await waitFor(() => c.dragEvents().some(e => e.status === 'denied' && e.item_id === 'loose-2'), 'competing begin denied');
+    b.guestDc.onmessage = origBOnMessage;
+    assert.equal(bRawMoveResults.filter(r => r.id === raceMove)[0]?.status, 'applied');
+    assert.equal(bRawMoveResults.filter(r => r.id === raceMove)[1]?.status, 'denied');
+    assert.deepEqual(c.moveResults().find(r => r.id === competingMoveId), { type: 'moveResult', id: competingMoveId, status: 'conflict' });
+    // Only c's ordinary move reached Rust after b's commit; replay was rejected before Rust.
+    assert.equal(moveCalls.length, moveCallsInFlight + 1);
+    assert.equal(opLogCount, opsBefore + 1);
+    assert.equal(freeTwo.board_x, 44);
+    assert.equal(freeTwo.board_y, 55);
+    assert.equal(legacySent.some(m => m.type === 'SPACE_DRAG_EVENT'), false);
+    channels.remove(c.peerId);
+    await waitFor(() => b.latestTwo().board_x === 44, 'b converged after raceMove');
+
+    // 7. Generation bump clears active drag, drops old subscriptions, re-subscribes cleanly.
+    const prevBLooseGrants = b.dragEvents().filter(e => e.status === 'granted' && e.item_id === 'loose-1' && e.peer_id === b.peerId).length;
+    assert.equal(b.guest.beginDrag(b.latestLoose()), true);
+    await waitFor(() => b.dragEvents().filter(e => e.status === 'granted' && e.item_id === 'loose-1' && e.peer_id === b.peerId).length === prevBLooseGrants + 1, 'gen grant');
+    const genToken = b.dragEvents().filter(e => e.status === 'granted' && e.item_id === 'loose-1' && e.peer_id === b.peerId).at(-1)!.token;
+    docGeneration = '8';
+    docRevision += 1n;
+    channels.notifyCatalogChanged(String(docRevision));
+    await waitFor(() => obs.guest.activeDrags().length === 0 && b.dragEvents().some(e => e.status === 'released' && e.token === genToken), 'gen released');
+    assert.equal(obs.guest.activeDrags().length, 0);
+    assert.ok(b.dragEvents().some(e => e.status === 'released' && e.token === genToken));
+
+    // 8. Stale delayed drag_target callback on replaced connection cannot grant or cancel new connection.
+    const a2 = await connectGuestPeer('WriterA2', 'member');
+    const targetGate = Promise.withResolvers<void>();
+    delayNextDragTarget = targetGate;
+    a2.sendRaw({ type: 'SPACE_DRAG_BEGIN', item_id: 'loose-1', revision: loose.item_revision });
+    await tick();
+    channels.remove(a2.peerId);
+    targetGate.resolve();
+    await tick(); await tick();
+    assert.equal(obs.guest.activeDrags().length, 0);
+
+    // 9. Unwired host strips drag_version so legacy/unwired hosts never advertise it.
+    let strippedPage: Record<string, unknown> | undefined;
+    let unwiredDc: any;
+    const unwired = hostCatalogChannels(
+      spaceId,
+      { offer() {}, sendIce() {} },
+      async () => JSON.stringify({
+        type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2,
+        cursor_version: 1, drag_version: 1, space_id: spaceId,
+        revision: '1', access_generation: '1',
+        space: { title: 'Unwired', preferred_view: 'board' }, offset: 0, zones: [], items: [],
+      }),
+      () => {
+        unwiredDc = {
+          readyState: 'open', bufferedAmount: 0,
+          send(bytes: Uint8Array) { strippedPage = decode(bytes); },
+          close() { this.readyState = 'closed'; },
+        };
+        return {
+          sctp: { maxMessageSize: 16384 },
+          createDataChannel: () => unwiredDc,
+          async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+          async setLocalDescription(d: any) { this.localDescription = d; },
+          async setRemoteDescription(d: any) { this.remoteDescription = d; }, close() {},
+        } as any;
+      },
+    );
+    t.after(unwired.close);
+    unwired.handle({ type: 'ready', iceServers: [] });
+    unwired.handle({ type: 'admitted', peerId: 'u', publicKeyB64: 'k' });
+    unwired.handle({ type: 'answer', peerId: 'u', sdp: 'v=0' });
+    await tick();
+    unwiredDc.onopen();
+    await unwiredDc.onmessage({ data: encode({ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 }) });
+    assert.ok(strippedPage);
+    assert.equal('drag_version' in strippedPage!, false);
+  });
+
+test('Windows host drag enforces 32-lease session cap', async t => {
+  const spaceId = 'space-cap';
+  const peers = new Map<string, any>();
+  const cursors = new Map<string, any>();
+  let currentId = '';
+  const channels = hostCatalogChannels(
+    spaceId,
+    { offer() {}, sendIce() {} },
+    async () => JSON.stringify({
+      type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, cursor_version: 1, drag_version: 1,
+      space_id: spaceId, revision: '1', access_generation: '1',
+      space: { title: 'Cap', preferred_view: 'board' }, offset: 0, zones: [], items: [],
+    }),
+    () => {
+      const id = currentId;
+      const dc: any = {
+        readyState: 'open', bufferedAmount: 0, sent: [] as Record<string, unknown>[],
+        send(bytes: Uint8Array) { this.sent.push(decode(bytes)); },
+        close() { this.readyState = 'closed'; },
+      };
+      peers.set(id, dc);
+      return {
+        sctp: { maxMessageSize: 16384 },
+        createDataChannel: () => dc,
+        async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+        async setLocalDescription(d: any) { this.localDescription = d; },
+        async setRemoteDescription(d: any) { this.remoteDescription = d; }, close() {},
+      } as any;
+    },
+    async () => JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: 'x', status: 'denied' }),
+    undefined, undefined, undefined,
+    {
+      participants: async req => ({
+        ownerId: 'org', ownerName: 'Org', name: req.peerId, role: 'member', generation: '1', expiresAtMs: null,
+      }),
+    },
+    {
+      clock: { now: () => 1000, schedule: () => 0 as any, cancel() {} },
+      target: async req => ({ allowed: true, generation: '1', expiresAtMs: null, version: req.revision }),
+    },
+  );
+  t.after(channels.close);
+  channels.handle({ type: 'ready', iceServers: [] });
+  for (let i = 0; i < 33; i++) {
+    currentId = `p-${i}`;
+    channels.handle({ type: 'admitted', peerId: currentId, publicKeyB64: `k-${i}` });
+    channels.handle({ type: 'answer', peerId: currentId, sdp: 'v=0' });
+    await tick();
+    const dc = peers.get(currentId);
+    dc.onopen();
+    await dc.onmessage({ data: encode({ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 }) });
+    await dc.onmessage({ data: encode({ type: 'SPACE_DRAG_SUBSCRIBE' }) });
+    await dc.onmessage({ data: encode({ type: 'SPACE_DRAG_BEGIN', item_id: `item-${i}`, revision: '1' }) });
+    cursors.set(currentId, dc);
+  }
+  const lastMsgs = peers.get('p-32').sent.filter((m: any) => m.type === 'SPACE_DRAG_EVENT');
+  assert.equal(lastMsgs.at(-1).status, 'denied');
+  assert.equal(lastMsgs.at(-1).token, '0');
+  assert.equal(peers.get('p-0').sent.filter((m: any) => m.type === 'SPACE_DRAG_EVENT' && m.status === 'granted').length, 32);
+
+  // If delivery to the owner fails, observers must not see a grant after its rollback.
+  const owner = peers.get('p-0');
+  await owner.onmessage({ data: encode({ type: 'SPACE_DRAG_CANCEL', token: '1' }) });
+  owner.send = () => { throw new Error('owner disconnected'); };
+  await owner.onmessage({ data: encode({ type: 'SPACE_DRAG_BEGIN', item_id: 'item-0', revision: '1' }) });
+  const observed = peers.get('p-32').sent.filter((m: any) => m.item_id === 'item-0');
+  assert.deepEqual(observed.map((m: any) => m.status), ['released', 'granted', 'released']);
+  assert.equal(observed[1].token, observed[2].token);
 });

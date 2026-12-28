@@ -1802,6 +1802,28 @@ pub fn spaces_host_cursor_participants(
 }
 
 #[tauri::command]
+pub fn spaces_host_drag_target(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    peer_id: String,
+    peer_key: String,
+    item_id: String,
+    revision: String,
+) -> Result<serde_json::Value, CommandError> {
+    host::drag_target(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &peer_id,
+        &peer_key,
+        &item_id,
+        &revision,
+        Utc::now().timestamp_millis(),
+    )
+    .map_err(|_| err("spaces", "Drag unavailable"))
+}
+
+#[tauri::command]
 pub fn spaces_host_change(
     state: State<'_, Arc<AppState>>,
     space_id: String,
@@ -2868,5 +2890,132 @@ mod tests {
         // Disconnect clears peer cursor.
         clear_peer_cursors(&cursors, &space_id, &member.device_id);
         assert!(cursors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drag_version_flag_and_drag_target_enforce_membership_without_mutating_store() {
+        let (_dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let member = SpaceDeviceIdentity::generate().unwrap();
+        let viewer = SpaceDeviceIdentity::generate().unwrap();
+        admit_guest(&store, &organizer, &space_id, &invite, &member, SpaceRole::Member, true, 1_050);
+        admit_guest(&store, &organizer, &space_id, &invite, &viewer, SpaceRole::Viewer, true, 1_060);
+
+        create_note_inner(
+            &store, &organizer, &space_id, "LooseNote", "body", None, Some(100.0), Some(50.0), 1_070, |_, _| {},
+        )
+        .unwrap();
+        let doc_before = store.load_space_document(&space_id).unwrap().unwrap();
+        let loose = doc_before.items.iter().find(|i| !i.deleted && i.zone_id.is_none()).unwrap();
+        let m_key = member.public_key_b64();
+        let v_key = viewer.public_key_b64();
+
+        // v2 includes drag_version: 1, v1 omits it.
+        let v2_page: serde_json::Value = serde_json::from_str(
+            &host::catalog_page_for_request(
+                &store,
+                &organizer,
+                &space_id,
+                &member.device_id,
+                &m_key,
+                host::CatalogRequest {
+                    catalog_version: Some(2),
+                    access_generation: None,
+                    revision: None,
+                    offset: 0,
+                },
+                65_536,
+                1_100,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v2_page["cursor_version"], 1);
+        assert_eq!(v2_page["drag_version"], 1);
+
+        let v1_page: serde_json::Value = serde_json::from_str(
+            &host::catalog_page_for_request(
+                &store,
+                &organizer,
+                &space_id,
+                &member.device_id,
+                &m_key,
+                host::CatalogRequest {
+                    catalog_version: Some(1),
+                    access_generation: None,
+                    revision: None,
+                    offset: 0,
+                },
+                65_536,
+                1_100,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(v1_page.get("drag_version").is_none());
+
+        // Member allowed, viewer denied, stale revision denied.
+        let rev_str = loose.revision.to_string();
+        let ok = host::drag_target(
+            &store, &organizer, &space_id, &member.device_id, &m_key, &loose.item_id, &rev_str, 1_100,
+        )
+        .unwrap();
+        assert_eq!(ok["allowed"], true);
+        assert_eq!(ok["generation"], doc_before.space.access_generation.to_string());
+        assert_eq!(ok["version"], rev_str);
+
+        let denied_viewer = host::drag_target(
+            &store, &organizer, &space_id, &viewer.device_id, &v_key, &loose.item_id, &rev_str, 1_100,
+        )
+        .unwrap();
+        assert_eq!(denied_viewer["allowed"], false);
+
+        let denied_stale = host::drag_target(
+            &store, &organizer, &space_id, &member.device_id, &m_key, &loose.item_id, "999", 1_100,
+        )
+        .unwrap();
+        assert_eq!(denied_stale["allowed"], false);
+
+        // Zero document or op_log mutation.
+        let doc_after = store.load_space_document(&space_id).unwrap().unwrap();
+        assert_eq!(doc_after.space.catalog_revision, doc_before.space.catalog_revision);
+        assert_eq!(doc_after.op_log.len(), doc_before.op_log.len());
+
+        // Signed guest move commits exactly once.
+        let mut moved = loose.board_position.clone().unwrap();
+        moved.x = 320.5;
+        moved.y = -12.25;
+        let op = member
+            .sign_operation(SpaceOperation {
+                op_id: "op-drag-commit-cmd".into(),
+                space_id: space_id.clone(),
+                sequence: None,
+                author_device_id: member.device_id.clone(),
+                base_item_revision: loose.revision,
+                action: SpaceOperationAction::MoveItem,
+                target_item_id: Some(loose.item_id.clone()),
+                access_generation: doc_before.space.access_generation,
+                created_at_ms: 1_200,
+                payload_json: serde_json::to_string(&SharedSpaceMoveItemPayload {
+                    parent_folder_id: None,
+                    board_position: Some(moved),
+                })
+                .unwrap(),
+                signature_b64: String::new(),
+            })
+            .unwrap();
+        let raw_op = serde_json::to_string(&op).unwrap();
+        let reply1: serde_json::Value = serde_json::from_str(
+            &host::guest_move(&store, &organizer, &space_id, &member.device_id, &m_key, &raw_op, 1_200).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply1["status"], "applied");
+        let reply2: serde_json::Value = serde_json::from_str(
+            &host::guest_move(&store, &organizer, &space_id, &member.device_id, &m_key, &raw_op, 1_201).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply2["status"], "duplicate");
+
+        let doc_final = store.load_space_document(&space_id).unwrap().unwrap();
+        assert_eq!(doc_final.op_log.len(), doc_before.op_log.len() + 1);
     }
 }

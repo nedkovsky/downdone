@@ -673,3 +673,96 @@ test('spaces_host_change returning zone_delta v1 updates both guests with 0 spac
   assert.equal(g2.snapshots.at(-1)?.zones[0]?.board_y, -12.5);
   handle.close();
 });
+
+test('startNativeSpaceHostWithDeps wires spaces_host_drag_target and releases drag on revoke', async () => {
+  const dragCalls: Array<Record<string, unknown>> = [];
+  const hPeers: MockPeer[] = [];
+  const listeners: ListenerEntry[] = [];
+  let emitHostEvent: ((event: SpaceHostEvent) => void) | undefined;
+  const deps: NativeSpaceHostDeps = {
+    isDev: true,
+    listen: async (event, handler) => {
+      const entry: ListenerEntry = { event, handler: handler as (e: { payload: unknown }) => void, unlisted: false };
+      listeners.push(entry);
+      return () => { entry.unlisted = true; };
+    },
+    invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      if (command === 'spaces_host_catalog') {
+        return JSON.stringify({
+          type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2,
+          zone_commands_version: 1, cursor_version: 1, drag_version: 1,
+          space_id: 'space-drag', revision: '5', access_generation: '1',
+          space: { title: 'Board', preferred_view: 'board' }, offset: 0,
+          zones: [], items: [],
+        }) as T;
+      }
+      if (command === 'spaces_host_drag_target') {
+        dragCalls.push(args ?? {});
+        return { allowed: true, generation: '1', expiresAtMs: null, version: String(args?.revision ?? '1') } as T;
+      }
+      if (command === 'spaces_host_cursor_participants') {
+        return { ownerId: 'org', ownerName: 'Org', name: 'Guest', role: 'member', generation: '1', expiresAtMs: null } as T;
+      }
+      if (command === 'spaces_host_move') {
+        return JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: 'op-1', status: 'denied' }) as T;
+      }
+      return undefined as T;
+    },
+    startHost: async (_id, _policy, notify) => {
+      emitHostEvent = notify;
+      return { close() {}, revoke() {}, async decide() {}, offer() {}, sendIce() {} };
+    },
+    createPeer: () => {
+      const dc: MockPeer['dc'] = {
+        readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer',
+        onopen: null, onclose: null, onerror: null, onmessage: null,
+        sent: [], send(bytes) { this.sent.push(decode(bytes)); },
+        close() { this.readyState = 'closed'; },
+      };
+      const pc: MockPeer['pc'] = {
+        sctp: { maxMessageSize: 16384 }, closed: false,
+        createDataChannel: () => dc,
+        async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+        async setLocalDescription(d) { this.localDescription = d; },
+        async setRemoteDescription() {}, async addIceCandidate() {}, close() { this.closed = true; },
+      };
+      hPeers.push({ peerId: '', dc, pc });
+      return pc as unknown as RTCPeerConnection;
+    },
+  };
+  const handle = await startNativeSpaceHostWithDeps('space-drag', () => {}, undefined, deps);
+  try {
+    emitHostEvent?.({
+      type: 'ready',
+      inviteUrl: `https://dd.denbych.com/space/space-drag?i=i1#${'A'.repeat(43)}`,
+      pin: '0042',
+      iceServers: [],
+    });
+    for (const id of ['p1', 'p2']) {
+      emitHostEvent?.({ type: 'admitted', peerId: id, role: 'member', publicKeyB64: `k-${id}` });
+      emitHostEvent?.({ type: 'answer', peerId: id, sdp: 'v=0' });
+    }
+    await tick();
+    for (const p of hPeers) {
+      p.dc.onopen?.();
+      await p.dc.onmessage?.({ data: encode({ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 }) });
+      await p.dc.onmessage?.({ data: encode({ type: 'SPACE_DRAG_SUBSCRIBE' }) });
+    }
+    await hPeers[0].dc.onmessage?.({ data: encode({ type: 'SPACE_DRAG_BEGIN', item_id: 'loose-1', revision: '5' }) });
+    assert.equal(dragCalls.length, 1);
+    assert.equal(dragCalls[0].peerId, 'p1');
+    assert.equal(hPeers[1].dc.sent.at(-1).type, 'SPACE_DRAG_EVENT');
+    assert.equal(hPeers[1].dc.sent.at(-1).status, 'granted');
+
+    // Revoke p1 -> p2 immediately receives released.
+    for (const entry of listeners) {
+      if (!entry.unlisted && entry.event === SPACE_MEMBER_REVOKED_EVENT) {
+        entry.handler({ payload: ['space-drag', 'p1'] });
+      }
+    }
+    assert.equal(hPeers[1].dc.sent.at(-1).status, 'released');
+    assert.equal(hPeers[1].dc.sent.at(-1).peer_id, 'p1');
+  } finally {
+    handle.close();
+  }
+});

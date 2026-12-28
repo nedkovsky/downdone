@@ -82,6 +82,7 @@ export async function startNativeSpaceHostWithDeps(
     request => deps.invoke<string>('spaces_host_zone', request),
     request => deps.invoke<string>('spaces_host_change', request),
     { participants: request => deps.invoke('spaces_host_cursor_participants', request), onCursor: options?.onCursor },
+    { target: request => deps.invoke('spaces_host_drag_target', request) },
   );
   const startHost = deps.startHost ?? startSpaceHost;
   try {

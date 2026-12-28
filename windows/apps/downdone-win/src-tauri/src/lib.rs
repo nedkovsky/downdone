@@ -668,6 +668,8 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_cursor_participants,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_drag_target,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_host_change,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_move,

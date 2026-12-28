@@ -21,6 +21,8 @@ export function createDragHost(): {
   finish(binding: DragBinding, token: number, target: DragTarget | null, version: string | null,
          x: number, y: number, now: bigint): { released: DragGrant | null; value: DragPosition | null };
   cancel(binding: DragBinding): DragGrant[];
+  lease(binding: DragBinding): DragGrant | null;
+  occupied(target: DragTarget): boolean;
   clear(): DragGrant[];
   expire(now: bigint): DragGrant[];
 };

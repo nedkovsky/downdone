@@ -336,3 +336,164 @@ fn guest_translation_preserves_other_authors_cards_and_authenticates_retries() {
         ))
     ));
 }
+
+#[test]
+fn drag_version_and_drag_target_check_rights_revision_and_never_mutate_document() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SharedSpaceStore::open(tmp.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let member = SpaceDeviceIdentity::generate().unwrap();
+    let viewer = SpaceDeviceIdentity::generate().unwrap();
+    let link = access
+        .create_space("DragHost", SpaceMode::Board, &owner, "Owner", None, Some(86_400), None, 10)
+        .unwrap()
+        .invite_link;
+    let sid = &link.space_id;
+    for (peer, role) in [(&member, SpaceRole::Member), (&viewer, SpaceRole::Viewer)] {
+        access
+            .submit_join_request(
+                sid,
+                &link.invite_id,
+                Some(&link.invite_secret_hash_hex()),
+                &peer.device_id,
+                &peer.public_key_b64(),
+                "Peer",
+                None,
+                true,
+                11,
+            )
+            .unwrap();
+        access
+            .admit_pending_member(sid, &owner.device_id, &peer.device_id, role, 12)
+            .unwrap();
+    }
+    let mut doc = store.load_space_document(sid).unwrap().unwrap().migrated_to_canvas().unwrap();
+    let pos = default_board_position(0);
+    doc.canvas.as_mut().unwrap().zones.push(SpaceCanvasZone {
+        zone_id: "z-1".into(),
+        title: "Zone".into(),
+        author_device_id: owner.device_id.clone(),
+        revision: 1,
+        board_position: pos.clone(),
+    });
+    let loose = SpaceItem {
+        item_id: "loose-1".into(),
+        space_id: sid.clone(),
+        author_device_id: owner.device_id.clone(),
+        parent_folder_id: None,
+        zone_id: None,
+        title: "Loose".into(),
+        note_text: Some("Text".into()),
+        kind: SpaceItemKind::Note,
+        link_url: None,
+        file: None,
+        board_position: Some(pos.clone()),
+        revision: 3,
+        created_at_ms: 12,
+        updated_at_ms: 12,
+        deleted: false,
+    };
+    let child = SpaceItem {
+        item_id: "child-1".into(),
+        zone_id: Some("z-1".into()),
+        ..loose.clone()
+    };
+    let deleted = SpaceItem {
+        item_id: "gone-1".into(),
+        deleted: true,
+        ..loose.clone()
+    };
+    doc.items = vec![loose.clone(), child, deleted];
+    store.save_space_document(&doc).unwrap();
+    let before = store.load_space_document(sid).unwrap().unwrap();
+    let m_key = member.public_key_b64();
+    let v_key = viewer.public_key_b64();
+
+    // v2 snapshot includes cursor_version: 1 and drag_version: 1 within exact byte budget; v1 omits both.
+    let v2: serde_json::Value = serde_json::from_str(
+        &host::catalog_page_for_request(
+            &store,
+            &owner,
+            sid,
+            &member.device_id,
+            &m_key,
+            host::CatalogRequest {
+                catalog_version: Some(2),
+                access_generation: None,
+                revision: None,
+                offset: 0,
+            },
+            65_536,
+            20,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v2["cursor_version"], 1);
+    assert_eq!(v2["drag_version"], 1);
+    let exact_len = v2.to_string().len();
+    assert!(host::catalog_page_for_request(
+        &store,
+        &owner,
+        sid,
+        &member.device_id,
+        &m_key,
+        host::CatalogRequest {
+            catalog_version: Some(2),
+            access_generation: None,
+            revision: None,
+            offset: 0,
+        },
+        exact_len,
+        20,
+    )
+    .is_ok());
+    let v1: serde_json::Value = serde_json::from_str(
+        &host::catalog_page_for_request(
+            &store,
+            &owner,
+            sid,
+            &member.device_id,
+            &m_key,
+            host::CatalogRequest {
+                catalog_version: Some(1),
+                access_generation: None,
+                revision: None,
+                offset: 0,
+            },
+            65_536,
+            20,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(v1.get("cursor_version").is_none());
+    assert!(v1.get("drag_version").is_none());
+
+    // drag_target allows member on exact loose card revision, denies viewer/nested/deleted/stale/missing.
+    let ok = host::drag_target(&store, &owner, sid, &member.device_id, &m_key, "loose-1", "3", 20).unwrap();
+    assert_eq!(ok["allowed"], true);
+    assert_eq!(ok["generation"], before.space.access_generation.to_string());
+    assert_eq!(ok["version"], "3");
+    for (peer_id, peer_key, item_id, rev) in [
+        (viewer.device_id.as_str(), v_key.as_str(), "loose-1", "3"),
+        (member.device_id.as_str(), m_key.as_str(), "child-1", "3"),
+        (member.device_id.as_str(), m_key.as_str(), "gone-1", "3"),
+        (member.device_id.as_str(), m_key.as_str(), "loose-1", "2"),
+        (member.device_id.as_str(), m_key.as_str(), "missing", "3"),
+    ] {
+        let res = host::drag_target(&store, &owner, sid, peer_id, peer_key, item_id, rev, 20).unwrap();
+        assert_eq!(res["allowed"], false, "expected denied for {item_id} rev={rev}");
+    }
+    assert!(host::drag_target(&store, &owner, sid, &member.device_id, &v_key, "loose-1", "3", 20).is_err());
+    assert!(host::drag_target(&store, &owner, sid, &member.device_id, &m_key, "bad|id", "3", 20).is_err());
+    assert_eq!(store.load_space_document(sid).unwrap().unwrap(), before);
+
+    // Paused room and revoked member are rejected.
+    access.pause_space(sid, &owner.device_id, 21).unwrap();
+    assert!(host::drag_target(&store, &owner, sid, &member.device_id, &m_key, "loose-1", "3", 22).is_err());
+    access.reopen_space(sid, &owner.device_id, 23).unwrap();
+    access.deny_or_revoke_member(sid, &owner.device_id, &member.device_id, 24).unwrap();
+    assert!(host::drag_target(&store, &owner, sid, &member.device_id, &m_key, "loose-1", "3", 25).is_err());
+}
