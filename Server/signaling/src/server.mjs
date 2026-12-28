@@ -36,6 +36,7 @@ const ALLOWED_ASSETS = new Map([
   ['share-crypto.js', 'application/javascript; charset=utf-8'],
   ['space-join.js', 'application/javascript; charset=utf-8'],
   ['space-catalog.js', 'application/javascript; charset=utf-8'],
+  ['space-cursor.js', 'application/javascript; charset=utf-8'],
   ['space-app.js', 'application/javascript; charset=utf-8'],
   ['space.css', 'text/css; charset=utf-8'],
   ['sha256-stream.js', 'application/javascript; charset=utf-8'],

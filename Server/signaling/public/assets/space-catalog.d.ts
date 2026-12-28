@@ -4,6 +4,7 @@ export interface SpaceCatalog {
   items: Array<Record<string, unknown> & { item_id: string }>;
   catalog_version?: 2;
   zone_commands_version?: 1;
+  cursor_version?: 1;
   space_id?: string;
   access_generation?: string;
   zones: Array<{

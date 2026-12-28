@@ -256,6 +256,9 @@ async function main() {
     assert.equal(page.status, 200);
     assert.match(page.headers['content-security-policy'], /script-src 'self'/);
     assert.match(page.headers['referrer-policy'], /no-referrer/);
+    const cursorModule = await httpRequest(port, 'GET', '/assets/space-cursor.js');
+    assert.equal(cursorModule.status, 200);
+    assert.match(cursorModule.headers['content-type'], /javascript/);
     const catalogModule = await httpRequest(port, 'GET', '/assets/space-catalog.js');
     assert.equal(catalogModule.status, 200);
     assert.match(catalogModule.headers['content-type'], /javascript/);

@@ -4,6 +4,7 @@
  */
 
 import { buildSpaceMove, canMoveCard, createSpaceZoneSender, signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
+import { connectCursorGuest } from './space-cursor.js';
 import { createCatalogReader } from './space-catalog.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
@@ -300,6 +301,7 @@ async function initGuestApp() {
     pendingFileResolvers: new Map(),
     role: 'viewer',
     move: null,
+    publishCursor: null, hideCursor: null, onCursor: null,
   };
 
   const renderCatalog = () => {
@@ -540,12 +542,15 @@ async function initGuestApp() {
     let movePending = null;
     let moveTimeout;
     let zoneSender = null;
+    let cursors;
     const candidates = [];
     const stop = (detail) => {
       if (state.ws !== ws) return;
       clearTimeout(timer);
       clearTimeout(moveTimeout);
       movePending = null;
+      cursors?.close();
+      state.publishCursor = state.hideCursor = null;
       zoneSender?.reset();
       zoneSender = null;
       state.move = null;
@@ -646,6 +651,13 @@ async function initGuestApp() {
               dc.maxPacketLifeTime !== null || state.dc) { dc.close(); return; }
           state.dc = dc;
           dc.binaryType = 'arraybuffer';
+          cursors = connectCursorGuest({
+            pc, selfId: join.deviceId, role: state.role, spaceId: parsed.spaceId,
+            current: () => state.ws === ws && state.dc === dc && dc.readyState === 'open',
+            onCursor: frame => state.onCursor?.(frame),
+          });
+          state.publishCursor = cursors.publish;
+          state.hideCursor = cursors.hide;
           const reader = createCatalogReader(frame => {
             clearTimeout(timer);
             timer = setTimeout(() => stop('Catalog timed out.'), 30000);
@@ -654,6 +666,7 @@ async function initGuestApp() {
             clearTimeout(timer);
             state.items = catalog.items;
             state.zones = catalog.zones;
+            cursors.sync(catalog);
             zoneSender?.onCatalogPublished(catalog);
             if (dom.heading) dom.heading.textContent = catalog.space.title;
             if (catalog.space.preferred_view === 'board') state.viewMode = 'board';

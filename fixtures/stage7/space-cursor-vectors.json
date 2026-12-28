@@ -1,0 +1,445 @@
+[
+  {
+    "label": "guest",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7
+    },
+    "guestValid": true,
+    "hostValid": false
+  },
+  {
+    "label": "guest hide",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "hide": true
+    },
+    "guestValid": true,
+    "hostValid": false
+  },
+  {
+    "label": "guest bounds",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 9007199254740991,
+      "x": 10000000,
+      "y": -10000000
+    },
+    "guestValid": true,
+    "hostValid": false
+  },
+  {
+    "label": "guest seq 0",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 0,
+      "x": -3.25,
+      "y": 7
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest seq 1.5",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1.5,
+      "x": -3.25,
+      "y": 7
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest seq 9007199254740992",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 9007199254740992,
+      "x": -3.25,
+      "y": 7
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest v True",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": true,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest v 2",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 2,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest x False",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": false,
+      "y": 7
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest x 10000001",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": 10000001,
+      "y": 7
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest y 1",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": "1"
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest hide True",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "hide": true
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest extra 1",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "extra": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": true
+  },
+  {
+    "label": "host hide",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1,
+      "hide": true
+    },
+    "guestValid": false,
+    "hostValid": true
+  },
+  {
+    "label": "host bounds",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 9007199254740991,
+      "x": 10000000,
+      "y": -10000000,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": true
+  },
+  {
+    "label": "host seq 0",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 0,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host seq 1.5",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1.5,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host seq 9007199254740992",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 9007199254740992,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host v True",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": true,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host v 2",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 2,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host x False",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": false,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host x 10000001",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": 10000001,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host y 1",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": "1",
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host hide True",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1,
+      "hide": true
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "host extra 1",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1,
+      "extra": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "guest impersonation",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "other"
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "invalid color",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 8,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "invalid epoch",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 0
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "invalid name",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "peer-a",
+      "name": "",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  },
+  {
+    "label": "invalid peer_id",
+    "frame": {
+      "type": "SPACE_CURSOR",
+      "v": 1,
+      "seq": 1,
+      "x": -3.25,
+      "y": 7,
+      "peer_id": "",
+      "name": "Ден",
+      "color": 7,
+      "epoch": 1
+    },
+    "guestValid": false,
+    "hostValid": false
+  }
+]
