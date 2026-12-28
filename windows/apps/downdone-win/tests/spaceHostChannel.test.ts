@@ -698,3 +698,101 @@ test('departing or replaced zone command sender gets no reply while remaining re
   assert.deepEqual(hostRevs, ['9007199254740994']);
   assert.deepEqual(peers.get('reader').sent.slice(1), [{ type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740994' }]);
 });
+
+test('hostCatalogChannels emits zone_delta to completed v2 peers, preserves ACK order, and falls back on overflow/lag/error', async t => {
+  const peers = new Map<string, any>();
+  const changeCalls: any[] = [];
+  let created = '';
+  let currentRev = '9007199254740993';
+  const mkPage = () => JSON.stringify({
+    type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
+    space_id: 'space-network', revision: currentRev, access_generation: '7',
+    space: { title: 'Studio', preferred_view: 'board' }, zones: [], items: [], offset: 0,
+  });
+  const mkDelta = (base: string, rev: string, bx: number, by: number) => JSON.stringify({
+    type: 'SPACE_CATALOG_CHANGED', base, revision: rev,
+    zone_delta: {
+      version: 1, kind: 'move_zone', access_generation: '7', zone_id: 'zone-alpha',
+      base_zone_revision: '3', zone_revision: '4', board_x: bx, board_y: by, items: [],
+    },
+  });
+  let nextChange = async (req: any) => {
+    changeCalls.push(req);
+    return mkDelta(req.baseRevision, String(BigInt(req.baseRevision) + 1n), 42, -13);
+  };
+  const channels = hostCatalogChannels(
+    'space-network', { offer() {}, sendIce() {} }, () => mkPage(),
+    () => ({
+      sctp: { maxMessageSize: 16384 },
+      createDataChannel() {
+        const dc = {
+          readyState: 'open', bufferedAmount: 0, sent: [] as any[],
+          send(bytes: Uint8Array) { this.sent.push(decode(bytes)); },
+          close() { this.readyState = 'closed'; },
+        };
+        peers.set(created, dc);
+        return dc;
+      },
+      async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+      async setLocalDescription(d: any) { this.localDescription = d; },
+      async setRemoteDescription() {}, close() {},
+    }) as any,
+    undefined, undefined,
+    async () => {
+      currentRev = '9007199254740994';
+      return JSON.stringify({ ...zoneResultBase, status: 'applied', revision: currentRev });
+    },
+    req => nextChange(req),
+  );
+  t.after(channels.close);
+  channels.handle({ type: 'ready', iceServers: [] });
+  for (const peerId of ['writer', 'reader']) {
+    created = peerId;
+    channels.handle({ type: 'admitted', peerId, publicKeyB64: `key-${peerId}` });
+    channels.handle({ type: 'answer', peerId, sdp: 'v=0' });
+  }
+  await tick();
+  for (const dc of peers.values()) dc.onopen();
+  await peers.get('writer').onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  await peers.get('reader').onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  await peers.get('writer').onmessage({ data: zoneFrame });
+  await tick();
+  await tick();
+
+  assert.equal(changeCalls.length, 2);
+  const wMsgs = peers.get('writer').sent.slice(1);
+  assert.equal(wMsgs[0].type, 'SPACE_ZONE_RESULT');
+  assert.equal(wMsgs[1].type, 'SPACE_CATALOG_CHANGED');
+  assert.equal(wMsgs[1].zone_delta?.kind, 'move_zone');
+  const rMsgs = peers.get('reader').sent.slice(1);
+  assert.equal(rMsgs.length, 1);
+  assert.equal(rMsgs[0].zone_delta?.kind, 'move_zone');
+
+  // Plain fallback from native policy does NOT advance sentRevision; next change sends plain notice.
+  nextChange = async () => JSON.stringify({ type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740995' });
+  channels.notifyCatalogChanged('9007199254740995');
+  await tick();
+  await tick();
+  assert.deepEqual(peers.get('reader').sent.at(-1), { type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740995' });
+
+  const callsBeforeLag = changeCalls.length;
+  channels.notifyCatalogChanged('9007199254740996');
+  await tick();
+  assert.equal(changeCalls.length, callsBeforeLag, 'lagged reader skips native delta call and gets plain notice');
+  assert.deepEqual(peers.get('reader').sent.at(-1), { type: 'SPACE_CATALOG_CHANGED', revision: '9007199254740996' });
+
+  // Native change error (e.g. revoked) closes that peer channel without affecting others.
+  currentRev = '9007199254740996';
+  await peers.get('writer').onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  await peers.get('reader').onmessage({ data: encode({ ...request, catalog_version: 2 }) });
+  nextChange = async req => {
+    if (req.peerId === 'writer') throw new Error('revoked');
+    return mkDelta(req.baseRevision, '9007199254740997', 1, 2);
+  };
+  channels.notifyCatalogChanged('9007199254740997');
+  await tick();
+  await tick();
+  assert.equal(peers.get('writer').readyState, 'closed');
+  assert.equal(peers.get('reader').readyState, 'open');
+  assert.equal(peers.get('reader').sent.at(-1).zone_delta?.kind, 'move_zone');
+});

@@ -1635,6 +1635,7 @@ pub fn spaces_host_disconnect(
     peer_id: String,
 ) -> Result<(), CommandError> {
     let now_ms = Utc::now().timestamp_millis();
+    clear_peer_cursors(&state.shared_spaces_host_cursors, &space_id, &peer_id);
     host_disconnect_inner(
         &state.shared_spaces_store,
         &state.shared_spaces_identity,
@@ -1643,6 +1644,120 @@ pub fn spaces_host_disconnect(
         now_ms,
         |id, rev| emit_catalog_changed(&app, id, rev),
     )
+}
+
+fn clear_peer_cursors(
+    cursors: &std::sync::Mutex<std::collections::HashMap<(String, String, String), host::HostCatalogCursor>>,
+    space_id: &str,
+    peer_id: &str,
+) {
+    let mut map = cursors.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|(sid, pid, _), _| !(sid == space_id && pid == peer_id));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_catalog_with_cursor_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    cursors: &std::sync::Mutex<std::collections::HashMap<(String, String, String), host::HostCatalogCursor>>,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    revision: Option<&str>,
+    catalog_version: Option<u8>,
+    access_generation: Option<&str>,
+    offset: usize,
+    max_bytes: usize,
+    now_ms: i64,
+) -> Result<String, CommandError> {
+    let key = (space_id.to_string(), peer_id.to_string(), peer_key.to_string());
+    if offset == 0 {
+        let mut map = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key);
+    }
+    match host::catalog_page_for_request_with_cursor(
+        store,
+        identity,
+        space_id,
+        peer_id,
+        peer_key,
+        host::CatalogRequest {
+            catalog_version,
+            access_generation,
+            revision,
+            offset,
+        },
+        max_bytes,
+        now_ms,
+    ) {
+        Ok((page, maybe_cursor)) => {
+            if let Some(cursor) = maybe_cursor {
+                let mut map = cursors.lock().unwrap_or_else(|e| e.into_inner());
+                map.insert(key, cursor);
+            }
+            Ok(page)
+        }
+        Err(_) => {
+            let mut map = cursors.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key);
+            Err(err("spaces", "Catalog unavailable"))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_change_with_cursor_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    cursors: &std::sync::Mutex<std::collections::HashMap<(String, String, String), host::HostCatalogCursor>>,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    base_revision: &str,
+    base_generation: &str,
+    max_bytes: usize,
+    now_ms: i64,
+) -> Result<String, CommandError> {
+    let base_rev = base_revision
+        .parse::<u64>()
+        .map_err(|_| err("spaces", "Invalid catalog revision"))?;
+    let base_gen = base_generation
+        .parse::<u64>()
+        .map_err(|_| err("spaces", "Invalid access generation"))?;
+    let key = (space_id.to_string(), peer_id.to_string(), peer_key.to_string());
+    let base_sequence = {
+        let map = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key)
+            .filter(|c| c.catalog_revision == base_rev && c.access_generation == base_gen)
+            .map(|c| c.op_sequence)
+    };
+    match host::catalog_change_for_request(
+        store,
+        identity,
+        space_id,
+        peer_id,
+        peer_key,
+        base_rev,
+        base_gen,
+        base_sequence,
+        max_bytes,
+        now_ms,
+    ) {
+        Ok(change) => {
+            let mut map = cursors.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(next_cursor) = change.next_cursor {
+                map.insert(key, next_cursor);
+            } else {
+                map.remove(&key);
+            }
+            Ok(change.frame)
+        }
+        Err(_) => {
+            let mut map = cursors.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key);
+            Err(err("spaces", "Catalog unavailable"))
+        }
+    }
 }
 
 #[tauri::command]
@@ -1657,22 +1772,44 @@ pub fn spaces_host_catalog(
     offset: usize,
     max_bytes: usize,
 ) -> Result<String, CommandError> {
-    host::catalog_page_for_request(
+    host_catalog_with_cursor_inner(
         &state.shared_spaces_store,
         &state.shared_spaces_identity,
+        &state.shared_spaces_host_cursors,
         &space_id,
         &peer_id,
         &peer_key,
-        host::CatalogRequest {
-            catalog_version,
-            access_generation: access_generation.as_deref(),
-            revision: revision.as_deref(),
-            offset,
-        },
+        revision.as_deref(),
+        catalog_version,
+        access_generation.as_deref(),
+        offset,
         max_bytes,
         Utc::now().timestamp_millis(),
     )
-    .map_err(|_| err("spaces", "Catalog unavailable"))
+}
+
+#[tauri::command]
+pub fn spaces_host_change(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    peer_id: String,
+    peer_key: String,
+    base_revision: String,
+    base_generation: String,
+    max_bytes: usize,
+) -> Result<String, CommandError> {
+    host_change_with_cursor_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &state.shared_spaces_host_cursors,
+        &space_id,
+        &peer_id,
+        &peer_key,
+        &base_revision,
+        &base_generation,
+        max_bytes,
+        Utc::now().timestamp_millis(),
+    )
 }
 
 // Intentionally does NOT emit `space-catalog-changed`: `spaceHostChannel.ts`
@@ -2639,5 +2776,84 @@ mod tests {
             .deny_or_revoke_member(&space_id, &organizer.device_id, &member.device_id, 1_250)
             .unwrap();
         assert!(host::guest_zone(&store, &organizer, &space_id, &member.device_id, &member_key, &op_json, 1_260).is_err());
+    }
+
+    #[test]
+    fn host_catalog_and_change_track_and_clear_peer_cursors() {
+        let (_dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let member = SpaceDeviceIdentity::generate().unwrap();
+        let member_key = member.public_key_b64();
+        let access = SharedSpaceAccessController::new(&store);
+        access
+            .submit_join_request(
+                &space_id, &invite.invite_id, Some(&invite.invite_secret_hash_hex()),
+                &member.device_id, &member_key, "Member", None, true, 1_000,
+            )
+            .unwrap();
+        access
+            .admit_pending_member(&space_id, &organizer.device_id, &member.device_id, SpaceRole::Member, 1_050)
+            .unwrap();
+
+        let mut doc = store.load_space_document(&space_id).unwrap().unwrap().migrated_to_canvas().unwrap();
+        let gen = doc.space.access_generation;
+        doc.canvas.as_mut().unwrap().zones.push(downdone_core::spaces::SpaceCanvasZone {
+            zone_id: "z-cursor".into(),
+            title: "Cursor Zone".into(),
+            author_device_id: member.device_id.clone(),
+            revision: 1,
+            board_position: downdone_core::spaces::SpaceBoardPosition {
+                x: 0.0, y: 0.0, width: 300.0, height: 200.0, z_index: 1,
+            },
+        });
+        store.save_space_document(&doc).unwrap();
+        let base_rev = doc.space.catalog_revision;
+
+        let cursors = Mutex::new(HashMap::new());
+        let page = host_catalog_with_cursor_inner(
+            &store, &organizer, &cursors, &space_id, &member.device_id, &member_key,
+            None, Some(2), None, 0, 65_536, 1_100,
+        )
+        .unwrap();
+        let parsed_page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(parsed_page["revision"], base_rev.to_string());
+        assert_eq!(cursors.lock().unwrap().len(), 1);
+
+        // Apply move_zone -> spaces_host_change returns zone_delta v1 and advances cursor.
+        let mv = downdone_core::spaces::sync::SharedSpaceSyncEngine::sign_zone_command(
+            &member,
+            &downdone_core::spaces::sync::SpaceZoneCommand {
+                op_id: "op-cursor-mv-1".into(),
+                space_id: space_id.clone(),
+                access_generation: gen,
+                created_at_ms: 1_200,
+                kind: downdone_core::spaces::sync::SpaceZoneCommandKind::MoveZone {
+                    zone_id: "z-cursor".into(),
+                    base_zone_revision: 1,
+                    world_origin: downdone_core::spaces::CanvasPoint { x: 15.5, y: -25.25 },
+                },
+            },
+        )
+        .unwrap();
+        let mv_reply = host::guest_zone(
+            &store, &organizer, &space_id, &member.device_id, &member_key,
+            &serde_json::to_string(&mv).unwrap(), 1_200,
+        )
+        .unwrap();
+        let mv_json: serde_json::Value = serde_json::from_str(&mv_reply).unwrap();
+        assert_eq!(mv_json["status"], "applied");
+
+        let ch = host_change_with_cursor_inner(
+            &store, &organizer, &cursors, &space_id, &member.device_id, &member_key,
+            &base_rev.to_string(), &gen.to_string(), 65_536, 1_210,
+        )
+        .unwrap();
+        let ch_json: serde_json::Value = serde_json::from_str(&ch).unwrap();
+        assert_eq!(ch_json["zone_delta"]["kind"], "move_zone");
+        assert_eq!(ch_json["zone_delta"]["board_x"], 15.5);
+        assert_eq!(ch_json["zone_delta"]["board_y"], -25.25);
+
+        // Disconnect clears peer cursor.
+        clear_peer_cursors(&cursors, &space_id, &member.device_id);
+        assert!(cursors.lock().unwrap().is_empty());
     }
 }

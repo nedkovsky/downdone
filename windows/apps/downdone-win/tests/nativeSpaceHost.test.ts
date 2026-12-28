@@ -56,6 +56,7 @@ function createHarness(options?: {
   failStartHost?: Error;
   iceServers?: Array<{ urls: string }>;
   onCatalogChanged?: (revision: string) => void;
+  onHostChange?: (args: Record<string, unknown>) => string;
 }) {
   const spaceId = options?.spaceId ?? 'space-1';
   const listeners: ListenerEntry[] = [];
@@ -77,6 +78,7 @@ function createHarness(options?: {
   const zoneRequests: Array<Record<string, unknown>> = [];
   let emitHostEvent: ((event: SpaceHostEvent) => void) | undefined;
 
+  const onChange = options?.onHostChange;
   const deps: NativeSpaceHostDeps = {
     isDev: options?.isDev ?? true,
     listen: async (event, handler) => {
@@ -126,6 +128,13 @@ function createHarness(options?: {
           id: 'op-zone-1',
           status: nextZoneStatus,
           ...(nextZoneStatus === 'denied' ? {} : { revision: nextZoneRevision }),
+        }) as T;
+      }
+      if (command === 'spaces_host_change') {
+        if (onChange) return onChange(args ?? {}) as T;
+        return JSON.stringify({
+          type: 'SPACE_CATALOG_CHANGED',
+          revision: String(BigInt(String(args?.baseRevision ?? '0')) + 1n),
         }) as T;
       }
       return undefined as T;
@@ -320,6 +329,8 @@ test('two connected guests receive local organizer edits via revision notice and
     const before2 = guest2.peer.dc.sent.length;
     h.setCatalog({ revision: edit.rev, space: { title: 'Test Board', preferred_view: 'board' }, items: edit.items });
     h.emitTauri(SPACE_CATALOG_CHANGED_EVENT, { spaceId: 'space-1', revision: edit.rev });
+    await tick();
+    await tick();
 
     // Host sends only the revision notification proactively (never a full snapshot)
     assert.deepEqual(guest1.peer.dc.sent[before1], { type: 'SPACE_CATALOG_CHANGED', revision: edit.rev });
@@ -580,6 +591,8 @@ test('spaces_host_zone forwards raw operation, notifies two guests once, and avo
   const before1 = g1.peer.dc.sent.length;
   const before2 = g2.peer.dc.sent.length;
   await g1.peer.dc.onmessage?.({ data: encode({ type: 'SPACE_ZONE_COMMAND', operation: rawOp }) });
+  await tick();
+  await tick();
   h.emitTauri(SPACE_CATALOG_CHANGED_EVENT, { spaceId: 'space-1', revision: '2' });
   await g1.flush();
   await g2.flush();
@@ -601,5 +614,62 @@ test('spaces_host_zone forwards raw operation, notifies two guests once, and avo
   assert.equal(g1.snapshots.at(-1)?.revision, '2');
   assert.equal(g2.snapshots.at(-1)?.revision, '2');
 
+  handle.close();
+});
+
+test('spaces_host_change returning zone_delta v1 updates both guests with 0 spaces_host_catalog calls', async () => {
+  let changeCalls = 0;
+  const h = createHarness({
+    onHostChange: args => {
+      changeCalls += 1;
+      return JSON.stringify({
+        type: 'SPACE_CATALOG_CHANGED',
+        base: String(args.baseRevision),
+        revision: '2',
+        zone_delta: {
+          version: 1,
+          kind: 'move_zone',
+          access_generation: String(args.baseGeneration),
+          zone_id: 'z-1',
+          base_zone_revision: '1',
+          zone_revision: '2',
+          board_x: 55.25,
+          board_y: -12.5,
+          items: [],
+        },
+      });
+    },
+  });
+  const handle = await h.start();
+  const baseCatalog = {
+    type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
+    space_id: 'space-1', revision: '1', access_generation: '1', offset: 0,
+    space: { title: 'Test Board', preferred_view: 'board' },
+    zones: [{ zone_id: 'z-1', title: 'Zone 1', revision: '1', board_x: 0, board_y: 0, board_width: 300, board_height: 200, board_z_index: 1 }],
+    items: [],
+  };
+  const origInvoke = h.deps.invoke;
+  h.deps.invoke = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+    if (command === 'spaces_host_catalog') {
+      h.catalogRequests.push(args ?? {});
+      return JSON.stringify(baseCatalog) as T;
+    }
+    return origInvoke<T>(command, args);
+  };
+  const g1 = await h.connectGuest('guest-1');
+  const g2 = await h.connectGuest('guest-2');
+  const catalogCallsBefore = h.catalogRequests.length;
+  h.setNextZone('applied', '2');
+  await g1.peer.dc.onmessage?.({ data: encode({ type: 'SPACE_ZONE_COMMAND', operation: '{"op_id":"op-z-delta"}' }) });
+  await tick();
+  await tick();
+  await g1.flush();
+  await g2.flush();
+  assert.equal(changeCalls, 2);
+  assert.equal(h.catalogRequests.length, catalogCallsBefore, 'no spaces_host_catalog reload after zone_delta');
+  assert.equal(g1.snapshots.at(-1)?.revision, '2');
+  assert.equal(g2.snapshots.at(-1)?.revision, '2');
+  assert.equal(g1.snapshots.at(-1)?.zones[0]?.board_x, 55.25);
+  assert.equal(g2.snapshots.at(-1)?.zones[0]?.board_y, -12.5);
   handle.close();
 });

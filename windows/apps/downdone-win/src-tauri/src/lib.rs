@@ -666,6 +666,8 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_catalog,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_change,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_host_move,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_zone,

@@ -178,6 +178,19 @@ pub fn catalog_page(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostCatalogCursor {
+    pub catalog_revision: u64,
+    pub access_generation: u64,
+    pub op_sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCatalogChange {
+    pub frame: String,
+    pub next_cursor: Option<HostCatalogCursor>,
+}
+
 pub struct CatalogRequest<'a> {
     pub catalog_version: Option<u8>,
     pub access_generation: Option<&'a str>,
@@ -198,6 +211,23 @@ pub fn catalog_page_for_request(
     max_bytes: usize,
     now: i64,
 ) -> Result<String, Error> {
+    catalog_page_for_request_with_cursor(
+        store, identity, space_id, peer_id, peer_key, request, max_bytes, now,
+    )
+    .map(|(page, _)| page)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn catalog_page_for_request_with_cursor(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    request: CatalogRequest<'_>,
+    max_bytes: usize,
+    now: i64,
+) -> Result<(String, Option<HostCatalogCursor>), Error> {
     use super::limits::SPACE_LIMITS;
     use serde_json::json;
     let doc =
@@ -333,7 +363,152 @@ pub fn catalog_page_for_request(
     if page.len() > limit {
         return Err(Error::Store("Catalog frame too large".into()));
     }
-    Ok(page)
+    let completed_cursor = if v2 && cursor >= total {
+        let op_sequence = doc
+            .op_log
+            .last()
+            .and_then(|op| op.sequence)
+            .or(doc.compacted_through_sequence)
+            .unwrap_or(0);
+        Some(HostCatalogCursor {
+            catalog_revision: doc.space.catalog_revision,
+            access_generation: doc.space.access_generation,
+            op_sequence,
+        })
+    } else {
+        None
+    };
+    Ok((page, completed_cursor))
+}
+
+/// Build a `SPACE_CATALOG_CHANGED` notification strictly from the confirmed persisted document.
+/// Emits `zone_delta` v1 only when the peer's completed v2 cursor matches the single new
+/// committed `move_zone` operation and the serialized frame fits within `min(max_bytes, 65536)`.
+#[allow(clippy::too_many_arguments)]
+pub fn catalog_change_for_request(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    base_revision: u64,
+    base_generation: u64,
+    base_sequence: Option<u64>,
+    max_bytes: usize,
+    now: i64,
+) -> Result<HostCatalogChange, Error> {
+    use super::limits::SPACE_LIMITS;
+    use super::models::SpaceOperationAction;
+    use super::sync::SharedSpaceMoveZonePayload;
+    use serde_json::json;
+
+    let doc =
+        SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
+    check_channel(&doc, identity, space_id, peer_id, peer_key)?;
+
+    let limit = max_bytes.min(65_536).min(SPACE_LIMITS.max_message_bytes);
+    let plain = || HostCatalogChange {
+        frame: json!({
+            "type": "SPACE_CATALOG_CHANGED",
+            "revision": doc.space.catalog_revision.to_string(),
+        })
+        .to_string(),
+        next_cursor: None,
+    };
+
+    let Some(base_seq) = base_sequence else {
+        return Ok(plain());
+    };
+    if doc.space.access_generation != base_generation
+        || base_revision.checked_add(1) != Some(doc.space.catalog_revision)
+    {
+        return Ok(plain());
+    }
+    let Some(op) = doc.op_log.last() else {
+        return Ok(plain());
+    };
+    let Some(seq) = op.sequence else {
+        return Ok(plain());
+    };
+    if base_seq.checked_add(1) != Some(seq)
+        || op.action != SpaceOperationAction::MoveZone
+        || op.target_item_id.is_some()
+    {
+        return Ok(plain());
+    }
+    let Ok(payload) = serde_json::from_str::<SharedSpaceMoveZonePayload>(&op.payload_json) else {
+        return Ok(plain());
+    };
+    let Some(zone) = doc
+        .canvas
+        .as_ref()
+        .and_then(|c| c.zones.iter().find(|z| z.zone_id == payload.zone_id))
+    else {
+        return Ok(plain());
+    };
+    let valid_frame = |p: &super::models::SpaceBoardPosition| {
+        p.x.is_finite()
+            && p.y.is_finite()
+            && p.width.is_finite()
+            && p.width > 0.0
+            && p.height.is_finite()
+            && p.height > 0.0
+    };
+    if payload.base_zone_revision == 0
+        || payload.base_zone_revision.checked_add(1) != Some(zone.revision)
+        || !valid_frame(&zone.board_position)
+    {
+        return Ok(plain());
+    }
+
+    let mut items = Vec::new();
+    for item in doc
+        .items
+        .iter()
+        .filter(|i| !i.deleted && i.zone_id.as_deref() == Some(payload.zone_id.as_str()))
+    {
+        let Some(pos) = doc.world_position(item) else {
+            return Ok(plain());
+        };
+        if !valid_frame(&pos) {
+            return Ok(plain());
+        }
+        items.push(json!({
+            "item_id": item.item_id,
+            "board_x": pos.x,
+            "board_y": pos.y,
+        }));
+    }
+
+    let frame = json!({
+        "type": "SPACE_CATALOG_CHANGED",
+        "base": base_revision.to_string(),
+        "revision": doc.space.catalog_revision.to_string(),
+        "zone_delta": {
+            "version": 1,
+            "kind": "move_zone",
+            "access_generation": doc.space.access_generation.to_string(),
+            "zone_id": zone.zone_id,
+            "base_zone_revision": payload.base_zone_revision.to_string(),
+            "zone_revision": zone.revision.to_string(),
+            "board_x": zone.board_position.x,
+            "board_y": zone.board_position.y,
+            "items": items,
+        }
+    })
+    .to_string();
+
+    if frame.len() > limit {
+        return Ok(plain());
+    }
+    Ok(HostCatalogChange {
+        frame,
+        next_cursor: Some(HostCatalogCursor {
+            catalog_revision: doc.space.catalog_revision,
+            access_generation: doc.space.access_generation,
+            op_sequence: seq,
+        }),
+    })
 }
 
 pub(super) fn check_channel(

@@ -516,6 +516,12 @@ actor SharedSpaceHostSession {
                     if channel.sentRevision == doc.space.catalogRevision,
                        channel.sentGeneration == doc.space.accessGeneration { offset = cursor }
                 }
+                if sync.offset == nil {
+                    channels[id]?.sentRevision = nil
+                    channels[id]?.sentSequence = nil
+                    channels[id]?.sentGeneration = nil
+                    channels[id]?.nextOffset = nil
+                }
                 let page = try Self.catalogPage(doc, offset: offset, includeZones: version == 2,
                                                 maxBytes: channel.transport.negotiatedMaxMessageSize)
                 try channel.transport.send(page.data)
@@ -536,6 +542,65 @@ actor SharedSpaceHostSession {
         }
     }
 
+    /// Build a compact `SPACE_CATALOG_CHANGED` `zone_delta` v1 frame strictly from the confirmed
+    /// persisted document and last committed `move_zone` opLog entry. Returns `nil` when any
+    /// precondition fails or the serialized frame exceeds `min(maxBytes, 65_536)`.
+    static func zoneMoveDelta(
+        document doc: SharedSpaceDocument,
+        baseRevision: UInt64,
+        baseSequence: UInt64,
+        maxBytes: Int
+    ) -> Data? {
+        guard baseRevision < UInt64.max,
+              doc.space.catalogRevision == baseRevision + 1,
+              baseSequence < UInt64.max,
+              let op = doc.opLog.last,
+              let sequence = op.sequence,
+              sequence == baseSequence + 1,
+              op.action == .moveZone,
+              op.targetItemId == nil,
+              let payload = try? JSONDecoder().decode(SharedSpaceMoveZonePayload.self, from: Data(op.payloadJson.utf8)),
+              let zone = doc.canvas?.zones.first(where: { $0.zoneId == payload.zoneId }),
+              payload.baseZoneRevision > 0,
+              payload.baseZoneRevision < UInt64.max,
+              zone.revision == payload.baseZoneRevision + 1,
+              zone.boardPosition.isValidCanvasFrame else {
+            return nil
+        }
+        var childUpdates: [[String: Any]] = []
+        for item in doc.items where !item.deleted && item.zoneId == payload.zoneId {
+            guard let pos = doc.worldPosition(for: item), pos.isValidCanvasFrame else {
+                return nil
+            }
+            childUpdates.append([
+                "item_id": item.itemId,
+                "board_x": pos.x,
+                "board_y": pos.y,
+            ])
+        }
+        let frame: [String: Any] = [
+            "type": "SPACE_CATALOG_CHANGED",
+            "base": String(baseRevision),
+            "revision": String(doc.space.catalogRevision),
+            "zone_delta": [
+                "version": 1,
+                "kind": "move_zone",
+                "access_generation": String(doc.space.accessGeneration),
+                "zone_id": zone.zoneId,
+                "base_zone_revision": String(payload.baseZoneRevision),
+                "zone_revision": String(zone.revision),
+                "board_x": zone.boardPosition.x,
+                "board_y": zone.boardPosition.y,
+                "items": childUpdates,
+            ] as [String: Any],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: frame),
+              data.count <= min(65_536, maxBytes) else {
+            return nil
+        }
+        return data
+    }
+
     // No catalog metadata is sent until a verified guest has requested its first page.
     func catalogChanged(_ revision: UInt64) {
         for (id, channel) in channels {
@@ -547,6 +612,19 @@ actor SharedSpaceHostSession {
                 guard doc.members.contains(where: { $0.deviceId == id && $0.publicKeyB64 == channel.verifiedKey }) else {
                     throw Failure.invalidMessage
                 }
+                let maxFrameBytes = min(65_536, channel.transport.negotiatedMaxMessageSize,
+                                        SharedSpaceLimits.current.maxMessageBytes)
+                if channel.nextOffset == nil, channel.catalogVersion == 2,
+                   channel.sentGeneration == doc.space.accessGeneration,
+                   let baseSequence = channel.sentSequence,
+                   let delta = Self.zoneMoveDelta(document: doc, baseRevision: sent,
+                                                  baseSequence: baseSequence, maxBytes: maxFrameBytes) {
+                    try channel.transport.send(delta)
+                    channels[id]?.sentRevision = doc.space.catalogRevision
+                    channels[id]?.sentSequence = doc.opLog.last?.sequence
+                    channels[id]?.notifiedRevision = doc.space.catalogRevision
+                    continue
+                }
                 if channel.nextOffset == nil, channel.sentGeneration == doc.space.accessGeneration,
                    doc.space.catalogRevision == sent + 1,
                    let op = doc.opLog.last, let sequence = op.sequence, sequence > 0,
@@ -557,7 +635,7 @@ actor SharedSpaceHostSession {
                     let frame: [String: Any] = ["type": "SPACE_CATALOG_CHANGED", "base": String(sent),
                         "revision": String(doc.space.catalogRevision), "replacement": Self.catalogRow(item, in: doc, owner: owner)]
                     let payload = try JSONSerialization.data(withJSONObject: frame)
-                    if payload.count <= min(65536, channel.transport.negotiatedMaxMessageSize) {
+                    if payload.count <= maxFrameBytes {
                         try channel.transport.send(payload)
                         channels[id]?.sentRevision = doc.space.catalogRevision
                         channels[id]?.sentSequence = sequence

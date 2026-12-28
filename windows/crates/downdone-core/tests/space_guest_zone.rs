@@ -627,3 +627,179 @@ fn guest_zone_security_conflicts_retries_and_lifecycle_leave_document_intact() {
     access.close_space_for_all(&sid, &owner.device_id, None, exp_ms + 1).unwrap();
     assert!(host::guest_zone(&store, &owner, &sid, &m2.device_id, &m2_key, &valid_move_json, exp_ms + 2).is_err());
 }
+
+#[test]
+fn host_catalog_change_emits_zone_delta_v1_and_falls_back_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SharedSpaceStore::open(dir.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let m1 = SpaceDeviceIdentity::generate().unwrap();
+    let m1_key = m1.public_key_b64();
+    let created = access
+        .create_space("Delta Host", SpaceMode::Board, &owner, "Owner", None, Some(86_400), None, 10)
+        .unwrap();
+    let sid = created.document.space.space_id.clone();
+    let invite = created.invite_link;
+    access
+        .submit_join_request(
+            &sid, &invite.invite_id, Some(&invite.invite_secret_hash_hex()),
+            &m1.device_id, &m1_key, "M1", None, false, 11,
+        )
+        .unwrap();
+    access.admit_pending_member(&sid, &owner.device_id, &m1.device_id, SpaceRole::Member, 12).unwrap();
+
+    let mut doc = store.load_space_document(&sid).unwrap().unwrap().migrated_to_canvas().unwrap();
+    let gen = doc.space.access_generation;
+    doc.canvas.as_mut().unwrap().zones.push(SpaceCanvasZone {
+        zone_id: "z-100".into(),
+        title: "Zone".into(),
+        author_device_id: m1.device_id.clone(),
+        revision: 1,
+        board_position: SpaceBoardPosition { x: 10.0, y: 20.0, width: 800.0, height: 600.0, z_index: 1 },
+    });
+    for i in 0..100 {
+        doc.items.push(SpaceItem {
+            item_id: format!("c-{i}"),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: owner.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: Some("z-100".into()),
+            title: format!("Card {i}"),
+            note_text: None,
+            link_url: None,
+            file: None,
+            board_position: Some(SpaceBoardPosition {
+                x: 15.0 + (i as f64) * 5.0,
+                y: 25.0 + (i as f64) * 2.0,
+                width: 100.0,
+                height: 80.0,
+                z_index: i as i64,
+            }),
+            revision: 1,
+            created_at_ms: 12,
+            updated_at_ms: 12,
+            deleted: false,
+        });
+    }
+    store.save_space_document(&doc).unwrap();
+
+    let sync_cursor = |offset: usize, rev: Option<&str>, g: Option<&str>| {
+        host::catalog_page_for_request_with_cursor(
+            &store, &owner, &sid, &m1.device_id, &m1_key,
+            host::CatalogRequest { catalog_version: Some(2), access_generation: g, revision: rev, offset },
+            65_536, 20,
+        )
+        .unwrap()
+    };
+    let (p0, c0) = sync_cursor(0, None, None);
+    let p0_json: Value = serde_json::from_str(&p0).unwrap();
+    let mut cur_cursor = c0;
+    let mut next_opt = p0_json["next"].as_u64().map(|v| v as usize);
+    let rev_str = p0_json["revision"].as_str().unwrap().to_string();
+    let gen_str = p0_json["access_generation"].as_str().unwrap().to_string();
+    while let Some(off) = next_opt {
+        let (pn, cn) = sync_cursor(off, Some(&rev_str), Some(&gen_str));
+        let pn_json: Value = serde_json::from_str(&pn).unwrap();
+        cur_cursor = cn;
+        next_opt = pn_json["next"].as_u64().map(|v| v as usize);
+    }
+    let cursor = cur_cursor.expect("final v2 page returns cursor");
+
+    // Helper to sign & apply a zone command.
+    let apply = |id: &str, kind: SpaceZoneCommandKind, now: i64| -> u64 {
+        let op = SharedSpaceSyncEngine::sign_zone_command(
+            &m1,
+            &SpaceZoneCommand {
+                op_id: id.into(),
+                space_id: sid.clone(),
+                access_generation: gen,
+                created_at_ms: now,
+                kind,
+            },
+        )
+        .unwrap();
+        let raw = serde_json::to_string(&op).unwrap();
+        let reply: Value = serde_json::from_str(&host::guest_zone(&store, &owner, &sid, &m1.device_id, &m1_key, &raw, now).unwrap()).unwrap();
+        assert_eq!(reply["status"], "applied", "{id}: {reply}");
+        reply["revision"].as_str().unwrap().parse().unwrap()
+    };
+
+    // 1. Valid 100-card move_zone emits compact zone_delta v1 matching world coordinates.
+    let r1 = apply(
+        "op-mv-1",
+        SpaceZoneCommandKind::MoveZone { zone_id: "z-100".into(), base_zone_revision: 1, world_origin: CanvasPoint { x: -40.5, y: 88.25 } },
+        21,
+    );
+    let ch1 = host::catalog_change_for_request(
+        &store, &owner, &sid, &m1.device_id, &m1_key,
+        cursor.catalog_revision, cursor.access_generation, Some(cursor.op_sequence), 65_536, 22,
+    )
+    .unwrap();
+    let f1: Value = serde_json::from_str(&ch1.frame).unwrap();
+    assert_eq!(f1["type"], "SPACE_CATALOG_CHANGED");
+    assert_eq!(f1["base"], cursor.catalog_revision.to_string());
+    assert_eq!(f1["revision"], r1.to_string());
+    assert_eq!(f1["zone_delta"]["version"], 1);
+    assert_eq!(f1["zone_delta"]["kind"], "move_zone");
+    assert_eq!(f1["zone_delta"]["zone_id"], "z-100");
+    assert_eq!(f1["zone_delta"]["board_x"], -40.5);
+    assert_eq!(f1["zone_delta"]["board_y"], 88.25);
+    assert_eq!(f1["zone_delta"]["items"].as_array().unwrap().len(), 100);
+    assert!(ch1.frame.len() < 16_384);
+    let c1 = ch1.next_cursor.expect("delta advances cursor");
+
+    // 2. Overflowing max_bytes falls back to plain SPACE_CATALOG_CHANGED with next_cursor: None.
+    let ch_over = host::catalog_change_for_request(
+        &store, &owner, &sid, &m1.device_id, &m1_key,
+        cursor.catalog_revision, cursor.access_generation, Some(cursor.op_sequence), 200, 22,
+    )
+    .unwrap();
+    let f_over: Value = serde_json::from_str(&ch_over.frame).unwrap();
+    assert!(f_over.get("zone_delta").is_none());
+    assert_eq!(f_over["revision"], r1.to_string());
+    assert!(ch_over.next_cursor.is_none());
+
+    // 3. Sequential second move_zone emits another zone_delta v1.
+    let r2 = apply(
+        "op-mv-2",
+        SpaceZoneCommandKind::MoveZone { zone_id: "z-100".into(), base_zone_revision: 2, world_origin: CanvasPoint { x: 10.0, y: 20.0 } },
+        23,
+    );
+    let ch2 = host::catalog_change_for_request(
+        &store, &owner, &sid, &m1.device_id, &m1_key,
+        c1.catalog_revision, c1.access_generation, Some(c1.op_sequence), 65_536, 24,
+    )
+    .unwrap();
+    let f2: Value = serde_json::from_str(&ch2.frame).unwrap();
+    assert_eq!(f2["base"], r1.to_string());
+    assert_eq!(f2["revision"], r2.to_string());
+    assert_eq!(f2["zone_delta"]["board_x"], 10.0);
+    assert_eq!(f2["zone_delta"]["board_y"], 20.0);
+    let c2 = ch2.next_cursor.unwrap();
+
+    // 4. Non-move_zone (rename_zone) falls back to plain notification.
+    let r3 = apply(
+        "op-ren-1",
+        SpaceZoneCommandKind::RenameZone { zone_id: "z-100".into(), base_zone_revision: 3, title: "Renamed".into() },
+        25,
+    );
+    let ch3 = host::catalog_change_for_request(
+        &store, &owner, &sid, &m1.device_id, &m1_key,
+        c2.catalog_revision, c2.access_generation, Some(c2.op_sequence), 65_536, 26,
+    )
+    .unwrap();
+    let f3: Value = serde_json::from_str(&ch3.frame).unwrap();
+    assert!(f3.get("zone_delta").is_none());
+    assert_eq!(f3["revision"], r3.to_string());
+    assert!(ch3.next_cursor.is_none());
+
+    // 5. Revoked peer fails closed with Err.
+    access.deny_or_revoke_member(&sid, &owner.device_id, &m1.device_id, 27).unwrap();
+    assert!(host::catalog_change_for_request(
+        &store, &owner, &sid, &m1.device_id, &m1_key,
+        c2.catalog_revision, c2.access_generation, Some(c2.op_sequence), 65_536, 28,
+    )
+    .is_err());
+}

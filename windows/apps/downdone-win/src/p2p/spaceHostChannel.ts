@@ -5,13 +5,23 @@ type Signal = Pick<Awaited<ReturnType<typeof startSpaceHost>>, 'offer' | 'sendIc
 type Channel = {
   pc: RTCPeerConnection;
   dc: RTCDataChannel;
+  peerKey: string;
   receive: (event: Extract<SpaceHostEvent, { type: 'answer' | 'ice' }>) => void;
   timer: ReturnType<typeof setTimeout>;
   notified?: bigint;
+  completed?: boolean;
+  sentRevision?: bigint;
+  sentGeneration?: string;
+  catalogVersion?: 1 | 2;
+  draining?: boolean;
+  notifyChain: Promise<void>;
 };
 export type PageRequest = {
   spaceId: string; peerId: string; peerKey: string; revision: string | null; offset: number; maxBytes: number;
   catalogVersion?: 2; accessGeneration?: string;
+};
+export type ChangeRequest = {
+  spaceId: string; peerId: string; peerKey: string; baseRevision: string; baseGeneration: string; maxBytes: number;
 };
 
 type MoveRequest = Pick<PageRequest, 'spaceId' | 'peerId' | 'peerKey'> & { operationJson: string };
@@ -34,6 +44,7 @@ export function hostCatalogChannels(
   move?: (request: MoveRequest) => Promise<string>,
   onCatalogChanged?: (revision: string) => void,
   zone?: (request: MoveRequest) => Promise<string>,
+  change?: (request: ChangeRequest) => Promise<string>,
 ) {
   const channels = new Map<string, Channel>();
   let iceServers: RTCIceServer[] | undefined;
@@ -47,16 +58,76 @@ export function hostCatalogChannels(
   }
   let latest = -1n;
   let closed = false;
-  // Announce only a revision. Each interested peer must pass native authorization
-  // again to fetch the actual content. Never notify a channel before its first page.
+  // Announce only a confirmed revision or a validated zone_delta v1 built by native policy.
+  // Each peer must still pass native authorization. Never notify a channel before its first page.
+  function sendPlain(peerId: string, channel: Channel, target: bigint) {
+    const { dc } = channel;
+    if (channels.get(peerId) !== channel || dc.readyState !== 'open' || dc.bufferedAmount > 262144) {
+      return remove(peerId);
+    }
+    try {
+      dc.send(utf8Encode(JSON.stringify({ type: 'SPACE_CATALOG_CHANGED', revision: String(target) })));
+      channel.notified = target;
+    } catch { remove(peerId); }
+  }
   function announce(peerId: string, channel: Channel) {
     if (channel.notified === undefined || channel.notified >= latest) return;
+    if (channel.draining) return;
     const { dc } = channel;
     if (dc.readyState !== 'open' || dc.bufferedAmount > 262144) return remove(peerId);
-    try {
-      dc.send(utf8Encode(JSON.stringify({ type: 'SPACE_CATALOG_CHANGED', revision: String(latest) })));
-      channel.notified = latest;
-    } catch { remove(peerId); }
+    const target = latest;
+    const canDelta = change !== undefined &&
+      channel.catalogVersion === 2 &&
+      channel.completed === true &&
+      channel.sentRevision !== undefined &&
+      channel.sentGeneration !== undefined &&
+      target === channel.sentRevision + 1n;
+    if (!canDelta) {
+      sendPlain(peerId, channel, target);
+      return;
+    }
+    const baseRevision = String(channel.sentRevision);
+    const baseGeneration = channel.sentGeneration!;
+    const maxBytes = Math.min(channel.pc.sctp?.maxMessageSize || 65536, 65536);
+    channel.draining = true;
+    channel.notifyChain = channel.notifyChain.then(async () => {
+      if (channels.get(peerId) !== channel || dc.readyState !== 'open') return;
+      try {
+        const raw = await change({
+          spaceId, peerId, peerKey: channel.peerKey, baseRevision, baseGeneration, maxBytes,
+        });
+        if (channels.get(peerId) !== channel || dc.readyState !== 'open') return;
+        const payload = utf8Encode(raw);
+        let parsed: Record<string, unknown> | undefined;
+        try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
+        if (payload.byteLength <= maxBytes &&
+            parsed?.type === 'SPACE_CATALOG_CHANGED' &&
+            isRevision(parsed.revision) &&
+            parsed.zone_delta !== undefined &&
+            parsed.base === baseRevision &&
+            BigInt(parsed.revision) === target &&
+            channel.completed === true &&
+            channel.sentRevision === BigInt(baseRevision) &&
+            channel.sentGeneration === baseGeneration) {
+          dc.send(payload);
+          channel.sentRevision = target;
+          channel.notified = target;
+        } else {
+          const fallbackTarget = latest >= target ? latest : target;
+          if (channel.notified === undefined || channel.notified < fallbackTarget) {
+            sendPlain(peerId, channel, fallbackTarget);
+          }
+        }
+      } catch {
+        if (channels.get(peerId) === channel) remove(peerId);
+        return;
+      } finally {
+        channel.draining = false;
+      }
+      if (channels.get(peerId) === channel && channel.notified !== undefined && channel.notified < latest) {
+        announce(peerId, channel);
+      }
+    });
   }
   function notifyCatalogChanged(revision: unknown): boolean {
     if (closed || !isRevision(revision)) return false;
@@ -99,7 +170,7 @@ export function hostCatalogChannels(
         else stop();
       }
     }
-    channels.set(peerId, { pc, dc, timer, receive(event) {
+    channels.set(peerId, { pc, dc, peerKey, timer, notifyChain: Promise.resolve(), receive(event) {
       queue = queue.then(() => receive(event)).catch(stop);
     } });
     pc.onicecandidate = ({ candidate }) => {
@@ -180,6 +251,13 @@ export function hostCatalogChannels(
         // Bind each cursor to the last page on this authenticated connection.
         if (!continuation || revision !== continuation.revision || offset !== continuation.offset ||
             generation !== continuation.generation) return stop();
+      } else {
+        const ch = channels.get(peerId);
+        if (ch) {
+          ch.completed = false;
+          ch.sentRevision = undefined;
+          ch.sentGeneration = undefined;
+        }
       }
       const raw = await page({
         spaceId, peerId, peerKey, revision: revision ?? null, offset: offset ?? 0, maxBytes,
@@ -207,6 +285,16 @@ export function hostCatalogChannels(
       dc.send(payload);
       const channel = channels.get(peerId)!;
       const sent = BigInt(snapshot.revision);
+      channel.catalogVersion = version;
+      if (next === undefined && version === 2) {
+        channel.completed = true;
+        channel.sentRevision = sent;
+        channel.sentGeneration = snapshot.access_generation;
+      } else {
+        channel.completed = false;
+        channel.sentRevision = undefined;
+        channel.sentGeneration = undefined;
+      }
       if (channel.notified === undefined || sent > channel.notified) channel.notified = sent;
       announce(peerId, channel);
     }

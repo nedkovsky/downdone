@@ -4631,7 +4631,7 @@ struct VerifyStage7Spaces {
               "replaced nonce ignored")
         check(tOld.snapshot().isEmpty, "replaced channel receives no reply")
 
-        // Apply validMove through host channel: result strictly before single SPACE_CATALOG_CHANGED (no replacement).
+        // Apply validMove through host channel: result strictly before single SPACE_CATALOG_CHANGED zone_delta v1.
         check(await host.deliverTestEvent(.dataChannelMessage(cmdFrame), id: m1.deviceId, nonce: "n1"), "host applies zone command")
         let revAfter = before.space.catalogRevision + 1
         let m1Msgs = t1.snapshot().map { try! JSONSerialization.jsonObject(with: $0) as! [String: Any] }
@@ -4642,13 +4642,18 @@ struct VerifyStage7Spaces {
               && m1Msgs[0]["revision"] as? String == String(revAfter)
               && m1Msgs[1]["type"] as? String == "SPACE_CATALOG_CHANGED"
               && m1Msgs[1]["replacement"] == nil
-              && m1Msgs[1]["revision"] as? String == String(revAfter),
-              "author gets SPACE_ZONE_RESULT strictly before plain SPACE_CATALOG_CHANGED")
+              && m1Msgs[1]["base"] as? String == String(before.space.catalogRevision)
+              && m1Msgs[1]["revision"] as? String == String(revAfter)
+              && (m1Msgs[1]["zone_delta"] as? [String: Any])?["kind"] as? String == "move_zone"
+              && (m1Msgs[1]["zone_delta"] as? [String: Any])?["zone_id"] as? String == "org-zone",
+              "author gets SPACE_ZONE_RESULT strictly before zone_delta SPACE_CATALOG_CHANGED")
         check(m2Msgs.count == 1
               && m2Msgs[0]["type"] as? String == "SPACE_CATALOG_CHANGED"
               && m2Msgs[0]["replacement"] == nil
-              && m2Msgs[0]["revision"] as? String == String(revAfter),
-              "second reader gets single plain SPACE_CATALOG_CHANGED")
+              && m2Msgs[0]["base"] as? String == String(before.space.catalogRevision)
+              && m2Msgs[0]["revision"] as? String == String(revAfter)
+              && (m2Msgs[0]["zone_delta"] as? [String: Any])?["kind"] as? String == "move_zone",
+              "second reader gets single zone_delta SPACE_CATALOG_CHANGED")
         // Follow-up catalogChanged(revAfter) from SharedSpacesManager.reloadFromStore must NOT duplicate.
         t1.clear(); t2.clear()
         await host.catalogChanged(revAfter)
@@ -4717,12 +4722,170 @@ struct VerifyStage7Spaces {
         check(!(await host.deliverTestEvent(.dataChannelMessage(largeMoveFrame), id: m2.deviceId, nonce: "n2")),
               "sender closes when the zone result exceeds its negotiated limit")
         check(!t2.isOpen && t2.snapshot().isEmpty, "oversized result is never sent")
-        let readerUpdates = try reader.snapshot().map { try JSONDecoder().decode([String: String].self, from: $0) }
-        check(reader.isOpen && readerUpdates == [["type": "SPACE_CATALOG_CHANGED", "revision": String(rev2 + 1)]],
-              "oversized result still notifies the other reader exactly once")
+        let readerUpdates = reader.snapshot().map { try! JSONSerialization.jsonObject(with: $0) as! [String: Any] }
+        check(reader.isOpen && readerUpdates.count == 1
+              && readerUpdates[0]["type"] as? String == "SPACE_CATALOG_CHANGED"
+              && readerUpdates[0]["revision"] as? String == String(rev2 + 1)
+              && readerUpdates[0]["base"] as? String == String(rev2)
+              && (readerUpdates[0]["zone_delta"] as? [String: Any])?["kind"] as? String == "move_zone"
+              && ((readerUpdates[0]["zone_delta"] as? [String: Any])?["items"] as? [[String: Any]])?.count == 100,
+              "oversized result still notifies the other reader exactly once with 100-card zone_delta")
         await host.catalogChanged(rev2 + 1)
         check(reader.snapshot().count == 1, "host reload does not repeat the oversized result notification")
         check(notifyBox.count == 3, "oversized result still refreshes the host after commit")
+
+        // Verify host zoneMoveDelta returns nil for overflow, non-move_zone, and mismatched revision/sequence.
+        let moved100Snap = try store.loadSpaceDocument(spaceId: sid)!
+        let lastSeq100 = moved100Snap.opLog.last!.sequence!
+        check(SharedSpaceHostSession.zoneMoveDelta(document: moved100Snap, baseRevision: rev2, baseSequence: lastSeq100 - 1, maxBytes: 128) == nil,
+              "zoneMoveDelta returns nil when frame exceeds negotiated maxBytes")
+        check(SharedSpaceHostSession.zoneMoveDelta(document: moved100Snap, baseRevision: rev2 - 1, baseSequence: lastSeq100 - 1, maxBytes: 65_536) == nil,
+              "zoneMoveDelta returns nil on baseRevision gap")
+        check(SharedSpaceHostSession.zoneMoveDelta(document: moved100Snap, baseRevision: rev2, baseSequence: lastSeq100 - 2, maxBytes: 65_536) == nil,
+              "zoneMoveDelta returns nil on baseSequence gap")
+        let fullDelta100 = SharedSpaceHostSession.zoneMoveDelta(document: moved100Snap, baseRevision: rev2, baseSequence: lastSeq100 - 1, maxBytes: 65_536)
+        check(fullDelta100 != nil && fullDelta100!.count < 16_384,
+              "zoneMoveDelta for 100 cards is compact (< 16 KiB)")
+        // Verify non-move_zone action (rename_zone) emits nil delta -> plain SPACE_CATALOG_CHANGED.
+        let renameDocBefore = try store.loadSpaceDocument(spaceId: sid)!
+        let renameSeqBefore = renameDocBefore.opLog.last!.sequence!
+        let renameOutcome = try sync.applyZoneCommand(
+            spaceId: sid, actor: owner,
+            command: SpaceZoneCommand(
+                opId: "op-rename-plain", spaceId: sid, accessGeneration: gen, createdAtMs: baseNow + 10,
+                kind: .renameZone(zoneId: "org-zone", baseZoneRevision: 4, title: "Renamed")),
+            nowMs: baseNow + 10)
+        if case .applied(_, let rRev) = renameOutcome {
+            check(rRev == rev2 + 2, "rename_zone applied")
+        } else {
+            check(false, "rename_zone applied")
+        }
+        let renameDocAfter = try store.loadSpaceDocument(spaceId: sid)!
+        check(SharedSpaceHostSession.zoneMoveDelta(document: renameDocAfter, baseRevision: rev2 + 1, baseSequence: renameSeqBefore, maxBytes: 65_536) == nil,
+              "zoneMoveDelta returns nil for rename_zone")
+        reader.clear()
+        await host.catalogChanged(rev2 + 2)
+        let renameUpdates = try reader.snapshot().map { try JSONDecoder().decode([String: String].self, from: $0) }
+        check(renameUpdates == [["type": "SPACE_CATALOG_CHANGED", "revision": String(rev2 + 2)]],
+              "rename_zone broadcasts plain SPACE_CATALOG_CHANGED without zone_delta")
+        // Verify sequential move_zone after a plain notification does NOT emit a broken delta (sentRevision lagged).
+        let moveAfterRename = try sign(m2, id: "op-mv-after-rename", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 5, worldOrigin: .init(x: 12, y: 34)))
+        check(try applyZone(m2, op: moveAfterRename) == .applied(revision: rev2 + 3), "move_zone after rename applied")
+        reader.clear()
+        await host.catalogChanged(rev2 + 3)
+        let afterRenameUpdates = try reader.snapshot().map { try JSONDecoder().decode([String: String].self, from: $0) }
+        check(afterRenameUpdates == [["type": "SPACE_CATALOG_CHANGED", "revision": String(rev2 + 3)]],
+              "lagged reader after plain notification receives plain SPACE_CATALOG_CHANGED (never broken delta)")
+        // Restore reader sync and verify a fresh move_zone emits zone_delta again (no permanent fallback).
+        reader.clear()
+        check(await host.deliverTestEvent(.dataChannelMessage(syncV2), id: viewer.deviceId, nonce: "reader"), "reader resyncs")
+        // Drain remaining pages if snapshot is paginated (100 cards fit in 1-2 pages).
+        let syncDocNow = try store.loadSpaceDocument(spaceId: sid)!
+        var curSyncOff = (reader.snapshot().last.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["next"] as? Int
+        while let off = curSyncOff {
+            let nextReq = try encodeFrame(["type": "SPACE_SYNC_REQUEST", "catalog_version": 2,
+                                           "revision": String(syncDocNow.space.catalogRevision),
+                                           "access_generation": String(syncDocNow.space.accessGeneration), "offset": off])
+            reader.clear()
+            check(await host.deliverTestEvent(.dataChannelMessage(nextReq), id: viewer.deviceId, nonce: "reader"), "reader next page")
+            curSyncOff = (reader.snapshot().last.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["next"] as? Int
+        }
+        reader.clear()
+        let moveResynced = try sign(m2, id: "op-mv-resynced", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 6, worldOrigin: .init(x: -5.5, y: 7.25)))
+        check(try applyZone(m2, op: moveResynced) == .applied(revision: rev2 + 4), "move_zone after resync applied")
+        await host.catalogChanged(rev2 + 4)
+        let resyncedUpdates = reader.snapshot().map { try! JSONSerialization.jsonObject(with: $0) as! [String: Any] }
+        check(resyncedUpdates.count == 1
+              && resyncedUpdates[0]["base"] as? String == String(rev2 + 3)
+              && resyncedUpdates[0]["revision"] as? String == String(rev2 + 4)
+              && (resyncedUpdates[0]["zone_delta"] as? [String: Any])?["kind"] as? String == "move_zone",
+              "resynced reader receives zone_delta again")
+        // Verify guest apply of emitted delta matches a fresh full snapshot page-for-page.
+        let freshDocAfter = try store.loadSpaceDocument(spaceId: sid)!
+        let emittedZone = freshDocAfter.canvasZone("org-zone")!
+        if let emittedDelta = resyncedUpdates.first?["zone_delta"] as? [String: Any] {
+            check((emittedDelta["board_x"] as? NSNumber)?.doubleValue == emittedZone.boardPosition.x
+                  && (emittedDelta["board_y"] as? NSNumber)?.doubleValue == emittedZone.boardPosition.y
+                  && emittedDelta["zone_revision"] as? String == String(emittedZone.revision),
+                  "emitted zone_delta matches persisted document exactly")
+        } else {
+            check(false, "fresh delta present")
+        }
+        // Verify zone_delta <-> replacement alternation (move_zone -> moveItem on loose card -> move_zone).
+        var looseDoc = try store.loadSpaceDocument(spaceId: sid)!
+        let looseCard = SpaceItem(
+            itemId: "loose-alt", spaceId: sid, kind: .note, authorDeviceId: owner.deviceId,
+            title: "Loose Alt", boardPosition: .init(x: 10, y: 10, width: 120, height: 80, zIndex: 1),
+            revision: 1, createdAtMs: baseNow, updatedAtMs: baseNow, deleted: false)
+        looseDoc.items.append(looseCard)
+        looseDoc.space.catalogRevision += 1
+        let looseAddSeq = (looseDoc.opLog.last?.sequence ?? 0) + 1
+        looseDoc.opLog.append(try owner.signOperation(SpaceOperation(
+            opId: "op-add-loose-alt", spaceId: sid, sequence: looseAddSeq,
+            authorDeviceId: owner.deviceId, baseItemRevision: 0, action: .createItem,
+            targetItemId: "loose-alt", accessGeneration: looseDoc.space.accessGeneration,
+            createdAtMs: baseNow, payloadJson: "{}", signatureB64: "")))
+        try store.saveSpaceDocument(looseDoc)
+        // Resync reader to include loose-alt.
+        reader.clear()
+        check(await host.deliverTestEvent(.dataChannelMessage(syncV2), id: viewer.deviceId, nonce: "reader"), "reader resyncs with loose-alt")
+        var altOff = (try! JSONSerialization.jsonObject(with: reader.snapshot().last!) as! [String: Any])["next"] as? Int
+        while let off = altOff {
+            let nextReq = try encodeFrame(["type": "SPACE_SYNC_REQUEST", "catalog_version": 2,
+                                           "revision": String(looseDoc.space.catalogRevision),
+                                           "access_generation": String(looseDoc.space.accessGeneration), "offset": off])
+            reader.clear()
+            check(await host.deliverTestEvent(.dataChannelMessage(nextReq), id: viewer.deviceId, nonce: "reader"), "reader alt page")
+            altOff = (try! JSONSerialization.jsonObject(with: reader.snapshot().last!) as! [String: Any])["next"] as? Int
+        }
+        // Step 1: move_zone -> zone_delta
+        let altRev0 = looseDoc.space.catalogRevision
+        let altMv1 = try sign(m2, id: "op-alt-mv1", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 7, worldOrigin: .init(x: 20, y: 30)))
+        check(try applyZone(m2, op: altMv1) == .applied(revision: altRev0 + 1), "alt move_zone 1 applied")
+        reader.clear()
+        await host.catalogChanged(altRev0 + 1)
+        let altMsg1 = try JSONSerialization.jsonObject(with: reader.snapshot()[0]) as! [String: Any]
+        check(reader.snapshot().count == 1 && altMsg1["zone_delta"] != nil && altMsg1["replacement"] == nil,
+              "alt step 1 emits zone_delta")
+        // Step 2: moveItem on loose card -> replacement
+        let movePayload = #"{"x":50,"y":60,"width":120,"height":80,"z_index":1}"#
+        let altMvItem = try m2.signOperation(SpaceOperation(
+            opId: "op-alt-item", spaceId: sid, sequence: nil,
+            authorDeviceId: m2.deviceId, baseItemRevision: 1, action: .moveItem,
+            targetItemId: "loose-alt", accessGeneration: looseDoc.space.accessGeneration,
+            createdAtMs: baseNow + 15, payloadJson: movePayload, signatureB64: ""))
+        check((try access.applyGuestMove(spaceId: sid, deviceId: m2.deviceId, operation: altMvItem, nowMs: baseNow + 15)) == "applied",
+              "alt loose moveItem applied")
+        reader.clear()
+        await host.catalogChanged(altRev0 + 2)
+        let altMsg2 = try JSONSerialization.jsonObject(with: reader.snapshot()[0]) as! [String: Any]
+        check(reader.snapshot().count == 1 && altMsg2["replacement"] != nil && altMsg2["zone_delta"] == nil,
+              "alt step 2 emits replacement")
+        // Step 3: move_zone again -> zone_delta
+        let altMv2 = try sign(m2, id: "op-alt-mv2", kind: .moveZone(zoneId: "org-zone", baseZoneRevision: 8, worldOrigin: .init(x: -10, y: 15)))
+        check(try applyZone(m2, op: altMv2) == .applied(revision: altRev0 + 3), "alt move_zone 2 applied")
+        reader.clear()
+        await host.catalogChanged(altRev0 + 3)
+        let altMsg3 = try JSONSerialization.jsonObject(with: reader.snapshot()[0]) as! [String: Any]
+        check(reader.snapshot().count == 1 && altMsg3["zone_delta"] != nil && altMsg3["replacement"] == nil,
+              "alt step 3 emits zone_delta after replacement")
+        // Duplicate call for same revision does not repeat or skip later revisions.
+        reader.clear()
+        await host.catalogChanged(altRev0 + 3)
+        check(reader.snapshot().isEmpty, "duplicate catalogChanged suppressed cleanly")
+        // Also check 0-card empty zone delta!
+        let emptyZoneOp = try sign(m2, id: "op-empty-z", kind: .createZone(zoneId: "empty-z", title: "Empty", boardPosition: .init(x: 10, y: 20, width: 200, height: 150, zIndex: 1)))
+        check(try applyZone(m2, op: emptyZoneOp) == .applied(revision: altRev0 + 4), "empty zone created")
+        let docBeforeEmptyMv = try store.loadSpaceDocument(spaceId: sid)!
+        let emptyMoveOp = try sign(m2, id: "op-empty-mv", kind: .moveZone(zoneId: "empty-z", baseZoneRevision: 1, worldOrigin: .init(x: -99.25, y: 12.5)))
+        check(try applyZone(m2, op: emptyMoveOp) == .applied(revision: altRev0 + 5), "empty zone moved")
+        let docAfterEmptyMv = try store.loadSpaceDocument(spaceId: sid)!
+        let emptyDeltaData = SharedSpaceHostSession.zoneMoveDelta(
+            document: docAfterEmptyMv, baseRevision: altRev0 + 4,
+            baseSequence: docBeforeEmptyMv.opLog.last!.sequence!, maxBytes: 65_536)
+        let emptyDeltaObj = emptyDeltaData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        check((emptyDeltaObj?["zone_delta"] as? [String: Any])?["items"].flatMap { $0 as? [[String: Any]] }?.isEmpty == true,
+              "0-card zone move_zone emits zone_delta with empty items array")
         #else
         check(try applyZone(m2, op: move100) == .applied(revision: rev2 + 1), "100-card zone move applied")
         #endif
