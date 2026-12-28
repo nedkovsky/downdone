@@ -2228,32 +2228,224 @@ pub fn spaces_local_device_identity(
     })
 }
 
+fn guest_err(e: downdone_core::spaces::GuestSessionError) -> CommandError {
+    CommandError::new(e.code(), e.to_string())
+}
+
+#[tauri::command]
+pub fn spaces_guest_session_begin(
+    state: State<'_, Arc<AppState>>,
+    request: downdone_core::spaces::GuestSessionBeginRequest,
+) -> Result<downdone_core::spaces::GuestSessionBeginResponse, CommandError> {
+    state
+        .shared_spaces_guest_sessions
+        .begin_session(
+            &state.shared_spaces_store,
+            &state.shared_spaces_identity,
+            request,
+            false,
+        )
+        .map_err(guest_err)
+}
+
+#[tauri::command]
+pub fn spaces_guest_sign_join(
+    state: State<'_, Arc<AppState>>,
+    request: downdone_core::spaces::GuestSignJoinRequest,
+) -> Result<downdone_core::spaces::GuestSignatureResponse, CommandError> {
+    state
+        .shared_spaces_guest_sessions
+        .sign_join(&state.shared_spaces_identity, request)
+        .map_err(guest_err)
+}
+
+#[tauri::command]
+pub fn spaces_guest_confirm_admission(
+    state: State<'_, Arc<AppState>>,
+    request: downdone_core::spaces::GuestConfirmAdmissionRequest,
+) -> Result<(), CommandError> {
+    state
+        .shared_spaces_guest_sessions
+        .confirm_admission(
+            &state.shared_spaces_store,
+            &state.shared_spaces_identity,
+            request,
+            Utc::now().timestamp_millis(),
+        )
+        .map_err(guest_err)
+}
+
+#[tauri::command]
+pub fn spaces_guest_sign_answer(
+    state: State<'_, Arc<AppState>>,
+    request: downdone_core::spaces::GuestSignAnswerRequest,
+) -> Result<downdone_core::spaces::GuestSignatureResponse, CommandError> {
+    state
+        .shared_spaces_guest_sessions
+        .sign_answer(&state.shared_spaces_identity, request)
+        .map_err(guest_err)
+}
+
+#[tauri::command]
+pub fn spaces_guest_sign_move(
+    state: State<'_, Arc<AppState>>,
+    request: downdone_core::spaces::GuestSignMoveRequest,
+) -> Result<downdone_core::spaces::GuestSignedFrameResponse, CommandError> {
+    state
+        .shared_spaces_guest_sessions
+        .sign_move(
+            &state.shared_spaces_identity,
+            request,
+            Utc::now().timestamp_millis(),
+        )
+        .map_err(guest_err)
+}
+
+#[tauri::command]
+pub fn spaces_guest_sign_zone_command(
+    state: State<'_, Arc<AppState>>,
+    request: downdone_core::spaces::GuestSignZoneCommandRequest,
+) -> Result<downdone_core::spaces::GuestSignedZoneResponse, CommandError> {
+    state
+        .shared_spaces_guest_sessions
+        .sign_zone_command(
+            &state.shared_spaces_identity,
+            request,
+            Utc::now().timestamp_millis(),
+        )
+        .map_err(guest_err)
+}
+
+#[tauri::command]
+pub fn spaces_guest_bind_file_status_session(
+    state: State<'_, Arc<AppState>>,
+    request: downdone_core::spaces::GuestBindFileStatusRequest,
+) -> Result<downdone_core::spaces::GuestBindFileStatusResponse, CommandError> {
+    state
+        .shared_spaces_guest_sessions
+        .bind_file_status_session(
+            &state.shared_spaces_store,
+            &state.shared_spaces_identity,
+            request,
+        )
+        .map_err(guest_err)
+}
+
+#[tauri::command]
+pub fn spaces_guest_session_end(
+    state: State<'_, Arc<AppState>>,
+    guest_session_id: String,
+    reason: Option<String>,
+) -> Result<(), CommandError> {
+    state.shared_spaces_guest_sessions.end_session(
+        &state.shared_spaces_store,
+        &guest_session_id,
+        reason.as_deref(),
+        Utc::now().timestamp_millis(),
+    );
+    Ok(())
+}
+
+fn guest_binding_fingerprints_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    guest_sessions: &downdone_core::spaces::GuestSessionManager,
+    guest_session_id: &str,
+    space_id: &str,
+    item_ids: Option<&[String]>,
+) -> Result<HashMap<String, String>, CommandError> {
+    guest_sessions
+        .authorize_file_status(store, identity, guest_session_id, space_id, None)
+        .map_err(guest_err)?;
+    host::try_local_binding_fingerprints(store, space_id, item_ids).map_err(|e| err("spaces", e))
+}
+
 #[tauri::command]
 pub fn spaces_guest_binding_fingerprints(
     state: State<'_, Arc<AppState>>,
+    guest_session_id: String,
     space_id: String,
     item_ids: Option<Vec<String>>,
 ) -> Result<HashMap<String, String>, CommandError> {
-    Ok(host::local_binding_fingerprints(
+    guest_binding_fingerprints_inner(
         &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &state.shared_spaces_guest_sessions,
+        &guest_session_id,
         &space_id,
         item_ids.as_deref(),
-    ))
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn guest_verify_owned_files_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    guest_sessions: &downdone_core::spaces::GuestSessionManager,
+    file_source: Arc<dyn downdone_core::spaces::SpaceLocalFileSource>,
+    guest_session_id: &str,
+    space_id: &str,
+    access_generation: &str,
+    check_session_id: &str,
+    items: &[host::GuestOwnedVerifyItemInput],
+    now_ms: i64,
+) -> Result<Vec<host::GuestOwnedVerificationReport>, CommandError> {
+    let gen = access_generation
+        .parse::<u64>()
+        .ok()
+        .filter(|g| g.to_string() == access_generation)
+        .ok_or_else(|| err("spaces", "Invalid access_generation"))?;
+    let auth = guest_sessions
+        .authorize_file_status(
+            store,
+            identity,
+            guest_session_id,
+            space_id,
+            Some((gen, check_session_id)),
+        )
+        .map_err(guest_err)?;
+    let reports = host::verify_guest_owned_files_async(
+        store,
+        identity,
+        file_source,
+        space_id,
+        access_generation,
+        check_session_id,
+        items,
+        now_ms,
+    )
+    .await
+    .map_err(|e| err("spaces", e))?;
+    // Fail closed if session closed, revoked, or rebound during async SHA-256 verification.
+    guest_sessions
+        .verify_file_status_still_current(
+            store,
+            identity,
+            guest_session_id,
+            space_id,
+            auth.epoch,
+            (gen, check_session_id),
+        )
+        .map_err(guest_err)?;
+    Ok(reports)
 }
 
 #[tauri::command]
 pub async fn spaces_guest_verify_owned_files(
     state: State<'_, Arc<AppState>>,
+    guest_session_id: String,
     space_id: String,
     access_generation: String,
     check_session_id: String,
     items: Vec<host::GuestOwnedVerifyItemInput>,
 ) -> Result<Vec<host::GuestOwnedVerificationReport>, CommandError> {
     let source = Arc::new(downdone_core::spaces::SystemSpaceLocalFileSource);
-    host::verify_guest_owned_files_async(
+    guest_verify_owned_files_inner(
         &state.shared_spaces_store,
         &state.shared_spaces_identity,
+        &state.shared_spaces_guest_sessions,
         source,
+        &guest_session_id,
         &space_id,
         &access_generation,
         &check_session_id,
@@ -2261,7 +2453,6 @@ pub async fn spaces_guest_verify_owned_files(
         Utc::now().timestamp_millis(),
     )
     .await
-    .map_err(|e| err("spaces", e))
 }
 
 #[tauri::command]
@@ -4000,5 +4191,210 @@ mod tests {
             assert!(!dto_json.contains(forbidden), "DTO leaked {forbidden}");
         }
         assert!(!dto_json.contains(&private_path_str));
+    }
+
+    #[test]
+    fn guest_commands_enforce_trust_binding_batch_limits_version_and_post_await_fence() {
+        use downdone_core::spaces::models::SpaceLocalFileBinding;
+        use downdone_core::spaces::transfer::SharedSpaceBindingHealth;
+        use downdone_core::spaces::{
+            GuestBindFileStatusRequest, GuestConfirmAdmissionRequest, GuestSessionBeginRequest,
+            GuestSessionManager, GuestSignJoinRequest, SpaceLocalFileSource, SpaceFileReadStream,
+            SpaceFileSourceError, SpaceFileStat,
+        };
+        use sha2::{Digest, Sha256};
+
+        let (dir, store, org, space_id, invite) = setup_space(SpaceMode::Board);
+        let guest = SpaceDeviceIdentity::generate().unwrap();
+        let guest_dir = TempDir::new().unwrap();
+        let guest_store = SharedSpaceStore::open(guest_dir.path()).unwrap();
+        let guest_sessions = Arc::new(GuestSessionManager::new());
+
+        // Write a real file and save a trusted binding in guest_store
+        let file_path = dir.path().join("owner-doc.bin");
+        let payload = b"s42c-guest-ipc-hardening-payload";
+        std::fs::write(&file_path, payload).unwrap();
+        let mtime_ms = std::fs::metadata(&file_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let sha_hex = {
+            let mut h = Sha256::new();
+            h.update(payload);
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let binding = SpaceLocalFileBinding {
+            item_id: "g-item-1".into(),
+            space_id: space_id.clone(),
+            local_path: file_path.to_string_lossy().into_owned(),
+            volume_identifier: "vol-guest".into(),
+            volume_name: "GuestVol".into(),
+            expected_size_bytes: payload.len() as u64,
+            expected_modified_at_ms: mtime_ms,
+            verified_content_version: "v1-trusted".into(),
+            verified_sha256_hex: Some(sha_hex.clone()),
+            bookmark_b64: None,
+            readable: true,
+            last_checked_at_ms: 1_500,
+        };
+        guest_store.save_local_bindings(&space_id, &[binding.clone()]).unwrap();
+
+        // No trust record yet -> fingerprint IPC must fail closed even though bindings exist.
+        assert!(guest_binding_fingerprints_inner(
+            &guest_store, &guest, &guest_sessions, "gs-missing", &space_id, None
+        ).is_err());
+
+        // Enroll + confirm admission
+        let begin = guest_sessions.begin_session(
+            &guest_store,
+            &guest,
+            GuestSessionBeginRequest {
+                space_id: space_id.clone(),
+                origin: "https://dd.denbych.com".into(),
+                mode: "enroll".into(),
+                invite_id: Some(invite.invite_id.clone()),
+                expected_organizer_device_id: None,
+                expected_organizer_public_key_b64: None,
+            },
+            false,
+        ).unwrap();
+        let gs_id = begin.guest_session_id.unwrap();
+        guest_sessions.sign_join(
+            &guest,
+            GuestSignJoinRequest {
+                guest_session_id: gs_id.clone(),
+                space_id: space_id.clone(),
+                invite_id: invite.invite_id.clone(),
+                nonce: "1".repeat(64),
+            },
+        ).unwrap();
+        guest_sessions.confirm_admission(
+            &guest_store,
+            &guest,
+            GuestConfirmAdmissionRequest {
+                guest_session_id: gs_id.clone(),
+                space_id: space_id.clone(),
+                role: "member".into(),
+                organizer_device_id: org.device_id.clone(),
+                organizer_public_key_b64: org.public_key_b64(),
+            },
+            1_600,
+        ).unwrap();
+        guest_sessions.bind_file_status_session(
+            &guest_store,
+            &guest,
+            GuestBindFileStatusRequest {
+                guest_session_id: gs_id.clone(),
+                space_id: space_id.clone(),
+                access_generation: "1".into(),
+                check_session_id: "fchk-ipc-1".into(),
+            },
+        ).unwrap();
+
+        // Batch > 128 rejected for both fingerprints and verify
+        let too_many_ids: Vec<String> = (0..129).map(|i| format!("id-{i}")).collect();
+        assert!(guest_binding_fingerprints_inner(
+            &guest_store, &guest, &guest_sessions, &gs_id, &space_id, Some(&too_many_ids)
+        ).is_err());
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let too_many_items: Vec<host::GuestOwnedVerifyItemInput> = (0..129)
+            .map(|i| host::GuestOwnedVerifyItemInput {
+                item_id: format!("id-{i}"),
+                content_version: "v1".into(),
+                size_bytes: 1,
+                check_sequence: "1".into(),
+                item_revision: Some("1".into()),
+            })
+            .collect();
+        assert!(rt.block_on(guest_verify_owned_files_inner(
+            &guest_store, &guest, &guest_sessions,
+            Arc::new(downdone_core::spaces::SystemSpaceLocalFileSource),
+            &gs_id, &space_id, "1", "fchk-ipc-1", &too_many_items, 1_700,
+        )).is_err());
+
+        // Mismatched content_version MUST return version_changed (never available!)
+        let mismatch = rt.block_on(guest_verify_owned_files_inner(
+            &guest_store, &guest, &guest_sessions,
+            Arc::new(downdone_core::spaces::SystemSpaceLocalFileSource),
+            &gs_id, &space_id, "1", "fchk-ipc-1",
+            &[host::GuestOwnedVerifyItemInput {
+                item_id: "g-item-1".into(),
+                content_version: "v2-spoofed".into(),
+                size_bytes: payload.len() as u64,
+                check_sequence: "1".into(),
+                item_revision: Some("1".into()),
+            }],
+            1_700,
+        )).unwrap();
+        assert_eq!(mismatch.len(), 1);
+        assert_eq!(mismatch[0].health, SharedSpaceBindingHealth::VersionChanged);
+
+        // Matching content_version with real file returns Available
+        let ok = rt.block_on(guest_verify_owned_files_inner(
+            &guest_store, &guest, &guest_sessions,
+            Arc::new(downdone_core::spaces::SystemSpaceLocalFileSource),
+            &gs_id, &space_id, "1", "fchk-ipc-1",
+            &[host::GuestOwnedVerifyItemInput {
+                item_id: "g-item-1".into(),
+                content_version: "v1-trusted".into(),
+                size_bytes: payload.len() as u64,
+                check_sequence: "1".into(),
+                item_revision: Some("1".into()),
+            }],
+            1_700,
+        )).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].health, SharedSpaceBindingHealth::Available);
+
+        // Closing session mid-verification fails the IPC closed (post-await fence)
+        struct EndSessionSource {
+            inner: downdone_core::spaces::SystemSpaceLocalFileSource,
+            store: SharedSpaceStore,
+            sessions: Arc<GuestSessionManager>,
+            gs_id: String,
+        }
+        impl SpaceLocalFileSource for EndSessionSource {
+            fn volume_mount_exists(&self, local_path: &str) -> bool {
+                self.inner.volume_mount_exists(local_path)
+            }
+            fn stat(&self, path: &str) -> Result<SpaceFileStat, SpaceFileSourceError> {
+                self.sessions.end_session(&self.store, &self.gs_id, Some("CANCELLED"), 1_800);
+                self.inner.stat(path)
+            }
+            fn open_for_reading(&self, path: &str) -> Result<Box<dyn SpaceFileReadStream>, SpaceFileSourceError> {
+                self.inner.open_for_reading(path)
+            }
+        }
+        let closed_src = Arc::new(EndSessionSource {
+            inner: downdone_core::spaces::SystemSpaceLocalFileSource,
+            store: SharedSpaceStore::open(guest_dir.path()).unwrap(),
+            sessions: Arc::clone(&guest_sessions),
+            gs_id: gs_id.clone(),
+        });
+        assert!(rt.block_on(guest_verify_owned_files_inner(
+            &guest_store, &guest, &guest_sessions, closed_src,
+            &gs_id, &space_id, "1", "fchk-ipc-1",
+            &[host::GuestOwnedVerifyItemInput {
+                item_id: "g-item-1".into(),
+                content_version: "v1-trusted".into(),
+                size_bytes: payload.len() as u64,
+                check_sequence: "2".into(),
+                item_revision: Some("1".into()),
+            }],
+            1_800,
+        )).is_err());
+
+        // Corrupt bindings file must return Err instead of empty map
+        let bad_dir = TempDir::new().unwrap();
+        let bad_store = SharedSpaceStore::open(bad_dir.path()).unwrap();
+        std::fs::write(bad_dir.path().join("bindings").join(format!("{space_id}.json")), b"{not-json").unwrap();
+        assert!(host::try_local_binding_fingerprints(&bad_store, &space_id, None).is_err());
+        let _ = store;
+        let _ = invite;
+        let _ = sha_hex;
     }
 }

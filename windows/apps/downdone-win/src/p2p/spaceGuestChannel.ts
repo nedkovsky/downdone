@@ -26,6 +26,9 @@ import type {
   SpaceBoardPosition,
   SpaceCanvasPoint,
   SpaceGuestEvent,
+  SpaceGuestIdentityMode,
+  SpaceGuestNativeAuthAdapter,
+  SpaceGuestTarget,
   SpaceZoneCommandInput,
   SpaceZoneDragFinishOptions,
 } from './spaceGuest.ts';
@@ -44,6 +47,9 @@ export type {
   SpaceCatalog,
   SpaceFileAvailabilityReason,
   SpaceFileStatusEvent,
+  SpaceGuestIdentityMode,
+  SpaceGuestNativeAuthAdapter,
+  SpaceGuestTarget,
   SpaceLiveFileStatus,
   SpaceZoneCommandInput,
   SpaceZoneDragFinishOptions,
@@ -74,9 +80,14 @@ export interface SpaceGuestOwnerVerifier {
   }): Promise<FileStatusReportItem[]>;
 }
 
+export interface SpaceGuestNativeAdapter extends SpaceGuestNativeAuthAdapter {
+  createOwnerVerifier(params: { guestSessionId: string; deviceId: string }): SpaceGuestOwnerVerifier;
+}
+
 export function createTauriSpaceGuestOwnerVerifier(
   deviceId: string,
   invokeFn: <T>(command: string, args?: Record<string, unknown>) => Promise<T>,
+  guestSessionId?: string,
 ): SpaceGuestOwnerVerifier {
   return {
     deviceId,
@@ -84,6 +95,7 @@ export function createTauriSpaceGuestOwnerVerifier(
     async getBindingFingerprints(spaceId, itemIds) {
       if (itemIds.length === 0) return {};
       return invokeFn<Record<string, string>>('spaces_guest_binding_fingerprints', {
+        ...(guestSessionId !== undefined ? { guestSessionId } : {}),
         spaceId,
         itemIds,
       });
@@ -91,12 +103,30 @@ export function createTauriSpaceGuestOwnerVerifier(
     async verifyOwnedFiles({ spaceId, accessGeneration, checkSessionId, items }) {
       if (items.length === 0) return [];
       return invokeFn<FileStatusReportItem[]>('spaces_guest_verify_owned_files', {
+        ...(guestSessionId !== undefined ? { guestSessionId } : {}),
         spaceId,
         accessGeneration,
         checkSessionId,
         items,
       });
     },
+  };
+}
+
+export function createTauriSpaceGuestAdapter(
+  invokeFn: <T>(command: string, args?: Record<string, unknown>) => Promise<T>,
+): SpaceGuestNativeAdapter {
+  return {
+    beginSession: request => invokeFn('spaces_guest_session_begin', { request }),
+    signJoin: request => invokeFn('spaces_guest_sign_join', { request }),
+    confirmAdmission: request => invokeFn('spaces_guest_confirm_admission', { request }),
+    signAnswer: request => invokeFn('spaces_guest_sign_answer', { request }),
+    signMove: request => invokeFn('spaces_guest_sign_move', { request }),
+    signZoneCommand: request => invokeFn('spaces_guest_sign_zone_command', { request }),
+    bindFileStatusSession: request => invokeFn('spaces_guest_bind_file_status_session', { request }),
+    endSession: ({ guestSessionId, reason }) => invokeFn('spaces_guest_session_end', { guestSessionId, reason }),
+    createOwnerVerifier: ({ guestSessionId, deviceId }) =>
+      createTauriSpaceGuestOwnerVerifier(deviceId, invokeFn, guestSessionId),
   };
 }
 
@@ -115,6 +145,9 @@ export interface SpaceGuestOptions {
   moveTimeoutMs?: number;
   dragClock?: DragClock;
   ownerVerifier?: SpaceGuestOwnerVerifier;
+  nativeGuest?: SpaceGuestNativeAdapter;
+  identityMode?: SpaceGuestIdentityMode;
+  expectedOrganizer?: { deviceId: string; publicKeyB64: string };
   maxConcurrentVerifications?: number;
   debugDisableFileStatusSubscription?: boolean;
 }
@@ -224,11 +257,12 @@ function mapEndCodeToAvailabilityReason(code: string): SpaceFileAvailabilityReas
   }
 }
 
+const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
 const relay = /\btyp\s+relay\b/i;
 
 /** One admitted organizer, one reliable ordered catalog channel. No UI or disk persistence. */
 export function connectSpaceGuest(
-  link: string, name: string, pin: string, notify: (event: GuestChannelEvent) => void,
+  target: SpaceGuestTarget, name: string, pin: string, notify: (event: GuestChannelEvent) => void,
   createPeer = (config: RTCConfiguration) => new RTCPeerConnection(config),
   openSocket?: (url: string) => WebSocket,
   options?: SpaceGuestOptions,
@@ -236,7 +270,11 @@ export function connectSpaceGuest(
   const zoneTimeoutMs = options?.zoneTimeoutMs ?? 10000;
   const zoneSyncFallbackMs = options?.zoneSyncFallbackMs ?? 50;
   const moveTimeoutMs = options?.moveTimeoutMs ?? 10000;
-  const ownerVerifier = options?.ownerVerifier;
+  const nativeGuest = options?.nativeGuest;
+  let activeOwnerVerifier: SpaceGuestOwnerVerifier | undefined =
+    nativeGuest ? undefined : options?.ownerVerifier;
+  let activeTrustedSession: { guestSessionId: string; route: 'trusted_enroll' | 'trusted_resume' } | undefined;
+  let boundFileStatusSession: { accessGeneration: string; checkSessionId: string } | undefined;
   const maxConcurrentVerifications = Math.max(
     1,
     Math.min(
@@ -280,7 +318,11 @@ export function connectSpaceGuest(
   let remoteReady = false;
   let queue = Promise.resolve();
   const early: RTCIceCandidateInit[] = [];
-  const signal = joinSpaceGuest(link, name, pin, handle, openSocket);
+  const signal = joinSpaceGuest(target, name, pin, handle, openSocket, {
+    ...(nativeGuest ? { nativeAuth: nativeGuest } : {}),
+    ...(options?.identityMode ? { identityMode: options.identityMode } : {}),
+    ...(options?.expectedOrganizer ? { expectedOrganizer: options.expectedOrganizer } : {}),
+  });
   function clearZoneTimers(entry: NonNullable<typeof pendingZone>) {
     clearTimeout(entry.ackTimer);
     clearTimeout(entry.syncTimer);
@@ -319,12 +361,12 @@ export function connectSpaceGuest(
     return Math.min(cap, sctp);
   }
   function ownedCatalogItems(filterIds?: Set<string>) {
-    if (!ownerVerifier || !admittedDeviceId || admittedDeviceId !== ownerVerifier.deviceId || !latestCatalog) {
+    if (!activeOwnerVerifier || !admittedDeviceId || admittedDeviceId !== activeOwnerVerifier.deviceId || !latestCatalog) {
       return [];
     }
     const out: Array<{ item_id: string; size_bytes: number; item_revision?: string }> = [];
     for (const row of latestCatalog.items) {
-      if (!row || row.deleted || row.kind !== 'file' || row.author_device_id !== ownerVerifier.deviceId) {
+      if (!row || row.deleted || row.kind !== 'file' || row.author_device_id !== activeOwnerVerifier.deviceId) {
         continue;
       }
       if (filterIds && !filterIds.has(row.item_id)) continue;
@@ -338,13 +380,19 @@ export function connectSpaceGuest(
     }
     return out;
   }
+  function isFileStatusSessionBound(generation: string, checkSessionId: string): boolean {
+    if (!activeTrustedSession || !nativeGuest?.bindFileStatusSession) return true;
+    return boundFileStatusSession?.accessGeneration === generation &&
+      boundFileStatusSession?.checkSessionId === checkSessionId;
+  }
   function scheduleOwnedFileVerificationIfNeeded(limitTo?: Set<string>) {
-    if (ended || !ownerVerifier || !admittedDeviceId || admittedDeviceId !== ownerVerifier.deviceId) return;
+    if (ended || !activeOwnerVerifier || !admittedDeviceId || admittedDeviceId !== activeOwnerVerifier.deviceId) return;
     const fs = fileStatuses;
     if (!fs || !fs.subscribed()) return;
     const generation = fs.activeGeneration();
     const checkSessionId = fs.currentCheckSessionId();
     if (!generation || !checkSessionId || !latestCatalog || latestCatalog.file_status_version !== 1) return;
+    if (!isFileStatusSessionBound(generation, checkSessionId)) return;
     const owned = ownedCatalogItems(limitTo);
     const jobs: Array<{ item_id: string; content_version: string; size_bytes: number; check_sequence: string; item_revision?: string; epoch: number }> = [];
     for (const item of owned) {
@@ -375,7 +423,7 @@ export function connectSpaceGuest(
     const startChannel = channel;
     const startFs = fileStatuses;
     const startEpoch = epoch;
-    const verifier = ownerVerifier;
+    const verifier = activeOwnerVerifier;
     if (ended || !verifier || !startChannel || startChannel.readyState !== 'open' || !startFs) return;
     const controller = new AbortController();
     ownerCheckControllers.add(controller);
@@ -386,19 +434,40 @@ export function connectSpaceGuest(
       !ended &&
       !controller.signal.aborted &&
       epoch === startEpoch &&
+      activeOwnerVerifier === verifier &&
       channel === startChannel &&
       startChannel.readyState === 'open' &&
       fileStatuses === startFs &&
       startFs.activeGeneration() === generation &&
-      startFs.currentCheckSessionId() === checkSessionId;
+      startFs.currentCheckSessionId() === checkSessionId &&
+      isFileStatusSessionBound(generation, checkSessionId);
+
+    const BATCH_CHUNK_SIZE = 128;
+    const loadFingerprintsChunked = async (ids: string[]): Promise<Record<string, string>> => {
+      const merged: Record<string, string> = {};
+      for (let offset = 0; offset < ids.length; offset += BATCH_CHUNK_SIZE) {
+        const chunk = ids.slice(offset, offset + BATCH_CHUNK_SIZE);
+        const partial = await verifier.getBindingFingerprints(signal.spaceId, chunk);
+        if (!partial || typeof partial !== 'object') {
+          throw new Error('Invalid fingerprint response');
+        }
+        for (const [k, v] of Object.entries(partial)) {
+          if (typeof v === 'string' && SHA256_LOWER_RE.test(v)) {
+            merged[k] = v;
+          }
+        }
+      }
+      return merged;
+    };
 
     void (async () => {
       try {
-        let initialFps: Record<string, string> = {};
+        // Fail closed on fingerprint read error: never synthesize `{}` or compare `null === null`.
+        let initialFps: Record<string, string>;
         try {
-          initialFps = await verifier.getBindingFingerprints(signal.spaceId, jobIds);
+          initialFps = await loadFingerprintsChunked(jobIds);
         } catch {
-          initialFps = {};
+          return;
         }
         if (!isStillCurrent()) return;
 
@@ -410,7 +479,6 @@ export function connectSpaceGuest(
         }>;
         if (verifier.batchVerification) {
           // Rust loads local bindings once per batch and caps concurrency internally to 4.
-          const BATCH_CHUNK_SIZE = 128;
           batchResults = [];
           for (let offset = 0; offset < jobs.length; offset += BATCH_CHUNK_SIZE) {
             if (!isStillCurrent()) return;
@@ -422,7 +490,7 @@ export function connectSpaceGuest(
               check_sequence: job.check_sequence,
               ...(job.item_revision !== undefined ? { item_revision: job.item_revision } : {}),
             }));
-            let reports: FileStatusReportItem[] = [];
+            let reports: FileStatusReportItem[];
             try {
               reports = await verifier.verifyOwnedFiles({
                 spaceId: signal.spaceId,
@@ -432,22 +500,16 @@ export function connectSpaceGuest(
                 signal: controller.signal,
               });
             } catch {
-              reports = [];
+              return;
             }
             if (!isStillCurrent()) return;
             const byId = new Map<string, FileStatusReportItem>();
             for (const r of reports) {
               if (r && typeof r.item_id === 'string') byId.set(r.item_id, r);
             }
-            const fallbackNow = Math.min(FILE_STATUS_LIMITS.maxTimestampMs, Math.max(0, Date.now()));
             for (const job of chunk) {
-              const report = byId.get(job.item_id) ?? {
-                item_id: job.item_id,
-                content_version: job.content_version,
-                check_sequence: job.check_sequence,
-                health: 'file_moved' as const,
-                checked_at_ms: fallbackNow,
-              };
+              const report = byId.get(job.item_id);
+              if (!report) continue;
               batchResults.push({
                 itemId: job.item_id,
                 epoch: job.epoch,
@@ -458,7 +520,7 @@ export function connectSpaceGuest(
           }
         } else {
           // Batch verify with concurrency <= 4 (off main thread inside Rust / async verifier).
-          batchResults = await runBoundedVerifications(
+          const rawResults = await runBoundedVerifications(
             jobs,
             maxConcurrentVerifications,
             async (job) => {
@@ -469,7 +531,7 @@ export function connectSpaceGuest(
                 check_sequence: job.check_sequence,
                 ...(job.item_revision !== undefined ? { item_revision: job.item_revision } : {}),
               }];
-              let reports: FileStatusReportItem[] = [];
+              let reports: FileStatusReportItem[];
               try {
                 reports = await verifier.verifyOwnedFiles({
                   spaceId: signal.spaceId,
@@ -479,15 +541,10 @@ export function connectSpaceGuest(
                   signal: controller.signal,
                 });
               } catch {
-                reports = [];
+                return null;
               }
-              const report = reports.find(r => r.item_id === job.item_id) ?? {
-                item_id: job.item_id,
-                content_version: job.content_version,
-                check_sequence: job.check_sequence,
-                health: 'file_moved' as const,
-                checked_at_ms: Math.min(FILE_STATUS_LIMITS.maxTimestampMs, Math.max(0, Date.now())),
-              };
+              const report = reports.find(r => r.item_id === job.item_id);
+              if (!report) return null;
               return {
                 itemId: job.item_id,
                 epoch: job.epoch,
@@ -497,14 +554,16 @@ export function connectSpaceGuest(
             },
             controller.signal,
           );
+          batchResults = rawResults.filter((r): r is NonNullable<typeof r> => r !== null);
         }
-        if (!isStillCurrent()) return;
+        if (!isStillCurrent() || batchResults.length === 0) return;
 
-        let currentFps: Record<string, string> = {};
+        // Re-read fingerprints AFTER await and fail closed on read error.
+        let currentFps: Record<string, string>;
         try {
-          currentFps = await verifier.getBindingFingerprints(signal.spaceId, jobIds);
+          currentFps = await loadFingerprintsChunked(jobIds);
         } catch {
-          currentFps = {};
+          return;
         }
         if (!isStillCurrent()) return;
 
@@ -523,6 +582,12 @@ export function connectSpaceGuest(
           }
           const nowFp = currentFps[res.itemId] ?? null;
           if (nowFp !== res.expectedFp) continue;
+          if (res.report.health === 'available') {
+            if (!nowFp || !SHA256_LOWER_RE.test(nowFp) ||
+                res.report.binding_fingerprint !== nowFp) {
+              continue;
+            }
+          }
           if (res.report.content_version) {
             reportsToSend.push(res.report);
           }
@@ -554,7 +619,7 @@ export function connectSpaceGuest(
     })();
   }
   function reverifyOwnedFiles(itemIds?: string[]): boolean {
-    if (ended || !ownerVerifier || !admittedDeviceId || admittedDeviceId !== ownerVerifier.deviceId) {
+    if (ended || !activeOwnerVerifier || !admittedDeviceId || admittedDeviceId !== activeOwnerVerifier.deviceId) {
       return false;
     }
     const fs = fileStatuses;
@@ -645,7 +710,10 @@ export function connectSpaceGuest(
     const prevPeer = pc;
     pc = undefined;
     prevPeer?.close();
-    signal.close();
+    activeOwnerVerifier = undefined;
+    activeTrustedSession = undefined;
+    boundFileStatusSession = undefined;
+    signal.close(code);
     if (activeZone) {
       settleZone(activeZone, {
         id: activeZone.id,
@@ -685,9 +753,35 @@ export function connectSpaceGuest(
           if (ended) return;
           notify({ type: 'fileStatus', event: fsEvent });
         },
-        onSession: (_frame, changed) => {
+        onSession: (frame, changed) => {
           if (ended) return;
-          if (changed) cancelOwnedVerifications(true);
+          if (changed) {
+            cancelOwnedVerifications(true);
+            boundFileStatusSession = undefined;
+          }
+          const activeTrusted = activeTrustedSession;
+          if (activeTrusted && nativeGuest?.bindFileStatusSession) {
+            const startEpoch = epoch;
+            const startDc = dc;
+            const gen = frame.access_generation;
+            const sessId = frame.check_session_id;
+            void nativeGuest.bindFileStatusSession({
+              guestSessionId: activeTrusted.guestSessionId,
+              spaceId: signal.spaceId,
+              accessGeneration: gen,
+              checkSessionId: sessId,
+            }).then(() => {
+              if (ended || epoch !== startEpoch || channel !== startDc ||
+                  activeTrustedSession !== activeTrusted ||
+                  fileStatuses?.activeGeneration() !== gen ||
+                  fileStatuses?.currentCheckSessionId() !== sessId) {
+                return;
+              }
+              boundFileStatusSession = { accessGeneration: gen, checkSessionId: sessId };
+              scheduleOwnedFileVerificationIfNeeded();
+            }).catch(() => {});
+            return;
+          }
           scheduleOwnedFileVerificationIfNeeded();
         },
         onSnapshot: () => {
@@ -775,6 +869,17 @@ export function connectSpaceGuest(
       watch();
       role = event.role;
       admittedDeviceId = event.deviceId;
+      if (event.trustedSession && nativeGuest) {
+        activeTrustedSession = event.trustedSession;
+        activeOwnerVerifier = nativeGuest.createOwnerVerifier({
+          guestSessionId: event.trustedSession.guestSessionId,
+          deviceId: event.deviceId,
+        });
+      } else if (nativeGuest) {
+        // Temporary guest route under nativeGuest MUST NOT access local files or bindings.
+        activeTrustedSession = undefined;
+        activeOwnerVerifier = undefined;
+      }
       // joinSpaceGuest validates all ICE servers before emitting admission.
       const peer = createPeer({ iceServers: event.iceServers });
       pc = peer;

@@ -3,6 +3,7 @@ pub mod availability;
 pub mod canvas;
 pub mod crypto;
 pub mod drag;
+pub mod guest;
 pub mod host;
 pub mod invite;
 pub mod limits;
@@ -45,12 +46,20 @@ pub use store::{
     SpaceRemoteRegistration, SpaceRemoteRegistrationState,
 };
 pub use sync::{SharedSpaceReplicaDeltaOutcome, SharedSpaceReplicaError};
+pub use guest::{
+    is_valid_drag_token, is_valid_nonce, validate_guest_origin, validate_p256_public_key_b64,
+    GuestAuthorizedFileStatus, GuestBindFileStatusRequest, GuestBindFileStatusResponse,
+    GuestConfirmAdmissionRequest, GuestSessionBeginRequest, GuestSessionBeginResponse,
+    GuestSessionError, GuestSessionManager, GuestSignAnswerRequest, GuestSignJoinRequest,
+    GuestSignMoveRequest, GuestSignZoneCommandRequest, GuestSignatureResponse,
+    GuestSignedFrameResponse, GuestSignedZoneResponse, SpaceGuestTrustRecord,
+};
 pub use host::{
-    local_binding_fingerprints, run_organizer_reverify_async, verify_guest_owned_files_async,
-    GuestOwnedVerificationReport, GuestOwnedVerifyItemInput, HostFileStatusDeltaResult,
-    HostFileStatusInvalidateInput, HostFileStatusMetrics, HostFileStatusPeerReportInput,
-    HostFileStatusPublicEntry, HostFileStatusSession, HostFileStatusSubscribeResult,
-    HostFileStatusSyncResult, HostOrganizerReverifyBatch, HostOrganizerVerifyJob,
-    HostOrganizerVerifyOutcome, MAX_CONCURRENT_OWNER_VERIFICATIONS,
+    local_binding_fingerprints, run_organizer_reverify_async, try_local_binding_fingerprints,
+    verify_guest_owned_files_async, GuestOwnedVerificationReport, GuestOwnedVerifyItemInput,
+    HostFileStatusDeltaResult, HostFileStatusInvalidateInput, HostFileStatusMetrics,
+    HostFileStatusPeerReportInput, HostFileStatusPublicEntry, HostFileStatusSession,
+    HostFileStatusSubscribeResult, HostFileStatusSyncResult, HostOrganizerReverifyBatch,
+    HostOrganizerVerifyJob, HostOrganizerVerifyOutcome, MAX_CONCURRENT_OWNER_VERIFICATIONS,
     MAX_FILE_STATUS_TIMESTAMP_MS,
 };

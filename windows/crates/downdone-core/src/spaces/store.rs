@@ -72,6 +72,7 @@ pub struct SharedSpaceStore {
     bindings_dir: PathBuf,
     meta_path: PathBuf,
     tombstones_path: PathBuf,
+    guest_trust_path: PathBuf,
     // Across short-lived Tauri controllers, serialize catalog transactions before file I/O.
     pub(super) catalog_lock: Mutex<()>,
     // Never serialize invitation verifiers with the public document.
@@ -86,6 +87,7 @@ impl SharedSpaceStore {
         let bindings_dir = root_dir.join("bindings");
         let meta_path = root_dir.join("store-meta.json");
         let tombstones_path = root_dir.join("tombstones.json");
+        let guest_trust_path = root_dir.join("guest-trust.json");
 
         let store = Self {
             root_dir,
@@ -93,6 +95,7 @@ impl SharedSpaceStore {
             bindings_dir,
             meta_path,
             tombstones_path,
+            guest_trust_path,
             catalog_lock: Mutex::new(()),
             invite_secret_hashes: Mutex::new(HashMap::new()),
             lock: Mutex::new(()),
@@ -283,6 +286,72 @@ impl SharedSpaceStore {
             return Ok(Vec::new());
         }
         let bytes = fs::read(&self.tombstones_path)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn load_guest_trust_records(
+        &self,
+    ) -> Result<Vec<super::guest::SpaceGuestTrustRecord>, SharedSpaceStoreError> {
+        let _guard = self.lock.lock().expect("store lock");
+        self.load_guest_trust_records_locked()
+    }
+
+    pub fn find_guest_trust_record(
+        &self,
+        space_id: &str,
+        origin: &str,
+    ) -> Result<Option<super::guest::SpaceGuestTrustRecord>, SharedSpaceStoreError> {
+        let _guard = self.lock.lock().expect("store lock");
+        let list = self.load_guest_trust_records_locked()?;
+        Ok(list
+            .into_iter()
+            .find(|r| r.space_id == space_id && r.origin == origin))
+    }
+
+    pub fn save_guest_trust_record(
+        &self,
+        record: &super::guest::SpaceGuestTrustRecord,
+    ) -> Result<(), SharedSpaceStoreError> {
+        let _guard = self.lock.lock().expect("store lock");
+        let mut list = self.load_guest_trust_records_locked()?;
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|r| r.space_id == record.space_id && r.origin == record.origin)
+        {
+            *existing = record.clone();
+        } else {
+            list.push(record.clone());
+        }
+        save_json(&self.guest_trust_path, &list)?;
+        Ok(())
+    }
+
+    pub fn revoke_guest_trust_record(
+        &self,
+        space_id: &str,
+        origin: &str,
+        now_ms: i64,
+    ) -> Result<(), SharedSpaceStoreError> {
+        let _guard = self.lock.lock().expect("store lock");
+        let mut list = self.load_guest_trust_records_locked()?;
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|r| r.space_id == space_id && r.origin == origin)
+        {
+            existing.revoked = true;
+            existing.last_verified_at_ms = now_ms;
+            save_json(&self.guest_trust_path, &list)?;
+        }
+        Ok(())
+    }
+
+    fn load_guest_trust_records_locked(
+        &self,
+    ) -> Result<Vec<super::guest::SpaceGuestTrustRecord>, SharedSpaceStoreError> {
+        if !self.guest_trust_path.exists() {
+            return Ok(Vec::new());
+        }
+        let bytes = fs::read(&self.guest_trust_path)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 

@@ -686,6 +686,22 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_local_device_identity,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_session_begin,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_sign_join,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_confirm_admission,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_sign_answer,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_sign_move,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_sign_zone_command,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_bind_file_status_session,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_session_end,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_guest_binding_fingerprints,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_guest_verify_owned_files,

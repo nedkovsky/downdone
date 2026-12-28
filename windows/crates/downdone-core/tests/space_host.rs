@@ -2614,3 +2614,134 @@ fn host_file_status_session_10000_cards_zero_doc_writes() {
     assert_eq!(m.document_writes, 0);
     assert_eq!(store.load_space_document(&sid).unwrap().unwrap().op_log.len(), op_log_len);
 }
+
+#[test]
+fn file_status_subscribe_refreshes_newly_admitted_peer_and_rejects_unadmitted() {
+    use downdone_core::spaces::host::{HostFileStatusPeerReportInput, HostFileStatusSession};
+    use downdone_core::spaces::models::{
+        SpaceFileAvailability, SpaceFileMetadata, SpaceItem, SpaceItemKind,
+    };
+    use downdone_core::spaces::transfer::SharedSpaceBindingHealth;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = SharedSpaceStore::open(root.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let org = SpaceDeviceIdentity::generate().unwrap();
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let stranger = SpaceDeviceIdentity::generate().unwrap();
+    let now_ms = 1_700_000_000_000i64;
+    let link = access
+        .create_space("PostOpenAdmit", SpaceMode::Folder, &org, "Host", None, None, None, now_ms)
+        .unwrap()
+        .invite_link;
+    let sid = link.space_id.clone();
+
+    let mut session = HostFileStatusSession::new(&sid, "open-sess", &org.device_id);
+    // Open BEFORE `owner` is admitted — cached_index only contains organizer.
+    let _ = session.sync_catalog(&store, &org, true, now_ms).unwrap();
+
+    // Admit owner via enroll after open.
+    let req_id = "a".repeat(64);
+    let owner_pub = owner.public_key_b64();
+    let msg = format!(
+        "dd-space-device-v1:enroll:{sid}:{}:{req_id}:{}:{owner_pub}",
+        link.invite_id, owner.device_id
+    );
+    let join = VerifiedJoin {
+        invite_id: link.invite_id.clone(),
+        request_id: req_id,
+        peer_id: owner.device_id.clone(),
+        public_key_b64: owner_pub.clone(),
+        display_name: "Owner".into(),
+        membership: Some("enroll".into()),
+        signature: Some(owner.sign(msg.as_bytes()).unwrap()),
+    };
+    let role = admit(&store, &org, &link, &join, false, now_ms + 1).unwrap();
+    assert_eq!(role, SpaceRole::Member);
+
+    // Publish a file owned by the newly admitted member.
+    let mut doc = store.load_space_document(&sid).unwrap().unwrap();
+    doc.items.push(SpaceItem {
+        item_id: "item-post-open".into(),
+        space_id: sid.clone(),
+        kind: SpaceItemKind::File,
+        author_device_id: owner.device_id.clone(),
+        parent_folder_id: None,
+        zone_id: None,
+        title: "doc.bin".into(),
+        note_text: None,
+        link_url: None,
+        file: Some(SpaceFileMetadata {
+            source_device_id: owner.device_id.clone(),
+            display_name: "doc.bin".into(),
+            relative_path: "doc.bin".into(),
+            size_bytes: 16,
+            mime_type: "application/octet-stream".into(),
+            content_version: "cv-1".into(),
+            sha256_hex: None,
+            availability: SpaceFileAvailability::Available,
+            thumbnail_ref: None,
+            thumbnail_width: None,
+            thumbnail_height: None,
+            thumbnail_bytes: None,
+        }),
+        board_position: None,
+        revision: 1,
+        created_at_ms: now_ms + 2,
+        updated_at_ms: now_ms + 2,
+        deleted: false,
+    });
+    store.save_space_document(&doc).unwrap();
+
+    // Unadmitted stranger still fails closed.
+    assert!(session
+        .subscribe_peer(
+            &store,
+            &org,
+            &stranger.device_id,
+            &stranger.public_key_b64(),
+            "c-stranger",
+            "1",
+            now_ms + 3,
+        )
+        .is_err());
+
+    // Newly admitted owner refreshes the cached index and subscribes cleanly.
+    let sub = session
+        .subscribe_peer(
+            &store,
+            &org,
+            &owner.device_id,
+            &owner_pub,
+            "c-owner",
+            "1",
+            now_ms + 4,
+        )
+        .unwrap();
+    assert!(sub.is_new_owner_session);
+    assert!(sub.snapshot_entries.iter().any(|e| e.item_id == "item-post-open"));
+
+    let delta = session.apply_peer_reports(
+        &store,
+        &org,
+        &owner.device_id,
+        &owner_pub,
+        "c-owner",
+        &sub.check_session_id,
+        "1",
+        &[HostFileStatusPeerReportInput {
+            item_id: "item-post-open".into(),
+            content_version: "cv-1".into(),
+            check_sequence: "1".into(),
+            health: SharedSpaceBindingHealth::Available,
+            checked_at_ms: now_ms + 5,
+            binding_fingerprint: None,
+        }],
+        now_ms + 5,
+    );
+    assert_eq!(delta.changed_entries.len(), 1);
+    assert_eq!(
+        delta.changed_entries[0].effective_availability,
+        SpaceFileAvailability::Available
+    );
+}

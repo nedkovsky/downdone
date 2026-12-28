@@ -2568,7 +2568,13 @@ impl HostFileStatusSession {
     ) -> Result<HostFileStatusSubscribeResult, Error> {
         let req_gen = parse_canonical_u64_min(requested_generation, 0)
             .ok_or(Error::UnauthorizedRole)?;
-        let index = self.ensure_index(store, identity, now_ms)?;
+        let mut index = self.ensure_index(store, identity, now_ms)?;
+        if check_channel_indexed(&index, identity, &self.space_id, peer_id, peer_key).is_err()
+            || req_gen != index.space.access_generation
+        {
+            let _ = self.sync_catalog(store, identity, false, now_ms)?;
+            index = self.ensure_index(store, identity, now_ms)?;
+        }
         check_channel_indexed(&index, identity, &self.space_id, peer_id, peer_key)?;
         if req_gen != index.space.access_generation {
             return Err(Error::UnauthorizedRole);
@@ -3369,13 +3375,21 @@ pub async fn run_organizer_reverify_async(
 }
 
 /// Returns privacy-safe `item_id -> binding_fingerprint` for trusted local bindings.
+/// Propagates store read/parse errors and enforces batch size <= 128 when `item_ids` is set.
 /// Never exposes local paths, volume identifiers, volume names, or bookmarks.
-pub fn local_binding_fingerprints(
+pub fn try_local_binding_fingerprints(
     store: &SharedSpaceStore,
     space_id: &str,
     item_ids: Option<&[String]>,
-) -> std::collections::HashMap<String, String> {
-    let bindings = store.load_local_bindings(space_id).unwrap_or_default();
+) -> Result<std::collections::HashMap<String, String>, Error> {
+    if let Some(list) = item_ids {
+        if list.len() > 128 {
+            return Err(Error::Store("Too many fingerprint items requested".into()));
+        }
+    }
+    let bindings = store
+        .load_local_bindings(space_id)
+        .map_err(|e| Error::Store(e.to_string()))?;
     let filter: Option<std::collections::HashSet<&str>> =
         item_ids.map(|list| list.iter().map(|s| s.as_str()).collect());
     let mut out = std::collections::HashMap::new();
@@ -3393,11 +3407,22 @@ pub fn local_binding_fingerprints(
             super::availability::binding_fingerprint(&binding),
         );
     }
-    out
+    Ok(out)
+}
+
+/// Returns privacy-safe `item_id -> binding_fingerprint` for trusted local bindings.
+/// Never exposes local paths, volume identifiers, volume names, or bookmarks.
+pub fn local_binding_fingerprints(
+    store: &SharedSpaceStore,
+    space_id: &str,
+    item_ids: Option<&[String]>,
+) -> std::collections::HashMap<String, String> {
+    try_local_binding_fingerprints(store, space_id, item_ids).unwrap_or_default()
 }
 
 /// Verifies guest-owned files using trusted local identity and bindings from Rust.
-/// Never accepts filesystem paths from RTC or JS. Capped at 4 concurrent streaming SHA-256 checks.
+/// Never accepts filesystem paths from RTC or JS. Capped at 4 concurrent streaming SHA-256 checks
+/// and batch size <= 128. Propagates store errors and verifies binding fingerprints after `await`.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_guest_owned_files_async(
     store: &SharedSpaceStore,
@@ -3409,18 +3434,43 @@ pub async fn verify_guest_owned_files_async(
     items: &[GuestOwnedVerifyItemInput],
     now_ms: i64,
 ) -> Result<Vec<GuestOwnedVerificationReport>, Error> {
-    use super::availability::{verify_owned_original_async, SpaceOwnerOriginalCheckOutcome};
-    use super::models::{SpaceFileAvailability, SpaceFileMetadata, SpaceItem, SpaceItemKind};
+    use super::availability::{
+        binding_fingerprint, verify_owned_original_async, SpaceOwnerOriginalCheckOutcome,
+    };
+    use super::models::{
+        validate_identifier, MembershipStatus, SpaceFileAvailability, SpaceFileMetadata,
+        SpaceItem, SpaceItemKind, SpaceState,
+    };
     use super::transfer::SharedSpaceBindingHealth;
 
     let gen = parse_canonical_u64_min(access_generation, 0).ok_or(Error::UnauthorizedRole)?;
+    if validate_identifier(check_session_id, "check_session_id", 128).is_err()
+        || check_session_id.trim().is_empty()
+    {
+        return Err(Error::Store("Invalid check_session_id".into()));
+    }
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    if items.len() > super::limits::SPACE_LIMITS.max_items_per_space {
-        return Err(Error::Store("Too many items to verify".into()));
+    if items.len() > 128 {
+        return Err(Error::Store("Too many items to verify (max 128)".into()));
     }
-    let bindings_list = store.load_local_bindings(space_id).unwrap_or_default();
+
+    let mut seen_ids = std::collections::HashSet::with_capacity(items.len());
+    for input in items {
+        if validate_identifier(&input.item_id, "item_id", 128).is_err()
+            || input.item_id.trim().is_empty()
+        {
+            return Err(Error::Store("Invalid item_id".into()));
+        }
+        if !seen_ids.insert(input.item_id.as_str()) {
+            return Err(Error::Store("Duplicate item_id in batch".into()));
+        }
+    }
+
+    let bindings_list = store
+        .load_local_bindings(space_id)
+        .map_err(|e| Error::Store(e.to_string()))?;
     let mut bindings_map: std::collections::HashMap<String, super::models::SpaceLocalFileBinding> =
         std::collections::HashMap::with_capacity(bindings_list.len());
     for b in bindings_list {
@@ -3429,9 +3479,45 @@ pub async fn verify_guest_owned_files_async(
         }
     }
     let bindings_arc = std::sync::Arc::new(bindings_map);
-    let safe_now = now_ms.clamp(0, MAX_FILE_STATUS_TIMESTAMP_MS);
 
+    // Load optional trusted local space document ONCE per batch.
+    let doc_opt = store
+        .load_space_document(space_id)
+        .map_err(|e| Error::Store(e.to_string()))?;
+    let mut trusted_doc_items: Option<std::collections::HashMap<String, super::models::SpaceItem>> =
+        None;
+    if let Some(doc) = doc_opt {
+        if doc.space.space_id != space_id
+            || doc.space.state != SpaceState::Active
+            || doc.space.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+        {
+            return Err(Error::UnauthorizedRole);
+        }
+        let local_pub = identity.public_key_b64();
+        let authorized = doc.members.iter().any(|m| {
+            m.device_id == identity.device_id
+                && m.public_key_b64 == local_pub
+                && m.status == MembershipStatus::Approved
+                && m.access_generation == gen
+                && doc.space.access_generation == gen
+        });
+        if !authorized {
+            return Err(Error::UnauthorizedRole);
+        }
+        let mut by_id = std::collections::HashMap::with_capacity(doc.items.len());
+        for item in doc.items {
+            by_id.insert(item.item_id.clone(), item);
+        }
+        trusted_doc_items = Some(by_id);
+    }
+
+    let safe_now = now_ms.clamp(0, MAX_FILE_STATUS_TIMESTAMP_MS);
+    let mut initial_fps: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(items.len());
+    let mut requested_ids = Vec::with_capacity(items.len());
     let mut handles = Vec::with_capacity(items.len());
+    let mut immediate_reports: Vec<GuestOwnedVerificationReport> = Vec::new();
+
     for input in items {
         let Some(check_seq) = parse_canonical_u64_min(&input.check_sequence, 1) else {
             continue;
@@ -3439,6 +3525,54 @@ pub async fn verify_guest_owned_files_async(
         if input.content_version.trim().is_empty() {
             continue;
         }
+        requested_ids.push(input.item_id.clone());
+
+        let mut doc_sha256: Option<String> = None;
+        if let Some(ref by_id) = trusted_doc_items {
+            if let Some(doc_item) = by_id.get(&input.item_id) {
+                let valid_owner = doc_item.kind == SpaceItemKind::File
+                    && !doc_item.deleted
+                    && doc_item.space_id == space_id
+                    && doc_item.author_device_id == identity.device_id
+                    && doc_item.file.as_ref().is_some_and(|f| {
+                        f.source_device_id == identity.device_id
+                            && f.availability == SpaceFileAvailability::Available
+                    });
+                if !valid_owner {
+                    immediate_reports.push(GuestOwnedVerificationReport {
+                        item_id: input.item_id.clone(),
+                        content_version: input.content_version.clone(),
+                        check_sequence: check_seq.to_string(),
+                        health: SharedSpaceBindingHealth::AccessDenied,
+                        checked_at_ms: safe_now,
+                        binding_fingerprint: None,
+                    });
+                    continue;
+                }
+                let file_meta = doc_item.file.as_ref().unwrap();
+                if file_meta.content_version != input.content_version
+                    || file_meta.size_bytes != input.size_bytes
+                {
+                    immediate_reports.push(GuestOwnedVerificationReport {
+                        item_id: input.item_id.clone(),
+                        content_version: input.content_version.clone(),
+                        check_sequence: check_seq.to_string(),
+                        health: SharedSpaceBindingHealth::VersionChanged,
+                        checked_at_ms: safe_now,
+                        binding_fingerprint: bindings_arc
+                            .get(&input.item_id)
+                            .map(binding_fingerprint),
+                    });
+                    continue;
+                }
+                doc_sha256 = file_meta.sha256_hex.clone();
+            }
+        }
+
+        if let Some(b) = bindings_arc.get(&input.item_id) {
+            initial_fps.insert(input.item_id.clone(), binding_fingerprint(b));
+        }
+
         let src = std::sync::Arc::clone(&file_source);
         let bmap = std::sync::Arc::clone(&bindings_arc);
         let sp_id = space_id.to_string();
@@ -3465,6 +3599,16 @@ pub async fn verify_guest_owned_files_async(
                     binding_fingerprint: None,
                 });
             };
+            if binding.verified_content_version.trim().is_empty() {
+                return Some(GuestOwnedVerificationReport {
+                    item_id,
+                    content_version: cv,
+                    check_sequence: check_seq.to_string(),
+                    health: SharedSpaceBindingHealth::VersionChanged,
+                    checked_at_ms: safe_now,
+                    binding_fingerprint: Some(binding_fingerprint(&binding)),
+                });
+            }
             let item_obj = SpaceItem {
                 item_id: item_id.clone(),
                 space_id: sp_id.clone(),
@@ -3482,7 +3626,7 @@ pub async fn verify_guest_owned_files_async(
                     size_bytes: sz,
                     mime_type: "application/octet-stream".into(),
                     content_version: cv.clone(),
-                    sha256_hex: None,
+                    sha256_hex: doc_sha256,
                     availability: SpaceFileAvailability::Available,
                     thumbnail_ref: None,
                     thumbnail_width: None,
@@ -3525,11 +3669,28 @@ pub async fn verify_guest_owned_files_async(
         }));
     }
 
-    let mut reports = Vec::with_capacity(handles.len());
+    let mut reports = Vec::with_capacity(immediate_reports.len() + handles.len());
+    reports.extend(immediate_reports);
     for handle in handles {
         if let Ok(Some(report)) = handle.await {
             reports.push(report);
         }
     }
+
+    // Re-read fingerprints AFTER await and fail closed on store read error or fingerprint drift.
+    let current_fps = try_local_binding_fingerprints(store, space_id, Some(&requested_ids))?;
+    reports.retain(|report| {
+        if report.health != SharedSpaceBindingHealth::Available {
+            return true;
+        }
+        let Some(initial_fp) = initial_fps.get(&report.item_id) else {
+            return false;
+        };
+        let Some(current_fp) = current_fps.get(&report.item_id) else {
+            return false;
+        };
+        current_fp == initial_fp && report.binding_fingerprint.as_deref() == Some(current_fp.as_str())
+    });
+
     Ok(reports)
 }

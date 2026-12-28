@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { LayoutDashboard, List } from 'lucide-react';
 import type { createTranslator } from '../i18n/translations';
-import { canMoveCard, connectSpaceGuest, type SpaceCatalog } from '../p2p/spaceGuestChannel';
+import { invoke } from '@tauri-apps/api/core';
+import {
+  canMoveCard,
+  connectSpaceGuest,
+  createTauriSpaceGuestAdapter,
+  type SpaceCatalog,
+} from '../p2p/spaceGuestChannel';
 import './SpaceGuestPanel.css';
 
 type Item = SpaceCatalog['items'][number];
@@ -78,6 +84,9 @@ export function SpaceGuestPanel({ link, t, dismiss }: Props) {
     setStatus(t('checking'));
     setPin('');
     try {
+      const nativeGuest = import.meta.env.DEV && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+        ? createTauriSpaceGuestAdapter(invoke)
+        : undefined;
       const active: Connection = connectSpaceGuest(link, name, pin, event => {
         if (event.type === 'checking' || connection.current !== active) return;
         switch (event.type) {
@@ -91,7 +100,7 @@ export function SpaceGuestPanel({ link, t, dismiss }: Props) {
             setStatus('');
             setFailed(true);
         }
-      });
+      }, undefined, undefined, nativeGuest ? { nativeGuest, identityMode: 'auto' } : undefined);
       connection.current = active;
     } catch { setFailed(true); setStatus(''); }
   }
