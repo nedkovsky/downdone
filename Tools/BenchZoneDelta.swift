@@ -9,6 +9,14 @@ import Foundation
 /// - exact coordinate verification on both A and B for `zone-0`, all 100 children, and untouched items
 @main
 struct BenchZoneDelta {
+    // Optimized preconditions lose their diagnostics. Keep failures actionable
+    // and unwind the benchmark's temporary store on an invalid sample.
+    private struct InvalidSample: Error { let line: Int; let reason: String }
+    private static func require(_ valid: Bool, _ reason: @autoclosure () -> String = "invalid sample",
+                                line: Int = #line) throws {
+        if !valid { throw InvalidSample(line: line, reason: reason()) }
+    }
+
     struct Counters: Sendable {
         var syncRequests = 0
         var snapshotPages = 0
@@ -18,7 +26,7 @@ struct BenchZoneDelta {
         var bytesOut = 0
     }
 
-    final class CountingTransport: P2PDataChannelTransport, @unchecked Sendable {
+    class CountingTransport: P2PDataChannelTransport, @unchecked Sendable {
         let events: AsyncStream<P2PTransportEvent>
         private let continuation: AsyncStream<P2PTransportEvent>.Continuation
         private let base: any P2PDataChannelTransport
@@ -103,6 +111,97 @@ struct BenchZoneDelta {
         }
     }
 
+    // Opt-in only. Preserve the catalog-only baseline without negotiating a
+    // side channel when comparing with earlier versions of this benchmark.
+    final class CursorTransport: CountingTransport, SpaceCursorTransport, @unchecked Sendable {
+        private let cursor: any SpaceCursorTransport
+        private let meterLock = NSLock()
+        private var tx = 0, rx = 0, sent = 0, received = 0
+        private var relay: Task<Void, Never>?
+        private let pipe = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        var cursorMessages: AsyncStream<Data> { pipe.stream }
+        var cursorOpen: Bool { cursor.cursorOpen }
+        var stats: (tx: Int, rx: Int, sent: Int, received: Int) {
+            meterLock.withLock { (tx, rx, sent, received) }
+        }
+
+        init(cursor: any SpaceCursorTransport) {
+            self.cursor = cursor
+            super.init(base: cursor)
+            relay = Task { [weak self] in
+                for await data in cursor.cursorMessages {
+                    guard let self else { break }
+                    meterLock.withLock { rx += data.count; received += 1 }
+                    pipe.continuation.yield(data)
+                }
+                self?.pipe.continuation.finish()
+            }
+        }
+        func enableCursorChannel(initiator: Bool) throws {
+            try cursor.enableCursorChannel(initiator: initiator)
+        }
+        func sendCursor(_ data: Data) -> Bool {
+            guard cursor.sendCursor(data) else { return false }
+            meterLock.withLock { tx += data.count; sent += 1 }
+            return true
+        }
+        override func close() {
+            relay?.cancel()
+            pipe.continuation.finish()
+            super.close()
+        }
+    }
+
+    /// Use a unique x coordinate per input to correlate actual B-side events
+    /// with A-side input timestamps. No clock or benchmark fields on the wire.
+    final class CursorSamples: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started: [Double: UInt64] = [:]
+        private var delays: [Double] = []
+        private var first: UInt64 = 0
+        private var last: UInt64 = 0
+        private var inputs = 0
+
+        func receive(_ point: SpaceCursor.Point?) {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard let point else { return }
+            lock.withLock {
+                if let t = started.removeValue(forKey: point.x) {
+                    delays.append(Double(now - t) / 1_000_000)
+                }
+            }
+        }
+
+        func publish(_ guest: SharedSpaceGuestSession, offset: Int, limit: Int) async {
+            for i in 1...limit {
+                if Task.isCancelled { return }
+                let x = Double(offset + i)
+                lock.withLock {
+                    last = DispatchTime.now().uptimeNanoseconds
+                    if inputs == 0 { first = last }
+                    started[x] = last
+                    inputs += 1
+                }
+                _ = await guest.publishCursor(.init(x: x, y: 50))
+                do { try await Task.sleep(for: .milliseconds(55)) } catch { return }
+            }
+        }
+
+        func report() -> [String: Any] {
+            lock.withLock {
+                let values = delays.sorted()
+                precondition(!values.isEmpty, "No cursor events reached B")
+                return [
+                    "inputs": inputs, "delivered": values.count, "missing": inputs - values.count,
+                    "input_hz": Double(inputs - 1) * 1e9 / Double(max(1, last - first)),
+                    "p50_ms": values[(values.count - 1) / 2],
+                    "p95_ms": values[(values.count * 95 - 1) / 100],
+                    "max_ms": values.last!
+                ]
+            }
+        }
+    }
+
     actor SnapshotTracker {
         var latest: SharedSpaceGuestSession.Snapshot?
         var transport: CountingTransport?
@@ -135,11 +234,12 @@ struct BenchZoneDelta {
     }
 
     @MainActor static func main() async throws {
-        guard CommandLine.arguments.count == 3,
+        let measureCursors = CommandLine.arguments.last == "--cursors"
+        guard CommandLine.arguments.count == (measureCursors ? 4 : 3),
               let port = Int(CommandLine.arguments[1]),
               let totalCards = Int(CommandLine.arguments[2]),
               totalCards >= 100, totalCards % 100 == 0 else {
-            fputs("Usage: BenchZoneDelta <port> <cards_multiple_of_100>\n", stderr)
+            fputs("Usage: BenchZoneDelta <port> <cards_multiple_of_100> [--cursors]\n", stderr)
             exit(2)
         }
         let zoneCount = totalCards / 100
@@ -196,12 +296,12 @@ struct BenchZoneDelta {
         let gB = try SharedSpaceGuestSession(link: invite, name: "BenchB", pin: pin)
         #if DEBUG
         await gA.setDebugTransportWrapper { base in
-            let w = CountingTransport(base: base)
+            let w = measureCursors ? CursorTransport(cursor: base as! any SpaceCursorTransport) : CountingTransport(base: base)
             Task { await trackerA.setTransport(w) }
             return w
         }
         await gB.setDebugTransportWrapper { base in
-            let w = CountingTransport(base: base)
+            let w = measureCursors ? CursorTransport(cursor: base as! any SpaceCursorTransport) : CountingTransport(base: base)
             Task { await trackerB.setTransport(w) }
             return w
         }
@@ -214,8 +314,8 @@ struct BenchZoneDelta {
         let initialRev = doc.space.catalogRevision
         let initA = await trackerA.wait(forRevision: initialRev)
         let initB = await trackerB.wait(forRevision: initialRev)
-        precondition(initA.items.count == totalCards && initB.items.count == totalCards)
-        precondition(initA.supportsZoneCommands && initB.supportsZoneCommands)
+        try require(initA.items.count == totalCards && initB.items.count == totalCards)
+        try require(initA.supportsZoneCommands && initB.supportsZoneCommands)
 
         // Separate host write cost & zoneMoveDelta build cost measurement (1 warmup + 5 repeats).
         let writer = SharedSpaceDeviceIdentity()
@@ -240,6 +340,50 @@ struct BenchZoneDelta {
             .map { ($0.itemId, $0.boardPosition!.x, $0.boardPosition!.y) }
         let untouchedItem = zoneCount > 1 ? doc.items.first { $0.zoneId == "zone-1" }! : nil
 
+        var cursorResults: [String: Any] = [:]
+        let concurrent = CursorSamples()
+        var publisher: Task<Void, Never>?
+        defer { publisher?.cancel() }
+        if measureCursors {
+            let a = await trackerA.getTransport() as! CursorTransport
+            let b = await trackerB.getTransport() as! CursorTransport
+            for _ in 0..<200 {
+                if a.cursorOpen && b.cursorOpen { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try require(a.cursorOpen && b.cursorOpen, "Cursor channel did not open")
+            // Detect even a rewrite of identical JSON (including atomic replacement).
+            func documentStamp() throws -> (UInt64, Date) {
+                let file = root.appendingPathComponent("spaces/\(sid).json")
+                let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+                guard let inode = attrs[.systemFileNumber] as? NSNumber,
+                      let modified = attrs[.modificationDate] as? Date else {
+                    throw InvalidSample(line: #line, reason: "missing document attributes")
+                }
+                return (inode.uint64Value, modified)
+            }
+            let stamp = try documentStamp()
+            let before = try store.loadSpaceDocument(spaceId: sid)!
+            let preA = a.snapshot(), preB = b.snapshot()
+            let idle = CursorSamples()
+            await gB.setCursorHandler { _, f in idle.receive(f?.point) }
+            await idle.publish(gA, offset: 0, limit: 40)
+            try await Task.sleep(for: .milliseconds(250))
+            let after = try store.loadSpaceDocument(spaceId: sid)!
+            try require(stamp == documentStamp(), "Idle cursor activity rewrote the document")
+            try require(before == after, "Idle cursor activity changed the document")
+            for d in [a.diff(since: preA), b.diff(since: preB)] {
+                try require(d.bytesIn == 0 && d.bytesOut == 0, "Cursor traffic leaked onto the catalog channel")
+            }
+            cursorResults["idle"] = idle.report()
+            cursorResults["idle_a_bytes_out"] = a.stats.tx
+            cursorResults["idle_b_bytes_in"] = b.stats.rx
+            cursorResults["idle_a_sent"] = a.stats.sent
+            cursorResults["idle_b_received"] = b.stats.received
+            await gB.setCursorHandler { _, f in concurrent.receive(f?.point) }
+            publisher = Task.detached { await concurrent.publish(gA, offset: 1000, limit: 2000) }
+        }
+
         for run in 0..<6 {
             let (tx, ty) = sampleTargets[run]
             let preA = (await trackerA.getTransport())!.snapshot()
@@ -254,31 +398,31 @@ struct BenchZoneDelta {
             let snapB = await trackerB.wait(forRevision: expectedRev)
             let t1 = DispatchTime.now().uptimeNanoseconds
 
-            precondition(outcome.status == "applied" && outcome.synced && outcome.revision == expectedRev)
+            try require(outcome.status == "applied" && outcome.synced && outcome.revision == expectedRev)
             lastCmdBytes = outcome.prepared.frame.count
 
             // Wait past the 50 ms ACK fallback timer to verify zero delayed sync requests.
             try await Task.sleep(for: .milliseconds(110))
             let dA = (await trackerA.getTransport())!.diff(since: preA)
             let dB = (await trackerB.getTransport())!.diff(since: preB)
-            precondition(dA.syncRequests == 0 && dA.snapshotPages == 0 && dA.zoneDeltas == 1 && dA.catalogChanges == 1,
+            try require(dA.syncRequests == 0 && dA.snapshotPages == 0 && dA.zoneDeltas == 1 && dA.catalogChanges == 1,
                          "A counters unexpected: \(dA)")
-            precondition(dB.syncRequests == 0 && dB.snapshotPages == 0 && dB.zoneDeltas == 1 && dB.catalogChanges == 1,
+            try require(dB.syncRequests == 0 && dB.snapshotPages == 0 && dB.zoneDeltas == 1 && dB.catalogChanges == 1,
                          "B counters unexpected: \(dB)")
 
             // Exact coordinate verification on both A and B.
             let snapA = await trackerA.wait(forRevision: expectedRev)
             for snap in [snapA, snapB] {
                 let z0 = snap.zones.first { $0.zoneId == "zone-0" }!
-                precondition(z0.boardX == tx && z0.boardY == ty)
+                try require(z0.boardX == tx && z0.boardY == ty)
                 let map = Dictionary(uniqueKeysWithValues: snap.items.map { ($0.itemId, $0) })
                 for (id, lx, ly) in z0BaseLocals {
                     let it = map[id]!
-                    precondition(it.boardX == tx + lx && it.boardY == ty + ly && it.itemRevision == "1")
+                    try require(it.boardX == tx + lx && it.boardY == ty + ly && it.itemRevision == "1")
                 }
                 if let u = untouchedItem {
                     let actual = map[u.itemId]!
-                    precondition(actual.boardX == 1800.0 + u.boardPosition!.x && actual.boardY == u.boardPosition!.y)
+                    try require(actual.boardX == 1800.0 + u.boardPosition!.x && actual.boardY == u.boardPosition!.y)
                 }
             }
 
@@ -288,6 +432,20 @@ struct BenchZoneDelta {
                 bytesInB.append(dB.bytesIn)
                 bytesOutA.append(dA.bytesOut)
             }
+        }
+
+        if let publisher {
+            publisher.cancel()
+            await publisher.value
+            try await Task.sleep(for: .milliseconds(500))
+            await gB.setCursorHandler(nil)
+            let a = await trackerA.getTransport() as! CursorTransport
+            let b = await trackerB.getTransport() as! CursorTransport
+            cursorResults["with_zone_writes"] = concurrent.report()
+            cursorResults["writes_a_bytes_out"] = a.stats.tx - (cursorResults["idle_a_bytes_out"] as! Int)
+            cursorResults["writes_b_bytes_in"] = b.stats.rx - (cursorResults["idle_b_bytes_in"] as! Int)
+            cursorResults["writes_a_sent"] = a.stats.sent - (cursorResults["idle_a_sent"] as! Int)
+            cursorResults["writes_b_received"] = b.stats.received - (cursorResults["idle_b_received"] as! Int)
         }
 
         // Measure pure local host write cost + zoneMoveDelta build cost on a fresh copy of the same board size.
@@ -343,7 +501,7 @@ struct BenchZoneDelta {
         getrusage(RUSAGE_SELF, &ru)
         let rssMiB = Double(ru.ru_maxrss) / (1024.0 * 1024.0)
 
-        let out: [String: Any] = [
+        var out: [String: Any] = [
             "cards": totalCards,
             "zones": zoneCount,
             "e2e_median_ms": (median(e2eMsSamples) * 100).rounded() / 100,
@@ -364,6 +522,7 @@ struct BenchZoneDelta {
             "snapshot_pages_b": 0,
             "peak_rss_mib": (rssMiB * 100).rounded() / 100,
         ]
+        if measureCursors { out["cursors"] = cursorResults }
         let json = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
         print(String(decoding: json, as: UTF8.self))
         await gA.stop()

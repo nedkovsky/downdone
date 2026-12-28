@@ -274,7 +274,16 @@ struct VerifySpaceGuest {
         guard await state.done else { throw Failure.rejected }
     }
 
-    private final class ControllableRTCTransport: P2PDataChannelTransport, @unchecked Sendable {
+    private final class ControllableRTCTransport: SpaceCursorTransport, @unchecked Sendable {
+        private var side: (any SpaceCursorTransport)? { base as? any SpaceCursorTransport }
+        var cursorMessages: AsyncStream<Data> { side?.cursorMessages ?? AsyncStream { $0.finish() } }
+        var cursorOpen: Bool { side?.cursorOpen == true }
+        func enableCursorChannel(initiator: Bool) throws {
+            guard let side else { throw Failure.invalidInput }
+            try side.enableCursorChannel(initiator: initiator)
+        }
+        func sendCursor(_ data: Data) -> Bool { side?.sendCursor(data) == true }
+
         let events: AsyncStream<P2PTransportEvent>
         private let continuation: AsyncStream<P2PTransportEvent>.Continuation
         private let base: any P2PDataChannelTransport
@@ -577,6 +586,14 @@ struct VerifySpaceGuest {
         let guest = try SharedSpaceGuestSession(link: invite, name: initData.name ?? "TwoWriter", pin: initData.pin)
 
         #if DEBUG
+        await guest.setCursorHandler { id, frame in
+            if let point = frame?.point {
+                emitJSON(["event": "CURSOR", "peerId": id, "x": point.x, "y": point.y,
+                          "name": frame?.identity?.name ?? ""])
+            } else {
+                emitJSON(["event": "CURSOR", "peerId": id, "hide": true])
+            }
+        }
         await guest.setDebugTransportWrapper { base in
             let wrapped = ControllableRTCTransport(base: base)
             wrapped.onCommandSent = {
@@ -640,6 +657,18 @@ struct VerifySpaceGuest {
             let parts = cmd.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
             guard let verb = parts.first else { continue }
             switch verb {
+            case "cursor-ready":
+                for _ in 0..<300 {
+                    if await guest.canPublishCursor() { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                emitJSON(["event": "CURSOR-READY", "ok": await guest.canPublishCursor()])
+            case "cursor":
+                guard parts.count == 3, let x = Double(parts[1]), let y = Double(parts[2]) else { throw Failure.invalidInput }
+                let ok = await guest.publishCursor(.init(x: x, y: y))
+                emitJSON(["event": "CURSOR-SENT", "ok": ok])
+            case "cursor-hide":
+                emitJSON(["event": "CURSOR-SENT", "ok": await guest.publishCursor(nil)])
             case "hold-changes":
                 let hold = parts.count > 1 && parts[1] == "on"
                 await state.getWrapper()?.setHoldChanges(hold)

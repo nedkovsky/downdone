@@ -313,12 +313,15 @@ try {
   const boot = await cdp.eval(`(async () => {
     const joinMod = await import('/assets/space-join.js');
     const catMod = await import('/assets/space-catalog.js');
+    const { connectCursorGuest } = await import('/assets/space-cursor.js');
     window.__dd = {
       joinMod, catMod,
       connectClient: async ({ spaceId, inviteId, secretB64, displayName, pin, remember = false, resume = false }) => {
         const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(wsProto + '//' + location.host + '/ws/v1/spaces');
         let join, rtcConfig, organizerId, role, pc, dc, reader, sender, latestCatalog;
+        let cursors;
+        const cursorEvents = [];
         let rememberPromise = Promise.resolve();
         let challenged;
         const candidates = [];
@@ -337,6 +340,7 @@ try {
         const readyTimer = setTimeout(() => rejectReady(new Error('client connect timeout')), 15000);
         const closeAll = () => {
           clearTimeout(readyTimer);
+          cursors?.close();
           sender?.reset();
           try { dc?.close(); } catch {}
           try { pc?.close(); } catch {}
@@ -375,6 +379,11 @@ try {
               pc.addEventListener('datachannel', e => {
                 dc = e.channel;
                 dc.binaryType = 'arraybuffer';
+                cursors = connectCursorGuest({
+                  pc, selfId: join.deviceId, role, spaceId,
+                  current: () => ws.readyState === WebSocket.OPEN && dc.readyState === 'open',
+                  onCursor: event => cursorEvents.push(event),
+                });
                 const counters = { syncRequests: 0, snapshotPages: 0, catalogChanges: 0, zoneDeltas: 0, catalogBytes: 0 };
                 const origSend = dc.send.bind(dc);
                 reader = catMod.createCatalogReader(
@@ -387,6 +396,7 @@ try {
                   },
                   catalog => {
                     latestCatalog = catalog;
+                    cursors.sync(catalog);
                     sender?.onCatalogPublished(catalog);
                     resolveWaiters();
                     clearTimeout(readyTimer);
@@ -451,6 +461,7 @@ try {
         await rememberPromise;
         return {
           ready,
+          cursors, cursorEvents,
           role: () => role,
           canSend: () => sender.canSend(),
           catalog: () => latestCatalog,
@@ -505,6 +516,44 @@ try {
   assert.equal(memberInfo.ready.role, 'member');
   assert.equal(memberInfo.ready.supportsZone, true);
   assert.equal(memberInfo.canSend, true);
+
+  // Exercise the production secondary channel in each direction before catalog edits.
+  swift.send('cursor-ready');
+  assert.equal((await swift.next(m => m.event === 'CURSOR-READY')).ok, true);
+  const initialStats = await cdp.eval('window.__member.stats()', tabB.sessionId);
+  await cdp.eval(`(async () => {
+    const c = window.__member;
+    if (c.catalog().cursor_version !== 1) throw new Error('missing cursor capability');
+    for (let i = 0; i < 150; i++) {
+      if (c.cursors.publish(80.25, -20.5)) return true;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error('Chrome cursor channel unavailable');
+  })()`, tabB.sessionId);
+  const fromMember = e => e.event === 'CURSOR' && e.peerId === memberInfo.ready.deviceId;
+  await swift.next(e => fromMember(e) && e.x === 80.25 && e.y === -20.5, 4000);
+  swift.send('cursor -7.25 23.5');
+  assert.equal((await swift.next(e => e.event === 'CURSOR-SENT')).ok, true);
+  const waitChromeCursor = async hide => cdp.eval(`(async () => {
+    const peerId = ${JSON.stringify(swiftReady.deviceId)};
+    for (let i = 0; i < 100; i++) {
+      const e = window.__member.cursorEvents.find(e => e.peer_id === peerId && !!e.hide === ${hide});
+      if (e) return e;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error('No cursor event from SwiftPeer');
+  })()`, tabB.sessionId);
+  const fromSwift = await waitChromeCursor(false);
+  assert.equal(fromSwift.x, -7.25);
+  assert.equal(fromSwift.y, 23.5);
+  assert.equal(fromSwift.name, 'SwiftPeer');
+  swift.send('cursor-hide');
+  assert.equal((await swift.next(e => e.event === 'CURSOR-SENT')).ok, true);
+  await waitChromeCursor(true);
+  assert.equal(await cdp.eval('window.__member.cursors.hide()', tabB.sessionId), true);
+  await swift.next(e => fromMember(e) && e.hide, 2000);
+  assert.deepEqual(await cdp.eval('window.__member.stats()', tabB.sessionId), initialStats);
+  console.log('PASS Chrome ↔ Swift live cursor positions and hides without catalog traffic');
 
   // Execute all 8 zone commands from real Chrome!
   const chromeCommands = [
@@ -566,7 +615,9 @@ try {
   const preChromeMove = await cdp.eval(`window.__member.stats()`, tabB.sessionId);
   swift.send('stats');
   const preSwiftMove = await swift.next(m => m.event === 'STATS');
+  assert.equal(await cdp.eval('window.__member.cursors.publish(31, 47)', tabB.sessionId), true);
   swift.send('move-zone 180 150');
+  await swift.next(e => fromMember(e) && e.x === 31 && e.y === 47, 4000);
   const swMv = await swift.next(m => m.event === 'RESULT');
   assert.equal(swMv.status, 'applied');
   assert.equal(swMv.synced, true);
@@ -615,6 +666,9 @@ try {
   assert.equal(postSwift2.snapshotPages - preSwift2.snapshotPages, 0, 'Swift reader must receive 0 snapshot pages');
   console.log('PASS Part 2B.3-delta: Chrome <-> Swift move_zone delivered 1 zone_delta, 0 sync requests, 0 snapshot pages (past 50 ms timer)');
 
+  // Losing only the optional data channel must not break the following conflict test.
+  assert.equal(await cdp.eval('window.__member.cursors.close(); window.__member.canSend()', tabB.sessionId), true);
+
   // Conflict: hold changes on SwiftPeer, Chrome moves shared-zone, SwiftPeer moves from stale base -> conflict!
   swift.send('hold-changes on');
   await swift.next(m => m.event === 'HOLD' && m.on === true);
@@ -649,7 +703,7 @@ try {
     });
     let threw = false;
     try { await v.send({ action: 'dissolve_zone', zone_id: 'shared-zone' }); } catch { threw = true; }
-    const res = { role: v.ready.role, canSend: v.canSend(), threw, zoneCount: v.catalog().zones.length };
+    const res = { role: v.ready.role, canSend: v.canSend(), cursorSent: v.cursors.publish(1, 2), threw, zoneCount: v.catalog().zones.length };
     v.close();
     return res;
   })()`, tabB.sessionId);
@@ -658,6 +712,7 @@ try {
   const viewerRes = await viewerPromise;
   assert.equal(viewerRes.role, 'viewer');
   assert.equal(viewerRes.canSend, false);
+  assert.equal(viewerRes.cursorSent, false);
   assert.equal(viewerRes.threw, true);
   assert.ok(viewerRes.zoneCount >= 2);
   host.send('auto');

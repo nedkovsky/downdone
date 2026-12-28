@@ -74,6 +74,10 @@ struct VerifySpaceHost {
                 precondition(world.x == 12.25 && world.y == -5.5)
                 try reply(["ok": "true"])
                 continue
+            case "cursor":
+                let sent = await host.publishCursor(.init(x: 72.25, y: -99))
+                try reply(["cursor": sent ? "sent" : "failed"])
+                continue
             case "seed-two-writers":
                 try apply(.createZone(zoneId: "shared-zone", title: "Shared Zone", boardPosition:
                     SpaceBoardPosition(x: 100, y: 100, width: 360, height: 220, zIndex: 1)))

@@ -205,6 +205,33 @@ try {
     assert.equal(readyA.childRev, seed.childRev);
     assert.equal(readyB.childRev, seed.childRev);
 
+    // Both channels must be open before the first lossy sample.
+    async function cursorReady(client) {
+      client.send('cursor-ready');
+      assert.equal((await client.next(m => m.event === 'CURSOR-READY')).ok, true);
+    }
+    await Promise.all([cursorReady(writerA), cursorReady(writerB)]);
+    const cursorAt = (client, id, x, y) => client.next(m =>
+      m.event === 'CURSOR' && m.peerId === id && m.x === x && m.y === y, 4000);
+    writerA.send('cursor 11.25 -15');
+    writerB.send('cursor -9.5 71');
+    const [fromA, fromB] = await Promise.all([
+      cursorAt(writerB, readyA.deviceId, 11.25, -15),
+      cursorAt(writerA, readyB.deviceId, -9.5, 71),
+    ]);
+    assert.equal(fromA.name, 'WriterA');
+    assert.equal(fromB.name, 'WriterB');
+    tHost.send('cursor');
+    assert.equal((await tHost.next(m => m.cursor)).cursor, 'sent');
+    await Promise.all([writerA, writerB].map(c => cursorAt(c, hostDeviceId, 72.25, -99)));
+    writerB.send('cursor-hide');
+    await writerA.next(m => m.event === 'CURSOR' && m.peerId === readyB.deviceId && m.hide);
+    tHost.send('inspect-two-writers');
+    const afterCursors = await tHost.next(m => m.opLogCount !== undefined);
+    assert.equal(afterCursors.revision, seed.revision);
+    assert.equal(Number(afterCursors.opLogCount), opLog0);
+    console.log('PASS independent cursor channels, organizer, guest identity, hide and unchanged catalog');
+
     // Scenario 1: Same-base concurrent move_zone conflict via delayed notification (1 applied, 1 conflict, +1 rev, +1 opLog, no auto-retry).
     let curRev = rev0;
     let curOpLog = opLog0;
@@ -214,6 +241,8 @@ try {
     await writerB.next(m => m.event === 'HOLD' && m.on === true);
 
     writerA.send('move-zone 220.5 180.25');
+    writerB.send('cursor 12 24');
+    await cursorAt(writerA, readyB.deviceId, 12, 24);
     const resA1 = await writerA.next(m => m.event === 'RESULT');
     assert.equal(resA1.status, 'applied');
     assert.equal(resA1.revision, String(curRev + 1n));
@@ -476,6 +505,11 @@ try {
 
     const { client: writerA2, ready: readyA2 } = await startWriter('WriterA2', seed.url, seed.pin);
     tHost.send('inspect-two-writers');
+    writerB.send(`wait-rev ${readyA2.revision}`);
+    await writerB.next(m => m.event === 'SYNCED');
+    await cursorReady(writerA2);
+    writerA2.send('cursor 14 28');
+    await cursorAt(writerB, readyA2.deviceId, 14, 28);
     const hostA2 = await tHost.next(m => m.opLogCount !== undefined);
     assert.ok(BigInt(readyA2.revision) >= curRev);
     assert.equal(readyA2.revision, hostA2.revision);
