@@ -47,6 +47,9 @@ actor SharedSpaceGuestSession {
     private var cursorSender = SpaceCursor.Publisher()
     private var cursorReceiver = SpaceCursor.Receiver()
     private var cursorGeneration: UInt64?
+    private var dragHandler: (@Sendable (DragEvent) -> Void)?
+    private var dragSubscribed = false
+    private var drags = [String: ActiveDrag]()
     private var moves = Set<String>()
     private var moveTimers = [String: Task<Void, Never>]()
     private var expiredMoves = Set<String>()
@@ -310,6 +313,7 @@ extension SharedSpaceGuestSession {
         let accessGeneration: UInt64?
         let supportsZoneCommands: Bool
         let supportsCursors: Bool
+        let supportsDrag: Bool
 
         init(
             revision: UInt64,
@@ -319,7 +323,7 @@ extension SharedSpaceGuestSession {
             items: [CatalogItem],
             zones: [CatalogZone],
             accessGeneration: UInt64?,
-            supportsZoneCommands: Bool = false, supportsCursors: Bool = false
+            supportsZoneCommands: Bool = false, supportsCursors: Bool = false, supportsDrag: Bool = false
         ) {
             self.revision = revision
             self.title = title
@@ -330,6 +334,7 @@ extension SharedSpaceGuestSession {
             self.accessGeneration = accessGeneration
             self.supportsZoneCommands = supportsZoneCommands
             self.supportsCursors = supportsCursors
+            self.supportsDrag = supportsDrag
         }
     }
 
@@ -372,6 +377,7 @@ extension SharedSpaceGuestSession {
         let catalogVersion: Int?
         let zoneCommandsVersion: OptionalZoneCommandsVersion?
         let cursorVersion: OptionalZoneCommandsVersion?
+        let dragVersion: OptionalZoneCommandsVersion?
         let zones: [CatalogZone]?
         let spaceId, accessGeneration: String?
     }
@@ -389,6 +395,7 @@ extension SharedSpaceGuestSession {
         private var bytes = 0
         private var draftZoneCommands = false
         private var draftCursors = false
+        private var draftDrag = false
         private var ids = Set<String>()
         private var zoneIds = Set<String>()
         private var items = [CatalogItem]()
@@ -444,9 +451,11 @@ extension SharedSpaceGuestSession {
                   zones.count + incomingZones.count <= limits.maxItemsPerSpace else { throw Failure.invalidMessage }
             if frame.offset == 0 {
                 draftCursors = true
+                draftDrag = true
                 draftZoneCommands = (frame.catalogVersion == 2) && (frame.zoneCommandsVersion?.isV1 == true)
             }
             draftCursors = draftCursors && frame.catalogVersion == 2 && frame.cursorVersion?.isV1 == true
+            draftDrag = draftDrag && draftCursors && frame.dragVersion?.isV1 == true
             if frame.catalogVersion != 2 || frame.zoneCommandsVersion?.isV1 != true {
                 draftZoneCommands = false
             }
@@ -488,7 +497,8 @@ extension SharedSpaceGuestSession {
             return .complete(Snapshot(revision: rev, title: frame.space.title,
                                       preferredView: frame.space.preferredView, pageCount: pageCount,
                                       items: items, zones: zones, accessGeneration: access,
-                                      supportsZoneCommands: draftZoneCommands, supportsCursors: draftCursors))
+                                      supportsZoneCommands: draftZoneCommands, supportsCursors: draftCursors,
+                                      supportsDrag: draftDrag))
         }
     }
 
@@ -544,7 +554,113 @@ extension SharedSpaceGuestSession {
         cursorHandler = handler
     }
 
+    struct DragEvent: Sendable {
+        let status, itemID, peerID, token: String
+        let point: SpaceCursor.Point?
+    }
+
+    private struct ActiveDrag {
+        let itemID, peerID: String
+        var received: UInt64 = 0
+        var sent: UInt64 = 0
+        var nextSend: UInt64 = 0
+    }
+
+    func setDragHandler(_ handler: (@Sendable (DragEvent) -> Void)?) {
+        dragHandler = handler
+    }
+
+    private static func dragCounter(_ raw: String) -> UInt64? {
+        guard let value = UInt64(raw), (1...SpaceCursor.maxCounter).contains(value),
+              String(value) == raw else { return nil }
+        return value
+    }
+
+    private func clearDrags() {
+        dragSubscribed = false
+        for (token, drag) in drags {
+            dragHandler?(DragEvent(status: "released", itemID: drag.itemID, peerID: drag.peerID,
+                                   token: token, point: nil))
+        }
+        drags.removeAll()
+    }
+
+    private func configureDrags(_ snapshot: Snapshot) {
+        guard snapshot.supportsDrag, cursorGeneration != nil,
+              let transport = catalogTransport, transport.isOpen else { clearDrags(); return }
+        guard !dragSubscribed else { return }
+        do {
+            try transport.send(Data(#"{"type":"SPACE_DRAG_SUBSCRIBE"}"#.utf8))
+            dragSubscribed = true
+        } catch { clearDrags() }
+    }
+
+    func beginDrag(_ item: CatalogItem) throws {
+        guard dragSubscribed, guestRole == .member, !catalogRefreshing, item.zoneId == nil,
+              let revision = item.itemRevision, let transport = catalogTransport, transport.isOpen
+        else { throw Failure.invalidMessage }
+        try transport.send(JSONEncoder().encode([
+            "type": "SPACE_DRAG_BEGIN", "item_id": item.itemId, "revision": revision
+        ]))
+    }
+
+    func cancelDrag(token: String) throws {
+        guard dragSubscribed, drags[token]?.peerID == identity.deviceId,
+              let transport = catalogTransport, transport.isOpen else { throw Failure.invalidMessage }
+        try transport.send(JSONEncoder().encode(["type": "SPACE_DRAG_CANCEL", "token": token]))
+    }
+
+    @discardableResult
+    func previewDrag(token: String, point: SpaceCursor.Point) -> Bool {
+        let now = SpaceCursor.now
+        guard dragSubscribed, point.valid, canPublishCursor(),
+              var drag = drags[token], drag.peerID == identity.deviceId,
+              now >= drag.nextSend, drag.sent < SpaceCursor.maxCounter,
+              let transport = catalogTransport as? any SpaceCursorTransport else { return false }
+        drag.sent += 1
+        drag.nextSend = now + SpaceCursor.interval
+        drags[token] = drag
+        guard let data = try? JSONEncoder().encode([
+            "type": "SPACE_DRAG_PREVIEW", "token": token, "seq": String(drag.sent),
+            "x": String(point.x), "y": String(point.y)
+        ]) else { return false }
+        return transport.sendCursor(data)
+    }
+
+    private func receiveDragEvent(_ fields: [String: Any]) {
+        guard dragSubscribed, fields.count == 5, let status = fields["status"] as? String,
+              let token = fields["token"] as? String,
+              let item = fields["item_id"] as? String, Self.isNonBlankIdentifier(item),
+              let peer = fields["peer_id"] as? String, Self.isNonBlankIdentifier(peer) else { return }
+        switch status {
+        case "granted":
+            guard Self.dragCounter(token) != nil, drags[token] == nil, drags.count < 32,
+                  !drags.values.contains(where: { $0.itemID == item }) else { return }
+            drags[token] = ActiveDrag(itemID: item, peerID: peer)
+        case "released":
+            guard let drag = drags[token], drag.itemID == item, drag.peerID == peer else { return }
+            drags.removeValue(forKey: token)
+        case "denied":
+            guard token == "0", peer == identity.deviceId else { return }
+        default: return
+        }
+        dragHandler?(DragEvent(status: status, itemID: item, peerID: peer, token: token, point: nil))
+    }
+
+    private func receiveDragPreview(_ fields: [String: String]) {
+        guard fields.count == 5, let token = fields["token"], var drag = drags[token],
+              let raw = fields["seq"], let seq = Self.dragCounter(raw), seq > drag.received,
+              let x = Double(fields["x"] ?? ""), let y = Double(fields["y"] ?? "") else { return }
+        let point = SpaceCursor.Point(x: x, y: y)
+        guard point.valid else { return }
+        drag.received = seq
+        drags[token] = drag
+        dragHandler?(DragEvent(status: "preview", itemID: drag.itemID, peerID: drag.peerID,
+                               token: token, point: point))
+    }
+
     private func clearCursors() {
+        clearDrags()
         cursorTimer?.cancel()
         cursorTimer = nil
         cursorDeadline = nil
@@ -571,11 +687,23 @@ extension SharedSpaceGuestSession {
                 guard !Task.isCancelled, let self else { return }
                 await self.receiveCursor(data)
             }
-            await self?.clearCursors()
+            await self?.cursorStreamEnded()
         }
     }
 
+    private func cursorStreamEnded() {
+        // A later catalog refresh must re-check the transport before subscribing.
+        cursorStream = nil
+        clearCursors()
+    }
+
     private func receiveCursor(_ data: Data) {
+        if !drags.isEmpty, data.count <= SpaceCursor.maxBytes,
+           let fields = try? JSONDecoder().decode([String: String].self, from: data),
+           fields["type"] == "SPACE_DRAG_PREVIEW" {
+            receiveDragPreview(fields)
+            return
+        }
         guard stopped == nil, cursorGeneration != nil,
               let frame = cursorReceiver.receive(data, selfID: identity.deviceId, at: SpaceCursor.now),
               let author = frame.identity else { return }
@@ -633,6 +761,7 @@ extension SharedSpaceGuestSession {
         cursorSender = SpaceCursor.Publisher()
         cursorReceiver = SpaceCursor.Receiver()
         cursorHandler = nil
+        dragHandler = nil
         catalogEpoch &+= 1
         catalogRefreshing = true
         latestSnapshot = nil
@@ -1006,7 +1135,8 @@ extension SharedSpaceGuestSession {
     }
 
     @discardableResult
-    func move(_ item: CatalogItem, x: Double, y: Double, timeoutSeconds: Double = 10) throws -> String {
+    func move(_ item: CatalogItem, x: Double, y: Double, dragToken: String? = nil,
+              timeoutSeconds: Double = 10) throws -> String {
         guard let transport = catalogTransport, stopped == nil, transport.isOpen,
               !zoneSigning, pendingZone == nil, moves.count < 16, item.zoneId == nil, x.isFinite, y.isFinite,
               let width = item.boardWidth, let height = item.boardHeight, let z = item.boardZIndex,
@@ -1020,7 +1150,12 @@ extension SharedSpaceGuestSession {
             targetItemId: item.itemId, accessGeneration: generation,
             createdAtMs: Int64(Date().timeIntervalSince1970 * 1000),
             payloadJson: String(decoding: try JSONEncoder().encode(payload), as: UTF8.self), signatureB64: ""))
-        let frame = ["type": "SPACE_MOVE", "operation": String(decoding: try JSONEncoder().encode(op), as: UTF8.self)]
+        var frame = ["type": "SPACE_MOVE", "operation": String(decoding: try JSONEncoder().encode(op), as: UTF8.self)]
+        if let dragToken {
+            // The host arbitrates late finishes, including already released tokens.
+            guard dragSubscribed, Self.dragCounter(dragToken) != nil else { throw Failure.invalidMessage }
+            frame["drag_token"] = dragToken
+        }
         let data = try JSONEncoder().encode(frame)
         guard data.count <= 4096 else { throw Failure.invalidMessage }
         try transport.send(data)
@@ -1185,7 +1320,7 @@ extension SharedSpaceGuestSession {
             items: nextItems,
             zones: nextZones,
             accessGeneration: previous.accessGeneration,
-            supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors
+            supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors, supportsDrag: previous.supportsDrag
         )
     }
 
@@ -1328,8 +1463,12 @@ extension SharedSpaceGuestSession {
         onEvent: @Sendable (CatalogEvent) async -> Void
     ) async throws {
         // Handle SPACE_ZONE_RESULT before Change and CatalogReader.append; invalid/oversized/foreign replies are ignored.
-        if let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           rawObj["type"] as? String == "SPACE_ZONE_RESULT" {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if let object, object["type"] as? String == "SPACE_DRAG_EVENT" {
+            if data.count <= SpaceCursor.maxBytes { receiveDragEvent(object) }
+            return
+        }
+        if let rawObj = object, rawObj["type"] as? String == "SPACE_ZONE_RESULT" {
             if let parsed = Self.parseZoneResult(data: data, object: rawObj),
                let entry = pendingZone, entry.ack == nil,
                entry.epoch == catalogEpoch, entry.id == parsed.id {
@@ -1376,7 +1515,7 @@ extension SharedSpaceGuestSession {
                     let snapshot = Snapshot(revision: revision, title: previous.title,
                         preferredView: previous.preferredView, pageCount: 0, items: items,
                         zones: previous.zones, accessGeneration: previous.accessGeneration,
-                        supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors)
+                        supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors, supportsDrag: previous.supportsDrag)
                     delivered = revision
                     latestSnapshot = snapshot
                     handleZoneCatalogPublished(revision)
@@ -1406,6 +1545,7 @@ extension SharedSpaceGuestSession {
                 }
                 latestSnapshot = snapshot
                 configureCursors(snapshot)
+                configureDrags(snapshot)
                 delivered = snapshot.revision
                 catalogRefreshing = false
                 activeReader = nil

@@ -42,6 +42,9 @@ struct SpaceDrag: Sendable {
     private static let lifetime: UInt64 = 2_000
     var nextDeadline: UInt64? { active.values.map(\.deadline).min() }
 
+    func lease(for binding: String) -> Lease? { active[binding] }
+    func occupied(_ target: Target) -> Bool { active.values.contains { $0.target.overlaps(target) } }
+
     mutating func expire(at now: UInt64) -> [Lease] {
         let expired = active.values.filter { $0.deadline <= now }
         for lease in expired { active.removeValue(forKey: lease.binding) }
@@ -53,7 +56,7 @@ struct SpaceDrag: Sendable {
         expired += expire(at: now)
         guard writer, target.valid, !binding.isEmpty, !version.isEmpty, active[binding] == nil,
               active.count < 32, serial < SpaceCursor.maxCounter, now <= UInt64.max - Self.lifetime,
-              !active.values.contains(where: { $0.target.overlaps(target) }) else { return nil }
+              !occupied(target) else { return nil }
         serial += 1
         let lease = Lease(binding: binding, token: serial, target: target, version: version,
                           deadline: now + Self.lifetime)

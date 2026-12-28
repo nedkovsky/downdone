@@ -364,6 +364,8 @@ actor SharedSpaceHostSession {
         var sentRevision: UInt64?
         var sentSequence: UInt64?
         var notifiedRevision: UInt64?
+        var dragSubscribed = false
+        var lastPreview: UInt64?
         var cursorBinding: SpaceCursor.Binding?
         var cursorTask: Task<Void, Never>?
     }
@@ -372,6 +374,8 @@ actor SharedSpaceHostSession {
 
     // Only a complete authorized snapshot may enroll a peer. The session actor
     // serializes cursor delivery with revocation, replacement and shutdown.
+    private var drags = SpaceDrag()
+    private var dragRoomExpiry: UInt64?
     private var cursorRelay = SpaceCursor.Relay()
     private var cursorGeneration: UInt64?
     private var cursorOwner: SpaceCursor.Binding?
@@ -397,6 +401,8 @@ actor SharedSpaceHostSession {
 
     private func updateCursorGeneration(_ generation: UInt64) {
         guard cursorGeneration != generation else { return }
+        for lease in drags.clear() { releaseDrag(lease) }
+        for id in Array(channels.keys) { channels[id]?.dragSubscribed = false }
         cursorGeneration = generation
         cursorRelay.clear()
         cursorOwner = nil
@@ -415,6 +421,7 @@ actor SharedSpaceHostSession {
         let expiry = doc.space.expiresAtMs.map { limit in
             SpaceCursor.now + UInt64(max(0, limit - Int64(Date().timeIntervalSince1970 * 1000)))
         }
+        dragRoomExpiry = expiry
         cursorRelay.activate(room: room, generation: generation, expiresAt: expiry)
         if cursorOwner.map({ cursorRelay.active($0) }) != true {
             cursorOwner = cursorRelay.admit(peerID: organizer, name: owner.displayName,
@@ -439,6 +446,11 @@ actor SharedSpaceHostSession {
     private func receiveCursor(_ bytes: Data, id: String, nonce: String) {
         guard let ch = channels[id], ch.nonce == nonce, ch.nextOffset == nil, ch.catalogVersion == 2,
               let binding = ch.cursorBinding else { return }
+        if ch.dragSubscribed, drags.lease(for: nonce) != nil, let row = try? JSONDecoder().decode([String: String].self, from: bytes),
+           row["type"] == "SPACE_DRAG_PREVIEW" {
+            previewDrag(row, id: id, channel: ch)
+            return
+        }
         routeCursor(bytes, from: binding)
     }
 
@@ -463,8 +475,102 @@ actor SharedSpaceHostSession {
         }
     }
 
+    // Reliable grant/release barriers bracket lossy, world-space previews.
+    private func dragEvent(_ status: String, item: String, peer: String, token: UInt64) {
+        let row = ["type": "SPACE_DRAG_EVENT", "status": status, "item_id": item,
+                   "peer_id": peer, "token": String(token)]
+        guard let bytes = try? JSONEncoder().encode(row) else { return }
+        for (id, ch) in channels where ch.dragSubscribed && (status != "denied" || id == peer) {
+            do { try ch.transport.send(bytes) }
+            catch { closeChannel(id) }
+        }
+    }
+
+    private func releaseDrag(_ lease: SpaceDrag.Lease) {
+        guard case .card(let item, _) = lease.target,
+              let id = channels.first(where: { $0.value.nonce == lease.binding })?.key else { return }
+        channels[id]?.lastPreview = nil
+        dragEvent("released", item: item, peer: id, token: lease.token)
+    }
+
+    private func expireDrags(_ now: UInt64) {
+        let expired = dragRoomExpiry.map { now >= $0 } == true ? drags.clear() : drags.expire(at: now)
+        for lease in expired { releaseDrag(lease) }
+    }
+
+    private func handleDrag(_ type: String, _ request: [String: Any], id: String, channel: Channel) throws {
+        guard channel.catalogVersion == 2, channel.nextOffset == nil,
+              let binding = channel.cursorBinding, cursorRelay.active(binding) else { return }
+        if type == "SPACE_DRAG_SUBSCRIBE" {
+            channels[id]?.dragSubscribed = true
+            return
+        }
+        guard channel.dragSubscribed else { return }
+        expireDrags(SpaceCursor.now)
+        if type == "SPACE_DRAG_CANCEL" {
+            if let token = request["token"] as? String, let lease = drags.lease(for: channel.nonce),
+               token == String(lease.token), let released = drags.cancel(binding: channel.nonce) {
+                releaseDrag(released)
+            }
+            return
+        }
+        guard type == "SPACE_DRAG_BEGIN", let item = request["item_id"] as? String,
+              let version = request["revision"] as? String else { return }
+        try SharedSpaceValidator.validateIdentifier(item, field: "item_id")
+        let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
+                                                nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+        var expired: [SpaceDrag.Lease] = []
+        let allowed = doc.space.accessGeneration == channel.sentGeneration &&
+            doc.members.contains { $0.deviceId == id && $0.publicKeyB64 == channel.verifiedKey && $0.role == .member } &&
+            doc.items.contains { $0.itemId == item && !$0.deleted && $0.zoneId == nil &&
+                $0.boardPosition != nil && String($0.revision) == version }
+        let lease = drags.begin(binding: channel.nonce, writer: allowed, target: .card(item, parent: nil),
+                                version: version, at: SpaceCursor.now, expired: &expired)
+        for old in expired { releaseDrag(old) }
+        dragEvent(lease == nil ? "denied" : "granted", item: item, peer: id, token: lease?.token ?? 0)
+        scheduleCursors()
+    }
+
+    private func previewDrag(_ row: [String: String], id: String, channel: Channel) {
+        let now = SpaceCursor.now
+        guard row.count == 5, dragRoomExpiry.map({ now < $0 }) ?? true,
+              channel.lastPreview.map({ now >= $0 + SpaceCursor.interval }) ?? true,
+              let token = row["token"].flatMap(UInt64.init), let seq = row["seq"].flatMap(UInt64.init),
+              String(token) == row["token"], String(seq) == row["seq"],
+              let x = row["x"].flatMap(Double.init), let y = row["y"].flatMap(Double.init),
+              drags.update(binding: channel.nonce, token: token, sequence: seq,
+                           point: .init(x: x, y: y), at: now) != nil else { return }
+        channels[id]?.lastPreview = now
+        let event = ["type": "SPACE_DRAG_PREVIEW", "token": String(token), "seq": String(seq),
+                     "x": String(x), "y": String(y)]
+        guard let data = try? JSONEncoder().encode(event) else { return }
+        for (other, ch) in channels where other != id && ch.dragSubscribed && ch.nextOffset == nil {
+            _ = (ch.transport as? any SpaceCursorTransport)?.sendCursor(data)
+        }
+        scheduleCursors()
+    }
+
+    private func acceptDragMove(_ op: SpaceOperation, request: [String: Any], channel: Channel) -> Bool {
+        let now = SpaceCursor.now
+        expireDrags(now)
+        guard let item = op.targetItemId else { return false }
+        let target = SpaceDrag.Target.card(item, parent: nil)
+        guard let raw = request["drag_token"] else { return !drags.occupied(target) }
+        guard channel.dragSubscribed, let text = raw as? String, let token = UInt64(text), String(token) == text,
+              let payload = try? JSONDecoder().decode(SharedSpaceMoveItemPayload.self, from: Data(op.payloadJson.utf8)),
+              let point = payload.boardPosition else { return false }
+        // The signed operation below performs the authoritative revision and membership checks.
+        switch drags.finish(binding: channel.nonce, token: token, target: target,
+                            version: String(op.baseItemRevision), point: .init(x: point.x, y: point.y), at: now) {
+        case .commit(let lease, _): releaseDrag(lease); return true
+        case .rollback(let lease): releaseDrag(lease); return false
+        case .ignored: return false
+        }
+    }
+
     private func scheduleCursors() {
-        let next = [cursorRelay.nextDeadline, cursorReceiver.nextDeadline].compactMap { $0 }.min()
+        let dragDeadline = drags.nextDeadline.map { min($0, dragRoomExpiry ?? .max) }
+        let next = [cursorRelay.nextDeadline, cursorReceiver.nextDeadline, dragDeadline].compactMap { $0 }.min()
         guard let next, cursorDeadline.map({ $0 > next }) ?? true else { return }
         cursorWake?.cancel()
         cursorDeadline = next
@@ -480,6 +586,7 @@ actor SharedSpaceHostSession {
         cursorDeadline = nil
         cursorWake = nil
         let now = SpaceCursor.now
+        expireDrags(now)
         for delivery in cursorRelay.flush(at: now) { deliverCursor(delivery) }
         for id in cursorReceiver.expire(at: now) { cursorHandler?(id, nil) }
         scheduleCursors()
@@ -487,6 +594,8 @@ actor SharedSpaceHostSession {
 
     private func detachCursor(_ id: String, nonce: String) {
         guard let ch = channels[id], ch.nonce == nonce else { return }
+        channels[id]?.dragSubscribed = false
+        if let lease = drags.cancel(binding: nonce) { releaseDrag(lease) }
         ch.cursorTask?.cancel()
         channels[id]?.cursorTask = nil
         channels[id]?.cursorBinding = nil
@@ -561,11 +670,16 @@ actor SharedSpaceHostSession {
                 guard channel.verified, data.count <= 4096,
                       let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let type = request["type"] as? String else { throw Failure.invalidMessage }
+                if type.hasPrefix("SPACE_DRAG_") {
+                    try handleDrag(type, request, id: id, channel: channel)
+                    return true
+                }
                 if type == "SPACE_MOVE" {
                     guard let encoded = request["operation"] as? String else { throw Failure.invalidMessage }
                     let op = try JSONDecoder().decode(SpaceOperation.self, from: Data(encoded.utf8))
-                    let result = (try? access.applyGuestMove(spaceId: invite.spaceId, deviceId: id,
-                        operation: op, nowMs: Int64(Date().timeIntervalSince1970 * 1000))) ?? "denied"
+                    let allowed = acceptDragMove(op, request: request, channel: channel)
+                    let result = allowed ? (try? access.applyGuestMove(spaceId: invite.spaceId, deviceId: id,
+                        operation: op, nowMs: Int64(Date().timeIntervalSince1970 * 1000))) ?? "denied" : "denied"
                     let response = ["type": "SPACE_MOVE_RESULT", "id": op.opId, "status": result]
                     try channel.transport.send(JSONEncoder().encode(response))
                     if result == "applied" { await notify?() }
@@ -581,6 +695,12 @@ actor SharedSpaceHostSession {
                         throw Failure.invalidMessage
                     }
                     try SharedSpaceValidator.validateIdentifier(op.opId, field: "op_id")
+                    expireDrags(SpaceCursor.now)
+                    if let item = op.targetItemId, drags.occupied(.card(item, parent: nil)) {
+                        let denial = ["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "denied"]
+                        try channel.transport.send(JSONEncoder().encode(denial))
+                        return true
+                    }
                     let outcome = try access.applyGuestZoneCommand(
                         spaceId: invite.spaceId,
                         organizerDeviceId: organizer,
@@ -841,6 +961,7 @@ actor SharedSpaceHostSession {
             frame["catalog_version"] = 2
             frame["zone_commands_version"] = 1
             frame["cursor_version"] = 1
+            frame["drag_version"] = 1
             frame["space_id"] = doc.space.spaceId
             frame["access_generation"] = String(doc.space.accessGeneration)
             frame["zones"] = []

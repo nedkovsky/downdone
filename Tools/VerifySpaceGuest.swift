@@ -282,7 +282,17 @@ struct VerifySpaceGuest {
             guard let side else { throw Failure.invalidInput }
             try side.enableCursorChannel(initiator: initiator)
         }
-        func sendCursor(_ data: Data) -> Bool { side?.sendCursor(data) == true }
+        private var dropNextPreview = false
+        func armDropPreview() { lock.withLock { dropNextPreview = true } }
+        func sendCursor(_ data: Data) -> Bool {
+            if let frame = try? JSONDecoder().decode([String: String].self, from: data),
+               frame["type"] == "SPACE_DRAG_PREVIEW",
+               lock.withLock({ let drop = dropNextPreview; dropNextPreview = false; return drop }) {
+                VerifySpaceGuest.emitJSON(["event": "PREVIEW-DROPPED"])
+                return true
+            }
+            return side?.sendCursor(data) == true
+        }
 
         let events: AsyncStream<P2PTransportEvent>
         private let continuation: AsyncStream<P2PTransportEvent>.Continuation
@@ -500,6 +510,12 @@ struct VerifySpaceGuest {
             func setDeviceId(_ id: String) { deviceId = id }
             func setWrapper(_ w: ControllableRTCTransport) { wrapper = w }
             func getWrapper() -> ControllableRTCTransport? { wrapper }
+            func looseNote() throws -> SharedSpaceGuestSession.CatalogItem {
+                guard let item = latest?.items.first(where: { $0.title == "LooseNote" }) else {
+                    throw Failure.invalidInput
+                }
+                return item
+            }
             func setLastPrepared(_ p: SharedSpaceGuestSession.PreparedZoneCommand) { lastPrepared = p }
             func getLastPrepared() -> SharedSpaceGuestSession.PreparedZoneCommand? { lastPrepared }
 
@@ -560,6 +576,13 @@ struct VerifySpaceGuest {
                     "accessGeneration": snap.accessGeneration.map(String.init) ?? "",
                     "looseExists": snap.items.contains { $0.title == "LooseNote" },
                 ]
+                if let loose = snap.items.first(where: { $0.title == "LooseNote" }) {
+                    obj["looseId"] = loose.itemId
+                    obj["looseX"] = loose.boardX
+                    obj["looseY"] = loose.boardY
+                    obj["looseRev"] = loose.itemRevision
+                    obj["looseAuthor"] = loose.authorDeviceId
+                }
                 if let zone = snap.zones.first(where: { $0.zoneId == "shared-zone" }) {
                     obj["zoneX"] = zone.boardX
                     obj["zoneY"] = zone.boardY
@@ -586,6 +609,17 @@ struct VerifySpaceGuest {
         let guest = try SharedSpaceGuestSession(link: invite, name: initData.name ?? "TwoWriter", pin: initData.pin)
 
         #if DEBUG
+        await guest.setDragHandler { drag in
+            var payload: [String: Any] = [
+                "event": "DRAG", "status": drag.status, "itemId": drag.itemID,
+                "peerId": drag.peerID, "token": drag.token,
+            ]
+            if let point = drag.point {
+                payload["x"] = point.x
+                payload["y"] = point.y
+            }
+            emitJSON(payload)
+        }
         await guest.setCursorHandler { id, frame in
             if let point = frame?.point {
                 emitJSON(["event": "CURSOR", "peerId": id, "x": point.x, "y": point.y,
@@ -615,6 +649,8 @@ struct VerifySpaceGuest {
                         await state.setDeviceId(admission.identity.deviceId)
                     case .snapshot(let snap):
                         await state.onSnapshot(snap)
+                    case .moveResult(let id, let status):
+                        emitJSON(["event": "MOVE-RESULT", "id": id, "status": status])
                     case .ended(let code):
                         await state.onEnded(code)
                     default:
@@ -657,6 +693,27 @@ struct VerifySpaceGuest {
             let parts = cmd.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
             guard let verb = parts.first else { continue }
             switch verb {
+            case "drag-begin":
+                let note = try await state.looseNote()
+                try await guest.beginDrag(note)
+            case "drag-preview", "drag-drop-preview":
+                guard parts.count == 4, let x = Double(parts[2]), let y = Double(parts[3]) else {
+                    throw Failure.invalidInput
+                }
+                if verb == "drag-drop-preview" { await state.getWrapper()?.armDropPreview() }
+                let ok = await guest.previewDrag(token: parts[1], point: .init(x: x, y: y))
+                emitJSON(["event": "PREVIEW-SENT", "ok": ok])
+            case "drag-cancel":
+                guard parts.count == 2 else { throw Failure.invalidInput }
+                try await guest.cancelDrag(token: parts[1])
+            case "drag-finish":
+                guard parts.count == 4, let x = Double(parts[2]), let y = Double(parts[3]) else {
+                    throw Failure.invalidInput
+                }
+                let note = try await state.looseNote()
+                let token = parts[1] == "-" ? nil : parts[1]
+                let id = try await guest.move(note, x: x, y: y, dragToken: token)
+                emitJSON(["event": "MOVE-SENT", "id": id])
             case "cursor-ready":
                 for _ in 0..<300 {
                     if await guest.canPublishCursor() { break }

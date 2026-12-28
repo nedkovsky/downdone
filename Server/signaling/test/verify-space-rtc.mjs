@@ -596,6 +596,112 @@ try {
     console.log('PASS Phase 3.3d: command held until revoke produces zero writes on Host');
 
     await tHost.stop();
+
+    // Phase 4 uses a fresh room so that earlier revocations and revisions cannot
+    // affect the three independent participants or the one-write assertion.
+    phaseTimer.refresh();
+    const dragHost = makeJsonClient(spawnTracked(process.argv[2], [String(tPort)]), 'drag-host');
+    dragHost.send('seed-two-writers');
+    const room = await dragHost.next(m => m.url && m.pin);
+    const participants = [];
+    for (const name of ['DragA', 'DragB', 'Observer']) {
+      participants.push(await startWriter(name, room.url, room.pin));
+    }
+    const clients = participants.map(p => p.client);
+    const [a, b, observer] = clients;
+    const [first, second] = participants.map(p => p.ready);
+    await Promise.all(clients.map(cursorReady));
+    assert.ok(first.looseId && first.looseRev);
+    const checkNote = (state, delta, x, y) => {
+      assert.equal(state.revision, String(BigInt(room.revision) + delta));
+      assert.equal(state.looseId, first.looseId);
+      assert.equal(state.looseRev, String(BigInt(first.looseRev) + delta));
+      assert.equal(state.looseAuthor, room.hostDeviceId);
+      assert.deepEqual([state.looseX, state.looseY], [x, y]);
+    };
+    for (const { ready } of participants) checkNote(ready, 0n, 500, 100);
+    const checkWrites = async delta => {
+      dragHost.send('inspect-two-writers');
+      const state = await dragHost.next(m => m.opLogCount !== undefined);
+      assert.equal(BigInt(state.revision), BigInt(room.revision) + delta);
+      assert.equal(BigInt(state.opLogCount), BigInt(room.opLogCount) + delta);
+    };
+    const dragEvent = (client, status) => client.next(m =>
+      m.event === 'DRAG' && m.itemId === first.looseId && m.status === status, 6000);
+    const broadcast = async (status, owner, expectedToken) => {
+      const events = await Promise.all(clients.map(c => dragEvent(c, status)));
+      const token = expectedToken ?? events[0].token;
+      assert.match(token, /^[1-9][0-9]*$/);
+      for (const event of events) {
+        assert.equal(event.peerId, owner.deviceId);
+        assert.equal(event.token, token);
+      }
+      return token;
+    };
+    const finish = async (client, token, status) => {
+      client.send(`drag-finish ${token} 751.5 -88.25`);
+      const sent = await client.next(m => m.event === 'MOVE-SENT');
+      const result = await client.next(m => m.event === 'MOVE-RESULT' && m.id === sent.id);
+      assert.equal(result.status, status);
+    };
+
+    a.send('drag-begin');
+    const oldToken = await broadcast('granted', first);
+    b.send('drag-begin');
+    assert.equal((await dragEvent(b, 'denied')).token, '0');
+    await finish(b, '-', 'denied'); // A normal SPACE_MOVE cannot bypass the lock.
+    a.send(`drag-preview ${oldToken} -500.25 145.5`);
+    assert.equal((await a.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+    const preview = await dragEvent(observer, 'preview');
+    assert.equal(preview.peerId, first.deviceId);
+    assert.equal(preview.token, oldToken);
+    assert.deepEqual([preview.x, preview.y], [-500.25, 145.5]);
+    await checkWrites(0n);
+    await broadcast('released', first, oldToken); // No cancel or finish, wait for host expiry.
+    observer.send('state');
+    checkNote(await observer.next(m => m.event === 'STATE'), 0n, 500, 100);
+
+    b.send('drag-begin');
+    const newToken = await broadcast('granted', second);
+    assert.notEqual(newToken, oldToken);
+    await finish(a, oldToken, 'denied');
+    await checkWrites(0n);
+    b.send(`drag-drop-preview ${newToken} 645 77`);
+    assert.equal((await b.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+    await b.next(m => m.event === 'PREVIEW-DROPPED');
+    await finish(b, newToken, 'applied');
+    await broadcast('released', second, newToken);
+    await Promise.all(clients.map(async client => {
+      client.send(`wait-rev ${BigInt(room.revision) + 1n}`);
+      checkNote(await client.next(m => m.event === 'SYNCED'), 1n, 751.5, -88.25);
+    }));
+    await checkWrites(1n);
+    a.send('drag-begin');
+    const cancelled = await broadcast('granted', first);
+    a.send(`drag-cancel ${cancelled}`);
+    await broadcast('released', first, cancelled);
+    await checkWrites(1n);
+    a.send('drag-begin');
+    const disconnected = await broadcast('granted', first);
+    await a.stop();
+    for (const client of [b, observer]) {
+      assert.equal((await dragEvent(client, 'released')).token, disconnected);
+    }
+    // A temporary member leaving bumps accessGeneration and catalogRevision,
+    // without appending a move. Wait for signaling after the data channel closes.
+    const leaveDeadline = Date.now() + 5000;
+    for (;;) {
+      dragHost.send('inspect-two-writers');
+      const state = await dragHost.next(m => m.opLogCount !== undefined);
+      assert.equal(BigInt(state.opLogCount), BigInt(room.opLogCount) + 1n);
+      if (BigInt(state.revision) === BigInt(room.revision) + 2n) break;
+      assert.equal(BigInt(state.revision), BigInt(room.revision) + 1n);
+      assert.ok(Date.now() < leaveDeadline, 'missing temporary member departure');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    await Promise.all([b.stop(), observer.stop()]);
+    await dragHost.stop();
+    console.log('PASS Phase 4: LooseNote contention, observer preview, expiry, late finish denied, lost preview, one write, three guests converged');
   } finally {
     killAll();
     clearTimeout(phaseTimer);
