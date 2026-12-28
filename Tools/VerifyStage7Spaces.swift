@@ -4736,6 +4736,10 @@ struct VerifyStage7Spaces {
 
         // Verify host zoneMoveDelta returns nil for overflow, non-move_zone, and mismatched revision/sequence.
         let moved100Snap = try store.loadSpaceDocument(spaceId: sid)!
+        check(moved100Snap.opLog.count == opLogBefore + 1
+              && moved100Snap.canvasZone("org-zone")?.revision == 4
+              && moved100Snap.items.first(where: { $0.itemId == "big-0" })?.revision == 1,
+              "100-card move writes 1 opLog entry and keeps child revisions untouched")
         let lastSeq100 = moved100Snap.opLog.last!.sequence!
         check(SharedSpaceHostSession.zoneMoveDelta(document: moved100Snap, baseRevision: rev2, baseSequence: lastSeq100 - 1, maxBytes: 128) == nil,
               "zoneMoveDelta returns nil when frame exceeds negotiated maxBytes")
@@ -4848,7 +4852,7 @@ struct VerifyStage7Spaces {
         check(reader.snapshot().count == 1 && altMsg1["zone_delta"] != nil && altMsg1["replacement"] == nil,
               "alt step 1 emits zone_delta")
         // Step 2: moveItem on loose card -> replacement
-        let movePayload = #"{"x":50,"y":60,"width":120,"height":80,"z_index":1}"#
+        let movePayload = #"{"board_position":{"x":50,"y":60,"width":120,"height":80,"z_index":1}}"#
         let altMvItem = try m2.signOperation(SpaceOperation(
             opId: "op-alt-item", spaceId: sid, sequence: nil,
             authorDeviceId: m2.deviceId, baseItemRevision: 1, action: .moveItem,
@@ -4888,12 +4892,12 @@ struct VerifyStage7Spaces {
               "0-card zone move_zone emits zone_delta with empty items array")
         #else
         check(try applyZone(m2, op: move100) == .applied(revision: rev2 + 1), "100-card zone move applied")
-        #endif
         let moved100 = try store.loadSpaceDocument(spaceId: sid)!
         check(moved100.opLog.count == opLogBefore + 1
               && moved100.canvasZone("org-zone")?.revision == 4
               && moved100.items.first(where: { $0.itemId == "big-0" })?.revision == 1,
               "100-card move writes 1 opLog entry and keeps child revisions untouched")
+        #endif
 
         // Pause, revoke, expired, closed -> throw.
         _ = try access.setPaused(true, spaceId: sid, actorDeviceId: owner.deviceId, nowMs: baseNow + 20)
