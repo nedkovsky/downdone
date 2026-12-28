@@ -139,6 +139,17 @@ function isUint64(raw) {
   return typeof raw === 'string' && decimalUint64Re.test(raw) && BigInt(raw) <= 18446744073709551615n;
 }
 
+function isPositiveUint64(raw) {
+  return isUint64(raw) && raw !== '0';
+}
+
+export function childDisplayPosition(confirmedChild, confirmedZone, previewZone) {
+  return {
+    x: previewZone.x + (confirmedChild.x - confirmedZone.x),
+    y: previewZone.y + (confirmedChild.y - confirmedZone.y),
+  };
+}
+
 function wireIdentifier(raw) {
   return typeof raw === 'string' && raw.trim().length > 0 &&
     !/[|\x00-\x1f\x7f\ud800-\udfff]/u.test(raw) && encoder.encode(raw).byteLength <= 128;
@@ -198,23 +209,109 @@ export function isDragPreviewFrame(bytes) {
   return isDragFrameType(bytes, 'SPACE_DRAG_PREVIEW', dragPreviewTag);
 }
 
-export function decodeDragEvent(input) {
+export function decodeDragSubscribe(input) {
   const frame = parseFrameObject(toBytes(input));
-  if (!frame || frame.type !== 'SPACE_DRAG_EVENT' || Object.keys(frame).length !== 5) return null;
+  if (!frame || frame.type !== 'SPACE_DRAG_SUBSCRIBE') return null;
+  const keys = Object.keys(frame);
+  if (keys.length === 1) {
+    return { type: 'SPACE_DRAG_SUBSCRIBE', zone_drag_version: null };
+  }
+  if (keys.length === 2 && frame.zone_drag_version === 1) {
+    return { type: 'SPACE_DRAG_SUBSCRIBE', zone_drag_version: 1 };
+  }
+  return null;
+}
+
+export function decodeDragBegin(input, allowExtended = false) {
+  const frame = parseFrameObject(toBytes(input));
+  if (!frame || frame.type !== 'SPACE_DRAG_BEGIN' || typeof frame.revision !== 'string') return null;
+  const keys = Object.keys(frame);
+  if ('item_id' in frame) {
+    if (keys.length !== 3 || !wireIdentifier(frame.item_id) || !isUint64(frame.revision)) return null;
+    return {
+      type: 'SPACE_DRAG_BEGIN',
+      item_id: frame.item_id,
+      revision: frame.revision,
+    };
+  }
+  if (!allowExtended || !wireIdentifier(frame.target_id)) return null;
+  if (frame.target_kind === 'zone') {
+    if (keys.length !== 4 || !isPositiveUint64(frame.revision)) return null;
+    return {
+      type: 'SPACE_DRAG_BEGIN',
+      target_kind: 'zone',
+      target_id: frame.target_id,
+      revision: frame.revision,
+    };
+  }
+  if (frame.target_kind === 'card') {
+    if (keys.length !== 6 || !wireIdentifier(frame.zone_id) ||
+        !isUint64(frame.revision) || !isPositiveUint64(frame.zone_revision)) return null;
+    return {
+      type: 'SPACE_DRAG_BEGIN',
+      target_kind: 'card',
+      target_id: frame.target_id,
+      revision: frame.revision,
+      zone_id: frame.zone_id,
+      zone_revision: frame.zone_revision,
+    };
+  }
+  return null;
+}
+
+export function decodeDragCancel(input) {
+  const frame = parseFrameObject(toBytes(input));
+  if (!frame || frame.type !== 'SPACE_DRAG_CANCEL' || Object.keys(frame).length !== 2) return null;
+  if (parseCounter(frame.token) === null) return null;
+  return { type: 'SPACE_DRAG_CANCEL', token: frame.token };
+}
+
+export function decodeDragEvent(input, allowExtended = false) {
+  const frame = parseFrameObject(toBytes(input));
+  if (!frame || frame.type !== 'SPACE_DRAG_EVENT') return null;
   if (typeof frame.status !== 'string' || !dragStatuses.has(frame.status)) return null;
-  if (!wireIdentifier(frame.item_id) || !wireIdentifier(frame.peer_id) || typeof frame.token !== 'string') return null;
+  if (!wireIdentifier(frame.peer_id) || typeof frame.token !== 'string') return null;
   if (frame.status === 'denied') {
     if (frame.token !== '0') return null;
   } else if (parseCounter(frame.token) === null) {
     return null;
   }
-  return {
-    type: 'SPACE_DRAG_EVENT',
-    status: frame.status,
-    item_id: frame.item_id,
-    peer_id: frame.peer_id,
-    token: frame.token,
-  };
+  const keys = Object.keys(frame);
+  if ('item_id' in frame) {
+    if (keys.length !== 5 || !wireIdentifier(frame.item_id)) return null;
+    return {
+      type: 'SPACE_DRAG_EVENT',
+      status: frame.status,
+      item_id: frame.item_id,
+      peer_id: frame.peer_id,
+      token: frame.token,
+    };
+  }
+  if (!allowExtended || !wireIdentifier(frame.target_id)) return null;
+  if (frame.target_kind === 'zone') {
+    if (keys.length !== 6) return null;
+    return {
+      type: 'SPACE_DRAG_EVENT',
+      status: frame.status,
+      target_kind: 'zone',
+      target_id: frame.target_id,
+      peer_id: frame.peer_id,
+      token: frame.token,
+    };
+  }
+  if (frame.target_kind === 'card') {
+    if (keys.length !== 7 || !wireIdentifier(frame.zone_id)) return null;
+    return {
+      type: 'SPACE_DRAG_EVENT',
+      status: frame.status,
+      target_kind: 'card',
+      target_id: frame.target_id,
+      zone_id: frame.zone_id,
+      peer_id: frame.peer_id,
+      token: frame.token,
+    };
+  }
+  return null;
 }
 
 export function decodeDragPreview(input) {
@@ -238,13 +335,15 @@ export function createDragGuest({
   isPreviewOpen,
   isUnorderedAttached,
   onDrag,
+  zoneDrag = false,
 }, clock = monotonicClock) {
   if (!wireIdentifier(selfId) || !wireIdentifier(spaceId) ||
       typeof current !== 'function' || typeof sendControl !== 'function' || typeof sendPreview !== 'function' ||
       (typeof role !== 'function' && !guestRoles.has(role))) {
     throw new Error('Invalid drag guest');
   }
-  let closed = false, subscribed = false, generation, catalogRef;
+  const extendedEnabled = zoneDrag === true;
+  let closed = false, subscribed = false, zoneDragSubscribed = false, generation, catalogRef;
   const active = new Map();
   // Grants arrive on the ordered catalog stream. The host never reuses a
   // token during the session, even when the access generation changes.
@@ -255,13 +354,36 @@ export function createDragGuest({
     return typeof value === 'string' && guestRoles.has(value) ? value : null;
   }
 
+  function eventTarget(frame) {
+    if ('item_id' in frame) return Object.freeze({ kind: 'card', id: frame.item_id, parent: '' });
+    if (frame.target_kind === 'zone') return Object.freeze({ kind: 'zone', id: frame.target_id, parent: '' });
+    return Object.freeze({ kind: 'card', id: frame.target_id, parent: frame.zone_id });
+  }
+
+  function formatEvent(status, target, peerId, token, point) {
+    if (!extendedEnabled) {
+      return { status, item_id: target.id, peer_id: peerId, token, point };
+    }
+    const event = {
+      status,
+      item_id: target.id,
+      target_kind: target.kind,
+      target_id: target.id,
+      peer_id: peerId,
+      token,
+      point,
+    };
+    if (target.kind === 'card' && target.parent !== '') event.zone_id = target.parent;
+    return event;
+  }
+
   function emit(event) {
     try { onDrag?.(event); } catch { /* Isolate optional consumers from the catalog. */ }
   }
 
   function releaseEntry(token, drag) {
     active.delete(token);
-    emit({ status: 'released', item_id: drag.itemId, peer_id: drag.peerId, token, point: null });
+    emit(formatEvent('released', drag.target, drag.peerId, token, null));
   }
 
   function releaseSelfIfNotMember() {
@@ -275,13 +397,14 @@ export function createDragGuest({
     const snapshot = [...active.entries()];
     active.clear();
     for (const [token, drag] of snapshot) {
-      emit({ status: 'released', item_id: drag.itemId, peer_id: drag.peerId, token, point: null });
+      emit(formatEvent('released', drag.target, drag.peerId, token, null));
     }
   }
 
   function reset() {
     clearActive();
     subscribed = false;
+    zoneDragSubscribed = false;
     generation = undefined;
     catalogRef = undefined;
   }
@@ -307,11 +430,61 @@ export function createDragGuest({
     return cur;
   }
 
-  function findActiveForItem(itemId) {
+  function findConfirmedZone(zone) {
+    if (!catalogRef || !Array.isArray(catalogRef.zones) || !zone || typeof zone !== 'object') return null;
+    if (!wireIdentifier(zone.zone_id)) return null;
+    if (zone.space_id !== undefined && zone.space_id !== spaceId) return null;
+    let cur;
+    for (const entry of catalogRef.zones) {
+      if (entry?.zone_id === zone.zone_id) {
+        if (cur) return null;
+        cur = entry;
+      }
+    }
+    if (!cur || !isPositiveUint64(cur.revision) || cur.revision !== zone.revision) return null;
+    if (!validGeometry(cur)) return null;
+    return cur;
+  }
+
+  function findConfirmedNestedItem(item) {
+    if (!catalogRef || !Array.isArray(catalogRef.items) || !Array.isArray(catalogRef.zones) ||
+        !item || typeof item !== 'object') return null;
+    if (item.deleted || item.zone_id == null || !wireIdentifier(item.item_id) || !wireIdentifier(item.zone_id)) return null;
+    if (item.space_id !== undefined && item.space_id !== spaceId) return null;
+    let cur;
+    for (const entry of catalogRef.items) {
+      if (entry?.item_id === item.item_id) {
+        if (cur) return null;
+        cur = entry;
+      }
+    }
+    if (!cur || cur.deleted || cur.zone_id !== item.zone_id) return null;
+    if (!isUint64(cur.item_revision) || cur.item_revision !== item.item_revision) return null;
+    if (cur.access_generation !== generation || item.access_generation !== generation) return null;
+    if (!validGeometry(cur)) return null;
+    let zone;
+    for (const entry of catalogRef.zones) {
+      if (entry?.zone_id === cur.zone_id) {
+        if (zone) return null;
+        zone = entry;
+      }
+    }
+    if (!zone || !isPositiveUint64(zone.revision) || !validGeometry(zone)) return null;
+    return { item: cur, zone };
+  }
+
+  function findActiveForTarget(kind, id, parent) {
     for (const drag of active.values()) {
-      if (drag.itemId === itemId) return drag;
+      if (drag.target.kind === kind && drag.target.id === id && drag.target.parent === parent) return drag;
     }
     return null;
+  }
+
+  function hasConflict(target) {
+    for (const drag of active.values()) {
+      if (conflicts(drag.target, target)) return true;
+    }
+    return false;
   }
 
   return {
@@ -323,46 +496,93 @@ export function createDragGuest({
         reset();
         return false;
       }
-      if (generation !== undefined && generation !== catalog.access_generation) {
+      const wantZoneDrag = extendedEnabled &&
+        catalog.zone_commands_version === 1 && catalog.zone_drag_version === 1;
+      if ((generation !== undefined && generation !== catalog.access_generation) ||
+          (subscribed && zoneDragSubscribed !== wantZoneDrag)) {
         clearActive();
         subscribed = false;
+        zoneDragSubscribed = false;
       }
       generation = catalog.access_generation;
       catalogRef = catalog;
+      // A snapshot may remove a target before the reliable release arrives.
+      // Keep independent namespaces for zones and cards sharing the same ID.
+      for (const [token, drag] of [...active]) {
+        const { kind, id, parent } = drag.target;
+        const present = kind === 'zone'
+          ? catalog.zones?.some(zone => zone.zone_id === id)
+          : catalog.items?.some(item => !item.deleted && item.item_id === id && (item.zone_id ?? '') === parent);
+        if (!present) releaseEntry(token, drag);
+      }
       releaseSelfIfNotMember();
       if (!subscribed) {
-        if (!sendJsonControl({ type: 'SPACE_DRAG_SUBSCRIBE' })) {
+        const subPayload = wantZoneDrag
+          ? { type: 'SPACE_DRAG_SUBSCRIBE', zone_drag_version: 1 }
+          : { type: 'SPACE_DRAG_SUBSCRIBE' };
+        if (!sendJsonControl(subPayload)) {
           reset();
           return false;
         }
         subscribed = true;
+        zoneDragSubscribed = wantZoneDrag;
       }
       return true;
     },
 
     subscribed: () => !closed && subscribed && current(),
+    zoneDragSubscribed: () => !closed && subscribed && zoneDragSubscribed && current(),
     generation: () => (!closed && subscribed && current() ? generation : undefined),
 
     activeDrags() {
-      return [...active.values()].map(d => ({
-        token: d.token,
-        item_id: d.itemId,
-        peer_id: d.peerId,
-        preview: d.preview ? { x: d.preview.x, y: d.preview.y } : null,
-      }));
+      return [...active.values()].map(d => {
+        const row = {
+          token: d.token,
+          item_id: d.target.id,
+          peer_id: d.peerId,
+          preview: d.preview ? { x: d.preview.x, y: d.preview.y } : null,
+        };
+        if (extendedEnabled) {
+          row.target_kind = d.target.kind;
+          row.target_id = d.target.id;
+          if (d.target.kind === 'card' && d.target.parent !== '') row.zone_id = d.target.parent;
+        }
+        return row;
+      });
     },
 
     displayPosition(itemOrId) {
+      if (typeof itemOrId === 'object' && itemOrId !== null &&
+          itemOrId.space_id !== undefined && itemOrId.space_id !== spaceId) return null;
       const itemId = typeof itemOrId === 'string' ? itemOrId : itemOrId?.item_id;
       if (!wireIdentifier(itemId)) return null;
       const confirmed = Array.isArray(catalogRef?.items)
         ? catalogRef.items.find(row => row?.item_id === itemId && !row.deleted)
         : undefined;
-      const fallback = typeof itemOrId === 'object' && itemOrId !== null && !itemOrId.deleted ? itemOrId : undefined;
+      const fallback = !catalogRef && typeof itemOrId === 'object' && itemOrId !== null && !itemOrId.deleted
+        ? itemOrId
+        : undefined;
       const item = confirmed ?? fallback;
-      const drag = findActiveForItem(itemId);
+      if (!item) return null;
+      const parent = item.zone_id ?? '';
+      const drag = findActiveForTarget('card', itemId, parent);
       if (drag?.preview) {
         return { x: drag.preview.x, y: drag.preview.y, dragging: true, token: drag.token, peer_id: drag.peerId };
+      }
+      if (parent !== '' && item && Number.isFinite(item.board_x) && Number.isFinite(item.board_y) &&
+          Array.isArray(catalogRef?.zones)) {
+        const zoneDrag = findActiveForTarget('zone', parent, '');
+        if (zoneDrag?.preview) {
+          const confirmedZone = catalogRef.zones.find(z => z?.zone_id === parent);
+          if (confirmedZone && Number.isFinite(confirmedZone.board_x) && Number.isFinite(confirmedZone.board_y)) {
+            const derived = childDisplayPosition(
+              { x: item.board_x, y: item.board_y },
+              { x: confirmedZone.board_x, y: confirmedZone.board_y },
+              zoneDrag.preview,
+            );
+            return { x: derived.x, y: derived.y, dragging: true, token: zoneDrag.token, peer_id: zoneDrag.peerId };
+          }
+        }
       }
       if (item && Number.isFinite(item.board_x) && Number.isFinite(item.board_y)) {
         return {
@@ -376,12 +596,67 @@ export function createDragGuest({
       return null;
     },
 
+    displayZonePosition(zoneOrId) {
+      if (typeof zoneOrId === 'object' && zoneOrId !== null &&
+          zoneOrId.space_id !== undefined && zoneOrId.space_id !== spaceId) return null;
+      const zoneId = typeof zoneOrId === 'string' ? zoneOrId : zoneOrId?.zone_id;
+      if (!wireIdentifier(zoneId)) return null;
+      const confirmed = Array.isArray(catalogRef?.zones)
+        ? catalogRef.zones.find(z => z?.zone_id === zoneId)
+        : undefined;
+      const fallback = !catalogRef && typeof zoneOrId === 'object' && zoneOrId !== null
+        ? zoneOrId
+        : undefined;
+      const zone = confirmed ?? fallback;
+      if (!zone) return null;
+      const drag = findActiveForTarget('zone', zoneId, '');
+      if (drag?.preview) {
+        return { x: drag.preview.x, y: drag.preview.y, dragging: true, token: drag.token, peer_id: drag.peerId };
+      }
+      if (zone && Number.isFinite(zone.board_x) && Number.isFinite(zone.board_y)) {
+        return {
+          x: zone.board_x,
+          y: zone.board_y,
+          dragging: Boolean(drag),
+          token: drag?.token ?? null,
+          peer_id: drag?.peerId ?? null,
+        };
+      }
+      return null;
+    },
+
     begin(item) {
       releaseSelfIfNotMember();
       if (closed || !current() || !subscribed || resolveRole() !== 'member') return false;
+      if (item?.zone_id != null) {
+        if (!zoneDragSubscribed) return false;
+        const resolved = findConfirmedNestedItem(item);
+        if (!resolved) return false;
+        return sendJsonControl({
+          type: 'SPACE_DRAG_BEGIN',
+          target_kind: 'card',
+          target_id: resolved.item.item_id,
+          revision: resolved.item.item_revision,
+          zone_id: resolved.zone.zone_id,
+          zone_revision: resolved.zone.revision,
+        });
+      }
       const cur = findConfirmedLooseItem(item);
       if (!cur) return false;
       return sendJsonControl({ type: 'SPACE_DRAG_BEGIN', item_id: cur.item_id, revision: cur.item_revision });
+    },
+
+    beginZone(zone) {
+      releaseSelfIfNotMember();
+      if (closed || !current() || !subscribed || !zoneDragSubscribed || resolveRole() !== 'member') return false;
+      const cur = findConfirmedZone(zone);
+      if (!cur) return false;
+      return sendJsonControl({
+        type: 'SPACE_DRAG_BEGIN',
+        target_kind: 'zone',
+        target_id: cur.zone_id,
+        revision: cur.revision,
+      });
     },
 
     preview(token, x, y) {
@@ -429,20 +704,32 @@ export function createDragGuest({
       // Released/expired tokens are still sent for host arbitration of late finishes.
       if (parseCounter(token) === null) return false;
       if (normalizeCoordinate(x) === null || normalizeCoordinate(y) === null) return false;
+      if (item?.zone_id != null) {
+        return zoneDragSubscribed && Boolean(findConfirmedNestedItem(item));
+      }
       return Boolean(findConfirmedLooseItem(item));
+    },
+
+    canFinishZone(zone, x, y, token) {
+      releaseSelfIfNotMember();
+      if (closed || !current() || !subscribed || !zoneDragSubscribed || resolveRole() !== 'member') return false;
+      if (parseCounter(token) === null) return false;
+      if (normalizeCoordinate(x) === null || normalizeCoordinate(y) === null) return false;
+      return Boolean(findConfirmedZone(zone));
     },
 
     receiveEvent(input) {
       if (closed || !current() || !subscribed) return false;
-      const frame = decodeDragEvent(input);
+      const frame = decodeDragEvent(input, zoneDragSubscribed);
       if (!frame) return false;
+      const target = eventTarget(frame);
       if (frame.status === 'granted') {
         if (Number(frame.token) <= highestGrant || active.size >= maxActiveDrags) return false;
-        if (findActiveForItem(frame.item_id)) return false;
+        if (hasConflict(target)) return false;
         highestGrant = Number(frame.token);
         active.set(frame.token, {
           token: frame.token,
-          itemId: frame.item_id,
+          target,
           peerId: frame.peer_id,
           receivedSeq: 0,
           sentSeq: 0,
@@ -451,18 +738,13 @@ export function createDragGuest({
         });
       } else if (frame.status === 'released') {
         const drag = active.get(frame.token);
-        if (!drag || drag.itemId !== frame.item_id || drag.peerId !== frame.peer_id) return false;
+        if (!drag || drag.target.kind !== target.kind || drag.target.id !== target.id ||
+            drag.target.parent !== target.parent || drag.peerId !== frame.peer_id) return false;
         active.delete(frame.token);
       } else if (frame.status === 'denied') {
         if (frame.token !== '0' || frame.peer_id !== selfId) return false;
       }
-      emit({
-        status: frame.status,
-        item_id: frame.item_id,
-        peer_id: frame.peer_id,
-        token: frame.token,
-        point: null,
-      });
+      emit(formatEvent(frame.status, target, frame.peer_id, frame.token, null));
       return true;
     },
 
@@ -474,13 +756,7 @@ export function createDragGuest({
       if (!drag || drag.peerId === selfId || frame.seq <= drag.receivedSeq) return false;
       drag.receivedSeq = frame.seq;
       drag.preview = Object.freeze({ x: frame.x, y: frame.y });
-      emit({
-        status: 'preview',
-        item_id: drag.itemId,
-        peer_id: drag.peerId,
-        token: frame.token,
-        point: { x: frame.x, y: frame.y },
-      });
+      emit(formatEvent('preview', drag.target, drag.peerId, frame.token, { x: frame.x, y: frame.y }));
       return true;
     },
 

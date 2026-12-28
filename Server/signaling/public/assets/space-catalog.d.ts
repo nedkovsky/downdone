@@ -6,6 +6,7 @@ export interface SpaceCatalog {
   zone_commands_version?: 1;
   cursor_version?: 1;
   drag_version?: 1;
+  zone_drag_version?: 1;
   space_id?: string;
   access_generation?: string;
   zones: Array<{

@@ -187,7 +187,7 @@ let chromeProc;
 const phaseTimer = setTimeout(() => {
   for (const p of children) if (p.exitCode === null && !p.signalCode) p.kill();
   if (chromeProc && chromeProc.exitCode === null && !chromeProc.signalCode) chromeProc.kill();
-}, 120000);
+}, 180000);
 
 try {
   const hostProc = spawn(process.argv[2], [String(port)], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -338,7 +338,53 @@ try {
     host.send('inspect-browser-rtc');
     const post2ADrag = await host.next(m => m.zonesJson !== undefined);
     assert.equal(post2ADrag.opLogCount, pre2ADrag.opLogCount, 'drag preview/cancel must not write opLog');
-    console.log('PASS Part 2A-drag: unmodified space-app.js received Swift granted, preview, released with 0 writes');
+
+    // Also verify unmodified space-app.js receives Swift zone drag and nested-card drag.
+    const uiChild = JSON.parse(post2ADrag.itemsJson).find(i => i.title === 'ChildNote');
+    assert.ok(uiChild, 'ChildNote missing from seeded browser RTC room');
+    swift.send('drag-begin-zone shared-zone');
+    const swift2AZoneGrant = await swift.next(
+      m => m.event === 'DRAG' && m.targetKind === 'zone' && m.targetId === 'shared-zone' && m.status === 'granted',
+      6000,
+    );
+    assert.ok(await waitForBoardDrag('granted', swift2AZoneGrant.token));
+    swift.send(`drag-preview ${swift2AZoneGrant.token} 125.5 118.25`);
+    assert.equal((await swift.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+    assert.ok(await waitForBoardDrag('preview', swift2AZoneGrant.token));
+    swift.send(`drag-cancel ${swift2AZoneGrant.token}`);
+    await swift.next(m => m.event === 'DRAG' && m.status === 'released' && m.token === swift2AZoneGrant.token, 6000);
+    assert.ok(await waitForBoardDrag('released', swift2AZoneGrant.token));
+
+    swift.send(`drag-begin-item ${uiChild.item_id}`);
+    const swift2AChildGrant = await swift.next(
+      m => m.event === 'DRAG' && m.targetKind === 'card' && m.targetId === uiChild.item_id &&
+        m.zoneId === 'shared-zone' && m.status === 'granted',
+      6000,
+    );
+    assert.ok(await waitForBoardDrag('granted', swift2AChildGrant.token));
+    swift.send(`drag-preview ${swift2AChildGrant.token} 135.25 144.5`);
+    assert.equal((await swift.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+    assert.ok(await waitForBoardDrag('preview', swift2AChildGrant.token));
+    swift.send(`drag-cancel ${swift2AChildGrant.token}`);
+    await swift.next(m => m.event === 'DRAG' && m.status === 'released' && m.token === swift2AChildGrant.token, 6000);
+    assert.ok(await waitForBoardDrag('released', swift2AChildGrant.token));
+
+    const uiExtendedEvents = await cdp.eval('window.__ddDragEvents', tab.sessionId);
+    const uiZoneGrant = uiExtendedEvents.find(e => e.status === 'granted' && e.token === swift2AZoneGrant.token);
+    const uiZonePrev = uiExtendedEvents.find(e => e.status === 'preview' && e.token === swift2AZoneGrant.token);
+    const uiChildGrant = uiExtendedEvents.find(e => e.status === 'granted' && e.token === swift2AChildGrant.token);
+    const uiChildPrev = uiExtendedEvents.find(e => e.status === 'preview' && e.token === swift2AChildGrant.token);
+    assert.equal(uiZoneGrant?.target_kind, 'zone');
+    assert.equal(uiZoneGrant?.target_id, 'shared-zone');
+    assert.deepEqual(uiZonePrev?.point, { x: 125.5, y: 118.25 });
+    assert.equal(uiChildGrant?.target_kind, 'card');
+    assert.equal(uiChildGrant?.target_id, uiChild.item_id);
+    assert.equal(uiChildGrant?.zone_id, 'shared-zone');
+    assert.deepEqual(uiChildPrev?.point, { x: 135.25, y: 144.5 });
+    host.send('inspect-browser-rtc');
+    const post2AExtended = await host.next(m => m.zonesJson !== undefined);
+    assert.equal(post2AExtended.opLogCount, pre2ADrag.opLogCount, 'zone/child drag preview/cancel must not write opLog');
+    console.log('PASS Part 2A-drag: unmodified space-app.js received Swift loose, zone, and nested-card granted, preview, released with 0 writes');
 
     // SwiftPeer moves shared-zone live; verify full space-app.js stays healthy and receives update.
     swift.send('move-zone 140 120');
@@ -489,6 +535,7 @@ try {
                   },
                   isPreviewOpen: () => cursors.isOpen(),
                   isUnorderedAttached: () => cursors.isAttached(),
+                  zoneDrag: true,
                   onDrag: event => {
                     dragEvents.push(event);
                     resolveDragWaiters(event);
@@ -513,6 +560,7 @@ try {
                       role, deviceId: join.deviceId, revision: catalog.revision,
                       supportsZone: reader.canSendZoneCommands(),
                       supportsDrag: catalog.drag_version === 1,
+                      supportsZoneDrag: catalog.zone_drag_version === 1,
                     });
                   },
                   spaceId,
@@ -524,6 +572,7 @@ try {
                   getChannel: () => dc,
                   getMaxMessageSize: () => pc.sctp?.maxMessageSize,
                   reader,
+                  canSendZoneDrag: () => drags?.zoneDragSubscribed() === true,
                 });
                 const start = () => reader.refresh();
                 if (dc.readyState === 'open') start();
@@ -589,8 +638,11 @@ try {
           stats: () => ({ ...(dc?.__ddCounters || {}), droppedPreviews }),
           refresh: () => reader.refresh(),
           dragSubscribed: () => drags?.subscribed() ?? false,
+          zoneDragSubscribed: () => drags?.zoneDragSubscribed() ?? false,
           dragPosition: itemOrId => drags?.displayPosition(itemOrId) ?? null,
+          zoneDragPosition: zoneOrId => drags?.displayZonePosition(zoneOrId) ?? null,
           beginDrag: item => drags?.begin(item) ?? false,
+          beginZoneDrag: zone => drags?.beginZone(zone) ?? false,
           previewDrag: (token, x, y) => drags?.preview(token, x, y) ?? false,
           cancelDrag: token => drags?.cancel(token) ?? false,
           armDropPreview: () => { dropPreview = true; },
@@ -614,6 +666,42 @@ try {
               };
               dragWaiters.push(w);
             });
+          },
+          waitDragTarget: (status, targetKind, targetId, token = null, zoneId = undefined, fromIndex = 0, timeoutMs = 6000) => {
+            const match = e => e.status === status && e.target_kind === targetKind && e.target_id === targetId &&
+              (token === null || e.token === token) && (zoneId === undefined || e.zone_id === zoneId);
+            for (let i = fromIndex; i < dragEvents.length; i++) {
+              if (match(dragEvents[i])) return Promise.resolve(dragEvents[i]);
+            }
+            return new Promise((resolve, reject) => {
+              const w = {
+                pred: match,
+                resolve,
+                reject,
+                t: setTimeout(() => {
+                  const idx = dragWaiters.indexOf(w);
+                  if (idx >= 0) dragWaiters.splice(idx, 1);
+                  reject(new Error('waitDragTarget timeout for ' + status + ' ' + targetKind + ':' + targetId));
+                }, timeoutMs),
+              };
+              dragWaiters.push(w);
+            });
+          },
+          finishZoneDrag: async (zone, x, y, dragToken, expected = undefined) => {
+            const out = await sender.finishDrag(
+              { action: 'move_zone', zone_id: zone.zone_id, world_origin: { x, y } },
+              dragToken,
+              expected,
+            );
+            return { id: out.id, status: out.status, revision: out.revision, synced: out.synced };
+          },
+          finishItemDrag: async (item, x, y, dragToken, expected = undefined) => {
+            const out = await sender.finishDrag(
+              { action: 'move_canvas_item', item_id: item.item_id, target_world_origin: { x, y } },
+              dragToken,
+              expected,
+            );
+            return { id: out.id, status: out.status, revision: out.revision, synced: out.synced };
           },
           move: async (item, x, y, dragToken = undefined) => {
             const { id, frame } = await joinMod.buildSpaceMove(join, role, item, x, y, dragToken);
@@ -1252,6 +1340,376 @@ try {
 
   await swift.stop();
   await host.stop();
+
+  // =========================================================================
+  // Part 2D: Real Chrome <-> Swift live zone & nested-card drags (zone_drag_version: 1)
+  // Both contention orders, untokenized bypass denial, viewer refusal, zero-drift
+  // derived child coords, 2s expiry + late finish, lost preview single-write commits,
+  // and 100-child bulk-zone single zone_delta check.
+  // =========================================================================
+  {
+    const spawnTracked = (bin, args) => {
+      const p = spawn(bin, args, { stdio: ['pipe', 'pipe', 'inherit'] });
+      children.push(p);
+      return p;
+    };
+    const zHost = makeJsonClient(spawnTracked(process.argv[2], [String(port)]), 'zone-drag-host');
+    zHost.send('seed-zone-drag');
+    const zSeed = await zHost.next(m => m.url && m.pin);
+    const zParsed = new URL(zSeed.url);
+    const zSpaceId = zParsed.pathname.split('/').pop();
+    const zInviteId = zParsed.searchParams.get('i');
+    const zSecretB64 = zParsed.hash.slice(1);
+    const zPin = zSeed.pin;
+    const child1Id = zSeed.child1Id;
+    const child2Id = zSeed.child2Id;
+
+    const zSwift = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), 'zone-drag-swift');
+    zSwift.send(JSON.stringify({ url: zSeed.url, pin: zPin, name: 'SwiftZonePeer' }));
+    const zSwiftReady = await zSwift.next(m => m.event === 'READY');
+    assert.equal(zSwiftReady.supportsZoneDrag, true);
+
+    const zTab = tabB;
+    const zMemberInfo = await cdp.eval(`(async () => {
+      const m = await window.__dd.connectClient({
+        spaceId: ${JSON.stringify(zSpaceId)},
+        inviteId: ${JSON.stringify(zInviteId)},
+        secretB64: ${JSON.stringify(zSecretB64)},
+        displayName: 'ChromeZoneMember',
+        pin: ${JSON.stringify(zPin)},
+        remember: false,
+      });
+      window.__zm = m;
+      return m.ready;
+    })()`, zTab.sessionId);
+    assert.equal(zMemberInfo.role, 'member');
+    assert.equal(zMemberInfo.supportsZoneDrag, true);
+
+    zHost.send('manual');
+    await zHost.next(m => m.url && m.pin);
+    const zViewerP = cdp.eval(`(async () => {
+      const v = await window.__dd.connectClient({
+        spaceId: ${JSON.stringify(zSpaceId)},
+        inviteId: ${JSON.stringify(zInviteId)},
+        secretB64: ${JSON.stringify(zSecretB64)},
+        displayName: 'ChromeZoneViewer',
+        pin: ${JSON.stringify(zPin)},
+        remember: false,
+      });
+      window.__zv = v;
+      return v.ready;
+    })()`, zTab.sessionId);
+    zHost.send('approve-viewer');
+    await zHost.next(m => m.url && m.pin);
+    const zViewerInfo = await zViewerP;
+    assert.equal(zViewerInfo.role, 'viewer');
+    assert.equal(zViewerInfo.supportsZoneDrag, true);
+    zHost.send('auto');
+    await zHost.next(m => m.url && m.pin);
+
+    const inspectZ = async () => {
+      zHost.send('inspect-zone-drag');
+      const st = await zHost.next(m => m.bulkJson !== undefined);
+      return {
+        revision: BigInt(st.revision),
+        opLogCount: BigInt(st.opLogCount),
+        zones: JSON.parse(st.zonesJson),
+        items: JSON.parse(st.itemsJson),
+        bulk: JSON.parse(st.bulkJson),
+      };
+    };
+    const zBase = await inspectZ();
+    let zRev = zBase.revision;
+    let zOpLog = zBase.opLogCount;
+    const zShared0 = zBase.zones.find(z => z.zone_id === 'shared-zone');
+    const zChild1_0 = zBase.items.find(i => i.item_id === child1Id);
+    const zChild2_0 = zBase.items.find(i => i.item_id === child2Id);
+    const zBulk0 = zBase.zones.find(z => z.zone_id === 'bulk-zone');
+
+    zSwift.send(`wait-rev ${zRev}`);
+    await zSwift.next(m => m.event === 'SYNCED');
+    zSwift.send('cursor-ready');
+    assert.equal((await zSwift.next(m => m.event === 'CURSOR-READY')).ok, true);
+    await cdp.eval(`(async () => {
+      await window.__zm.waitRev(${JSON.stringify(String(zRev))});
+      await window.__zv.waitRev(${JSON.stringify(String(zRev))});
+      for (let i = 0; i < 150; i++) {
+        if (window.__zm.cursors.isOpen() && window.__zv.cursors.isOpen() &&
+            window.__zm.zoneDragSubscribed() && window.__zv.zoneDragSubscribed()) return true;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      throw new Error('Chrome zone drag/cursor channels not ready');
+    })()`, zTab.sessionId);
+    await new Promise(r => setTimeout(r, 100));
+
+    // 2D.0: Viewer cannot begin/finish zone or nested card drags; invalid drag_token rejected locally.
+    const z0Check = await cdp.eval(`(async () => {
+      const zv = window.__zv;
+      const zm = window.__zm;
+      const z = zv.catalog().zones.find(x => x.zone_id === 'shared-zone');
+      const c = zv.catalog().items.find(x => x.item_id === ${JSON.stringify(child1Id)});
+      let vFinishThrew = false;
+      try { await zv.finishZoneDrag(z, 1, 2, '1'); } catch { vFinishThrew = true; }
+      let badTokenThrew = false;
+      try { await zm.finishZoneDrag(z, 1, 2, ''); } catch { badTokenThrew = true; }
+      return {
+        vBeginZone: zv.beginZoneDrag(z),
+        vBeginChild: zv.beginDrag(c),
+        vFinishThrew,
+        badTokenThrew,
+      };
+    })()`, zTab.sessionId);
+    assert.deepEqual(z0Check, { vBeginZone: false, vBeginChild: false, vFinishThrew: true, badTokenThrew: true });
+    const zMarks = async () => cdp.eval('({ m: window.__zm.dragEvents.length, v: window.__zv.dragEvents.length })', zTab.sessionId);
+    const waitZSwift = (kind, id, status, token = null, zoneId = undefined) => zSwift.next(
+      m => m.event === 'DRAG' && m.targetKind === kind && m.targetId === id && m.status === status &&
+        (token === null || m.token === token) && (zoneId === undefined || m.zoneId === zoneId),
+      6000,
+    );
+
+    // 2D.1: Order A — zone drag blocks child grab & untokenized move_canvas_item (Swift -> Chrome, 0 writes).
+    {
+      const idx = await zMarks();
+      zSwift.send('drag-begin-zone shared-zone');
+      const g = await waitZSwift('zone', 'shared-zone', 'granted');
+      await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('granted', 'zone', 'shared-zone', ${JSON.stringify(g.token)}, undefined, ${idx.m}),
+        window.__zv.waitDragTarget('granted', 'zone', 'shared-zone', ${JSON.stringify(g.token)}, undefined, ${idx.v}),
+      ])`, zTab.sessionId);
+      const contend = await cdp.eval(`(async () => {
+        const zm = window.__zm;
+        const c = zm.catalog().items.find(x => x.item_id === ${JSON.stringify(child1Id)});
+        const from = zm.dragEvents.length;
+        if (!zm.beginDrag(c)) throw new Error('nested beginDrag failed');
+        const denied = await zm.waitDragTarget('denied', 'card', c.item_id, '0', 'shared-zone', from);
+        const bypass = await zm.send({ action: 'move_canvas_item', item_id: c.item_id, target_world_origin: { x: 200, y: 200 } });
+        return { deniedToken: denied.token, bypassStatus: bypass.status };
+      })()`, zTab.sessionId);
+      assert.equal(contend.deniedToken, '0');
+      assert.equal(contend.bypassStatus, 'denied');
+
+      const pIdx = await zMarks();
+      zSwift.send(`drag-preview ${g.token} 150.25 140.5`);
+      assert.equal((await zSwift.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+      const prevObs = await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('preview', 'zone', 'shared-zone', ${JSON.stringify(g.token)}, undefined, ${pIdx.m}),
+        window.__zv.waitDragTarget('preview', 'zone', 'shared-zone', ${JSON.stringify(g.token)}, undefined, ${pIdx.v}),
+      ]).then(() => ({
+        zoneM: window.__zm.zoneDragPosition('shared-zone'),
+        childV: window.__zv.dragPosition(${JSON.stringify(child1Id)}),
+        catZoneX: window.__zm.catalog().zones.find(x => x.zone_id === 'shared-zone').board_x,
+      }))`, zTab.sessionId);
+      assert.equal(prevObs.zoneM.x, 150.25);
+      assert.equal(prevObs.zoneM.y, 140.5);
+      assert.equal(prevObs.childV.x, 150.25 + (zChild1_0.x - zShared0.x));
+      assert.equal(prevObs.childV.y, 140.5 + (zChild1_0.y - zShared0.y));
+      assert.equal(prevObs.catZoneX, zShared0.x);
+
+      const rIdx = await zMarks();
+      zSwift.send(`drag-cancel ${g.token}`);
+      await waitZSwift('zone', 'shared-zone', 'released', g.token);
+      const back = await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('released', 'zone', 'shared-zone', ${JSON.stringify(g.token)}, undefined, ${rIdx.m}),
+        window.__zv.waitDragTarget('released', 'zone', 'shared-zone', ${JSON.stringify(g.token)}, undefined, ${rIdx.v}),
+      ]).then(() => ({
+        zone: window.__zv.zoneDragPosition('shared-zone'),
+        child: window.__zv.dragPosition(${JSON.stringify(child1Id)}),
+      }))`, zTab.sessionId);
+      assert.equal(back.zone.x, zShared0.x);
+      assert.equal(back.zone.dragging, false);
+      assert.equal(back.child.x, zChild1_0.x);
+      const after1 = await inspectZ();
+      assert.equal(after1.opLogCount, zOpLog);
+      console.log('PASS Part 2D.1: Swift -> Chrome zone drag blocked child & untokenized write, derived child coords, cancelled cleanly (0 writes)');
+    }
+
+    // 2D.2: Order B — nested child drag blocks zone grab, 2s TTL expiry + late finish denied (Chrome -> Swift, 0 writes).
+    {
+      const idx = await zMarks();
+      await cdp.eval(`(() => {
+        const c = window.__zm.catalog().items.find(x => x.item_id === ${JSON.stringify(child1Id)});
+        if (!window.__zm.beginDrag(c)) throw new Error('Chrome nested beginDrag failed');
+        return true;
+      })()`, zTab.sessionId);
+      const g = await waitZSwift('card', child1Id, 'granted', null, 'shared-zone');
+      await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('granted', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${idx.m}),
+        window.__zv.waitDragTarget('granted', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${idx.v}),
+      ])`, zTab.sessionId);
+      zSwift.send('drag-begin-zone shared-zone');
+      assert.equal((await waitZSwift('zone', 'shared-zone', 'denied', '0')).token, '0');
+
+      const pIdx = await zMarks();
+      assert.equal(await cdp.eval(`window.__zm.previewDrag(${JSON.stringify(g.token)}, 166.5, 177.25)`, zTab.sessionId), true);
+      const swPrev = await waitZSwift('card', child1Id, 'preview', g.token, 'shared-zone');
+      assert.deepEqual([swPrev.x, swPrev.y], [166.5, 177.25]);
+      await cdp.eval(`window.__zv.waitDragTarget('preview', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${pIdx.v})`, zTab.sessionId);
+
+      // Wait for host 2000 ms expiry -> released + rollback + late finish denied.
+      const rIdx = await zMarks();
+      await waitZSwift('card', child1Id, 'released', g.token, 'shared-zone');
+      const rolled = await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('released', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${rIdx.m}),
+        window.__zv.waitDragTarget('released', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${rIdx.v}),
+      ]).then(() => window.__zv.dragPosition(${JSON.stringify(child1Id)}))`, zTab.sessionId);
+      assert.equal(rolled.x, zChild1_0.x);
+      assert.equal(rolled.dragging, false);
+      const late = await cdp.eval(`(async () => {
+        const c = window.__zm.catalog().items.find(x => x.item_id === ${JSON.stringify(child1Id)});
+        return window.__zm.finishItemDrag(c, 222, 233, ${JSON.stringify(g.token)});
+      })()`, zTab.sessionId);
+      assert.equal(late.status, 'denied');
+      assert.equal((await inspectZ()).opLogCount, zOpLog);
+      console.log('PASS Part 2D.2: Chrome -> Swift nested child drag blocked zone, expired at 2s, late finish denied (0 writes)');
+    }
+
+    // 2D.3: Bidirectional lost-preview single-write commits & convergence across all 4 endpoints.
+    {
+      // Chrome -> Swift nested child commit
+      const idx = await zMarks();
+      await cdp.eval(`window.__zm.beginDrag(window.__zm.catalog().items.find(x => x.item_id === ${JSON.stringify(child1Id)}))`, zTab.sessionId);
+      const g = await waitZSwift('card', child1Id, 'granted', null, 'shared-zone');
+      await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('granted', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${idx.m}),
+        window.__zv.waitDragTarget('granted', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${idx.v}),
+      ])`, zTab.sessionId);
+      const rIdx = await zMarks();
+      const chRes = await cdp.eval(`(async () => {
+        const zm = window.__zm;
+        zm.armDropPreview();
+        const prevOk = zm.previewDrag(${JSON.stringify(g.token)}, 180, 190);
+        const c = zm.catalog().items.find(x => x.item_id === ${JSON.stringify(child1Id)});
+        const res = await zm.finishItemDrag(c, 195.25, 205.5, ${JSON.stringify(g.token)});
+        return { prevOk, res, dropped: zm.stats().droppedPreviews };
+      })()`, zTab.sessionId);
+      assert.equal(chRes.prevOk, true);
+      assert.equal(chRes.dropped, 1);
+      assert.equal(chRes.res.status, 'applied');
+      assert.equal(chRes.res.synced, true);
+      await waitZSwift('card', child1Id, 'released', g.token, 'shared-zone');
+      await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('released', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${rIdx.m}),
+        window.__zv.waitDragTarget('released', 'card', ${JSON.stringify(child1Id)}, ${JSON.stringify(g.token)}, 'shared-zone', ${rIdx.v}),
+      ])`, zTab.sessionId);
+      zRev += 1n; zOpLog += 1n;
+      zSwift.send(`wait-rev ${zRev}`);
+      await zSwift.next(m => m.event === 'SYNCED');
+      await cdp.eval(`window.__zv.waitRev(${JSON.stringify(String(zRev))})`, zTab.sessionId);
+
+      // Swift -> Chrome zone commit
+      const idx2 = await zMarks();
+      zSwift.send('drag-begin-zone shared-zone');
+      const gz = await waitZSwift('zone', 'shared-zone', 'granted');
+      await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('granted', 'zone', 'shared-zone', ${JSON.stringify(gz.token)}, undefined, ${idx2.m}),
+        window.__zv.waitDragTarget('granted', 'zone', 'shared-zone', ${JSON.stringify(gz.token)}, undefined, ${idx2.v}),
+      ])`, zTab.sessionId);
+      zSwift.send(`drag-drop-preview ${gz.token} 210 110`);
+      await zSwift.next(m => m.event === 'PREVIEW-DROPPED');
+      const rIdx2 = await zMarks();
+      zSwift.send(`drag-finish-zone ${gz.token} shared-zone 240.5 160.25`);
+      const swRes = await zSwift.next(m => m.event === 'RESULT');
+      assert.equal(swRes.status, 'applied');
+      await waitZSwift('zone', 'shared-zone', 'released', gz.token);
+      await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('released', 'zone', 'shared-zone', ${JSON.stringify(gz.token)}, undefined, ${rIdx2.m}),
+        window.__zv.waitDragTarget('released', 'zone', 'shared-zone', ${JSON.stringify(gz.token)}, undefined, ${rIdx2.v}),
+      ])`, zTab.sessionId);
+      zRev += 1n; zOpLog += 1n;
+      const after3 = await inspectZ();
+      assert.equal(after3.revision, zRev);
+      assert.equal(after3.opLogCount, zOpLog);
+      const sz = after3.zones.find(z => z.zone_id === 'shared-zone');
+      const c1 = after3.items.find(i => i.item_id === child1Id);
+      const c2 = after3.items.find(i => i.item_id === child2Id);
+      assert.deepEqual([sz.x, sz.y], [240.5, 160.25]);
+      assert.equal(c1.x, 240.5 + (195.25 - zShared0.x));
+      assert.equal(c1.y, 160.25 + (205.5 - zShared0.y));
+      assert.equal(c2.x, 240.5 + (zChild2_0.x - zShared0.x));
+      assert.equal(c2.y, 160.25 + (zChild2_0.y - zShared0.y));
+      console.log('PASS Part 2D.3: bidirectional lost-preview single-write commits converged on host, Swift, Chrome member & viewer');
+    }
+
+    // 2D.4: bulk-zone with 100 children (Chrome -> Swift): zero-drift preview + 1 zone_delta, 0 sync requests, 0 pages.
+    {
+      await cdp.eval(`Promise.all([
+        window.__zm.waitRev(${JSON.stringify(String(zRev))}),
+        window.__zv.waitRev(${JSON.stringify(String(zRev))}),
+      ])`, zTab.sessionId);
+      zSwift.send(`wait-rev ${zRev}`);
+      await zSwift.next(m => m.event === 'SYNCED');
+      const preCh = await cdp.eval('({ m: window.__zm.stats(), v: window.__zv.stats() })', zTab.sessionId);
+      zSwift.send('stats');
+      const preSw = await zSwift.next(m => m.event === 'STATS');
+
+      const idx = await zMarks();
+      await cdp.eval(`window.__zm.beginZoneDrag(window.__zm.catalog().zones.find(x => x.zone_id === 'bulk-zone'))`, zTab.sessionId);
+      const gb = await waitZSwift('zone', 'bulk-zone', 'granted');
+      await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('granted', 'zone', 'bulk-zone', ${JSON.stringify(gb.token)}, undefined, ${idx.m}),
+        window.__zv.waitDragTarget('granted', 'zone', 'bulk-zone', ${JSON.stringify(gb.token)}, undefined, ${idx.v}),
+      ])`, zTab.sessionId);
+
+      const pIdx = await zMarks();
+      assert.equal(await cdp.eval(`window.__zm.previewDrag(${JSON.stringify(gb.token)}, -55.25, 742.5)`, zTab.sessionId), true);
+      await waitZSwift('zone', 'bulk-zone', 'preview', gb.token);
+      await cdp.eval(`window.__zv.waitDragTarget('preview', 'zone', 'bulk-zone', ${JSON.stringify(gb.token)}, undefined, ${pIdx.v})`, zTab.sessionId);
+      const bulkPositions = await cdp.eval(`window.__zv.catalog().items
+        .filter(i => i.zone_id === 'bulk-zone')
+        .map(i => ({ item_id: i.item_id, pos: window.__zv.dragPosition(i.item_id) }))`, zTab.sessionId);
+      assert.equal(bulkPositions.length, 100);
+      for (const orig of zBase.bulk) {
+        const entry = bulkPositions.find(e => e.item_id === orig.item_id);
+        assert.equal(entry.pos.x, -55.25 + (orig.x - zBulk0.x));
+        assert.equal(entry.pos.y, 742.5 + (orig.y - zBulk0.y));
+      }
+      assert.equal((await inspectZ()).opLogCount, zOpLog);
+
+      const rIdx = await zMarks();
+      const bRes = await cdp.eval(`(async () => {
+        const z = window.__zm.catalog().zones.find(x => x.zone_id === 'bulk-zone');
+        return window.__zm.finishZoneDrag(z, -55.25, 742.5, ${JSON.stringify(gb.token)});
+      })()`, zTab.sessionId);
+      assert.equal(bRes.status, 'applied');
+      assert.equal(bRes.synced, true);
+      await waitZSwift('zone', 'bulk-zone', 'released', gb.token);
+      await cdp.eval(`Promise.all([
+        window.__zm.waitDragTarget('released', 'zone', 'bulk-zone', ${JSON.stringify(gb.token)}, undefined, ${rIdx.m}),
+        window.__zv.waitDragTarget('released', 'zone', 'bulk-zone', ${JSON.stringify(gb.token)}, undefined, ${rIdx.v}),
+      ])`, zTab.sessionId);
+      zRev += 1n; zOpLog += 1n;
+      zSwift.send(`wait-rev ${zRev}`);
+      await zSwift.next(m => m.event === 'SYNCED');
+      await cdp.eval(`window.__zv.waitRev(${JSON.stringify(String(zRev))})`, zTab.sessionId);
+      await new Promise(r => setTimeout(r, 130));
+      const postCh = await cdp.eval('({ m: window.__zm.stats(), v: window.__zv.stats() })', zTab.sessionId);
+      zSwift.send('stats');
+      const postSw = await zSwift.next(m => m.event === 'STATS');
+      for (const [label, pre, post] of [['ChromeMember', preCh.m, postCh.m], ['ChromeViewer', preCh.v, postCh.v], ['SwiftPeer', preSw, postSw]]) {
+        assert.equal(post.zoneDeltas - pre.zoneDeltas, 1, `${label}: expected 1 zone_delta`);
+        assert.equal(post.syncRequests - pre.syncRequests, 0, `${label}: expected 0 sync requests`);
+        assert.equal(post.snapshotPages - pre.snapshotPages, 0, `${label}: expected 0 snapshot pages`);
+      }
+      const bulkAfter = await inspectZ();
+      assert.equal(bulkAfter.opLogCount, zOpLog);
+      for (const orig of zBase.bulk) {
+        const moved = bulkAfter.bulk.find(i => i.item_id === orig.item_id);
+        assert.equal(moved.x, -55.25 + (orig.x - zBulk0.x));
+        assert.equal(moved.y, 742.5 + (orig.y - zBulk0.y));
+        assert.equal(moved.revision, orig.revision);
+      }
+      console.log('PASS Part 2D.4: 100-child bulk-zone Chrome -> Swift drag: zero-drift preview, 1 op, 1 zone_delta, 0 snapshot pages on all 3 guests');
+    }
+
+    await cdp.eval('window.__zm.close(); window.__zv.close(); true', zTab.sessionId);
+    await assertCleanTab(zTab.sessionId, 'Part 2D');
+    assert.deepEqual(cdp.cspViolations, [], `Part 2D CSP violations: ${JSON.stringify(cdp.cspViolations)}`);
+    assert.deepEqual(cdp.exceptions, [], `Part 2D uncaught exceptions: ${JSON.stringify(cdp.exceptions)}`);
+    await cdp.send('Target.closeTarget', { targetId: zTab.targetId });
+    console.log('PASS Part 2D: zero CSP violations and zero uncaught exceptions');
+    await zSwift.stop();
+    await zHost.stop();
+  }
 } finally {
   clearTimeout(phaseTimer);
   cdp?.close();

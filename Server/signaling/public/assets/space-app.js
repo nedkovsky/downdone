@@ -563,8 +563,10 @@ async function initGuestApp() {
       drags = null;
       cursors?.close();
       state.publishCursor = state.hideCursor = null;
-      state.beginDrag = state.previewDrag = state.cancelDrag = state.finishDrag = null;
-      state.dragPosition = state.activeDrags = state.dragSubscribed = null;
+      state.beginDrag = state.beginZoneDrag = state.previewDrag = state.cancelDrag = null;
+      state.finishDrag = state.finishZoneDrag = null;
+      state.dragPosition = state.zoneDragPosition = state.activeDrags = null;
+      state.dragSubscribed = state.zoneDragSubscribed = null;
       zoneSender?.reset();
       zoneSender = null;
       state.move = null;
@@ -685,6 +687,7 @@ async function initGuestApp() {
             sendPreview: bytes => cursors.sendUnordered(bytes),
             isPreviewOpen: () => cursors.isOpen(),
             isUnorderedAttached: () => cursors.isAttached(),
+            zoneDrag: true,
             onDrag: event => {
               state.onDrag?.(event);
               dom.boardContainer?.dispatchEvent(new CustomEvent('space-drag', { detail: { ...event } }));
@@ -693,11 +696,14 @@ async function initGuestApp() {
           state.publishCursor = cursors.publish;
           state.hideCursor = cursors.hide;
           state.beginDrag = item => drags?.begin(item) ?? false;
+          state.beginZoneDrag = zone => drags?.beginZone(zone) ?? false;
           state.previewDrag = (token, x, y) => drags?.preview(token, x, y) ?? false;
           state.cancelDrag = token => drags?.cancel(token) ?? false;
           state.dragPosition = itemOrId => drags?.displayPosition(itemOrId) ?? null;
+          state.zoneDragPosition = zoneOrId => drags?.displayZonePosition(zoneOrId) ?? null;
           state.activeDrags = () => drags?.activeDrags() ?? [];
           state.dragSubscribed = () => drags?.subscribed() ?? false;
+          state.zoneDragSubscribed = () => drags?.zoneDragSubscribed() ?? false;
           const reader = createCatalogReader(frame => {
             clearTimeout(timer);
             timer = setTimeout(() => stop('Catalog timed out.'), 30000);
@@ -719,6 +725,7 @@ async function initGuestApp() {
             getChannel: () => state.dc,
             getMaxMessageSize: () => pc.sctp?.maxMessageSize,
             reader,
+            canSendZoneDrag: () => drags?.zoneDragSubscribed() === true,
           });
           state.sendZoneCommand = (command) => zoneSender.send(command);
           state.retryZoneCommand = (prepared) => zoneSender.retry(prepared);
@@ -773,8 +780,45 @@ async function initGuestApp() {
             }
           };
           state.move = (item, x, y) => submitMove(item, x, y);
-          state.finishDrag = (item, x, y, dragToken) =>
-            typeof dragToken === 'string' ? submitMove(item, x, y, dragToken) : Promise.resolve(null);
+          state.finishDrag = async (item, x, y, dragToken) => {
+            if (typeof dragToken !== 'string') return null;
+            if (item?.zone_id != null) {
+              if (state.ws !== ws || dc.readyState !== 'open' || movePending || !zoneSender ||
+                  !drags?.canFinish(item, x, y, dragToken)) return null;
+              const catalog = reader.currentCatalog();
+              const parentZone = catalog?.zones.find(z => z?.zone_id === item.zone_id);
+              if (!parentZone) return null;
+              try {
+                return await zoneSender.finishDrag(
+                  { action: 'move_canvas_item', item_id: item.item_id, target_world_origin: { x, y } },
+                  dragToken,
+                  {
+                    expectedItemRevision: item.item_revision,
+                    expectedZoneId: item.zone_id,
+                    expectedZoneRevision: parentZone.revision,
+                  },
+                );
+              } catch {
+                if (state.ws === ws) dom.statusLine.textContent = 'Could not send the move.';
+                return null;
+              }
+            }
+            return submitMove(item, x, y, dragToken);
+          };
+          state.finishZoneDrag = async (zone, x, y, dragToken) => {
+            if (typeof dragToken !== 'string' || state.ws !== ws || dc.readyState !== 'open' ||
+                movePending || !zoneSender || !drags?.canFinishZone(zone, x, y, dragToken)) return null;
+            try {
+              return await zoneSender.finishDrag(
+                { action: 'move_zone', zone_id: zone.zone_id, world_origin: { x, y } },
+                dragToken,
+                { expectedZoneRevision: zone.revision },
+              );
+            } catch {
+              if (state.ws === ws) dom.statusLine.textContent = 'Could not send the move.';
+              return null;
+            }
+          };
           dc.addEventListener('close', () => {
             if (state.ws === ws) stop('Catalog connection closed.');
           });

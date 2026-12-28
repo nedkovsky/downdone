@@ -123,14 +123,22 @@ export async function canonicalOperationBytes(op) {
   return utf8.encode('DownDone-Space-Op-v1\0' + fields.join('|'));
 }
 
+function validateDragToken(dragToken) {
+  if (typeof dragToken !== 'string' || !/^[1-9]\d{0,15}$/.test(dragToken) ||
+      !Number.isSafeInteger(Number(dragToken))) {
+    throw new Error('Invalid drag_token');
+  }
+  return dragToken;
+}
+
 export async function buildSpaceMove(join, role, item, x, y, dragToken = undefined) {
   if (!canMoveCard(role, item) || !Number.isFinite(x) || !Number.isFinite(y)) {
     throw new Error('Card cannot be moved');
   }
   const hasToken = dragToken !== undefined && dragToken !== null;
   if (hasToken) {
-    if (typeof dragToken !== 'string' || !/^[1-9]\d{0,15}$/.test(dragToken) ||
-        !Number.isSafeInteger(Number(dragToken)) || Math.abs(x) > 1e7 || Math.abs(y) > 1e7) {
+    validateDragToken(dragToken);
+    if (Math.abs(x) > 1e7 || Math.abs(y) > 1e7) {
       throw new Error('Invalid drag finish parameters');
     }
   }
@@ -334,7 +342,7 @@ function findUniqueActiveItem(items, itemId, spaceId, accessGeneration) {
  * @param {SpaceZoneCommandInput} command Discriminated union command by action.
  * @returns {Promise<{ id: string, frame: Uint8Array }>}
  */
-export async function buildSpaceZoneCommand(join, role, catalog, command) {
+export async function buildSpaceZoneCommand(join, role, catalog, command, options = undefined) {
   if (!isPlainObject(join)) throw new Error('Invalid session');
   const signingKey = sessionSigningKey(join);
   if (!signingKey) throw new Error('Missing session signing key');
@@ -353,6 +361,15 @@ export async function buildSpaceZoneCommand(join, role, catalog, command) {
     throw new Error('Invalid zone command');
   }
   const action = command.action;
+  const hasDragOptions = options !== undefined;
+  let dragToken;
+  if (hasDragOptions) {
+    if (!isPlainObject(options)) throw new Error('Invalid drag finish options');
+    dragToken = validateDragToken(options.dragToken);
+    if (action !== 'move_zone' && action !== 'move_canvas_item') {
+      throw new Error('drag_token is only allowed for move_zone and move_canvas_item');
+    }
+  }
   let targetItemId;
   let baseItemRevision;
   let payloadJson;
@@ -388,6 +405,14 @@ export async function buildSpaceZoneCommand(join, role, catalog, command) {
     case 'move_zone': {
       const zone = findUniqueZone(catalog.zones, command.zone_id);
       const worldOrigin = copyPoint(command.world_origin, 'world_origin');
+      if (hasDragOptions) {
+        if (Math.abs(worldOrigin.x) > 1e7 || Math.abs(worldOrigin.y) > 1e7) {
+          throw new Error('Drag coordinates out of range');
+        }
+        if (options.expectedZoneRevision !== undefined && options.expectedZoneRevision !== zone.revision) {
+          throw new Error('Zone revision changed');
+        }
+      }
       targetItemId = undefined;
       baseItemRevision = zone.revision;
       payloadJson = serializeJsonObject([
@@ -475,10 +500,26 @@ export async function buildSpaceZoneCommand(join, role, catalog, command) {
       const targetWorldOrigin = copyPoint(command.target_world_origin, 'target_world_origin');
       let expectedZoneId;
       let baseZoneRevision;
+      let resolvedZoneRev;
       if (item.zoneId !== null) {
         const zone = findUniqueZone(catalog.zones, item.zoneId);
         expectedZoneId = zone.zoneId;
+        resolvedZoneRev = zone.revision;
         baseZoneRevision = rawUint64(zone.revision);
+      }
+      if (hasDragOptions) {
+        if (Math.abs(targetWorldOrigin.x) > 1e7 || Math.abs(targetWorldOrigin.y) > 1e7) {
+          throw new Error('Drag coordinates out of range');
+        }
+        if (options.expectedItemRevision !== undefined && options.expectedItemRevision !== item.revision) {
+          throw new Error('Item revision changed');
+        }
+        if ('expectedZoneId' in options && (options.expectedZoneId ?? null) !== item.zoneId) {
+          throw new Error('Item parent zone changed');
+        }
+        if (options.expectedZoneRevision !== undefined && options.expectedZoneRevision !== resolvedZoneRev) {
+          throw new Error('Zone revision changed');
+        }
       }
       targetItemId = item.itemId;
       baseItemRevision = item.revision;
@@ -522,7 +563,10 @@ export async function buildSpaceZoneCommand(join, role, catalog, command) {
     ['base_item_revision', rawUint64(baseItemRevision)],
     ['access_generation', rawUint64(accessGeneration)],
   ]);
-  const frame = utf8.encode(JSON.stringify({ type: 'SPACE_ZONE_COMMAND', operation }));
+  const envelope = hasDragOptions
+    ? { type: 'SPACE_ZONE_COMMAND', operation, drag_token: dragToken }
+    : { type: 'SPACE_ZONE_COMMAND', operation };
+  const frame = utf8.encode(JSON.stringify(envelope));
   if (frame.length > 4096) throw new Error('Zone command frame too large');
   return { id: opId, frame };
 }
@@ -577,6 +621,7 @@ export function createSpaceZoneSender({
   getChannel,
   getMaxMessageSize,
   reader,
+  canSendZoneDrag,
   timeoutMs = 10000,
   syncFallbackMs = 50,
 }) {
@@ -817,6 +862,91 @@ export function createSpaceZoneSender({
     }
   }
 
+  function supportsZoneDragCatalog(catalog) {
+    return !!catalog &&
+      catalog.catalog_version === 2 &&
+      catalog.zone_commands_version === 1 &&
+      catalog.cursor_version === 1 &&
+      catalog.drag_version === 1 &&
+      catalog.zone_drag_version === 1 &&
+      (typeof canSendZoneDrag === 'function' ? canSendZoneDrag() === true : true);
+  }
+
+  function snapshotDragTargetVersions(catalog, spaceId, command) {
+    if (command.action === 'move_zone') {
+      const zone = findUniqueZone(catalog.zones, command.zone_id);
+      return { kind: 'zone', zoneId: zone.zoneId, zoneRevision: zone.revision };
+    }
+    const item = findUniqueActiveItem(catalog.items, command.item_id, spaceId, catalog.access_generation);
+    let zoneRevision;
+    if (item.zoneId !== null) {
+      zoneRevision = findUniqueZone(catalog.zones, item.zoneId).revision;
+    }
+    return { kind: 'card', itemId: item.itemId, itemRevision: item.revision, zoneId: item.zoneId, zoneRevision };
+  }
+
+  function sameDragTargetVersions(a, b) {
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'zone') return a.zoneId === b.zoneId && a.zoneRevision === b.zoneRevision;
+    return a.itemId === b.itemId && a.itemRevision === b.itemRevision &&
+      a.zoneId === b.zoneId && a.zoneRevision === b.zoneRevision;
+  }
+
+  function canFinishZoneDrag() {
+    if (!canSend()) return false;
+    return supportsZoneDragCatalog(reader?.currentCatalog?.());
+  }
+
+  async function finishDrag(command, dragToken, expected = undefined) {
+    const validToken = validateDragToken(dragToken);
+    if (!isPlainObject(command) || (command.action !== 'move_zone' && command.action !== 'move_canvas_item')) {
+      throw new Error('drag_token is only allowed for move_zone and move_canvas_item');
+    }
+    const session = sessionSnapshot();
+    const dc = getChannel?.();
+    const catalog = reader?.currentCatalog?.();
+    if (!session || getRole?.() !== 'member' || dc?.readyState !== 'open' ||
+        signing || pending || reader?.canSendZoneCommands?.() !== true || !supportsZoneDragCatalog(catalog)) {
+      throw new Error('Zone drag commands are unavailable');
+    }
+    const beforeVersions = snapshotDragTargetVersions(catalog, session.spaceId, command);
+    const dragOptions = isPlainObject(expected) ? { ...expected, dragToken: validToken } : { dragToken: validToken };
+    const startEpoch = epoch;
+    const accessGeneration = catalog.access_generation;
+    signing = true;
+    let built;
+    try {
+      built = await buildSpaceZoneCommand(session.join, 'member', catalog, command, dragOptions);
+    } finally {
+      signing = false;
+    }
+    const currentSession = sessionSnapshot();
+    const currentCatalog = reader?.currentCatalog?.();
+    if (epoch !== startEpoch || !currentSession || getRole?.() !== 'member' ||
+        getChannel?.() !== dc || dc.readyState !== 'open' || pending ||
+        reader?.canSendZoneCommands?.() !== true || !supportsZoneDragCatalog(currentCatalog) ||
+        currentSession.spaceId !== session.spaceId ||
+        currentSession.deviceId !== session.deviceId ||
+        currentSession.publicKeyB64 !== session.publicKeyB64 ||
+        currentCatalog.access_generation !== accessGeneration) {
+      throw new Error('Session or catalog changed during signing');
+    }
+    const afterVersions = snapshotDragTargetVersions(currentCatalog, currentSession.spaceId, command);
+    if (!sameDragTargetVersions(beforeVersions, afterVersions)) {
+      throw new Error('Target version changed during signing');
+    }
+    /** @type {PreparedSpaceZoneCommand} */
+    const prepared = {
+      id: built.id,
+      frame: new Uint8Array(built.frame),
+      spaceId: session.spaceId,
+      deviceId: session.deviceId,
+      publicKeyB64: session.publicKeyB64,
+      accessGeneration,
+    };
+    return dispatchPrepared(prepared, dc, startEpoch);
+  }
+
   function reset() {
     epoch += 1;
     latestRevision = -1n;
@@ -841,5 +971,5 @@ export function createSpaceZoneSender({
     }
   }
 
-  return { canSend, isBusy: () => signing || !!pending, send, retry, handleResult, onCatalogPublished, reset };
+  return { canSend, canFinishZoneDrag, isBusy: () => signing || !!pending, send, finishDrag, retry, handleResult, onCatalogPublished, reset };
 }
