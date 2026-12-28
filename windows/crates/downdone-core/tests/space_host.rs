@@ -2053,6 +2053,7 @@ fn catalog_v2_projects_paginated_world_geometry_and_rechecks_each_cursor() {
         expected["cursor_version"] = json!(1);
         expected["drag_version"] = json!(1);
         expected["zone_drag_version"] = json!(1);
+        expected["file_status_version"] = json!(1);
         let budget = expected.to_string().len();
         let after = (index > 0).then_some(rev);
         let generation = after.map(|_| "7");
@@ -2070,6 +2071,7 @@ fn catalog_v2_projects_paginated_world_geometry_and_rechecks_each_cursor() {
             && flat.get("cursor_version").is_none()
             && flat.get("drag_version").is_none()
             && flat.get("zone_drag_version").is_none()
+            && flat.get("file_status_version").is_none()
     );
     assert_eq!(flat["items"][0]["board_x"], -80.25);
     assert!(read(Some(2), Some(rev), None, 1, 65536).is_err());
@@ -2100,4 +2102,515 @@ fn catalog_v2_projects_paginated_world_geometry_and_rechecks_each_cursor() {
         .deny_or_revoke_member(sid, &org.device_id, &guest.device_id, 22)
         .unwrap();
     assert!(next().is_err());
+}
+
+#[tokio::test]
+async fn host_file_status_session_verifies_organizer_and_enforces_owner_and_floor_invariants() {
+    use downdone_core::spaces::availability::{
+        SpaceFileAvailabilityReason, SpaceFileVerificationState, SystemSpaceLocalFileSource,
+    };
+    use downdone_core::spaces::host::{
+        local_binding_fingerprints, run_organizer_reverify_async, verify_guest_owned_files_async,
+        GuestOwnedVerifyItemInput, HostFileStatusInvalidateInput, HostFileStatusPeerReportInput,
+        HostFileStatusSession,
+    };
+    use downdone_core::spaces::models::{
+        SpaceFileAvailability, SpaceFileMetadata, SpaceItem, SpaceItemKind, SpaceLocalFileBinding,
+    };
+    use downdone_core::spaces::transfer::SharedSpaceBindingHealth;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = SharedSpaceStore::open(dir.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let org = SpaceDeviceIdentity::generate().unwrap();
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let obs = SpaceDeviceIdentity::generate().unwrap();
+    let now_ms = 1_735_400_000_000i64;
+
+    let created = access
+        .create_space("FileStatus", SpaceMode::Folder, &org, "Org", None, None, None, now_ms)
+        .unwrap();
+    let sid = created.document.space.space_id.clone();
+    let inv = &created.invite_link;
+    for (dev, name, role) in [(&owner, "Owner", SpaceRole::Member), (&obs, "Obs", SpaceRole::Viewer)] {
+        access
+            .submit_join_request(
+                &sid,
+                &inv.invite_id,
+                Some(&inv.invite_secret_hash_hex()),
+                &dev.device_id,
+                &dev.public_key_b64(),
+                name,
+                None,
+                false,
+                now_ms,
+            )
+            .unwrap();
+        access
+            .admit_pending_member(&sid, &org.device_id, &dev.device_id, role, now_ms)
+            .unwrap();
+    }
+
+    let org_file_path = dir.path().join("org.bin");
+    let org_bytes = b"organizer-rust-original-v1";
+    std::fs::write(&org_file_path, org_bytes).unwrap();
+    let org_meta = std::fs::metadata(&org_file_path).unwrap();
+    let org_mtime = org_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let org_sha = format!("{:x}", Sha256::digest(org_bytes));
+
+    let owner_file_path = dir.path().join("owner.bin");
+    let owner_bytes = b"owner-rust-original-v1";
+    std::fs::write(&owner_file_path, owner_bytes).unwrap();
+    let owner_meta = std::fs::metadata(&owner_file_path).unwrap();
+    let owner_mtime = owner_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let owner_sha = format!("{:x}", Sha256::digest(owner_bytes));
+
+    let mut doc = store.load_space_document(&sid).unwrap().unwrap();
+    doc.items.push(SpaceItem {
+        item_id: "org-f1".into(),
+        space_id: sid.clone(),
+        kind: SpaceItemKind::File,
+        author_device_id: org.device_id.clone(),
+        parent_folder_id: None,
+        zone_id: None,
+        title: "org.bin".into(),
+        note_text: None,
+        link_url: None,
+        file: Some(SpaceFileMetadata {
+            source_device_id: org.device_id.clone(),
+            display_name: "org.bin".into(),
+            relative_path: "org.bin".into(),
+            size_bytes: org_bytes.len() as u64,
+            mime_type: "application/octet-stream".into(),
+            content_version: "v1-org".into(),
+            sha256_hex: Some(org_sha.clone()),
+            availability: SpaceFileAvailability::Available,
+            thumbnail_ref: None,
+            thumbnail_width: None,
+            thumbnail_height: None,
+            thumbnail_bytes: None,
+        }),
+        board_position: None,
+        revision: 1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        deleted: false,
+    });
+    doc.items.push(SpaceItem {
+        item_id: "owner-f1".into(),
+        space_id: sid.clone(),
+        kind: SpaceItemKind::File,
+        author_device_id: owner.device_id.clone(),
+        parent_folder_id: None,
+        zone_id: None,
+        title: "owner.bin".into(),
+        note_text: None,
+        link_url: None,
+        file: Some(SpaceFileMetadata {
+            source_device_id: owner.device_id.clone(),
+            display_name: "owner.bin".into(),
+            relative_path: "owner.bin".into(),
+            size_bytes: owner_bytes.len() as u64,
+            mime_type: "application/octet-stream".into(),
+            content_version: "v1-owner".into(),
+            sha256_hex: Some(owner_sha.clone()),
+            availability: SpaceFileAvailability::Available,
+            thumbnail_ref: None,
+            thumbnail_width: None,
+            thumbnail_height: None,
+            thumbnail_bytes: None,
+        }),
+        board_position: None,
+        revision: 1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        deleted: false,
+    });
+    doc.space.catalog_revision += 1;
+    store.save_space_document(&doc).unwrap();
+    let doc_path = dir.path().join(format!("spaces/{sid}.json"));
+    let doc_bytes_before = std::fs::read(&doc_path).ok();
+    let op_log_before = doc.op_log.len();
+
+    let org_bindings = vec![SpaceLocalFileBinding {
+        item_id: "org-f1".into(),
+        space_id: sid.clone(),
+        local_path: org_file_path.to_string_lossy().into_owned(),
+        volume_identifier: "test-vol".into(),
+        volume_name: "TestVol".into(),
+        expected_size_bytes: org_bytes.len() as u64,
+        expected_modified_at_ms: org_mtime,
+        verified_content_version: "v1-org".into(),
+        verified_sha256_hex: Some(org_sha),
+        bookmark_b64: None,
+        readable: true,
+        last_checked_at_ms: now_ms,
+    }];
+    store.save_local_bindings(&sid, &org_bindings).unwrap();
+
+    // Fingerprint lookup returns zero paths/volumes.
+    let fps = local_binding_fingerprints(&store, &sid, None);
+    assert_eq!(fps.len(), 1);
+    assert_eq!(fps["org-f1"].len(), 64);
+
+    let mut session = HostFileStatusSession::new(&sid, "host-sess-1", &org.device_id);
+    let sync = session.sync_catalog(&store, &org, true, now_ms).unwrap();
+    assert_eq!(sync.new_organizer_item_ids, vec!["org-f1"]);
+
+    // Organizer verifies locally without fake connection.
+    let batch = session
+        .begin_organizer_reverify(&store, &org, None, now_ms)
+        .unwrap();
+    let outcomes = run_organizer_reverify_async(
+        &store,
+        std::sync::Arc::new(SystemSpaceLocalFileSource),
+        &batch,
+        now_ms,
+    )
+    .await;
+    let org_delta = session.commit_organizer_reverify(&batch, &outcomes, now_ms);
+    assert_eq!(org_delta.changed_entries.len(), 1);
+    assert_eq!(
+        org_delta.changed_entries[0].effective_availability,
+        SpaceFileAvailability::Available
+    );
+    assert_eq!(
+        org_delta.changed_entries[0].verification_state,
+        SpaceFileVerificationState::Verified
+    );
+
+    // Subscribe owner and observer.
+    let sub_owner = session
+        .subscribe_peer(
+            &store,
+            &org,
+            &owner.device_id,
+            &owner.public_key_b64(),
+            "conn-owner-1",
+            "1",
+            now_ms,
+        )
+        .unwrap();
+    assert_ne!(sub_owner.check_session_id, "conn-owner-1");
+    let sub_obs = session
+        .subscribe_peer(
+            &store,
+            &org,
+            &obs.device_id,
+            &obs.public_key_b64(),
+            "conn-obs-1",
+            "1",
+            now_ms,
+        )
+        .unwrap();
+
+    // Observer spoof report must be rejected.
+    let spoof = session.apply_peer_reports(
+        &store,
+        &org,
+        &obs.device_id,
+        &obs.public_key_b64(),
+        "conn-obs-1",
+        &sub_obs.check_session_id,
+        "1",
+        &[HostFileStatusPeerReportInput {
+            item_id: "owner-f1".into(),
+            content_version: "v1-owner".into(),
+            check_sequence: "1".into(),
+            health: SharedSpaceBindingHealth::Available,
+            checked_at_ms: now_ms,
+            binding_fingerprint: None,
+        }],
+        now_ms,
+    );
+    assert!(spoof.changed_entries.is_empty());
+
+    // Guest verifies own file in separate store (simulating guest machine).
+    let guest_dir = tempfile::TempDir::new().unwrap();
+    let guest_store = SharedSpaceStore::open(guest_dir.path()).unwrap();
+    guest_store
+        .save_local_bindings(
+            &sid,
+            &[SpaceLocalFileBinding {
+                item_id: "owner-f1".into(),
+                space_id: sid.clone(),
+                local_path: owner_file_path.to_string_lossy().into_owned(),
+                volume_identifier: "guest-vol".into(),
+                volume_name: "GuestVol".into(),
+                expected_size_bytes: owner_bytes.len() as u64,
+                expected_modified_at_ms: owner_mtime,
+                verified_content_version: "v1-owner".into(),
+                verified_sha256_hex: Some(owner_sha),
+                bookmark_b64: None,
+                readable: true,
+                last_checked_at_ms: now_ms,
+            }],
+        )
+        .unwrap();
+    let guest_reports = verify_guest_owned_files_async(
+        &guest_store,
+        &owner,
+        std::sync::Arc::new(SystemSpaceLocalFileSource),
+        &sid,
+        "1",
+        &sub_owner.check_session_id,
+        &[GuestOwnedVerifyItemInput {
+            item_id: "owner-f1".into(),
+            content_version: "v1-owner".into(),
+            size_bytes: owner_bytes.len() as u64,
+            check_sequence: "1".into(),
+            item_revision: Some("1".into()),
+        }],
+        now_ms,
+    )
+    .await
+    .unwrap();
+    assert_eq!(guest_reports.len(), 1);
+    assert_eq!(guest_reports[0].health, SharedSpaceBindingHealth::Available);
+
+    // Owner submits valid report -> verified.
+    let ok_delta = session.apply_peer_reports(
+        &store,
+        &org,
+        &owner.device_id,
+        &owner.public_key_b64(),
+        "conn-owner-1",
+        &sub_owner.check_session_id,
+        "1",
+        &[HostFileStatusPeerReportInput {
+            item_id: "owner-f1".into(),
+            content_version: "v1-owner".into(),
+            check_sequence: "1".into(),
+            health: SharedSpaceBindingHealth::Available,
+            checked_at_ms: now_ms,
+            binding_fingerprint: guest_reports[0].binding_fingerprint.clone(),
+        }],
+        now_ms,
+    );
+    assert_eq!(ok_delta.changed_entries[0].reason, SpaceFileAvailabilityReason::Available);
+
+    // Invalidate with min_check_sequence = 5 -> seq 4 rejected, seq 5 accepted.
+    let inv_delta = session.apply_peer_invalidations(
+        &store,
+        &org,
+        &owner.device_id,
+        &owner.public_key_b64(),
+        "conn-owner-1",
+        &sub_owner.check_session_id,
+        "1",
+        &[HostFileStatusInvalidateInput {
+            item_id: "owner-f1".into(),
+            min_check_sequence: "5".into(),
+        }],
+        now_ms,
+    );
+    assert_eq!(inv_delta.changed_entries[0].verification_state, SpaceFileVerificationState::Pending);
+    let late = session.apply_peer_reports(
+        &store,
+        &org,
+        &owner.device_id,
+        &owner.public_key_b64(),
+        "conn-owner-1",
+        &sub_owner.check_session_id,
+        "1",
+        &[HostFileStatusPeerReportInput {
+            item_id: "owner-f1".into(),
+            content_version: "v1-owner".into(),
+            check_sequence: "4".into(),
+            health: SharedSpaceBindingHealth::Available,
+            checked_at_ms: now_ms,
+            binding_fingerprint: None,
+        }],
+        now_ms,
+    );
+    assert!(late.changed_entries.is_empty());
+
+    // Close clears state and fails closed on grant hook even if organizer_online = Some(true).
+    session.close();
+    assert!(session.all_public_entries().is_empty());
+    assert!(session
+        .issue_verified_transfer_grant(&store, &org, "org-f1", &obs.device_id, Some(true), None, None, now_ms)
+        .is_err());
+
+    // Document & op log unchanged.
+    let after_doc = store.load_space_document(&sid).unwrap().unwrap();
+    assert_eq!(after_doc.op_log.len(), op_log_before);
+    assert_eq!(std::fs::read(&doc_path).ok(), doc_bytes_before);
+}
+
+#[test]
+fn host_file_status_session_10000_cards_zero_doc_writes() {
+    use downdone_core::spaces::host::{HostFileStatusPeerReportInput, HostFileStatusSession};
+    use downdone_core::spaces::models::{
+        SpaceFileAvailability, SpaceFileMetadata, SpaceItem, SpaceItemKind,
+    };
+    use downdone_core::spaces::transfer::SharedSpaceBindingHealth;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = SharedSpaceStore::open(dir.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let org = SpaceDeviceIdentity::generate().unwrap();
+    let owner_a = SpaceDeviceIdentity::generate().unwrap();
+    let owner_b = SpaceDeviceIdentity::generate().unwrap();
+    let now_ms = 1_735_400_000_000i64;
+
+    let created = access
+        .create_space("Bench10k", SpaceMode::Folder, &org, "Org", None, None, None, now_ms)
+        .unwrap();
+    let sid = created.document.space.space_id.clone();
+    for (dev, name) in [(&owner_a, "A"), (&owner_b, "B")] {
+        access
+            .submit_join_request(
+                &sid,
+                &created.invite_link.invite_id,
+                Some(&created.invite_link.invite_secret_hash_hex()),
+                &dev.device_id,
+                &dev.public_key_b64(),
+                name,
+                None,
+                false,
+                now_ms,
+            )
+            .unwrap();
+        access
+            .admit_pending_member(&sid, &org.device_id, &dev.device_id, SpaceRole::Member, now_ms)
+            .unwrap();
+    }
+
+    let mut doc = store.load_space_document(&sid).unwrap().unwrap();
+    for i in 0..5_000 {
+        doc.items.push(SpaceItem {
+            item_id: format!("a-{i}"),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::File,
+            author_device_id: owner_a.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: None,
+            title: format!("A{i}.bin"),
+            note_text: None,
+            link_url: None,
+            file: Some(SpaceFileMetadata {
+                source_device_id: owner_a.device_id.clone(),
+                display_name: format!("A{i}.bin"),
+                relative_path: format!("A{i}.bin"),
+                size_bytes: 1024,
+                mime_type: "application/octet-stream".into(),
+                content_version: "v1".into(),
+                sha256_hex: None,
+                availability: SpaceFileAvailability::Available,
+                thumbnail_ref: None,
+                thumbnail_width: None,
+                thumbnail_height: None,
+                thumbnail_bytes: None,
+            }),
+            board_position: None,
+            revision: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            deleted: false,
+        });
+    }
+    for i in 0..3_000 {
+        doc.items.push(SpaceItem {
+            item_id: format!("b-{i}"),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::File,
+            author_device_id: owner_b.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: None,
+            title: format!("B{i}.bin"),
+            note_text: None,
+            link_url: None,
+            file: Some(SpaceFileMetadata {
+                source_device_id: owner_b.device_id.clone(),
+                display_name: format!("B{i}.bin"),
+                relative_path: format!("B{i}.bin"),
+                size_bytes: 1024,
+                mime_type: "application/octet-stream".into(),
+                content_version: "v1".into(),
+                sha256_hex: None,
+                availability: SpaceFileAvailability::Available,
+                thumbnail_ref: None,
+                thumbnail_width: None,
+                thumbnail_height: None,
+                thumbnail_bytes: None,
+            }),
+            board_position: None,
+            revision: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            deleted: false,
+        });
+    }
+    for i in 0..2_000 {
+        doc.items.push(SpaceItem {
+            item_id: format!("n-{i}"),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: org.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: None,
+            title: format!("N{i}"),
+            note_text: Some("note".into()),
+            link_url: None,
+            file: None,
+            board_position: None,
+            revision: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            deleted: false,
+        });
+    }
+    store.save_space_document(&doc).unwrap();
+    let op_log_len = doc.op_log.len();
+
+    let mut session = HostFileStatusSession::new(&sid, "bench-sess", &org.device_id);
+    let _ = session.sync_catalog(&store, &org, true, now_ms).unwrap();
+    let sub_a = session
+        .subscribe_peer(&store, &org, &owner_a.device_id, &owner_a.public_key_b64(), "c-a", "1", now_ms)
+        .unwrap();
+    let mut accepted = 0usize;
+    for chunk in (0..5_000).collect::<Vec<_>>().chunks(100) {
+        let batch: Vec<_> = chunk
+            .iter()
+            .map(|i| HostFileStatusPeerReportInput {
+                item_id: format!("a-{i}"),
+                content_version: "v1".into(),
+                check_sequence: "1".into(),
+                health: SharedSpaceBindingHealth::Available,
+                checked_at_ms: now_ms,
+                binding_fingerprint: None,
+            })
+            .collect();
+        let delta = session.apply_peer_reports(
+            &store,
+            &org,
+            &owner_a.device_id,
+            &owner_a.public_key_b64(),
+            "c-a",
+            &sub_a.check_session_id,
+            "1",
+            &batch,
+            now_ms,
+        );
+        accepted += delta.changed_entries.len();
+    }
+    assert_eq!(accepted, 5_000);
+    let disc = session.disconnect_peer(&owner_a.device_id, "c-a", now_ms + 10);
+    assert_eq!(disc.changed_entries.len(), 5_000);
+    let m = session.metrics();
+    assert_eq!(m.document_loads, 1);
+    assert_eq!(m.document_writes, 0);
+    assert_eq!(store.load_space_document(&sid).unwrap().unwrap().op_log.len(), op_log_len);
 }

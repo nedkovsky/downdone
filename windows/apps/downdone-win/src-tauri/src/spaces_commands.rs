@@ -1395,6 +1395,7 @@ pub async fn spaces_pause_space(
     {
         active.remove(&space_id);
     }
+    close_file_status_session_for_space(&state, &space_id);
     let detail = spaces_get_detail(state, space_id, None, None, None, None)?;
     Ok(SpaceLifecycleResultDto {
         scope: result.scope.as_str().into(),
@@ -1487,6 +1488,7 @@ pub async fn spaces_save_space(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&space_id);
+        close_file_status_session_for_space(&state, &space_id);
     }
     let detail = spaces_get_detail(state, space_id, None, None, None, None)?;
     Ok(SpaceLifecycleResultDto {
@@ -1525,6 +1527,7 @@ pub async fn spaces_close_space(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&space_id);
+    close_file_status_session_for_space(&state, &space_id);
     Ok(SpaceLifecycleResultDto {
         scope: result.scope.as_str().into(),
         server_confirmed: result.server_confirmed,
@@ -1938,7 +1941,11 @@ pub fn spaces_host_session_active(
         &space_id,
         &session_id,
         active,
-    )
+    )?;
+    if !active {
+        close_matching_file_status_session(&state, &space_id, &session_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2090,6 +2097,426 @@ pub fn spaces_host_zone(
         Utc::now().timestamp_millis(),
     )
     .map_err(|_| err("spaces", "Invalid zone command"))
+}
+
+// ===========================================================================
+// Live File Availability Commands (DEV-only, S4.2b)
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSpaceDeviceIdentityDto {
+    pub device_id: String,
+    pub public_key_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostFileStatusReverifyBeginDto {
+    pub batch_id: String,
+    pub access_generation: String,
+    pub invalidated_entries: Vec<host::HostFileStatusPublicEntry>,
+    pub job_count: usize,
+}
+
+fn close_file_status_session_for_space(state: &AppState, space_id: &str) {
+    let removed = state
+        .shared_spaces_file_status_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(space_id);
+    if let Some(session_arc) = removed {
+        let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+        session.close();
+    }
+    state
+        .shared_spaces_reverify_batches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, batch| batch.space_id != space_id);
+}
+
+fn close_matching_file_status_session(state: &AppState, space_id: &str, host_session_id: &str) {
+    let maybe_arc = {
+        let mut sessions = state
+            .shared_spaces_file_status_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = sessions.get(space_id).is_some_and(|arc| {
+            arc.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .host_session_id()
+                == host_session_id
+        });
+        if matches {
+            sessions.remove(space_id)
+        } else {
+            None
+        }
+    };
+    if let Some(session_arc) = maybe_arc {
+        let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+        session.close();
+    }
+    state
+        .shared_spaces_reverify_batches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, batch| !(batch.space_id == space_id && batch.host_session_id == host_session_id));
+}
+
+fn get_matching_file_status_session(
+    sessions: &std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<host::HostFileStatusSession>>>>,
+    space_id: &str,
+    host_session_id: &str,
+) -> Result<Arc<std::sync::Mutex<host::HostFileStatusSession>>, CommandError> {
+    let map = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(session_arc) = map.get(space_id) else {
+        return Err(err("spaces", "File status session not active"));
+    };
+    let matches = session_arc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .host_session_id()
+        == host_session_id;
+    if !matches {
+        return Err(err("spaces", "Stale file status session"));
+    }
+    Ok(Arc::clone(session_arc))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_file_status_open_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    sessions: &std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<host::HostFileStatusSession>>>>,
+    batches: &std::sync::Mutex<HashMap<String, host::HostOrganizerReverifyBatch>>,
+    space_id: &str,
+    host_session_id: &str,
+    now_ms: i64,
+) -> Result<host::HostFileStatusSyncResult, CommandError> {
+    if host_session_id.trim().is_empty() || host_session_id.len() > 128 {
+        return Err(err("spaces", "Invalid host session id"));
+    }
+    host::verify_organizer_document(store, identity, space_id).map_err(host_control_err)?;
+    let mut next = host::HostFileStatusSession::new(space_id, host_session_id, &identity.device_id);
+    let result = next
+        .sync_catalog(store, identity, true, now_ms)
+        .map_err(|e| err("spaces", e))?;
+    let previous = {
+        let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(space_id.to_string(), Arc::new(std::sync::Mutex::new(next)))
+    };
+    if let Some(prev_arc) = previous {
+        let mut prev = prev_arc.lock().unwrap_or_else(|e| e.into_inner());
+        prev.close();
+    }
+    batches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, batch| batch.space_id != space_id || batch.host_session_id == host_session_id);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn spaces_local_device_identity(
+    state: State<'_, Arc<AppState>>,
+) -> Result<LocalSpaceDeviceIdentityDto, CommandError> {
+    Ok(LocalSpaceDeviceIdentityDto {
+        device_id: state.shared_spaces_identity.device_id.clone(),
+        public_key_b64: state.shared_spaces_identity.public_key_b64(),
+    })
+}
+
+#[tauri::command]
+pub fn spaces_guest_binding_fingerprints(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    item_ids: Option<Vec<String>>,
+) -> Result<HashMap<String, String>, CommandError> {
+    Ok(host::local_binding_fingerprints(
+        &state.shared_spaces_store,
+        &space_id,
+        item_ids.as_deref(),
+    ))
+}
+
+#[tauri::command]
+pub async fn spaces_guest_verify_owned_files(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    access_generation: String,
+    check_session_id: String,
+    items: Vec<host::GuestOwnedVerifyItemInput>,
+) -> Result<Vec<host::GuestOwnedVerificationReport>, CommandError> {
+    let source = Arc::new(downdone_core::spaces::SystemSpaceLocalFileSource);
+    host::verify_guest_owned_files_async(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        source,
+        &space_id,
+        &access_generation,
+        &check_session_id,
+        &items,
+        Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(|e| err("spaces", e))
+}
+
+#[tauri::command]
+pub fn spaces_host_file_status_open(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+) -> Result<host::HostFileStatusSyncResult, CommandError> {
+    host_file_status_open_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &state.shared_spaces_file_status_sessions,
+        &state.shared_spaces_reverify_batches,
+        &space_id,
+        &host_session_id,
+        Utc::now().timestamp_millis(),
+    )
+}
+
+#[tauri::command]
+pub fn spaces_host_file_status_close(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+) -> Result<(), CommandError> {
+    close_matching_file_status_session(&state, &space_id, &host_session_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn spaces_host_file_status_sync_catalog(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+    force_generation_reset: Option<bool>,
+) -> Result<host::HostFileStatusSyncResult, CommandError> {
+    let session_arc = get_matching_file_status_session(
+        &state.shared_spaces_file_status_sessions,
+        &space_id,
+        &host_session_id,
+    )?;
+    let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+    session
+        .sync_catalog(
+            &state.shared_spaces_store,
+            &state.shared_spaces_identity,
+            force_generation_reset.unwrap_or(false),
+            Utc::now().timestamp_millis(),
+        )
+        .map_err(|e| err("spaces", e))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn spaces_host_file_status_subscribe(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+    peer_id: String,
+    peer_key: String,
+    connection_binding: String,
+    access_generation: String,
+) -> Result<host::HostFileStatusSubscribeResult, CommandError> {
+    let session_arc = get_matching_file_status_session(
+        &state.shared_spaces_file_status_sessions,
+        &space_id,
+        &host_session_id,
+    )?;
+    let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+    session
+        .subscribe_peer(
+            &state.shared_spaces_store,
+            &state.shared_spaces_identity,
+            &peer_id,
+            &peer_key,
+            &connection_binding,
+            &access_generation,
+            Utc::now().timestamp_millis(),
+        )
+        .map_err(|e| err("spaces", e))
+}
+
+#[tauri::command]
+pub fn spaces_host_file_status_disconnect_peer(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+    peer_id: String,
+    connection_binding: String,
+) -> Result<host::HostFileStatusDeltaResult, CommandError> {
+    let session_arc = get_matching_file_status_session(
+        &state.shared_spaces_file_status_sessions,
+        &space_id,
+        &host_session_id,
+    )?;
+    let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(session.disconnect_peer(&peer_id, &connection_binding, Utc::now().timestamp_millis()))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn spaces_host_file_status_report(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+    peer_id: String,
+    peer_key: String,
+    connection_binding: String,
+    check_session_id: String,
+    access_generation: String,
+    reports: Vec<host::HostFileStatusPeerReportInput>,
+) -> Result<host::HostFileStatusDeltaResult, CommandError> {
+    let session_arc = get_matching_file_status_session(
+        &state.shared_spaces_file_status_sessions,
+        &space_id,
+        &host_session_id,
+    )?;
+    let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(session.apply_peer_reports(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &peer_id,
+        &peer_key,
+        &connection_binding,
+        &check_session_id,
+        &access_generation,
+        &reports,
+        Utc::now().timestamp_millis(),
+    ))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn spaces_host_file_status_invalidate(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+    peer_id: String,
+    peer_key: String,
+    connection_binding: String,
+    check_session_id: String,
+    access_generation: String,
+    items: Vec<host::HostFileStatusInvalidateInput>,
+) -> Result<host::HostFileStatusDeltaResult, CommandError> {
+    let session_arc = get_matching_file_status_session(
+        &state.shared_spaces_file_status_sessions,
+        &space_id,
+        &host_session_id,
+    )?;
+    let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(session.apply_peer_invalidations(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &peer_id,
+        &peer_key,
+        &connection_binding,
+        &check_session_id,
+        &access_generation,
+        &items,
+        Utc::now().timestamp_millis(),
+    ))
+}
+
+#[tauri::command]
+pub fn spaces_host_file_status_invalidate_organizer(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+    item_id: String,
+) -> Result<host::HostFileStatusDeltaResult, CommandError> {
+    let session_arc = get_matching_file_status_session(
+        &state.shared_spaces_file_status_sessions,
+        &space_id,
+        &host_session_id,
+    )?;
+    let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(session.invalidate_organizer_binding(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &item_id,
+        Utc::now().timestamp_millis(),
+    ))
+}
+
+#[tauri::command]
+pub fn spaces_host_file_status_reverify_organizer_begin(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+    item_ids: Option<Vec<String>>,
+) -> Result<HostFileStatusReverifyBeginDto, CommandError> {
+    let session_arc = get_matching_file_status_session(
+        &state.shared_spaces_file_status_sessions,
+        &space_id,
+        &host_session_id,
+    )?;
+    let batch = {
+        let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+        session
+            .begin_organizer_reverify(
+                &state.shared_spaces_store,
+                &state.shared_spaces_identity,
+                item_ids.as_deref(),
+                Utc::now().timestamp_millis(),
+            )
+            .map_err(|e| err("spaces", e))?
+    };
+    let batch_id = format!("rev-{}", Uuid::new_v4());
+    let dto = HostFileStatusReverifyBeginDto {
+        batch_id: batch_id.clone(),
+        access_generation: batch.access_generation.to_string(),
+        invalidated_entries: batch.invalidated_entries.clone(),
+        job_count: batch.jobs.len(),
+    };
+    if !batch.jobs.is_empty() {
+        state
+            .shared_spaces_reverify_batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(batch_id, batch);
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn spaces_host_file_status_reverify_organizer_run(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: String,
+    batch_id: String,
+) -> Result<host::HostFileStatusDeltaResult, CommandError> {
+    let batch = state
+        .shared_spaces_reverify_batches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&batch_id)
+        .ok_or_else(|| err("spaces", "Reverify batch not found"))?;
+    if batch.space_id != space_id || batch.host_session_id != host_session_id {
+        return Err(err("spaces", "Stale reverify batch"));
+    }
+    let session_arc = get_matching_file_status_session(
+        &state.shared_spaces_file_status_sessions,
+        &space_id,
+        &host_session_id,
+    )?;
+    let source = Arc::new(downdone_core::spaces::SystemSpaceLocalFileSource);
+    let outcomes = host::run_organizer_reverify_async(
+        &state.shared_spaces_store,
+        source,
+        &batch,
+        Utc::now().timestamp_millis(),
+    )
+    .await;
+    let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(session.commit_organizer_reverify(&batch, &outcomes, Utc::now().timestamp_millis()))
 }
 
 #[cfg(test)]
@@ -3425,5 +3852,153 @@ mod tests {
         let after = store.load_space_document(&space_id).unwrap().unwrap();
         assert_eq!(after.canvas_zone("org-z").unwrap().board_position.x, 55.25);
         assert_eq!(after.canvas_zone("org-z").unwrap().revision, 3);
+    }
+
+    #[test]
+    fn host_file_status_session_open_and_stale_ipc_isolation() {
+        let (_dir, store, organizer, space_id, _invite) = setup_space(SpaceMode::Folder);
+        let sessions = Mutex::new(HashMap::new());
+        let batches = Mutex::new(HashMap::new());
+
+        let opened1 = host_file_status_open_inner(
+            &store,
+            &organizer,
+            &sessions,
+            &batches,
+            &space_id,
+            "sess-1",
+            1_500,
+        )
+        .expect("open sess-1");
+        assert_eq!(opened1.access_generation, "1");
+        assert!(get_matching_file_status_session(&sessions, &space_id, "sess-1").is_ok());
+
+        // Reopen with sess-2 replaces sess-1 and rejects stale sess-1 IPC.
+        let _opened2 = host_file_status_open_inner(
+            &store,
+            &organizer,
+            &sessions,
+            &batches,
+            &space_id,
+            "sess-2",
+            1_600,
+        )
+        .expect("open sess-2");
+        assert!(get_matching_file_status_session(&sessions, &space_id, "sess-1").is_err());
+        assert!(get_matching_file_status_session(&sessions, &space_id, "sess-2").is_ok());
+    }
+
+    #[test]
+    fn guest_binding_fingerprints_and_verify_owned_files_strip_private_fields() {
+        use downdone_core::spaces::models::SpaceLocalFileBinding;
+        use downdone_core::spaces::transfer::SharedSpaceBindingHealth;
+        use sha2::{Digest, Sha256};
+
+        let (dir, store, guest, space_id, _invite) = setup_space(SpaceMode::Folder);
+        let file_path = dir.path().join("owned-secret-name.bin");
+        let payload = b"downdone-s42b-owned-verification-payload";
+        std::fs::write(&file_path, payload).expect("write owned file");
+        let mtime_ms = std::fs::metadata(&file_path)
+            .expect("stat")
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_millis() as i64;
+        let sha_hex = {
+            let mut hasher = Sha256::new();
+            hasher.update(payload);
+            let digest = hasher.finalize();
+            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let private_path_str = file_path.to_string_lossy().into_owned();
+        store
+            .save_local_bindings(
+                &space_id,
+                &[SpaceLocalFileBinding {
+                    item_id: "item-ok".into(),
+                    space_id: space_id.clone(),
+                    local_path: private_path_str.clone(),
+                    volume_identifier: "secret-vol-id-99".into(),
+                    volume_name: "SecretVolumeName".into(),
+                    expected_size_bytes: payload.len() as u64,
+                    expected_modified_at_ms: mtime_ms,
+                    verified_content_version: "v1-owned".into(),
+                    verified_sha256_hex: Some(sha_hex),
+                    bookmark_b64: Some("c2VjcmV0LWJvb2ttYXJr".into()),
+                    readable: true,
+                    last_checked_at_ms: 1_700,
+                }],
+            )
+            .expect("save bindings");
+
+        let requested = vec!["item-ok".to_string(), "item-missing".to_string()];
+        let fps = host::local_binding_fingerprints(&store, &space_id, Some(&requested));
+        assert_eq!(fps.len(), 1);
+        let ok_fp = fps.get("item-ok").expect("fingerprint for item-ok");
+        assert_eq!(ok_fp.len(), 64);
+        assert!(ok_fp.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!fps.contains_key("item-missing"));
+        let fps_json = serde_json::to_string(&fps).expect("serialize fps");
+        assert!(!fps_json.contains(&private_path_str));
+        assert!(!fps_json.contains("secret-vol-id-99"));
+        assert!(!fps_json.contains("SecretVolumeName"));
+        assert!(!fps_json.contains("c2VjcmV0LWJvb2ttYXJr"));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let reports = rt
+            .block_on(host::verify_guest_owned_files_async(
+                &store,
+                &guest,
+                Arc::new(downdone_core::spaces::SystemSpaceLocalFileSource),
+                &space_id,
+                "1",
+                "fchk-cmd-1",
+                &[
+                    host::GuestOwnedVerifyItemInput {
+                        item_id: "item-ok".into(),
+                        content_version: "v1-owned".into(),
+                        size_bytes: payload.len() as u64,
+                        check_sequence: "1".into(),
+                        item_revision: Some("1".into()),
+                    },
+                    host::GuestOwnedVerifyItemInput {
+                        item_id: "item-missing".into(),
+                        content_version: "v1-miss".into(),
+                        size_bytes: 10,
+                        check_sequence: "1".into(),
+                        item_revision: Some("1".into()),
+                    },
+                ],
+                1_800,
+            ))
+            .expect("verify owned files");
+
+        assert_eq!(reports.len(), 2);
+        let rep_ok = reports.iter().find(|r| r.item_id == "item-ok").expect("item-ok report");
+        assert_eq!(rep_ok.health, SharedSpaceBindingHealth::Available);
+        assert_eq!(rep_ok.binding_fingerprint.as_deref(), Some(ok_fp.as_str()));
+        let rep_miss = reports.iter().find(|r| r.item_id == "item-missing").expect("item-missing report");
+        assert_eq!(rep_miss.health, SharedSpaceBindingHealth::FileMoved);
+        assert!(rep_miss.binding_fingerprint.is_none());
+
+        let dto_json = serde_json::to_string(&reports).expect("serialize reports");
+        for forbidden in [
+            "local_path",
+            "local_source_path",
+            "bookmark",
+            "volume_id",
+            "file_id",
+            "secret-vol-id-99",
+            "SecretVolumeName",
+            "owned-secret-name.bin",
+            "c2VjcmV0LWJvb2ttYXJr",
+        ] {
+            assert!(!dto_json.contains(forbidden), "DTO leaked {forbidden}");
+        }
+        assert!(!dto_json.contains(&private_path_str));
     }
 }

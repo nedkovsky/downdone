@@ -7,6 +7,7 @@ import { buildSpaceMove, canMoveCard, createSpaceZoneSender, signSpaceAnswer, bu
 import { connectCursorGuest } from './space-cursor.js';
 import { createDragGuest, isDragEventFrame, isDragPreviewFrame } from './space-drag.js';
 import { createCatalogReader } from './space-catalog.js';
+import { createFileStatusGuest } from './space-file-status.js';
 import { ZipStreamWriter } from './zip-stream.js';
 
 const SPACE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
@@ -304,8 +305,17 @@ async function initGuestApp() {
     move: null,
     beginDrag: null, previewDrag: null, cancelDrag: null, finishDrag: null,
     dragPosition: null, activeDrags: null, dragSubscribed: null, onDrag: null,
+    fileStatus: null, allFileStatuses: null, fileStatusSubscribed: null, onFileStatus: null,
     publishCursor: null, hideCursor: null, onCursor: null,
   };
+  if (dom.catalogCard) {
+    dom.catalogCard.getLiveFileStatus = (itemId, expectedContentVersion) =>
+      state.fileStatus ? state.fileStatus(itemId, expectedContentVersion) : null;
+    dom.catalogCard.getAllLiveFileStatuses = () =>
+      state.allFileStatuses ? state.allFileStatuses() : Object.create(null);
+    dom.catalogCard.isFileStatusSubscribed = () =>
+      state.fileStatusSubscribed ? state.fileStatusSubscribed() : false;
+  }
 
   const renderCatalog = () => {
     const filtered = filterGuestCatalogItems(state.items, state.searchQuery);
@@ -547,6 +557,7 @@ async function initGuestApp() {
     let zoneSender = null;
     let cursors;
     let drags = null;
+    let fileStatuses = null;
     const candidates = [];
     const settleMove = (result) => {
       const pending = movePending;
@@ -555,10 +566,15 @@ async function initGuestApp() {
       movePending = null;
       pending.resolve?.(result);
     };
-    const stop = (detail) => {
+    const stop = (detail, clearReason = 'organizer_offline') => {
       if (state.ws !== ws) return;
       clearTimeout(timer);
       settleMove({ id: movePending?.id ?? null, status: 'ended' });
+      fileStatuses?.close(clearReason);
+      fileStatuses = null;
+      state.fileStatus = null;
+      state.allFileStatuses = null;
+      state.fileStatusSubscribed = null;
       drags?.close();
       drags = null;
       cursors?.close();
@@ -620,9 +636,9 @@ async function initGuestApp() {
         timer = setTimeout(() => stop('Approval timed out. Try again.'), 300000);
         dom.statusLine.textContent = 'Waiting for organizer approval…';
       } else if (msg.type === 'SPACE_PAUSED') {
-        stop('The organizer paused this space.');
+        stop('The organizer paused this space.', 'space_paused');
       } else if (msg.type === 'SPACE_SAVED') {
-        stop('This board was saved. Ask the organizer for a new invitation.');
+        stop('This board was saved. Ask the organizer for a new invitation.', 'space_closed');
       } else if (msg.type === 'SPACE_ADMITTED' && !organizerId && rtcConfig &&
                  msg.peerId === join.deviceId && msg.organizerDeviceId) {
         clearTimeout(timer);
@@ -704,6 +720,25 @@ async function initGuestApp() {
           state.activeDrags = () => drags?.activeDrags() ?? [];
           state.dragSubscribed = () => drags?.subscribed() ?? false;
           state.zoneDragSubscribed = () => drags?.zoneDragSubscribed() ?? false;
+          fileStatuses = createFileStatusGuest({
+            spaceId: parsed.spaceId,
+            current: () => state.ws === ws && state.dc === dc && dc.readyState === 'open',
+            sendControl: frame => {
+              if (state.ws !== ws || state.dc !== dc || dc.readyState !== 'open') return false;
+              dc.send(frame);
+              return true;
+            },
+            getMaxMessageSize: () => pc.sctp?.maxMessageSize || 32768,
+            onEvent: fsEvent => {
+              state.onFileStatus?.(fsEvent);
+              const target = dom.boardContainer || dom.catalogCard;
+              target?.dispatchEvent(new CustomEvent('space-file-status', { detail: fsEvent, bubbles: true }));
+            },
+          });
+          state.fileStatus = (itemId, expectedContentVersion) =>
+            fileStatuses?.fileStatus(itemId, expectedContentVersion) ?? null;
+          state.allFileStatuses = () => fileStatuses?.allFileStatuses() ?? Object.create(null);
+          state.fileStatusSubscribed = () => fileStatuses?.subscribed() ?? false;
           const reader = createCatalogReader(frame => {
             clearTimeout(timer);
             timer = setTimeout(() => stop('Catalog timed out.'), 30000);
@@ -714,6 +749,7 @@ async function initGuestApp() {
             state.zones = catalog.zones;
             cursors.sync(catalog);
             drags?.sync(catalog);
+            fileStatuses?.sync(catalog);
             zoneSender?.onCatalogPublished(catalog);
             if (dom.heading) dom.heading.textContent = catalog.space.title;
             if (catalog.space.preferred_view === 'board') state.viewMode = 'board';
@@ -832,6 +868,7 @@ async function initGuestApp() {
           dc.addEventListener('message', (dcEv) => {
             try {
               if (state.ws !== ws) return;
+              if (fileStatuses && fileStatuses.receiveFrame(dcEv.data)) return;
               if (drags && (drags.receiveEvent(dcEv.data) || isDragEventFrame(dcEv.data))) return;
               const inner = reader.read(dcEv.data);
               if (inner === undefined) return;
@@ -893,11 +930,11 @@ async function initGuestApp() {
         else if (candidates.length < 128) candidates.push(ice);
       } else if (msg.type === 'SPACE_ACCESS_DENIED' ||
                  (msg.type === 'SPACE_PEER_REVOKED' && msg.peerId === join?.deviceId)) {
-        stop(organizerId ? 'The organizer ended your access.' : 'Access denied. Check the link and code.');
+        stop(organizerId ? 'The organizer ended your access.' : 'Access denied. Check the link and code.', 'requester_access_denied');
       } else if (msg.type === 'SPACE_CLOSED' || msg.type === 'SPACE_EXPIRED') {
-        stop('This space is closed or expired.');
+        stop('This space is closed or expired.', msg.type === 'SPACE_EXPIRED' ? 'space_expired' : 'space_closed');
       } else if (msg.type === 'SPACE_ORGANIZER_STATUS' && !msg.online) {
-        stop('The organizer is offline.');
+        stop('The organizer is offline.', 'organizer_offline');
       } else if (msg.type === 'ERROR') {
         const errors = new Map([
           ['RATE_LIMITED', 'Too many attempts. Try again later.'],
@@ -907,7 +944,11 @@ async function initGuestApp() {
           ['SPACE_EXPIRED', 'This space has expired.'],
           ['PARTICIPANT_LIMIT_REACHED', 'This space is full.'],
         ]);
-        stop(errors.get(msg.code) || 'Could not join the space. Check the link and code.');
+        const reasonMap = new Map([
+          ['SPACE_CLOSED', 'space_closed'],
+          ['SPACE_EXPIRED', 'space_expired'],
+        ]);
+        stop(errors.get(msg.code) || 'Could not join the space. Check the link and code.', reasonMap.get(msg.code) || 'organizer_offline');
       }
     };
     ws.addEventListener('message', event => {

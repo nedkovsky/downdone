@@ -251,10 +251,36 @@ impl SpaceFileAvailabilityTracker {
     }
 
     pub fn invalidate_binding(&self, owner_device_id: &str, item_id: &str) {
+        self.invalidate_binding_with_min_sequence(owner_device_id, item_id, None);
+    }
+
+    pub fn invalidate_binding_with_min_sequence(
+        &self,
+        owner_device_id: &str,
+        item_id: &str,
+        min_next_sequence: Option<u64>,
+    ) {
         let mut st = self.state.lock().expect("availability lock");
         // Keep the sequence floor until this connection retires.
-        if st.reports_by_item_id.get(item_id).is_some_and(|r| r.owner_device_id == owner_device_id) {
+        if st
+            .reports_by_item_id
+            .get(item_id)
+            .is_some_and(|r| r.owner_device_id == owner_device_id)
+        {
             st.reports_by_item_id.remove(item_id);
+        }
+        if let Some(min_next) = min_next_sequence {
+            if min_next > 1 {
+                let floor = min_next - 1;
+                let sequences = st
+                    .sequences_by_owner
+                    .entry(owner_device_id.to_string())
+                    .or_default();
+                let entry = sequences.entry(item_id.to_string()).or_insert(0);
+                if floor > *entry {
+                    *entry = floor;
+                }
+            }
         }
     }
 

@@ -9,12 +9,40 @@ import {
   type DragGrant,
   type DragTarget,
 } from '../../../../../Server/signaling/public/assets/space-drag.js';
+import {
+  buildDeltaFrames,
+  computeSnapshotPageRanges,
+  decodeInvalidateFrame,
+  decodeReportFrame,
+  decodeSubscribeFrame,
+  encodeSessionFrame,
+  encodeSnapshotFrame,
+  FILE_STATUS_LIMITS,
+  FILE_STATUS_TYPES,
+  isValidPublicEntry,
+  peekFileStatusMessageType,
+  toLiveFileStatus,
+  type FileStatusInvalidateItem,
+  type FileStatusPublicEntry,
+  type FileStatusReportItem,
+  type SpaceFileStatusEvent,
+  type SpaceLiveFileStatus,
+} from '../../../../../Server/signaling/public/assets/space-file-status.js';
 import { createSpaceCursorHost, type CursorLink, type CursorPolicy } from './spaceCursorHost.ts';
 import { isDragToken } from './spaceGuest.ts';
 import { utf8Decode, utf8Encode, validateStunOnlyIceServers } from './crypto.ts';
 import type { SpaceHostEvent, startSpaceHost } from './spaceHost.ts';
 
 type Signal = Pick<Awaited<ReturnType<typeof startSpaceHost>>, 'offer' | 'sendIce'>;
+type PendingStatusSnapshot = {
+  snapshotId: bigint;
+  statusSeq: string;
+  accessGeneration: string;
+  entries: FileStatusPublicEntry[];
+  pageRanges: Array<{ start: number; end: number }>;
+  nextPageIndex: number;
+};
+
 type Channel = {
   binding: string;
   pc: RTCPeerConnection;
@@ -27,6 +55,18 @@ type Channel = {
   cursorSupported?: boolean;
   dragSupported?: boolean;
   zoneDragSupported?: boolean;
+  fileStatusSupported?: boolean;
+  fileStatusSubscribed?: boolean;
+  fileStatusCheckSessionId?: string;
+  fileStatusGeneration?: string;
+  fileStatusPendingSnapshot?: PendingStatusSnapshot;
+  fileStatusQueue: Array<Uint8Array<ArrayBuffer>>;
+  fileStatusQueueHead: number;
+  fileStatusQueueBytes: number;
+  fileStatusNeedsResync?: boolean;
+  fileStatusMaxFrameBytes: number;
+  fileStatusQueuedFrames: number;
+  fileStatusChain: Promise<void>;
   dragSubscribed?: boolean;
   zoneDragSubscribed?: boolean;
   lastPreview?: bigint;
@@ -136,6 +176,120 @@ export type DragHostClock = {
   schedule?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   cancel?: (id: ReturnType<typeof setTimeout>) => void;
 };
+export type SpaceFileStatusHostMetrics = {
+  documentLoads: number;
+  documentWrites: number;
+  snapshotFramesSent: number;
+  deltaFramesSent: number;
+  bytesSent: number;
+  maxSubscriberQueueFrames: number;
+  maxSubscriberQueueBytes: number;
+  subscriberQueueOverflows: number;
+  acceptedReports: number;
+  rejectedReports: number;
+};
+
+export type FileStatusBackendMetrics = {
+  documentLoads: number;
+  documentWrites: number;
+  acceptedReports: number;
+  rejectedReports: number;
+};
+
+export type FileStatusSyncResult = {
+  accessGeneration: string;
+  generationChanged: boolean;
+  changedEntries: FileStatusPublicEntry[];
+  removedItemIds: string[];
+  snapshotEntries: FileStatusPublicEntry[];
+  newOrganizerItemIds: string[];
+  metrics: FileStatusBackendMetrics;
+};
+
+export type FileStatusSubscribeResult = {
+  accessGeneration: string;
+  checkSessionId: string;
+  isNewOwnerSession: boolean;
+  ownerChangedEntries: FileStatusPublicEntry[];
+  snapshotEntries: FileStatusPublicEntry[];
+  metrics: FileStatusBackendMetrics;
+};
+
+export type FileStatusDeltaResult = {
+  accessGeneration: string;
+  changedEntries: FileStatusPublicEntry[];
+  removedItemIds: string[];
+  metrics: FileStatusBackendMetrics;
+};
+
+export type FileStatusReverifyBeginResult = {
+  batchId: string;
+  accessGeneration: string;
+  invalidatedEntries: FileStatusPublicEntry[];
+  jobCount: number;
+};
+
+export type FileStatusPolicy = {
+  hostSessionId?: string;
+  openSession(request: { spaceId: string; hostSessionId: string }): Promise<FileStatusSyncResult>;
+  closeSession(request: { spaceId: string; hostSessionId: string }): Promise<void>;
+  syncCatalog(request: {
+    spaceId: string;
+    hostSessionId: string;
+    forceGenerationReset?: boolean;
+  }): Promise<FileStatusSyncResult>;
+  subscribe(request: {
+    spaceId: string;
+    hostSessionId: string;
+    peerId: string;
+    peerKey: string;
+    connectionBinding: string;
+    accessGeneration: string;
+  }): Promise<FileStatusSubscribeResult>;
+  disconnectPeer(request: {
+    spaceId: string;
+    hostSessionId: string;
+    peerId: string;
+    connectionBinding: string;
+  }): Promise<FileStatusDeltaResult>;
+  report(request: {
+    spaceId: string;
+    hostSessionId: string;
+    peerId: string;
+    peerKey: string;
+    connectionBinding: string;
+    checkSessionId: string;
+    accessGeneration: string;
+    reports: FileStatusReportItem[];
+  }): Promise<FileStatusDeltaResult>;
+  invalidate(request: {
+    spaceId: string;
+    hostSessionId: string;
+    peerId: string;
+    peerKey: string;
+    connectionBinding: string;
+    checkSessionId: string;
+    accessGeneration: string;
+    items: FileStatusInvalidateItem[];
+  }): Promise<FileStatusDeltaResult>;
+  invalidateOrganizer(request: {
+    spaceId: string;
+    hostSessionId: string;
+    itemId: string;
+  }): Promise<FileStatusDeltaResult>;
+  beginOrganizerReverify(request: {
+    spaceId: string;
+    hostSessionId: string;
+    itemIds?: string[];
+  }): Promise<FileStatusReverifyBeginResult>;
+  runOrganizerReverify(request: {
+    spaceId: string;
+    hostSessionId: string;
+    batchId: string;
+  }): Promise<FileStatusDeltaResult>;
+  onFileStatus?: (event: SpaceFileStatusEvent) => void;
+};
+
 export type DragPolicy = {
   target(request: DragTargetRequest): Promise<DragTargetInfo>;
   operationTargets?: (request: DragOperationTargetsRequest) => Promise<DragOperationTargetsInfo>;
@@ -336,11 +490,17 @@ export function hostCatalogChannels(
   change?: (request: ChangeRequest) => Promise<string>,
   cursorPolicy?: CursorPolicy,
   dragPolicy?: DragPolicy,
+  fileStatusPolicy?: FileStatusPolicy,
 ) {
   const cursors = createSpaceCursorHost(spaceId, cursorPolicy);
   const dragEnabled = Boolean(dragPolicy && cursorPolicy && move);
   const zoneDragEnabled = Boolean(dragEnabled && zone && dragPolicy?.operationTargets);
   const organizerDragEnabled = Boolean(dragPolicy?.organizerTarget && dragPolicy?.organizerCommit);
+  const fileStatusEnabled = Boolean(fileStatusPolicy);
+  const hostSessionId = fileStatusPolicy?.hostSessionId ??
+    (typeof crypto?.randomUUID === 'function'
+      ? `fs-host-${crypto.randomUUID()}`
+      : `fs-host-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   const dragHost = createDragHost(dragPolicy?.initialDragToken ?? 0);
   const dragClockNow = dragPolicy?.clock?.now ?? (() => performance.now());
   const dragSchedule = dragPolicy?.clock?.schedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
@@ -358,7 +518,473 @@ export function hostCatalogChannels(
   let dragTimer: ReturnType<typeof setTimeout> | undefined;
   let dragTimerDeadline: bigint | undefined;
   let mutationChain = Promise.resolve();
+  let fileStatusMutationChain = Promise.resolve();
+  let fileStatusOpened = false;
+  let fileStatusGeneration: string | undefined;
+  let fileStatusSeq = 0n;
+  let fileStatusNextSnapshotId = 0n;
+  const lastPublicFileStatuses = new Map<string, FileStatusPublicEntry>();
+  const fileStatusMetricsState: SpaceFileStatusHostMetrics = {
+    documentLoads: 0,
+    documentWrites: 0,
+    snapshotFramesSent: 0,
+    deltaFramesSent: 0,
+    bytesSent: 0,
+    maxSubscriberQueueFrames: 0,
+    maxSubscriberQueueBytes: 0,
+    subscriberQueueOverflows: 0,
+    acceptedReports: 0,
+    rejectedReports: 0,
+  };
   let iceServers: RTCIceServer[] | undefined;
+
+  function emitFileStatusEvent(event: SpaceFileStatusEvent) {
+    if (!fileStatusPolicy?.onFileStatus) return;
+    try { fileStatusPolicy.onFileStatus(event); } catch { /* isolate optional UI consumers */ }
+  }
+
+  function applyBackendMetrics(metrics?: FileStatusBackendMetrics) {
+    if (!metrics) return;
+    if (Number.isFinite(metrics.documentLoads)) fileStatusMetricsState.documentLoads = metrics.documentLoads;
+    if (Number.isFinite(metrics.documentWrites)) fileStatusMetricsState.documentWrites = metrics.documentWrites;
+    if (Number.isFinite(metrics.acceptedReports)) fileStatusMetricsState.acceptedReports = metrics.acceptedReports;
+    if (Number.isFinite(metrics.rejectedReports)) fileStatusMetricsState.rejectedReports = metrics.rejectedReports;
+  }
+
+  function enqueueFileStatusMutation(fn: () => Promise<void>): Promise<void> {
+    const task = fileStatusMutationChain.then(fn, fn);
+    fileStatusMutationChain = task.then(() => {}, () => {});
+    return task;
+  }
+
+  function resetSubscriberFileStatus(ch: Channel) {
+    ch.fileStatusSubscribed = false;
+    ch.fileStatusCheckSessionId = undefined;
+    ch.fileStatusGeneration = undefined;
+    ch.fileStatusPendingSnapshot = undefined;
+    ch.fileStatusQueue.length = 0;
+    ch.fileStatusQueueHead = 0;
+    ch.fileStatusQueueBytes = 0;
+    ch.fileStatusNeedsResync = false;
+  }
+
+  function broadcastFileStatusDelta(
+    accessGeneration: string,
+    changedEntries: FileStatusPublicEntry[],
+    removedItemIds: string[],
+    excludingSubscriberId?: string,
+  ) {
+    if (closed || (changedEntries.length === 0 && removedItemIds.length === 0)) return;
+    const validChanged = changedEntries.filter(isValidPublicEntry);
+    if (validChanged.length === 0 && removedItemIds.length === 0) return;
+
+    for (const entry of validChanged) {
+      lastPublicFileStatuses.set(entry.item_id, entry);
+    }
+    for (const id of removedItemIds) {
+      lastPublicFileStatuses.delete(id);
+    }
+
+    let targetLimit: number = FILE_STATUS_LIMITS.maxFrameBytes;
+    const subscriberIds = [...channels.keys()];
+    for (const id of subscriberIds) {
+      if (id === excludingSubscriberId) continue;
+      const ch = channels.get(id);
+      if (!ch || !ch.completed || !ch.fileStatusSubscribed || ch.fileStatusGeneration !== accessGeneration) {
+        continue;
+      }
+      targetLimit = Math.min(targetLimit, Math.max(512, ch.fileStatusMaxFrameBytes));
+    }
+
+    const built = buildDeltaFrames({
+      spaceId,
+      accessGeneration,
+      startSeq: fileStatusSeq.toString(),
+      entries: validChanged,
+      removedItemIds,
+      maxFrameBytes: targetLimit,
+    });
+    if (!built) return;
+    fileStatusSeq = BigInt(built.endSeq);
+
+    const liveChanged: SpaceLiveFileStatus[] = [];
+    for (const entry of validChanged) {
+      const live = toLiveFileStatus(entry);
+      if (live) liveChanged.push(live);
+    }
+    emitFileStatusEvent({
+      type: 'updated',
+      changed: liveChanged,
+      removedItemIds: removedItemIds.slice(),
+      accessGeneration,
+      statusSeq: built.endSeq,
+    });
+
+    if (built.frames.length === 0) return;
+    const failed: Array<{ id: string; binding: string }> = [];
+    for (const id of subscriberIds) {
+      if (id === excludingSubscriberId) continue;
+      const ch = channels.get(id);
+      if (!ch || !ch.completed || !ch.fileStatusSubscribed || ch.fileStatusGeneration !== accessGeneration) {
+        continue;
+      }
+      if (!enqueueFileStatusDeltas(id, ch, built.frames)) {
+        failed.push({ id, binding: ch.binding });
+      }
+    }
+    for (const { id, binding } of failed) {
+      if (channels.get(id)?.binding === binding) remove(id);
+    }
+  }
+
+  function startFileStatusSnapshot(id: string, ch: Channel, accessGeneration: string) {
+    if (closed || channels.get(id) !== ch || !ch.fileStatusSubscribed) return;
+    const sortedIds = [...lastPublicFileStatuses.keys()].sort();
+    const entries: FileStatusPublicEntry[] = [];
+    for (const itemId of sortedIds) {
+      const entry = lastPublicFileStatuses.get(itemId);
+      if (entry) entries.push(entry);
+    }
+    fileStatusNextSnapshotId += 1n;
+    const snapshotId = fileStatusNextSnapshotId;
+    const statusSeq = fileStatusSeq.toString();
+    const ranges = computeSnapshotPageRanges({
+      spaceId,
+      accessGeneration,
+      snapshotId: snapshotId.toString(),
+      statusSeq,
+      entries,
+      maxFrameBytes: ch.fileStatusMaxFrameBytes,
+    });
+    if (!ranges) return;
+    ch.fileStatusNeedsResync = false;
+    ch.fileStatusQueue.length = 0;
+    ch.fileStatusQueueHead = 0;
+    ch.fileStatusQueueBytes = 0;
+    ch.fileStatusPendingSnapshot = {
+      snapshotId,
+      statusSeq,
+      accessGeneration,
+      entries,
+      pageRanges: ranges,
+      nextPageIndex: 0,
+    };
+    pumpFileStatusSubscriber(id, ch.binding);
+  }
+
+  function setChannelLowThreshold(dc: RTCDataChannel, bytes: number) {
+    try {
+      if ('bufferedAmountLowThreshold' in dc) {
+        dc.bufferedAmountLowThreshold = bytes;
+      }
+    } catch {}
+  }
+
+  function enqueueFileStatusDeltas(
+    id: string,
+    ch: Channel,
+    frames: Array<Uint8Array<ArrayBuffer>>,
+  ): boolean {
+    if (!ch.fileStatusSubscribed || ch.fileStatusNeedsResync) return true;
+    const highWater = FILE_STATUS_LIMITS.transportHighWaterBytes;
+    const maxFrames = FILE_STATUS_LIMITS.maxSubscriberQueueFrames;
+    const maxBytes = FILE_STATUS_LIMITS.maxSubscriberQueueBytes;
+
+    for (const frame of frames) {
+      const queueEmpty = ch.fileStatusQueueHead >= ch.fileStatusQueue.length;
+      if (!ch.fileStatusPendingSnapshot && queueEmpty && ch.dc.bufferedAmount + frame.byteLength <= highWater) {
+        if (ch.dc.readyState !== 'open') return false;
+        try {
+          ch.dc.send(frame);
+          fileStatusMetricsState.deltaFramesSent += 1;
+          fileStatusMetricsState.bytesSent += frame.byteLength;
+        } catch {
+          return false;
+        }
+        continue;
+      }
+      const queuedCount = ch.fileStatusQueue.length - ch.fileStatusQueueHead;
+      if (queuedCount + 1 > maxFrames || ch.fileStatusQueueBytes + frame.byteLength > maxBytes) {
+        ch.fileStatusPendingSnapshot = undefined;
+        ch.fileStatusQueue.length = 0;
+        ch.fileStatusQueueHead = 0;
+        ch.fileStatusQueueBytes = 0;
+        ch.fileStatusNeedsResync = true;
+        fileStatusMetricsState.subscriberQueueOverflows += 1;
+        setChannelLowThreshold(ch.dc, highWater / 2);
+        return true;
+      }
+      ch.fileStatusQueue.push(frame);
+      ch.fileStatusQueueBytes += frame.byteLength;
+      const newCount = ch.fileStatusQueue.length - ch.fileStatusQueueHead;
+      if (newCount > fileStatusMetricsState.maxSubscriberQueueFrames) {
+        fileStatusMetricsState.maxSubscriberQueueFrames = newCount;
+      }
+      if (ch.fileStatusQueueBytes > fileStatusMetricsState.maxSubscriberQueueBytes) {
+        fileStatusMetricsState.maxSubscriberQueueBytes = ch.fileStatusQueueBytes;
+      }
+      setChannelLowThreshold(ch.dc, highWater / 2);
+    }
+    pumpFileStatusSubscriber(id, ch.binding);
+    return true;
+  }
+
+  function pumpFileStatusSubscriber(id: string, binding: string) {
+    const ch = channels.get(id);
+    if (closed || !ch || ch.binding !== binding || !ch.fileStatusSubscribed) return;
+    if (ch.dc.readyState !== 'open') return;
+    const highWater = FILE_STATUS_LIMITS.transportHighWaterBytes;
+
+    if (ch.fileStatusNeedsResync) {
+      if (ch.dc.bufferedAmount <= highWater / 2 && ch.fileStatusGeneration) {
+        startFileStatusSnapshot(id, ch, ch.fileStatusGeneration);
+      } else {
+        setChannelLowThreshold(ch.dc, highWater / 2);
+      }
+      return;
+    }
+
+    while (ch.fileStatusPendingSnapshot &&
+           ch.fileStatusPendingSnapshot.nextPageIndex < ch.fileStatusPendingSnapshot.pageRanges.length) {
+      const snap = ch.fileStatusPendingSnapshot;
+      const range = snap.pageRanges[snap.nextPageIndex];
+      const slice = snap.entries.slice(range.start, range.end);
+      const data = encodeSnapshotFrame({
+        space_id: spaceId,
+        access_generation: snap.accessGeneration,
+        snapshot_id: snap.snapshotId.toString(),
+        status_seq: snap.statusSeq,
+        page_index: snap.nextPageIndex,
+        total_pages: snap.pageRanges.length,
+        entries: slice,
+      }, ch.fileStatusMaxFrameBytes);
+      if (!data) {
+        ch.fileStatusPendingSnapshot = undefined;
+        ch.fileStatusNeedsResync = true;
+        return;
+      }
+      if (snap.nextPageIndex > 0 && ch.dc.bufferedAmount + data.byteLength > highWater) {
+        setChannelLowThreshold(ch.dc, highWater / 2);
+        return;
+      }
+      try {
+        ch.dc.send(data);
+        fileStatusMetricsState.snapshotFramesSent += 1;
+        fileStatusMetricsState.bytesSent += data.byteLength;
+      } catch {
+        if (channels.get(id)?.binding === binding) remove(id);
+        return;
+      }
+      snap.nextPageIndex += 1;
+      if (snap.nextPageIndex >= snap.pageRanges.length) {
+        ch.fileStatusPendingSnapshot = undefined;
+      }
+    }
+
+    while (ch.fileStatusQueueHead < ch.fileStatusQueue.length) {
+      const frame = ch.fileStatusQueue[ch.fileStatusQueueHead];
+      if (ch.dc.bufferedAmount + frame.byteLength > highWater) {
+        setChannelLowThreshold(ch.dc, highWater / 2);
+        break;
+      }
+      try {
+        ch.dc.send(frame);
+        fileStatusMetricsState.deltaFramesSent += 1;
+        fileStatusMetricsState.bytesSent += frame.byteLength;
+      } catch {
+        if (channels.get(id)?.binding === binding) remove(id);
+        return;
+      }
+      ch.fileStatusQueueHead += 1;
+      ch.fileStatusQueueBytes -= frame.byteLength;
+    }
+    if (ch.fileStatusQueueHead >= ch.fileStatusQueue.length) {
+      ch.fileStatusQueue.length = 0;
+      ch.fileStatusQueueHead = 0;
+      ch.fileStatusQueueBytes = 0;
+    } else if (ch.fileStatusQueueHead >= 32) {
+      ch.fileStatusQueue.splice(0, ch.fileStatusQueueHead);
+      ch.fileStatusQueueHead = 0;
+    }
+  }
+
+  function applyFileStatusSyncResult(result: FileStatusSyncResult) {
+    if (closed) return;
+    applyBackendMetrics(result.metrics);
+    if (result.generationChanged || fileStatusGeneration === undefined || fileStatusGeneration !== result.accessGeneration) {
+      const genChanged = fileStatusGeneration !== undefined && fileStatusGeneration !== result.accessGeneration;
+      fileStatusGeneration = result.accessGeneration;
+      if (genChanged || result.generationChanged) {
+        for (const ch of channels.values()) {
+          resetSubscriberFileStatus(ch);
+        }
+      }
+      lastPublicFileStatuses.clear();
+      const liveMap: Record<string, SpaceLiveFileStatus> = Object.create(null);
+      for (const entry of result.snapshotEntries) {
+        if (!isValidPublicEntry(entry)) continue;
+        lastPublicFileStatuses.set(entry.item_id, entry);
+        const live = toLiveFileStatus(entry);
+        if (live) liveMap[live.itemId] = live;
+      }
+      emitFileStatusEvent({
+        type: 'snapshot',
+        statuses: liveMap,
+        accessGeneration: result.accessGeneration,
+        statusSeq: fileStatusSeq.toString(),
+      });
+    } else if (result.changedEntries.length > 0 || result.removedItemIds.length > 0) {
+      broadcastFileStatusDelta(
+        result.accessGeneration,
+        result.changedEntries,
+        result.removedItemIds,
+      );
+    }
+  }
+
+  function runOrganizerReverifyInternal(itemIds?: string[]): Promise<void> {
+    if (!fileStatusEnabled || closed) return Promise.resolve();
+    return enqueueFileStatusMutation(async () => {
+      if (closed || !fileStatusPolicy) return;
+      if (!fileStatusOpened) {
+        try {
+          const opened = await fileStatusPolicy.openSession({ spaceId, hostSessionId });
+          if (closed) return;
+          fileStatusOpened = true;
+          applyFileStatusSyncResult(opened);
+        } catch {
+          return;
+        }
+      }
+      let begin: FileStatusReverifyBeginResult;
+      try {
+        begin = await fileStatusPolicy.beginOrganizerReverify({
+          spaceId,
+          hostSessionId,
+          ...(itemIds !== undefined ? { itemIds } : {}),
+        });
+      } catch {
+        return;
+      }
+      if (closed) return;
+      if (begin.invalidatedEntries.length > 0) {
+        broadcastFileStatusDelta(begin.accessGeneration, begin.invalidatedEntries, []);
+      }
+      if (begin.jobCount === 0) return;
+      // Release mutation queue while off-thread SHA-256 runs? Keep batch order serialized on commit.
+      const runPromise = fileStatusPolicy.runOrganizerReverify({
+        spaceId,
+        hostSessionId,
+        batchId: begin.batchId,
+      });
+      void runPromise.then(delta => {
+        if (closed) return;
+        void enqueueFileStatusMutation(async () => {
+          if (closed) return;
+          applyBackendMetrics(delta.metrics);
+          if (delta.changedEntries.length > 0 || delta.removedItemIds.length > 0) {
+            broadcastFileStatusDelta(
+              delta.accessGeneration,
+              delta.changedEntries,
+              delta.removedItemIds,
+            );
+          }
+        });
+      }).catch(() => {});
+    });
+  }
+
+  function reverifyOrganizerFiles(itemIds?: string[]): Promise<void> {
+    if (!fileStatusEnabled || closed) return Promise.resolve();
+    return enqueueFileStatusMutation(async () => {
+      if (closed || !fileStatusPolicy) return;
+      if (!fileStatusOpened) {
+        try {
+          const opened = await fileStatusPolicy.openSession({ spaceId, hostSessionId });
+          if (closed) return;
+          fileStatusOpened = true;
+          applyFileStatusSyncResult(opened);
+        } catch {
+          return;
+        }
+      }
+      let begin: FileStatusReverifyBeginResult;
+      try {
+        begin = await fileStatusPolicy.beginOrganizerReverify({
+          spaceId,
+          hostSessionId,
+          ...(itemIds !== undefined ? { itemIds } : {}),
+        });
+      } catch {
+        return;
+      }
+      if (closed) return;
+      if (begin.invalidatedEntries.length > 0) {
+        broadcastFileStatusDelta(begin.accessGeneration, begin.invalidatedEntries, []);
+      }
+      if (begin.jobCount === 0) return;
+      let delta: FileStatusDeltaResult;
+      try {
+        delta = await fileStatusPolicy.runOrganizerReverify({
+          spaceId,
+          hostSessionId,
+          batchId: begin.batchId,
+        });
+      } catch {
+        return;
+      }
+      if (closed) return;
+      applyBackendMetrics(delta.metrics);
+      if (delta.changedEntries.length > 0 || delta.removedItemIds.length > 0) {
+        broadcastFileStatusDelta(
+          delta.accessGeneration,
+          delta.changedEntries,
+          delta.removedItemIds,
+        );
+      }
+    });
+  }
+
+  function invalidateOrganizerBinding(itemId: string): Promise<void> {
+    if (!fileStatusEnabled || closed) return Promise.resolve();
+    return enqueueFileStatusMutation(async () => {
+      if (closed || !fileStatusPolicy || !fileStatusOpened) return;
+      try {
+        const delta = await fileStatusPolicy.invalidateOrganizer({
+          spaceId,
+          hostSessionId,
+          itemId,
+        });
+        if (closed) return;
+        applyBackendMetrics(delta.metrics);
+        if (delta.changedEntries.length > 0 || delta.removedItemIds.length > 0) {
+          broadcastFileStatusDelta(
+            delta.accessGeneration,
+            delta.changedEntries,
+            delta.removedItemIds,
+          );
+        }
+      } catch {}
+    });
+  }
+
+  function syncFileStatusOnCatalogChange(forceGenerationReset = false) {
+    if (!fileStatusEnabled || closed || !fileStatusPolicy) return;
+    void enqueueFileStatusMutation(async () => {
+      if (closed || !fileStatusPolicy) return;
+      try {
+        const result = fileStatusOpened
+          ? await fileStatusPolicy.syncCatalog({ spaceId, hostSessionId, forceGenerationReset })
+          : await fileStatusPolicy.openSession({ spaceId, hostSessionId });
+        if (closed) return;
+        fileStatusOpened = true;
+        applyFileStatusSyncResult(result);
+        if (result.newOrganizerItemIds.length > 0) {
+          void runOrganizerReverifyInternal(result.newOrganizerItemIds);
+        }
+      } catch {}
+    });
+  }
 
   function emitLocalDrag(
     status: HostDragEvent['status'],
@@ -552,6 +1178,29 @@ export function hostCatalogChannels(
     const old = channels.get(id);
     if (!old) return;
     channels.delete(id);
+    if (fileStatusEnabled && old.fileStatusCheckSessionId && !closed) {
+      const oldBinding = old.binding;
+      void enqueueFileStatusMutation(async () => {
+        if (closed || !fileStatusPolicy || !fileStatusOpened) return;
+        try {
+          const delta = await fileStatusPolicy.disconnectPeer({
+            spaceId,
+            hostSessionId,
+            peerId: id,
+            connectionBinding: oldBinding,
+          });
+          if (closed) return;
+          applyBackendMetrics(delta.metrics);
+          if (delta.changedEntries.length > 0 || delta.removedItemIds.length > 0) {
+            broadcastFileStatusDelta(
+              delta.accessGeneration,
+              delta.changedEntries,
+              delta.removedItemIds,
+            );
+          }
+        } catch {}
+      });
+    }
     for (const grant of dragHost.cancel(old.binding)) releaseDrag(grant);
     scheduleDragTimer();
     old.cursor?.close();
@@ -637,6 +1286,9 @@ export function hostCatalogChannels(
     const next = BigInt(revision);
     if (next <= latest) return false;
     latest = next;
+    if (fileStatusEnabled) {
+      syncFileStatusOnCatalogChange(false);
+    }
     if (priorityPeerId) {
       const priority = channels.get(priorityPeerId);
       if (priority) announce(priorityPeerId, priority);
@@ -684,9 +1336,25 @@ export function hostCatalogChannels(
         else stop();
       }
     }
-    channels.set(peerId, { binding, pc, dc, peerKey, timer, notifyChain: Promise.resolve(), receive(event) {
-      queue = queue.then(() => receive(event)).catch(stop);
-    } });
+    channels.set(peerId, {
+      binding, pc, dc, peerKey, timer,
+      fileStatusQueue: [],
+      fileStatusQueueHead: 0,
+      fileStatusQueueBytes: 0,
+      fileStatusMaxFrameBytes: FILE_STATUS_LIMITS.maxFrameBytes,
+      fileStatusQueuedFrames: 0,
+      fileStatusChain: Promise.resolve(),
+      notifyChain: Promise.resolve(),
+      receive(event) {
+        queue = queue.then(() => receive(event)).catch(stop);
+      },
+    });
+    if (fileStatusEnabled) {
+      dc.onbufferedamountlow = () => {
+        if (!active()) return;
+        pumpFileStatusSubscriber(peerId, binding);
+      };
+    }
     pc.onicecandidate = ({ candidate }) => {
       if (!active() || !candidate?.candidate || relay.test(candidate.candidate)) return;
       try { signal.sendIce(peerId, candidate); } catch { stop(); }
@@ -1179,14 +1847,19 @@ export function hostCatalogChannels(
           !isRevision(snapshot.access_generation) || !Array.isArray(snapshot.zones) ||
           (snapshot.zone_commands_version !== undefined && snapshot.zone_commands_version !== 1) ||
           (snapshot.drag_version !== undefined && snapshot.drag_version !== 1) ||
-          (snapshot.zone_drag_version !== undefined && snapshot.zone_drag_version !== 1))) return stop();
+          (snapshot.zone_drag_version !== undefined && snapshot.zone_drag_version !== 1) ||
+          (snapshot.file_status_version !== undefined && snapshot.file_status_version !== 1))) return stop();
       if (version === 1 && (snapshot.catalog_version === 2 || snapshot.zones !== undefined ||
           snapshot.zone_commands_version !== undefined || snapshot.drag_version !== undefined ||
-          snapshot.zone_drag_version !== undefined)) return stop();
+          snapshot.zone_drag_version !== undefined || snapshot.file_status_version !== undefined)) return stop();
       const { next } = snapshot;
       if (next !== undefined && (!Number.isSafeInteger(next) || next <= snapshot.offset ||
           next > (version === 2 ? 40000 : 20000))) return stop();
       let stripped = false;
+      if (!fileStatusEnabled && snapshot.file_status_version !== undefined) {
+        delete snapshot.file_status_version;
+        stripped = true;
+      }
       if (!dragEnabled && (snapshot.drag_version !== undefined || snapshot.zone_drag_version !== undefined)) {
         delete snapshot.drag_version;
         delete snapshot.zone_drag_version;
@@ -1222,6 +1895,12 @@ export function hostCatalogChannels(
       channel.zoneDragSupported = zoneDragEnabled && channel.dragSupported &&
         zoneCommandsAdvertised && snapshot.zone_drag_version === 1 &&
         (snapshot.offset === 0 || channel.zoneDragSupported === true);
+      channel.fileStatusSupported = fileStatusEnabled && version === 2 &&
+        snapshot.file_status_version === 1 &&
+        (snapshot.offset === 0 || channel.fileStatusSupported === true);
+      if (!channel.fileStatusSupported && channel.fileStatusSubscribed) {
+        resetSubscriberFileStatus(channel);
+      }
       if (!channel.cursorSupported) {
         channel.cursor?.close();
         channel.cursor = undefined;
@@ -1262,9 +1941,206 @@ export function hostCatalogChannels(
       if (channel.notified === undefined || sent > channel.notified) channel.notified = sent;
       announce(peerId, channel);
     }
+    async function processFileStatusFrame(type: string, data: ArrayBuffer) {
+      if (closed || !active() || !fileStatusEnabled || !fileStatusPolicy) return;
+      const ch = channels.get(peerId);
+      if (!ch || ch.catalogVersion !== 2 || !ch.completed || !ch.fileStatusSupported) return;
+      const maxNegotiated = Math.min(
+        FILE_STATUS_LIMITS.maxFrameBytes,
+        pc.sctp?.maxMessageSize && pc.sctp.maxMessageSize > 0
+          ? Math.floor(pc.sctp.maxMessageSize)
+          : FILE_STATUS_LIMITS.maxFrameBytes,
+      );
+      if (type === FILE_STATUS_TYPES.SUBSCRIBE) {
+        const sub = decodeSubscribeFrame(data, Math.min(FILE_STATUS_LIMITS.maxControlFrameBytes, maxNegotiated));
+        if (!sub) return;
+        await enqueueFileStatusMutation(async () => {
+          const cur = channels.get(peerId);
+          if (closed || !active() || !cur || cur.binding !== binding || !cur.completed ||
+              !cur.fileStatusSupported || !fileStatusPolicy) {
+            return;
+          }
+          if (!fileStatusOpened) {
+            try {
+              const opened = await fileStatusPolicy.openSession({ spaceId, hostSessionId });
+              if (closed) return;
+              fileStatusOpened = true;
+              applyFileStatusSyncResult(opened);
+            } catch {
+              return;
+            }
+          }
+          let res: FileStatusSubscribeResult;
+          try {
+            res = await fileStatusPolicy.subscribe({
+              spaceId,
+              hostSessionId,
+              peerId,
+              peerKey,
+              connectionBinding: binding,
+              accessGeneration: sub.access_generation,
+            });
+          } catch {
+            return;
+          }
+          const still = channels.get(peerId);
+          if (closed || !active() || !still || still.binding !== binding || !still.completed ||
+              !still.fileStatusSupported || still.sentGeneration !== res.accessGeneration) {
+            return;
+          }
+          applyBackendMetrics(res.metrics);
+          still.fileStatusMaxFrameBytes = maxNegotiated;
+          still.fileStatusCheckSessionId = res.checkSessionId;
+          still.fileStatusGeneration = res.accessGeneration;
+          still.fileStatusSubscribed = true;
+
+          // Keep lastPublicFileStatuses authoritative with backend snapshot on initial open/new owner.
+          for (const entry of res.snapshotEntries) {
+            if (isValidPublicEntry(entry)) lastPublicFileStatuses.set(entry.item_id, entry);
+          }
+          if (res.isNewOwnerSession && res.ownerChangedEntries.length > 0) {
+            broadcastFileStatusDelta(
+              res.accessGeneration,
+              res.ownerChangedEntries,
+              [],
+              peerId,
+            );
+          }
+          const sessionFrame = encodeSessionFrame({
+            space_id: spaceId,
+            access_generation: res.accessGeneration,
+            check_session_id: res.checkSessionId,
+          }, Math.min(FILE_STATUS_LIMITS.maxControlFrameBytes, maxNegotiated));
+          if (sessionFrame && still.dc.readyState === 'open') {
+            try {
+              still.dc.send(sessionFrame);
+              fileStatusMetricsState.bytesSent += sessionFrame.byteLength;
+            } catch {
+              if (channels.get(peerId)?.binding === binding) remove(peerId);
+              return;
+            }
+          }
+          startFileStatusSnapshot(peerId, still, res.accessGeneration);
+        });
+        return;
+      }
+      if (type === FILE_STATUS_TYPES.REPORT) {
+        const frame = decodeReportFrame(data, Math.min(FILE_STATUS_LIMITS.maxFrameBytes, Math.max(ch.fileStatusMaxFrameBytes, 1)));
+        if (!frame || frame.space_id !== spaceId) {
+          fileStatusMetricsState.rejectedReports += 1;
+          return;
+        }
+        await enqueueFileStatusMutation(async () => {
+          const cur = channels.get(peerId);
+          if (closed || !active() || !cur || cur.binding !== binding || !cur.fileStatusSubscribed ||
+              !cur.fileStatusCheckSessionId || cur.fileStatusGeneration !== frame.access_generation ||
+              cur.fileStatusCheckSessionId !== frame.check_session_id || !fileStatusPolicy) {
+            fileStatusMetricsState.rejectedReports += 1;
+            return;
+          }
+          let delta: FileStatusDeltaResult;
+          try {
+            delta = await fileStatusPolicy.report({
+              spaceId,
+              hostSessionId,
+              peerId,
+              peerKey,
+              connectionBinding: binding,
+              checkSessionId: cur.fileStatusCheckSessionId,
+              accessGeneration: cur.fileStatusGeneration,
+              reports: frame.reports,
+            });
+          } catch {
+            fileStatusMetricsState.rejectedReports += 1;
+            return;
+          }
+          if (closed) return;
+          applyBackendMetrics(delta.metrics);
+          if (delta.changedEntries.length > 0 || delta.removedItemIds.length > 0) {
+            broadcastFileStatusDelta(
+              delta.accessGeneration,
+              delta.changedEntries,
+              delta.removedItemIds,
+            );
+          }
+        });
+        return;
+      }
+      if (type === FILE_STATUS_TYPES.INVALIDATE) {
+        const frame = decodeInvalidateFrame(data, Math.min(FILE_STATUS_LIMITS.maxInvalidateFrameBytes, Math.max(ch.fileStatusMaxFrameBytes, 1)));
+        if (!frame || frame.space_id !== spaceId) {
+          fileStatusMetricsState.rejectedReports += 1;
+          return;
+        }
+        await enqueueFileStatusMutation(async () => {
+          const cur = channels.get(peerId);
+          if (closed || !active() || !cur || cur.binding !== binding || !cur.fileStatusSubscribed ||
+              !cur.fileStatusCheckSessionId || cur.fileStatusGeneration !== frame.access_generation ||
+              cur.fileStatusCheckSessionId !== frame.check_session_id || !fileStatusPolicy) {
+            fileStatusMetricsState.rejectedReports += 1;
+            return;
+          }
+          let delta: FileStatusDeltaResult;
+          try {
+            delta = await fileStatusPolicy.invalidate({
+              spaceId,
+              hostSessionId,
+              peerId,
+              peerKey,
+              connectionBinding: binding,
+              checkSessionId: cur.fileStatusCheckSessionId,
+              accessGeneration: cur.fileStatusGeneration,
+              items: frame.items,
+            });
+          } catch {
+            fileStatusMetricsState.rejectedReports += 1;
+            return stop();
+          }
+          if (closed) return;
+          applyBackendMetrics(delta.metrics);
+          if (delta.changedEntries.length > 0 || delta.removedItemIds.length > 0) {
+            broadcastFileStatusDelta(
+              delta.accessGeneration,
+              delta.changedEntries,
+              delta.removedItemIds,
+            );
+          }
+        });
+        return;
+      }
+    }
     dc.onmessage = ({ data }) => {
       if (!active()) return;
-      if (!verified || !(data instanceof ArrayBuffer) || data.byteLength > 4096 || queued >= 16) return stop();
+      if (!verified || !(data instanceof ArrayBuffer)) return stop();
+      // Route SPACE_FILE_STATUS_* frames BEFORE the 4 KiB / 16-frame catalog guard
+      // so 32 KiB report batches never close the channel or stall catalog/drag frames.
+      const fileStatusType = peekFileStatusMessageType(data, FILE_STATUS_LIMITS.maxFrameBytes);
+      if (fileStatusType !== null) {
+        const ch = channels.get(peerId);
+        // A lost invalidation could leave a replaced original marked available.
+        if (ch && ch.fileStatusQueuedFrames >= 128 && fileStatusType === FILE_STATUS_TYPES.INVALIDATE) {
+          fileStatusMetricsState.rejectedReports += 1;
+          return stop();
+        }
+        if (!ch || !fileStatusEnabled || ch.fileStatusQueuedFrames >= 128) {
+          if (fileStatusType === FILE_STATUS_TYPES.REPORT || fileStatusType === FILE_STATUS_TYPES.INVALIDATE) {
+            fileStatusMetricsState.rejectedReports += 1;
+          }
+          return;
+        }
+        ch.fileStatusQueuedFrames += 1;
+        ch.fileStatusChain = ch.fileStatusChain
+          .then(() => processFileStatusFrame(fileStatusType, data))
+          .catch(() => {})
+          .finally(() => {
+            const cur = channels.get(peerId);
+            if (cur && cur.binding === binding && cur.fileStatusQueuedFrames > 0) {
+              cur.fileStatusQueuedFrames -= 1;
+            }
+          });
+        return ch.fileStatusChain;
+      }
+      if (data.byteLength > 4096 || queued >= 16) return stop();
       // A move and a resync may cross in flight. Preserve wire ordering while
       // bounding the number of outstanding frames per connection.
       queued++;
@@ -1606,6 +2482,16 @@ export function hostCatalogChannels(
     for (const grant of dragHost.clear()) releaseDrag(grant);
     organizerLastPreview = undefined;
     organizerDragGeneration = undefined;
+    if (fileStatusEnabled) {
+      const hadEntries = lastPublicFileStatuses.size > 0 || fileStatusOpened;
+      lastPublicFileStatuses.clear();
+      fileStatusGeneration = undefined;
+      fileStatusOpened = false;
+      if (hadEntries) emitFileStatusEvent({ type: 'cleared', reason: 'organizer_offline' });
+      try {
+        void Promise.resolve(fileStatusPolicy!.closeSession({ spaceId, hostSessionId })).catch(() => {});
+      } catch {}
+    }
     cursors.close();
     iceServers = undefined;
     for (const id of [...channels.keys()]) remove(id);
@@ -1614,12 +2500,32 @@ export function hostCatalogChannels(
     switch (event.type) {
       case 'ready':
         iceServers = event.iceServers.length ? validateStunOnlyIceServers(event.iceServers) : [];
+        if (fileStatusEnabled && !closed) {
+          void runOrganizerReverifyInternal();
+        }
         break;
       case 'admitted': start(event.peerId, event.publicKeyB64); break;
       case 'answer': case 'ice': channels.get(event.peerId)?.receive(event); break;
       case 'left': remove(event.peerId); break;
       case 'ended': close(); break;
     }
+  }
+  function fileStatus(itemId: string): SpaceLiveFileStatus | null {
+    if (closed || !fileStatusEnabled) return null;
+    const entry = lastPublicFileStatuses.get(itemId);
+    return entry ? toLiveFileStatus(entry) : null;
+  }
+  function allFileStatuses(): Record<string, SpaceLiveFileStatus> {
+    const out: Record<string, SpaceLiveFileStatus> = Object.create(null);
+    if (closed || !fileStatusEnabled) return out;
+    for (const [itemId, entry] of lastPublicFileStatuses.entries()) {
+      const live = toLiveFileStatus(entry);
+      if (live) out[itemId] = live;
+    }
+    return out;
+  }
+  function fileStatusMetrics(): SpaceFileStatusHostMetrics {
+    return { ...fileStatusMetricsState };
   }
   return {
     handle,
@@ -1635,6 +2541,11 @@ export function hostCatalogChannels(
     activeDrags,
     displayPosition,
     displayZonePosition,
+    fileStatus,
+    allFileStatuses,
+    fileStatusMetrics,
+    reverifyOrganizerFiles,
+    invalidateOrganizerBinding,
     lastDragToken: () => dragHost.lastToken,
   };
 }

@@ -256,6 +256,19 @@ struct VerifySpaceHost {
                     "hostDeviceId": identity.deviceId,
                 ])
                 continue
+            case "list-members":
+                manager.reloadFromStore()
+                let members: [[String: Any]] = manager.spaces.first!.members
+                    .filter { $0.status == .approved }
+                    .map { m in
+                        ["deviceId": m.deviceId, "displayName": m.displayName,
+                         "role": m.role.rawValue, "isTemporary": m.isTemporaryGuest]
+                    }
+                try reply([
+                    "event": "MEMBERS-LIST",
+                    "membersJson": String(decoding: try JSONSerialization.data(withJSONObject: members), as: UTF8.self),
+                ])
+                continue
             case let line where line.hasPrefix("revoke-device "):
                 let targetId = String(line.dropFirst("revoke-device ".count))
                 try await manager.revokeHostedDevice(spaceId: id, deviceId: targetId)

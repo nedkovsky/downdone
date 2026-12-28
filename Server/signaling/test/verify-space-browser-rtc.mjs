@@ -1,5 +1,6 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { spawn, execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync, unlinkSync, statSync, utimesSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -1968,6 +1969,284 @@ try {
     await cdp.send('Target.closeTarget', { targetId: oTab.targetId });
     await oHost.stop();
     console.log('PASS Part 2E: zero CSP violations and zero uncaught exceptions');
+  }
+
+  // =========================================================================
+  // Part 2F: Real Chrome (unmodified space-app.js) ↔ Swift live file status
+  // =========================================================================
+  {
+    phaseTimer.refresh();
+    const fsTempDir = mkdtempSync(join(tmpdir(), 'dd-s42b-browser-rtc-'));
+    const fsChildren = [];
+    const spawnFs = (bin, args) => {
+      const p = spawn(bin, args, { stdio: ['pipe', 'pipe', 'inherit'] });
+      fsChildren.push(p);
+      children.push(p);
+      return p;
+    };
+    try {
+      const sha256Hex = buf => createHash('sha256').update(buf).digest('hex');
+      const orgContent = Buffer.from('chrome-interop-org-file-v1');
+      const orgMutated = Buffer.from('chrome-interop-org-MUTATED!');
+      const g1Content = Buffer.from('chrome-interop-guest-file-1');
+      const g1Mutated = Buffer.from('chrome-interop-guest-MUTATE');
+      const g2Content = Buffer.from('chrome-interop-guest-file-2');
+      const orgPath = join(fsTempDir, 'OrgDoc.txt');
+      const g1Path = join(fsTempDir, 'GuestOne.txt');
+      const g2Path = join(fsTempDir, 'GuestTwo.txt');
+      const g2MovedPath = join(fsTempDir, 'GuestTwoMoved.txt');
+      writeFileSync(orgPath, orgContent);
+      writeFileSync(g1Path, g1Content);
+      writeFileSync(g2Path, g2Content);
+      const fixedTime = new Date(1735400000000);
+      utimesSync(orgPath, fixedTime, fixedTime);
+      utimesSync(g1Path, fixedTime, fixedTime);
+      utimesSync(g2Path, fixedTime, fixedTime);
+      const orgMtime = Math.trunc(statSync(orgPath).mtimeMs);
+      const g1Mtime = Math.trunc(statSync(g1Path).mtimeMs);
+      const g2Mtime = Math.trunc(statSync(g2Path).mtimeMs);
+
+      const ownerIdent = JSON.parse(execFileSync(process.argv[3], ['--gen-identity'], { encoding: 'utf8' }).trim());
+      const fsHost = makeJsonClient(spawnFs(process.argv[2], [String(port)]), 'fs-browser-host');
+      fsHost.send('seed-file-status ' + JSON.stringify({
+        ownerDeviceId: ownerIdent.deviceId,
+        ownerPublicKeyB64: ownerIdent.publicKeyB64,
+        orgFilePath: orgPath,
+        orgFileSha256: sha256Hex(orgContent),
+        orgFileSize: orgContent.length,
+        orgFileMtimeMs: orgMtime,
+        guestFile1Path: null,
+        guestFile1Sha256: sha256Hex(g1Content),
+        guestFile1Size: g1Content.length,
+        guestFile2Sha256: sha256Hex(g2Content),
+        guestFile2Size: g2Content.length,
+      }));
+      const fsSeed = await fsHost.next(m => m.event === 'FILE-STATUS-SEEDED');
+
+      const joinWithSpaceApp = async (label) => {
+        const tab = await openTab(fsSeed.url);
+        await cdp.eval(`(async () => {
+          window.__ddFileStatusEvents = [];
+          const waitFor = (fn, ms = 12000) => new Promise((resolve, reject) => {
+            const start = performance.now();
+            const tick = () => {
+              if (fn()) return resolve();
+              if (performance.now() - start > ms) return reject(new Error('UI waitFor timeout'));
+              setTimeout(tick, 30);
+            };
+            tick();
+          });
+          await waitFor(() => !document.getElementById('space-join-card').hidden);
+          const card = document.getElementById('space-catalog-card');
+          card.addEventListener('space-file-status', ev => {
+            window.__ddFileStatusEvents.push(ev.detail);
+          });
+          document.getElementById('guest-name-input').value = ${JSON.stringify(label)};
+          document.getElementById('guest-pin-input').value = ${JSON.stringify(fsSeed.pin)};
+          document.getElementById('space-join-btn').click();
+          await waitFor(() => !card.hidden && card.isFileStatusSubscribed());
+          return true;
+        })()`, tab.sessionId);
+        return tab;
+      };
+
+      const waitChromeStatus = async (tab, itemId, availability, state, reason) => {
+        const res = await cdp.eval(`(async () => {
+          const card = document.getElementById('space-catalog-card');
+          const deadline = performance.now() + 10000;
+          while (performance.now() < deadline) {
+            const st = card.getLiveFileStatus(${JSON.stringify(itemId)});
+            if (st && st.effectiveAvailability === ${JSON.stringify(availability)} &&
+                st.verificationState === ${JSON.stringify(state)} &&
+                st.reason === ${JSON.stringify(reason)}) {
+              return st;
+            }
+            await new Promise(r => setTimeout(r, 25));
+          }
+          return card.getLiveFileStatus(${JSON.stringify(itemId)});
+        })()`, tab.sessionId);
+        assert.ok(res, `Chrome missing status for ${itemId}`);
+        assert.equal(res.effectiveAvailability, availability, `${itemId} availability`);
+        assert.equal(res.verificationState, state, `${itemId} state`);
+        assert.equal(res.reason, reason, `${itemId} reason`);
+        assert.equal(res.canStartTransfer, false, `${itemId} canStartTransfer must stay false`);
+        return res;
+      };
+
+      // 2F.1: Chrome Observer 1 (unmodified space-app.js) + legacy v1 Swift guest.
+      const obs1Tab = await joinWithSpaceApp('ChromeFSObs1');
+      const legSwift = makeJsonClient(spawnFs(process.argv[3], ['--two-writer']), 'FS-Browser-Legacy');
+      legSwift.send(JSON.stringify({ url: fsSeed.url, pin: fsSeed.pin, name: 'FS-Browser-Legacy', legacyCatalogV1: true }));
+      const legReady = await legSwift.next(m => m.event === 'READY');
+      assert.equal(legReady.supportsFileStatus, false);
+      assert.equal(legReady.fileAvailabilities['org-file-1'], 'offline');
+      assert.equal(legReady.fileAvailabilities['guest-file-1'], 'offline');
+
+      const orgOk = await waitChromeStatus(obs1Tab, 'org-file-1', 'available', 'verified', 'available');
+      assert.equal(orgOk.isOriginalVerified, true);
+      await waitChromeStatus(obs1Tab, 'guest-file-1', 'owner_offline', 'not_applicable', 'owner_offline');
+      await waitChromeStatus(obs1Tab, 'guest-file-2', 'owner_offline', 'not_applicable', 'owner_offline');
+      console.log('PASS Part 2F.1: unmodified space-app.js sees organizer verified & guest offline; legacy v1 sees offline');
+
+      // 2F.2: Swift owner-guest connects via trusted resume & verifies both files live.
+      const makeBindings = (p1, m1, p2, m2) => [
+        {
+          item_id: 'guest-file-1', space_id: fsSeed.spaceId, local_path: p1,
+          volume_identifier: 'loopback-g-vol', volume_name: 'LoopbackGuest',
+          expected_size_bytes: g1Content.length, expected_modified_at_ms: m1,
+          verified_content_version: 'v1-g1', verified_sha256_hex: sha256Hex(g1Content),
+          readable: true, last_checked_at_ms: 1735400000000,
+        },
+        {
+          item_id: 'guest-file-2', space_id: fsSeed.spaceId, local_path: p2,
+          volume_identifier: 'loopback-g-vol', volume_name: 'LoopbackGuest',
+          expected_size_bytes: g2Content.length, expected_modified_at_ms: m2,
+          verified_content_version: 'v1-g2', verified_sha256_hex: sha256Hex(g2Content),
+          readable: true, last_checked_at_ms: 1735400000000,
+        },
+      ];
+      const startOwner = async (label, bindings) => {
+        const client = makeJsonClient(spawnFs(process.argv[3], ['--two-writer']), label);
+        client.send(JSON.stringify({
+          name: label,
+          resumeOrigin: `http://127.0.0.1:${port}`,
+          spaceId: fsSeed.spaceId,
+          identityRecord: {
+            device_id: ownerIdent.deviceId,
+            private_key_pkcs8_b64: ownerIdent.privateKeyPkcs8B64,
+          },
+          bindings,
+        }));
+        const ready = await client.next(m => m.event === 'READY');
+        assert.equal(ready.supportsFileStatus, true);
+        return client;
+      };
+      const owner1 = await startOwner('FS-Browser-Owner1', makeBindings(g1Path, g1Mtime, g2Path, g2Mtime));
+      await waitChromeStatus(obs1Tab, 'guest-file-1', 'available', 'verified', 'available');
+      await waitChromeStatus(obs1Tab, 'guest-file-2', 'available', 'verified', 'available');
+      console.log('PASS Part 2F.2: unmodified space-app.js sees Swift owner-guest files verified live');
+
+      // 2F.3: Late-joining Chrome Observer 2 immediately receives full verified snapshot.
+      const obs2Tab = await joinWithSpaceApp('ChromeFSObs2');
+      await waitChromeStatus(obs2Tab, 'org-file-1', 'available', 'verified', 'available');
+      await waitChromeStatus(obs2Tab, 'guest-file-1', 'available', 'verified', 'available');
+      await waitChromeStatus(obs2Tab, 'guest-file-2', 'available', 'verified', 'available');
+      console.log('PASS Part 2F.3: late-joining space-app.js receives full current verified snapshot');
+
+      // 2F.4: Disconnect owner -> both Chrome observers see owner_offline; org-file-1 stays verified.
+      await owner1.stop();
+      await Promise.all([obs1Tab, obs2Tab].flatMap(t => [
+        waitChromeStatus(t, 'guest-file-1', 'owner_offline', 'not_applicable', 'owner_offline'),
+        waitChromeStatus(t, 'guest-file-2', 'owner_offline', 'not_applicable', 'owner_offline'),
+        waitChromeStatus(t, 'org-file-1', 'available', 'verified', 'available'),
+      ]));
+      console.log('PASS Part 2F.4: owner disconnect marks guest files owner_offline in Chrome');
+
+      // 2F.5: Mutate org-file-1 and guest-file-1, remove guest-file-2 -> version_changed & file_moved.
+      writeFileSync(orgPath, orgMutated);
+      utimesSync(orgPath, fixedTime, fixedTime);
+      fsHost.send('reverify-org-file');
+      await fsHost.next(m => m.event === 'ORG-FILE-REVERIFIED');
+      writeFileSync(g1Path, g1Mutated);
+      utimesSync(g1Path, fixedTime, fixedTime);
+      writeFileSync(g2MovedPath, g2Content);
+      utimesSync(g2MovedPath, fixedTime, fixedTime);
+      unlinkSync(g2Path);
+      const owner2 = await startOwner('FS-Browser-Owner2', makeBindings(g1Path, g1Mtime, g2Path, g2Mtime));
+      await Promise.all([obs1Tab, obs2Tab].flatMap(t => [
+        waitChromeStatus(t, 'org-file-1', 'version_changed', 'failed', 'verification_failed'),
+        waitChromeStatus(t, 'guest-file-1', 'version_changed', 'failed', 'verification_failed'),
+        waitChromeStatus(t, 'guest-file-2', 'file_moved', 'failed', 'verification_failed'),
+      ]));
+      console.log('PASS Part 2F.5: mutated/missing organizer and guest files detected in Chrome');
+
+      // 2F.6: Restore & relink -> all three recover to available/verified.
+      writeFileSync(orgPath, orgContent);
+      utimesSync(orgPath, fixedTime, fixedTime);
+      fsHost.send('reverify-org-file');
+      await fsHost.next(m => m.event === 'ORG-FILE-REVERIFIED');
+      writeFileSync(g1Path, g1Content);
+      utimesSync(g1Path, fixedTime, fixedTime);
+      owner2.send('reverify guest-file-1');
+      await owner2.next(m => m.event === 'REVERIFY-SENT');
+      owner2.send(`relink guest-file-2 ${g2MovedPath} loopback-g-vol LoopbackGuest v1-g2`);
+      await owner2.next(m => m.event === 'RELINK-SENT');
+      await Promise.all([obs1Tab, obs2Tab].flatMap(t => [
+        waitChromeStatus(t, 'org-file-1', 'available', 'verified', 'available'),
+        waitChromeStatus(t, 'guest-file-1', 'available', 'verified', 'available'),
+        waitChromeStatus(t, 'guest-file-2', 'available', 'verified', 'available'),
+      ]));
+      console.log('PASS Part 2F.6: restore and relink recover all files in Chrome');
+
+      // 2F.7: Revoke owner -> owner files become unpublished/item_deleted in Chrome.
+      fsHost.send(`revoke-device ${ownerIdent.deviceId}`);
+      await fsHost.next(m => m.revoked === 'true');
+      await owner2.next(m => m.event === 'ENDED');
+      await owner2.stop();
+      await Promise.all([obs1Tab, obs2Tab].flatMap(t => [
+        waitChromeStatus(t, 'guest-file-1', 'unpublished', 'not_applicable', 'item_deleted'),
+        waitChromeStatus(t, 'guest-file-2', 'unpublished', 'not_applicable', 'item_deleted'),
+        waitChromeStatus(t, 'org-file-1', 'available', 'verified', 'available'),
+      ]));
+
+      // 2F.8: Revoke Chrome Observer 2 -> session ends and statuses are cleared.
+      fsHost.send('list-members');
+      const membersReply = await fsHost.next(m => m.event === 'MEMBERS-LIST');
+      const membersList = JSON.parse(membersReply.membersJson);
+      const obs2Member = membersList.find(m => m.displayName === 'ChromeFSObs2');
+      assert.ok(obs2Member, 'ChromeFSObs2 member not found for revocation');
+      fsHost.send(`revoke-device ${obs2Member.deviceId}`);
+      await fsHost.next(m => m.revoked === 'true');
+      const obs2Cleared = await cdp.eval(`(async () => {
+        const card = document.getElementById('space-catalog-card');
+        const deadline = performance.now() + 8000;
+        while (performance.now() < deadline) {
+          if (!card.isFileStatusSubscribed() && Object.keys(card.getAllLiveFileStatuses()).length === 0) {
+            return {
+              errorVisible: !document.getElementById('space-error-card').hidden,
+              events: window.__ddFileStatusEvents,
+            };
+          }
+          await new Promise(r => setTimeout(r, 25));
+        }
+        return null;
+      })()`, obs2Tab.sessionId);
+      assert.ok(obs2Cleared, 'ChromeFSObs2 did not clear statuses on revoke');
+      assert.equal(obs2Cleared.errorVisible, true);
+      assert.equal(obs2Cleared.events.at(-1)?.type, 'cleared');
+
+      // 2F.9: Verify zero leaked private fields in Chrome events and zero file-status frames on legacy v1.
+      const forbiddenKeys = [
+        'local_path', 'volume_identifier', 'volume_name', 'bookmark_b64',
+        'binding_fingerprint', 'owner_device_id', 'role', 'display_name',
+        'check_session_id', 'check_sequence', 'checked_at_ms', 'can_request_download',
+        'secrets', 'pin',
+      ];
+      for (const tab of [obs1Tab, obs2Tab]) {
+        const evs = await cdp.eval('window.__ddFileStatusEvents', tab.sessionId);
+        const serialized = JSON.stringify(evs);
+        for (const k of forbiddenKeys) {
+          assert.ok(!serialized.includes(`"${k}"`), `Chrome received forbidden key ${k}`);
+        }
+        assert.ok(evs.length > 0);
+      }
+      legSwift.send('stats');
+      const legStats = await legSwift.next(m => m.event === 'STATS');
+      assert.equal(legStats.fileStatusFrames, 0, 'legacy v1 guest received SPACE_FILE_STATUS_* frames');
+
+      await assertCleanTab(obs1Tab.sessionId, 'Part 2F Obs1');
+      await assertCleanTab(obs2Tab.sessionId, 'Part 2F Obs2');
+      assert.deepEqual(cdp.cspViolations, [], `Part 2F CSP violations: ${JSON.stringify(cdp.cspViolations)}`);
+      assert.deepEqual(cdp.exceptions, [], `Part 2F uncaught exceptions: ${JSON.stringify(cdp.exceptions)}`);
+      await cdp.send('Target.closeTarget', { targetId: obs1Tab.targetId });
+      await cdp.send('Target.closeTarget', { targetId: obs2Tab.targetId });
+      await legSwift.stop();
+      await fsHost.stop();
+      console.log('PASS Part 2F: Chrome space-app.js live file status interop, revoke, zero leaks, zero CSP violations');
+    } finally {
+      for (const p of fsChildren) if (p.exitCode === null && !p.signalCode) p.kill();
+      rmSync(fsTempDir, { recursive: true, force: true });
+    }
   }
 } finally {
   clearTimeout(phaseTimer);

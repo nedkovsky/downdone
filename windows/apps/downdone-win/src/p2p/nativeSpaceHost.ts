@@ -7,7 +7,12 @@ import {
   type HostDragDisplayPosition,
   type HostDragEvent,
   type OrganizerDragFinishResult,
+  type SpaceFileStatusHostMetrics,
 } from './spaceHostChannel.ts';
+import type {
+  SpaceFileStatusEvent,
+  SpaceLiveFileStatus,
+} from '../../../../../Server/signaling/public/assets/space-file-status.js';
 import { invoke } from '@tauri-apps/api/core';
 import { startSpaceHost } from './spaceHost.ts';
 import type { HostPolicy, SpaceHostEvent } from './spaceHost.ts';
@@ -24,6 +29,7 @@ export interface NativeSpaceHostOptions {
   onCursor?: CursorPolicy['onCursor'];
   onCatalogChanged?: (revision: string) => void;
   onDrag?: (event: HostDragEvent) => void;
+  onFileStatus?: (event: SpaceFileStatusEvent) => void;
 }
 
 const lastDragTokenBySpace = new Map<string, number>();
@@ -93,6 +99,11 @@ export async function startNativeSpaceHostWithDeps(
     displayZonePosition: (
       zone: Parameters<HostChannels['displayZonePosition']>[0],
     ) => HostDragDisplayPosition | null;
+    fileStatus: (itemId: string) => SpaceLiveFileStatus | null;
+    allFileStatuses: () => Record<string, SpaceLiveFileStatus>;
+    fileStatusMetrics: () => SpaceFileStatusHostMetrics;
+    reverifyOrganizerFiles: (itemIds?: string[]) => Promise<void>;
+    invalidateOrganizerBinding: (itemId: string) => Promise<void>;
   }
 > {
   if (!deps.isDev) throw new Error('Shared spaces unavailable');
@@ -141,6 +152,20 @@ export async function startNativeSpaceHostWithDeps(
       onDrag: options?.onDrag,
       initialDragToken: currentDragTokenFloor(spaceId),
       onDragToken: token => recordDragTokenFloor(spaceId, token),
+    },
+    {
+      hostSessionId: sessionId,
+      openSession: req => deps.invoke('spaces_host_file_status_open', req),
+      closeSession: req => deps.invoke('spaces_host_file_status_close', req),
+      syncCatalog: req => deps.invoke('spaces_host_file_status_sync_catalog', req),
+      subscribe: req => deps.invoke('spaces_host_file_status_subscribe', req),
+      disconnectPeer: req => deps.invoke('spaces_host_file_status_disconnect_peer', req),
+      report: req => deps.invoke('spaces_host_file_status_report', req),
+      invalidate: req => deps.invoke('spaces_host_file_status_invalidate', req),
+      invalidateOrganizer: req => deps.invoke('spaces_host_file_status_invalidate_organizer', req),
+      beginOrganizerReverify: req => deps.invoke('spaces_host_file_status_reverify_organizer_begin', req),
+      runOrganizerReverify: req => deps.invoke('spaces_host_file_status_reverify_organizer_run', req),
+      onFileStatus: options?.onFileStatus,
     },
   );
   const startHost = deps.startHost ?? startSpaceHost;
@@ -200,6 +225,11 @@ export async function startNativeSpaceHostWithDeps(
       activeDrags: channels.activeDrags,
       displayPosition: channels.displayPosition,
       displayZonePosition: channels.displayZonePosition,
+      fileStatus: channels.fileStatus,
+      allFileStatuses: channels.allFileStatuses,
+      fileStatusMetrics: channels.fileStatusMetrics,
+      reverifyOrganizerFiles: channels.reverifyOrganizerFiles,
+      invalidateOrganizerBinding: channels.invalidateOrganizerBinding,
       revoke: peerId => activeHost.revoke(peerId),
       decide: (requestId, approve) => activeHost.decide(requestId, approve),
       offer: (peerId, sdp) => activeHost.offer(peerId, sdp),

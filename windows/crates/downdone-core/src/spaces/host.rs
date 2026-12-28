@@ -275,6 +275,7 @@ pub fn catalog_page_for_request_with_cursor(
         frame["cursor_version"] = json!(1);
         frame["drag_version"] = json!(1);
         frame["zone_drag_version"] = json!(1);
+        frame["file_status_version"] = json!(1);
         frame["space_id"] = json!(space_id);
         frame["access_generation"] = json!(generation);
         frame["zones"] = json!([]);
@@ -1977,4 +1978,1558 @@ pub async fn execute_lifecycle_action(
     };
 
     Ok(result)
+}
+
+// ===========================================================================
+// Live File Availability Sync Engine (S4.2b)
+// ===========================================================================
+
+pub const MAX_CONCURRENT_OWNER_VERIFICATIONS: usize = 4;
+// Bound disk work across overlapping IPC batches and organizer checks.
+static OWNER_VERIFICATION_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_OWNER_VERIFICATIONS);
+pub const MAX_FILE_STATUS_TIMESTAMP_MS: i64 = 9_007_199_254_740_991;
+
+/// Public, privacy-safe wire entry matching Swift `SpaceFileStatus.PublicEntry`.
+/// Contains zero local paths, volumes, bookmarks, fingerprints, owner IDs, or session IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFileStatusPublicEntry {
+    pub item_id: String,
+    pub content_version: String,
+    pub effective_availability: super::models::SpaceFileAvailability,
+    pub verification_state: super::availability::SpaceFileVerificationState,
+    pub reason: super::availability::SpaceFileAvailabilityReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_health: Option<super::transfer::SharedSpaceBindingHealth>,
+}
+
+impl HostFileStatusPublicEntry {
+    pub fn from_item_resolution(
+        item: &super::models::SpaceItem,
+        resolution: &super::availability::SpaceFileAvailabilityResolution,
+    ) -> Option<Self> {
+        use super::availability::{SpaceFileAvailabilityReason, SpaceFileVerificationState};
+        use super::models::SpaceItemKind;
+        use super::transfer::SharedSpaceBindingHealth;
+
+        if item.kind != SpaceItemKind::File
+            || resolution.reason == SpaceFileAvailabilityReason::NotFileItem
+        {
+            return None;
+        }
+        let eff = resolution.effective_availability?;
+        let cv = item
+            .file
+            .as_ref()
+            .map(|f| f.content_version.clone())
+            .unwrap_or_default();
+        let failed_health = if resolution.verification_state == SpaceFileVerificationState::Failed {
+            resolution.failed_health
+        } else {
+            None
+        };
+        if resolution.verification_state == SpaceFileVerificationState::Failed
+            && matches!(failed_health, None | Some(SharedSpaceBindingHealth::Available))
+        {
+            return None;
+        }
+        Some(Self {
+            item_id: item.item_id.clone(),
+            content_version: cv,
+            effective_availability: eff,
+            verification_state: resolution.verification_state,
+            reason: resolution.reason,
+            failed_health,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostFileStatusMetrics {
+    pub document_loads: usize,
+    pub document_writes: usize,
+    pub accepted_reports: usize,
+    pub rejected_reports: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFileStatusPeerReportInput {
+    pub item_id: String,
+    pub content_version: String,
+    pub check_sequence: String,
+    pub health: super::transfer::SharedSpaceBindingHealth,
+    pub checked_at_ms: i64,
+    #[serde(default)]
+    pub binding_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFileStatusInvalidateInput {
+    pub item_id: String,
+    pub min_check_sequence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostFileStatusSyncResult {
+    pub access_generation: String,
+    pub generation_changed: bool,
+    pub changed_entries: Vec<HostFileStatusPublicEntry>,
+    pub removed_item_ids: Vec<String>,
+    pub snapshot_entries: Vec<HostFileStatusPublicEntry>,
+    pub new_organizer_item_ids: Vec<String>,
+    pub metrics: HostFileStatusMetrics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostFileStatusSubscribeResult {
+    pub access_generation: String,
+    pub check_session_id: String,
+    pub is_new_owner_session: bool,
+    pub owner_changed_entries: Vec<HostFileStatusPublicEntry>,
+    pub snapshot_entries: Vec<HostFileStatusPublicEntry>,
+    pub metrics: HostFileStatusMetrics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostFileStatusDeltaResult {
+    pub access_generation: String,
+    pub changed_entries: Vec<HostFileStatusPublicEntry>,
+    pub removed_item_ids: Vec<String>,
+    pub metrics: HostFileStatusMetrics,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostOrganizerVerifyJob {
+    pub item: super::models::SpaceItem,
+    pub check_sequence: u64,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostOrganizerReverifyBatch {
+    pub space_id: String,
+    pub host_session_id: String,
+    pub organizer_device_id: String,
+    pub check_session_id: String,
+    pub access_generation: u64,
+    pub jobs: Vec<HostOrganizerVerifyJob>,
+    pub invalidated_entries: Vec<HostFileStatusPublicEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostOrganizerVerifyOutcome {
+    pub item_id: String,
+    pub epoch: u64,
+    pub report: super::availability::SpaceFileVerificationReport,
+    pub expected_binding_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestOwnedVerifyItemInput {
+    pub item_id: String,
+    pub content_version: String,
+    pub size_bytes: u64,
+    pub check_sequence: String,
+    #[serde(default)]
+    pub item_revision: Option<String>,
+}
+
+/// Privacy-safe verification report returned to Windows guest JS.
+/// Contains NO local path, volume identifier, volume name, or bookmark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestOwnedVerificationReport {
+    pub item_id: String,
+    pub content_version: String,
+    pub check_sequence: String,
+    pub health: super::transfer::SharedSpaceBindingHealth,
+    pub checked_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PeerFileStatusBinding {
+    connection_binding: String,
+    peer_key: String,
+    check_session_id: String,
+    access_generation: u64,
+}
+
+fn check_channel_indexed(
+    index: &super::availability::SpaceFileCatalogIndex,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+) -> Result<(), Error> {
+    if index.space.space_id != space_id
+        || index.space.organizer_device_id != identity.device_id
+        || peer_id == identity.device_id
+    {
+        return Err(Error::UnauthorizedRole);
+    }
+    let Some(org) = index.members_by_id.get(&identity.device_id) else {
+        return Err(Error::UnauthorizedRole);
+    };
+    if org.public_key_b64 != identity.public_key_b64()
+        || org.role != SpaceRole::Organizer
+        || org.status != MembershipStatus::Approved
+        || org.access_generation != index.space.access_generation
+    {
+        return Err(Error::UnauthorizedRole);
+    }
+    let Some(peer) = index.members_by_id.get(peer_id) else {
+        return Err(Error::UnauthorizedRole);
+    };
+    if peer.public_key_b64 != peer_key
+        || peer.role == SpaceRole::Organizer
+        || peer.status != MembershipStatus::Approved
+        || peer.access_generation != index.space.access_generation
+    {
+        return Err(Error::UnauthorizedRole);
+    }
+    Ok(())
+}
+
+fn is_valid_sha256_lower(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn parse_canonical_u64_min(raw: &str, min: u64) -> Option<u64> {
+    if !is_canonical_u64(raw) {
+        return None;
+    }
+    let value = raw.parse::<u64>().ok()?;
+    (value >= min).then_some(value)
+}
+
+/// In-memory per-room file status session owned by a Windows host instance.
+/// Uses a single `SpaceFileAvailabilityTracker` and caches `SpaceFileCatalogIndex`
+/// so evaluation across 10,000+ cards never writes to the document or op log.
+pub struct HostFileStatusSession {
+    space_id: String,
+    host_session_id: String,
+    organizer_device_id: String,
+    stopped: bool,
+    tracker: super::availability::SpaceFileAvailabilityTracker,
+    cached_index: Option<std::sync::Arc<super::availability::SpaceFileCatalogIndex>>,
+    cached_generation: Option<u64>,
+    last_public_entries: std::collections::HashMap<String, HostFileStatusPublicEntry>,
+    peers: std::collections::HashMap<String, PeerFileStatusBinding>,
+    organizer_check_session_id: Option<String>,
+    organizer_verify_generation: Option<u64>,
+    organizer_item_epoch: std::collections::HashMap<String, u64>,
+    organizer_item_seq: std::collections::HashMap<String, u64>,
+    used_check_session_ids: std::collections::HashSet<String>,
+    metrics: HostFileStatusMetrics,
+}
+
+impl HostFileStatusSession {
+    pub fn new(
+        space_id: impl Into<String>,
+        host_session_id: impl Into<String>,
+        organizer_device_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            space_id: space_id.into(),
+            host_session_id: host_session_id.into(),
+            organizer_device_id: organizer_device_id.into(),
+            stopped: false,
+            tracker: super::availability::SpaceFileAvailabilityTracker::new(true),
+            cached_index: None,
+            cached_generation: None,
+            last_public_entries: std::collections::HashMap::new(),
+            peers: std::collections::HashMap::new(),
+            organizer_check_session_id: None,
+            organizer_verify_generation: None,
+            organizer_item_epoch: std::collections::HashMap::new(),
+            organizer_item_seq: std::collections::HashMap::new(),
+            used_check_session_ids: std::collections::HashSet::new(),
+            metrics: HostFileStatusMetrics::default(),
+        }
+    }
+
+    pub fn host_session_id(&self) -> &str {
+        &self.host_session_id
+    }
+
+    pub fn space_id(&self) -> &str {
+        &self.space_id
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub fn metrics(&self) -> HostFileStatusMetrics {
+        self.metrics.clone()
+    }
+
+    pub fn organizer_check_session_id(&self) -> Option<&str> {
+        self.organizer_check_session_id.as_deref()
+    }
+
+    pub fn tracker(&self) -> &super::availability::SpaceFileAvailabilityTracker {
+        &self.tracker
+    }
+
+    pub fn all_public_entries(&self) -> Vec<HostFileStatusPublicEntry> {
+        if self.stopped || !self.tracker.is_organizer_online() {
+            return Vec::new();
+        }
+        let mut keys: Vec<&String> = self.last_public_entries.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .filter_map(|k| self.last_public_entries.get(k).cloned())
+            .collect()
+    }
+
+    pub fn public_entry(&self, item_id: &str) -> Option<HostFileStatusPublicEntry> {
+        if self.stopped || !self.tracker.is_organizer_online() {
+            return None;
+        }
+        self.last_public_entries.get(item_id).cloned()
+    }
+
+    fn allocate_check_session_id(&mut self, prefix: &str, avoid_binding: Option<&str>) -> String {
+        loop {
+            let candidate = format!("{prefix}-{}", uuid::Uuid::new_v4());
+            if Some(candidate.as_str()) != avoid_binding
+                && candidate != self.host_session_id
+                && self.used_check_session_ids.insert(candidate.clone())
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn ensure_organizer_check_session(&mut self, generation: u64, now_ms: i64) -> String {
+        if let Some(existing) = self.organizer_check_session_id.clone() {
+            if self.organizer_verify_generation == Some(generation) {
+                return existing;
+            }
+            self.tracker
+                .mark_owner_disconnected(&self.organizer_device_id, Some(&existing));
+        }
+        let session_id = self.allocate_check_session_id("org-fchk", None);
+        self.organizer_check_session_id = Some(session_id.clone());
+        self.organizer_verify_generation = Some(generation);
+        self.organizer_item_epoch.clear();
+        self.organizer_item_seq.clear();
+        self.tracker.mark_owner_connected(
+            &self.organizer_device_id,
+            &session_id,
+            generation,
+            now_ms,
+        );
+        session_id
+    }
+
+    fn load_index(
+        &mut self,
+        store: &SharedSpaceStore,
+        identity: &SpaceDeviceIdentity,
+        now_ms: i64,
+    ) -> Result<std::sync::Arc<super::availability::SpaceFileCatalogIndex>, Error> {
+        use super::availability::SpaceFileCatalogIndex;
+        if self.stopped {
+            return Err(Error::SpaceClosed);
+        }
+        if identity.device_id != self.organizer_device_id {
+            return Err(Error::UnauthorizedRole);
+        }
+        self.metrics.document_loads += 1;
+        let doc = SharedSpaceAccessController::new(store).authorized_document(
+            &self.space_id,
+            &identity.device_id,
+            now_ms,
+        )?;
+        if doc.space.organizer_device_id != identity.device_id {
+            return Err(Error::UnauthorizedRole);
+        }
+        let index = std::sync::Arc::new(SpaceFileCatalogIndex::from_document(
+            &doc,
+            doc.space.state == super::models::SpaceState::Closed,
+        ));
+        Ok(index)
+    }
+
+    fn ensure_index(
+        &mut self,
+        store: &SharedSpaceStore,
+        identity: &SpaceDeviceIdentity,
+        now_ms: i64,
+    ) -> Result<std::sync::Arc<super::availability::SpaceFileCatalogIndex>, Error> {
+        if let Some(ref index) = self.cached_index {
+            let expired = index.space.expires_at_ms.is_some_and(|exp| now_ms >= exp);
+            if !expired {
+                return Ok(std::sync::Arc::clone(index));
+            }
+        }
+        let index = self.load_index(store, identity, now_ms)?;
+        self.cached_generation = Some(index.space.access_generation);
+        self.cached_index = Some(std::sync::Arc::clone(&index));
+        Ok(index)
+    }
+
+    fn rebuild_all_public_entries(&mut self, index: &super::availability::SpaceFileCatalogIndex, now_ms: i64) {
+        let mut next = std::collections::HashMap::with_capacity(index.file_item_ids.len());
+        let evaluated = self.tracker.evaluate_all_files(
+            index,
+            &self.organizer_device_id,
+            None,
+            None,
+            now_ms,
+        );
+        for item_id in &index.file_item_ids {
+            let Some(item) = index.items_by_id.get(item_id) else {
+                continue;
+            };
+            let Some(res) = evaluated.get(item_id) else {
+                continue;
+            };
+            if let Some(entry) = HostFileStatusPublicEntry::from_item_resolution(item, res) {
+                next.insert(item_id.clone(), entry);
+            }
+        }
+        self.last_public_entries = next;
+    }
+
+    fn evaluate_and_diff_items(
+        &mut self,
+        index: &super::availability::SpaceFileCatalogIndex,
+        item_ids: &[String],
+        now_ms: i64,
+    ) -> (Vec<HostFileStatusPublicEntry>, Vec<String>) {
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item_id in item_ids {
+            if !seen.insert(item_id.as_str()) {
+                continue;
+            }
+            let Some(item) = index.items_by_id.get(item_id) else {
+                if self.last_public_entries.remove(item_id).is_some() {
+                    removed.push(item_id.clone());
+                }
+                continue;
+            };
+            if item.kind != super::models::SpaceItemKind::File {
+                if self.last_public_entries.remove(item_id).is_some() {
+                    removed.push(item_id.clone());
+                }
+                continue;
+            }
+            let res = self.tracker.evaluate(
+                item_id,
+                index,
+                &self.organizer_device_id,
+                None,
+                None,
+                now_ms,
+            );
+            let Some(entry) = HostFileStatusPublicEntry::from_item_resolution(item, &res) else {
+                if self.last_public_entries.remove(item_id).is_some() {
+                    removed.push(item_id.clone());
+                }
+                continue;
+            };
+            if self.last_public_entries.get(item_id) != Some(&entry) {
+                self.last_public_entries.insert(item_id.clone(), entry.clone());
+                changed.push(entry);
+            }
+        }
+        (changed, removed)
+    }
+
+    pub fn sync_catalog(
+        &mut self,
+        store: &SharedSpaceStore,
+        identity: &SpaceDeviceIdentity,
+        force_generation_reset: bool,
+        now_ms: i64,
+    ) -> Result<HostFileStatusSyncResult, Error> {
+        let prev_gen = self.cached_generation;
+        let index = self.load_index(store, identity, now_ms)?;
+        let new_gen = index.space.access_generation;
+        let generation_changed =
+            force_generation_reset || prev_gen.is_some_and(|g| g != new_gen);
+        self.cached_generation = Some(new_gen);
+        self.cached_index = Some(std::sync::Arc::clone(&index));
+
+        if generation_changed || prev_gen.is_none() || self.organizer_check_session_id.is_none() {
+            if generation_changed {
+                let old_peers: Vec<(String, String)> = self
+                    .peers
+                    .drain()
+                    .map(|(pid, b)| (pid, b.check_session_id))
+                    .collect();
+                for (pid, conn_id) in old_peers {
+                    self.tracker.mark_owner_disconnected(&pid, Some(&conn_id));
+                }
+            }
+            self.ensure_organizer_check_session(new_gen, now_ms);
+            self.rebuild_all_public_entries(&index, now_ms);
+            let new_org_ids = index
+                .file_item_ids_by_owner
+                .get(&self.organizer_device_id)
+                .cloned()
+                .unwrap_or_default();
+            return Ok(HostFileStatusSyncResult {
+                access_generation: new_gen.to_string(),
+                generation_changed: generation_changed || prev_gen.is_none(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                snapshot_entries: self.all_public_entries(),
+                new_organizer_item_ids: new_org_ids,
+                metrics: self.metrics(),
+            });
+        }
+
+        // Same generation: compute diff strictly for files that changed or were removed.
+        let curr_ids: std::collections::HashSet<&String> = index.file_item_ids.iter().collect();
+        let mut removed: Vec<String> = self
+            .last_public_entries
+            .keys()
+            .filter(|id| !curr_ids.contains(*id))
+            .cloned()
+            .collect();
+        removed.sort();
+        for id in &removed {
+            self.last_public_entries.remove(id);
+        }
+
+        let mut changed = Vec::new();
+        let mut new_org_ids = Vec::new();
+        let evaluated = self.tracker.evaluate_all_files(
+            &index,
+            &self.organizer_device_id,
+            None,
+            None,
+            now_ms,
+        );
+        for item_id in &index.file_item_ids {
+            let Some(item) = index.items_by_id.get(item_id) else {
+                continue;
+            };
+            let Some(res) = evaluated.get(item_id) else {
+                continue;
+            };
+            let Some(entry) = HostFileStatusPublicEntry::from_item_resolution(item, res) else {
+                continue;
+            };
+            if self.last_public_entries.get(item_id) != Some(&entry) {
+                self.last_public_entries.insert(item_id.clone(), entry.clone());
+                changed.push(entry);
+                if item.author_device_id == self.organizer_device_id
+                    && item
+                        .file
+                        .as_ref()
+                        .is_some_and(|f| {
+                            f.source_device_id == self.organizer_device_id
+                                && f.availability == super::models::SpaceFileAvailability::Available
+                        })
+                    && res.verification_state
+                        == super::availability::SpaceFileVerificationState::Pending
+                {
+                    new_org_ids.push(item_id.clone());
+                }
+            }
+        }
+
+        Ok(HostFileStatusSyncResult {
+            access_generation: new_gen.to_string(),
+            generation_changed: false,
+            changed_entries: changed,
+            removed_item_ids: removed,
+            snapshot_entries: Vec::new(),
+            new_organizer_item_ids: new_org_ids,
+            metrics: self.metrics(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn subscribe_peer(
+        &mut self,
+        store: &SharedSpaceStore,
+        identity: &SpaceDeviceIdentity,
+        peer_id: &str,
+        peer_key: &str,
+        connection_binding: &str,
+        requested_generation: &str,
+        now_ms: i64,
+    ) -> Result<HostFileStatusSubscribeResult, Error> {
+        let req_gen = parse_canonical_u64_min(requested_generation, 0)
+            .ok_or(Error::UnauthorizedRole)?;
+        let index = self.ensure_index(store, identity, now_ms)?;
+        check_channel_indexed(&index, identity, &self.space_id, peer_id, peer_key)?;
+        if req_gen != index.space.access_generation {
+            return Err(Error::UnauthorizedRole);
+        }
+
+        let reuse = self.peers.get(peer_id).and_then(|b| {
+            (b.connection_binding == connection_binding
+                && b.peer_key == peer_key
+                && b.access_generation == index.space.access_generation)
+                .then(|| b.check_session_id.clone())
+        });
+
+        let (check_session_id, is_new_owner_session) = if let Some(existing) = reuse {
+            (existing, false)
+        } else {
+            if let Some(old) = self.peers.remove(peer_id) {
+                self.tracker
+                    .mark_owner_disconnected(peer_id, Some(&old.check_session_id));
+            }
+            let session_id = self.allocate_check_session_id("fchk", Some(connection_binding));
+            self.peers.insert(
+                peer_id.to_string(),
+                PeerFileStatusBinding {
+                    connection_binding: connection_binding.to_string(),
+                    peer_key: peer_key.to_string(),
+                    check_session_id: session_id.clone(),
+                    access_generation: index.space.access_generation,
+                },
+            );
+            self.tracker.mark_owner_connected(
+                peer_id,
+                &session_id,
+                index.space.access_generation,
+                now_ms,
+            );
+            (session_id, true)
+        };
+
+        let owner_changed_entries = if is_new_owner_session {
+            let owned = index
+                .file_item_ids_by_owner
+                .get(peer_id)
+                .cloned()
+                .unwrap_or_default();
+            if owned.is_empty() {
+                Vec::new()
+            } else {
+                let (changed, _) = self.evaluate_and_diff_items(&index, &owned, now_ms);
+                changed
+            }
+        } else {
+            Vec::new()
+        };
+
+        Ok(HostFileStatusSubscribeResult {
+            access_generation: index.space.access_generation.to_string(),
+            check_session_id,
+            is_new_owner_session,
+            owner_changed_entries,
+            snapshot_entries: self.all_public_entries(),
+            metrics: self.metrics(),
+        })
+    }
+
+    pub fn disconnect_peer(
+        &mut self,
+        peer_id: &str,
+        connection_binding: &str,
+        now_ms: i64,
+    ) -> HostFileStatusDeltaResult {
+        let generation = self.cached_generation.unwrap_or(0);
+        let Some(existing) = self.peers.get(peer_id) else {
+            return HostFileStatusDeltaResult {
+                access_generation: generation.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        };
+        if existing.connection_binding != connection_binding {
+            return HostFileStatusDeltaResult {
+                access_generation: generation.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+        let removed = self.peers.remove(peer_id).unwrap();
+        self.tracker
+            .mark_owner_disconnected(peer_id, Some(&removed.check_session_id));
+
+        let Some(index) = self.cached_index.clone() else {
+            return HostFileStatusDeltaResult {
+                access_generation: generation.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        };
+        let owned = index
+            .file_item_ids_by_owner
+            .get(peer_id)
+            .cloned()
+            .unwrap_or_default();
+        let (changed, removed_ids) = if owned.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.evaluate_and_diff_items(&index, &owned, now_ms)
+        };
+        HostFileStatusDeltaResult {
+            access_generation: index.space.access_generation.to_string(),
+            changed_entries: changed,
+            removed_item_ids: removed_ids,
+            metrics: self.metrics(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_peer_reports(
+        &mut self,
+        store: &SharedSpaceStore,
+        identity: &SpaceDeviceIdentity,
+        peer_id: &str,
+        peer_key: &str,
+        connection_binding: &str,
+        check_session_id: &str,
+        access_generation: &str,
+        reports: &[HostFileStatusPeerReportInput],
+        now_ms: i64,
+    ) -> HostFileStatusDeltaResult {
+        use super::availability::{SpaceFileVerificationReport, SpaceVerificationApplyOutcome};
+
+        let gen = match parse_canonical_u64_min(access_generation, 0) {
+            Some(g) => g,
+            None => {
+                self.metrics.rejected_reports += 1;
+                return HostFileStatusDeltaResult {
+                    access_generation: self.cached_generation.unwrap_or(0).to_string(),
+                    changed_entries: Vec::new(),
+                    removed_item_ids: Vec::new(),
+                    metrics: self.metrics(),
+                };
+            }
+        };
+        if reports.is_empty() || reports.len() > 128 {
+            self.metrics.rejected_reports += 1;
+            return HostFileStatusDeltaResult {
+                access_generation: gen.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+        let Ok(index) = self.ensure_index(store, identity, now_ms) else {
+            self.metrics.rejected_reports += 1;
+            return HostFileStatusDeltaResult {
+                access_generation: gen.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        };
+        let valid_peer = check_channel_indexed(&index, identity, &self.space_id, peer_id, peer_key)
+            .is_ok()
+            && index.space.access_generation == gen
+            && self.peers.get(peer_id).is_some_and(|b| {
+                b.connection_binding == connection_binding
+                    && b.peer_key == peer_key
+                    && b.check_session_id == check_session_id
+                    && b.access_generation == gen
+            });
+        if !valid_peer {
+            self.metrics.rejected_reports += 1;
+            return HostFileStatusDeltaResult {
+                access_generation: index.space.access_generation.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+
+        let mut accepted_ids = Vec::new();
+        for item in reports {
+            let Some(seq) = parse_canonical_u64_min(&item.check_sequence, 1) else {
+                self.metrics.rejected_reports += 1;
+                continue;
+            };
+            if item.checked_at_ms < 0 || item.checked_at_ms > MAX_FILE_STATUS_TIMESTAMP_MS {
+                self.metrics.rejected_reports += 1;
+                continue;
+            }
+            if let Some(ref fp) = item.binding_fingerprint {
+                if !is_valid_sha256_lower(fp) {
+                    self.metrics.rejected_reports += 1;
+                    continue;
+                }
+            }
+            let report = SpaceFileVerificationReport {
+                space_id: index.space.space_id.clone(),
+                item_id: item.item_id.clone(),
+                owner_device_id: peer_id.to_string(),
+                content_version: item.content_version.clone(),
+                connection_id: check_session_id.to_string(),
+                access_generation: gen,
+                check_sequence: seq,
+                health: item.health,
+                checked_at_ms: item.checked_at_ms,
+                binding_fingerprint: item.binding_fingerprint.clone(),
+            };
+            match self
+                .tracker
+                .record_verification_result(report, peer_id, &index, None, now_ms)
+            {
+                SpaceVerificationApplyOutcome::Accepted(_) => {
+                    self.metrics.accepted_reports += 1;
+                    accepted_ids.push(item.item_id.clone());
+                }
+                SpaceVerificationApplyOutcome::Rejected(_) => {
+                    self.metrics.rejected_reports += 1;
+                }
+            }
+        }
+
+        let (changed, removed) = if accepted_ids.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.evaluate_and_diff_items(&index, &accepted_ids, now_ms)
+        };
+        HostFileStatusDeltaResult {
+            access_generation: index.space.access_generation.to_string(),
+            changed_entries: changed,
+            removed_item_ids: removed,
+            metrics: self.metrics(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_peer_invalidations(
+        &mut self,
+        store: &SharedSpaceStore,
+        identity: &SpaceDeviceIdentity,
+        peer_id: &str,
+        peer_key: &str,
+        connection_binding: &str,
+        check_session_id: &str,
+        access_generation: &str,
+        items: &[HostFileStatusInvalidateInput],
+        now_ms: i64,
+    ) -> HostFileStatusDeltaResult {
+        let gen = match parse_canonical_u64_min(access_generation, 0) {
+            Some(g) => g,
+            None => {
+                self.metrics.rejected_reports += 1;
+                return HostFileStatusDeltaResult {
+                    access_generation: self.cached_generation.unwrap_or(0).to_string(),
+                    changed_entries: Vec::new(),
+                    removed_item_ids: Vec::new(),
+                    metrics: self.metrics(),
+                };
+            }
+        };
+        if items.is_empty() || items.len() > 128 {
+            self.metrics.rejected_reports += 1;
+            return HostFileStatusDeltaResult {
+                access_generation: gen.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+        let Ok(index) = self.ensure_index(store, identity, now_ms) else {
+            self.metrics.rejected_reports += 1;
+            return HostFileStatusDeltaResult {
+                access_generation: gen.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        };
+        let valid_peer = check_channel_indexed(&index, identity, &self.space_id, peer_id, peer_key)
+            .is_ok()
+            && index.space.access_generation == gen
+            && self.peers.get(peer_id).is_some_and(|b| {
+                b.connection_binding == connection_binding
+                    && b.peer_key == peer_key
+                    && b.check_session_id == check_session_id
+                    && b.access_generation == gen
+            });
+        if !valid_peer {
+            self.metrics.rejected_reports += 1;
+            return HostFileStatusDeltaResult {
+                access_generation: index.space.access_generation.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut invalidated_ids = Vec::new();
+        for inv in items {
+            if !seen.insert(inv.item_id.as_str()) {
+                self.metrics.rejected_reports += 1;
+                continue;
+            }
+            let Some(min_seq) = parse_canonical_u64_min(&inv.min_check_sequence, 1) else {
+                self.metrics.rejected_reports += 1;
+                continue;
+            };
+            let is_owned = index.items_by_id.get(&inv.item_id).is_some_and(|item| {
+                item.kind == super::models::SpaceItemKind::File
+                    && !item.deleted
+                    && item.author_device_id == peer_id
+                    && item
+                        .file
+                        .as_ref()
+                        .is_some_and(|f| f.source_device_id == peer_id)
+            });
+            if !is_owned {
+                self.metrics.rejected_reports += 1;
+                continue;
+            }
+            self.tracker
+                .invalidate_binding_with_min_sequence(peer_id, &inv.item_id, Some(min_seq));
+            invalidated_ids.push(inv.item_id.clone());
+        }
+
+        let (changed, removed) = if invalidated_ids.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.evaluate_and_diff_items(&index, &invalidated_ids, now_ms)
+        };
+        HostFileStatusDeltaResult {
+            access_generation: index.space.access_generation.to_string(),
+            changed_entries: changed,
+            removed_item_ids: removed,
+            metrics: self.metrics(),
+        }
+    }
+
+    pub fn invalidate_organizer_binding(
+        &mut self,
+        store: &SharedSpaceStore,
+        identity: &SpaceDeviceIdentity,
+        item_id: &str,
+        now_ms: i64,
+    ) -> HostFileStatusDeltaResult {
+        if self.stopped {
+            return HostFileStatusDeltaResult {
+                access_generation: self.cached_generation.unwrap_or(0).to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+        let Ok(index) = self.ensure_index(store, identity, now_ms) else {
+            return HostFileStatusDeltaResult {
+                access_generation: self.cached_generation.unwrap_or(0).to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        };
+        let is_org_file = index.items_by_id.get(item_id).is_some_and(|item| {
+            item.kind == super::models::SpaceItemKind::File
+                && !item.deleted
+                && item.author_device_id == self.organizer_device_id
+                && item
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.source_device_id == self.organizer_device_id)
+        });
+        if !is_org_file {
+            return HostFileStatusDeltaResult {
+                access_generation: index.space.access_generation.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+        let next_seq = self
+            .organizer_item_seq
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.organizer_item_seq.insert(item_id.to_string(), next_seq);
+        let next_epoch = self
+            .organizer_item_epoch
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.organizer_item_epoch
+            .insert(item_id.to_string(), next_epoch);
+        self.tracker.invalidate_binding_with_min_sequence(
+            &self.organizer_device_id,
+            item_id,
+            Some(next_seq),
+        );
+        let (changed, removed) = self.evaluate_and_diff_items(&index, &[item_id.to_string()], now_ms);
+        HostFileStatusDeltaResult {
+            access_generation: index.space.access_generation.to_string(),
+            changed_entries: changed,
+            removed_item_ids: removed,
+            metrics: self.metrics(),
+        }
+    }
+
+    pub fn begin_organizer_reverify(
+        &mut self,
+        store: &SharedSpaceStore,
+        identity: &SpaceDeviceIdentity,
+        item_ids: Option<&[String]>,
+        now_ms: i64,
+    ) -> Result<HostOrganizerReverifyBatch, Error> {
+        if self.stopped || !self.tracker.is_organizer_online() {
+            return Err(Error::SpaceClosed);
+        }
+        let index = self.ensure_index(store, identity, now_ms)?;
+        let generation = index.space.access_generation;
+        let session_id = self.ensure_organizer_check_session(generation, now_ms);
+
+        let target_ids: Vec<String> = match item_ids {
+            Some(list) => list.to_vec(),
+            None => index
+                .file_item_ids_by_owner
+                .get(&self.organizer_device_id)
+                .cloned()
+                .unwrap_or_default(),
+        };
+
+        let mut jobs = Vec::new();
+        let mut invalidated_ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item_id in target_ids {
+            if !seen.insert(item_id.clone()) {
+                continue;
+            }
+            let Some(item) = index.items_by_id.get(&item_id) else {
+                continue;
+            };
+            let Some(file) = item.file.as_ref() else {
+                continue;
+            };
+            if item.kind != super::models::SpaceItemKind::File
+                || item.deleted
+                || item.author_device_id != self.organizer_device_id
+                || file.source_device_id != self.organizer_device_id
+                || file.availability != super::models::SpaceFileAvailability::Available
+                || file.content_version.is_empty()
+            {
+                continue;
+            }
+            let next_seq = self
+                .organizer_item_seq
+                .get(&item_id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            self.organizer_item_seq.insert(item_id.clone(), next_seq);
+            let next_epoch = self
+                .organizer_item_epoch
+                .get(&item_id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            self.organizer_item_epoch
+                .insert(item_id.clone(), next_epoch);
+            self.tracker.invalidate_binding_with_min_sequence(
+                &self.organizer_device_id,
+                &item_id,
+                Some(next_seq),
+            );
+            invalidated_ids.push(item_id.clone());
+            jobs.push(HostOrganizerVerifyJob {
+                item: item.clone(),
+                check_sequence: next_seq,
+                epoch: next_epoch,
+            });
+        }
+
+        let (invalidated_entries, _) = if invalidated_ids.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.evaluate_and_diff_items(&index, &invalidated_ids, now_ms)
+        };
+
+        Ok(HostOrganizerReverifyBatch {
+            space_id: self.space_id.clone(),
+            host_session_id: self.host_session_id.clone(),
+            organizer_device_id: self.organizer_device_id.clone(),
+            check_session_id: session_id,
+            access_generation: generation,
+            jobs,
+            invalidated_entries,
+        })
+    }
+
+    pub fn commit_organizer_reverify(
+        &mut self,
+        batch: &HostOrganizerReverifyBatch,
+        outcomes: &[HostOrganizerVerifyOutcome],
+        now_ms: i64,
+    ) -> HostFileStatusDeltaResult {
+        use super::availability::SpaceVerificationApplyOutcome;
+
+        if self.stopped
+            || !self.tracker.is_organizer_online()
+            || batch.host_session_id != self.host_session_id
+            || batch.space_id != self.space_id
+            || self.organizer_check_session_id.as_deref() != Some(batch.check_session_id.as_str())
+        {
+            return HostFileStatusDeltaResult {
+                access_generation: self.cached_generation.unwrap_or(0).to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+        let Some(index) = self.cached_index.clone() else {
+            return HostFileStatusDeltaResult {
+                access_generation: self.cached_generation.unwrap_or(0).to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        };
+        if index.space.access_generation != batch.access_generation {
+            return HostFileStatusDeltaResult {
+                access_generation: index.space.access_generation.to_string(),
+                changed_entries: Vec::new(),
+                removed_item_ids: Vec::new(),
+                metrics: self.metrics(),
+            };
+        }
+
+        let mut accepted_ids = Vec::new();
+        for outcome in outcomes {
+            if self.organizer_item_epoch.get(&outcome.item_id).copied() != Some(outcome.epoch) {
+                continue;
+            }
+            let Some(live_item) = index.items_by_id.get(&outcome.item_id) else {
+                continue;
+            };
+            let Some(live_file) = live_item.file.as_ref() else {
+                continue;
+            };
+            if live_item.deleted
+                || live_item.author_device_id != self.organizer_device_id
+                || live_file.source_device_id != self.organizer_device_id
+                || live_file.content_version != outcome.report.content_version
+                || live_file.availability != super::models::SpaceFileAvailability::Available
+            {
+                continue;
+            }
+            match self.tracker.record_verification_result(
+                outcome.report.clone(),
+                &self.organizer_device_id,
+                &index,
+                outcome.expected_binding_fingerprint.as_deref(),
+                now_ms,
+            ) {
+                SpaceVerificationApplyOutcome::Accepted(_) => {
+                    self.metrics.accepted_reports += 1;
+                    accepted_ids.push(outcome.item_id.clone());
+                }
+                SpaceVerificationApplyOutcome::Rejected(_) => {
+                    self.metrics.rejected_reports += 1;
+                }
+            }
+        }
+
+        let (changed, removed) = if accepted_ids.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.evaluate_and_diff_items(&index, &accepted_ids, now_ms)
+        };
+        HostFileStatusDeltaResult {
+            access_generation: index.space.access_generation.to_string(),
+            changed_entries: changed,
+            removed_item_ids: removed,
+            metrics: self.metrics(),
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.stopped = true;
+        self.tracker.set_organizer_online(false);
+        if let Some(org_session) = self.organizer_check_session_id.take() {
+            self.tracker
+                .mark_owner_disconnected(&self.organizer_device_id, Some(&org_session));
+        }
+        let peers: Vec<(String, String)> = self
+            .peers
+            .drain()
+            .map(|(pid, b)| (pid, b.check_session_id))
+            .collect();
+        for (pid, conn_id) in peers {
+            self.tracker.mark_owner_disconnected(&pid, Some(&conn_id));
+        }
+        self.organizer_verify_generation = None;
+        self.organizer_item_epoch.clear();
+        self.organizer_item_seq.clear();
+        self.last_public_entries.clear();
+    }
+
+    /// Read-only download readiness evaluation for future S4.3 integration.
+    /// Fails closed if stopped or organizer offline even if `organizer_online == Some(true)`.
+    pub fn prepare_file_download(
+        &self,
+        item_id: &str,
+        requester_device_id: &str,
+        organizer_online: Option<bool>,
+        expected_binding_id: Option<&str>,
+        now_ms: i64,
+    ) -> super::availability::SpaceFileAvailabilityResolution {
+        use super::availability::{
+            SpaceFileAvailabilityReason, SpaceFileAvailabilityResolution,
+            SpaceFileVerificationState,
+        };
+        if self.stopped || !self.tracker.is_organizer_online() || organizer_online == Some(false) {
+            return SpaceFileAvailabilityResolution {
+                effective_availability: Some(super::models::SpaceFileAvailability::OrganizerOffline),
+                verification_state: SpaceFileVerificationState::NotApplicable,
+                failed_health: None,
+                reason: SpaceFileAvailabilityReason::OrganizerOffline,
+                can_request_download: false,
+            };
+        }
+        let Some(ref index) = self.cached_index else {
+            return SpaceFileAvailabilityResolution {
+                effective_availability: Some(super::models::SpaceFileAvailability::OrganizerOffline),
+                verification_state: SpaceFileVerificationState::NotApplicable,
+                failed_health: None,
+                reason: SpaceFileAvailabilityReason::OrganizerOffline,
+                can_request_download: false,
+            };
+        };
+        self.tracker.evaluate(
+            item_id,
+            index,
+            requester_device_id,
+            Some(self.tracker.is_organizer_online() && organizer_online != Some(false)),
+            expected_binding_id,
+            now_ms,
+        )
+    }
+
+    /// Preserved S4.3 hook for issuing a verified transfer grant via `SharedSpaceTransferEngine`.
+    /// Not exposed over the wire in S4.2b.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_verified_transfer_grant(
+        &self,
+        store: &SharedSpaceStore,
+        organizer_identity: &SpaceDeviceIdentity,
+        item_id: &str,
+        requester_device_id: &str,
+        organizer_online: Option<bool>,
+        expected_binding_id: Option<&str>,
+        transfer_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<super::models::SpaceTransferGrant, super::transfer::SharedSpaceTransferError> {
+        use super::transfer::{SharedSpaceTransferEngine, SharedSpaceTransferError};
+        if self.stopped || !self.tracker.is_organizer_online() || organizer_online == Some(false) {
+            return Err(SharedSpaceTransferError::ItemUnavailable(
+                super::models::SpaceFileAvailability::OrganizerOffline,
+            ));
+        }
+        if organizer_identity.device_id != self.organizer_device_id {
+            return Err(SharedSpaceTransferError::Unauthorized("not_organizer".into()));
+        }
+        let engine = SharedSpaceTransferEngine::new(store);
+        engine.issue_verified_transfer_grant(
+            &self.space_id,
+            item_id,
+            requester_device_id,
+            &self.tracker,
+            Some(self.tracker.is_organizer_online() && organizer_online != Some(false)),
+            expected_binding_id,
+            transfer_id,
+            organizer_identity,
+            now_ms,
+        )
+    }
+}
+
+/// Runs organizer verification off the main thread with at most 4 concurrent streaming SHA-256 checks.
+/// Loads local bindings ONCE per batch and never touches the filesystem for foreign-owned files.
+pub async fn run_organizer_reverify_async(
+    store: &SharedSpaceStore,
+    file_source: std::sync::Arc<dyn super::availability::SpaceLocalFileSource>,
+    batch: &HostOrganizerReverifyBatch,
+    now_ms: i64,
+) -> Vec<HostOrganizerVerifyOutcome> {
+    use super::availability::{
+        binding_fingerprint, verify_owned_original_async, SpaceFileVerificationReport,
+        SpaceOwnerOriginalCheckOutcome,
+    };
+    use super::transfer::SharedSpaceBindingHealth;
+
+    if batch.jobs.is_empty() {
+        return Vec::new();
+    }
+    let bindings_list = store.load_local_bindings(&batch.space_id).unwrap_or_default();
+    let mut bindings_map: std::collections::HashMap<String, super::models::SpaceLocalFileBinding> =
+        std::collections::HashMap::with_capacity(bindings_list.len());
+    for b in bindings_list {
+        if b.space_id == batch.space_id {
+            bindings_map.insert(b.item_id.clone(), b);
+        }
+    }
+    let bindings_arc = std::sync::Arc::new(bindings_map);
+
+    let mut handles = Vec::with_capacity(batch.jobs.len());
+    for job in &batch.jobs {
+        let src = std::sync::Arc::clone(&file_source);
+        let bmap = std::sync::Arc::clone(&bindings_arc);
+        let space_id = batch.space_id.clone();
+        let org_id = batch.organizer_device_id.clone();
+        let session_id = batch.check_session_id.clone();
+        let gen = batch.access_generation;
+        let item = job.item.clone();
+        let check_seq = job.check_sequence;
+        let epoch = job.epoch;
+
+        handles.push(tokio::spawn(async move {
+            let _permit = OWNER_VERIFICATION_SLOTS.acquire().await.ok()?;
+            let content_version = item
+                .file
+                .as_ref()
+                .map(|f| f.content_version.clone())
+                .unwrap_or_default();
+            let Some(binding) = bmap.get(&item.item_id).cloned() else {
+                return Some(HostOrganizerVerifyOutcome {
+                    item_id: item.item_id.clone(),
+                    epoch,
+                    report: SpaceFileVerificationReport {
+                        space_id,
+                        item_id: item.item_id,
+                        owner_device_id: org_id,
+                        content_version,
+                        connection_id: session_id,
+                        access_generation: gen,
+                        check_sequence: check_seq,
+                        health: SharedSpaceBindingHealth::FileMoved,
+                        checked_at_ms: now_ms,
+                        binding_fingerprint: None,
+                    },
+                    expected_binding_fingerprint: None,
+                });
+            };
+            let expected_fp = binding_fingerprint(&binding);
+            let res = verify_owned_original_async(
+                space_id.clone(),
+                item.clone(),
+                org_id.clone(),
+                binding,
+                session_id.clone(),
+                gen,
+                check_seq,
+                None,
+                now_ms,
+                src,
+            )
+            .await;
+            let report = match res {
+                Ok(SpaceOwnerOriginalCheckOutcome::Checked { report, .. }) => report,
+                _ => SpaceFileVerificationReport {
+                    space_id,
+                    item_id: item.item_id.clone(),
+                    owner_device_id: org_id,
+                    content_version,
+                    connection_id: session_id,
+                    access_generation: gen,
+                    check_sequence: check_seq,
+                    health: SharedSpaceBindingHealth::FileMoved,
+                    checked_at_ms: now_ms,
+                    binding_fingerprint: Some(expected_fp.clone()),
+                },
+            };
+            Some(HostOrganizerVerifyOutcome {
+                item_id: item.item_id,
+                epoch,
+                report,
+                expected_binding_fingerprint: Some(expected_fp),
+            })
+        }));
+    }
+
+    let mut outcomes = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(Some(outcome)) = handle.await {
+            outcomes.push(outcome);
+        }
+    }
+    outcomes
+}
+
+/// Returns privacy-safe `item_id -> binding_fingerprint` for trusted local bindings.
+/// Never exposes local paths, volume identifiers, volume names, or bookmarks.
+pub fn local_binding_fingerprints(
+    store: &SharedSpaceStore,
+    space_id: &str,
+    item_ids: Option<&[String]>,
+) -> std::collections::HashMap<String, String> {
+    let bindings = store.load_local_bindings(space_id).unwrap_or_default();
+    let filter: Option<std::collections::HashSet<&str>> =
+        item_ids.map(|list| list.iter().map(|s| s.as_str()).collect());
+    let mut out = std::collections::HashMap::new();
+    for binding in bindings {
+        if binding.space_id != space_id {
+            continue;
+        }
+        if let Some(ref set) = filter {
+            if !set.contains(binding.item_id.as_str()) {
+                continue;
+            }
+        }
+        out.insert(
+            binding.item_id.clone(),
+            super::availability::binding_fingerprint(&binding),
+        );
+    }
+    out
+}
+
+/// Verifies guest-owned files using trusted local identity and bindings from Rust.
+/// Never accepts filesystem paths from RTC or JS. Capped at 4 concurrent streaming SHA-256 checks.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_guest_owned_files_async(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    file_source: std::sync::Arc<dyn super::availability::SpaceLocalFileSource>,
+    space_id: &str,
+    access_generation: &str,
+    check_session_id: &str,
+    items: &[GuestOwnedVerifyItemInput],
+    now_ms: i64,
+) -> Result<Vec<GuestOwnedVerificationReport>, Error> {
+    use super::availability::{verify_owned_original_async, SpaceOwnerOriginalCheckOutcome};
+    use super::models::{SpaceFileAvailability, SpaceFileMetadata, SpaceItem, SpaceItemKind};
+    use super::transfer::SharedSpaceBindingHealth;
+
+    let gen = parse_canonical_u64_min(access_generation, 0).ok_or(Error::UnauthorizedRole)?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if items.len() > super::limits::SPACE_LIMITS.max_items_per_space {
+        return Err(Error::Store("Too many items to verify".into()));
+    }
+    let bindings_list = store.load_local_bindings(space_id).unwrap_or_default();
+    let mut bindings_map: std::collections::HashMap<String, super::models::SpaceLocalFileBinding> =
+        std::collections::HashMap::with_capacity(bindings_list.len());
+    for b in bindings_list {
+        if b.space_id == space_id {
+            bindings_map.insert(b.item_id.clone(), b);
+        }
+    }
+    let bindings_arc = std::sync::Arc::new(bindings_map);
+    let safe_now = now_ms.clamp(0, MAX_FILE_STATUS_TIMESTAMP_MS);
+
+    let mut handles = Vec::with_capacity(items.len());
+    for input in items {
+        let Some(check_seq) = parse_canonical_u64_min(&input.check_sequence, 1) else {
+            continue;
+        };
+        if input.content_version.trim().is_empty() {
+            continue;
+        }
+        let src = std::sync::Arc::clone(&file_source);
+        let bmap = std::sync::Arc::clone(&bindings_arc);
+        let sp_id = space_id.to_string();
+        let dev_id = identity.device_id.clone();
+        let session_id = check_session_id.to_string();
+        let item_id = input.item_id.clone();
+        let cv = input.content_version.clone();
+        let sz = input.size_bytes;
+        let rev = input
+            .item_revision
+            .as_deref()
+            .and_then(|r| parse_canonical_u64_min(r, 0))
+            .unwrap_or(0);
+
+        handles.push(tokio::spawn(async move {
+            let _permit = OWNER_VERIFICATION_SLOTS.acquire().await.ok()?;
+            let Some(binding) = bmap.get(&item_id).cloned() else {
+                return Some(GuestOwnedVerificationReport {
+                    item_id,
+                    content_version: cv,
+                    check_sequence: check_seq.to_string(),
+                    health: SharedSpaceBindingHealth::FileMoved,
+                    checked_at_ms: safe_now,
+                    binding_fingerprint: None,
+                });
+            };
+            let item_obj = SpaceItem {
+                item_id: item_id.clone(),
+                space_id: sp_id.clone(),
+                kind: SpaceItemKind::File,
+                author_device_id: dev_id.clone(),
+                parent_folder_id: None,
+                zone_id: None,
+                title: item_id.clone(),
+                note_text: None,
+                link_url: None,
+                file: Some(SpaceFileMetadata {
+                    source_device_id: dev_id.clone(),
+                    display_name: item_id.clone(),
+                    relative_path: item_id.clone(),
+                    size_bytes: sz,
+                    mime_type: "application/octet-stream".into(),
+                    content_version: cv.clone(),
+                    sha256_hex: None,
+                    availability: SpaceFileAvailability::Available,
+                    thumbnail_ref: None,
+                    thumbnail_width: None,
+                    thumbnail_height: None,
+                    thumbnail_bytes: None,
+                }),
+                board_position: None,
+                revision: rev,
+                created_at_ms: safe_now,
+                updated_at_ms: safe_now,
+                deleted: false,
+            };
+            let res = verify_owned_original_async(
+                sp_id,
+                item_obj,
+                dev_id,
+                binding,
+                session_id,
+                gen,
+                check_seq,
+                None,
+                safe_now,
+                src,
+            )
+            .await;
+            let (health, fp) = match res {
+                Ok(SpaceOwnerOriginalCheckOutcome::Checked { report, .. }) => {
+                    (report.health, report.binding_fingerprint)
+                }
+                _ => (SharedSpaceBindingHealth::FileMoved, None),
+            };
+            Some(GuestOwnedVerificationReport {
+                item_id,
+                content_version: cv,
+                check_sequence: check_seq.to_string(),
+                health,
+                checked_at_ms: safe_now,
+                binding_fingerprint: fp,
+            })
+        }));
+    }
+
+    let mut reports = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(Some(report)) = handle.await {
+            reports.push(report);
+        }
+    }
+    Ok(reports)
 }

@@ -1304,3 +1304,110 @@ fn benchmark_10000_cards_single_load_zero_writes() {
         "BENCH-RUST 10000 cards: docLoads=1 docWrites=0 load+index={load_index_ms:.2}ms disconnectOp={disc_op_ms:.2}ms disconnect+eval={disc_eval_ms:.2}ms reconnectPending+eval={reconn_eval_ms:.2}ms recovery(5000)+eval={recov_total_ms:.2}ms"
     );
 }
+
+#[test]
+fn invalidate_binding_with_min_sequence_enforces_floor() {
+    let dir = TempDir::new().unwrap();
+    let store = SharedSpaceStore::open(dir.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let org = SpaceDeviceIdentity::generate().unwrap();
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let now_ms = 1_735_400_000_000;
+
+    let created = access
+        .create_space("Floor", SpaceMode::Folder, &org, "Org", None, None, None, now_ms)
+        .unwrap();
+    let space_id = created.document.space.space_id.clone();
+    access
+        .submit_join_request(
+            &space_id,
+            &created.invite_link.invite_id,
+            Some(&created.invite_link.invite_secret_hash_hex()),
+            &owner.device_id,
+            &owner.public_key_b64(),
+            "Owner",
+            None,
+            false,
+            now_ms,
+        )
+        .unwrap();
+    access
+        .admit_pending_member(&space_id, &org.device_id, &owner.device_id, SpaceRole::Member, now_ms)
+        .unwrap();
+
+    let mut doc = store.load_space_document(&space_id).unwrap().unwrap();
+    doc.items.push(SpaceItem {
+        item_id: "f-floor".into(),
+        space_id: space_id.clone(),
+        kind: SpaceItemKind::File,
+        author_device_id: owner.device_id.clone(),
+        parent_folder_id: None,
+        zone_id: None,
+        title: "Floor.bin".into(),
+        note_text: None,
+        link_url: None,
+        file: Some(SpaceFileMetadata {
+            source_device_id: owner.device_id.clone(),
+            display_name: "Floor.bin".into(),
+            relative_path: "Floor.bin".into(),
+            size_bytes: 10,
+            mime_type: "application/octet-stream".into(),
+            content_version: "v1".into(),
+            sha256_hex: None,
+            availability: SpaceFileAvailability::Available,
+            thumbnail_ref: None,
+            thumbnail_width: None,
+            thumbnail_height: None,
+            thumbnail_bytes: None,
+        }),
+        board_position: None,
+        revision: 1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        deleted: false,
+    });
+    store.save_space_document(&doc).unwrap();
+    let index = SpaceFileCatalogIndex::from_document(&doc, false);
+
+    let tracker = SpaceFileAvailabilityTracker::new(true);
+    assert!(tracker.mark_owner_connected(&owner.device_id, "c-1", 1, now_ms));
+
+    let make_report = |seq| SpaceFileVerificationReport {
+        space_id: space_id.clone(),
+        item_id: "f-floor".into(),
+        owner_device_id: owner.device_id.clone(),
+        content_version: "v1".into(),
+        connection_id: "c-1".into(),
+        access_generation: 1,
+        check_sequence: seq,
+        health: SharedSpaceBindingHealth::Available,
+        checked_at_ms: now_ms,
+        binding_fingerprint: None,
+    };
+
+    assert!(matches!(
+        tracker.record_verification_result(make_report(1), &owner.device_id, &index, None, now_ms),
+        SpaceVerificationApplyOutcome::Accepted(_)
+    ));
+
+    // Invalidate with min_next_sequence = 5 -> floor becomes 4; seq 2, 3, 4 rejected; seq 5 accepted.
+    tracker.invalidate_binding_with_min_sequence(&owner.device_id, "f-floor", Some(5));
+    let pending = tracker.evaluate("f-floor", &index, &org.device_id, None, None, now_ms);
+    assert_eq!(pending.verification_state, SpaceFileVerificationState::Pending);
+
+    for stale in [2, 3, 4] {
+        assert_eq!(
+            tracker.record_verification_result(make_report(stale), &owner.device_id, &index, None, now_ms),
+            SpaceVerificationApplyOutcome::Rejected(
+                downdone_core::spaces::SpaceVerificationRejectionReason::StaleSequence,
+            )
+        );
+    }
+    assert!(matches!(
+        tracker.record_verification_result(make_report(5), &owner.device_id, &index, None, now_ms),
+        SpaceVerificationApplyOutcome::Accepted(_)
+    ));
+    let ok = tracker.evaluate("f-floor", &index, &org.device_id, None, None, now_ms);
+    assert_eq!(ok.verification_state, SpaceFileVerificationState::Verified);
+    assert_eq!(ok.effective_availability, Some(SpaceFileAvailability::Available));
+}

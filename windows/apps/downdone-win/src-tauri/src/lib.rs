@@ -684,6 +684,32 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_zone,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_local_device_identity,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_binding_fingerprints,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_guest_verify_owned_files,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_open,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_close,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_sync_catalog,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_subscribe,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_disconnect_peer,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_report,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_invalidate,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_invalidate_organizer,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_reverify_organizer_begin,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_file_status_reverify_organizer_run,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_list,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_create,

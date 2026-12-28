@@ -45,3 +45,12 @@ pub use store::{
     SpaceRemoteRegistration, SpaceRemoteRegistrationState,
 };
 pub use sync::{SharedSpaceReplicaDeltaOutcome, SharedSpaceReplicaError};
+pub use host::{
+    local_binding_fingerprints, run_organizer_reverify_async, verify_guest_owned_files_async,
+    GuestOwnedVerificationReport, GuestOwnedVerifyItemInput, HostFileStatusDeltaResult,
+    HostFileStatusInvalidateInput, HostFileStatusMetrics, HostFileStatusPeerReportInput,
+    HostFileStatusPublicEntry, HostFileStatusSession, HostFileStatusSubscribeResult,
+    HostFileStatusSyncResult, HostOrganizerReverifyBatch, HostOrganizerVerifyJob,
+    HostOrganizerVerifyOutcome, MAX_CONCURRENT_OWNER_VERIFICATIONS,
+    MAX_FILE_STATUS_TIMESTAMP_MS,
+};
