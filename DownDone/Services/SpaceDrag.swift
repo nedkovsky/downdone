@@ -376,12 +376,22 @@ struct SpaceDrag: Sendable {
     }
 
     private var active: [String: Lease] = [:]
-    private var serial: UInt64 = 0
+    private var serial: UInt64
     private static let lifetime: UInt64 = 2_000
+
+    init(initialToken: UInt64 = 0) {
+        self.serial = min(initialToken, SpaceCursor.maxCounter)
+    }
+
     var isEmpty: Bool { active.isEmpty }
+    var lastIssuedToken: UInt64 { serial }
+    var activeLeases: [Lease] { Array(active.values) }
     var nextDeadline: UInt64? { active.values.map(\.deadline).min() }
 
     func lease(for binding: String) -> Lease? { active[binding] }
+    func activeLease(for target: Target, at now: UInt64) -> Lease? {
+        active.values.first { $0.target == target && now < $0.deadline }
+    }
     func occupied(_ target: Target) -> Bool { active.values.contains { $0.target.overlaps(target) } }
 
     mutating func expire(at now: UInt64) -> [Lease] {

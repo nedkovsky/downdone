@@ -572,17 +572,7 @@ pub struct DragTargetQuery<'a> {
     pub zone_revision: Option<&'a str>,
 }
 
-/// Read-only authorization and target resolution for initiating a drag lease
-/// (free card, zone, or nested card). Never mutates the document or writes to disk.
-pub fn resolve_drag_target(
-    store: &SharedSpaceStore,
-    identity: &SpaceDeviceIdentity,
-    space_id: &str,
-    peer_id: &str,
-    peer_key: &str,
-    query: DragTargetQuery<'_>,
-    now: i64,
-) -> Result<serde_json::Value, Error> {
+fn validate_drag_target_query(query: &DragTargetQuery<'_>) -> Result<(), Error> {
     validate_drag_id(query.target_id, "target_id")?;
     if !is_canonical_u64(query.revision) {
         return Err(Error::UnauthorizedRole);
@@ -606,61 +596,81 @@ pub fn resolve_drag_target(
         }
         _ => return Err(Error::UnauthorizedRole),
     }
+    Ok(())
+}
 
+fn resolve_drag_target_version(
+    doc: &SharedSpaceDocument,
+    space_id: &str,
+    query: &DragTargetQuery<'_>,
+) -> Option<String> {
+    match (query.target_kind, query.zone_id, query.zone_revision) {
+        ("zone", None, None) => doc
+            .canvas_zone(query.target_id)
+            .filter(|z| {
+                z.revision > 0
+                    && z.revision.to_string() == query.revision
+                    && valid_canvas_frame(&z.board_position)
+            })
+            .map(|z| z.revision.to_string()),
+        ("card", None, None) => doc
+            .items
+            .iter()
+            .find(|item| {
+                item.item_id == query.target_id
+                    && item.space_id == space_id
+                    && !item.deleted
+                    && item.zone_id.is_none()
+                    && item.revision.to_string() == query.revision
+                    && doc.world_position(item).is_some_and(|p| valid_canvas_frame(&p))
+            })
+            .map(|item| item.revision.to_string()),
+        ("card", Some(zid), Some(zrev)) => {
+            let item = doc.items.iter().find(|item| {
+                item.item_id == query.target_id
+                    && item.space_id == space_id
+                    && !item.deleted
+                    && item.zone_id.as_deref() == Some(zid)
+                    && item.revision.to_string() == query.revision
+                    && doc.world_position(item).is_some_and(|p| valid_canvas_frame(&p))
+            });
+            let zone = doc.canvas_zone(zid).filter(|z| {
+                z.revision > 0
+                    && z.revision.to_string() == zrev
+                    && valid_canvas_frame(&z.board_position)
+            });
+            match (item, zone) {
+                (Some(i), Some(z)) => Some(format!("{}:{}", i.revision, z.revision)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Read-only authorization and target resolution for initiating a drag lease
+/// (free card, zone, or nested card). Never mutates the document or writes to disk.
+pub fn resolve_drag_target(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    query: DragTargetQuery<'_>,
+    now: i64,
+) -> Result<serde_json::Value, Error> {
+    validate_drag_target_query(&query)?;
     let doc = SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
     check_channel(&doc, identity, space_id, peer_id, peer_key)?;
     let is_member = doc
         .members
         .iter()
         .any(|m| m.device_id == peer_id && m.role == SpaceRole::Member);
-
-    let resolved_version = if !is_member {
-        None
+    let resolved_version = if is_member {
+        resolve_drag_target_version(&doc, space_id, &query)
     } else {
-        match (query.target_kind, query.zone_id, query.zone_revision) {
-            ("zone", None, None) => doc
-                .canvas_zone(query.target_id)
-                .filter(|z| {
-                    z.revision > 0
-                        && z.revision.to_string() == query.revision
-                        && valid_canvas_frame(&z.board_position)
-                })
-                .map(|z| z.revision.to_string()),
-            ("card", None, None) => doc
-                .items
-                .iter()
-                .find(|item| {
-                    item.item_id == query.target_id
-                        && item.space_id == space_id
-                        && !item.deleted
-                        && item.zone_id.is_none()
-                        && item.revision.to_string() == query.revision
-                        && doc.world_position(item).is_some_and(|p| valid_canvas_frame(&p))
-                })
-                .map(|item| item.revision.to_string()),
-            ("card", Some(zid), Some(zrev)) => {
-                let item = doc.items.iter().find(|item| {
-                    item.item_id == query.target_id
-                        && item.space_id == space_id
-                        && !item.deleted
-                        && item.zone_id.as_deref() == Some(zid)
-                        && item.revision.to_string() == query.revision
-                        && doc.world_position(item).is_some_and(|p| valid_canvas_frame(&p))
-                });
-                let zone = doc.canvas_zone(zid).filter(|z| {
-                    z.revision > 0
-                        && z.revision.to_string() == zrev
-                        && valid_canvas_frame(&z.board_position)
-                });
-                match (item, zone) {
-                    (Some(i), Some(z)) => Some(format!("{}:{}", i.revision, z.revision)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
+        None
     };
-
     Ok(serde_json::json!({
         "allowed": resolved_version.is_some(),
         "generation": doc.space.access_generation.to_string(),
@@ -670,6 +680,183 @@ pub fn resolve_drag_target(
         "zoneId": query.zone_id,
         "version": resolved_version.unwrap_or_default(),
     }))
+}
+
+/// Read-only target resolution and local organizer verification for starting an organizer drag.
+/// Never mutates the document or silently upgrades stale revisions.
+pub fn resolve_organizer_drag_target(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    query: DragTargetQuery<'_>,
+    now: i64,
+) -> Result<serde_json::Value, Error> {
+    validate_drag_target_query(&query)?;
+    let doc =
+        SharedSpaceAccessController::new(store).authorized_document(space_id, &identity.device_id, now)?;
+    if doc.space.space_id != space_id || !is_local_organizer(&doc, identity) {
+        return Err(Error::UnauthorizedRole);
+    }
+    let resolved_version = resolve_drag_target_version(&doc, space_id, &query);
+    Ok(serde_json::json!({
+        "allowed": resolved_version.is_some(),
+        "organizerDeviceId": identity.device_id,
+        "generation": doc.space.access_generation.to_string(),
+        "expiresAtMs": doc.space.expires_at_ms,
+        "targetKind": query.target_kind,
+        "targetId": query.target_id,
+        "zoneId": query.zone_id,
+        "version": resolved_version.unwrap_or_default(),
+    }))
+}
+
+pub struct OrganizerDragCommitRequest<'a> {
+    pub target_kind: &'a str,
+    pub target_id: &'a str,
+    pub expected_version: &'a str,
+    pub expected_generation: &'a str,
+    pub zone_id: Option<&'a str>,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Commits a single signed local organizer drag finish (loose card, nested card, or zone)
+/// using the exact version and generation captured when the drag began.
+pub fn organizer_drag_commit(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    request: OrganizerDragCommitRequest<'_>,
+    now: i64,
+) -> Result<String, Error> {
+    use super::canvas::CanvasPoint;
+    use super::sync::{
+        SharedSpaceOpOutcome, SharedSpaceSyncEngine, SharedSpaceSyncError, SpaceZoneCommand,
+        SpaceZoneCommandKind,
+    };
+    use serde_json::json;
+
+    validate_drag_id(request.target_id, "target_id")?;
+    if !is_canonical_u64(request.expected_generation) {
+        return Err(Error::UnauthorizedRole);
+    }
+    let expected_gen = request
+        .expected_generation
+        .parse::<u64>()
+        .map_err(|_| Error::UnauthorizedRole)?;
+    if !request.x.is_finite()
+        || !request.y.is_finite()
+        || request.x.abs() > 1e7
+        || request.y.abs() > 1e7
+    {
+        return Ok(json!({ "status": "denied" }).to_string());
+    }
+    let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
+    let origin = CanvasPoint {
+        x: norm(request.x),
+        y: norm(request.y),
+    };
+
+    let access = SharedSpaceAccessController::new(store);
+    let doc = access.authorized_document(space_id, &identity.device_id, now)?;
+    if doc.space.space_id != space_id || !is_local_organizer(&doc, identity) {
+        return Err(Error::UnauthorizedRole);
+    }
+    if doc.space.access_generation != expected_gen {
+        return Ok(json!({ "status": "denied" }).to_string());
+    }
+
+    let kind = match (request.target_kind, request.zone_id) {
+        ("zone", None) => {
+            if !is_canonical_u64(request.expected_version) || request.expected_version == "0" {
+                return Ok(json!({ "status": "denied" }).to_string());
+            }
+            let base_zone_revision = request
+                .expected_version
+                .parse::<u64>()
+                .map_err(|_| Error::UnauthorizedRole)?;
+            SpaceZoneCommandKind::MoveZone {
+                zone_id: request.target_id.to_string(),
+                base_zone_revision,
+                world_origin: origin,
+            }
+        }
+        ("card", None) => {
+            if !is_canonical_u64(request.expected_version) {
+                return Ok(json!({ "status": "denied" }).to_string());
+            }
+            let base_item_revision = request
+                .expected_version
+                .parse::<u64>()
+                .map_err(|_| Error::UnauthorizedRole)?;
+            SpaceZoneCommandKind::MoveCanvasItem {
+                item_id: request.target_id.to_string(),
+                base_item_revision,
+                expected_zone_id: None,
+                base_zone_revision: None,
+                target_world_origin: origin,
+            }
+        }
+        ("card", Some(zid)) => {
+            validate_drag_id(zid, "zone_id")?;
+            let parts: Vec<&str> = request.expected_version.split(':').collect();
+            if parts.len() != 2
+                || !is_canonical_u64(parts[0])
+                || !is_canonical_u64(parts[1])
+                || parts[1] == "0"
+            {
+                return Ok(json!({ "status": "denied" }).to_string());
+            }
+            let base_item_revision = parts[0].parse::<u64>().map_err(|_| Error::UnauthorizedRole)?;
+            let base_zone_revision = parts[1].parse::<u64>().map_err(|_| Error::UnauthorizedRole)?;
+            SpaceZoneCommandKind::MoveCanvasItem {
+                item_id: request.target_id.to_string(),
+                base_item_revision,
+                expected_zone_id: Some(zid.to_string()),
+                base_zone_revision: Some(base_zone_revision),
+                target_world_origin: origin,
+            }
+        }
+        _ => return Ok(json!({ "status": "denied" }).to_string()),
+    };
+
+    let cmd = SpaceZoneCommand {
+        op_id: format!("op-{}", uuid::Uuid::new_v4()),
+        space_id: space_id.to_string(),
+        access_generation: expected_gen,
+        created_at_ms: now,
+        kind,
+    };
+    let sync = SharedSpaceSyncEngine::new(store, &access);
+    let reply = match sync.apply_zone_command(space_id, identity, &cmd, now) {
+        Ok(SharedSpaceOpOutcome::Applied {
+            catalog_revision, ..
+        }) => json!({
+            "status": "applied",
+            "revision": catalog_revision.to_string(),
+        }),
+        Ok(
+            SharedSpaceOpOutcome::ZoneConflict { .. } | SharedSpaceOpOutcome::PositionConflict { .. },
+        ) => {
+            let current = access.authorized_document(space_id, &identity.device_id, now)?;
+            if current.space.space_id != space_id || !is_local_organizer(&current, identity) {
+                return Err(Error::UnauthorizedRole);
+            }
+            json!({
+                "status": "conflict",
+                "revision": current.space.catalog_revision.to_string(),
+            })
+        }
+        Err(SharedSpaceSyncError::Access(
+            e @ (Error::SpaceNotFound
+            | Error::SpacePaused
+            | Error::SpaceExpired
+            | Error::SpaceClosed
+            | Error::NotAdmitted),
+        )) => return Err(e),
+        _ => json!({ "status": "denied" }),
+    };
+    Ok(reply.to_string())
 }
 
 /// Read-only authorization check for initiating a loose-card drag lease.

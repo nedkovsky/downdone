@@ -6115,6 +6115,320 @@ struct VerifyStage7Spaces {
             await check(lgt.popSent().isEmpty, "beginZoneDrag rejected locally without sending frame to legacy host")
         }
         await legacyGuest.stop()
+
+        // 3. S3.2j Organizer drag DEBUG tests (0 guests, first guest sync survival, contention,
+        //    local events, grant-failure ordering, stale rev/conflict, reopen token floor, moveItemOnBoard guard).
+        do {
+            let orgDir = FileManager.default.temporaryDirectory.appendingPathComponent("dd-org-drag-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: orgDir) }
+            try FileManager.default.createDirectory(at: orgDir, withIntermediateDirectories: true)
+            let orgKeys = InMemorySharedSpaceKeyStore()
+            let orgStore = try SharedSpaceStore(directoryURL: orgDir)
+            let orgAccess = SharedSpaceAccessController(store: orgStore)
+            let orgSync = SharedSpaceSyncEngine(store: orgStore, access: orgAccess)
+            let orgId = try SharedSpaceDeviceIdentity.loadOrCreate(using: orgKeys)
+            let guestA = SharedSpaceDeviceIdentity()
+            let guestB = SharedSpaceDeviceIdentity()
+            let baseMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+            let createdOrg = try orgAccess.createSpace(
+                title: "OrgDrag", mode: .board, organizerIdentity: orgId,
+                organizerDisplayName: "Org", nowMs: baseMs
+            )
+            let orgSpaceId = createdOrg.document.space.spaceId
+            let orgInv = createdOrg.inviteLink
+            for (g, name) in [(guestA, "GuestA"), (guestB, "GuestB")] {
+                _ = try orgAccess.submitJoinRequest(
+                    spaceId: orgSpaceId, inviteId: orgInv.inviteId,
+                    providedSecretHashHex: orgInv.inviteSecretHashHex,
+                    deviceId: g.deviceId, publicKeyB64: g.publicKeyB64,
+                    displayName: name, isTemporaryGuest: false, nowMs: baseMs
+                )
+                _ = try orgAccess.admitPendingMember(
+                    spaceId: orgSpaceId, actorDeviceId: orgId.deviceId,
+                    targetDeviceId: g.deviceId, assignedRole: .member, nowMs: baseMs
+                )
+            }
+            // Seed zone, child card, loose card authored by guestA, and same-id pair.
+            var od = try orgStore.loadSpaceDocument(spaceId: orgSpaceId)!.migratedToCanvas()
+            od.canvas!.zones = [
+                SpaceCanvasZone(zoneId: "oz", title: "OrgZone", authorDeviceId: orgId.deviceId, revision: 1,
+                                boardPosition: .init(x: 100, y: 100, width: 400, height: 260, zIndex: 1)),
+                SpaceCanvasZone(zoneId: "same-id", title: "SameZone", authorDeviceId: orgId.deviceId, revision: 1,
+                                boardPosition: .init(x: 700, y: 100, width: 200, height: 150, zIndex: 2)),
+            ]
+            od.items = [
+                SpaceItem(itemId: "child-1", spaceId: orgSpaceId, kind: .note, authorDeviceId: orgId.deviceId,
+                          title: "Child1", noteText: "C1",
+                          boardPosition: .init(x: 20.5, y: 30.25, width: 160, height: 80, zIndex: 3),
+                          zoneId: "oz", revision: 1, createdAtMs: baseMs, updatedAtMs: baseMs, deleted: false),
+                SpaceItem(itemId: "child-2", spaceId: orgSpaceId, kind: .note, authorDeviceId: orgId.deviceId,
+                          title: "Child2", noteText: "C2",
+                          boardPosition: .init(x: 200.0, y: 40.0, width: 160, height: 80, zIndex: 4),
+                          zoneId: "oz", revision: 1, createdAtMs: baseMs, updatedAtMs: baseMs, deleted: false),
+                SpaceItem(itemId: "guest-card", spaceId: orgSpaceId, kind: .note, authorDeviceId: guestA.deviceId,
+                          title: "GuestCard", noteText: "From Guest",
+                          boardPosition: .init(x: 500, y: 300, width: 190, height: 95, zIndex: 9),
+                          zoneId: nil, revision: 1, createdAtMs: baseMs, updatedAtMs: baseMs, deleted: false),
+                SpaceItem(itemId: "same-id", spaceId: orgSpaceId, kind: .note, authorDeviceId: orgId.deviceId,
+                          title: "SameCard", noteText: "Same",
+                          boardPosition: .init(x: 700, y: 350, width: 150, height: 80, zIndex: 5),
+                          zoneId: nil, revision: 1, createdAtMs: baseMs, updatedAtMs: baseMs, deleted: false),
+            ]
+            od.space.catalogRevision += 1
+            try orgStore.saveSpaceDocument(od)
+
+            final class EventRecorder: @unchecked Sendable {
+                private let lock = NSLock()
+                private var events: [SharedSpaceHostSession.DragEvent] = []
+                func append(_ e: SharedSpaceHostSession.DragEvent) { lock.withLock { events.append(e) } }
+                func all() -> [SharedSpaceHostSession.DragEvent] { lock.withLock { events } }
+                func clear() { lock.withLock { events.removeAll() } }
+            }
+
+            final class OrgCursorTransport: P2PDataChannelTransport, SpaceCursorTransport, @unchecked Sendable {
+                let events: AsyncStream<P2PTransportEvent>
+                let cursorMessages: AsyncStream<Data>
+                private let cont: AsyncStream<P2PTransportEvent>.Continuation
+                private let cursorCont: AsyncStream<Data>.Continuation
+                private let lock = NSLock()
+                private var open = true
+                private var sent: [Data] = []
+                private var sentCursors: [Data] = []
+                var failNextSend = false
+                init() {
+                    var c: AsyncStream<P2PTransportEvent>.Continuation!
+                    events = AsyncStream { c = $0 }
+                    cont = c
+                    var cc: AsyncStream<Data>.Continuation!
+                    cursorMessages = AsyncStream { cc = $0 }
+                    cursorCont = cc
+                }
+                var isOpen: Bool { lock.withLock { open } }
+                var cursorOpen: Bool { lock.withLock { open } }
+                var bufferedAmount: Int { 0 }
+                var negotiatedMaxMessageSize: Int { 65_536 }
+                var localSDP: String? { nil }
+                var remoteSDP: String? { nil }
+                var selectedRoute: P2PTransportRoute? { nil }
+                func startOffer(channelLabel: String) throws {}
+                func setRemoteDescription(sdp: String, type: String) throws {}
+                func addRemoteCandidate(candidate: String, sdpMid: String?) throws {}
+                func setBufferedAmountLowThreshold(_ bytes: Int) {}
+                func waitForDrain(timeoutSeconds: TimeInterval) async {}
+                func enableCursorChannel(initiator: Bool) throws {}
+                func sendCursor(_ data: Data) -> Bool {
+                    lock.withLock { guard open else { return false }; sentCursors.append(data); return true }
+                }
+                func send(_ data: Data) throws {
+                    let shouldFail = lock.withLock { () -> Bool in
+                        if !open { return true }
+                        if failNextSend { failNextSend = false; return true }
+                        sent.append(data)
+                        return false
+                    }
+                    if shouldFail { throw SharedSpaceHostSession.Failure.invalidMessage }
+                }
+                func close() {
+                    lock.withLock { open = false }
+                    cont.finish()
+                    cursorCont.finish()
+                }
+                func popSent() -> [[String: Any]] {
+                    lock.withLock {
+                        let out = sent.compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                        sent.removeAll()
+                        return out
+                    }
+                }
+                func popCursors() -> [[String: Any]] {
+                    lock.withLock {
+                        let out = sentCursors.compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                        sentCursors.removeAll()
+                        return out
+                    }
+                }
+            }
+
+            let recorder = EventRecorder()
+            let orgHost = SharedSpaceHostSession.makeForTesting(
+                invite: orgInv, organizer: orgId.deviceId, access: orgAccess, identity: orgId
+            )
+            await orgHost.setDragHandler { recorder.append($0) }
+
+            // 3a. 0-guest zone drag, preview rate limit, zero-drift child display, cancel, stale begin denied.
+            await check(await orgHost.beginOrganizerZoneDrag(zoneId: "oz", revision: 99) == nil,
+                        "organizer stale zone revision denied")
+            let zTok0 = await orgHost.beginOrganizerZoneDrag(zoneId: "oz", revision: 1)
+            await check(zTok0 != nil, "organizer grabs zone with 0 guests")
+            if let zTok0 {
+                await check(await orgHost.previewOrganizerDrag(token: zTok0, point: .init(x: 200.5, y: 150.25)),
+                            "organizer preview succeeds with 0 guests")
+                await check(!(await orgHost.previewOrganizerDrag(token: zTok0, point: .init(x: 201, y: 151))),
+                            "organizer preview rate limited at 50ms")
+                let childDisp = await orgHost.displayPosition(forItem: "child-1", in: od)
+                await check(childDisp?.x == 200.5 + 20.5 && childDisp?.y == 150.25 + 30.25,
+                            "organizer derived child position matches confirmed offset without drift")
+                await check(try orgStore.loadSpaceDocument(spaceId: orgSpaceId)! == od,
+                            "document unchanged during organizer zone drag preview")
+                // First guest connects and syncs v2 while organizer holds drag (same generation).
+                let tA = OrgCursorTransport()
+                let tB = OrgCursorTransport()
+                await orgHost.attachTestChannel(id: guestA.deviceId, nonce: "oa", transport: tA,
+                                                verified: true, verifiedKey: guestA.publicKeyB64, catalogVersion: 2)
+                _ = await orgHost.deliverTestEvent(
+                    .dataChannelMessage(jsonData(["type": "SPACE_SYNC_REQUEST", "catalog_version": 2])),
+                    id: guestA.deviceId, nonce: "oa"
+                )
+                _ = await orgHost.deliverTestEvent(
+                    .dataChannelMessage(jsonData(["type": "SPACE_DRAG_SUBSCRIBE", "zone_drag_version": 1])),
+                    id: guestA.deviceId, nonce: "oa"
+                )
+                let activeAfterSync = await orgHost.activeDrags()
+                await check(activeAfterSync.count == 1 && activeAfterSync[0].token == zTok0,
+                            "first guest initial v2 sync does not drop active organizer drag")
+                // Guest tries to grab child of organizer-held zone -> denied.
+                _ = tA.popSent()
+                _ = await orgHost.deliverTestEvent(
+                    .dataChannelMessage(jsonData([
+                        "type": "SPACE_DRAG_BEGIN", "target_kind": "card", "target_id": "child-1",
+                        "revision": "1", "zone_id": "oz", "zone_revision": "1"
+                    ])),
+                    id: guestA.deviceId, nonce: "oa"
+                )
+                let deniedMsgs = tA.popSent()
+                await check(deniedMsgs.first?["status"] as? String == "denied" && deniedMsgs.first?["token"] as? String == "0",
+                            "guest cannot steal child of organizer-held zone")
+                // Wait 60ms so organizer preview reaches guestA.
+                try await Task.sleep(for: .milliseconds(60))
+                _ = tA.popCursors()
+                await check(await orgHost.previewOrganizerDrag(token: zTok0, point: .init(x: 240, y: 180)),
+                            "organizer preview relayed to guest after first sync")
+                let relayed = tA.popCursors()
+                await check(relayed.count == 1 && relayed[0]["type"] as? String == "SPACE_DRAG_PREVIEW"
+                            && relayed[0]["token"] as? String == zTok0,
+                            "guest receives organizer preview frame")
+                await check(await orgHost.cancelOrganizerDrag(token: zTok0), "organizer cancels zone drag")
+                let relMsgs = tA.popSent()
+                await check(relMsgs.first?["status"] as? String == "released" && relMsgs.first?["token"] as? String == zTok0,
+                            "guest receives released on organizer cancel")
+                await check(try orgStore.loadSpaceDocument(spaceId: orgSpaceId)! == od,
+                            "cancelled organizer drag leaves document unchanged")
+
+                // 3b. Organizer moves guest-authored loose card preserving author, size, and zIndex.
+                await check(await orgHost.beginOrganizerDrag(itemId: "guest-card", revision: 1) != nil,
+                            "organizer can grab guest-authored loose card")
+                let gcTok = (await orgHost.activeDrags()).first?.token ?? ""
+                let finGC = await orgHost.finishOrganizerDrag(
+                    token: gcTok, itemId: "guest-card", revision: 1, point: .init(x: 612.5, y: -44.25)
+                )
+                await check(finGC.status == .applied && finGC.revision != nil, "organizer loose-card finish applied")
+                let afterGC = try orgStore.loadSpaceDocument(spaceId: orgSpaceId)!
+                let movedGC = afterGC.items.first { $0.itemId == "guest-card" }!
+                await check(movedGC.authorDeviceId == guestA.deviceId
+                            && movedGC.boardPosition?.x == 612.5 && movedGC.boardPosition?.y == -44.25
+                            && movedGC.boardPosition?.width == 190 && movedGC.boardPosition?.height == 95
+                            && movedGC.boardPosition?.zIndex == 9,
+                            "organizer move preserves guest author, size, and zIndex")
+
+                // 3c. Grant failure ordering: guestA fails to send granted -> guestB sees granted before released.
+                await orgHost.attachTestChannel(id: guestB.deviceId, nonce: "ob", transport: tB,
+                                                verified: true, verifiedKey: guestB.publicKeyB64, catalogVersion: 2)
+                _ = await orgHost.deliverTestEvent(
+                    .dataChannelMessage(jsonData(["type": "SPACE_SYNC_REQUEST", "catalog_version": 2])),
+                    id: guestB.deviceId, nonce: "ob"
+                )
+                _ = await orgHost.deliverTestEvent(
+                    .dataChannelMessage(jsonData(["type": "SPACE_DRAG_SUBSCRIBE", "zone_drag_version": 1])),
+                    id: guestB.deviceId, nonce: "ob"
+                )
+                _ = tB.popSent()
+                recorder.clear()
+                tA.failNextSend = true
+                _ = await orgHost.deliverTestEvent(
+                    .dataChannelMessage(jsonData(["type": "SPACE_DRAG_BEGIN", "item_id": "same-id", "revision": "1"])),
+                    id: guestA.deviceId, nonce: "oa"
+                )
+                let bMsgs = tB.popSent()
+                await check(bMsgs.count == 2 && bMsgs[0]["status"] as? String == "granted" && bMsgs[1]["status"] as? String == "released",
+                            "observer sees granted before released when owner channel fails")
+                let recOrder = recorder.all().map(\.status)
+                await check(recOrder.count >= 2 && recOrder[0] == "granted" && recOrder[1] == "released",
+                            "organizer dragHandler sees granted before released")
+
+                // 3d. Reopen token floor: new host session issues strictly higher token and rejects old token.
+                let lastTok = UInt64(gcTok)!
+                await orgHost.stop()
+                let reopenedHost = SharedSpaceHostSession.makeForTesting(
+                    invite: orgInv, organizer: orgId.deviceId, access: orgAccess, identity: orgId
+                )
+                let newTok = await reopenedHost.beginOrganizerZoneDrag(zoneId: "oz", revision: 1) ?? "0"
+                await check(UInt64(newTok)! > lastTok, "reopened host never reuses old drag token")
+                let oldFin = await reopenedHost.finishOrganizerZoneDrag(
+                    token: gcTok, zoneId: "oz", revision: 1, point: .init(x: 1, y: 2)
+                )
+                await check(oldFin.status == .denied, "old token rejected after reopen")
+                await reopenedHost.stop()
+
+                // 3e. SharedSpacesManager.moveItemOnBoard blocked during active host session, works offline.
+                let guardHost = SharedSpaceHostSession.makeForTesting(
+                    invite: orgInv, organizer: orgId.deviceId, access: orgAccess, identity: orgId
+                )
+                let revBeforeBypass = try orgStore.loadSpaceDocument(spaceId: orgSpaceId)!.space.catalogRevision
+                let bypassBlocked = await MainActor.run { () -> Bool in
+                    let mgr = SharedSpacesManager(storeDirectoryURL: orgDir, keyStore: orgKeys)
+                    mgr.reloadFromStore(nowMs: baseMs)
+                    mgr.attachTestHost(guardHost, spaceId: orgSpaceId)
+                    do {
+                        try mgr.moveItemOnBoard(spaceId: orgSpaceId, itemId: "same-id",
+                                                position: .init(x: 999, y: 999, width: 150, height: 80, zIndex: 5),
+                                                nowMs: baseMs)
+                        return false
+                    } catch {
+                        return true
+                    }
+                }
+                await check(bypassBlocked, "moveItemOnBoard blocked while host session is active")
+                await check(try orgStore.loadSpaceDocument(spaceId: orgSpaceId)!.space.catalogRevision == revBeforeBypass,
+                            "blocked moveItemOnBoard leaves store unchanged")
+                await guardHost.stop()
+                try await MainActor.run {
+                    let mgr = SharedSpacesManager(storeDirectoryURL: orgDir, keyStore: orgKeys)
+                    mgr.reloadFromStore(nowMs: baseMs)
+                    try mgr.moveItemOnBoard(spaceId: orgSpaceId, itemId: "same-id",
+                                            position: .init(x: 711, y: 366, width: 150, height: 80, zIndex: 5),
+                                            nowMs: baseMs)
+                }
+                await check(try orgStore.loadSpaceDocument(spaceId: orgSpaceId)!.items.first { $0.itemId == "same-id" }?.boardPosition?.x == 711,
+                            "moveItemOnBoard still works for local board without active host session")
+
+                // 3f. Stale finish conflict never silently updates revision.
+                let cHost = SharedSpaceHostSession.makeForTesting(
+                    invite: orgInv, organizer: orgId.deviceId, access: orgAccess, identity: orgId
+                )
+                let ozTok = await cHost.beginOrganizerZoneDrag(zoneId: "oz", revision: 1)!
+                // Concurrent external rename bumps oz revision to 2 while organizer holds drag.
+                let extDoc = try orgStore.loadSpaceDocument(spaceId: orgSpaceId)!
+                _ = try orgSync.applyZoneCommand(
+                    spaceId: orgSpaceId, actor: orgId,
+                    command: SpaceZoneCommand(opId: "op-ext-ren", spaceId: orgSpaceId,
+                                              accessGeneration: extDoc.space.accessGeneration,
+                                              createdAtMs: baseMs + 10,
+                                              kind: .renameZone(zoneId: "oz", baseZoneRevision: 1, title: "Renamed")),
+                    nowMs: baseMs + 10
+                )
+                let conflictRes = await cHost.finishOrganizerZoneDrag(
+                    token: ozTok, zoneId: "oz", revision: 1, point: .init(x: 333, y: 444)
+                )
+                await check(conflictRes.status == .conflict && conflictRes.revision != nil,
+                            "organizer finish returns conflict on stale revision without silent overwrite")
+                let afterConflict = try orgStore.loadSpaceDocument(spaceId: orgSpaceId)!
+                await check(afterConflict.canvasZone("oz")?.boardPosition.x == 100
+                            && afterConflict.canvasZone("oz")?.title == "Renamed",
+                            "conflicted organizer finish preserves server zone state")
+                await cHost.stop()
+            }
+        }
         #endif
     }
 }

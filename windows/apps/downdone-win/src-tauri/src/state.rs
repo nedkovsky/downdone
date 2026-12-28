@@ -811,6 +811,8 @@ pub struct AppState {
     #[cfg(debug_assertions)]
     pub shared_spaces_host_cursors:
         Mutex<HashMap<(String, String, String), downdone_core::spaces::host::HostCatalogCursor>>,
+    #[cfg(debug_assertions)]
+    pub shared_spaces_active_hosts: Mutex<HashMap<String, String>>,
     pub open_targets: Arc<OpenTargetInbox>,
     pub system_remotes: Arc<RwLock<Vec<RemoteConnection>>>,
     pub cached_account_names: RwLock<HashMap<String, String>>,
@@ -1137,6 +1139,8 @@ impl AppState {
             shared_spaces_transitions: Mutex::new(std::collections::HashSet::new()),
             #[cfg(debug_assertions)]
             shared_spaces_host_cursors: Mutex::new(HashMap::new()),
+            #[cfg(debug_assertions)]
+            shared_spaces_active_hosts: Mutex::new(HashMap::new()),
             open_targets: Arc::new(OpenTargetInbox::default()),
             system_remotes,
             cached_account_names: RwLock::new(HashMap::new()),

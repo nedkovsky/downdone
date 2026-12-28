@@ -198,7 +198,8 @@ final class SharedSpacesManager: ObservableObject {
         }
         let link = try access.rotateInvite(spaceId: spaceId, actorDeviceId: identity.deviceId,
                                            originURL: credential.origin, nowMs: currentMs)
-        let host = try await SharedSpaceHostSession.connect(credential, invite: link, access: access)
+        let host = try await SharedSpaceHostSession.connect(credential, invite: link, access: access,
+                                                            identity: identity)
         await host.setManualApproval(doc.space.manualApproval == true)
         attach(host, link: link)
         return host
@@ -228,6 +229,111 @@ final class SharedSpacesManager: ObservableObject {
         hosts[spaceId] == nil ? nil : activeInviteLinks[spaceId]
     }
 
+    func setHostedDragHandler(
+        spaceId: String,
+        handler: (@Sendable (SharedSpaceHostSession.DragEvent) -> Void)?
+    ) async {
+        guard let host = hosts[spaceId] else { return }
+        await host.setDragHandler(handler)
+    }
+
+    func beginHostedDrag(
+        spaceId: String,
+        itemId: String,
+        revision: UInt64,
+        zoneId: String? = nil,
+        zoneRevision: UInt64? = nil
+    ) async -> String? {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else { return nil }
+        return await host.beginOrganizerDrag(
+            itemId: itemId,
+            revision: revision,
+            zoneId: zoneId,
+            zoneRevision: zoneRevision
+        )
+    }
+
+    func beginHostedZoneDrag(spaceId: String, zoneId: String, revision: UInt64) async -> String? {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else { return nil }
+        return await host.beginOrganizerZoneDrag(zoneId: zoneId, revision: revision)
+    }
+
+    @discardableResult
+    func previewHostedDrag(spaceId: String, token: String, point: SpaceCursor.Point) async -> Bool {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else { return false }
+        return await host.previewOrganizerDrag(token: token, point: point)
+    }
+
+    @discardableResult
+    func cancelHostedDrag(spaceId: String, token: String) async -> Bool {
+        guard let host = hosts[spaceId] else { return false }
+        return await host.cancelOrganizerDrag(token: token)
+    }
+
+    func finishHostedDrag(
+        spaceId: String,
+        token: String,
+        itemId: String,
+        revision: UInt64,
+        point: SpaceCursor.Point,
+        zoneId: String? = nil,
+        zoneRevision: UInt64? = nil
+    ) async -> SharedSpaceHostSession.OrganizerDragFinishResult {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else {
+            return SharedSpaceHostSession.OrganizerDragFinishResult(status: .denied, revision: nil)
+        }
+        return await host.finishOrganizerDrag(
+            token: token,
+            itemId: itemId,
+            revision: revision,
+            point: point,
+            zoneId: zoneId,
+            zoneRevision: zoneRevision
+        )
+    }
+
+    func finishHostedZoneDrag(
+        spaceId: String,
+        token: String,
+        zoneId: String,
+        revision: UInt64,
+        point: SpaceCursor.Point
+    ) async -> SharedSpaceHostSession.OrganizerDragFinishResult {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId] else {
+            return SharedSpaceHostSession.OrganizerDragFinishResult(status: .denied, revision: nil)
+        }
+        return await host.finishOrganizerZoneDrag(
+            token: token,
+            zoneId: zoneId,
+            revision: revision,
+            point: point
+        )
+    }
+
+    func hostedActiveDrags(spaceId: String) async -> [SharedSpaceHostSession.ActiveDragState] {
+        guard let host = hosts[spaceId] else { return [] }
+        return await host.activeDrags()
+    }
+
+    func hostedDisplayPosition(spaceId: String, forZone zoneId: String) async -> SpaceCursor.Point? {
+        guard let doc = spaces.first(where: { $0.space.spaceId == spaceId }) else { return nil }
+        if let host = hosts[spaceId] {
+            return await host.displayPosition(forZone: zoneId, in: doc)
+        }
+        guard let zone = doc.canvasZone(zoneId) else { return nil }
+        return SpaceCursor.Point(x: zone.boardPosition.x, y: zone.boardPosition.y)
+    }
+
+    func hostedDisplayPosition(spaceId: String, forItem itemId: String) async -> SpaceCursor.Point? {
+        guard let doc = spaces.first(where: { $0.space.spaceId == spaceId }) else { return nil }
+        if let host = hosts[spaceId] {
+            return await host.displayPosition(forItem: itemId, in: doc)
+        }
+        guard let item = doc.items.first(where: { $0.itemId == itemId && !$0.deleted }),
+              let world = doc.worldPosition(for: item) else { return nil }
+        return SpaceCursor.Point(x: world.x, y: world.y)
+    }
+
     func stopHosting(spaceId: String) {
         if let host = hosts.removeValue(forKey: spaceId) {
             #if DEBUG
@@ -237,6 +343,16 @@ final class SharedSpacesManager: ObservableObject {
             Task { await host.stop() }
         }
     }
+
+    #if DEBUG
+    func attachTestHost(_ host: SharedSpaceHostSession, spaceId: String) {
+        hosts[spaceId] = host
+    }
+
+    func detachTestHost(spaceId: String) {
+        hosts.removeValue(forKey: spaceId)
+    }
+    #endif
 
     private let storeDirectoryURL: URL?
     private let keyStore: any SharedSpaceKeyStore
@@ -736,6 +852,9 @@ final class SharedSpacesManager: ObservableObject {
         position: SpaceBoardPosition,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws {
+        guard hosts[spaceId] == nil else {
+            throw SharedSpaceHostSession.Failure.invalidMessage
+        }
         let store = try ensureStore()
         let (_, _, sync, _) = try ensureEngines()
         let identity = try ensureIdentity()

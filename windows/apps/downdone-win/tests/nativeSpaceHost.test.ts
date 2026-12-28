@@ -569,7 +569,12 @@ test('native policy delegates registration and proof to Rust without passing hos
   assert.deepEqual(reg, { outcome: 'created', credentialState: 'available' });
   const proof = await capturedPolicy.proof('space-native-1', '0'.repeat(64), 'should-be-dropped');
   assert.equal(proof, 'a'.repeat(64));
-  assert.deepEqual(calls, [
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].command, 'spaces_host_session_active');
+  assert.equal(calls[0].args?.spaceId, 'space-native-1');
+  assert.equal(calls[0].args?.active, true);
+  assert.equal(typeof calls[0].args?.sessionId, 'string');
+  assert.deepEqual(calls.slice(1), [
     { command: 'spaces_host_register', args: { spaceId: 'space-native-1' } },
     { command: 'spaces_host_proof', args: { spaceId: 'space-native-1', nonce: '0'.repeat(64) } },
   ]);
@@ -887,4 +892,88 @@ test('startNativeSpaceHostWithDeps wires zone drag target and operationTargets a
   } finally {
     handle.close();
   }
+});
+
+test('startNativeSpaceHostWithDeps wires organizer drag, session active guard, and reopen token floor', async () => {
+  const sessionCalls: Array<{ sessionId: string; active: boolean }> = [];
+  const orgTargetCalls: Array<Record<string, unknown>> = [];
+  const orgCommitCalls: Array<Record<string, unknown>> = [];
+  const localDrags: Array<Record<string, unknown>> = [];
+  const spaceId = 'space-org-native';
+  let emitHostEvent: ((event: SpaceHostEvent) => void) | undefined;
+  let zoneRev = '2';
+
+  const deps: NativeSpaceHostDeps = {
+    isDev: true,
+    listen: async () => () => {},
+    invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      if (command === 'spaces_host_session_active') {
+        sessionCalls.push({ sessionId: String(args?.sessionId), active: Boolean(args?.active) });
+        return undefined as T;
+      }
+      if (command === 'spaces_host_organizer_drag_target') {
+        orgTargetCalls.push(args ?? {});
+        const ok = args?.targetKind === 'zone' && args?.targetId === 'z-1' && args?.revision === zoneRev;
+        return {
+          allowed: ok, organizerDeviceId: 'org-1', generation: '1', expiresAtMs: null,
+          targetKind: args?.targetKind, targetId: args?.targetId, zoneId: args?.zoneId ?? null,
+          version: ok ? zoneRev : '',
+        } as T;
+      }
+      if (command === 'spaces_host_organizer_drag_commit') {
+        orgCommitCalls.push(args ?? {});
+        if (args?.expectedVersion !== zoneRev) return JSON.stringify({ status: 'conflict', revision: '6' }) as T;
+        zoneRev = String(BigInt(zoneRev) + 1n);
+        return JSON.stringify({ status: 'applied', revision: '6' }) as T;
+      }
+      return undefined as T;
+    },
+    startHost: async (_id, _policy, notify) => {
+      emitHostEvent = notify;
+      return { close() {}, revoke() {}, async decide() {}, offer() {}, sendIce() {} };
+    },
+  };
+
+  const h1 = await startNativeSpaceHostWithDeps(
+    spaceId, () => {}, { onDrag: ev => localDrags.push({ ...ev }) }, deps,
+  );
+  emitHostEvent?.({
+    type: 'ready',
+    inviteUrl: `https://dd.denbych.com/space/${spaceId}?i=i1#${'A'.repeat(43)}`,
+    pin: '0042',
+    iceServers: [],
+  });
+  assert.equal(sessionCalls.length, 1);
+  assert.equal(sessionCalls[0].active, true);
+
+  const t1 = await h1.beginOrganizerDrag({ targetKind: 'zone', targetId: 'z-1', revision: '2' });
+  assert.ok(t1);
+  assert.equal(h1.previewOrganizerDrag(t1!, 10, 20), true);
+  assert.equal(orgTargetCalls.length, 1);
+  assert.equal(orgCommitCalls.length, 0);
+  const fin1 = await h1.finishOrganizerDrag({
+    token: t1!, targetKind: 'zone', targetId: 'z-1', revision: '2', x: 50, y: 60,
+  });
+  assert.equal(fin1.status, 'applied');
+  assert.equal(orgCommitCalls.length, 1);
+  assert.deepEqual(localDrags.map(e => e.status), ['granted', 'preview', 'released']);
+  h1.close();
+  assert.equal(sessionCalls.length, 2);
+  assert.equal(sessionCalls[1].active, false);
+  assert.equal(sessionCalls[1].sessionId, sessionCalls[0].sessionId);
+
+  // Reopen issues strictly higher token and rejects old token from h1.
+  const h2 = await startNativeSpaceHostWithDeps(spaceId, () => {}, undefined, deps);
+  const t2 = await h2.beginOrganizerDrag({ targetKind: 'zone', targetId: 'z-1', revision: zoneRev });
+  assert.ok(t2 && BigInt(t2) > BigInt(t1!));
+  const oldFin = await h2.finishOrganizerDrag({
+    token: t1!, targetKind: 'zone', targetId: 'z-1', revision: zoneRev, x: 1, y: 2,
+  });
+  assert.equal(oldFin.status, 'denied');
+  assert.equal(h2.cancelOrganizerDrag(t2!), true);
+  h2.close();
+  assert.equal(sessionCalls.length, 4);
+  assert.equal(sessionCalls[2].active, true);
+  assert.equal(sessionCalls[3].active, false);
+  assert.notEqual(sessionCalls[2].sessionId, sessionCalls[0].sessionId);
 });

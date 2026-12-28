@@ -1101,3 +1101,267 @@ fn zone_drag_target_operation_targets_and_signed_finish_preserve_store_until_com
     ).is_err());
     assert!(host::drag_operation_targets(&store, &owner, &sid, &member.device_id, &m_key, &mv_nested_json, 34).is_err());
 }
+
+#[test]
+fn organizer_drag_target_and_commit_cover_loose_nested_zone_and_bulk_100_children() {
+    use downdone_core::spaces::host::{self, DragTargetQuery, OrganizerDragCommitRequest};
+    use downdone_core::spaces::{SpaceBoardPosition, SpaceItem, SpaceItemKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SharedSpaceStore::open(dir.path()).unwrap();
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let created = access
+        .create_space("OrgDrag", SpaceMode::Board, &owner, "Owner", None, Some(86_400), None, 10)
+        .unwrap();
+    let sid = created.document.space.space_id.clone();
+    let invite = created.invite_link;
+    let member = SpaceDeviceIdentity::generate().unwrap();
+    admit_member(&store, &owner, &invite, &member.device_id, &member.public_key_b64(), SpaceRole::Member, 11);
+    let gen = store.load_space_document(&sid).unwrap().unwrap().space.access_generation;
+    let hi_item_rev: u64 = 9_007_199_254_740_995;
+    let hi_zone_rev: u64 = 9_007_199_254_740_997;
+
+    // Seed guest-authored loose card, nested child, zone, same-id pair, and 100-child bulk zone.
+    let mut doc = store.load_space_document(&sid).unwrap().unwrap().migrated_to_canvas().unwrap();
+    doc.canvas.as_mut().unwrap().zones = vec![
+        downdone_core::spaces::SpaceCanvasZone {
+            zone_id: "shared-zone".into(),
+            title: "Shared".into(),
+            author_device_id: owner.device_id.clone(),
+            revision: hi_zone_rev,
+            board_position: SpaceBoardPosition { x: 100.0, y: 100.0, width: 400.0, height: 260.0, z_index: 1 },
+        },
+        downdone_core::spaces::SpaceCanvasZone {
+            zone_id: "same-id".into(),
+            title: "SameZone".into(),
+            author_device_id: owner.device_id.clone(),
+            revision: 2,
+            board_position: SpaceBoardPosition { x: 700.0, y: 100.0, width: 220.0, height: 160.0, z_index: 2 },
+        },
+        downdone_core::spaces::SpaceCanvasZone {
+            zone_id: "bulk-zone".into(),
+            title: "Bulk".into(),
+            author_device_id: owner.device_id.clone(),
+            revision: 1,
+            board_position: SpaceBoardPosition { x: 0.0, y: 700.0, width: 1600.0, height: 1200.0, z_index: 3 },
+        },
+    ];
+    doc.items.push(SpaceItem {
+        item_id: "guest-loose".into(),
+        space_id: sid.clone(),
+        kind: SpaceItemKind::Note,
+        author_device_id: member.device_id.clone(),
+        parent_folder_id: None,
+        zone_id: None,
+        title: "GuestLoose".into(),
+        note_text: Some("From member".into()),
+        link_url: None,
+        file: None,
+        board_position: Some(SpaceBoardPosition { x: 500.0, y: 200.0, width: 210.0, height: 110.0, z_index: 9 }),
+        revision: 3,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        deleted: false,
+    });
+    doc.items.push(SpaceItem {
+        item_id: "child-1".into(),
+        space_id: sid.clone(),
+        kind: SpaceItemKind::Note,
+        author_device_id: owner.device_id.clone(),
+        parent_folder_id: None,
+        zone_id: Some("shared-zone".into()),
+        title: "Child1".into(),
+        note_text: Some("Child".into()),
+        link_url: None,
+        file: None,
+        board_position: Some(SpaceBoardPosition { x: 20.5, y: 30.25, width: 160.0, height: 80.0, z_index: 4 }),
+        revision: hi_item_rev,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        deleted: false,
+    });
+    doc.items.push(SpaceItem {
+        item_id: "same-id".into(),
+        space_id: sid.clone(),
+        kind: SpaceItemKind::Note,
+        author_device_id: owner.device_id.clone(),
+        parent_folder_id: None,
+        zone_id: None,
+        title: "SameCard".into(),
+        note_text: None,
+        link_url: None,
+        file: None,
+        board_position: Some(SpaceBoardPosition { x: 700.0, y: 320.0, width: 150.0, height: 80.0, z_index: 5 }),
+        revision: 4,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        deleted: false,
+    });
+    for i in 0..100 {
+        doc.items.push(SpaceItem {
+            item_id: format!("bulk-c{i}"),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: owner.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: Some("bulk-zone".into()),
+            title: format!("Bulk {i}"),
+            note_text: Some(format!("B{i}")),
+            link_url: None,
+            file: None,
+            board_position: Some(SpaceBoardPosition {
+                x: 16.0 + (i % 10) as f64 * 140.0,
+                y: 24.0 + (i / 10) as f64 * 100.0,
+                width: 120.0,
+                height: 80.0,
+                z_index: 10 + i,
+            }),
+            revision: 1,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            deleted: false,
+        });
+    }
+    store.save_space_document(&doc).unwrap();
+    let before = store.load_space_document(&sid).unwrap().unwrap();
+
+    // Non-organizer identity cannot invoke organizer drag target or commit.
+    assert!(host::resolve_organizer_drag_target(
+        &store, &member, &sid,
+        DragTargetQuery { target_kind: "zone", target_id: "same-id", revision: "2", zone_id: None, zone_revision: None },
+        20,
+    ).is_err());
+    assert!(host::organizer_drag_commit(
+        &store, &member, &sid,
+        OrganizerDragCommitRequest {
+            target_kind: "zone", target_id: "same-id", expected_version: "2",
+            expected_generation: &gen.to_string(), zone_id: None, x: 1.0, y: 2.0,
+        },
+        20,
+    ).is_err());
+
+    // Read-only target checks (including UInt64 > 2^53 and stale revision denial).
+    let z_ok = host::resolve_organizer_drag_target(
+        &store, &owner, &sid,
+        DragTargetQuery { target_kind: "zone", target_id: "same-id", revision: "2", zone_id: None, zone_revision: None },
+        20,
+    ).unwrap();
+    assert_eq!(z_ok["allowed"], true);
+    assert_eq!(z_ok["organizerDeviceId"], owner.device_id);
+    assert_eq!(z_ok["version"], "2");
+
+    let stale = host::resolve_organizer_drag_target(
+        &store, &owner, &sid,
+        DragTargetQuery { target_kind: "zone", target_id: "same-id", revision: "1", zone_id: None, zone_revision: None },
+        20,
+    ).unwrap();
+    assert_eq!(stale["allowed"], false);
+
+    let nested_ok = host::resolve_organizer_drag_target(
+        &store, &owner, &sid,
+        DragTargetQuery {
+            target_kind: "card", target_id: "child-1", revision: &hi_item_rev.to_string(),
+            zone_id: Some("shared-zone"), zone_revision: Some(&hi_zone_rev.to_string()),
+        },
+        20,
+    ).unwrap();
+    assert_eq!(nested_ok["allowed"], true);
+    assert_eq!(nested_ok["version"], format!("{hi_item_rev}:{hi_zone_rev}"));
+
+    // Store untouched before commits.
+    assert_eq!(store.load_space_document(&sid).unwrap().unwrap(), before);
+
+    // Wrong generation and stale version denied / conflict without mutation.
+    let wrong_gen: serde_json::Value = serde_json::from_str(&host::organizer_drag_commit(
+        &store, &owner, &sid,
+        OrganizerDragCommitRequest {
+            target_kind: "card", target_id: "guest-loose", expected_version: "3",
+            expected_generation: &(gen + 1).to_string(), zone_id: None, x: 1.0, y: 2.0,
+        },
+        21,
+    ).unwrap()).unwrap();
+    assert_eq!(wrong_gen["status"], "denied");
+
+    let stale_commit: serde_json::Value = serde_json::from_str(&host::organizer_drag_commit(
+        &store, &owner, &sid,
+        OrganizerDragCommitRequest {
+            target_kind: "zone", target_id: "same-id", expected_version: "1",
+            expected_generation: &gen.to_string(), zone_id: None, x: 1.0, y: 2.0,
+        },
+        21,
+    ).unwrap()).unwrap();
+    assert_eq!(stale_commit["status"], "conflict");
+    assert_eq!(store.load_space_document(&sid).unwrap().unwrap(), before);
+
+    // Commit guest-authored loose card -> preserves author, size, z_index.
+    let loose_res: serde_json::Value = serde_json::from_str(&host::organizer_drag_commit(
+        &store, &owner, &sid,
+        OrganizerDragCommitRequest {
+            target_kind: "card", target_id: "guest-loose", expected_version: "3",
+            expected_generation: &gen.to_string(), zone_id: None, x: 615.5, y: -42.25,
+        },
+        22,
+    ).unwrap()).unwrap();
+    assert_eq!(loose_res["status"], "applied");
+    let after_loose = store.load_space_document(&sid).unwrap().unwrap();
+    let moved_loose = after_loose.items.iter().find(|i| i.item_id == "guest-loose").unwrap();
+    assert_eq!(moved_loose.author_device_id, member.device_id);
+    assert_eq!(moved_loose.board_position.as_ref().unwrap().x, 615.5);
+    assert_eq!(moved_loose.board_position.as_ref().unwrap().y, -42.25);
+    assert_eq!(moved_loose.board_position.as_ref().unwrap().width, 210.0);
+    assert_eq!(moved_loose.board_position.as_ref().unwrap().height, 110.0);
+    assert_eq!(moved_loose.board_position.as_ref().unwrap().z_index, 9);
+
+    // Commit nested child with UInt64 > 2^53.
+    let child_res: serde_json::Value = serde_json::from_str(&host::organizer_drag_commit(
+        &store, &owner, &sid,
+        OrganizerDragCommitRequest {
+            target_kind: "card", target_id: "child-1",
+            expected_version: &format!("{hi_item_rev}:{hi_zone_rev}"),
+            expected_generation: &gen.to_string(), zone_id: Some("shared-zone"),
+            x: 135.25, y: 145.5,
+        },
+        23,
+    ).unwrap()).unwrap();
+    assert_eq!(child_res["status"], "applied");
+
+    // Commit 100-child bulk-zone move -> 1 opLog entry, 1 zone_delta, child revisions untouched.
+    let pre_bulk = store.load_space_document(&sid).unwrap().unwrap();
+    let base_seq = pre_bulk.op_log.last().and_then(|o| o.sequence);
+    let base_rev = pre_bulk.space.catalog_revision;
+    let bulk_res: serde_json::Value = serde_json::from_str(&host::organizer_drag_commit(
+        &store, &owner, &sid,
+        OrganizerDragCommitRequest {
+            target_kind: "zone", target_id: "bulk-zone", expected_version: "1",
+            expected_generation: &gen.to_string(), zone_id: None, x: -30.5, y: 725.25,
+        },
+        24,
+    ).unwrap()).unwrap();
+    assert_eq!(bulk_res["status"], "applied");
+    let post_bulk = store.load_space_document(&sid).unwrap().unwrap();
+    assert_eq!(post_bulk.op_log.len(), pre_bulk.op_log.len() + 1);
+    for i in 0..100 {
+        let c = post_bulk.items.iter().find(|it| it.item_id == format!("bulk-c{i}")).unwrap();
+        assert_eq!(c.revision, 1);
+    }
+    let delta_change = host::catalog_change_for_request(
+        &store, &owner, &sid, &member.device_id, &member.public_key_b64(),
+        base_rev, gen, base_seq, 65_536, 25,
+    ).unwrap();
+    let delta_json: serde_json::Value = serde_json::from_str(&delta_change.frame).unwrap();
+    assert_eq!(delta_json["zone_delta"]["kind"], "move_zone");
+    assert_eq!(delta_json["zone_delta"]["items"].as_array().unwrap().len(), 100);
+
+    // Paused and closed spaces reject organizer drag target and commit.
+    let access = SharedSpaceAccessController::new(&store);
+    access.pause_space(&sid, &owner.device_id, 30).unwrap();
+    assert!(host::organizer_drag_commit(
+        &store, &owner, &sid,
+        OrganizerDragCommitRequest {
+            target_kind: "zone", target_id: "same-id", expected_version: "2",
+            expected_generation: &gen.to_string(), zone_id: None, x: 5.0, y: 6.0,
+        },
+        31,
+    ).is_err());
+}

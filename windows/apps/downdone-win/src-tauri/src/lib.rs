@@ -672,6 +672,12 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_drag_operation_targets,
             #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_session_active,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_organizer_drag_target,
+            #[cfg(debug_assertions)]
+            spaces_commands::spaces_host_organizer_drag_commit,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_host_change,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_move,

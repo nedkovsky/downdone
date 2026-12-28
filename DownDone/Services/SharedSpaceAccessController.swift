@@ -598,6 +598,129 @@ final class SharedSpaceAccessController: @unchecked Sendable {
         case denied
     }
 
+    enum OrganizerDragCommitResult: Equatable, Sendable {
+        case applied(revision: UInt64)
+        case conflict(revision: UInt64)
+        case denied
+    }
+
+    /// Commits a single signed organizer drag finish (loose card, nested card, or zone)
+    /// using the expected version captured at grab time and the expected access generation.
+    func applyOrganizerDragCommit(
+        spaceId: String,
+        organizerIdentity: SharedSpaceDeviceIdentity,
+        target: SpaceDrag.Target,
+        expectedVersion: String,
+        expectedGeneration: UInt64,
+        worldOrigin: SpaceCanvasPoint,
+        nowMs: Int64
+    ) throws -> OrganizerDragCommitResult {
+        guard worldOrigin.x.isFinite, worldOrigin.y.isFinite,
+              abs(worldOrigin.x) <= 1e7, abs(worldOrigin.y) <= 1e7 else {
+            return .denied
+        }
+        let normalizedOrigin = SpaceCanvasPoint(
+            x: worldOrigin.x == 0 ? 0 : worldOrigin.x,
+            y: worldOrigin.y == 0 ? 0 : worldOrigin.y
+        )
+        let doc = try authorizedDocument(
+            spaceId: spaceId,
+            requesterDeviceId: organizerIdentity.deviceId,
+            nowMs: nowMs
+        )
+        guard doc.space.spaceId == spaceId,
+              doc.space.organizerDeviceId == organizerIdentity.deviceId,
+              doc.members.contains(where: {
+                  $0.deviceId == organizerIdentity.deviceId &&
+                      $0.publicKeyB64 == organizerIdentity.publicKeyB64 &&
+                      $0.role == .organizer &&
+                      $0.status == .approved &&
+                      $0.accessGeneration == doc.space.accessGeneration
+              }) else {
+            throw SharedSpaceAccessError.unauthorizedRole
+        }
+        guard doc.space.accessGeneration == expectedGeneration else {
+            return .denied
+        }
+
+        let kind: SpaceZoneCommandKind
+        switch target {
+        case let .zone(zoneId):
+            guard SpaceDrag.isValidIdentifier(zoneId),
+                  let baseZoneRev = SpaceDrag.parseRevision(expectedVersion, minimum: 1) else {
+                return .denied
+            }
+            kind = .moveZone(zoneId: zoneId, baseZoneRevision: baseZoneRev, worldOrigin: normalizedOrigin)
+        case let .card(itemId, parent: nil):
+            guard SpaceDrag.isValidIdentifier(itemId),
+                  let baseItemRev = SpaceDrag.parseRevision(expectedVersion, minimum: 0) else {
+                return .denied
+            }
+            kind = .moveCanvasItem(
+                itemId: itemId,
+                baseItemRevision: baseItemRev,
+                expectedZoneId: nil,
+                baseZoneRevision: nil,
+                targetWorldOrigin: normalizedOrigin
+            )
+        case let .card(itemId, parent: .some(zoneId)):
+            let parts = expectedVersion.split(separator: ":", omittingEmptySubsequences: false)
+            guard SpaceDrag.isValidIdentifier(itemId),
+                  SpaceDrag.isValidIdentifier(zoneId),
+                  parts.count == 2,
+                  let baseItemRev = SpaceDrag.parseRevision(String(parts[0]), minimum: 0),
+                  let baseZoneRev = SpaceDrag.parseRevision(String(parts[1]), minimum: 1) else {
+                return .denied
+            }
+            kind = .moveCanvasItem(
+                itemId: itemId,
+                baseItemRevision: baseItemRev,
+                expectedZoneId: zoneId,
+                baseZoneRevision: baseZoneRev,
+                targetWorldOrigin: normalizedOrigin
+            )
+        }
+
+        let command = SpaceZoneCommand(
+            opId: "op-\(UUID().uuidString.lowercased())",
+            spaceId: spaceId,
+            accessGeneration: expectedGeneration,
+            createdAtMs: nowMs,
+            kind: kind
+        )
+        let engine = SharedSpaceSyncEngine(store: store, access: self, limits: limits)
+        do {
+            switch try engine.applyZoneCommand(
+                spaceId: spaceId,
+                actor: organizerIdentity,
+                command: command,
+                nowMs: nowMs
+            ) {
+            case .applied(_, let revision):
+                return .applied(revision: revision)
+            case .zoneConflict, .positionConflict:
+                let currentDoc = try authorizedDocument(
+                    spaceId: spaceId,
+                    requesterDeviceId: organizerIdentity.deviceId,
+                    nowMs: nowMs
+                )
+                return .conflict(revision: currentDoc.space.catalogRevision)
+            default:
+                return .denied
+            }
+        } catch let error as SharedSpaceAccessError {
+            switch error {
+            case .spaceNotFound, .spacePaused, .spaceExpired, .spaceClosed, .notAdmitted:
+                throw error
+            default:
+                return .denied
+            }
+        } catch is SharedSpaceCryptoError, is SharedSpaceSyncError,
+                is SharedSpaceValidationError, is SpaceCanvasError {
+            return .denied
+        }
+    }
+
     /// The device ID and public key come from the authenticated transport, never from the payload.
     /// Throws when the channel itself is invalid/revoked/inactive or `op_id` is malformed so the caller closes it.
     func applyGuestZoneCommand(

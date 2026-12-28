@@ -19,6 +19,29 @@ struct VerifySpaceHost {
         let store = try SharedSpaceStore(directoryURL: root)
         let sync = SharedSpaceSyncEngine(store: store, access: SharedSpaceAccessController(store: store))
         let identity = try SharedSpaceDeviceIdentity.loadOrCreate(using: keys)
+        final class HostDragLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var events: [[String: Any]] = []
+            func append(_ event: SharedSpaceHostSession.DragEvent) {
+                var row: [String: Any] = [
+                    "status": event.status,
+                    "targetKind": event.targetKind,
+                    "targetId": event.itemID,
+                    "peerId": event.peerID,
+                    "token": event.token,
+                ]
+                if let zoneId = event.zoneID { row["zoneId"] = zoneId }
+                if let point = event.point {
+                    row["x"] = point.x
+                    row["y"] = point.y
+                }
+                lock.withLock { events.append(row) }
+            }
+            func all() -> [[String: Any]] { lock.withLock { events } }
+            func clear() { lock.withLock { events.removeAll() } }
+        }
+        let hostDragLog = HostDragLog()
+        await host.setDragHandler { hostDragLog.append($0) }
         func apply(_ kind: SpaceZoneCommandKind) throws {
             let doc = try store.loadSpaceDocument(spaceId: id)!
             let command = SpaceZoneCommand(opId: "op-" + UUID().uuidString.lowercased(), spaceId: id,
@@ -317,7 +340,127 @@ struct VerifySpaceHost {
             case "restart":
                 manager = SharedSpacesManager(storeDirectoryURL: root, keyStore: keys)
                 host = try await manager.changeHostedSpace(.reopen, spaceId: id)!
+                await host.setDragHandler { hostDragLog.append($0) }
                 precondition(manager.spaces.first!.space.mode == .folder)
+            case "org-drag-clear":
+                hostDragLog.clear()
+                try reply(["event": "ORG-DRAG-CLEARED"])
+                continue
+            case "org-drag-events":
+                let encoded = String(decoding: try JSONSerialization.data(withJSONObject: hostDragLog.all()), as: UTF8.self)
+                try reply(["event": "ORG-DRAG-EVENTS", "eventsJson": encoded])
+                continue
+            case let line where line.hasPrefix("org-drag-begin-zone "):
+                let parts = line.split(separator: " ").map(String.init)
+                let zoneId = parts[1]
+                let rev: UInt64
+                if parts.count >= 3, let parsed = UInt64(parts[2]) {
+                    rev = parsed
+                } else {
+                    manager.reloadFromStore()
+                    rev = manager.spaces.first!.canvasZone(zoneId)!.revision
+                }
+                let tok = await manager.beginHostedZoneDrag(spaceId: id, zoneId: zoneId, revision: rev)
+                try reply(["event": "ORG-DRAG-BEGIN", "ok": tok != nil ? "true" : "false", "token": tok ?? "0"])
+                continue
+            case let line where line.hasPrefix("org-drag-begin-item "):
+                let parts = line.split(separator: " ").map(String.init)
+                let itemId = parts[1]
+                manager.reloadFromStore()
+                let doc = manager.spaces.first!
+                let item = doc.items.first { $0.itemId == itemId && !$0.deleted }!
+                let rev = parts.count >= 3 && parts[2] != "-" ? UInt64(parts[2])! : item.revision
+                let zoneId: String? = parts.count >= 4 && parts[3] != "-" ? parts[3] : item.zoneId
+                let zoneRev: UInt64? = parts.count >= 5 && parts[4] != "-"
+                    ? UInt64(parts[4])
+                    : zoneId.flatMap { doc.canvasZone($0)?.revision }
+                let tok = await manager.beginHostedDrag(spaceId: id, itemId: itemId, revision: rev,
+                                                        zoneId: zoneId, zoneRevision: zoneRev)
+                try reply(["event": "ORG-DRAG-BEGIN", "ok": tok != nil ? "true" : "false", "token": tok ?? "0"])
+                continue
+            case let line where line.hasPrefix("org-drag-preview "):
+                let parts = line.split(separator: " ").map(String.init)
+                let ok = await manager.previewHostedDrag(spaceId: id, token: parts[1],
+                                                         point: .init(x: Double(parts[2])!, y: Double(parts[3])!))
+                try reply(["event": "ORG-DRAG-PREVIEW", "ok": ok ? "true" : "false"])
+                continue
+            case let line where line.hasPrefix("org-drag-cancel "):
+                let parts = line.split(separator: " ").map(String.init)
+                let ok = await manager.cancelHostedDrag(spaceId: id, token: parts[1])
+                try reply(["event": "ORG-DRAG-CANCEL", "ok": ok ? "true" : "false"])
+                continue
+            case let line where line.hasPrefix("org-drag-finish-zone "):
+                let parts = line.split(separator: " ").map(String.init)
+                let tok = parts[1]
+                let zoneId = parts[2]
+                let x = Double(parts[3])!
+                let y = Double(parts[4])!
+                let rev: UInt64
+                if parts.count >= 6, let parsed = UInt64(parts[5]) {
+                    rev = parsed
+                } else {
+                    manager.reloadFromStore()
+                    rev = manager.spaces.first!.canvasZone(zoneId)!.revision
+                }
+                let res = await manager.finishHostedZoneDrag(spaceId: id, token: tok, zoneId: zoneId,
+                                                             revision: rev, point: .init(x: x, y: y))
+                try reply(["event": "ORG-DRAG-FINISH", "status": res.status.rawValue,
+                           "revision": res.revision.map(String.init) ?? ""])
+                continue
+            case let line where line.hasPrefix("org-drag-finish-item "):
+                let parts = line.split(separator: " ").map(String.init)
+                let tok = parts[1]
+                let itemId = parts[2]
+                let x = Double(parts[3])!
+                let y = Double(parts[4])!
+                manager.reloadFromStore()
+                let doc = manager.spaces.first!
+                let item = doc.items.first { $0.itemId == itemId && !$0.deleted }!
+                let rev = parts.count >= 6 && parts[5] != "-" ? UInt64(parts[5])! : item.revision
+                let zoneId: String? = parts.count >= 7 && parts[6] != "-" ? parts[6] : item.zoneId
+                let zoneRev: UInt64? = parts.count >= 8 && parts[7] != "-"
+                    ? UInt64(parts[7])
+                    : zoneId.flatMap { doc.canvasZone($0)?.revision }
+                let res = await manager.finishHostedDrag(spaceId: id, token: tok, itemId: itemId, revision: rev,
+                                                         point: .init(x: x, y: y), zoneId: zoneId, zoneRevision: zoneRev)
+                try reply(["event": "ORG-DRAG-FINISH", "status": res.status.rawValue,
+                           "revision": res.revision.map(String.init) ?? ""])
+                continue
+            case let line where line.hasPrefix("org-display-zone "):
+                let zoneId = String(line.dropFirst("org-display-zone ".count))
+                let pt = await manager.hostedDisplayPosition(spaceId: id, forZone: zoneId)
+                try reply(["event": "ORG-DISPLAY-ZONE", "zoneId": zoneId,
+                           "x": pt.map { String($0.x) } ?? "", "y": pt.map { String($0.y) } ?? ""])
+                continue
+            case let line where line.hasPrefix("org-display-item "):
+                let itemId = String(line.dropFirst("org-display-item ".count))
+                let pt = await manager.hostedDisplayPosition(spaceId: id, forItem: itemId)
+                try reply(["event": "ORG-DISPLAY-ITEM", "itemId": itemId,
+                           "x": pt.map { String($0.x) } ?? "", "y": pt.map { String($0.y) } ?? ""])
+                continue
+            case let line where line.hasPrefix("org-move-bypass "):
+                let parts = line.split(separator: " ").map(String.init)
+                var blocked = false
+                do {
+                    try manager.moveItemOnBoard(spaceId: id, itemId: parts[1],
+                                                position: .init(x: Double(parts[2])!, y: Double(parts[3])!,
+                                                                width: 200, height: 100, zIndex: 1))
+                } catch {
+                    blocked = true
+                }
+                try reply(["event": "ORG-MOVE-BYPASS", "blocked": blocked ? "true" : "false"])
+                continue
+            case "org-active-drags":
+                let list: [[String: Any]] = await manager.hostedActiveDrags(spaceId: id).map { d in
+                    var row: [String: Any] = ["targetKind": d.target.kindName, "targetId": d.target.id,
+                                              "peerId": d.peerID, "token": d.token]
+                    if let z = d.target.parentZoneID { row["zoneId"] = z }
+                    if let p = d.preview { row["x"] = p.x; row["y"] = p.y }
+                    return row
+                }
+                try reply(["event": "ORG-ACTIVE-DRAGS",
+                           "dragsJson": String(decoding: try JSONSerialization.data(withJSONObject: list), as: UTF8.self)])
+                continue
             case "revoke":
                 let trusted = manager.spaces.first!.members.first {
                     !$0.isTemporaryGuest && $0.role != .organizer && $0.status == .approved

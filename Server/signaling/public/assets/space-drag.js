@@ -15,9 +15,12 @@ function conflicts(a, b) {
   return a.kind === 'zone' ? a.id === b.parent : b.id === a.parent;
 }
 
-export function createDragHost() {
+export function createDragHost(initialToken = 0) {
+  if (!Number.isSafeInteger(initialToken) || initialToken < 0) {
+    throw new RangeError('Invalid initial drag token');
+  }
   const active = new Map();
-  let lastToken = 0, lastTime = 0n;
+  let lastToken = initialToken, lastTime = 0n;
 
   function checkTime(now) {
     if (typeof now !== 'bigint' || now < lastTime || now > maxTime) throw new RangeError('Invalid drag clock');
@@ -36,6 +39,10 @@ export function createDragHost() {
   }
 
   return {
+    get lastToken() {
+      return lastToken;
+    },
+
     get nextDeadline() {
       let next = null;
       for (const { deadline } of active.values()) {
@@ -92,6 +99,7 @@ export function createDragHost() {
     },
 
     lease: binding => active.get(binding) ?? null,
+    activeLeases: () => [...active.values()],
     occupied: target => validTarget(target) && [...active.values()].some(grant => conflicts(grant.target, target)),
 
     clear() {

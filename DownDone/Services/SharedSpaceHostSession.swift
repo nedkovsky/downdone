@@ -11,21 +11,75 @@ private final class SpaceNoRedirect: NSObject, URLSessionTaskDelegate {
 
 /// One authenticated signaling connection. No board or file data travels on this socket.
 actor SharedSpaceHostSession {
+    typealias DragEvent = SharedSpaceGuestSession.DragEvent
+
+    enum OrganizerDragFinishStatus: String, Sendable {
+        case applied
+        case conflict
+        case denied
+    }
+
+    struct OrganizerDragFinishResult: Equatable, Sendable {
+        let status: OrganizerDragFinishStatus
+        let revision: UInt64?
+    }
+
+    struct ActiveDragState: Equatable, Sendable {
+        let target: SpaceDrag.Target
+        let peerID: String
+        let token: String
+        let preview: SpaceCursor.Point?
+    }
+
+    private final class TokenFloorStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var floors: [String: UInt64] = [:]
+
+        func current(for spaceId: String) -> UInt64 {
+            lock.withLock { floors[spaceId] ?? 0 }
+        }
+
+        func record(_ token: UInt64, for spaceId: String) {
+            guard token > 0 else { return }
+            lock.withLock {
+                if token > (floors[spaceId] ?? 0) {
+                    floors[spaceId] = token
+                }
+            }
+        }
+    }
+
+    private static let tokenFloorStore = TokenFloorStore()
+
+    private static func currentTokenFloor(for spaceId: String) -> UInt64 {
+        tokenFloorStore.current(for: spaceId)
+    }
+
+    private static func recordTokenFloor(_ token: UInt64, for spaceId: String) {
+        tokenFloorStore.record(token, for: spaceId)
+    }
+
     enum Failure: Error { case registration, handshake, invalidMessage, roomMissing }
     private let socket: URLSessionWebSocketTask
     private let access: SharedSpaceAccessController
     private let organizer: String
+    private let organizerIdentity: SharedSpaceDeviceIdentity?
+    private let organizerBinding = "local-organizer-\(UUID().uuidString.lowercased())"
     private var invite: SharedSpaceInviteLink
     private var pin: String
     private var failures: [Date] = []
+    private var stopped = false
 
     private init(socket: URLSessionWebSocketTask, access: SharedSpaceAccessController,
-                 organizer: String, invite: SharedSpaceInviteLink) {
+                 organizer: String, invite: SharedSpaceInviteLink,
+                 identity: SharedSpaceDeviceIdentity? = nil) {
         self.socket = socket
         self.access = access
         self.organizer = organizer
+        self.organizerIdentity = identity
         self.invite = invite
         self.pin = Self.newPIN()
+        self.drags = SpaceDrag(initialToken: Self.currentTokenFloor(for: invite.spaceId))
     }
 
     private static func newPIN() -> String {
@@ -40,7 +94,7 @@ actor SharedSpaceHostSession {
             throw Failure.registration
         }
         let credential = try await register(space: space, origin: invite.originURL, identity: identity, keyStore: keyStore)
-        return try await connect(credential, invite: invite, access: access)
+        return try await connect(credential, invite: invite, access: access, identity: identity)
     }
 
     /// Create-only. A racing registration or an existing room must never be overwritten.
@@ -96,9 +150,11 @@ actor SharedSpaceHostSession {
     }
 
     static func connect(_ credential: SpaceHostCredential, invite: SharedSpaceInviteLink,
-                        access: SharedSpaceAccessController) async throws -> SharedSpaceHostSession {
+                        access: SharedSpaceAccessController,
+                        identity: SharedSpaceDeviceIdentity? = nil) async throws -> SharedSpaceHostSession {
         let session = URLSession(configuration: .ephemeral)
         guard invite.spaceId == credential.spaceId, invite.originURL == credential.origin,
+              identity == nil || identity?.deviceId == credential.organizer,
               var endpoint = URLComponents(url: invite.originURL, resolvingAgainstBaseURL: false)
         else { throw Failure.registration }
         endpoint.scheme = endpoint.scheme == "https" ? "wss" : "ws"
@@ -107,7 +163,8 @@ actor SharedSpaceHostSession {
         let socket = session.webSocketTask(with: url)
         socket.maximumMessageSize = 128 * 1024
         let host = SharedSpaceHostSession(socket: socket, access: access,
-                                          organizer: credential.organizer, invite: invite)
+                                          organizer: credential.organizer, invite: invite,
+                                          identity: identity)
         socket.resume()
         do {
             try await host.authenticate(credential.token)
@@ -171,6 +228,10 @@ actor SharedSpaceHostSession {
                                       targetDeviceId: deviceId, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
         closeChannel(deviceId)
         guests[deviceId] = nil
+        if let doc = try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: organizer,
+                                                    nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
+            updateCursorGeneration(doc.space.accessGeneration)
+        }
         do {
             try await send(["type": "SPACE_REVOKE_PEER", "peerId": deviceId])
             if rotateInvitation { try await rotate() }
@@ -308,6 +369,10 @@ actor SharedSpaceHostSession {
         guests[id] = nil
         try? access.leaveSpace(spaceId: invite.spaceId, actorDeviceId: id,
                                nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+        if let doc = try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: organizer,
+                                                    nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
+            updateCursorGeneration(doc.space.accessGeneration)
+        }
     }
 
     func run(onChange: @escaping @MainActor @Sendable () -> Void) async throws {
@@ -375,8 +440,11 @@ actor SharedSpaceHostSession {
 
     // Only a complete authorized snapshot may enroll a peer. The session actor
     // serializes cursor delivery with revocation, replacement and shutdown.
-    private var drags = SpaceDrag()
+    private var drags: SpaceDrag
     private var dragRoomExpiry: UInt64?
+    private var organizerLastPreview: UInt64?
+    private var organizerDragGeneration: UInt64?
+    private var dragHandler: (@Sendable (DragEvent) -> Void)?
     private var cursorRelay = SpaceCursor.Relay()
     private var cursorGeneration: UInt64?
     private var cursorOwner: SpaceCursor.Binding?
@@ -388,6 +456,10 @@ actor SharedSpaceHostSession {
 
     func setCursorHandler(_ handler: (@Sendable (String, SpaceCursor.Frame?) -> Void)?) {
         cursorHandler = handler
+    }
+
+    func setDragHandler(_ handler: (@Sendable (DragEvent) -> Void)?) {
+        dragHandler = handler
     }
 
     @discardableResult
@@ -402,12 +474,19 @@ actor SharedSpaceHostSession {
 
     private func updateCursorGeneration(_ generation: UInt64) {
         guard cursorGeneration != generation else { return }
-        for lease in drags.clear() { releaseDrag(lease) }
-        for id in Array(channels.keys) {
-            channels[id]?.dragSubscribed = false
-            channels[id]?.zoneDragSubscribed = false
-        }
+        let previous = cursorGeneration
         cursorGeneration = generation
+        // Transitioning from nil to the initial generation must preserve any drag
+        // the organizer already started before the first guest synchronized.
+        if previous != nil {
+            for lease in drags.clear() { releaseDrag(lease) }
+            organizerLastPreview = nil
+            organizerDragGeneration = nil
+            for id in Array(channels.keys) {
+                channels[id]?.dragSubscribed = false
+                channels[id]?.zoneDragSubscribed = false
+            }
+        }
         cursorRelay.clear()
         cursorOwner = nil
         for id in cursorReceiver.expire(at: UInt64.max) { cursorHandler?(id, nil) }
@@ -484,6 +563,11 @@ actor SharedSpaceHostSession {
         guard let bytes = SpaceDrag.EventFrame(status: status, target: target, peerID: peer, token: token).encoded() else {
             return
         }
+        if status != "denied" || peer == organizer {
+            dragHandler?(DragEvent(status: status, target: target, peerID: peer,
+                                   token: String(token), point: nil))
+        }
+        if status == "denied" && peer == organizer { return }
         var failed: [(String, String)] = []
         for (id, ch) in channels where ch.dragSubscribed && (!target.isExtended || ch.zoneDragSubscribed) && (status != "denied" || id == peer) {
             do { try ch.transport.send(bytes) }
@@ -497,6 +581,12 @@ actor SharedSpaceHostSession {
     }
 
     private func releaseDrag(_ lease: SpaceDrag.Lease) {
+        if lease.binding == organizerBinding {
+            organizerLastPreview = nil
+            organizerDragGeneration = nil
+            dragEvent("released", target: lease.target, peer: organizer, token: lease.token)
+            return
+        }
         guard let id = channels.first(where: { $0.value.nonce == lease.binding })?.key else { return }
         channels[id]?.lastPreview = nil
         dragEvent("released", target: lease.target, peer: id, token: lease.token)
@@ -590,6 +680,9 @@ actor SharedSpaceHostSession {
             lease = nil
         }
         for old in expired { releaseDrag(old) }
+        if let lease {
+            Self.recordTokenFloor(lease.token, for: invite.spaceId)
+        }
         dragEvent(lease == nil ? "denied" : "granted",
                   target: lease?.target ?? begin.target,
                   peer: id,
@@ -605,11 +698,309 @@ actor SharedSpaceHostSession {
                                        point: frame.point, at: now),
               let data = frame.encoded() else { return }
         channels[id]?.lastPreview = now
+        dragHandler?(DragEvent(status: "preview", target: lease.target, peerID: id,
+                               token: String(lease.token), point: frame.point))
         for (other, ch) in channels where other != id && ch.dragSubscribed &&
             (!lease.target.isExtended || ch.zoneDragSubscribed) && ch.nextOffset == nil {
             _ = (ch.transport as? any SpaceCursorTransport)?.sendCursor(data)
         }
         scheduleCursors()
+    }
+
+    private func beginOrganizerDragRequest(_ begin: SpaceDrag.BeginRequest) -> String? {
+        guard !stopped, let identity = organizerIdentity, identity.deviceId == organizer else {
+            dragEvent("denied", target: begin.target, peer: organizer, token: 0)
+            return nil
+        }
+        let now = SpaceCursor.now
+        expireDrags(now)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let doc = try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: organizer, nowMs: nowMs),
+              doc.space.spaceId == invite.spaceId,
+              doc.space.organizerDeviceId == organizer,
+              doc.members.contains(where: {
+                  $0.deviceId == organizer &&
+                      $0.publicKeyB64 == identity.publicKeyB64 &&
+                      $0.role == .organizer &&
+                      $0.status == .approved &&
+                      $0.accessGeneration == doc.space.accessGeneration
+              }) else {
+            for lease in drags.clear() { releaseDrag(lease) }
+            dragEvent("denied", target: begin.target, peer: organizer, token: 0)
+            scheduleCursors()
+            return nil
+        }
+        dragRoomExpiry = doc.space.expiresAtMs.map { limit in
+            SpaceCursor.now + UInt64(max(0, limit - nowMs))
+        }
+        updateCursorGeneration(doc.space.accessGeneration)
+        var expired: [SpaceDrag.Lease] = []
+        let resolved = Self.resolveDragTarget(begin, in: doc)
+        let grantTime = SpaceCursor.now
+        let lease: SpaceDrag.Lease?
+        if dragRoomExpiry.map({ grantTime < $0 }) ?? true,
+           let (target, version) = resolved {
+            lease = drags.begin(binding: organizerBinding, writer: true, target: target,
+                                version: version, at: grantTime, expired: &expired)
+        } else {
+            expired += drags.expire(at: grantTime)
+            lease = nil
+        }
+        for old in expired { releaseDrag(old) }
+        if let lease {
+            Self.recordTokenFloor(lease.token, for: invite.spaceId)
+            organizerDragGeneration = doc.space.accessGeneration
+            dragEvent("granted", target: lease.target, peer: organizer, token: lease.token)
+            scheduleCursors()
+            return String(lease.token)
+        }
+        dragEvent("denied", target: begin.target, peer: organizer, token: 0)
+        scheduleCursors()
+        return nil
+    }
+
+    func beginOrganizerDrag(itemId: String, revision: UInt64,
+                            zoneId: String? = nil, zoneRevision: UInt64? = nil) -> String? {
+        guard (zoneId != nil) == (zoneRevision != nil) else { return nil }
+        let target: SpaceDrag.Target = .card(itemId, parent: zoneId)
+        guard target.valid else { return nil }
+        let begin = SpaceDrag.BeginRequest(
+            target: target,
+            revision: String(revision),
+            parentRevision: zoneRevision.map(String.init)
+        )
+        return beginOrganizerDragRequest(begin)
+    }
+
+    func beginOrganizerDrag(_ item: SpaceItem, parentZone: SpaceCanvasZone? = nil) -> String? {
+        if let zoneId = item.zoneId {
+            guard let zone = parentZone, zone.zoneId == zoneId else { return nil }
+            return beginOrganizerDrag(itemId: item.itemId, revision: item.revision,
+                                      zoneId: zone.zoneId, zoneRevision: zone.revision)
+        }
+        guard parentZone == nil else { return nil }
+        return beginOrganizerDrag(itemId: item.itemId, revision: item.revision)
+    }
+
+    func beginOrganizerZoneDrag(zoneId: String, revision: UInt64) -> String? {
+        guard revision >= 1, SpaceDrag.isValidIdentifier(zoneId) else { return nil }
+        let begin = SpaceDrag.BeginRequest(target: .zone(zoneId), revision: String(revision), parentRevision: nil)
+        return beginOrganizerDragRequest(begin)
+    }
+
+    func beginOrganizerZoneDrag(_ zone: SpaceCanvasZone) -> String? {
+        beginOrganizerZoneDrag(zoneId: zone.zoneId, revision: zone.revision)
+    }
+
+    @discardableResult
+    func previewOrganizerDrag(token: String, point: SpaceCursor.Point) -> Bool {
+        guard !stopped, point.valid, let parsedToken = SpaceDrag.parseCounter(token) else { return false }
+        let normalized = SpaceCursor.Point(x: point.x == 0 ? 0 : point.x, y: point.y == 0 ? 0 : point.y)
+        let now = SpaceCursor.now
+        if dragRoomExpiry.map({ now >= $0 }) == true {
+            expireDrags(now)
+            scheduleCursors()
+            return false
+        }
+        guard organizerLastPreview.map({ now >= $0 + SpaceCursor.interval }) ?? true,
+              let current = drags.lease(for: organizerBinding),
+              current.token == parsedToken,
+              current.sequence < SpaceCursor.maxCounter else { return false }
+        let nextSeq = current.sequence + 1
+        guard let lease = drags.update(binding: organizerBinding, token: parsedToken,
+                                       sequence: nextSeq, point: normalized, at: now),
+              let data = SpaceDrag.PreviewFrame(token: parsedToken, sequence: nextSeq, point: normalized).encoded() else {
+            return false
+        }
+        organizerLastPreview = now
+        dragHandler?(DragEvent(status: "preview", target: lease.target, peerID: organizer,
+                               token: token, point: normalized))
+        for (_, ch) in channels where ch.dragSubscribed &&
+            (!lease.target.isExtended || ch.zoneDragSubscribed) &&
+            ch.nextOffset == nil && ch.sentGeneration == cursorGeneration {
+            _ = (ch.transport as? any SpaceCursorTransport)?.sendCursor(data)
+        }
+        scheduleCursors()
+        return true
+    }
+
+    @discardableResult
+    func cancelOrganizerDrag(token: String) -> Bool {
+        guard !stopped, let parsedToken = SpaceDrag.parseCounter(token) else { return false }
+        expireDrags(SpaceCursor.now)
+        guard let lease = drags.lease(for: organizerBinding), lease.token == parsedToken,
+              let released = drags.cancel(binding: organizerBinding) else {
+            scheduleCursors()
+            return false
+        }
+        releaseDrag(released)
+        scheduleCursors()
+        return true
+    }
+
+    private func finishOrganizerDragTarget(
+        token: String,
+        target: SpaceDrag.Target,
+        version: String,
+        point: SpaceCursor.Point
+    ) async -> OrganizerDragFinishResult {
+        guard !stopped, let identity = organizerIdentity, identity.deviceId == organizer,
+              let parsedToken = SpaceDrag.parseCounter(token), target.valid, !version.isEmpty else {
+            return OrganizerDragFinishResult(status: .denied, revision: nil)
+        }
+        let now = SpaceCursor.now
+        expireDrags(now)
+        let expectedGen = organizerDragGeneration
+        let normalized = SpaceCursor.Point(x: point.x == 0 ? 0 : point.x, y: point.y == 0 ? 0 : point.y)
+        switch drags.finish(binding: organizerBinding, token: parsedToken, target: target,
+                            version: version, point: normalized, at: now) {
+        case .ignored:
+            scheduleCursors()
+            return OrganizerDragFinishResult(status: .denied, revision: nil)
+        case .rollback(let lease):
+            releaseDrag(lease)
+            scheduleCursors()
+            return OrganizerDragFinishResult(status: .denied, revision: nil)
+        case .commit(let lease, let commitPoint):
+            releaseDrag(lease)
+            scheduleCursors()
+            guard let expectedGen, expectedGen == cursorGeneration else {
+                return OrganizerDragFinishResult(status: .denied, revision: nil)
+            }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            do {
+                let outcome = try access.applyOrganizerDragCommit(
+                    spaceId: invite.spaceId,
+                    organizerIdentity: identity,
+                    target: target,
+                    expectedVersion: version,
+                    expectedGeneration: expectedGen,
+                    worldOrigin: SpaceCanvasPoint(x: commitPoint.x, y: commitPoint.y),
+                    nowMs: nowMs
+                )
+                switch outcome {
+                case .applied(let rev):
+                    publishChanges(rev, sender: nil, senderDocument: nil)
+                    await notify?()
+                    return OrganizerDragFinishResult(status: .applied, revision: rev)
+                case .conflict(let rev):
+                    return OrganizerDragFinishResult(status: .conflict, revision: rev)
+                case .denied:
+                    return OrganizerDragFinishResult(status: .denied, revision: nil)
+                }
+            } catch {
+                return OrganizerDragFinishResult(status: .denied, revision: nil)
+            }
+        }
+    }
+
+    func finishOrganizerDrag(token: String, itemId: String, revision: UInt64,
+                             point: SpaceCursor.Point,
+                             zoneId: String? = nil, zoneRevision: UInt64? = nil) async -> OrganizerDragFinishResult {
+        guard (zoneId != nil) == (zoneRevision != nil) else {
+            return OrganizerDragFinishResult(status: .denied, revision: nil)
+        }
+        let version: String
+        if let zoneRevision {
+            guard zoneRevision >= 1 else {
+                return OrganizerDragFinishResult(status: .denied, revision: nil)
+            }
+            version = "\(revision):\(zoneRevision)"
+        } else {
+            version = String(revision)
+        }
+        return await finishOrganizerDragTarget(
+            token: token,
+            target: .card(itemId, parent: zoneId),
+            version: version,
+            point: point
+        )
+    }
+
+    func finishOrganizerDrag(_ item: SpaceItem, parentZone: SpaceCanvasZone? = nil,
+                             token: String, point: SpaceCursor.Point) async -> OrganizerDragFinishResult {
+        if let zoneId = item.zoneId {
+            guard let zone = parentZone, zone.zoneId == zoneId else {
+                return OrganizerDragFinishResult(status: .denied, revision: nil)
+            }
+            return await finishOrganizerDrag(token: token, itemId: item.itemId, revision: item.revision,
+                                             point: point, zoneId: zone.zoneId, zoneRevision: zone.revision)
+        }
+        guard parentZone == nil else {
+            return OrganizerDragFinishResult(status: .denied, revision: nil)
+        }
+        return await finishOrganizerDrag(token: token, itemId: item.itemId, revision: item.revision, point: point)
+    }
+
+    func finishOrganizerZoneDrag(token: String, zoneId: String, revision: UInt64,
+                                 point: SpaceCursor.Point) async -> OrganizerDragFinishResult {
+        guard revision >= 1 else {
+            return OrganizerDragFinishResult(status: .denied, revision: nil)
+        }
+        return await finishOrganizerDragTarget(
+            token: token,
+            target: .zone(zoneId),
+            version: String(revision),
+            point: point
+        )
+    }
+
+    func finishOrganizerZoneDrag(_ zone: SpaceCanvasZone, token: String,
+                                 point: SpaceCursor.Point) async -> OrganizerDragFinishResult {
+        await finishOrganizerZoneDrag(token: token, zoneId: zone.zoneId, revision: zone.revision, point: point)
+    }
+
+    func activeDrags() -> [ActiveDragState] {
+        let now = SpaceCursor.now
+        if dragRoomExpiry.map({ now >= $0 }) == true { return [] }
+        return drags.activeLeases.compactMap { lease in
+            guard now < lease.deadline else { return nil }
+            let peerID: String
+            if lease.binding == organizerBinding {
+                peerID = organizer
+            } else if let found = channels.first(where: { $0.value.nonce == lease.binding })?.key {
+                peerID = found
+            } else {
+                return nil
+            }
+            return ActiveDragState(target: lease.target, peerID: peerID,
+                                   token: String(lease.token), preview: lease.preview)
+        }
+    }
+
+    func displayPosition(forZone zoneId: String, in document: SharedSpaceDocument) -> SpaceCursor.Point? {
+        guard let zone = document.canvasZone(zoneId) else { return nil }
+        let now = SpaceCursor.now
+        if dragRoomExpiry.map({ now >= $0 }) != true,
+           let lease = drags.activeLease(for: .zone(zoneId), at: now),
+           let preview = lease.preview {
+            return preview
+        }
+        return SpaceCursor.Point(x: zone.boardPosition.x, y: zone.boardPosition.y)
+    }
+
+    func displayPosition(forItem itemId: String, in document: SharedSpaceDocument) -> SpaceCursor.Point? {
+        guard let item = document.items.first(where: { $0.itemId == itemId && !$0.deleted }),
+              let world = document.worldPosition(for: item) else { return nil }
+        let confirmed = SpaceCursor.Point(x: world.x, y: world.y)
+        let now = SpaceCursor.now
+        if dragRoomExpiry.map({ now >= $0 }) != true {
+            if let lease = drags.activeLease(for: .card(itemId, parent: item.zoneId), at: now),
+               let preview = lease.preview {
+                return preview
+            }
+            if let zoneId = item.zoneId,
+               let zone = document.canvasZone(zoneId),
+               let zoneLease = drags.activeLease(for: .zone(zoneId), at: now),
+               let previewZone = zoneLease.preview {
+                return SpaceDrag.childDisplayPosition(
+                    confirmedChild: confirmed,
+                    confirmedZone: SpaceCursor.Point(x: zone.boardPosition.x, y: zone.boardPosition.y),
+                    previewZone: previewZone
+                )
+            }
+        }
+        return confirmed
     }
 
     private static func zoneCommandDragSpec(_ op: SpaceOperation) -> (target: SpaceDrag.Target, version: String, point: SpaceCursor.Point)? {
@@ -760,6 +1151,7 @@ actor SharedSpaceHostSession {
     }
 
     private func startChannel(_ id: String, nonce: String) {
+        guard nonce != organizerBinding, !nonce.hasPrefix("local-organizer-") else { return }
         closeChannel(id)
         guard P2PDefaultTransport.isWebRTCLinked else { return }
         do {
@@ -1060,6 +1452,17 @@ actor SharedSpaceHostSession {
 
     // No catalog metadata is sent until a verified guest has requested its first page.
     func catalogChanged(_ revision: UInt64) {
+        if channels.isEmpty && !drags.isEmpty {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if let doc = try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: organizer, nowMs: nowMs) {
+                updateCursorGeneration(doc.space.accessGeneration)
+            } else {
+                for lease in drags.clear() { releaseDrag(lease) }
+                organizerLastPreview = nil
+                organizerDragGeneration = nil
+                scheduleCursors()
+            }
+        }
         publishChanges(revision, sender: nil, senderDocument: nil)
     }
 
@@ -1093,7 +1496,7 @@ actor SharedSpaceHostSession {
                    doc.space.catalogRevision == sent + 1,
                    let op = doc.opLog.last, let sequence = op.sequence, sequence > 0,
                    channel.sentSequence == sequence - 1,
-                   op.action == .updateNote || op.action == .moveItem,
+                   op.action == .updateNote || op.action == .moveItem || op.action == .moveCanvasItem,
                    let item = doc.items.first(where: { $0.itemId == op.targetItemId && !$0.deleted && $0.zoneId == nil }) {
                     let owner = doc.members.first { $0.deviceId == item.authorDeviceId }?.displayName
                     let frame: [String: Any] = ["type": "SPACE_CATALOG_CHANGED", "base": String(sent),
@@ -1210,6 +1613,11 @@ actor SharedSpaceHostSession {
     }
 
     func stop() {
+        stopped = true
+        Self.recordTokenFloor(drags.lastIssuedToken, for: invite.spaceId)
+        for lease in drags.clear() { releaseDrag(lease) }
+        organizerLastPreview = nil
+        organizerDragGeneration = nil
         for id in Array(channels.keys) { closeChannel(id) }
         cursorWake?.cancel()
         cursorWake = nil
@@ -1219,6 +1627,7 @@ actor SharedSpaceHostSession {
         for id in cursorReceiver.expire(at: UInt64.max) { cursorHandler?(id, nil) }
         cursorReceiver = SpaceCursor.Receiver()
         cursorHandler = nil
+        dragHandler = nil
         socket.cancel(with: .goingAway, reason: nil)
         notify = nil
         pendingRequests.removeAll()
@@ -1229,11 +1638,13 @@ actor SharedSpaceHostSession {
     static func makeForTesting(
         invite: SharedSpaceInviteLink,
         organizer: String,
-        access: SharedSpaceAccessController
+        access: SharedSpaceAccessController,
+        identity: SharedSpaceDeviceIdentity? = nil
     ) -> SharedSpaceHostSession {
         let session = URLSession(configuration: .ephemeral)
         let socket = session.webSocketTask(with: URL(string: "ws://127.0.0.1:1/test")!)
-        return SharedSpaceHostSession(socket: socket, access: access, organizer: organizer, invite: invite)
+        return SharedSpaceHostSession(socket: socket, access: access, organizer: organizer,
+                                      invite: invite, identity: identity)
     }
 
     func setTestNotify(_ callback: (@MainActor @Sendable () -> Void)?) {
@@ -1248,6 +1659,7 @@ actor SharedSpaceHostSession {
         verifiedKey: String? = nil,
         catalogVersion: Int? = nil
     ) {
+        guard nonce != organizerBinding, !nonce.hasPrefix("local-organizer-") else { return }
         var channel = Channel(nonce: nonce, transport: transport)
         channel.verified = verified
         channel.verifiedKey = verifiedKey

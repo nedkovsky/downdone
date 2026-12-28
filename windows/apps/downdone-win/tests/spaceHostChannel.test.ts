@@ -2362,3 +2362,555 @@ test('Windows host zone drag: Phase 5.1-5.8 parity with real connectSpaceGuest, 
       assert.equal(sentSnap!.drag_version, 1);
     }
   });
+
+test('Windows host organizer drag: 0 guests -> first sync survival, contention, delayed write race, grant failure order, 100-child delta and reopen token floor', async t => {
+  const spaceId = 'space-org-drag';
+  const orgId = 'organizer-1';
+  let clockMs = 1000;
+  let nextTimerId = 1;
+  const timers = new Map<number, { fn: () => void; at: number }>();
+  const clock = {
+    now: () => clockMs,
+    schedule: (fn: () => void, ms: number) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, at: clockMs + ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    cancel: (id: ReturnType<typeof setTimeout>) => {
+      timers.delete(id as unknown as number);
+    },
+  };
+  const advanceClock = (ms: number) => {
+    clockMs += ms;
+    const due = [...timers.entries()].filter(([, entry]) => entry.at <= clockMs).sort((a, b) => a[1].at - b[1].at);
+    for (const [id, entry] of due) {
+      timers.delete(id);
+      entry.fn();
+    }
+  };
+
+  let rev = 10n;
+  let gen = '1';
+  let opLogCount = 0;
+  const zones = new Map<string, { zone_id: string; title: string; revision: string; board_x: number; board_y: number; board_width: number; board_height: number; board_z_index: number }>([
+    ['shared-zone', { zone_id: 'shared-zone', title: 'Shared', revision: '2', board_x: 100, board_y: 100, board_width: 400, board_height: 260, board_z_index: 1 }],
+    ['same-id', { zone_id: 'same-id', title: 'SameZone', revision: '1', board_x: 800, board_y: 100, board_width: 220, board_height: 160, board_z_index: 2 }],
+    ['bulk-zone', { zone_id: 'bulk-zone', title: 'Bulk', revision: '1', board_x: 0, board_y: 700, board_width: 1600, board_height: 1200, board_z_index: 3 }],
+  ]);
+  const items = new Map<string, { item_id: string; author_device_id: string; kind: 'note'; title: string; zone_id?: string; item_revision: string; access_generation: string; board_x: number; board_y: number; board_width: number; board_height: number; board_z_index: number }>([
+    ['child-1', { item_id: 'child-1', author_device_id: orgId, kind: 'note', title: 'Child1', zone_id: 'shared-zone', item_revision: '1', access_generation: '1', board_x: 120.5, board_y: 130.25, board_width: 160, board_height: 80, board_z_index: 4 }],
+    ['guest-loose', { item_id: 'guest-loose', author_device_id: 'guest-a', kind: 'note', title: 'GuestLoose', item_revision: '3', access_generation: '1', board_x: 500, board_y: 200, board_width: 210, board_height: 110, board_z_index: 9 }],
+    ['same-id', { item_id: 'same-id', author_device_id: orgId, kind: 'note', title: 'SameCard', item_revision: '1', access_generation: '1', board_x: 800, board_y: 350, board_width: 150, board_height: 80, board_z_index: 5 }],
+  ]);
+  for (let i = 0; i < 100; i++) {
+    items.set(`bulk-c${i}`, {
+      item_id: `bulk-c${i}`, author_device_id: orgId, kind: 'note', title: `Bulk ${i}`, zone_id: 'bulk-zone',
+      item_revision: '1', access_generation: '1',
+      board_x: 16 + (i % 10) * 140, board_y: 724 + Math.floor(i / 10) * 100,
+      board_width: 120, board_height: 80, board_z_index: 10 + i,
+    });
+  }
+  const bulkSnapshot = () => [...items.values()].filter(i => i.zone_id === 'bulk-zone').map(i => ({ ...i }));
+  let lastMoveZoneDelta: { zoneId: string; baseZoneRev: string; zoneRev: string; x: number; y: number; items: Array<{ item_id: string; board_x: number; board_y: number }> } | undefined;
+
+  const hostDragEvents: Array<Record<string, unknown>> = [];
+  const docMutations: Array<string> = [];
+  let delayCommitGate: PromiseWithResolvers<void> | undefined;
+  let commitStartedGate: PromiseWithResolvers<void> | undefined;
+  let lastRecordedToken = 0;
+  const peerKeyMap = new Map<string, string>();
+  const peerRoleMap = new Map<string, 'member' | 'viewer'>();
+  const peerChannels = new Map<string, { dc: any; cursorDc?: any; failNextSend?: boolean }>();
+
+  const buildSnapshot = () => JSON.stringify({
+    type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2,
+    zone_commands_version: 1, cursor_version: 1, drag_version: 1, zone_drag_version: 1,
+    space_id: spaceId, revision: String(rev), access_generation: gen,
+    space: { title: 'OrgDrag', preferred_view: 'board' }, offset: 0,
+    zones: [...zones.values()],
+    items: [...items.values()].map(it => ({ ...it, access_generation: gen })),
+  });
+
+  const makeChannels = (initialToken = 0) => hostCatalogChannels(
+    spaceId,
+    { offer() {}, sendIce() {} },
+    async () => buildSnapshot(),
+    () => {
+      const state: { dc: any; cursorDc?: any; failNextSend?: boolean } = { dc: null };
+      const dc: any = {
+        readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer',
+        onopen: null, onclose: null, onerror: null, onmessage: null,
+        sent: [] as Array<Record<string, unknown>>,
+        send(bytes: Uint8Array) {
+          if (state.failNextSend) {
+            state.failNextSend = false;
+            throw new Error('send failed');
+          }
+          this.sent.push(decode(bytes));
+        },
+        close() { this.readyState = 'closed'; this.onclose?.(); },
+      };
+      state.dc = dc;
+      const pc: any = {
+        sctp: { maxMessageSize: 65536 },
+        createDataChannel: () => dc,
+        ondatachannel: null,
+        async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+        async setLocalDescription(d: any) { this.localDescription = d; },
+        async setRemoteDescription() {},
+        async addIceCandidate() {},
+        close() {},
+      };
+      (pc as any).__state = state;
+      return pc;
+    },
+    async () => JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: 'x', status: 'denied' }),
+    undefined,
+    async () => JSON.stringify({ type: 'SPACE_ZONE_RESULT', id: 'x', status: 'denied' }),
+    async req => {
+      if (lastMoveZoneDelta && req.baseGeneration === gen && BigInt(req.baseRevision) + 1n === rev) {
+        return JSON.stringify({
+          type: 'SPACE_CATALOG_CHANGED', base: req.baseRevision, revision: String(rev),
+          zone_delta: {
+            version: 1, kind: 'move_zone', access_generation: gen,
+            zone_id: lastMoveZoneDelta.zoneId,
+            base_zone_revision: lastMoveZoneDelta.baseZoneRev,
+            zone_revision: lastMoveZoneDelta.zoneRev,
+            board_x: lastMoveZoneDelta.x, board_y: lastMoveZoneDelta.y,
+            items: lastMoveZoneDelta.items,
+          },
+        });
+      }
+      return JSON.stringify({ type: 'SPACE_CATALOG_CHANGED', revision: String(rev) });
+    },
+    {
+      participants: async req => ({
+        ownerId: orgId, ownerName: 'Org', name: req.peerId,
+        role: peerRoleMap.get(req.peerId) ?? 'member',
+        generation: gen, expiresAtMs: null,
+      }),
+    },
+    {
+      clock,
+      initialDragToken: initialToken,
+      onDragToken: tok => { if (tok > lastRecordedToken) lastRecordedToken = tok; },
+      onDrag: ev => { hostDragEvents.push({ ...ev }); },
+      target: async req => {
+        if (peerRoleMap.get(req.peerId) !== 'member') {
+          return { allowed: false, generation: gen, expiresAtMs: null, version: '' };
+        }
+        if (req.targetKind === 'zone') {
+          const z = zones.get(req.targetId ?? '');
+          const ok = Boolean(z && z.revision === req.revision);
+          return { allowed: ok, generation: gen, expiresAtMs: null, targetKind: 'zone', targetId: req.targetId, zoneId: null, version: ok ? z!.revision : '' };
+        }
+        const it = items.get(req.targetId ?? req.itemId ?? '');
+        if (!it) return { allowed: false, generation: gen, expiresAtMs: null, version: '' };
+        if (req.zoneId) {
+          const z = zones.get(req.zoneId);
+          const ok = Boolean(z && it.zone_id === req.zoneId && it.item_revision === req.revision && z.revision === req.zoneRevision);
+          return { allowed: ok, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: it.item_id, zoneId: req.zoneId, version: ok ? `${it.item_revision}:${z!.revision}` : '' };
+        }
+        const ok = !it.zone_id && it.item_revision === req.revision;
+        return { allowed: ok, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: it.item_id, zoneId: null, version: ok ? it.item_revision : '' };
+      },
+      operationTargets: async () => ({
+        generation: gen, expiresAtMs: null,
+        targets: [{ kind: 'zone', id: 'shared-zone', parent: '' }],
+      }),
+      organizerTarget: async req => {
+        if (req.targetKind === 'zone') {
+          const z = zones.get(req.targetId);
+          const ok = Boolean(z && z.revision === req.revision);
+          return { allowed: ok, organizerDeviceId: orgId, generation: gen, expiresAtMs: null, targetKind: 'zone', targetId: req.targetId, zoneId: null, version: ok ? z!.revision : '' };
+        }
+        const it = items.get(req.targetId);
+        if (!it) return { allowed: false, organizerDeviceId: orgId, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: req.targetId, zoneId: req.zoneId ?? null, version: '' };
+        if (req.zoneId) {
+          const z = zones.get(req.zoneId);
+          const ok = Boolean(z && it.zone_id === req.zoneId && it.item_revision === req.revision && z.revision === req.zoneRevision);
+          return { allowed: ok, organizerDeviceId: orgId, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: it.item_id, zoneId: req.zoneId, version: ok ? `${it.item_revision}:${z!.revision}` : '' };
+        }
+        const ok = !it.zone_id && it.item_revision === req.revision;
+        return { allowed: ok, organizerDeviceId: orgId, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: it.item_id, zoneId: null, version: ok ? it.item_revision : '' };
+      },
+      organizerCommit: async req => {
+        if (commitStartedGate) {
+          commitStartedGate.resolve();
+          commitStartedGate = undefined;
+        }
+        if (delayCommitGate) {
+          await delayCommitGate.promise;
+        }
+        if (req.expectedGeneration !== gen) return JSON.stringify({ status: 'denied' });
+        if (req.targetKind === 'zone') {
+          const z = zones.get(req.targetId);
+          if (!z || z.revision !== req.expectedVersion) {
+            return JSON.stringify({ status: 'conflict', revision: String(rev) });
+          }
+          const dx = req.x - z.board_x;
+          const dy = req.y - z.board_y;
+          const oldRev = z.revision;
+          const nextZoneRev = String(BigInt(z.revision) + 1n);
+          z.board_x = req.x;
+          z.board_y = req.y;
+          z.revision = nextZoneRev;
+          const movedItems: Array<{ item_id: string; board_x: number; board_y: number }> = [];
+          for (const it of items.values()) {
+            if (it.zone_id === z.zone_id) {
+              it.board_x += dx;
+              it.board_y += dy;
+              movedItems.push({ item_id: it.item_id, board_x: it.board_x, board_y: it.board_y });
+            }
+          }
+          rev += 1n;
+          opLogCount += 1;
+          docMutations.push(`zone:${z.zone_id}@${rev}`);
+          lastMoveZoneDelta = { zoneId: z.zone_id, baseZoneRev: oldRev, zoneRev: nextZoneRev, x: z.board_x, y: z.board_y, items: movedItems };
+          return JSON.stringify({ status: 'applied', revision: String(rev) });
+        }
+        const it = items.get(req.targetId);
+        if (!it) return JSON.stringify({ status: 'denied' });
+        if (req.zoneId) {
+          const z = zones.get(req.zoneId);
+          if (!z || it.zone_id !== req.zoneId || `${it.item_revision}:${z.revision}` !== req.expectedVersion) {
+            return JSON.stringify({ status: 'conflict', revision: String(rev) });
+          }
+          it.board_x = req.x;
+          it.board_y = req.y;
+          it.item_revision = String(BigInt(it.item_revision) + 1n);
+          z.revision = String(BigInt(z.revision) + 1n);
+          rev += 1n;
+          opLogCount += 1;
+          lastMoveZoneDelta = undefined;
+          docMutations.push(`card:${it.item_id}@${rev}`);
+          return JSON.stringify({ status: 'applied', revision: String(rev) });
+        }
+        if (it.zone_id || it.item_revision !== req.expectedVersion) {
+          return JSON.stringify({ status: 'conflict', revision: String(rev) });
+        }
+        it.board_x = req.x;
+        it.board_y = req.y;
+        it.item_revision = String(BigInt(it.item_revision) + 1n);
+        rev += 1n;
+        opLogCount += 1;
+        lastMoveZoneDelta = undefined;
+        docMutations.push(`card:${it.item_id}@${rev}`);
+        return JSON.stringify({ status: 'applied', revision: String(rev) });
+      },
+    },
+  );
+
+  // Use direct hostCatalogChannels peers for deterministic clock/race assertions.
+  let channels = makeChannels(0);
+  t.after(() => channels.close());
+  channels.handle({ type: 'ready', iceServers: [] });
+
+  const connectDirectPeer = async (peerId: string, role: 'member' | 'viewer' = 'member') => {
+    const key = `key-${peerId}`;
+    peerKeyMap.set(peerId, key);
+    peerRoleMap.set(peerId, role);
+    const pcs: any[] = [];
+    // Attach by wrapping? Instead use a lightweight second helper via captured peerChannels on pc creation.
+    void pcs;
+    return key;
+  };
+  void connectDirectPeer;
+
+  // 1. 0-guest organizer drag & preview (rate limit 50ms, bounds, zero drift), no doc mutation.
+  assert.equal(await channels.beginOrganizerDrag({ targetKind: 'zone', targetId: 'shared-zone', revision: '99' }), null);
+  const zTok0 = await channels.beginOrganizerDrag({ targetKind: 'zone', targetId: 'shared-zone', revision: '2' });
+  assert.ok(zTok0);
+  assert.equal(channels.previewOrganizerDrag(zTok0!, 200.5, 150.25), true);
+  assert.equal(channels.previewOrganizerDrag(zTok0!, 205, 155), false); // < 50ms dropped
+  assert.equal(channels.previewOrganizerDrag(zTok0!, 1e7 + 1, 0), false); // out of bounds
+  advanceClock(50);
+  assert.equal(channels.previewOrganizerDrag(zTok0!, 220.5, 160.25), true);
+  const derivedChild = channels.displayPosition(items.get('child-1')!, zones.get('shared-zone')!);
+  assert.equal(derivedChild?.x, 220.5 + 20.5);
+  assert.equal(derivedChild?.y, 160.25 + 30.25);
+  assert.equal(docMutations.length, 0);
+  assert.equal(opLogCount, 0);
+
+  // 2. First guest syncs v2 while organizer holds drag -> lease survives & blocks guest child grab.
+  const createdPcs: any[] = [];
+  const channelsWithPeers = hostCatalogChannels(
+    spaceId, { offer() {}, sendIce() {} }, async () => buildSnapshot(),
+    () => {
+      const state: { dc: any; cursorDc?: any; failNextSend?: boolean } = { dc: null };
+      const dc: any = {
+        readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer',
+        onopen: null, onclose: null, onerror: null, onmessage: null,
+        sent: [] as Array<Record<string, unknown>>,
+        send(bytes: Uint8Array) {
+          if (state.failNextSend) { state.failNextSend = false; throw new Error('boom'); }
+          this.sent.push(decode(bytes));
+        },
+        close() { this.readyState = 'closed'; this.onclose?.(); },
+      };
+      state.dc = dc;
+      const pc: any = {
+        sctp: { maxMessageSize: 65536 },
+        createDataChannel: () => dc,
+        ondatachannel: null,
+        async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+        async setLocalDescription(d: any) { this.localDescription = d; },
+        async setRemoteDescription() {},
+        async addIceCandidate() {},
+        close() {},
+        __state: state,
+      };
+      createdPcs.push(pc);
+      return pc;
+    },
+    async () => JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: 'x', status: 'denied' }),
+    undefined,
+    async () => JSON.stringify({ type: 'SPACE_ZONE_RESULT', id: 'x', status: 'denied' }),
+    async req => {
+      if (lastMoveZoneDelta && req.baseGeneration === gen && BigInt(req.baseRevision) + 1n === rev) {
+        return JSON.stringify({
+          type: 'SPACE_CATALOG_CHANGED', base: req.baseRevision, revision: String(rev),
+          zone_delta: {
+            version: 1, kind: 'move_zone', access_generation: gen,
+            zone_id: lastMoveZoneDelta.zoneId,
+            base_zone_revision: lastMoveZoneDelta.baseZoneRev,
+            zone_revision: lastMoveZoneDelta.zoneRev,
+            board_x: lastMoveZoneDelta.x, board_y: lastMoveZoneDelta.y,
+            items: lastMoveZoneDelta.items,
+          },
+        });
+      }
+      return JSON.stringify({ type: 'SPACE_CATALOG_CHANGED', revision: String(rev) });
+    },
+    {
+      participants: async req => ({
+        ownerId: orgId, ownerName: 'Org', name: req.peerId,
+        role: peerRoleMap.get(req.peerId) ?? 'member',
+        generation: gen, expiresAtMs: null,
+      }),
+    },
+    {
+      clock,
+      initialDragToken: lastRecordedToken,
+      onDragToken: tok => { if (tok > lastRecordedToken) lastRecordedToken = tok; },
+      onDrag: ev => { hostDragEvents.push({ ...ev }); },
+      target: async req => {
+        if (peerRoleMap.get(req.peerId) !== 'member') return { allowed: false, generation: gen, expiresAtMs: null, version: '' };
+        if (req.targetKind === 'zone') {
+          const z = zones.get(req.targetId ?? '');
+          const ok = Boolean(z && z.revision === req.revision);
+          return { allowed: ok, generation: gen, expiresAtMs: null, targetKind: 'zone', targetId: req.targetId, zoneId: null, version: ok ? z!.revision : '' };
+        }
+        const it = items.get(req.targetId ?? req.itemId ?? '');
+        if (!it) return { allowed: false, generation: gen, expiresAtMs: null, version: '' };
+        if (req.zoneId) {
+          const z = zones.get(req.zoneId);
+          const ok = Boolean(z && it.zone_id === req.zoneId && it.item_revision === req.revision && z.revision === req.zoneRevision);
+          return { allowed: ok, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: it.item_id, zoneId: req.zoneId, version: ok ? `${it.item_revision}:${z!.revision}` : '' };
+        }
+        const ok = !it.zone_id && it.item_revision === req.revision;
+        return { allowed: ok, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: it.item_id, zoneId: null, version: ok ? it.item_revision : '' };
+      },
+      operationTargets: async () => ({
+        generation: gen, expiresAtMs: null,
+        targets: [{ kind: 'zone', id: 'shared-zone', parent: '' }],
+      }),
+      organizerTarget: async req => {
+        if (req.targetKind === 'zone') {
+          const z = zones.get(req.targetId);
+          const ok = Boolean(z && z.revision === req.revision);
+          return { allowed: ok, organizerDeviceId: orgId, generation: gen, expiresAtMs: null, targetKind: 'zone', targetId: req.targetId, zoneId: null, version: ok ? z!.revision : '' };
+        }
+        const it = items.get(req.targetId);
+        if (!it) return { allowed: false, organizerDeviceId: orgId, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: req.targetId, zoneId: req.zoneId ?? null, version: '' };
+        if (req.zoneId) {
+          const z = zones.get(req.zoneId);
+          const ok = Boolean(z && it.zone_id === req.zoneId && it.item_revision === req.revision && z.revision === req.zoneRevision);
+          return { allowed: ok, organizerDeviceId: orgId, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: it.item_id, zoneId: req.zoneId, version: ok ? `${it.item_revision}:${z!.revision}` : '' };
+        }
+        const ok = !it.zone_id && it.item_revision === req.revision;
+        return { allowed: ok, organizerDeviceId: orgId, generation: gen, expiresAtMs: null, targetKind: 'card', targetId: it.item_id, zoneId: null, version: ok ? it.item_revision : '' };
+      },
+      organizerCommit: async req => {
+        if (commitStartedGate) { commitStartedGate.resolve(); commitStartedGate = undefined; }
+        if (delayCommitGate) await delayCommitGate.promise;
+        if (req.expectedGeneration !== gen) return JSON.stringify({ status: 'denied' });
+        if (req.targetKind === 'zone') {
+          const z = zones.get(req.targetId);
+          if (!z || z.revision !== req.expectedVersion) return JSON.stringify({ status: 'conflict', revision: String(rev) });
+          const dx = req.x - z.board_x, dy = req.y - z.board_y;
+          const oldRev = z.revision, nextZRev = String(BigInt(z.revision) + 1n);
+          z.board_x = req.x; z.board_y = req.y; z.revision = nextZRev;
+          const moved: Array<{ item_id: string; board_x: number; board_y: number }> = [];
+          for (const it of items.values()) {
+            if (it.zone_id === z.zone_id) { it.board_x += dx; it.board_y += dy; moved.push({ item_id: it.item_id, board_x: it.board_x, board_y: it.board_y }); }
+          }
+          rev += 1n; opLogCount += 1; docMutations.push(`zone:${z.zone_id}@${rev}`);
+          lastMoveZoneDelta = { zoneId: z.zone_id, baseZoneRev: oldRev, zoneRev: nextZRev, x: z.board_x, y: z.board_y, items: moved };
+          return JSON.stringify({ status: 'applied', revision: String(rev) });
+        }
+        const it = items.get(req.targetId);
+        if (!it) return JSON.stringify({ status: 'denied' });
+        if (req.zoneId) {
+          const z = zones.get(req.zoneId);
+          if (!z || it.zone_id !== req.zoneId || `${it.item_revision}:${z.revision}` !== req.expectedVersion) {
+            return JSON.stringify({ status: 'conflict', revision: String(rev) });
+          }
+          it.board_x = req.x; it.board_y = req.y; it.item_revision = String(BigInt(it.item_revision) + 1n); z.revision = String(BigInt(z.revision) + 1n);
+          rev += 1n; opLogCount += 1; lastMoveZoneDelta = undefined; docMutations.push(`card:${it.item_id}@${rev}`);
+          return JSON.stringify({ status: 'applied', revision: String(rev) });
+        }
+        if (it.zone_id || it.item_revision !== req.expectedVersion) return JSON.stringify({ status: 'conflict', revision: String(rev) });
+        it.board_x = req.x; it.board_y = req.y; it.item_revision = String(BigInt(it.item_revision) + 1n);
+        rev += 1n; opLogCount += 1; lastMoveZoneDelta = undefined; docMutations.push(`card:${it.item_id}@${rev}`);
+        return JSON.stringify({ status: 'applied', revision: String(rev) });
+      },
+    },
+  );
+  t.after(() => channelsWithPeers.close());
+  channelsWithPeers.handle({ type: 'ready', iceServers: [] });
+  channels.close();
+  channels = channelsWithPeers;
+
+  const attachPeer = async (peerId: string, role: 'member' | 'viewer') => {
+    peerRoleMap.set(peerId, role);
+    const idx = createdPcs.length;
+    channels.handle({ type: 'admitted', peerId, role, publicKeyB64: `k-${peerId}` });
+    channels.handle({ type: 'answer', peerId, sdp: 'v=0' });
+    await tick();
+    const pc = createdPcs[idx];
+    const st = pc.__state as { dc: any; cursorDc?: any; failNextSend?: boolean };
+    st.dc.onopen?.();
+    await st.dc.onmessage({ data: encode({ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 }) });
+    const cursorSent: Array<Record<string, unknown>> = [];
+    const cursorDc: any = {
+      label: 'downdone-space-cursor-v1', ordered: false, maxRetransmits: 0, maxPacketLifeTime: null,
+      readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer',
+      onclose: null, onerror: null, onmessage: null,
+      send(bytes: Uint8Array) { cursorSent.push(decode(bytes)); },
+      close() { this.readyState = 'closed'; },
+    };
+    st.cursorDc = cursorDc;
+    pc.ondatachannel({ channel: cursorDc });
+    await tick();
+    await tick();
+    await st.dc.onmessage({ data: encode({ type: 'SPACE_DRAG_SUBSCRIBE', zone_drag_version: 1 }) });
+    peerChannels.set(peerId, st);
+    return { pc, dc: st.dc, cursorDc, cursorSent, state: st };
+  };
+
+  // Start drag with 0 guests on channelsWithPeers, then attach first guest.
+  const zTokLive = await channels.beginOrganizerDrag({ targetKind: 'zone', targetId: 'shared-zone', revision: '2' });
+  assert.ok(zTokLive && BigInt(zTokLive) > BigInt(zTok0!));
+  const pA = await attachPeer('guest-a', 'member');
+  const pObs = await attachPeer('guest-obs', 'viewer');
+  assert.equal(channels.activeDrags().length, 1);
+  assert.equal(channels.activeDrags()[0].token, zTokLive);
+
+  // GuestA tries to grab child of organizer-held zone -> denied.
+  pA.dc.sent.length = 0;
+  await pA.dc.onmessage({ data: encode({ type: 'SPACE_DRAG_BEGIN', target_kind: 'card', target_id: 'child-1', revision: '1', zone_id: 'shared-zone', zone_revision: '2' }) });
+  assert.equal(pA.dc.sent.at(-1).status, 'denied');
+  assert.equal(pA.dc.sent.at(-1).token, '0');
+
+  // Delayed write race: hold organizerCommit, fire competing guest BEGIN while commit is in flight.
+  delayCommitGate = Promise.withResolvers<void>();
+  commitStartedGate = Promise.withResolvers<void>();
+  pA.dc.sent.length = 0;
+  pObs.dc.sent.length = 0;
+  const finishPromise = channels.finishOrganizerDrag({
+    token: zTokLive!, targetKind: 'zone', targetId: 'shared-zone', revision: '2', x: 180, y: 140,
+  });
+  await commitStartedGate.promise;
+  // Document still untouched until commit completes!
+  assert.equal(docMutations.length, 0);
+  // Queue a competing guest begin while organizerCommit is suspended.
+  const racingBegin = pA.dc.onmessage({
+    data: encode({ type: 'SPACE_DRAG_BEGIN', target_kind: 'zone', target_id: 'shared-zone', revision: '2' }),
+  });
+  await tick();
+  // Release delayed commit -> applied -> racing stale guest begin sees revision 3 mismatch -> denied.
+  delayCommitGate.resolve();
+  delayCommitGate = undefined;
+  const finRes = await finishPromise;
+  await racingBegin;
+  assert.equal(finRes.status, 'applied');
+  assert.equal(docMutations.length, 1);
+  assert.equal(pA.dc.sent.find((m: any) => m.type === 'SPACE_DRAG_EVENT' && m.status === 'released')?.token, zTokLive);
+  assert.equal(pA.dc.sent.find((m: any) => m.type === 'SPACE_DRAG_EVENT' && m.status === 'denied')?.token, '0');
+
+  // 3. Same-id separation + guest->organizer contention & preview delivery.
+  hostDragEvents.length = 0;
+  pA.dc.sent.length = 0;
+  await pA.dc.onmessage({ data: encode({ type: 'SPACE_DRAG_BEGIN', target_kind: 'zone', target_id: 'same-id', revision: '1' }) });
+  const gSameTok = pA.dc.sent.at(-1).token as string;
+  // Organizer denied on same zone, allowed on same-id FREE card.
+  assert.equal(await channels.beginOrganizerDrag({ targetKind: 'zone', targetId: 'same-id', revision: '1' }), null);
+  const orgSameFreeTok = await channels.beginOrganizerDrag({ targetKind: 'card', targetId: 'same-id', revision: '1' });
+  assert.ok(orgSameFreeTok && orgSameFreeTok !== gSameTok);
+  // Guest preview arrives on host onDrag.
+  advanceClock(60);
+  pA.cursorDc.onmessage({ data: encode({ type: 'SPACE_DRAG_PREVIEW', token: gSameTok, seq: '1', x: '815.5', y: '122.25' }) });
+  assert.equal(hostDragEvents.some(e => e.status === 'preview' && e.token === gSameTok && (e.point as any)?.x === 815.5 && (e.point as any)?.y === 122.25), true);
+  assert.equal(channels.cancelOrganizerDrag(orgSameFreeTok!), true);
+  await pA.dc.onmessage({ data: encode({ type: 'SPACE_DRAG_CANCEL', token: gSameTok }) });
+
+  // 4. Grant failure ordering: guest-a fails send -> guest-obs sees granted BEFORE released.
+  pObs.dc.sent.length = 0;
+  hostDragEvents.length = 0;
+  pA.state.failNextSend = true;
+  await pA.dc.onmessage({ data: encode({ type: 'SPACE_DRAG_BEGIN', item_id: 'guest-loose', revision: '3' }) });
+  const obsEvs = pObs.dc.sent.filter((m: any) => m.type === 'SPACE_DRAG_EVENT');
+  assert.equal(obsEvs.length, 2);
+  assert.equal(obsEvs[0].status, 'granted');
+  assert.equal(obsEvs[1].status, 'released');
+  assert.equal(hostDragEvents[0].status, 'granted');
+  assert.equal(hostDragEvents[1].status, 'released');
+
+  // Re-attach guest-a for bulk-zone 100-child delta test.
+  const pA2 = await attachPeer('guest-a', 'member');
+  const bulk0 = bulkSnapshot();
+  pA2.dc.sent.length = 0;
+  pObs.dc.sent.length = 0;
+  const bulkTok = await channels.beginOrganizerDrag({ targetKind: 'zone', targetId: 'bulk-zone', revision: '1' });
+  assert.ok(bulkTok);
+  advanceClock(60);
+  pObs.cursorSent.length = 0;
+  assert.equal(channels.previewOrganizerDrag(bulkTok!, -40.25, 740.5), true);
+  assert.equal(pObs.cursorSent.length, 1);
+  assert.equal(pObs.cursorSent[0].token, bulkTok);
+  const preBulkOps = opLogCount;
+  const bulkFin = await channels.finishOrganizerDrag({
+    token: bulkTok!, targetKind: 'zone', targetId: 'bulk-zone', revision: '1', x: -40.25, y: 740.5,
+  });
+  await tick(); await tick();
+  assert.equal(bulkFin.status, 'applied');
+  assert.equal(opLogCount, preBulkOps + 1);
+  const deltaA = pA2.dc.sent.find((m: any) => m.type === 'SPACE_CATALOG_CHANGED');
+  const deltaObs = pObs.dc.sent.find((m: any) => m.type === 'SPACE_CATALOG_CHANGED');
+  assert.equal(deltaA?.zone_delta?.kind, 'move_zone');
+  assert.equal(deltaObs?.zone_delta?.items?.length, 100);
+  for (const orig of bulk0) {
+    const cur = items.get(orig.item_id)!;
+    assert.equal(cur.item_revision, orig.item_revision);
+    assert.equal(cur.board_x, orig.board_x - 40.25);
+    assert.equal(cur.board_y, orig.board_y + 40.5);
+  }
+
+  // 5. Reopen token floor: close releases active drag; new instance rejects old token.
+  const expTok = await channels.beginOrganizerDrag({ targetKind: 'card', targetId: 'guest-loose', revision: '3' });
+  assert.ok(expTok);
+  channels.close();
+  const reopened = makeChannels(lastRecordedToken);
+  t.after(() => reopened.close());
+  const nextTok = await reopened.beginOrganizerDrag({ targetKind: 'card', targetId: 'guest-loose', revision: '3' });
+  assert.ok(nextTok && BigInt(nextTok) > BigInt(expTok!));
+  assert.equal((await reopened.finishOrganizerDrag({
+    token: expTok!, targetKind: 'card', targetId: 'guest-loose', revision: '3', x: 1, y: 2,
+  })).status, 'denied');
+  // Expire via TTL -> late finish denied.
+  advanceClock(2000);
+  assert.equal((await reopened.finishOrganizerDrag({
+    token: nextTok!, targetKind: 'card', targetId: 'guest-loose', revision: '3', x: 1, y: 2,
+  })).status, 'denied');
+});

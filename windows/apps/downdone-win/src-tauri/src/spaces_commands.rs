@@ -1023,6 +1023,50 @@ fn move_board_item_inner(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn move_board_item_guarded_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    active_hosts: &std::sync::Mutex<HashMap<String, String>>,
+    space_id: &str,
+    item_id: &str,
+    x: f64,
+    y: f64,
+    width: Option<f64>,
+    height: Option<f64>,
+    z_index: Option<i64>,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str, u64),
+) -> Result<(), CommandError> {
+    // Serialize host registration with the entire legacy move, including persistence.
+    let active = active_hosts.lock().unwrap_or_else(|e| e.into_inner());
+    if active.contains_key(space_id) {
+        return Err(err(
+            "spaces",
+            "Board item move blocked while host session is active",
+        ));
+    }
+    let mut changed = None;
+    move_board_item_inner(
+        store,
+        identity,
+        space_id,
+        item_id,
+        x,
+        y,
+        width,
+        height,
+        z_index,
+        now_ms,
+        |_, revision| changed = Some(revision),
+    )?;
+    drop(active);
+    if let Some(revision) = changed {
+        on_changed(space_id, revision);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn spaces_move_board_item(
     app: tauri::AppHandle,
@@ -1036,9 +1080,10 @@ pub fn spaces_move_board_item(
     z_index: Option<i64>,
 ) -> Result<SharedSpaceDetailDto, CommandError> {
     let now_ms = Utc::now().timestamp_millis();
-    move_board_item_inner(
+    move_board_item_guarded_inner(
         &state.shared_spaces_store,
         &state.shared_spaces_identity,
+        &state.shared_spaces_active_hosts,
         &space_id,
         &item_id,
         x,
@@ -1344,6 +1389,12 @@ pub async fn spaces_pause_space(
         |id, rev| emit_catalog_changed(&app, id, rev),
     )
     .await?;
+    if let Ok(mut active) = state
+        .shared_spaces_active_hosts
+        .lock()
+    {
+        active.remove(&space_id);
+    }
     let detail = spaces_get_detail(state, space_id, None, None, None, None)?;
     Ok(SpaceLifecycleResultDto {
         scope: result.scope.as_str().into(),
@@ -1430,6 +1481,13 @@ pub async fn spaces_save_space(
         |id, rev| emit_catalog_changed(&app, id, rev),
     )
     .await?;
+    if result.converted_from_board || result.state == SpaceState::Paused {
+        state
+            .shared_spaces_active_hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space_id);
+    }
     let detail = spaces_get_detail(state, space_id, None, None, None, None)?;
     Ok(SpaceLifecycleResultDto {
         scope: result.scope.as_str().into(),
@@ -1462,6 +1520,11 @@ pub async fn spaces_close_space(
         |_, _| {},
     )
     .await?;
+    state
+        .shared_spaces_active_hosts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&space_id);
     Ok(SpaceLifecycleResultDto {
         scope: result.scope.as_str().into(),
         server_confirmed: result.server_confirmed,
@@ -1838,6 +1901,105 @@ pub fn spaces_host_drag_target(
         Utc::now().timestamp_millis(),
     )
     .map_err(|_| err("spaces", "Drag unavailable"))
+}
+
+fn set_host_session_active_inner(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    active_hosts: &std::sync::Mutex<HashMap<String, String>>,
+    space_id: &str,
+    session_id: &str,
+    active: bool,
+) -> Result<(), CommandError> {
+    if session_id.trim().is_empty() || session_id.len() > 128 {
+        return Err(err("spaces", "Invalid host session id"));
+    }
+    let mut map = active_hosts.lock().unwrap_or_else(|e| e.into_inner());
+    if active {
+        host::verify_organizer_document(store, identity, space_id).map_err(host_control_err)?;
+        map.insert(space_id.to_string(), session_id.to_string());
+    } else if map.get(space_id).map(|s| s.as_str()) == Some(session_id) {
+        map.remove(space_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn spaces_host_session_active(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    session_id: String,
+    active: bool,
+) -> Result<(), CommandError> {
+    set_host_session_active_inner(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &state.shared_spaces_active_hosts,
+        &space_id,
+        &session_id,
+        active,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn spaces_host_organizer_drag_target(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    target_kind: String,
+    target_id: String,
+    revision: String,
+    zone_id: Option<String>,
+    zone_revision: Option<String>,
+) -> Result<serde_json::Value, CommandError> {
+    host::resolve_organizer_drag_target(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        host::DragTargetQuery {
+            target_kind: &target_kind,
+            target_id: &target_id,
+            revision: &revision,
+            zone_id: zone_id.as_deref(),
+            zone_revision: zone_revision.as_deref(),
+        },
+        Utc::now().timestamp_millis(),
+    )
+    .map_err(|_| err("spaces", "Drag unavailable"))
+}
+
+// Intentionally does NOT emit `space-catalog-changed`: `spaceHostChannel.ts`
+// broadcasts `SPACE_CATALOG_CHANGED` (including `zone_delta` for `move_zone`)
+// to open subscribed guests and triggers the organizer refresh directly.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn spaces_host_organizer_drag_commit(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    target_kind: String,
+    target_id: String,
+    expected_version: String,
+    expected_generation: String,
+    zone_id: Option<String>,
+    x: f64,
+    y: f64,
+) -> Result<String, CommandError> {
+    host::organizer_drag_commit(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        host::OrganizerDragCommitRequest {
+            target_kind: &target_kind,
+            target_id: &target_id,
+            expected_version: &expected_version,
+            expected_generation: &expected_generation,
+            zone_id: zone_id.as_deref(),
+            x,
+            y,
+        },
+        Utc::now().timestamp_millis(),
+    )
+    .map_err(|_| err("spaces", "Drag commit failed"))
 }
 
 #[tauri::command]
@@ -3172,5 +3334,96 @@ mod tests {
         let after = store.load_space_document(&space_id).unwrap().unwrap();
         assert_eq!(after.op_log.len(), before.op_log.len() + 1);
         assert_eq!(after.canvas_zone("same-id").unwrap().revision, hi_z_rev + 1);
+    }
+
+    #[test]
+    fn active_host_session_blocks_move_board_item_and_preserves_local_offline_move() {
+        let (_dir, store, organizer, space_id, _invite) = setup_space(SpaceMode::Board);
+        let active_hosts: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+        let mut events = 0usize;
+        create_note_inner(
+            &store, &organizer, &space_id, "LocalNote", "body", None, Some(10.0), Some(20.0), 1_050,
+            |_, _| events += 1,
+        ).unwrap();
+        let item_id = store.load_space_document(&space_id).unwrap().unwrap().items[0].item_id.clone();
+
+        // Mark host session active -> spaces_move_board_item guard blocks write.
+        set_host_session_active_inner(&store, &organizer, &active_hosts, &space_id, "sess-1", true).unwrap();
+        let before = store.load_space_document(&space_id).unwrap().unwrap();
+        let err = move_board_item_guarded_inner(
+            &store, &organizer, &active_hosts, &space_id, &item_id,
+            100.0, 200.0, None, None, None, 1_100, |_, _| events += 1,
+        ).unwrap_err();
+        assert!(err.message.contains("host session is active"));
+        assert_eq!(store.load_space_document(&space_id).unwrap().unwrap(), before);
+        assert_eq!(events, 1);
+
+        // Stale session id cannot clear active session marker.
+        set_host_session_active_inner(&store, &organizer, &active_hosts, &space_id, "stale-sess", false).unwrap();
+        assert!(move_board_item_guarded_inner(
+            &store, &organizer, &active_hosts, &space_id, &item_id,
+            100.0, 200.0, None, None, None, 1_110, |_, _| events += 1,
+        ).is_err());
+
+        // Matching session id clears marker -> local board move succeeds as before.
+        set_host_session_active_inner(&store, &organizer, &active_hosts, &space_id, "sess-1", false).unwrap();
+        move_board_item_guarded_inner(
+            &store, &organizer, &active_hosts, &space_id, &item_id,
+            125.5, 225.25, None, None, None, 1_120, |id, _| {
+                assert_eq!(id, space_id);
+                assert!(active_hosts.try_lock().is_ok(), "notify outside registration lock");
+                events += 1;
+            },
+        ).unwrap();
+        let after = store.load_space_document(&space_id).unwrap().unwrap();
+        assert_eq!(after.items[0].board_position.as_ref().unwrap().x, 125.5);
+        assert_eq!(after.items[0].board_position.as_ref().unwrap().y, 225.25);
+        assert_eq!(events, 2);
+    }
+
+    #[test]
+    fn organizer_drag_target_and_commit_commands_enforce_auth_and_preserve_store_until_commit() {
+        let (_dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let member = SpaceDeviceIdentity::generate().unwrap();
+        admit_guest(&store, &organizer, &space_id, &invite, &member, SpaceRole::Member, false, 1_050);
+        let mut doc = store.load_space_document(&space_id).unwrap().unwrap().migrated_to_canvas().unwrap();
+        let gen = doc.space.access_generation;
+        doc.canvas.as_mut().unwrap().zones.push(downdone_core::spaces::SpaceCanvasZone {
+            zone_id: "org-z".into(),
+            title: "OrgZone".into(),
+            author_device_id: organizer.device_id.clone(),
+            revision: 2,
+            board_position: SpaceBoardPosition { x: 20.0, y: 30.0, width: 300.0, height: 200.0, z_index: 1 },
+        });
+        store.save_space_document(&doc).unwrap();
+        let before = store.load_space_document(&space_id).unwrap().unwrap();
+
+        let target = host::resolve_organizer_drag_target(
+            &store, &organizer, &space_id,
+            host::DragTargetQuery { target_kind: "zone", target_id: "org-z", revision: "2", zone_id: None, zone_revision: None },
+            1_100,
+        ).unwrap();
+        assert_eq!(target["allowed"], true);
+        assert_eq!(store.load_space_document(&space_id).unwrap().unwrap(), before);
+
+        let denied = host::resolve_organizer_drag_target(
+            &store, &member, &space_id,
+            host::DragTargetQuery { target_kind: "zone", target_id: "org-z", revision: "2", zone_id: None, zone_revision: None },
+            1_100,
+        );
+        assert!(denied.is_err());
+
+        let commit: serde_json::Value = serde_json::from_str(&host::organizer_drag_commit(
+            &store, &organizer, &space_id,
+            host::OrganizerDragCommitRequest {
+                target_kind: "zone", target_id: "org-z", expected_version: "2",
+                expected_generation: &gen.to_string(), zone_id: None, x: 55.25, y: -12.5,
+            },
+            1_200,
+        ).unwrap()).unwrap();
+        assert_eq!(commit["status"], "applied");
+        let after = store.load_space_document(&space_id).unwrap().unwrap();
+        assert_eq!(after.canvas_zone("org-z").unwrap().board_position.x, 55.25);
+        assert_eq!(after.canvas_zone("org-z").unwrap().revision, 3);
     }
 }

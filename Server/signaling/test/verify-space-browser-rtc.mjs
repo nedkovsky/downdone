@@ -1705,10 +1705,269 @@ try {
     await assertCleanTab(zTab.sessionId, 'Part 2D');
     assert.deepEqual(cdp.cspViolations, [], `Part 2D CSP violations: ${JSON.stringify(cdp.cspViolations)}`);
     assert.deepEqual(cdp.exceptions, [], `Part 2D uncaught exceptions: ${JSON.stringify(cdp.exceptions)}`);
-    await cdp.send('Target.closeTarget', { targetId: zTab.targetId });
     console.log('PASS Part 2D: zero CSP violations and zero uncaught exceptions');
     await zSwift.stop();
     await zHost.stop();
+
+    // =========================================================================
+    // Part 2E: Real Swift organizer drag <-> Real Chrome member & viewer
+    // 0-guest drag survival, both contention orders, bidirectional previews,
+    // derived child coords, expiry + late finish, 100-child bulk-zone delta.
+    // =========================================================================
+    const oHost = makeJsonClient(spawnTracked(process.argv[2], [String(port)]), 'org-browser-host');
+    oHost.send('seed-zone-drag');
+    const oSeed = await oHost.next(m => m.url && m.pin);
+    const oParsed = new URL(oSeed.url);
+    const oSpaceId = oParsed.pathname.split('/').pop();
+    const oInviteId = oParsed.searchParams.get('i');
+    const oSecretB64 = oParsed.hash.slice(1);
+    const oPin = oSeed.pin;
+    const oHostId = oSeed.hostDeviceId;
+    const oChild1Id = oSeed.child1Id;
+    const oLooseId = oSeed.looseId;
+    let oRev = BigInt(oSeed.revision);
+    let oOpLog = BigInt(oSeed.opLogCount);
+
+    const oInspect = async () => {
+      oHost.send('inspect-zone-drag');
+      const s = await oHost.next(m => m.bulkJson !== undefined);
+      return {
+        revision: BigInt(s.revision),
+        opLogCount: BigInt(s.opLogCount),
+        zones: JSON.parse(s.zonesJson),
+        items: JSON.parse(s.itemsJson),
+        bulk: JSON.parse(s.bulkJson),
+      };
+    };
+    const oWaitHostEvent = async predicate => {
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        oHost.send('org-drag-events');
+        const res = await oHost.next(m => m.event === 'ORG-DRAG-EVENTS');
+        const found = JSON.parse(res.eventsJson).find(predicate);
+        if (found) return found;
+        assert.ok(Date.now() < deadline, 'Part 2E timed out waiting for host drag event');
+        await new Promise(r => setTimeout(r, 25));
+      }
+    };
+
+    // 2E.0: Organizer grabs & previews shared-zone with 0 guests BEFORE Chrome connects.
+    oHost.send('org-drag-begin-zone shared-zone');
+    const oTok0 = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+    assert.match(oTok0, /^[1-9][0-9]*$/);
+    oHost.send(`org-drag-preview ${oTok0} 180.5 140.25`);
+    assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-PREVIEW')).ok, 'true');
+
+    const oTab = tabB;
+    const omInfo = await cdp.eval(`(async () => {
+      const c = await window.__dd.connectClient({
+        spaceId: ${JSON.stringify(oSpaceId)},
+        inviteId: ${JSON.stringify(oInviteId)},
+        secretB64: ${JSON.stringify(oSecretB64)},
+        displayName: 'ChromeOrgMember',
+        pin: ${JSON.stringify(oPin)},
+        remember: false,
+        zoneDrag: true,
+      });
+      window.__om = c;
+      return c.ready;
+    })()`, oTab.sessionId);
+    assert.equal(omInfo.role, 'member');
+    assert.equal(omInfo.supportsZoneDrag, true);
+
+    oHost.send('manual');
+    await oHost.next(m => m.url && m.pin);
+    const ovPromise = cdp.eval(`(async () => {
+      const v = await window.__dd.connectClient({
+        spaceId: ${JSON.stringify(oSpaceId)},
+        inviteId: ${JSON.stringify(oInviteId)},
+        secretB64: ${JSON.stringify(oSecretB64)},
+        displayName: 'ChromeOrgViewer',
+        pin: ${JSON.stringify(oPin)},
+        remember: false,
+        zoneDrag: true,
+      });
+      window.__ov = v;
+      return v.ready;
+    })()`, oTab.sessionId);
+    oHost.send('approve-viewer');
+    await oHost.next(m => m.url && m.pin);
+    const ovInfo = await ovPromise;
+    assert.equal(ovInfo.role, 'viewer');
+    assert.equal(ovInfo.supportsZoneDrag, true);
+    oHost.send('auto');
+    await oHost.next(m => m.url && m.pin);
+
+    await cdp.eval(`(async () => {
+      for (let i = 0; i < 150; i++) {
+        if (window.__om.zoneDragSubscribed() && window.__ov.zoneDragSubscribed() &&
+            window.__om.cursors.isOpen() && window.__ov.cursors.isOpen()) return true;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      throw new Error('Part 2E Chrome drag channels not ready');
+    })()`, oTab.sessionId);
+    await new Promise(r => setTimeout(r, 100));
+
+    // Active organizer drag survived first Chrome sync!
+    oHost.send('org-active-drags');
+    const oActive0 = JSON.parse((await oHost.next(m => m.event === 'ORG-ACTIVE-DRAGS')).dragsJson);
+    assert.equal(oActive0.length, 1);
+    assert.equal(oActive0[0].token, oTok0);
+    // Chrome member cannot steal child of organizer-held zone.
+    const oDenied = await cdp.eval(`(async () => {
+      const m = window.__om;
+      const from = m.dragEvents.length;
+      const c = m.catalog().items.find(x => x.item_id === ${JSON.stringify(oChild1Id)});
+      if (!m.beginDrag(c)) throw new Error('Chrome beginDrag returned false');
+      return m.waitDragTarget('denied', 'card', ${JSON.stringify(oChild1Id)}, '0', 'shared-zone', from);
+    })()`, oTab.sessionId);
+    assert.equal(oDenied.token, '0');
+    oHost.send(`org-drag-cancel ${oTok0}`);
+    assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-CANCEL')).ok, 'true');
+    assert.equal((await oInspect()).opLogCount, oOpLog);
+    console.log('PASS Part 2E.1: 0-guest Swift organizer drag survived Chrome sync and blocked child grab');
+
+    const oMarks = () => cdp.eval('({ m: window.__om.dragEvents.length, v: window.__ov.dragEvents.length })', oTab.sessionId);
+
+    // 2E.2: Chrome holds zone -> Swift organizer denied -> preview visible on organizer -> Chrome cancels.
+    {
+      oHost.send('org-drag-clear');
+      await oHost.next(m => m.event === 'ORG-DRAG-CLEARED');
+      const idx = await oMarks();
+      await cdp.eval(`window.__om.beginZoneDrag(window.__om.catalog().zones.find(x => x.zone_id === 'shared-zone'))`, oTab.sessionId);
+      const granted = await cdp.eval(`Promise.all([
+        window.__om.waitDragTarget('granted', 'zone', 'shared-zone', null, undefined, ${idx.m}),
+        window.__ov.waitDragTarget('granted', 'zone', 'shared-zone', null, undefined, ${idx.v}),
+      ])`, oTab.sessionId);
+      const cTok = granted[0].token;
+      await oWaitHostEvent(e => e.status === 'granted' && e.token === cTok);
+      oHost.send('org-drag-begin-zone shared-zone');
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).ok, 'false');
+      assert.equal(await cdp.eval(`window.__om.previewDrag(${JSON.stringify(cTok)}, 160.25, 130.5)`, oTab.sessionId), true);
+      const hp = await oWaitHostEvent(e => e.status === 'preview' && e.token === cTok);
+      assert.deepEqual([hp.x, hp.y], [160.25, 130.5]);
+      oHost.send(`org-display-item ${oChild1Id}`);
+      const hChild = await oHost.next(m => m.event === 'ORG-DISPLAY-ITEM');
+      assert.equal(Number(hChild.x), 160.25 + 20.5);
+      assert.equal(Number(hChild.y), 130.5 + 30.25);
+      const rIdx = await oMarks();
+      assert.equal(await cdp.eval(`window.__om.cancelDrag(${JSON.stringify(cTok)})`, oTab.sessionId), true);
+      await cdp.eval(`Promise.all([
+        window.__om.waitDragTarget('released', 'zone', 'shared-zone', ${JSON.stringify(cTok)}, undefined, ${rIdx.m}),
+        window.__ov.waitDragTarget('released', 'zone', 'shared-zone', ${JSON.stringify(cTok)}, undefined, ${rIdx.v}),
+      ])`, oTab.sessionId);
+      await oWaitHostEvent(e => e.status === 'released' && e.token === cTok);
+      assert.equal((await oInspect()).opLogCount, oOpLog);
+      console.log('PASS Part 2E.2: Chrome zone drag denies Swift organizer and previews arrive on organizer');
+    }
+
+    // 2E.3: Swift organizer moves loose card & nested child -> Chrome member + viewer see previews & converge.
+    {
+      const idx = await oMarks();
+      oHost.send(`org-drag-begin-item ${oLooseId}`);
+      const lt = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+      await cdp.eval(`Promise.all([
+        window.__om.waitDragTarget('granted', 'card', ${JSON.stringify(oLooseId)}, ${JSON.stringify(lt)}, undefined, ${idx.m}),
+        window.__ov.waitDragTarget('granted', 'card', ${JSON.stringify(oLooseId)}, ${JSON.stringify(lt)}, undefined, ${idx.v}),
+      ])`, oTab.sessionId);
+      const pIdx = await oMarks();
+      oHost.send(`org-drag-preview ${lt} 512.5 412.25`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-PREVIEW')).ok, 'true');
+      const cp = await cdp.eval(`window.__ov.waitDragTarget('preview', 'card', ${JSON.stringify(oLooseId)}, ${JSON.stringify(lt)}, undefined, ${pIdx.v})`, oTab.sessionId);
+      assert.deepEqual(cp.point, { x: 512.5, y: 412.25 });
+      const rIdx = await oMarks();
+      oHost.send(`org-drag-finish-item ${lt} ${oLooseId} 540.25 430.5`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-FINISH')).status, 'applied');
+      await cdp.eval(`Promise.all([
+        window.__om.waitDragTarget('released', 'card', ${JSON.stringify(oLooseId)}, ${JSON.stringify(lt)}, undefined, ${rIdx.m}),
+        window.__ov.waitDragTarget('released', 'card', ${JSON.stringify(oLooseId)}, ${JSON.stringify(lt)}, undefined, ${rIdx.v}),
+      ])`, oTab.sessionId);
+      oRev += 1n; oOpLog += 1n;
+      await cdp.eval(`Promise.all([
+        window.__om.waitRev(${JSON.stringify(String(oRev))}),
+        window.__ov.waitRev(${JSON.stringify(String(oRev))}),
+      ])`, oTab.sessionId);
+
+      // Organizer nested child drag.
+      const idx2 = await oMarks();
+      oHost.send(`org-drag-begin-item ${oChild1Id}`);
+      const ct = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+      await cdp.eval(`Promise.all([
+        window.__om.waitDragTarget('granted', 'card', ${JSON.stringify(oChild1Id)}, ${JSON.stringify(ct)}, 'shared-zone', ${idx2.m}),
+        window.__ov.waitDragTarget('granted', 'card', ${JSON.stringify(oChild1Id)}, ${JSON.stringify(ct)}, 'shared-zone', ${idx2.v}),
+      ])`, oTab.sessionId);
+      oHost.send(`org-drag-finish-item ${ct} ${oChild1Id} 142.5 152.25`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-FINISH')).status, 'applied');
+      await cdp.eval(`Promise.all([
+        window.__om.waitDragTarget('released', 'card', ${JSON.stringify(oChild1Id)}, ${JSON.stringify(ct)}, 'shared-zone', ${idx2.m}),
+        window.__ov.waitDragTarget('released', 'card', ${JSON.stringify(oChild1Id)}, ${JSON.stringify(ct)}, 'shared-zone', ${idx2.v}),
+      ])`, oTab.sessionId);
+      oRev += 1n; oOpLog += 1n;
+      await cdp.eval(`Promise.all([
+        window.__om.waitRev(${JSON.stringify(String(oRev))}),
+        window.__ov.waitRev(${JSON.stringify(String(oRev))}),
+      ])`, oTab.sessionId);
+      assert.equal((await oInspect()).opLogCount, oOpLog);
+      console.log('PASS Part 2E.3: Swift organizer loose card and nested child drag converged on Chrome');
+    }
+
+    // 2E.4: Swift organizer 100-child bulk-zone drag -> 1 op, 1 zone_delta, 0 extra pages on both Chrome peers.
+    {
+      const bulk0 = await oInspect();
+      const bZone0 = bulk0.zones.find(z => z.zone_id === 'bulk-zone');
+      await new Promise(r => setTimeout(r, 130));
+      const pre = await cdp.eval('({ m: window.__om.stats(), v: window.__ov.stats() })', oTab.sessionId);
+      const idx = await oMarks();
+      oHost.send('org-drag-begin-zone bulk-zone');
+      const bt = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+      await cdp.eval(`Promise.all([
+        window.__om.waitDragTarget('granted', 'zone', 'bulk-zone', ${JSON.stringify(bt)}, undefined, ${idx.m}),
+        window.__ov.waitDragTarget('granted', 'zone', 'bulk-zone', ${JSON.stringify(bt)}, undefined, ${idx.v}),
+      ])`, oTab.sessionId);
+      const pIdx = await oMarks();
+      oHost.send(`org-drag-preview ${bt} -35.25 735.5`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-PREVIEW')).ok, 'true');
+      await cdp.eval(`window.__ov.waitDragTarget('preview', 'zone', 'bulk-zone', ${JSON.stringify(bt)}, undefined, ${pIdx.v})`, oTab.sessionId);
+      const derived = await cdp.eval(`window.__ov.catalog().items
+        .filter(i => i.zone_id === 'bulk-zone')
+        .map(i => ({ item_id: i.item_id, pos: window.__ov.dragPosition(i.item_id) }))`, oTab.sessionId);
+      assert.equal(derived.length, 100);
+      for (const orig of bulk0.bulk) {
+        const entry = derived.find(d => d.item_id === orig.item_id);
+        assert.equal(entry.pos.x, -35.25 + (orig.x - bZone0.x));
+        assert.equal(entry.pos.y, 735.5 + (orig.y - bZone0.y));
+      }
+      const rIdx = await oMarks();
+      oHost.send(`org-drag-finish-zone ${bt} bulk-zone -35.25 735.5`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-FINISH')).status, 'applied');
+      await cdp.eval(`Promise.all([
+        window.__om.waitDragTarget('released', 'zone', 'bulk-zone', ${JSON.stringify(bt)}, undefined, ${rIdx.m}),
+        window.__ov.waitDragTarget('released', 'zone', 'bulk-zone', ${JSON.stringify(bt)}, undefined, ${rIdx.v}),
+      ])`, oTab.sessionId);
+      oRev += 1n; oOpLog += 1n;
+      await cdp.eval(`Promise.all([
+        window.__om.waitRev(${JSON.stringify(String(oRev))}),
+        window.__ov.waitRev(${JSON.stringify(String(oRev))}),
+      ])`, oTab.sessionId);
+      await new Promise(r => setTimeout(r, 130));
+      const post = await cdp.eval('({ m: window.__om.stats(), v: window.__ov.stats() })', oTab.sessionId);
+      for (const [label, preS, postS] of [['ChromeOrgMember', pre.m, post.m], ['ChromeOrgViewer', pre.v, post.v]]) {
+        assert.equal(postS.zoneDeltas - preS.zoneDeltas, 1, `${label}: expected 1 zone_delta`);
+        assert.equal(postS.syncRequests - preS.syncRequests, 0, `${label}: expected 0 sync requests`);
+        assert.equal(postS.snapshotPages - preS.snapshotPages, 0, `${label}: expected 0 snapshot pages`);
+      }
+      const bulkAfter = await oInspect();
+      assert.equal(bulkAfter.opLogCount, oOpLog);
+      console.log('PASS Part 2E.4: 100-child bulk-zone Swift organizer -> Chrome: zero-drift preview, 1 op, 1 zone_delta, 0 extra pages');
+    }
+
+    await cdp.eval('window.__om.close(); window.__ov.close(); true', oTab.sessionId);
+    await assertCleanTab(oTab.sessionId, 'Part 2E');
+    assert.deepEqual(cdp.cspViolations, [], `Part 2E CSP violations: ${JSON.stringify(cdp.cspViolations)}`);
+    assert.deepEqual(cdp.exceptions, [], `Part 2E uncaught exceptions: ${JSON.stringify(cdp.exceptions)}`);
+    await cdp.send('Target.closeTarget', { targetId: oTab.targetId });
+    await oHost.stop();
+    console.log('PASS Part 2E: zero CSP violations and zero uncaught exceptions');
   }
 } finally {
   clearTimeout(phaseTimer);

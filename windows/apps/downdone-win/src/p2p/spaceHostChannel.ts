@@ -1,4 +1,5 @@
 import {
+  childDisplayPosition,
   createDragHost,
   decodeDragBegin,
   decodeDragCancel,
@@ -74,6 +75,62 @@ export type DragOperationTargetsInfo = {
   expiresAtMs: number | null;
   targets: DragTarget[];
 };
+export type OrganizerDragTargetRequest = {
+  spaceId: string;
+  targetKind: 'card' | 'zone';
+  targetId: string;
+  revision: string;
+  zoneId?: string;
+  zoneRevision?: string;
+};
+export type OrganizerDragTargetInfo = {
+  allowed: boolean;
+  organizerDeviceId: string;
+  generation: string;
+  expiresAtMs: number | null;
+  targetKind: 'card' | 'zone';
+  targetId: string;
+  zoneId: string | null;
+  version: string;
+};
+export type OrganizerDragCommitRequest = {
+  spaceId: string;
+  targetKind: 'card' | 'zone';
+  targetId: string;
+  expectedVersion: string;
+  expectedGeneration: string;
+  zoneId?: string;
+  x: number;
+  y: number;
+};
+export type HostDragEvent = {
+  status: 'granted' | 'denied' | 'released' | 'preview';
+  targetKind: 'card' | 'zone';
+  targetId: string;
+  zoneId?: string;
+  peerId: string;
+  token: string;
+  point: { x: number; y: number } | null;
+};
+export type HostActiveDrag = {
+  targetKind: 'card' | 'zone';
+  targetId: string;
+  zoneId?: string;
+  peerId: string;
+  token: string;
+  preview: { x: number; y: number } | null;
+};
+export type HostDragDisplayPosition = {
+  x: number;
+  y: number;
+  dragging: boolean;
+  token: string | null;
+  peerId: string | null;
+};
+export type OrganizerDragFinishResult = {
+  status: 'applied' | 'conflict' | 'denied';
+  revision?: string;
+};
 export type DragHostClock = {
   now(): number;
   schedule?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -82,6 +139,11 @@ export type DragHostClock = {
 export type DragPolicy = {
   target(request: DragTargetRequest): Promise<DragTargetInfo>;
   operationTargets?: (request: DragOperationTargetsRequest) => Promise<DragOperationTargetsInfo>;
+  organizerTarget?: (request: OrganizerDragTargetRequest) => Promise<OrganizerDragTargetInfo>;
+  organizerCommit?: (request: OrganizerDragCommitRequest) => Promise<string>;
+  onDrag?: (event: HostDragEvent) => void;
+  initialDragToken?: number;
+  onDragToken?: (token: number) => void;
   clock?: DragHostClock;
 };
 
@@ -278,13 +340,18 @@ export function hostCatalogChannels(
   const cursors = createSpaceCursorHost(spaceId, cursorPolicy);
   const dragEnabled = Boolean(dragPolicy && cursorPolicy && move);
   const zoneDragEnabled = Boolean(dragEnabled && zone && dragPolicy?.operationTargets);
-  const dragHost = createDragHost();
+  const organizerDragEnabled = Boolean(dragPolicy?.organizerTarget && dragPolicy?.organizerCommit);
+  const dragHost = createDragHost(dragPolicy?.initialDragToken ?? 0);
   const dragClockNow = dragPolicy?.clock?.now ?? (() => performance.now());
   const dragSchedule = dragPolicy?.clock?.schedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const dragCancel = dragPolicy?.clock?.cancel ?? ((id: ReturnType<typeof setTimeout>) => clearTimeout(id));
   const channels = new Map<string, Channel>();
   const bindingPeers = new Map<string, string>();
   let connectionSeq = 0;
+  const organizerBinding = `local-organizer:${++connectionSeq}`;
+  let organizerDeviceId: string | undefined;
+  let organizerLastPreview: bigint | undefined;
+  let organizerDragGeneration: string | undefined;
   let activeDragGeneration: bigint | undefined;
   let dragRoomExpiry: bigint | undefined;
   let lastDragNow = 0n;
@@ -292,6 +359,34 @@ export function hostCatalogChannels(
   let dragTimerDeadline: bigint | undefined;
   let mutationChain = Promise.resolve();
   let iceServers: RTCIceServer[] | undefined;
+
+  function emitLocalDrag(
+    status: HostDragEvent['status'],
+    target: DragTarget,
+    peerId: string,
+    token: string,
+    point: { x: number; y: number } | null,
+  ) {
+    if (!dragPolicy?.onDrag) return;
+    const event: HostDragEvent = {
+      status,
+      targetKind: target.kind,
+      targetId: target.id,
+      peerId,
+      token,
+      point,
+    };
+    if (target.kind === 'card' && target.parent !== '') {
+      event.zoneId = target.parent;
+    }
+    try { dragPolicy.onDrag(event); } catch { /* Isolate optional UI consumers. */ }
+  }
+
+  function recordToken(token: number) {
+    if (token > 0 && dragPolicy?.onDragToken) {
+      try { dragPolicy.onDragToken(token); } catch {}
+    }
+  }
 
   function dragNow(): bigint {
     const raw = dragClockNow();
@@ -315,6 +410,11 @@ export function hostCatalogChannels(
     token: number,
     targetBinding?: string,
   ) {
+    const isOrganizerDenied = status === 'denied' && targetBinding === organizerBinding;
+    if (status !== 'denied' || isOrganizerDenied) {
+      emitLocalDrag(status, target, peerId, String(token), null);
+    }
+    if (isOrganizerDenied) return;
     const extended = isExtendedTarget(target);
     const payload = utf8Encode(JSON.stringify(encodeDragEvent(status, target, peerId, token)));
     if (status === 'denied') {
@@ -347,6 +447,14 @@ export function hostCatalogChannels(
   }
 
   function releaseDrag(grant: DragGrant) {
+    if (grant.binding === organizerBinding) {
+      const peerId = bindingPeers.get(grant.binding) ?? organizerDeviceId;
+      bindingPeers.delete(grant.binding);
+      organizerLastPreview = undefined;
+      organizerDragGeneration = undefined;
+      if (peerId) dragEvent('released', grant.target, peerId, grant.token);
+      return;
+    }
     const peerId = bindingPeers.get(grant.binding);
     bindingPeers.delete(grant.binding);
     if (peerId) {
@@ -404,13 +512,20 @@ export function hostCatalogChannels(
     const gen = BigInt(genStr);
     if (activeDragGeneration === gen) return;
     if (activeDragGeneration !== undefined && gen < activeDragGeneration) return;
+    const previous = activeDragGeneration;
     activeDragGeneration = gen;
-    for (const grant of dragHost.clear()) releaseDrag(grant);
-    for (const ch of channels.values()) {
-      if (ch.sentGeneration !== genStr) {
-        ch.dragSubscribed = false;
-        ch.zoneDragSubscribed = false;
-        ch.lastPreview = undefined;
+    // Transitioning from undefined to the initial generation must preserve any
+    // drag the organizer already started before the first guest synchronized.
+    if (previous !== undefined) {
+      for (const grant of dragHost.clear()) releaseDrag(grant);
+      organizerLastPreview = undefined;
+      organizerDragGeneration = undefined;
+      for (const ch of channels.values()) {
+        if (ch.sentGeneration !== genStr) {
+          ch.dragSubscribed = false;
+          ch.zoneDragSubscribed = false;
+          ch.lastPreview = undefined;
+        }
       }
     }
     scheduleDragTimer();
@@ -633,6 +748,7 @@ export function hostCatalogChannels(
             const updated = dragHost.preview(binding, Number(frame.token), frame.seq, frame.x, frame.y, now);
             if (!updated) return true;
             cur.lastPreview = now;
+            emitLocalDrag('preview', updated.target, peerId, frame.token, { x: frame.x, y: frame.y });
             const extended = isExtendedTarget(updated.target);
             const relayBytes = utf8Encode(JSON.stringify({
               type: 'SPACE_DRAG_PREVIEW',
@@ -776,6 +892,7 @@ export function hostCatalogChannels(
           for (const exp of res.expired) releaseDrag(exp);
           if (res.value) {
             bindingPeers.set(binding, peerId);
+            recordToken(res.value.token);
             dragEvent('granted', res.value.target, peerId, res.value.token);
           } else {
             dragEvent('denied', requestedTarget, peerId, 0, binding);
@@ -1164,10 +1281,331 @@ export function hostCatalogChannels(
     }).catch(stop);
   }
 
+  async function beginOrganizerDrag(request: {
+    targetKind: 'card' | 'zone';
+    targetId: string;
+    revision: string;
+    zoneId?: string;
+    zoneRevision?: string;
+  }): Promise<string | null> {
+    if (closed || !organizerDragEnabled) return null;
+    if (request.targetKind !== 'card' && request.targetKind !== 'zone') return null;
+    if (!isOpId(request.targetId) || !isRevision(request.revision)) return null;
+    if (request.targetKind === 'zone') {
+      if (request.zoneId !== undefined || request.zoneRevision !== undefined || request.revision === '0') {
+        return null;
+      }
+    } else if ((request.zoneId !== undefined) !== (request.zoneRevision !== undefined)) {
+      return null;
+    } else if (request.zoneId !== undefined && (!isOpId(request.zoneId) || !isRevision(request.zoneRevision) || request.zoneRevision === '0')) {
+      return null;
+    }
+    const requestedTarget: DragTarget = request.targetKind === 'zone'
+      ? { kind: 'zone', id: request.targetId, parent: '' }
+      : { kind: 'card', id: request.targetId, parent: request.zoneId ?? '' };
+    let grantedToken: string | null = null;
+    await enqueueMutation(async () => {
+      if (closed) return;
+      expireDrags(dragNow());
+      let info: OrganizerDragTargetInfo;
+      try {
+        info = await dragPolicy!.organizerTarget!({
+          spaceId,
+          targetKind: request.targetKind,
+          targetId: request.targetId,
+          revision: request.revision,
+          ...(request.zoneId !== undefined ? { zoneId: request.zoneId, zoneRevision: request.zoneRevision } : {}),
+        });
+      } catch {
+        if (organizerDeviceId) dragEvent('denied', requestedTarget, organizerDeviceId, 0, organizerBinding);
+        return;
+      }
+      if (closed) return;
+      if (typeof info.organizerDeviceId === 'string' && info.organizerDeviceId.length > 0) {
+        organizerDeviceId = info.organizerDeviceId;
+      }
+      if (info.expiresAtMs !== null) updateDragRoomExpiry(info.expiresAtMs);
+      if (isRevision(info.generation)) updateDragGeneration(info.generation);
+      const now = dragNow();
+      const metadataMatches =
+        info.targetKind === requestedTarget.kind &&
+        info.targetId === requestedTarget.id &&
+        (info.zoneId ?? '') === requestedTarget.parent;
+      const allowed = info.allowed === true &&
+        metadataMatches &&
+        typeof info.organizerDeviceId === 'string' && info.organizerDeviceId.length > 0 &&
+        typeof info.version === 'string' && info.version.length > 0 &&
+        isRevision(info.generation) &&
+        BigInt(info.generation) === activeDragGeneration &&
+        (info.expiresAtMs === null || Date.now() < info.expiresAtMs) &&
+        (dragRoomExpiry === undefined || now < dragRoomExpiry);
+      const res = dragHost.begin(
+        organizerBinding,
+        allowed,
+        requestedTarget,
+        info.version,
+        now,
+      );
+      for (const exp of res.expired) releaseDrag(exp);
+      const peerId = info.organizerDeviceId || organizerDeviceId || '';
+      if (res.value && peerId) {
+        organizerDeviceId = peerId;
+        organizerDragGeneration = info.generation;
+        bindingPeers.set(organizerBinding, peerId);
+        recordToken(res.value.token);
+        dragEvent('granted', res.value.target, peerId, res.value.token);
+        grantedToken = String(res.value.token);
+      } else if (peerId) {
+        dragEvent('denied', requestedTarget, peerId, 0, organizerBinding);
+      }
+      scheduleDragTimer();
+    });
+    return grantedToken;
+  }
+
+  function previewOrganizerDrag(token: string, x: number, y: number): boolean {
+    if (closed || !organizerDragEnabled || !isDragToken(token)) return false;
+    if (!isWorldCoord(x) || !isWorldCoord(y)) return false;
+    const nx = normalizeZero(x);
+    const ny = normalizeZero(y);
+    const now = dragNow();
+    if (dragRoomExpiry !== undefined && now >= dragRoomExpiry) {
+      expireDrags(now);
+      return false;
+    }
+    const current = dragHost.lease(organizerBinding);
+    if (!current || String(current.token) !== token) return false;
+    if (organizerLastPreview !== undefined && now < organizerLastPreview + 50n) return false;
+    if (current.seq >= Number.MAX_SAFE_INTEGER) return false;
+    const nextSeq = current.seq + 1;
+    const updated = dragHost.preview(organizerBinding, current.token, nextSeq, nx, ny, now);
+    if (!updated) return false;
+    organizerLastPreview = now;
+    const peerId = bindingPeers.get(organizerBinding) ?? organizerDeviceId ?? '';
+    if (peerId) {
+      emitLocalDrag('preview', updated.target, peerId, token, { x: nx, y: ny });
+    }
+    const extended = isExtendedTarget(updated.target);
+    const relayBytes = utf8Encode(JSON.stringify({
+      type: 'SPACE_DRAG_PREVIEW',
+      token,
+      seq: String(nextSeq),
+      x: String(nx),
+      y: String(ny),
+    }));
+    if (relayBytes.byteLength <= 1024) {
+      for (const ch of channels.values()) {
+        if (!ch.dragSubscribed || (extended && !ch.zoneDragSubscribed) || !ch.completed ||
+            ch.sentGeneration === undefined || activeDragGeneration === undefined ||
+            BigInt(ch.sentGeneration) !== activeDragGeneration) {
+          continue;
+        }
+        ch.cursor?.sendUnordered(relayBytes);
+      }
+    }
+    scheduleDragTimer();
+    return true;
+  }
+
+  function cancelOrganizerDrag(token: string): boolean {
+    if (closed || !isDragToken(token)) return false;
+    expireDrags(dragNow());
+    const current = dragHost.lease(organizerBinding);
+    if (!current || String(current.token) !== token) return false;
+    for (const grant of dragHost.cancel(organizerBinding)) releaseDrag(grant);
+    scheduleDragTimer();
+    return true;
+  }
+
+  async function finishOrganizerDrag(request: {
+    token: string;
+    targetKind: 'card' | 'zone';
+    targetId: string;
+    revision: string;
+    zoneId?: string;
+    zoneRevision?: string;
+    x: number;
+    y: number;
+  }): Promise<OrganizerDragFinishResult> {
+    if (closed || !organizerDragEnabled || !isDragToken(request.token)) {
+      return { status: 'denied' };
+    }
+    if (request.targetKind !== 'card' && request.targetKind !== 'zone') {
+      return { status: 'denied' };
+    }
+    if (!isOpId(request.targetId) || !isRevision(request.revision)) {
+      return { status: 'denied' };
+    }
+    if (!isWorldCoord(request.x) || !isWorldCoord(request.y)) {
+      return { status: 'denied' };
+    }
+    let version: string;
+    let target: DragTarget;
+    if (request.targetKind === 'zone') {
+      if (request.zoneId !== undefined || request.zoneRevision !== undefined || request.revision === '0') {
+        return { status: 'denied' };
+      }
+      version = request.revision;
+      target = { kind: 'zone', id: request.targetId, parent: '' };
+    } else if ((request.zoneId !== undefined) !== (request.zoneRevision !== undefined)) {
+      return { status: 'denied' };
+    } else if (request.zoneId !== undefined) {
+      if (!isOpId(request.zoneId) || !isRevision(request.zoneRevision) || request.zoneRevision === '0') {
+        return { status: 'denied' };
+      }
+      version = `${request.revision}:${request.zoneRevision}`;
+      target = { kind: 'card', id: request.targetId, parent: request.zoneId };
+    } else {
+      version = request.revision;
+      target = { kind: 'card', id: request.targetId, parent: '' };
+    }
+    const nx = normalizeZero(request.x);
+    const ny = normalizeZero(request.y);
+    let outcome: OrganizerDragFinishResult = { status: 'denied' };
+    await enqueueMutation(async () => {
+      if (closed) return;
+      const now = dragNow();
+      expireDrags(now);
+      const expectedGeneration = organizerDragGeneration;
+      const fin = dragHost.finish(organizerBinding, Number(request.token), target, version, nx, ny, now);
+      if (fin.released) {
+        releaseDrag(fin.released);
+        scheduleDragTimer();
+      }
+      if (!fin.value || !expectedGeneration || activeDragGeneration === undefined ||
+          BigInt(expectedGeneration) !== activeDragGeneration) {
+        outcome = { status: 'denied' };
+        return;
+      }
+      let raw: string;
+      try {
+        raw = await dragPolicy!.organizerCommit!({
+          spaceId,
+          targetKind: target.kind,
+          targetId: target.id,
+          expectedVersion: version,
+          expectedGeneration,
+          ...(target.kind === 'card' && target.parent !== '' ? { zoneId: target.parent } : {}),
+          x: nx,
+          y: ny,
+        });
+      } catch {
+        outcome = { status: 'denied' };
+        return;
+      }
+      let parsed: Record<string, unknown> | undefined;
+      try { parsed = JSON.parse(raw) as Record<string, unknown>; } catch { parsed = undefined; }
+      if (parsed?.status === 'applied' && isRevision(parsed.revision)) {
+        outcome = { status: 'applied', revision: parsed.revision };
+        if (notifyCatalogChangedInternal(parsed.revision)) {
+          try { onCatalogChanged?.(parsed.revision); } catch {}
+        }
+      } else if (parsed?.status === 'conflict' && isRevision(parsed.revision)) {
+        outcome = { status: 'conflict', revision: parsed.revision };
+      } else {
+        outcome = { status: 'denied' };
+      }
+    });
+    return outcome;
+  }
+
+  function activeDrags(): HostActiveDrag[] {
+    const now = dragNow();
+    if (dragRoomExpiry !== undefined && now >= dragRoomExpiry) return [];
+    const result: HostActiveDrag[] = [];
+    for (const grant of dragHost.activeLeases()) {
+      if (now >= grant.deadline) continue;
+      const peerId = bindingPeers.get(grant.binding) ?? (grant.binding === organizerBinding ? organizerDeviceId : undefined);
+      if (!peerId) continue;
+      const row: HostActiveDrag = {
+        targetKind: grant.target.kind,
+        targetId: grant.target.id,
+        peerId,
+        token: String(grant.token),
+        preview: grant.preview ? { x: grant.preview.x, y: grant.preview.y } : null,
+      };
+      if (grant.target.kind === 'card' && grant.target.parent !== '') {
+        row.zoneId = grant.target.parent;
+      }
+      result.push(row);
+    }
+    return result;
+  }
+
+  function displayZonePosition(zone: { zone_id: string; board_x: number; board_y: number }): HostDragDisplayPosition | null {
+    if (!isOpId(zone.zone_id) || !Number.isFinite(zone.board_x) || !Number.isFinite(zone.board_y)) return null;
+    const now = dragNow();
+    if (dragRoomExpiry === undefined || now < dragRoomExpiry) {
+      for (const grant of dragHost.activeLeases()) {
+        if (now >= grant.deadline) continue;
+        if (grant.target.kind === 'zone' && grant.target.id === zone.zone_id) {
+          const peerId = bindingPeers.get(grant.binding) ?? (grant.binding === organizerBinding ? organizerDeviceId : null) ?? null;
+          return {
+            x: grant.preview ? grant.preview.x : zone.board_x,
+            y: grant.preview ? grant.preview.y : zone.board_y,
+            dragging: true,
+            token: String(grant.token),
+            peerId,
+          };
+        }
+      }
+    }
+    return { x: zone.board_x, y: zone.board_y, dragging: false, token: null, peerId: null };
+  }
+
+  function displayPosition(
+    item: { item_id: string; zone_id?: string | null; board_x: number; board_y: number },
+    parentZone?: { zone_id: string; board_x: number; board_y: number } | null,
+  ): HostDragDisplayPosition | null {
+    if (!isOpId(item.item_id) || !Number.isFinite(item.board_x) || !Number.isFinite(item.board_y)) return null;
+    const parent = item.zone_id ?? '';
+    const now = dragNow();
+    if (dragRoomExpiry === undefined || now < dragRoomExpiry) {
+      for (const grant of dragHost.activeLeases()) {
+        if (now >= grant.deadline) continue;
+        if (grant.target.kind === 'card' && grant.target.id === item.item_id && grant.target.parent === parent) {
+          const peerId = bindingPeers.get(grant.binding) ?? (grant.binding === organizerBinding ? organizerDeviceId : null) ?? null;
+          return {
+            x: grant.preview ? grant.preview.x : item.board_x,
+            y: grant.preview ? grant.preview.y : item.board_y,
+            dragging: true,
+            token: String(grant.token),
+            peerId,
+          };
+        }
+      }
+      if (parent !== '' && parentZone && parentZone.zone_id === parent &&
+          Number.isFinite(parentZone.board_x) && Number.isFinite(parentZone.board_y)) {
+        for (const grant of dragHost.activeLeases()) {
+          if (now >= grant.deadline) continue;
+          if (grant.target.kind === 'zone' && grant.target.id === parent && grant.preview) {
+            const derived = childDisplayPosition(
+              { x: item.board_x, y: item.board_y },
+              { x: parentZone.board_x, y: parentZone.board_y },
+              grant.preview,
+            );
+            const peerId = bindingPeers.get(grant.binding) ?? (grant.binding === organizerBinding ? organizerDeviceId : null) ?? null;
+            return {
+              x: derived.x,
+              y: derived.y,
+              dragging: true,
+              token: String(grant.token),
+              peerId,
+            };
+          }
+        }
+      }
+    }
+    return { x: item.board_x, y: item.board_y, dragging: false, token: null, peerId: null };
+  }
+
   function close() {
     closed = true;
     clearDragTimer();
+    recordToken(dragHost.lastToken);
     for (const grant of dragHost.clear()) releaseDrag(grant);
+    organizerLastPreview = undefined;
+    organizerDragGeneration = undefined;
     cursors.close();
     iceServers = undefined;
     for (const id of [...channels.keys()]) remove(id);
@@ -1183,5 +1621,20 @@ export function hostCatalogChannels(
       case 'ended': close(); break;
     }
   }
-  return { handle, close, remove, notifyCatalogChanged, publishCursor: cursors.publishCursor, hideCursor: cursors.hideCursor };
+  return {
+    handle,
+    close,
+    remove,
+    notifyCatalogChanged,
+    publishCursor: cursors.publishCursor,
+    hideCursor: cursors.hideCursor,
+    beginOrganizerDrag,
+    previewOrganizerDrag,
+    cancelOrganizerDrag,
+    finishOrganizerDrag,
+    activeDrags,
+    displayPosition,
+    displayZonePosition,
+    lastDragToken: () => dragHost.lastToken,
+  };
 }

@@ -14,7 +14,8 @@ export type DragGrant = Readonly<{
 export type DragPosition = { grant: DragGrant; x: number; y: number };
 export type DragResult<T> = { expired: DragGrant[]; value: T | null };
 
-export function createDragHost(): {
+export function createDragHost(initialToken?: number): {
+  readonly lastToken: number;
   readonly nextDeadline: bigint | null;
   begin(binding: DragBinding, writer: boolean, target: DragTarget, version: string, now: bigint): DragResult<DragGrant>;
   preview(binding: DragBinding, token: number, seq: number, x: number, y: number, now: bigint): DragGrant | null;
@@ -22,6 +23,7 @@ export function createDragHost(): {
          x: number, y: number, now: bigint): { released: DragGrant | null; value: DragPosition | null };
   cancel(binding: DragBinding): DragGrant[];
   lease(binding: DragBinding): DragGrant | null;
+  activeLeases(): DragGrant[];
   occupied(target: DragTarget): boolean;
   clear(): DragGrant[];
   expire(now: bigint): DragGrant[];

@@ -1,6 +1,13 @@
 import type { CursorPolicy } from './spaceCursorHost.ts';
 import { listen } from '@tauri-apps/api/event';
-import { hostCatalogChannels, isRevision } from './spaceHostChannel.ts';
+import {
+  hostCatalogChannels,
+  isRevision,
+  type HostActiveDrag,
+  type HostDragDisplayPosition,
+  type HostDragEvent,
+  type OrganizerDragFinishResult,
+} from './spaceHostChannel.ts';
 import { invoke } from '@tauri-apps/api/core';
 import { startSpaceHost } from './spaceHost.ts';
 import type { HostPolicy, SpaceHostEvent } from './spaceHost.ts';
@@ -16,10 +23,24 @@ export interface SpaceCatalogChangedPayload {
 export interface NativeSpaceHostOptions {
   onCursor?: CursorPolicy['onCursor'];
   onCatalogChanged?: (revision: string) => void;
+  onDrag?: (event: HostDragEvent) => void;
+}
+
+const lastDragTokenBySpace = new Map<string, number>();
+
+function currentDragTokenFloor(spaceId: string): number {
+  return lastDragTokenBySpace.get(spaceId) ?? 0;
+}
+
+function recordDragTokenFloor(spaceId: string, token: number): void {
+  if (Number.isSafeInteger(token) && token > (lastDragTokenBySpace.get(spaceId) ?? 0)) {
+    lastDragTokenBySpace.set(spaceId, token);
+  }
 }
 
 type Unlisten = () => void | Promise<void>;
 type HostHandle = Awaited<ReturnType<typeof startSpaceHost>>;
+type HostChannels = ReturnType<typeof hostCatalogChannels>;
 
 export interface NativeSpaceHostDeps {
   isDev: boolean;
@@ -56,10 +77,40 @@ export async function startNativeSpaceHostWithDeps(
   notify: (event: SpaceHostEvent) => void,
   options: NativeSpaceHostOptions | undefined,
   deps: NativeSpaceHostDeps,
-): Promise<HostHandle & { publishCursor(x: number, y: number): boolean; hideCursor(): boolean }> {
+): Promise<
+  HostHandle & {
+    publishCursor(x: number, y: number): boolean;
+    hideCursor(): boolean;
+    beginOrganizerDrag: HostChannels['beginOrganizerDrag'];
+    previewOrganizerDrag: HostChannels['previewOrganizerDrag'];
+    cancelOrganizerDrag: HostChannels['cancelOrganizerDrag'];
+    finishOrganizerDrag: (request: Parameters<HostChannels['finishOrganizerDrag']>[0]) => Promise<OrganizerDragFinishResult>;
+    activeDrags: () => HostActiveDrag[];
+    displayPosition: (
+      item: Parameters<HostChannels['displayPosition']>[0],
+      parentZone?: Parameters<HostChannels['displayPosition']>[1],
+    ) => HostDragDisplayPosition | null;
+    displayZonePosition: (
+      zone: Parameters<HostChannels['displayZonePosition']>[0],
+    ) => HostDragDisplayPosition | null;
+  }
+> {
   if (!deps.isDev) throw new Error('Shared spaces unavailable');
   let host: HostHandle | undefined;
   let ended = false;
+  const sessionId = typeof crypto?.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `host-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  let sessionRegistered = false;
+  const setSessionInactive = () => {
+    if (!sessionRegistered) return;
+    sessionRegistered = false;
+    try {
+      void Promise.resolve(
+        deps.invoke('spaces_host_session_active', { spaceId, sessionId, active: false }),
+      ).catch(() => {});
+    } catch {}
+  };
   const unlisteners: Unlisten[] = [];
   const stopListening = () => {
     const active = unlisteners.splice(0);
@@ -85,6 +136,11 @@ export async function startNativeSpaceHostWithDeps(
     {
       target: request => deps.invoke('spaces_host_drag_target', request),
       operationTargets: request => deps.invoke('spaces_host_drag_operation_targets', request),
+      organizerTarget: request => deps.invoke('spaces_host_organizer_drag_target', request),
+      organizerCommit: request => deps.invoke<string>('spaces_host_organizer_drag_commit', request),
+      onDrag: options?.onDrag,
+      initialDragToken: currentDragTokenFloor(spaceId),
+      onDragToken: token => recordDragTokenFloor(spaceId, token),
     },
   );
   const startHost = deps.startHost ?? startSpaceHost;
@@ -106,15 +162,20 @@ export async function startNativeSpaceHostWithDeps(
     });
     unlisteners.push(unlistenCatalog);
 
+    await deps.invoke('spaces_host_session_active', { spaceId, sessionId, active: true });
+    sessionRegistered = true;
+
     host = await startHost(spaceId, createNativePolicy(deps.invoke), event => {
       if (event.type === 'ended') {
         ended = true;
+        setSessionInactive();
         stopListening();
       }
       channels.handle(event);
       notify(event);
     });
     if (ended) {
+      setSessionInactive();
       stopListening();
       channels.close();
     }
@@ -125,12 +186,20 @@ export async function startNativeSpaceHostWithDeps(
           activeHost.close();
         } finally {
           ended = true;
+          setSessionInactive();
           stopListening();
           channels.close();
         }
       },
       publishCursor: channels.publishCursor,
       hideCursor: channels.hideCursor,
+      beginOrganizerDrag: channels.beginOrganizerDrag,
+      previewOrganizerDrag: channels.previewOrganizerDrag,
+      cancelOrganizerDrag: channels.cancelOrganizerDrag,
+      finishOrganizerDrag: channels.finishOrganizerDrag,
+      activeDrags: channels.activeDrags,
+      displayPosition: channels.displayPosition,
+      displayZonePosition: channels.displayZonePosition,
       revoke: peerId => activeHost.revoke(peerId),
       decide: (requestId, approve) => activeHost.decide(requestId, approve),
       offer: (peerId, sdp) => activeHost.offer(peerId, sdp),
@@ -138,6 +207,7 @@ export async function startNativeSpaceHostWithDeps(
     };
   } catch (error) {
     ended = true;
+    setSessionInactive();
     channels.close();
     stopListening();
     throw error;

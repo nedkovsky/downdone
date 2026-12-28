@@ -1097,6 +1097,239 @@ try {
     } finally {
       clearTimeout(phase5Timer);
     }
+
+    // Phase 6: Real Swift organizer drag with 0 guests -> first guest joins ->
+    // bidirectional contention & previews (loose card, nested child, zone),
+    // moveItemOnBoard bypass denied, TTL expiry + late finish denied,
+    // pause/save/restart token floor, cancel/close release, 100-child bulk-zone delta.
+    const phase6Timer = setTimeout(() => { killAll(); }, 60000);
+    try {
+      const oHost = makeJsonClient(spawnTracked(process.argv[2], [String(tPort)]), 'org-drag-host');
+      oHost.send('seed-zone-drag');
+      const oRoom = await oHost.next(m => m.url && m.pin);
+      let oExpectedRev = BigInt(oRoom.revision);
+      let oExpectedOpLog = BigInt(oRoom.opLogCount);
+      const oHostId = oRoom.hostDeviceId;
+      const oChild1Id = oRoom.child1Id;
+      const oLooseId = oRoom.looseId;
+
+      const oInspect = async () => {
+        oHost.send('inspect-zone-drag');
+        const snap = await oHost.next(m => m.bulkJson !== undefined);
+        return {
+          revision: BigInt(snap.revision),
+          opLogCount: BigInt(snap.opLogCount),
+          zones: JSON.parse(snap.zonesJson),
+          items: JSON.parse(snap.itemsJson),
+          bulk: JSON.parse(snap.bulkJson),
+        };
+      };
+      const oCheckCounts = async label => {
+        const s = await oInspect();
+        assert.equal(s.revision, oExpectedRev, `${label}: revision mismatch`);
+        assert.equal(s.opLogCount, oExpectedOpLog, `${label}: opLogCount mismatch`);
+        return s;
+      };
+      const oWaitHostEvent = async predicate => {
+        const deadline = Date.now() + 5000;
+        for (;;) {
+          oHost.send('org-drag-events');
+          const res = await oHost.next(m => m.event === 'ORG-DRAG-EVENTS');
+          const events = JSON.parse(res.eventsJson);
+          const found = events.find(predicate);
+          if (found) return found;
+          assert.ok(Date.now() < deadline, 'timed out waiting for host drag event');
+          await new Promise(r => setTimeout(r, 25));
+        }
+      };
+      const oWaitDrag = (client, kind, id, status, zoneId = undefined) => client.next(m =>
+        m.event === 'DRAG' && m.targetKind === kind && m.targetId === id && m.status === status &&
+        (zoneId === undefined || m.zoneId === zoneId), 6000);
+      const oSleep = ms => new Promise(r => setTimeout(r, ms));
+
+      // 6.1 Organizer grabs & previews zone with 0 guests; first guest syncs without dropping lease.
+      oHost.send('org-drag-begin-zone shared-zone');
+      const oBegin0 = await oHost.next(m => m.event === 'ORG-DRAG-BEGIN');
+      assert.equal(oBegin0.ok, 'true');
+      const oTok0 = oBegin0.token;
+      oHost.send(`org-drag-preview ${oTok0} 180.5 140.25`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-PREVIEW')).ok, 'true');
+      oHost.send(`org-display-item ${oChild1Id}`);
+      const oDisp0 = await oHost.next(m => m.event === 'ORG-DISPLAY-ITEM');
+      assert.equal(Number(oDisp0.x), 180.5 + 20.5);
+      assert.equal(Number(oDisp0.y), 140.25 + 30.25);
+
+      const startOrgGuest = async name => {
+        const client = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), name);
+        client.send(JSON.stringify({ url: oRoom.url, pin: oRoom.pin, name, legacyDrag: false }));
+        const ready = await client.next(m => m.event === 'READY');
+        assert.equal(ready.supportsZoneDrag, true);
+        return { client, ready };
+      };
+      const [ogA, ogObs] = await Promise.all([
+        startOrgGuest('OrgGuestA'),
+        startOrgGuest('OrgObserver'),
+      ]);
+      const gA = ogA.client, gObs = ogObs.client;
+      await Promise.all([gA, gObs].map(cursorReady));
+      await oSleep(50);
+
+      // Lease survived first guest initial v2 sync.
+      oHost.send('org-active-drags');
+      const active0 = JSON.parse((await oHost.next(m => m.event === 'ORG-ACTIVE-DRAGS')).dragsJson);
+      assert.equal(active0.length, 1);
+      assert.equal(active0[0].token, oTok0);
+      assert.equal(active0[0].peerId, oHostId);
+
+      // Guest cannot grab child while organizer holds parent zone.
+      gA.send(`drag-begin-item ${oChild1Id}`);
+      assert.equal((await oWaitDrag(gA, 'card', oChild1Id, 'denied', 'shared-zone')).token, '0');
+      // moveItemOnBoard bypass denied during active host session.
+      oHost.send(`org-move-bypass ${oLooseId} 999 999`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-MOVE-BYPASS')).blocked, 'true');
+
+      // Preview after guest subscribed reaches both guests.
+      await oSleep(60);
+      oHost.send(`org-drag-preview ${oTok0} 210.25 160.5`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-PREVIEW')).ok, 'true');
+      oHost.send(`org-drag-cancel ${oTok0}`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-CANCEL')).ok, 'true');
+      await oCheckCounts('Phase 6.1 after 0-guest drag + cancel');
+      console.log('PASS Phase 6.1: 0-guest organizer drag survives first guest sync, blocks guest child grab & bypass');
+
+      // 6.2 Contention order 1: Guest holds zone -> Organizer denied -> Guest previews visible on Host -> Guest cancels.
+      oHost.send('org-drag-clear');
+      await oHost.next(m => m.event === 'ORG-DRAG-CLEARED');
+      gA.send('drag-begin-zone shared-zone');
+      const gTok1 = (await oWaitDrag(gA, 'zone', 'shared-zone', 'granted')).token;
+      await oWaitDrag(gObs, 'zone', 'shared-zone', 'granted');
+      const hGrant = await oWaitHostEvent(e => e.status === 'granted' && e.token === gTok1);
+      assert.equal(hGrant.peerId, ogA.ready.deviceId);
+      assert.equal(hGrant.targetKind, 'zone');
+      // Organizer cannot steal occupied zone or its child.
+      oHost.send('org-drag-begin-zone shared-zone');
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).ok, 'false');
+      oHost.send(`org-drag-begin-item ${oChild1Id}`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).ok, 'false');
+      // Guest preview arrives on host dragHandler and updates host derived child displayPosition.
+      gA.send(`drag-preview ${gTok1} 150.5 120.25`);
+      assert.equal((await gA.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+      const hPrev = await oWaitHostEvent(e => e.status === 'preview' && e.token === gTok1);
+      assert.deepEqual([hPrev.x, hPrev.y], [150.5, 120.25]);
+      oHost.send(`org-display-item ${oChild1Id}`);
+      const hChildDisp = await oHost.next(m => m.event === 'ORG-DISPLAY-ITEM');
+      assert.equal(Number(hChildDisp.x), 150.5 + 20.5);
+      assert.equal(Number(hChildDisp.y), 120.25 + 30.25);
+      gA.send(`drag-cancel ${gTok1}`);
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'zone', 'shared-zone', 'released')));
+      await oWaitHostEvent(e => e.status === 'released' && e.token === gTok1);
+      await oCheckCounts('Phase 6.2 guest->organizer');
+      console.log('PASS Phase 6.2: guest holds zone, organizer denied, host sees preview & derived child');
+
+      // 6.3 Contention order 2: Organizer drags loose card, nested child & zone; guests see granted/preview/released.
+      oHost.send(`org-drag-begin-item ${oLooseId}`);
+      const orgLooseTok = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'card', oLooseId, 'granted')));
+      gA.send(`drag-begin-item ${oLooseId}`);
+      assert.equal((await oWaitDrag(gA, 'card', oLooseId, 'denied')).token, '0');
+      oHost.send(`org-drag-preview ${orgLooseTok} 525.5 415.25`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-PREVIEW')).ok, 'true');
+      const lp = await oWaitDrag(gObs, 'card', oLooseId, 'preview');
+      assert.deepEqual([lp.x, lp.y], [525.5, 415.25]);
+      oHost.send(`org-drag-finish-item ${orgLooseTok} ${oLooseId} 530.5 420.25`);
+      const orgLooseFin = await oHost.next(m => m.event === 'ORG-DRAG-FINISH');
+      assert.equal(orgLooseFin.status, 'applied');
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'card', oLooseId, 'released')));
+      oExpectedRev += 1n; oExpectedOpLog += 1n;
+      await Promise.all([gA, gObs].map(async c => { c.send(`wait-rev ${oExpectedRev}`); await c.next(m => m.event === 'SYNCED'); }));
+
+      // Organizer nested child drag.
+      oHost.send(`org-drag-begin-item ${oChild1Id}`);
+      const orgChildTok = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'card', oChild1Id, 'granted', 'shared-zone')));
+      gA.send('drag-begin-zone shared-zone');
+      assert.equal((await oWaitDrag(gA, 'zone', 'shared-zone', 'denied')).token, '0');
+      oHost.send(`org-drag-preview ${orgChildTok} 135.25 145.5`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-PREVIEW')).ok, 'true');
+      const cp = await oWaitDrag(gObs, 'card', oChild1Id, 'preview', 'shared-zone');
+      assert.deepEqual([cp.x, cp.y], [135.25, 145.5]);
+      oHost.send(`org-drag-finish-item ${orgChildTok} ${oChild1Id} 140.25 150.5`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-FINISH')).status, 'applied');
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'card', oChild1Id, 'released', 'shared-zone')));
+      oExpectedRev += 1n; oExpectedOpLog += 1n;
+      await Promise.all([gA, gObs].map(async c => { c.send(`wait-rev ${oExpectedRev}`); await c.next(m => m.event === 'SYNCED'); }));
+      await oCheckCounts('Phase 6.3 after organizer loose + child');
+      console.log('PASS Phase 6.3: organizer loose card and nested child drag converged on guests');
+
+      // 6.4 Organizer TTL expiry + late finish denied (0 writes).
+      oHost.send('org-drag-begin-zone shared-zone');
+      const expTok = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'zone', 'shared-zone', 'granted')));
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'zone', 'shared-zone', 'released')));
+      oHost.send(`org-drag-finish-zone ${expTok} shared-zone 999 999`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-FINISH')).status, 'denied');
+      await oCheckCounts('Phase 6.4 after organizer expiry');
+      console.log('PASS Phase 6.4: organizer TTL expiry releases guests and denies late finish');
+
+      // 6.5 Organizer 100-child bulk-zone move: 1 op, 1 zone_delta, 0 sync requests, 0 extra pages.
+      const bulkBefore6 = await oCheckCounts('Phase 6.5 before');
+      const bulkZone6 = bulkBefore6.zones.find(z => z.zone_id === 'bulk-zone');
+      await oSleep(130);
+      gA.send('stats');
+      const preStatsA6 = await gA.next(m => m.event === 'STATS');
+      gObs.send('stats');
+      const preStatsObs6 = await gObs.next(m => m.event === 'STATS');
+
+      oHost.send('org-drag-begin-zone bulk-zone');
+      const orgBulkTok = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'zone', 'bulk-zone', 'granted')));
+      oHost.send(`org-drag-preview ${orgBulkTok} -25.5 720.25`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-PREVIEW')).ok, 'true');
+      await oWaitDrag(gObs, 'zone', 'bulk-zone', 'preview');
+      oHost.send(`org-drag-finish-zone ${orgBulkTok} bulk-zone -25.5 720.25`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-FINISH')).status, 'applied');
+      await Promise.all([gA, gObs].map(c => oWaitDrag(c, 'zone', 'bulk-zone', 'released')));
+      oExpectedRev += 1n; oExpectedOpLog += 1n;
+      await Promise.all([gA, gObs].map(async c => { c.send(`wait-rev ${oExpectedRev}`); await c.next(m => m.event === 'SYNCED'); }));
+      await oSleep(130);
+      gA.send('stats');
+      const postStatsA6 = await gA.next(m => m.event === 'STATS');
+      gObs.send('stats');
+      const postStatsObs6 = await gObs.next(m => m.event === 'STATS');
+      for (const [label, pre, post] of [['OrgGuestA', preStatsA6, postStatsA6], ['OrgObserver', preStatsObs6, postStatsObs6]]) {
+        assert.equal(post.zoneDeltas - pre.zoneDeltas, 1, `${label}: expected 1 zone_delta`);
+        assert.equal(post.syncRequests - pre.syncRequests, 0, `${label}: expected 0 sync requests`);
+        assert.equal(post.snapshotPages - pre.snapshotPages, 0, `${label}: expected 0 snapshot pages`);
+      }
+      const bulkAfter6 = await oCheckCounts('Phase 6.5 after');
+      for (const orig of bulkBefore6.bulk) {
+        const moved = bulkAfter6.bulk.find(i => i.item_id === orig.item_id);
+        assert.equal(moved.x, -25.5 + (orig.x - bulkZone6.x));
+        assert.equal(moved.y, 720.25 + (orig.y - bulkZone6.y));
+        assert.equal(moved.revision, orig.revision);
+      }
+      console.log('PASS Phase 6.5: organizer 100-child bulk-zone move -> 1 op, 1 zone_delta, 0 extra pages');
+
+      // 6.6 Pause / save / reopen: old token never matches new drag after reopen.
+      await Promise.all([gA.stop(), gObs.stop()]);
+      oHost.send('pause');
+      await oHost.next(m => m.state === 'paused');
+      oHost.send('save');
+      await oHost.next(m => m.state === 'paused');
+      oHost.send('restart');
+      await oHost.next(m => m.url && m.pin);
+      oHost.send('org-drag-begin-zone shared-zone');
+      const afterRestartTok = (await oHost.next(m => m.event === 'ORG-DRAG-BEGIN')).token;
+      assert.ok(BigInt(afterRestartTok) > BigInt(orgBulkTok), 'reopened host must issue strictly greater token');
+      oHost.send(`org-drag-finish-zone ${orgBulkTok} shared-zone 50 50`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-FINISH')).status, 'denied');
+      oHost.send(`org-drag-cancel ${afterRestartTok}`);
+      assert.equal((await oHost.next(m => m.event === 'ORG-DRAG-CANCEL')).ok, 'true');
+      await oHost.stop();
+      console.log('PASS Phase 6.6: reopen token floor prevents stale token reuse');
+    } finally {
+      clearTimeout(phase6Timer);
+    }
   } finally {
     killAll();
     clearTimeout(phaseTimer);

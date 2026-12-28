@@ -172,6 +172,23 @@ struct VerifySpaceDrag {
         }
 
         let totalVectors = subscribeVectors.count + beginVectors.count + eventVectors.count + previewVectors.count + cancelVectors.count + envVectors.count
-        print("PASS drag arbitration, same-ID isolation, zero-drift preview math, expiry, capacity and \(totalVectors) portable wire vectors")
+
+        // Initial token floor prevents token reuse across host session reopens.
+        var reopened = SpaceDrag(initialToken: 42)
+        precondition(reopened.lastIssuedToken == 42 && reopened.activeLeases.isEmpty)
+        var reopenedExpired: [SpaceDrag.Lease] = []
+        let nextLease = reopened.begin(binding: "local-organizer-1", writer: true, target: card,
+                                       version: "1", at: 100, expired: &reopenedExpired)!
+        precondition(nextLease.token == 43 && reopened.lastIssuedToken == 43)
+        precondition(reopened.activeLeases.count == 1)
+        precondition(reopened.activeLease(for: card, at: 100)?.token == 43)
+        precondition(reopened.activeLease(for: card, at: 2100) == nil)
+        precondition(reopened.activeLease(for: sibling, at: 100) == nil)
+        // Old token 42 cannot finish or cancel new lease 43.
+        precondition(reopened.finish(binding: "local-organizer-1", token: 42, target: card,
+                                     version: "1", point: final, at: 150) == .ignored)
+        precondition(reopened.activeLease(for: card, at: 150)?.token == 43)
+
+        print("PASS drag arbitration, same-ID isolation, zero-drift preview math, expiry, capacity, token floor and \(totalVectors) portable wire vectors")
     }
 }
