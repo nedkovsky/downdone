@@ -1229,3 +1229,752 @@ test('Windows connectSpaceGuest drag: member + viewer protocol, Swift contract, 
       }
     }
   });
+
+test('Windows connectSpaceGuest zoneDrag: all 13 capabilities, mixed pages, downgrade, detach, close and large frames',
+  { timeout: 10000 }, async t => {
+    const { readFileSync } = await import('node:fs');
+    const fixture = JSON.parse(readFileSync(
+      new URL('../../../../fixtures/stage7/space-zone-drag-vectors.json', import.meta.url), 'utf8',
+    ));
+    const toBuf = (o: unknown) => {
+      const b = new TextEncoder().encode(JSON.stringify(o));
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    };
+    const decode = (b: unknown) => JSON.parse(new TextDecoder().decode(b as Uint8Array));
+    const room = 'space-zdrag-caps';
+    const setup = async (role: 'member' | 'viewer' = 'member') => {
+      const events: GuestChannelEvent[] = [];
+      const controlWrites: Array<Record<string, unknown>> = [];
+      const cursorWrites: Array<Record<string, unknown>> = [];
+      const bus = new EventEmitter();
+      const outgoing = on(bus, 'join');
+      const socket = { send: (raw: string) => bus.emit('join', JSON.parse(raw)), close() {} };
+      const incoming = (msg: unknown) => (socket as unknown as { onmessage: (e: { data: string }) => void })
+        .onmessage({ data: JSON.stringify(msg) });
+      const cursor = {
+        readyState: 'open', bufferedAmount: 0,
+        send(bytes: Uint8Array) { cursorWrites.push(decode(bytes)); },
+        close() { this.readyState = 'closed'; },
+        onmessage: (_e: { data: ArrayBuffer }) => {}, onclose() {}, onerror() {},
+      };
+      let cursorChannels = 0;
+      const peer = {
+        sctp: { maxMessageSize: 65536 },
+        close() {},
+        ondatachannel: (_e: { channel: unknown }) => {},
+        createDataChannel(label: string, config: RTCDataChannelInit) {
+          cursorChannels += 1;
+          assert.equal(label, 'downdone-space-cursor-v1');
+          assert.deepEqual(config, { ordered: false, maxRetransmits: 0 });
+          return cursor;
+        },
+      };
+      const channel = {
+        label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null,
+        readyState: 'open', binaryType: '',
+        close() { this.readyState = 'closed'; },
+        send(data: Uint8Array) { controlWrites.push(decode(data)); },
+        onmessage: (_e: { data: ArrayBuffer }) => {}, onclose() {}, onerror() {},
+      };
+      const guest = connectSpaceGuest(
+        `https://dd.denbych.com/space/${room}?i=test#${randomBytes(32).toString('base64url')}`,
+        'WinZCaps', '0023', e => events.push(e),
+        () => peer as unknown as RTCPeerConnection,
+        () => socket as unknown as WebSocket,
+        { dragClock: { now: () => 1000 } },
+      );
+      t.after(guest.close);
+      incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+      const { deviceId } = (await outgoing.next()).value[0];
+      incoming({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+      incoming({ type: 'SPACE_ADMITTED', peerId: deviceId, role, organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+      peer.ondatachannel({ channel });
+      return { guest, events, controlWrites, cursorWrites, cursor, channel, peer, deviceId, cursorChannels: () => cursorChannels };
+    };
+
+    const makeZone = (id = 'z-1', rev = '3', x = 100, y = 100) => ({
+      zone_id: id, title: 'Zone ' + id, revision: rev,
+      board_x: x, board_y: y, board_width: 400, board_height: 300, board_z_index: 1,
+    });
+    const makeItem = (overrides: Record<string, unknown> = {}) => ({
+      item_id: 'c-1', author_device_id: 'host', kind: 'note', title: 'Card',
+      item_revision: '5', access_generation: '7',
+      board_x: 120, board_y: 130, board_width: 180, board_height: 90, board_z_index: 2,
+      ...overrides,
+    });
+    const makePage = (overrides: Record<string, unknown> = {}) => ({
+      type: 'SPACE_CATALOG_SNAPSHOT',
+      catalog_version: 2,
+      zone_commands_version: 1,
+      cursor_version: 1,
+      drag_version: 1,
+      zone_drag_version: 1,
+      space_id: room,
+      revision: '10',
+      access_generation: '7',
+      space: { title: 'ZDragCaps', preferred_view: 'board' },
+      offset: 0,
+      zones: [makeZone()],
+      items: [makeItem({ zone_id: 'z-1' }), makeItem({ item_id: 'loose-1', zone_id: null, board_x: 600, board_y: 100 })],
+      ...overrides,
+    });
+
+    // 1. All 13 snapshot_capabilities from fixtures/stage7/space-zone-drag-vectors.json
+    assert.equal(fixture.snapshot_capabilities.length, 13);
+    for (const vec of fixture.snapshot_capabilities) {
+      const s = await setup('member');
+      const flags = vec.page;
+      const page = flags.catalog_version === 2
+        ? {
+            type: 'SPACE_CATALOG_SNAPSHOT',
+            catalog_version: 2,
+            space_id: room,
+            revision: '10',
+            access_generation: '7',
+            space: { title: 'Caps', preferred_view: 'board' },
+            offset: 0,
+            zones: [makeZone()],
+            items: [makeItem({ zone_id: 'z-1' }), makeItem({ item_id: 'loose-1', zone_id: null, board_x: 600, board_y: 100 })],
+            ...Object.fromEntries(
+              ['zone_commands_version', 'cursor_version', 'drag_version', 'zone_drag_version']
+                .filter(k => k in flags)
+                .map(k => [k, flags[k]]),
+            ),
+          }
+        : {
+            type: 'SPACE_CATALOG_SNAPSHOT',
+            revision: '10',
+            space: { title: 'Caps', preferred_view: 'board' },
+            offset: 0,
+            items: [{ item_id: 'loose-1', title: 'Old' }],
+          };
+      s.channel.onmessage({ data: toBuf(page) });
+      assert.equal(s.guest.canSendZoneCommands(), vec.supportsZoneCommands, `${vec.label}: zoneCmd`);
+      assert.equal(s.guest.dragSubscribed(), vec.supportsDrag, `${vec.label}: drag`);
+      assert.equal(s.guest.zoneDragSubscribed(), vec.supportsZoneDrag, `${vec.label}: zoneDrag`);
+      assert.equal(s.guest.canFinishZoneDrag(), vec.supportsZoneDrag, `${vec.label}: canFinishZoneDrag`);
+      const subs = s.controlWrites.filter(w => w.type === 'SPACE_DRAG_SUBSCRIBE');
+      if (vec.supportsZoneDrag) {
+        assert.deepEqual(subs, [{ type: 'SPACE_DRAG_SUBSCRIBE', zone_drag_version: 1 }], vec.label);
+      } else if (vec.supportsDrag) {
+        assert.deepEqual(subs, [{ type: 'SPACE_DRAG_SUBSCRIBE' }], vec.label);
+      } else {
+        assert.equal(subs.length, 0, vec.label);
+      }
+      s.guest.close();
+    }
+
+    // 2. Old host without zone_drag_version: legacy subscribe, loose drag works, zone/nested rejected, ext events ignored
+    {
+      const s = await setup('member');
+      s.channel.onmessage({ data: toBuf(makePage({ zone_drag_version: undefined })) });
+      assert.equal(s.guest.dragSubscribed(), true);
+      assert.equal(s.guest.zoneDragSubscribed(), false);
+      assert.deepEqual(s.controlWrites.filter(w => w.type === 'SPACE_DRAG_SUBSCRIBE'), [{ type: 'SPACE_DRAG_SUBSCRIBE' }]);
+      const cat = s.events.filter((e): e is Extract<GuestChannelEvent, { type: 'catalog' }> => e.type === 'catalog').at(-1)!.catalog;
+      const zone = cat.zones[0];
+      const nested = cat.items[0];
+      const loose = cat.items[1];
+      assert.equal(s.guest.beginZoneDrag(zone), false);
+      assert.equal(s.guest.beginDrag(nested), false);
+      await assert.rejects(() => s.guest.finishZoneDrag(zone, 120, 130, '1'));
+      await assert.rejects(() => s.guest.finishItemDrag(nested, 140, 150, '1'));
+      // Extended drag event is safely ignored on legacy subscription
+      s.channel.onmessage({ data: toBuf({
+        type: 'SPACE_DRAG_EVENT', status: 'granted', target_kind: 'zone', target_id: 'z-1', peer_id: 'other', token: '9',
+      }) });
+      assert.equal(s.guest.activeDrags().length, 0);
+      assert.equal(s.events.some(e => e.type === 'ended'), false);
+      // Loose card drag still works identically on old host
+      assert.equal(s.guest.beginDrag(loose), true);
+      assert.deepEqual(s.controlWrites.at(-1), { type: 'SPACE_DRAG_BEGIN', item_id: 'loose-1', revision: '5' });
+      s.guest.close();
+    }
+
+    // 3. Mixed multi-page v2 snapshots: missing/invalid on page 0 or page 1, restart from offset 0
+    for (const [p0Patch, p1Patch] of [
+      [{ zone_drag_version: undefined }, {}],
+      [{}, { zone_drag_version: undefined }],
+      [{}, { zone_drag_version: true }],
+      [{}, { zone_drag_version: '1' }],
+    ] as const) {
+      const s = await setup('member');
+      s.channel.onmessage({ data: toBuf(makePage({ items: [], next: 1, ...p0Patch })) });
+      assert.equal(s.cursorChannels(), 0);
+      assert.equal(s.guest.zoneDragSubscribed(), false);
+      s.channel.onmessage({ data: toBuf(makePage({ zones: [], offset: 1, ...p1Patch })) });
+      assert.equal(s.cursorChannels(), 1);
+      assert.equal(s.guest.dragSubscribed(), true);
+      assert.equal(s.guest.zoneDragSubscribed(), false);
+      assert.deepEqual(s.controlWrites.filter(w => w.type === 'SPACE_DRAG_SUBSCRIBE'), [{ type: 'SPACE_DRAG_SUBSCRIBE' }]);
+      s.guest.close();
+    }
+    // Draft restart from offset 0 without zone_drag_version clears the draft flag
+    {
+      const s = await setup('member');
+      s.channel.onmessage({ data: toBuf(makePage({ items: [], next: 1 })) });
+      s.channel.onmessage({ data: toBuf(makePage({ revision: '11', zone_drag_version: undefined })) });
+      assert.equal(s.guest.dragSubscribed(), true);
+      assert.equal(s.guest.zoneDragSubscribed(), false);
+      s.guest.close();
+    }
+
+    // 4. Full 2-page snapshot + large text page + oversized extended event + upgrade/downgrade + detach + close + stale channel
+    {
+      const s = await setup('member');
+      const longText = 'Mentions SPACE_DRAG_EVENT SPACE_DRAG_PREVIEW zone_drag_version ' + 'Ж'.repeat(1600);
+      s.channel.onmessage({ data: toBuf(makePage({ items: [], next: 1 })) });
+      s.channel.onmessage({ data: toBuf(makePage({
+        zones: [], offset: 1,
+        items: [makeItem({ zone_id: 'z-1', note_text: longText })],
+      })) });
+      assert.equal(s.cursorChannels(), 1);
+      assert.equal(s.guest.zoneDragSubscribed(), true);
+      assert.deepEqual(s.controlWrites.filter(w => w.type === 'SPACE_DRAG_SUBSCRIBE'), [
+        { type: 'SPACE_DRAG_SUBSCRIBE', zone_drag_version: 1 },
+      ]);
+      const cat = s.events.filter((e): e is Extract<GuestChannelEvent, { type: 'catalog' }> => e.type === 'catalog').at(-1)!.catalog;
+      assert.equal(cat.items[0].note_text, longText);
+
+      // Oversized extended SPACE_DRAG_EVENT bypassed before catalogReader without ending session
+      s.channel.onmessage({ data: toBuf({
+        type: 'SPACE_DRAG_EVENT', status: 'granted', target_kind: 'zone', target_id: 'z-1',
+        peer_id: 'other', token: '9', pad: 'p'.repeat(1200),
+      }) });
+      assert.equal(s.events.some(e => e.type === 'ended'), false);
+      assert.equal(s.guest.activeDrags().length, 0);
+
+      // Grant zone drag + preview -> repeat refresh / zone_delta keeps 1 channel and 1 subscribe
+      s.channel.onmessage({ data: toBuf({
+        type: 'SPACE_DRAG_EVENT', status: 'granted', target_kind: 'zone', target_id: 'z-1', peer_id: 'other', token: '10',
+      }) });
+      s.cursor.onmessage({ data: toBuf({ type: 'SPACE_DRAG_PREVIEW', token: '10', seq: '1', x: '250', y: '220' }) });
+      assert.equal(s.guest.zoneDragPosition('z-1')?.x, 250);
+      assert.equal(s.guest.dragPosition('c-1')?.x, 270);
+      s.channel.onmessage({ data: toBuf({
+        type: 'SPACE_CATALOG_CHANGED', base: '10', revision: '11',
+        zone_delta: {
+          version: 1, kind: 'move_zone', access_generation: '7', zone_id: 'z-1',
+          base_zone_revision: '3', zone_revision: '4', board_x: 110, board_y: 120,
+          items: [{ item_id: 'c-1', board_x: 130, board_y: 150 }],
+        },
+      }) });
+      assert.equal(s.cursorChannels(), 1);
+      assert.equal(s.controlWrites.filter(w => w.type === 'SPACE_DRAG_SUBSCRIBE').length, 1);
+
+      // Downgrade removes zone_drag_version -> releases active zone drag, rolls back, re-subscribes legacy once
+      s.guest.refresh();
+      s.channel.onmessage({ data: toBuf(makePage({
+        revision: '11', zone_drag_version: undefined,
+        zones: [makeZone('z-1', '4', 110, 120)],
+        items: [makeItem({ zone_id: 'z-1', board_x: 130, board_y: 150 })],
+      })) });
+      assert.equal(s.guest.zoneDragSubscribed(), false);
+      assert.equal(s.guest.dragSubscribed(), true);
+      assert.equal(s.guest.activeDrags().length, 0);
+      assert.equal(s.guest.zoneDragPosition('z-1')?.x, 110);
+      assert.equal(s.guest.dragPosition('c-1')?.x, 130);
+      assert.deepEqual(s.controlWrites.filter(w => w.type === 'SPACE_DRAG_SUBSCRIBE'), [
+        { type: 'SPACE_DRAG_SUBSCRIBE', zone_drag_version: 1 },
+        { type: 'SPACE_DRAG_SUBSCRIBE' },
+      ]);
+
+      // Upgrade back, grant again, then cursor channel detach clears drags & rolls back while keeping zone commands usable
+      s.guest.refresh();
+      s.channel.onmessage({ data: toBuf(makePage({
+        revision: '12', zone_drag_version: 1,
+        zones: [makeZone('z-1', '4', 110, 120)],
+        items: [makeItem({ zone_id: 'z-1', board_x: 130, board_y: 150 })],
+      })) });
+      assert.equal(s.guest.zoneDragSubscribed(), true);
+      s.channel.onmessage({ data: toBuf({
+        type: 'SPACE_DRAG_EVENT', status: 'granted', target_kind: 'zone', target_id: 'z-1', peer_id: 'other', token: '11',
+      }) });
+      s.cursor.onmessage({ data: toBuf({ type: 'SPACE_DRAG_PREVIEW', token: '11', seq: '1', x: '333', y: '444' }) });
+      assert.equal(s.guest.zoneDragPosition('z-1')?.x, 333);
+      s.cursor.onerror();
+      assert.equal(s.guest.activeDrags().length, 0);
+      assert.equal(s.guest.zoneDragSubscribed(), false);
+      assert.equal(s.guest.zoneDragPosition('z-1')?.x, 110);
+      assert.equal(s.guest.canSendZoneCommands(), true);
+      assert.equal(s.cursorChannels(), 1);
+
+      // Rejected/stale data channel events are ignored
+      const stale = {
+        label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null,
+        readyState: 'open', close() { this.closed = true; }, send() {},
+        onmessage: (_e: { data: ArrayBuffer }) => {}, onclose() {}, onerror() {},
+      };
+      s.peer.ondatachannel({ channel: stale });
+      assert.equal(stale.closed, true);
+      stale.onclose();
+      stale.onerror();
+      assert.equal(s.events.some(e => e.type === 'ended'), false);
+
+      // Close emits released exactly once before ended
+      s.guest.close();
+      assert.equal(s.events.at(-1)?.type, 'ended');
+      assert.equal(s.guest.zoneDragPosition('z-1'), null);
+    }
+
+    // 5. Close while holding an active zone drag emits released strictly before ended
+    {
+      const s = await setup('member');
+      s.channel.onmessage({ data: toBuf(makePage()) });
+      s.channel.onmessage({ data: toBuf({
+        type: 'SPACE_DRAG_EVENT', status: 'granted', target_kind: 'zone', target_id: 'z-1', peer_id: 'other', token: '20',
+      }) });
+      s.guest.close();
+      const tail = s.events.slice(-2);
+      assert.equal(tail[0].type, 'drag');
+      assert.equal((tail[0] as Extract<GuestChannelEvent, { type: 'drag' }>).drag.status, 'released');
+      assert.equal(tail[1].type, 'ended');
+    }
+  });
+
+test('Windows connectSpaceGuest zoneDrag: same-ID, contention, siblings, drift, WebCrypto, retry, races and 100-child zone_delta',
+  { timeout: 15000 }, async t => {
+    const { childDisplayPosition, createDragHost } = await import('../../../../Server/signaling/public/assets/space-drag.js');
+    const { canonicalOperationBytes } = await import('../../../../Server/signaling/public/assets/space-join.js');
+    const toBuf = (o: unknown) => {
+      const b = new TextEncoder().encode(JSON.stringify(o));
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    };
+    const decode = (b: unknown) => JSON.parse(new TextDecoder().decode(b as Uint8Array));
+    const room = 'space-zdrag-e2e';
+    const hostArbiter = createDragHost();
+    let hostTime = 1000n;
+    const zRevHi = '9007199254740995';
+    const cRevHi = '9007199254740997';
+    const genHi = '18446744073709551615';
+
+    const makePeer = async (role: 'member' | 'viewer', zoneSyncFallbackMs = 25, initialGen = genHi) => {
+      let clockNow = 1000;
+      const events: GuestChannelEvent[] = [];
+      const controlWrites: Array<Record<string, unknown>> = [];
+      const cursorWrites: Array<Record<string, unknown>> = [];
+      const bus = new EventEmitter();
+      const outgoing = on(bus, 'join');
+      const socket = { send: (raw: string) => bus.emit('join', JSON.parse(raw)), close() {} };
+      const incoming = (msg: unknown) => (socket as unknown as { onmessage: (e: { data: string }) => void })
+        .onmessage({ data: JSON.stringify(msg) });
+      const cursor = {
+        readyState: 'open', bufferedAmount: 0,
+        send(bytes: Uint8Array) { cursorWrites.push(decode(bytes)); },
+        close() { this.readyState = 'closed'; },
+        onmessage: (_e: { data: ArrayBuffer }) => {}, onclose() {}, onerror() {},
+      };
+      const peer = {
+        sctp: { maxMessageSize: 65536 },
+        close() {},
+        ondatachannel: (_e: { channel: unknown }) => {},
+        createDataChannel(label: string, config: RTCDataChannelInit) {
+          assert.equal(label, 'downdone-space-cursor-v1');
+          assert.deepEqual(config, { ordered: false, maxRetransmits: 0 });
+          return cursor;
+        },
+      };
+      const channel = {
+        label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null,
+        readyState: 'open', binaryType: '',
+        close() { this.readyState = 'closed'; },
+        send(data: Uint8Array) { controlWrites.push(decode(data)); },
+        onmessage: (_e: { data: ArrayBuffer }) => {}, onclose() {}, onerror() {},
+      };
+      const guest = connectSpaceGuest(
+        `https://dd.denbych.com/space/${room}?i=test#${randomBytes(32).toString('base64url')}`,
+        role === 'member' ? 'WinMember' : 'WinViewer', '0023', e => events.push(e),
+        () => peer as unknown as RTCPeerConnection,
+        () => socket as unknown as WebSocket,
+        { dragClock: { now: () => clockNow }, zoneSyncFallbackMs, zoneTimeoutMs: 2000 },
+      );
+      t.after(guest.close);
+      incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+      const { deviceId, publicKeyB64 } = (await outgoing.next()).value[0];
+      incoming({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+      incoming({ type: 'SPACE_ADMITTED', peerId: deviceId, role, organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+      peer.ondatachannel({ channel });
+
+      const bulkChildren = Array.from({ length: 100 }, (_, i) => Object.freeze({
+        item_id: `bulk-${i}`, author_device_id: 'host', kind: 'note', title: `B${i}`,
+        zone_id: 'bulk-zone', item_revision: '1', access_generation: initialGen,
+        board_x: 1000 + (i % 10) * 30, board_y: 500 + Math.floor(i / 10) * 25,
+        board_width: 20, board_height: 20, board_z_index: 10 + i,
+      }));
+      const baseZones = [
+        Object.freeze({ zone_id: 'z-1', title: 'Alpha', revision: zRevHi, board_x: 100.25, board_y: -40.5, board_width: 400, board_height: 300, board_z_index: 1 }),
+        Object.freeze({ zone_id: 'same-id', title: 'SameZone', revision: '3', board_x: 800, board_y: 100, board_width: 300, board_height: 200, board_z_index: 2 }),
+        Object.freeze({ zone_id: 'bulk-zone', title: 'Bulk', revision: '2', board_x: 990, board_y: 490, board_width: 400, board_height: 350, board_z_index: 3 }),
+      ];
+      const baseItems = [
+        Object.freeze({ item_id: 'c-1', author_device_id: 'host', kind: 'note', title: 'C1', zone_id: 'z-1', item_revision: cRevHi, access_generation: initialGen, board_x: 120.75, board_y: -10.25, board_width: 180, board_height: 90, board_z_index: 4 }),
+        Object.freeze({ item_id: 'c-2', author_device_id: 'host', kind: 'note', title: 'C2', zone_id: 'z-1', item_revision: '5', access_generation: initialGen, board_x: 260.5, board_y: 12.75, board_width: 180, board_height: 90, board_z_index: 5 }),
+        Object.freeze({ item_id: 'same-id', author_device_id: 'host', kind: 'note', title: 'SameCard', item_revision: '2', access_generation: initialGen, board_x: 800, board_y: 400, board_width: 180, board_height: 90, board_z_index: 6 }),
+        ...bulkChildren,
+      ];
+      let firstSnapshot = true;
+      const publish = (
+        rev: string,
+        gen = initialGen,
+        zones: ReadonlyArray<Record<string, unknown>> = baseZones,
+        items: ReadonlyArray<Record<string, unknown>> = baseItems,
+        extra: Record<string, unknown> = {},
+      ) => {
+        if (!firstSnapshot) {
+          channel.onmessage({ data: toBuf({ type: 'SPACE_CATALOG_CHANGED', revision: rev }) });
+        }
+        firstSnapshot = false;
+        channel.onmessage({ data: toBuf({
+          type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, zone_commands_version: 1,
+          cursor_version: 1, drag_version: 1, zone_drag_version: 1,
+          space_id: room, revision: rev, access_generation: gen,
+          space: { title: 'ZoneDragE2E', preferred_view: 'board' }, offset: 0,
+          zones, items, ...extra,
+        }) });
+      };
+      publish('10');
+      const catalog = () => events.filter((e): e is Extract<GuestChannelEvent, { type: 'catalog' }> => e.type === 'catalog').at(-1)!.catalog;
+      const zone = (id: string) => catalog().zones.find(z => z.zone_id === id)!;
+      const item = (id: string) => catalog().items.find(i => i.item_id === id)!;
+      return {
+        guest, events, controlWrites, cursorWrites, cursor, channel, incoming,
+        deviceId, publicKeyB64, publish, catalog, zone, item, baseZones, baseItems,
+        advanceClock: (ms: number) => { clockNow += ms; },
+      };
+    };
+
+    const a = await makePeer('member');
+    const b = await makePeer('member');
+    const viewer = await makePeer('viewer');
+    const all = [a, b, viewer];
+    const emitEvent = (payload: Record<string, unknown>, targets = all) => {
+      for (const p of targets) p.channel.onmessage({ data: toBuf({ type: 'SPACE_DRAG_EVENT', ...payload }) });
+    };
+    const emitPreview = (payload: Record<string, unknown>, targets = all) => {
+      for (const p of targets) p.cursor.onmessage({ data: toBuf({ type: 'SPACE_DRAG_PREVIEW', ...payload }) });
+    };
+    const pubA = await crypto.subtle.importKey('raw', Buffer.from(a.publicKeyB64, 'base64url'),
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+
+    // 1. Viewer is strictly read-only
+    assert.equal(viewer.guest.zoneDragSubscribed(), true);
+    assert.equal(viewer.guest.canFinishZoneDrag(), false);
+    assert.equal(viewer.guest.beginZoneDrag(viewer.zone('z-1')), false);
+    assert.equal(viewer.guest.beginDrag(viewer.item('c-1')), false);
+    await assert.rejects(() => viewer.guest.finishZoneDrag(viewer.zone('z-1'), 1, 2, '1'));
+    await assert.rejects(() => viewer.guest.finishItemDrag(viewer.item('c-1'), 1, 2, '1'));
+    assert.equal(viewer.controlWrites.some(w => w.type === 'SPACE_DRAG_BEGIN' || w.type === 'SPACE_ZONE_COMMAND'), false);
+
+    // 2. Namespace isolation & room validation: card/zone type confusion rejected, same-id coexist
+    assert.equal(a.guest.beginZoneDrag(a.item('c-1') as unknown as typeof a.baseZones[number]), false);
+    assert.equal(a.guest.beginZoneDrag(a.item('same-id') as unknown as typeof a.baseZones[number]), false);
+    assert.equal(a.guest.zoneDragPosition(a.item('same-id') as unknown as typeof a.baseZones[number]), null);
+    await assert.rejects(() => a.guest.finishZoneDrag(a.item('same-id') as unknown as typeof a.baseZones[number], 1, 2, '1'));
+    await assert.rejects(() => a.guest.finishItemDrag(a.item('same-id'), 1, 2, '1')); // loose card
+    await assert.rejects(() => a.guest.finishDrag(a.item('c-1'), 1, 2, '1')); // nested card
+    assert.equal(a.guest.beginZoneDrag({ ...a.zone('z-1'), space_id: 'other-room' } as typeof a.baseZones[number]), false);
+    assert.equal(a.guest.beginDrag({ ...a.item('c-1'), space_id: 'other-room' }), false);
+
+    const gSameCard = hostArbiter.begin('a-card', true, { kind: 'card', id: 'same-id', parent: '' }, '2', hostTime).value!;
+    const gSameZone = hostArbiter.begin('b-zone', true, { kind: 'zone', id: 'same-id', parent: '' }, '3', hostTime).value!;
+    emitEvent({ status: 'granted', item_id: 'same-id', peer_id: a.deviceId, token: String(gSameCard.token) });
+    emitEvent({ status: 'granted', target_kind: 'zone', target_id: 'same-id', peer_id: b.deviceId, token: String(gSameZone.token) });
+    emitPreview({ token: String(gSameCard.token), seq: '1', x: '850', y: '450' }, [viewer]);
+    emitPreview({ token: String(gSameZone.token), seq: '1', x: '820', y: '130' }, [viewer]);
+    assert.equal(viewer.guest.dragPosition('same-id')?.x, 850);
+    assert.equal(viewer.guest.zoneDragPosition('same-id')?.x, 820);
+    hostArbiter.cancel('a-card');
+    hostArbiter.cancel('b-zone');
+    emitEvent({ status: 'released', item_id: 'same-id', peer_id: a.deviceId, token: String(gSameCard.token) });
+    emitEvent({ status: 'released', target_kind: 'zone', target_id: 'same-id', peer_id: b.deviceId, token: String(gSameZone.token) });
+
+    // 3. Parent/child contention (zone blocks child, child blocks zone) + zero-drift derived coords + cancel/late preview
+    assert.equal(a.guest.beginZoneDrag(a.zone('z-1')), true);
+    assert.deepEqual(a.controlWrites.at(-1), {
+      type: 'SPACE_DRAG_BEGIN', target_kind: 'zone', target_id: 'z-1', revision: zRevHi,
+    });
+    const gZone = hostArbiter.begin('a', true, { kind: 'zone', id: 'z-1', parent: '' }, zRevHi, hostTime).value!;
+    const zTok = String(gZone.token);
+    assert.equal(hostArbiter.begin('b', true, { kind: 'card', id: 'c-1', parent: 'z-1' }, `${cRevHi}:${zRevHi}`, hostTime).value, null);
+    emitEvent({ status: 'granted', target_kind: 'zone', target_id: 'z-1', peer_id: a.deviceId, token: zTok });
+    emitEvent({ status: 'denied', target_kind: 'card', target_id: 'c-1', zone_id: 'z-1', peer_id: b.deviceId, token: '0' }, [b]);
+    assert.equal(a.guest.activeDrags().length, 1);
+    assert.equal(viewer.guest.activeDrags().length, 1);
+
+    const z0 = viewer.zone('z-1');
+    const c0 = viewer.item('c-1');
+    for (let step = 1; step <= 20; step++) {
+      const px = z0.board_x + step * 0.1;
+      const py = z0.board_y - step * 0.2;
+      a.advanceClock(50);
+      assert.equal(a.guest.previewDrag(zTok, px, py), true);
+      if (step === 10) continue; // simulate lost preview packet
+      emitPreview({ token: zTok, seq: String(step), x: String(px), y: String(py) }, [viewer, b]);
+      const expected = childDisplayPosition(
+        { x: c0.board_x as number, y: c0.board_y as number },
+        { x: z0.board_x, y: z0.board_y },
+        { x: px, y: py },
+      );
+      assert.deepEqual(viewer.guest.dragPosition('c-1'), {
+        x: expected.x, y: expected.y, dragging: true, token: zTok, peer_id: a.deviceId,
+      });
+      assert.equal(c0.board_x, 120.75); // catalog never mutated
+    }
+    // Out-of-order / duplicate preview ignored
+    emitPreview({ token: zTok, seq: '19', x: '0', y: '0' }, [viewer]);
+    emitPreview({ token: zTok, seq: '20', x: '0', y: '0' }, [viewer]);
+    assert.equal(viewer.guest.zoneDragPosition('z-1')?.x, z0.board_x + 2);
+    // Cancel & rollback + late preview ignored
+    assert.equal(a.guest.cancelDrag(zTok), true);
+    hostArbiter.cancel('a');
+    emitEvent({ status: 'released', target_kind: 'zone', target_id: 'z-1', peer_id: a.deviceId, token: zTok });
+    emitPreview({ token: zTok, seq: '21', x: '500', y: '500' }, [viewer]);
+    assert.equal(viewer.guest.zoneDragPosition('z-1')?.x, z0.board_x);
+    assert.equal(viewer.guest.dragPosition('c-1')?.x, c0.board_x);
+
+    // Reverse direction: child blocks zone; two independent siblings preview concurrently
+    assert.equal(a.guest.beginDrag(a.item('c-1'), a.zone('z-1')), true);
+    assert.deepEqual(a.controlWrites.at(-1), {
+      type: 'SPACE_DRAG_BEGIN', target_kind: 'card', target_id: 'c-1',
+      revision: cRevHi, zone_id: 'z-1', zone_revision: zRevHi,
+    });
+    const gChild1 = hostArbiter.begin('a', true, { kind: 'card', id: 'c-1', parent: 'z-1' }, `${cRevHi}:${zRevHi}`, hostTime).value!;
+    const gChild2 = hostArbiter.begin('b', true, { kind: 'card', id: 'c-2', parent: 'z-1' }, `5:${zRevHi}`, hostTime).value!;
+    assert.equal(hostArbiter.begin('c', true, { kind: 'zone', id: 'z-1', parent: '' }, zRevHi, hostTime).value, null);
+    assert.ok(gChild1 && gChild2);
+    const c1Tok = String(gChild1.token);
+    const c2Tok = String(gChild2.token);
+    emitEvent({ status: 'granted', target_kind: 'card', target_id: 'c-1', zone_id: 'z-1', peer_id: a.deviceId, token: c1Tok });
+    emitEvent({ status: 'granted', target_kind: 'card', target_id: 'c-2', zone_id: 'z-1', peer_id: b.deviceId, token: c2Tok });
+    emitPreview({ token: c1Tok, seq: '1', x: '150', y: '25' }, [viewer]);
+    emitPreview({ token: c2Tok, seq: '1', x: '310', y: '45' }, [viewer]);
+    assert.equal(viewer.guest.dragPosition('c-1')?.x, 150);
+    assert.equal(viewer.guest.dragPosition('c-2')?.x, 310);
+
+    // 4. Stale parent zone revision rejected locally without substitution
+    await assert.rejects(() => a.guest.finishItemDrag(a.item('c-1'), 160, 35, c1Tok, '9007199254740994'));
+
+    // 5. Nested card finishItemDrag after lost preview: WebCrypto, UInt64 parent rev, mutual exclusion,
+    //    50 ms sync fallback timer, exact-bytes retry with 0 extra signs, and late finish denied
+    a.advanceClock(50);
+    assert.equal(a.guest.previewDrag(c1Tok, 160, 35), true); // lost preview
+    const syncsBeforeFallback = a.controlWrites.filter(w => w.type === 'SPACE_SYNC_REQUEST').length;
+    const origSignCount = crypto.subtle.sign.bind(crypto.subtle);
+    let signCalls = 0;
+    crypto.subtle.sign = (async (...args: Parameters<typeof crypto.subtle.sign>) => {
+      signCalls += 1;
+      return origSignCount(...args);
+    }) as typeof crypto.subtle.sign;
+    let outcome;
+    try {
+      const cmdBefore = a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length;
+      const p = a.guest.finishItemDrag(a.item('c-1'), 175.5, -22.25, c1Tok, a.zone('z-1'));
+      await assert.rejects(() => a.guest.move(a.item('same-id'), 1, 2));
+      await assert.rejects(() => a.guest.sendZoneCommand({ action: 'rename_zone', zone_id: 'z-1', title: 'Busy' }));
+      for (let i = 0; i < 50 && a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length === cmdBefore; i++) {
+        await new Promise(r => setTimeout(r, 2));
+      }
+      assert.equal(a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length, cmdBefore + 1);
+      const env = a.controlWrites.at(-1)!;
+      assert.equal(env.type, 'SPACE_ZONE_COMMAND');
+      assert.equal(env.drag_token, c1Tok);
+      const rawOp = env.operation as string;
+      assert.match(rawOp, /"base_item_revision":9007199254740997,"access_generation":18446744073709551615}/);
+      const op = JSON.parse(rawOp);
+      assert.equal('drag_token' in op, false);
+      assert.match(op.payload_json, /"base_zone_revision":9007199254740995/);
+      const canonical = await canonicalOperationBytes({ ...op, base_item_revision: cRevHi, access_generation: genHi });
+      assert.equal(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pubA,
+        Buffer.from(op.signature_b64, 'base64url'), canonical), true);
+      assert.ok(hostArbiter.finish('a', Number(c1Tok), { kind: 'card', id: 'c-1', parent: 'z-1' },
+        `${cRevHi}:${zRevHi}`, 175.5, -22.25, hostTime + 10n).value);
+      emitEvent({ status: 'released', target_kind: 'card', target_id: 'c-1', zone_id: 'z-1', peer_id: a.deviceId, token: c1Tok });
+      a.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied', revision: '11' }) });
+      await new Promise(r => setTimeout(r, 45));
+      assert.ok(a.controlWrites.filter(w => w.type === 'SPACE_SYNC_REQUEST').length > syncsBeforeFallback);
+      a.publish('11', genHi);
+      outcome = await p;
+      assert.equal(outcome.status, 'applied');
+      assert.equal(outcome.synced, true);
+      assert.equal(signCalls, 1);
+
+      // Exact-bytes retry sends identical frame with 0 additional crypto.subtle.sign calls
+      const retryBefore = a.controlWrites.length;
+      const retryP = a.guest.retryZoneCommand(outcome.prepared);
+      assert.equal(a.controlWrites.length, retryBefore + 1);
+      assert.equal(signCalls, 1);
+      assert.equal(a.controlWrites.at(-1)!.drag_token, c1Tok);
+      assert.equal(a.controlWrites.at(-1)!.operation, rawOp);
+      a.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'denied' }) });
+      assert.equal((await retryP).status, 'denied');
+    } finally {
+      crypto.subtle.sign = origSignCount;
+    }
+    hostArbiter.cancel('b');
+    emitEvent({ status: 'released', target_kind: 'card', target_id: 'c-2', zone_id: 'z-1', peer_id: b.deviceId, token: c2Tok });
+
+    // Late finish with released token still sends drag_token (no fallback to untokenized command)
+    {
+      const cmdBefore = a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length;
+      const p = a.guest.finishItemDrag(a.item('c-1'), 180, -20, c1Tok);
+      for (let i = 0; i < 50 && a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length === cmdBefore; i++) {
+        await new Promise(r => setTimeout(r, 2));
+      }
+      const env = a.controlWrites.at(-1)!;
+      assert.equal(env.drag_token, c1Tok);
+      const id = JSON.parse(env.operation as string).op_id;
+      a.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id, status: 'denied' }) });
+      assert.equal((await p).status, 'denied');
+      assert.equal(a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length, cmdBefore + 1);
+    }
+
+    // 6. Independent removal & reparenting drop stale previews
+    {
+      const gRemCard = hostArbiter.begin('rem-card', true, { kind: 'card', id: 'same-id', parent: '' }, '2', hostTime + 20n).value!;
+      const gRemZone = hostArbiter.begin('rem-zone', true, { kind: 'zone', id: 'same-id', parent: '' }, '3', hostTime + 20n).value!;
+      const tRemCard = String(gRemCard.token);
+      const tRemZone = String(gRemZone.token);
+      emitEvent({ status: 'granted', item_id: 'same-id', peer_id: b.deviceId, token: tRemCard }, [viewer]);
+      emitEvent({ status: 'granted', target_kind: 'zone', target_id: 'same-id', peer_id: a.deviceId, token: tRemZone }, [viewer]);
+      emitPreview({ token: tRemCard, seq: '1', x: '900', y: '410' }, [viewer]);
+      emitPreview({ token: tRemZone, seq: '1', x: '810', y: '120' }, [viewer]);
+      // Remove card 'same-id' only
+      viewer.publish('12', genHi, viewer.baseZones, viewer.baseItems.filter(i => i.item_id !== 'same-id'));
+      assert.equal(viewer.guest.dragPosition('same-id'), null);
+      assert.equal(viewer.guest.zoneDragPosition('same-id')?.x, 810);
+      // Remove zone 'same-id'
+      viewer.publish('13', genHi, viewer.baseZones.filter(z => z.zone_id !== 'same-id'), viewer.baseItems.filter(i => i.item_id !== 'same-id'));
+      assert.equal(viewer.guest.zoneDragPosition('same-id'), null);
+      assert.equal(viewer.guest.activeDrags().length, 0);
+      hostArbiter.cancel('rem-card');
+      hostArbiter.cancel('rem-zone');
+
+      // Reparenting nested card 'c-1' to loose drops stale child preview
+      const gReparent = hostArbiter.begin('rem-reparent', true, { kind: 'card', id: 'c-1', parent: 'z-1' }, `${cRevHi}:${zRevHi}`, hostTime + 30n).value!;
+      const tReparent = String(gReparent.token);
+      emitEvent({ status: 'granted', target_kind: 'card', target_id: 'c-1', zone_id: 'z-1', peer_id: b.deviceId, token: tReparent }, [viewer]);
+      emitPreview({ token: tReparent, seq: '1', x: '222', y: '333' }, [viewer]);
+      assert.equal(viewer.guest.dragPosition('c-1')?.x, 222);
+      const reparented = viewer.baseItems.map(i => i.item_id === 'c-1' ? { ...i, zone_id: undefined, board_x: 15, board_y: 25 } : i);
+      viewer.publish('14', genHi, viewer.baseZones, reparented);
+      assert.equal(viewer.guest.dragPosition('c-1')?.x, 15);
+      assert.equal(viewer.guest.dragPosition('c-1')?.dragging, false);
+      hostArbiter.cancel('rem-reparent');
+    }
+
+    // 7. Async signing races (all must reject with 0 SPACE_ZONE_COMMAND frames sent and release zoneSigning)
+    const races: Array<{ label: string; target: 'zone' | 'item'; mutate: (r: Awaited<ReturnType<typeof makePeer>>) => void }> = [
+      { label: 'gen bump', target: 'zone', mutate: r => r.publish('11', '18446744073709551614') }, // test distinct gen below
+      { label: 'zone rev bump (zone)', target: 'zone', mutate: r => r.publish('11', genHi, r.baseZones.map(z => z.zone_id === 'z-1' ? { ...z, revision: '9007199254740996' } : z)) },
+      { label: 'zone rev bump (item)', target: 'item', mutate: r => r.publish('11', genHi, r.baseZones.map(z => z.zone_id === 'z-1' ? { ...z, revision: '9007199254740996' } : z)) },
+      { label: 'item rev bump', target: 'item', mutate: r => r.publish('11', genHi, r.baseZones, r.baseItems.map(i => i.item_id === 'c-1' ? { ...i, item_revision: '9007199254740998' } : i)) },
+      { label: 'parent zone change', target: 'item', mutate: r => r.publish('11', genHi, r.baseZones, r.baseItems.map(i => i.item_id === 'c-1' ? { ...i, zone_id: 'same-id' } : i)) },
+      { label: 'subscription replaced while signing', target: 'item', mutate: r => {
+        r.publish('11', genHi, r.baseZones, r.baseItems, { zone_drag_version: undefined });
+        r.publish('12', genHi, r.baseZones, r.baseItems);
+        assert.equal(r.guest.zoneDragSubscribed(), true);
+      } },
+      { label: 'capability downgrade', target: 'zone', mutate: r => r.publish('11', genHi, r.baseZones, r.baseItems, { zone_drag_version: undefined }) },
+      { label: 'cursor detach', target: 'item', mutate: r => r.cursor.onerror() },
+      { label: 'revoked', target: 'zone', mutate: r => r.incoming({ type: 'SPACE_PEER_REVOKED', peerId: r.deviceId }) },
+    ];
+    for (const raceCase of races) {
+      const startGen = raceCase.label === 'gen bump' ? '7' : genHi;
+      const r = await makePeer('member', 25, startGen);
+      const origSign = crypto.subtle.sign.bind(crypto.subtle);
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const started = new Promise<void>(resolve => {
+        crypto.subtle.sign = (async (...args: Parameters<typeof crypto.subtle.sign>) => {
+          resolve();
+          await gate;
+          return origSign(...args);
+        }) as typeof crypto.subtle.sign;
+      });
+      try {
+        const before = r.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length;
+        const p = raceCase.target === 'zone'
+          ? r.guest.finishZoneDrag(r.zone('z-1'), 50, 60, '55')
+          : r.guest.finishItemDrag(r.item('c-1'), 50, 60, '55');
+        await started;
+        if (raceCase.label === 'gen bump') {
+          r.publish('11', '8', r.baseZones, r.baseItems.map(i => ({ ...i, access_generation: '8' })));
+        } else {
+          raceCase.mutate(r);
+        }
+        release();
+        await assert.rejects(p, raceCase.label);
+        assert.equal(r.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length, before, raceCase.label);
+        if (raceCase.label !== 'revoked' && raceCase.label !== 'cursor detach') {
+          assert.equal(r.guest.canSendZoneCommands(), true, `${raceCase.label}: guard released`);
+        }
+      } finally {
+        crypto.subtle.sign = origSign;
+      }
+    }
+
+    // 8. bulk-zone with 100 children: preview derives all 100 without mutating catalog,
+    //    finishZoneDrag sends 1 SPACE_ZONE_COMMAND, fast zone_delta yields 0 SPACE_SYNC_REQUEST on all peers
+    {
+      const dx = 120;
+      const dy = -85.5;
+      const bulkBefore = a.zone('bulk-zone');
+      const newX = bulkBefore.board_x + dx;
+      const newY = bulkBefore.board_y + dy;
+      // Align all peers to rev 15 (viewer advanced to 14 in step 6) before applying 15 -> 16 delta
+      for (const peer of all) peer.publish('15', genHi);
+      const syncCountsBefore = all.map(p => p.controlWrites.filter(w => w.type === 'SPACE_SYNC_REQUEST').length);
+      const bulkGrant = hostArbiter.begin('bulk-a', true, { kind: 'zone', id: 'bulk-zone', parent: '' }, '2', hostTime + 100n).value!;
+      const bulkTok = String(bulkGrant.token);
+      emitEvent({ status: 'granted', target_kind: 'zone', target_id: 'bulk-zone', peer_id: a.deviceId, token: bulkTok });
+      emitPreview({ token: bulkTok, seq: '1', x: String(newX), y: String(newY) }, [b, viewer]);
+      for (let i = 0; i < 100; i++) {
+        const child = viewer.item(`bulk-${i}`);
+        const derived = viewer.guest.dragPosition(`bulk-${i}`);
+        assert.equal(derived?.x, (child.board_x as number) + dx);
+        assert.equal(derived?.y, (child.board_y as number) + dy);
+        assert.equal(child.board_x, 1000 + (i % 10) * 30);
+      }
+
+      const cmdBefore = a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length;
+      const p = a.guest.finishZoneDrag(bulkBefore, newX, newY, bulkTok);
+      for (let i = 0; i < 50 && a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length === cmdBefore; i++) {
+        await new Promise(r => setTimeout(r, 2));
+      }
+      assert.equal(a.controlWrites.filter(w => w.type === 'SPACE_ZONE_COMMAND').length, cmdBefore + 1);
+      const env = a.controlWrites.at(-1)!;
+      assert.equal(env.type, 'SPACE_ZONE_COMMAND');
+      assert.equal(env.drag_token, bulkTok);
+      const op = JSON.parse(env.operation as string);
+      const canonical = await canonicalOperationBytes({ ...op, base_item_revision: '2', access_generation: genHi });
+      assert.equal(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pubA,
+        Buffer.from(op.signature_b64, 'base64url'), canonical), true);
+
+      const deltaItems = Array.from({ length: 100 }, (_, i) => ({
+        item_id: `bulk-${i}`,
+        board_x: 1000 + (i % 10) * 30 + dx,
+        board_y: 500 + Math.floor(i / 10) * 25 + dy,
+      }));
+      const deltaMsg = toBuf({
+        type: 'SPACE_CATALOG_CHANGED', base: '15', revision: '16',
+        zone_delta: {
+          version: 1, kind: 'move_zone', access_generation: genHi, zone_id: 'bulk-zone',
+          base_zone_revision: '2', zone_revision: '3', board_x: newX, board_y: newY,
+          items: deltaItems,
+        },
+      });
+      emitEvent({ status: 'released', target_kind: 'zone', target_id: 'bulk-zone', peer_id: a.deviceId, token: bulkTok });
+      a.channel.onmessage({ data: toBuf({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'applied', revision: '16' }) });
+      for (const peer of all) peer.channel.onmessage({ data: deltaMsg });
+      const out = await p;
+      assert.equal(out.status, 'applied');
+      assert.equal(out.synced, true);
+      await new Promise(r => setTimeout(r, 70));
+      all.forEach((peer, idx) => {
+        const extraSyncs = peer.controlWrites.filter(w => w.type === 'SPACE_SYNC_REQUEST').length - syncCountsBefore[idx];
+        assert.equal(extraSyncs, 0, `peer ${idx} must not refresh after fast 100-child zone_delta`);
+        assert.equal(peer.guest.zoneDragPosition('bulk-zone')?.x, newX);
+        assert.equal(peer.guest.dragPosition('bulk-99')?.x, 1000 + 9 * 30 + dx);
+      });
+    }
+  });

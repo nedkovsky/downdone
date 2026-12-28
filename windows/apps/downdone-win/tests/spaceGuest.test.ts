@@ -162,3 +162,225 @@ test('signMove attaches drag_token only in outer envelope and preserves canonica
       await assert.rejects(() => guest.signMove(it, x, y, tok));
     }
   });
+
+test('signZoneCommand attaches drag_token only in outer envelope for move_zone and move_canvas_item',
+  { timeout: 5000 }, async t => {
+    const { readFileSync } = await import('node:fs');
+    const { canonicalOperationBytes } = await import('../../../../Server/signaling/public/assets/space-join.js');
+    const fixture = JSON.parse(readFileSync(
+      new URL('../../../../fixtures/stage7/space-zone-drag-vectors.json', import.meta.url), 'utf8',
+    ));
+    const bus = new EventEmitter();
+    const outgoing = on(bus, 'msg');
+    const socket = { send: (raw: string) => bus.emit('msg', JSON.parse(raw)), close() {} };
+    const incoming = (msg: unknown) => (socket as unknown as { onmessage: (e: { data: string }) => void })
+      .onmessage({ data: JSON.stringify(msg) });
+    const makeMember = async (role: 'member' | 'viewer' = 'member') => {
+      const guest = joinSpaceGuest(link, 'ZoneDragMember', '0021', () => {}, () => socket as unknown as WebSocket);
+      t.after(guest.close);
+      incoming({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+      const { deviceId, publicKeyB64 } = (await outgoing.next()).value[0];
+      incoming({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+      incoming({ type: 'SPACE_ADMITTED', role, peerId: deviceId, organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+      return { guest, deviceId, publicKeyB64 };
+    };
+
+    const { guest, deviceId, publicKeyB64 } = await makeMember('member');
+    const pub = await crypto.subtle.importKey('raw', Buffer.from(publicKeyB64, 'base64url'),
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+
+    const zoneRev = '9007199254740995';
+    const itemRev = '9007199254740997';
+    const gen = '18446744073709551615';
+    const catalog = {
+      catalog_version: 2,
+      zone_commands_version: 1,
+      cursor_version: 1,
+      drag_version: 1,
+      zone_drag_version: 1,
+      space_id: spaceId,
+      access_generation: gen,
+      zones: [
+        { zone_id: 'zone-a', title: 'Alpha', revision: zoneRev, board_x: 100, board_y: 200, board_width: 400, board_height: 300, board_z_index: 1 },
+        { zone_id: 'zone-b', title: 'Beta', revision: '5', board_x: 600, board_y: 200, board_width: 400, board_height: 300, board_z_index: 2 },
+      ],
+      items: [
+        {
+          item_id: 'card-1', zone_id: 'zone-a', item_revision: itemRev, access_generation: gen,
+          board_x: 120, board_y: 230, board_width: 180, board_height: 90, board_z_index: 3,
+        },
+        {
+          item_id: 'loose-1', item_revision: '4', access_generation: gen,
+          board_x: 10, board_y: 20, board_width: 120, board_height: 80, board_z_index: 4,
+        },
+      ],
+    };
+
+    // Read-only cross-check of fixture zone_command_envelopes
+    for (const vec of fixture.zone_command_envelopes) {
+      const { isDragToken } = await import('../src/p2p/spaceGuest.ts');
+      assert.equal(isDragToken(vec.envelope.drag_token), vec.dragTokenValid, vec.label);
+      if (vec.dragTokenValid) {
+        const parsedOp = JSON.parse(vec.envelope.operation);
+        assert.equal('drag_token' in parsedOp, false, vec.label);
+      }
+    }
+
+    // Untokenized move_zone omits drag_token
+    const plainZone = await guest.signZoneCommand(
+      catalog, { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: 1, y: 2 } },
+    );
+    const plainEnv = JSON.parse(new TextDecoder().decode(plainZone.frame));
+    assert.equal(plainEnv.type, 'SPACE_ZONE_COMMAND');
+    assert.equal('drag_token' in plainEnv, false);
+
+    // Tokenized move_zone preserves UInt64 bytes, normalizes -0 -> 0, and verifies ECDSA signature
+    const zoneBuilt = await guest.signZoneCommand(
+      catalog,
+      { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: -0, y: -120.25 } },
+      { dragToken: '2', expectedZoneRevision: zoneRev },
+    );
+    const zoneEnv = JSON.parse(new TextDecoder().decode(zoneBuilt.frame));
+    assert.equal(zoneEnv.type, 'SPACE_ZONE_COMMAND');
+    assert.equal(zoneEnv.drag_token, '2');
+    assert.match(zoneEnv.operation, /"base_item_revision":9007199254740995,"access_generation":18446744073709551615}/);
+    const zoneOp = JSON.parse(zoneEnv.operation);
+    assert.equal(zoneOp.op_id, zoneBuilt.id);
+    assert.equal(zoneOp.author_device_id, deviceId);
+    assert.equal('drag_token' in zoneOp, false);
+    assert.equal('sequence' in zoneOp, false);
+    assert.match(zoneOp.payload_json, /"base_zone_revision":9007199254740995/);
+    assert.deepEqual(JSON.parse(zoneOp.payload_json), {
+      zone_id: 'zone-a', base_zone_revision: 9007199254740996, world_origin: { x: 0, y: -120.25 },
+    });
+    const zoneCanonical = await canonicalOperationBytes({
+      ...zoneOp, base_item_revision: zoneRev, access_generation: gen,
+    });
+    assert.equal(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub,
+      Buffer.from(zoneOp.signature_b64, 'base64url'), zoneCanonical), true);
+
+    // Tokenized nested move_canvas_item preserves item + parent zone UInt64 revisions and verifies ECDSA
+    const cardBuilt = await guest.signZoneCommand(
+      catalog,
+      { action: 'move_canvas_item', item_id: 'card-1', target_world_origin: { x: 60.5, y: -0 } },
+      { dragToken: '3', expectedItemRevision: itemRev, expectedZoneId: 'zone-a', expectedZoneRevision: zoneRev },
+    );
+    const cardEnv = JSON.parse(new TextDecoder().decode(cardBuilt.frame));
+    assert.equal(cardEnv.type, 'SPACE_ZONE_COMMAND');
+    assert.equal(cardEnv.drag_token, '3');
+    assert.match(cardEnv.operation, /"base_item_revision":9007199254740997,"access_generation":18446744073709551615}/);
+    const cardOp = JSON.parse(cardEnv.operation);
+    assert.equal('drag_token' in cardOp, false);
+    assert.equal('sequence' in cardOp, false);
+    assert.match(cardOp.payload_json, /"base_zone_revision":9007199254740995/);
+    assert.match(cardOp.payload_json, /"expected_zone_id":"zone-a"/);
+    assert.match(cardOp.payload_json, /"target_world_origin":\{"x":60\.5,"y":0\}/);
+    const cardCanonical = await canonicalOperationBytes({
+      ...cardOp, base_item_revision: itemRev, access_generation: gen,
+    });
+    assert.equal(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub,
+      Buffer.from(cardOp.signature_b64, 'base64url'), cardCanonical), true);
+
+    // Invalid tokens and non-object options rejected without fallback
+    for (const badToken of ['', '0', '01', '9007199254740992', undefined, null, 2]) {
+      await assert.rejects(() => guest.signZoneCommand(
+        catalog,
+        { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: 1, y: 2 } },
+        { dragToken: badToken as string },
+      ));
+    }
+    await assert.rejects(() => guest.signZoneCommand(
+      catalog,
+      { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: 1, y: 2 } },
+      null as unknown as { dragToken: string },
+    ));
+
+    // All non-move zone actions rejected when drag options are passed
+    for (const cmd of [
+      { action: 'create_zone' as const, zone_id: 'z-new', title: 'New', board_position: { x: 0, y: 0, width: 100, height: 100, z_index: 1 } },
+      { action: 'rename_zone' as const, zone_id: 'zone-a', title: 'Renamed' },
+      { action: 'dissolve_zone' as const, zone_id: 'zone-a' },
+      { action: 'put_item_in_zone' as const, item_id: 'loose-1', target_zone_id: 'zone-a' },
+      { action: 'transfer_item_zone' as const, item_id: 'card-1', source_zone_id: 'zone-a', target_zone_id: 'zone-b' },
+      { action: 'extract_item_from_zone' as const, item_id: 'card-1', source_zone_id: 'zone-a' },
+    ]) {
+      await assert.rejects(() => guest.signZoneCommand(catalog, cmd, { dragToken: '2' }));
+    }
+
+    // Coordinates outside ±1e7, stale revisions/parent, and missing capability flags rejected
+    await assert.rejects(() => guest.signZoneCommand(
+      catalog, { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: 10000001, y: 0 } }, { dragToken: '2' },
+    ));
+    await assert.rejects(() => guest.signZoneCommand(
+      catalog, { action: 'move_canvas_item', item_id: 'card-1', target_world_origin: { x: 0, y: -10000001 } }, { dragToken: '3' },
+    ));
+    await assert.rejects(() => guest.signZoneCommand(
+      catalog, { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: 1, y: 2 } },
+      { dragToken: '2', expectedZoneRevision: '9007199254740994' },
+    ));
+    await assert.rejects(() => guest.signZoneCommand(
+      catalog, { action: 'move_canvas_item', item_id: 'card-1', target_world_origin: { x: 1, y: 2 } },
+      { dragToken: '3', expectedItemRevision: '9007199254740996' },
+    ));
+    await assert.rejects(() => guest.signZoneCommand(
+      catalog, { action: 'move_canvas_item', item_id: 'card-1', target_world_origin: { x: 1, y: 2 } },
+      { dragToken: '3', expectedZoneId: 'zone-b' },
+    ));
+    await assert.rejects(() => guest.signZoneCommand(
+      catalog, { action: 'move_canvas_item', item_id: 'card-1', target_world_origin: { x: 1, y: 2 } },
+      { dragToken: '3', expectedZoneRevision: '9007199254740994' },
+    ));
+    for (const patch of [
+      { cursor_version: undefined },
+      { drag_version: undefined },
+      { zone_drag_version: undefined },
+      { zone_drag_version: '1' as unknown as number },
+      { zone_drag_version: true as unknown as number },
+      { zone_drag_version: 2 },
+    ]) {
+      await assert.rejects(() => guest.signZoneCommand(
+        { ...catalog, ...patch },
+        { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: 1, y: 2 } },
+        { dragToken: '2' },
+      ));
+    }
+
+    // Disconnect during async signing rejects
+    const origSign = crypto.subtle.sign.bind(crypto.subtle);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => {
+      crypto.subtle.sign = (async (...args: Parameters<typeof crypto.subtle.sign>) => {
+        resolve();
+        await gate;
+        return origSign(...args);
+      }) as typeof crypto.subtle.sign;
+    });
+    try {
+      const p = guest.signZoneCommand(
+        catalog, { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: 1, y: 2 } }, { dragToken: '2' },
+      );
+      await started;
+      guest.close();
+      release();
+      await assert.rejects(p);
+    } finally {
+      crypto.subtle.sign = origSign;
+    }
+
+    // Viewer role rejected
+    const viewerBus = new EventEmitter();
+    const viewerOut = on(viewerBus, 'msg');
+    const viewerSock = { send: (raw: string) => viewerBus.emit('msg', JSON.parse(raw)), close() {} };
+    const viewerIn = (msg: unknown) => (viewerSock as unknown as { onmessage: (e: { data: string }) => void })
+      .onmessage({ data: JSON.stringify(msg) });
+    const viewer = joinSpaceGuest(link, 'Viewer', '0021', () => {}, () => viewerSock as unknown as WebSocket);
+    t.after(viewer.close);
+    viewerIn({ type: 'CHALLENGE', nonce: '0'.repeat(64) });
+    const vReq = (await viewerOut.next()).value[0];
+    viewerIn({ type: 'SPACE_JOIN_PENDING', peerId: vReq.deviceId, iceServers: [] });
+    viewerIn({ type: 'SPACE_ADMITTED', role: 'viewer', peerId: vReq.deviceId, organizerDeviceId: 'host', organizerPublicKeyB64: 'key' });
+    await assert.rejects(() => viewer.signZoneCommand(
+      catalog, { action: 'move_zone', zone_id: 'zone-a', world_origin: { x: 1, y: 2 } }, { dragToken: '2' },
+    ));
+  });

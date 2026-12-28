@@ -37,6 +37,13 @@ export type SpaceZoneCommandInput =
   | { action: 'extract_item_from_zone'; item_id: string; source_zone_id: string; target_world_origin?: SpaceCanvasPoint | null }
   | { action: 'move_canvas_item'; item_id: string; target_world_origin: SpaceCanvasPoint };
 
+export interface SpaceZoneDragFinishOptions {
+  dragToken: string;
+  expectedZoneRevision?: string;
+  expectedItemRevision?: string;
+  expectedZoneId?: string | null;
+}
+
 export interface PreparedSpaceZoneCommand {
   id: string;
   frame: Uint8Array<ArrayBuffer>;
@@ -66,6 +73,9 @@ interface CatalogZoneLike {
 interface CatalogForZoneCommand {
   catalog_version?: number;
   zone_commands_version?: number;
+  cursor_version?: number;
+  drag_version?: number;
+  zone_drag_version?: number;
   space_id?: string;
   access_generation?: string;
   zones: CatalogZoneLike[];
@@ -357,7 +367,11 @@ export function joinSpaceGuest(
       if (ended || !organizerId || !publicKeyB64) return undefined;
       return { spaceId, deviceId, publicKeyB64 };
     },
-    async signZoneCommand(catalog: CatalogForZoneCommand, command: SpaceZoneCommandInput): Promise<PreparedSpaceZoneCommand> {
+    async signZoneCommand(
+      catalog: CatalogForZoneCommand,
+      command: SpaceZoneCommandInput,
+      options?: SpaceZoneDragFinishOptions,
+    ): Promise<PreparedSpaceZoneCommand> {
       if (ended || !organizerId || !signingKey || !publicKeyB64 || role !== 'member') {
         throw new Error('Only admitted members may edit zones');
       }
@@ -374,6 +388,19 @@ export function joinSpaceGuest(
         throw new Error('Invalid zone command');
       }
       const action = command.action;
+      const hasDragOptions = options !== undefined;
+      let dragToken: string | undefined;
+      if (hasDragOptions) {
+        if (!isPlainObject(options)) throw new Error('Invalid drag finish options');
+        if (!isDragToken(options.dragToken)) throw new Error('Invalid drag token');
+        dragToken = options.dragToken;
+        if (action !== 'move_zone' && action !== 'move_canvas_item') {
+          throw new Error('drag_token is only allowed for move_zone and move_canvas_item');
+        }
+        if (catalog.cursor_version !== 1 || catalog.drag_version !== 1 || catalog.zone_drag_version !== 1) {
+          throw new Error('Catalog does not support zone drag');
+        }
+      }
       let targetItemId: string | undefined;
       let baseItemRevision: string;
       let payloadJson: string;
@@ -409,6 +436,14 @@ export function joinSpaceGuest(
         case 'move_zone': {
           const zone = findUniqueZone(catalog.zones, command.zone_id);
           const worldOrigin = copyPoint(command.world_origin, 'world_origin');
+          if (hasDragOptions) {
+            if (Math.abs(worldOrigin.x) > 1e7 || Math.abs(worldOrigin.y) > 1e7) {
+              throw new Error('Drag coordinates out of range');
+            }
+            if (options.expectedZoneRevision !== undefined && options.expectedZoneRevision !== zone.revision) {
+              throw new Error('Zone revision changed');
+            }
+          }
           targetItemId = undefined;
           baseItemRevision = zone.revision;
           payloadJson = serializeJsonObject([
@@ -496,10 +531,26 @@ export function joinSpaceGuest(
           const targetWorldOrigin = copyPoint(command.target_world_origin, 'target_world_origin');
           let expectedZoneId: string | undefined;
           let baseZoneRevision: RawUint64 | undefined;
+          let resolvedZoneRev: string | undefined;
           if (item.zoneId !== null) {
             const zone = findUniqueZone(catalog.zones, item.zoneId);
             expectedZoneId = zone.zoneId;
+            resolvedZoneRev = zone.revision;
             baseZoneRevision = rawUint64(zone.revision);
+          }
+          if (hasDragOptions) {
+            if (Math.abs(targetWorldOrigin.x) > 1e7 || Math.abs(targetWorldOrigin.y) > 1e7) {
+              throw new Error('Drag coordinates out of range');
+            }
+            if (options.expectedItemRevision !== undefined && options.expectedItemRevision !== item.revision) {
+              throw new Error('Item revision changed');
+            }
+            if ('expectedZoneId' in options && (options.expectedZoneId ?? null) !== item.zoneId) {
+              throw new Error('Item parent zone changed');
+            }
+            if (options.expectedZoneRevision !== undefined && options.expectedZoneRevision !== resolvedZoneRev) {
+              throw new Error('Zone revision changed');
+            }
           }
           targetItemId = item.itemId;
           baseItemRevision = item.revision;
@@ -539,7 +590,10 @@ export function joinSpaceGuest(
         ['base_item_revision', rawUint64(baseItemRevision)],
         ['access_generation', rawUint64(accessGeneration)],
       ]);
-      const frame = utf8Encode(JSON.stringify({ type: 'SPACE_ZONE_COMMAND', operation }));
+      const envelope = hasDragOptions
+        ? { type: 'SPACE_ZONE_COMMAND', operation, drag_token: dragToken }
+        : { type: 'SPACE_ZONE_COMMAND', operation };
+      const frame = utf8Encode(JSON.stringify(envelope));
       if (frame.byteLength > 4096) throw new Error('Zone command frame too large');
       return { id: opId, frame, spaceId, deviceId, publicKeyB64: activePub, accessGeneration };
     },

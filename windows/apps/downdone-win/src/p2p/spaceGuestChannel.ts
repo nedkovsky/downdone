@@ -16,9 +16,11 @@ import type {
   SpaceCanvasPoint,
   SpaceGuestEvent,
   SpaceZoneCommandInput,
+  SpaceZoneDragFinishOptions,
 } from './spaceGuest.ts';
 
 export { canMoveCard } from './spaceGuest.ts';
+export type SpaceCatalogZone = SpaceCatalog['zones'][number];
 export type {
   DragActiveSnapshot,
   DragClock,
@@ -29,6 +31,7 @@ export type {
   SpaceCanvasPoint,
   SpaceCatalog,
   SpaceZoneCommandInput,
+  SpaceZoneDragFinishOptions,
 };
 
 type MoveStatus = 'applied' | 'duplicate' | 'conflict' | 'denied';
@@ -64,9 +67,34 @@ function isUint64(value: unknown): value is string {
   return typeof value === 'string' && UINT64_RE.test(value) && BigInt(value) <= 18446744073709551615n;
 }
 
-function isNonBlankIdentifier(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.trim().length > 0 &&
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 &&
     !/[|\x00-\x1f\x7f]/.test(value) && utf8.encode(value).byteLength <= 128;
+}
+
+function isNonBlankIdentifier(value: unknown): value is string {
+  return isIdentifier(value) && value.trim().length > 0;
+}
+
+function isValidGeometry(row: Record<string, unknown>): boolean {
+  return typeof row.board_x === 'number' && Number.isFinite(row.board_x) &&
+    typeof row.board_y === 'number' && Number.isFinite(row.board_y) &&
+    typeof row.board_width === 'number' && Number.isFinite(row.board_width) && row.board_width > 0 &&
+    typeof row.board_height === 'number' && Number.isFinite(row.board_height) && row.board_height > 0 &&
+    typeof row.board_z_index === 'number' && Number.isSafeInteger(row.board_z_index);
+}
+
+function supportsZoneDragCatalog(catalog: SpaceCatalog | undefined): catalog is SpaceCatalog {
+  return !!catalog &&
+    catalog.catalog_version === 2 &&
+    catalog.zone_commands_version === 1 &&
+    catalog.cursor_version === 1 &&
+    catalog.drag_version === 1 &&
+    catalog.zone_drag_version === 1;
 }
 
 function parseSpaceZoneResult(
@@ -140,6 +168,9 @@ export function connectSpaceGuest(
   let zoneSigning = false;
   let latestRevision = -1n;
   let epoch = 0;
+  // A downgrade followed by an upgrade can restore identical capabilities
+  // while an async signature still belongs to the previous subscription.
+  let dragSubscriptionEpoch = 0;
   let pendingMove: { id: string; timer: ReturnType<typeof setTimeout> } | undefined;
   let pendingZone: {
     id: string;
@@ -238,7 +269,12 @@ export function connectSpaceGuest(
         }
         latestCatalog = catalog;
         cursors?.sync(catalog);
+        const wasSubscribed = drags?.subscribed();
+        const hadZoneDrag = drags?.zoneDragSubscribed();
         drags?.sync(catalog);
+        if (wasSubscribed !== drags?.subscribed() || hadZoneDrag !== drags?.zoneDragSubscribed()) {
+          dragSubscriptionEpoch++;
+        }
         notify({ type: 'catalog', catalog });
         const entry = pendingZone;
         if (entry?.ack && latestRevision >= entry.targetRevision) {
@@ -289,7 +325,7 @@ export function connectSpaceGuest(
         current: () => !ended && pc === peer && channel !== undefined && channel.readyState === 'open',
         onCursor: cursor => notify({ type: 'cursor', cursor }),
         onMessage: data => (ended || pc !== peer || !drags ? false : (drags.receivePreview(data) || isDragPreviewFrame(data))),
-        onDetach: () => { drags?.reset(); },
+        onDetach: () => { if (!ended && pc === peer) drags?.reset(); },
       });
       drags = createDragGuest({
         selfId: event.deviceId,
@@ -305,6 +341,7 @@ export function connectSpaceGuest(
         isPreviewOpen: () => cursors?.isOpen() ?? false,
         isUnorderedAttached: () => cursors?.isAttached() ?? false,
         onDrag: drag => { notify({ type: 'drag', drag }); },
+        zoneDrag: true,
       }, options?.dragClock);
       peer.ondatachannel = e => { if (!ended && pc === peer) accept(e.channel); };
       peer.onconnectionstatechange = () => {
@@ -346,7 +383,7 @@ export function connectSpaceGuest(
   }
   function resolveCurrentLooseCard(item: SpaceCatalog['items'][number]) {
     const catalog = reader?.currentCatalog();
-    if (!catalog || !item || item.deleted || item.zone_id != null ||
+    if (!catalog || !isPlainObject(item) || item.deleted || item.zone_id != null ||
         (item.space_id !== undefined && item.space_id !== signal.spaceId)) return null;
     const cur = catalog.items.find(row => row?.item_id === item.item_id);
     if (!cur || cur.deleted || cur.zone_id != null ||
@@ -356,6 +393,70 @@ export function connectSpaceGuest(
       return null;
     }
     return cur;
+  }
+  function resolveCurrentZone(zone: SpaceCatalogZone) {
+    const catalog = reader?.currentCatalog();
+    if (!catalog || !isPlainObject(zone) || 'item_id' in zone) return null;
+    const input = zone as unknown as Record<string, unknown>;
+    if (input.space_id !== undefined && input.space_id !== signal.spaceId) return null;
+    if (!isNonBlankIdentifier(zone.zone_id) || !isUint64(zone.revision) || zone.revision === '0') return null;
+    let cur: SpaceCatalogZone | undefined;
+    for (const entry of catalog.zones) {
+      if (entry?.zone_id === zone.zone_id) {
+        if (cur) return null;
+        cur = entry;
+      }
+    }
+    if (!cur || cur.revision !== zone.revision || !isValidGeometry(cur as unknown as Record<string, unknown>)) {
+      return null;
+    }
+    return { catalog, zone: cur };
+  }
+  function resolveCurrentNestedCard(
+    item: SpaceCatalog['items'][number],
+    parentZone?: SpaceCatalogZone | string,
+  ) {
+    const catalog = reader?.currentCatalog();
+    if (!catalog || !isPlainObject(item) || item.deleted || item.zone_id == null) return null;
+    if (item.space_id !== undefined && item.space_id !== signal.spaceId) return null;
+    if (!isIdentifier(item.item_id) || !isNonBlankIdentifier(item.zone_id)) return null;
+    let cur: SpaceCatalog['items'][number] | undefined;
+    for (const entry of catalog.items) {
+      if (entry?.item_id === item.item_id) {
+        if (cur) return null;
+        cur = entry;
+      }
+    }
+    if (!cur || cur.deleted || cur.zone_id !== item.zone_id) return null;
+    const itemRevision = cur.item_revision;
+    if (!isUint64(itemRevision) || itemRevision !== item.item_revision ||
+        cur.access_generation !== catalog.access_generation ||
+        item.access_generation !== catalog.access_generation ||
+        !isValidGeometry(cur)) {
+      return null;
+    }
+    let zone: SpaceCatalogZone | undefined;
+    for (const entry of catalog.zones) {
+      if (entry?.zone_id === cur.zone_id) {
+        if (zone) return null;
+        zone = entry;
+      }
+    }
+    if (!zone || !isUint64(zone.revision) || zone.revision === '0' ||
+        !isValidGeometry(zone as unknown as Record<string, unknown>)) {
+      return null;
+    }
+    if (parentZone !== undefined) {
+      if (typeof parentZone === 'string') {
+        if (parentZone !== zone.revision) return null;
+      } else {
+        if (!isPlainObject(parentZone) || 'item_id' in parentZone) return null;
+        const parentInput = parentZone as unknown as Record<string, unknown>;
+        if (parentInput.space_id !== undefined && parentInput.space_id !== signal.spaceId) return null;
+        if (parentZone.zone_id !== zone.zone_id || parentZone.revision !== zone.revision) return null;
+      }
+    }
+    return { catalog, item: cur, itemRevision, zone };
   }
   async function move(item: SpaceCatalog['items'][number], x: number, y: number) {
     const startDc = channel;
@@ -382,11 +483,24 @@ export function connectSpaceGuest(
       signing = false;
     }
   }
-  function beginDrag(item: SpaceCatalog['items'][number]) {
+  function beginDrag(item: SpaceCatalog['items'][number], parentZone?: SpaceCatalogZone) {
     if (ended || role !== 'member' || !channel || channel.readyState !== 'open' || !drags) return false;
+    if (isPlainObject(item) && item.zone_id != null) {
+      if (!drags.zoneDragSubscribed()) return false;
+      const resolved = resolveCurrentNestedCard(item, parentZone);
+      if (!resolved) return false;
+      return drags.begin(resolved.item);
+    }
     const cur = resolveCurrentLooseCard(item);
     if (!cur) return false;
     return drags.begin(cur);
+  }
+  function beginZoneDrag(zone: SpaceCatalogZone) {
+    if (ended || role !== 'member' || !channel || channel.readyState !== 'open' || !drags ||
+        !drags.zoneDragSubscribed()) return false;
+    const resolved = resolveCurrentZone(zone);
+    if (!resolved) return false;
+    return drags.beginZone(resolved.zone);
   }
   function previewDrag(token: string, x: number, y: number) {
     if (ended || role !== 'member' || !channel || channel.readyState !== 'open' || !drags) return false;
@@ -402,6 +516,7 @@ export function connectSpaceGuest(
     }
     const startDc = channel;
     const startDrags = drags;
+    const subscriptionEpoch = dragSubscriptionEpoch;
     const startEpoch = epoch;
     if (ended || role !== 'member' || signing || pendingMove || zoneSigning || pendingZone ||
         !startDc || startDc.readyState !== 'open' || !startDrags || !startDrags.subscribed()) {
@@ -418,7 +533,7 @@ export function connectSpaceGuest(
       const still = resolveCurrentLooseCard(cur);
       if (ended || epoch !== startEpoch || role !== 'member' || channel !== startDc ||
           startDc.readyState !== 'open' || pendingMove || zoneSigning || pendingZone ||
-          drags !== startDrags || !startDrags.subscribed() || startDrags.generation() !== startGen ||
+          subscriptionEpoch !== dragSubscriptionEpoch || drags !== startDrags || !startDrags.subscribed() || startDrags.generation() !== startGen ||
           !still || still.item_revision !== cur.item_revision || still.access_generation !== startGen ||
           !startDrags.canFinish(still, x, y, dragToken) ||
           frame.byteLength === 0 || frame.byteLength > zoneFrameLimit()) {
@@ -435,16 +550,157 @@ export function connectSpaceGuest(
       signing = false;
     }
   }
+  async function finishZoneDrag(
+    zone: SpaceCatalogZone,
+    x: number,
+    y: number,
+    dragToken: string,
+  ): Promise<SpaceZoneCommandOutcome> {
+    if (!isDragToken(dragToken)) {
+      throw new Error('Invalid drag token');
+    }
+    if (typeof x !== 'number' || typeof y !== 'number' ||
+        !Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 1e7 || Math.abs(y) > 1e7) {
+      throw new Error('Drag coordinates out of range');
+    }
+    const startDc = channel;
+    const startDrags = drags;
+    const subscriptionEpoch = dragSubscriptionEpoch;
+    const startEpoch = epoch;
+    const identity = signal.sessionIdentity();
+    const catalog = reader?.currentCatalog();
+    if (ended || role !== 'member' || !identity || identity.spaceId !== signal.spaceId ||
+        signing || pendingMove || zoneSigning || pendingZone ||
+        !startDc || startDc.readyState !== 'open' ||
+        reader?.canSendZoneCommands() !== true || !supportsZoneDragCatalog(catalog) ||
+        !startDrags || !startDrags.subscribed() || !startDrags.zoneDragSubscribed()) {
+      throw new Error('Zone drag finish is unavailable');
+    }
+    const startGen = startDrags.generation();
+    const resolved = resolveCurrentZone(zone);
+    if (!resolved || !startGen || catalog.access_generation !== startGen ||
+        !startDrags.canFinishZone(resolved.zone, x, y, dragToken)) {
+      throw new Error('Zone cannot finish drag');
+    }
+    zoneSigning = true;
+    let built: PreparedSpaceZoneCommand;
+    try {
+      built = await signal.signZoneCommand(
+        catalog,
+        { action: 'move_zone', zone_id: resolved.zone.zone_id, world_origin: { x, y } },
+        { dragToken, expectedZoneRevision: resolved.zone.revision },
+      );
+    } finally {
+      zoneSigning = false;
+    }
+    const currentIdentity = signal.sessionIdentity();
+    const currentCatalog = reader?.currentCatalog();
+    const still = resolveCurrentZone(resolved.zone);
+    if (ended || epoch !== startEpoch || role !== 'member' || !currentIdentity ||
+        currentIdentity.spaceId !== identity.spaceId ||
+        currentIdentity.deviceId !== identity.deviceId ||
+        currentIdentity.publicKeyB64 !== identity.publicKeyB64 ||
+        channel !== startDc || startDc.readyState !== 'open' ||
+        signing || pendingMove || pendingZone ||
+        reader?.canSendZoneCommands() !== true || !supportsZoneDragCatalog(currentCatalog) ||
+        subscriptionEpoch !== dragSubscriptionEpoch || drags !== startDrags || !startDrags.subscribed() || !startDrags.zoneDragSubscribed() ||
+        startDrags.generation() !== startGen || currentCatalog.access_generation !== startGen ||
+        !still || still.catalog !== currentCatalog ||
+        still.zone.zone_id !== resolved.zone.zone_id ||
+        still.zone.revision !== resolved.zone.revision ||
+        !startDrags.canFinishZone(still.zone, x, y, dragToken)) {
+      throw new Error('Session or zone changed during drag finish signing');
+    }
+    const prepared: PreparedSpaceZoneCommand = {
+      ...built,
+      frame: new Uint8Array(built.frame) as Uint8Array<ArrayBuffer>,
+    };
+    return dispatchPreparedZone(prepared, startDc, startEpoch);
+  }
+  async function finishItemDrag(
+    item: SpaceCatalog['items'][number],
+    x: number,
+    y: number,
+    dragToken: string,
+    parentZone?: SpaceCatalogZone | string,
+  ): Promise<SpaceZoneCommandOutcome> {
+    if (!isDragToken(dragToken)) {
+      throw new Error('Invalid drag token');
+    }
+    if (typeof x !== 'number' || typeof y !== 'number' ||
+        !Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 1e7 || Math.abs(y) > 1e7) {
+      throw new Error('Drag coordinates out of range');
+    }
+    const startDc = channel;
+    const startDrags = drags;
+    const subscriptionEpoch = dragSubscriptionEpoch;
+    const startEpoch = epoch;
+    const identity = signal.sessionIdentity();
+    const catalog = reader?.currentCatalog();
+    if (ended || role !== 'member' || !identity || identity.spaceId !== signal.spaceId ||
+        signing || pendingMove || zoneSigning || pendingZone ||
+        !startDc || startDc.readyState !== 'open' ||
+        reader?.canSendZoneCommands() !== true || !supportsZoneDragCatalog(catalog) ||
+        !startDrags || !startDrags.subscribed() || !startDrags.zoneDragSubscribed()) {
+      throw new Error('Item drag finish is unavailable');
+    }
+    const startGen = startDrags.generation();
+    const resolved = resolveCurrentNestedCard(item, parentZone);
+    if (!resolved || !startGen || catalog.access_generation !== startGen ||
+        !startDrags.canFinish(resolved.item, x, y, dragToken)) {
+      throw new Error('Item cannot finish drag');
+    }
+    zoneSigning = true;
+    let built: PreparedSpaceZoneCommand;
+    try {
+      built = await signal.signZoneCommand(
+        catalog,
+        { action: 'move_canvas_item', item_id: resolved.item.item_id, target_world_origin: { x, y } },
+        {
+          dragToken,
+          expectedItemRevision: resolved.itemRevision,
+          expectedZoneId: resolved.zone.zone_id,
+          expectedZoneRevision: resolved.zone.revision,
+        },
+      );
+    } finally {
+      zoneSigning = false;
+    }
+    const currentIdentity = signal.sessionIdentity();
+    const currentCatalog = reader?.currentCatalog();
+    const still = resolveCurrentNestedCard(resolved.item, resolved.zone);
+    if (ended || epoch !== startEpoch || role !== 'member' || !currentIdentity ||
+        currentIdentity.spaceId !== identity.spaceId ||
+        currentIdentity.deviceId !== identity.deviceId ||
+        currentIdentity.publicKeyB64 !== identity.publicKeyB64 ||
+        channel !== startDc || startDc.readyState !== 'open' ||
+        signing || pendingMove || pendingZone ||
+        reader?.canSendZoneCommands() !== true || !supportsZoneDragCatalog(currentCatalog) ||
+        subscriptionEpoch !== dragSubscriptionEpoch || drags !== startDrags || !startDrags.subscribed() || !startDrags.zoneDragSubscribed() ||
+        startDrags.generation() !== startGen || currentCatalog.access_generation !== startGen ||
+        !still || still.catalog !== currentCatalog ||
+        !startDrags.canFinish(still.item, x, y, dragToken)) {
+      throw new Error('Session or item changed during drag finish signing');
+    }
+    const prepared: PreparedSpaceZoneCommand = {
+      ...built,
+      frame: new Uint8Array(built.frame) as Uint8Array<ArrayBuffer>,
+    };
+    return dispatchPreparedZone(prepared, startDc, startEpoch);
+  }
   function activeDrags(): DragActiveSnapshot[] {
     return ended || !drags ? [] : drags.activeDrags();
   }
   function dragPosition(itemOrId: string | SpaceCatalog['items'][number]): DragDisplayPosition | null {
     if (ended) return null;
     // A retained row may no longer exist in the current room or snapshot.
-    if (typeof itemOrId !== 'string' && itemOrId?.space_id !== undefined &&
-        itemOrId.space_id !== signal.spaceId) return null;
-    const itemId = typeof itemOrId === 'string' ? itemOrId : itemOrId?.item_id;
-    const item = latestCatalog?.items.find(row => row.item_id === itemId && !row.deleted);
+    if (typeof itemOrId !== 'string') {
+      if (!isPlainObject(itemOrId)) return null;
+      if (itemOrId.space_id !== undefined && itemOrId.space_id !== signal.spaceId) return null;
+    }
+    const itemId = typeof itemOrId === 'string' ? itemOrId : itemOrId.item_id;
+    if (!isIdentifier(itemId)) return null;
+    const item = latestCatalog?.items.find(row => row?.item_id === itemId && !row.deleted);
     if (!item) return null;
     const pos = drags?.displayPosition(item);
     if (pos) return pos;
@@ -454,8 +710,32 @@ export function connectSpaceGuest(
     }
     return null;
   }
+  function zoneDragPosition(zoneOrId: string | SpaceCatalogZone): DragDisplayPosition | null {
+    if (ended) return null;
+    if (typeof zoneOrId === 'string') {
+      if (!isNonBlankIdentifier(zoneOrId)) return null;
+    } else {
+      if (!isPlainObject(zoneOrId) || 'item_id' in zoneOrId) return null;
+      const input = zoneOrId as unknown as Record<string, unknown>;
+      if (input.space_id !== undefined && input.space_id !== signal.spaceId) return null;
+      if (!isNonBlankIdentifier(zoneOrId.zone_id)) return null;
+    }
+    const zoneId = typeof zoneOrId === 'string' ? zoneOrId : zoneOrId.zone_id;
+    const zone = latestCatalog?.zones.find(row => row?.zone_id === zoneId);
+    if (!zone) return null;
+    const pos = drags?.displayZonePosition(zone);
+    if (pos) return pos;
+    if (typeof zone.board_x === 'number' && Number.isFinite(zone.board_x) &&
+        typeof zone.board_y === 'number' && Number.isFinite(zone.board_y)) {
+      return { x: zone.board_x, y: zone.board_y, dragging: false, token: null, peer_id: null };
+    }
+    return null;
+  }
   function dragSubscribed() {
     return !ended && (drags?.subscribed() ?? false);
+  }
+  function zoneDragSubscribed() {
+    return !ended && (drags?.zoneDragSubscribed() ?? false);
   }
   function finishZone(sourceChannel: RTCDataChannel, result: { id: string; status: SpaceZoneCommandStatus; revision?: string }) {
     const entry = pendingZone;
@@ -496,6 +776,9 @@ export function connectSpaceGuest(
   function canSendZoneCommands() {
     return !ended && role === 'member' && channel?.readyState === 'open' &&
       !signing && !pendingMove && !zoneSigning && !pendingZone && !!signal.sessionIdentity() && reader?.canSendZoneCommands() === true;
+  }
+  function canFinishZoneDrag() {
+    return canSendZoneCommands() && zoneDragSubscribed() && supportsZoneDragCatalog(reader?.currentCatalog());
   }
   function dispatchPreparedZone(prepared: PreparedSpaceZoneCommand, dc: RTCDataChannel, startEpoch: number): Promise<SpaceZoneCommandOutcome> {
     if (prepared.frame.byteLength === 0 || prepared.frame.byteLength > zoneFrameLimit()) {
@@ -601,8 +884,9 @@ export function connectSpaceGuest(
     return dispatchPreparedZone(snapshot, dc, epoch);
   }
   return {
-    close: () => end('CANCELLED'), refresh, move, canSendZoneCommands, sendZoneCommand, retryZoneCommand,
-    beginDrag, previewDrag, cancelDrag, finishDrag, activeDrags, dragPosition, dragSubscribed,
+    close: () => end('CANCELLED'), refresh, move, canSendZoneCommands, canFinishZoneDrag, sendZoneCommand, retryZoneCommand,
+    beginDrag, beginZoneDrag, previewDrag, cancelDrag, finishDrag, finishZoneDrag, finishItemDrag,
+    activeDrags, dragPosition, zoneDragPosition, dragSubscribed, zoneDragSubscribed,
     publishCursor: (x: number, y: number) => cursors?.publish(x, y) ?? false,
     hideCursor: () => cursors?.hide() ?? false,
   };
