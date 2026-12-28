@@ -131,19 +131,21 @@ fn rust_signing_and_grant_security_checks() {
     assert_eq!(wrong_key_err, SpaceCryptoError::InvalidSignature);
 
     // Reject expired grant
-    let expired_err = verify_transfer_grant_default(
-        &bundle.transfer_grant,
-        &bundle.organizer_public_key_b64,
-        "space-board-002",
-        2,
-        "dev-win-001",
-        "dev-mac-002",
-        "item-file-002",
-        "v1-104857600",
-        bundle.transfer_grant.expires_at_ms + 1,
-    )
-    .unwrap_err();
-    assert_eq!(expired_err, SpaceCryptoError::ExpiredGrant);
+    for instant in [bundle.transfer_grant.issued_at_ms - 1, bundle.transfer_grant.expires_at_ms, bundle.transfer_grant.expires_at_ms + 1] {
+        let expired_err = verify_transfer_grant_default(
+            &bundle.transfer_grant,
+            &bundle.organizer_public_key_b64,
+            "space-board-002",
+            2,
+            "dev-win-001",
+            "dev-mac-002",
+            "item-file-002",
+            "v1-104857600",
+            instant,
+        )
+        .unwrap_err();
+        assert_eq!(expired_err, SpaceCryptoError::ExpiredGrant);
+    }
 
     // Reject wrong space & stale generation
     assert_eq!(
@@ -226,12 +228,37 @@ fn rust_signing_and_grant_security_checks() {
 
     // Replay guard
     let replay_guard = SpaceGrantReplayGuard::new();
-    replay_guard
-        .redeem(&bundle.transfer_grant, 1_765_700_650_000)
+    let context = downdone_core::spaces::crypto::SpaceTransferContext {
+        organizer_device_id: "dev-org-001",
+        organizer_public_key_b64: &bundle.organizer_public_key_b64,
+        space_id: "space-board-002",
+        access_generation: 2,
+        space_expiry: None,
+        owner_device_id: "dev-win-001",
+        requester_device_id: "dev-mac-002",
+        item_id: "item-file-002",
+        content_version: "v1-104857600",
+        transfer_id: "xfer-001",
+    };
+    for (transfer, org, expiry) in [
+        ("other", "dev-org-001", None),
+        ("xfer-001", "other", None),
+        ("xfer-001", "dev-org-001", Some(1_765_700_700_000)),
+    ] {
+        let invalid = downdone_core::spaces::crypto::SpaceTransferContext {
+            transfer_id: transfer, organizer_device_id: org, space_expiry: expiry, ..context
+        };
+        assert_eq!(
+            invalid.accept(&bundle.transfer_grant, 1_765_700_650_000, &replay_guard),
+            Err(SpaceCryptoError::WrongTransferContext)
+        );
+    }
+    context
+        .accept(&bundle.transfer_grant, 1_765_700_650_000, &replay_guard)
         .expect("first redeem succeeds");
     assert_eq!(
-        replay_guard
-            .redeem(&bundle.transfer_grant, 1_765_700_650_001)
+        context
+            .accept(&bundle.transfer_grant, 1_765_700_650_001, &replay_guard)
             .unwrap_err(),
         SpaceCryptoError::GrantReplayDetected(bundle.transfer_grant.grant_id.clone())
     );

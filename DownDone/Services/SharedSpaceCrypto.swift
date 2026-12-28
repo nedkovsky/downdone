@@ -120,6 +120,7 @@ enum SharedSpaceCryptoError: Error, Equatable, Sendable {
     case wrongSpace
     case staleAccessGeneration(expected: UInt64, actual: UInt64)
     case wrongOwner
+    case wrongTransferContext
     case wrongRequester
     case wrongItem
     case wrongContentVersion
@@ -334,12 +335,14 @@ enum SharedSpaceCrypto {
             throw SharedSpaceCryptoError.wrongContentVersion
         }
 
-        let maxLeaseMs = limits.transferLeaseTTLSeconds * 1000
+        let maxLeaseSeconds = min(limits.transferLeaseTTLSeconds, SharedSpaceLimits.current.transferLeaseTTLSeconds)
+        guard grant.issuedAtMs >= 0, grant.expiresAtMs > grant.issuedAtMs,
+              maxLeaseSeconds > 0 else { throw SharedSpaceCryptoError.expiredGrant }
         let actualLeaseMs = grant.expiresAtMs - grant.issuedAtMs
-        guard actualLeaseMs >= 0 && actualLeaseMs <= maxLeaseMs else {
-            throw SharedSpaceCryptoError.leaseTooLong(actualMs: actualLeaseMs, maxMs: maxLeaseMs)
+        guard actualLeaseMs <= maxLeaseSeconds * 1000 else {
+            throw SharedSpaceCryptoError.leaseTooLong(actualMs: actualLeaseMs, maxMs: maxLeaseSeconds * 1000)
         }
-        guard nowMs <= grant.expiresAtMs else {
+        guard nowMs >= grant.issuedAtMs, nowMs < grant.expiresAtMs else {
             throw SharedSpaceCryptoError.expiredGrant
         }
     }
@@ -372,5 +375,34 @@ final class SharedSpaceGrantReplayGuard: @unchecked Sendable {
             throw SharedSpaceCryptoError.grantReplayDetected(grantId: grant.grantId)
         }
         seen[key] = grant.expiresAtMs
+    }
+}
+
+/// Built from the authenticated peer and the current publication, never from the grant.
+struct SpaceTransferContext: Sendable {
+    let organizerDeviceId: String
+    let organizerPublicKeyB64: String
+    let spaceId: String
+    let accessGeneration: UInt64
+    let spaceExpiry: Int64?
+    let ownerDeviceId: String
+    let requesterDeviceId: String
+    let itemId: String
+    let contentVersion: String
+    let transferId: String
+
+    func accept(_ grant: SpaceTransferGrant, nowMs: Int64, replay: SharedSpaceGrantReplayGuard) throws {
+        guard !transferId.isEmpty, !grant.grantId.isEmpty,
+              grant.transferId == transferId, grant.organizerDeviceId == organizerDeviceId,
+              grant.expiresAtMs <= (spaceExpiry ?? .max) else {
+            throw SharedSpaceCryptoError.wrongTransferContext
+        }
+        try SharedSpaceCrypto.verifyTransferGrant(
+            grant, organizerPublicKeyB64: organizerPublicKeyB64,
+            expectedSpaceId: spaceId, expectedAccessGeneration: accessGeneration,
+            expectedOwnerDeviceId: ownerDeviceId, expectedRequesterDeviceId: requesterDeviceId,
+            expectedItemId: itemId, expectedContentVersion: contentVersion, nowMs: nowMs
+        )
+        try replay.redeem(grant, nowMs: nowMs)
     }
 }

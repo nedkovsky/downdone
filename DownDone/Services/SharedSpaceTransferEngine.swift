@@ -92,6 +92,15 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
         self.limits = limits
     }
 
+    static func grantDeadline(nowMs: Int64, spaceExpiry: Int64?, limits: SharedSpaceLimits) throws -> Int64 {
+        let seconds = min(limits.transferLeaseTTLSeconds, SharedSpaceLimits.current.transferLeaseTTLSeconds)
+        guard nowMs >= 0, seconds > 0 else { throw SharedSpaceTransferError.leaseExpiredPaused }
+        let (end, overflow) = nowMs.addingReportingOverflow(seconds * 1000)
+        let deadline = min(spaceExpiry ?? .max, overflow ? .max : end)
+        guard deadline > nowMs else { throw SharedSpaceTransferError.leaseExpiredPaused }
+        return deadline
+    }
+
     /// Organizer issues a short-lived signed `SpaceTransferGrant` (`<= 120s`).
     /// Applies identical checks even if the organizer is requesting or owning the file.
     func issueTransferGrant(
@@ -153,7 +162,7 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
             contentVersion: fileMeta.contentVersion,
             transferId: transferId,
             issuedAtMs: nowMs,
-            expiresAtMs: nowMs + limits.transferLeaseTTLSeconds * 1000,
+            expiresAtMs: try Self.grantDeadline(nowMs: nowMs, spaceExpiry: doc.space.expiresAtMs, limits: limits),
             signatureB64: ""
         )
         return try organizerIdentity.signTransferGrant(unsigned)
@@ -276,7 +285,7 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
             contentVersion: fileMeta.contentVersion,
             transferId: transferId,
             issuedAtMs: nowMs,
-            expiresAtMs: nowMs + limits.transferLeaseTTLSeconds * 1000,
+            expiresAtMs: try Self.grantDeadline(nowMs: nowMs, spaceExpiry: doc.space.expiresAtMs, limits: limits),
             signatureB64: ""
         )
         return try organizerIdentity.signTransferGrant(unsigned)
@@ -567,7 +576,7 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
                 let latencyMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
                 throw SharedSpaceTransferError.revokedDuringTransfer(latencyMs: latencyMs)
             }
-            if nowProvider() > grant.expiresAtMs {
+            if nowProvider() >= grant.expiresAtMs {
                 if let cpURL = checkpointURL, cursor > 0 {
                     try saveCheckpoint(
                         spaceId: expectedSpaceId,

@@ -2565,6 +2565,29 @@ struct VerifyStage7Spaces {
         }
 
         do {
+            let g = bundle.transferGrant
+            for instant in [g.issuedAtMs - 1, g.expiresAtMs] {
+                do {
+                    try SharedSpaceCrypto.verifyTransferGrant(
+                        bundle.transferGrant,
+                        organizerPublicKeyB64: bundle.organizerPublicKeyB64,
+                        expectedSpaceId: "space-board-002",
+                        expectedAccessGeneration: 2,
+                        expectedOwnerDeviceId: "dev-win-001",
+                        expectedRequesterDeviceId: "dev-mac-002",
+                        expectedItemId: "item-file-002",
+                        expectedContentVersion: "v1-104857600",
+                        nowMs: instant
+                    )
+                    check(false, "grant outside lease rejected")
+                } catch SharedSpaceCryptoError.expiredGrant {
+                    check(true, "grant outside lease rejected")
+                }
+            }
+            for (now, expiry, expected) in [(Int64(10), Int64(11), Int64(11)), (.max - 1, .max, .max)] {
+                let end = try SharedSpaceTransferEngine.grantDeadline(nowMs: now, spaceExpiry: expiry, limits: .current)
+                check(end == expected, "grant deadline bounded by room and clock")
+            }
             try SharedSpaceCrypto.verifyTransferGrant(
                 bundle.transferGrant,
                 organizerPublicKeyB64: bundle.organizerPublicKeyB64,
@@ -2686,9 +2709,27 @@ struct VerifyStage7Spaces {
         }
 
         let replayGuard = SharedSpaceGrantReplayGuard()
-        try replayGuard.redeem(bundle.transferGrant, nowMs: 1_765_700_650_000)
+        func context(_ transfer: String, _ org: String, _ expiry: Int64?) -> SpaceTransferContext {
+            SpaceTransferContext(
+                organizerDeviceId: org, organizerPublicKeyB64: bundle.organizerPublicKeyB64,
+                spaceId: "space-board-002", accessGeneration: 2, spaceExpiry: expiry,
+                ownerDeviceId: "dev-win-001", requesterDeviceId: "dev-mac-002",
+                itemId: "item-file-002", contentVersion: "v1-104857600", transferId: transfer
+            )
+        }
+        for invalid in [context("other", "dev-org-001", nil), context("xfer-001", "other", nil),
+                        context("xfer-001", "dev-org-001", 1_765_700_700_000)] {
+            do {
+                try invalid.accept(bundle.transferGrant, nowMs: 1_765_700_650_000, replay: replayGuard)
+                check(false, "mismatched transfer context")
+            } catch SharedSpaceCryptoError.wrongTransferContext {
+                check(true, "mismatched transfer context rejected before redemption")
+            }
+        }
+        let validContext = context("xfer-001", "dev-org-001", nil)
+        try validContext.accept(bundle.transferGrant, nowMs: 1_765_700_650_000, replay: replayGuard)
         do {
-            try replayGuard.redeem(bundle.transferGrant, nowMs: 1_765_700_650_001)
+            try validContext.accept(bundle.transferGrant, nowMs: 1_765_700_650_001, replay: replayGuard)
             check(false, "duplicate grant redemption must fail")
         } catch SharedSpaceCryptoError.grantReplayDetected {
             check(true, "grant replay rejected")

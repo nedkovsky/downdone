@@ -383,6 +383,8 @@ pub enum SpaceCryptoError {
     StaleAccessGeneration { expected: u64, actual: u64 },
     #[error("wrong owner_device_id in grant")]
     WrongOwner,
+    #[error("wrong transfer context")]
+    WrongTransferContext,
     #[error("wrong requester_device_id in grant")]
     WrongRequester,
     #[error("wrong item_id in grant")]
@@ -614,15 +616,19 @@ pub fn verify_transfer_grant(
         return Err(SpaceCryptoError::WrongContentVersion);
     }
 
-    let max_lease_ms = limits.transfer_lease_ttl_seconds * 1000;
+    let seconds = limits.transfer_lease_ttl_seconds.min(super::limits::SPACE_LIMITS.transfer_lease_ttl_seconds);
+    if seconds <= 0 || grant.issued_at_ms < 0 || grant.expires_at_ms <= grant.issued_at_ms {
+        return Err(SpaceCryptoError::ExpiredGrant);
+    }
+    let max_lease_ms = seconds * 1000;
     let actual_lease_ms = grant.expires_at_ms - grant.issued_at_ms;
-    if actual_lease_ms < 0 || actual_lease_ms > max_lease_ms {
+    if actual_lease_ms > max_lease_ms {
         return Err(SpaceCryptoError::LeaseTooLong {
             actual_ms: actual_lease_ms,
             max_ms: max_lease_ms,
         });
     }
-    if now_ms > grant.expires_at_ms {
+    if now_ms < grant.issued_at_ms || now_ms >= grant.expires_at_ms {
         return Err(SpaceCryptoError::ExpiredGrant);
     }
     Ok(())
@@ -688,5 +694,42 @@ impl SpaceGrantReplayGuard {
         }
         seen.insert(key, grant.expires_at_ms);
         Ok(())
+    }
+}
+
+/// Built from the authenticated peer and the current publication, never from the grant.
+pub struct SpaceTransferContext<'a> {
+    pub organizer_device_id: &'a str,
+    pub organizer_public_key_b64: &'a str,
+    pub space_id: &'a str,
+    pub access_generation: u64,
+    pub space_expiry: Option<i64>,
+    pub owner_device_id: &'a str,
+    pub requester_device_id: &'a str,
+    pub item_id: &'a str,
+    pub content_version: &'a str,
+    pub transfer_id: &'a str,
+}
+
+impl SpaceTransferContext<'_> {
+    pub fn accept(
+        &self,
+        grant: &SpaceTransferGrant,
+        now_ms: i64,
+        replay: &SpaceGrantReplayGuard,
+    ) -> Result<(), SpaceCryptoError> {
+        if self.transfer_id.is_empty()
+            || grant.grant_id.is_empty()
+            || grant.transfer_id != self.transfer_id
+            || grant.organizer_device_id != self.organizer_device_id
+            || grant.expires_at_ms > self.space_expiry.unwrap_or(i64::MAX)
+        {
+            return Err(SpaceCryptoError::WrongTransferContext);
+        }
+        verify_transfer_grant_default(
+            grant, self.organizer_public_key_b64, self.space_id, self.access_generation,
+            self.owner_device_id, self.requester_device_id, self.item_id, self.content_version, now_ms,
+        )?;
+        replay.redeem(grant, now_ms)
     }
 }

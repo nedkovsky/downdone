@@ -230,7 +230,7 @@ impl<'a> SharedSpaceTransferEngine<'a> {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("xfer-{}", Uuid::new_v4())),
             issued_at_ms: now_ms,
-            expires_at_ms: now_ms + self.limits.transfer_lease_ttl_seconds * 1000,
+            expires_at_ms: grant_deadline(now_ms, doc.space.expires_at_ms, self.limits.transfer_lease_ttl_seconds)?,
             signature_b64: String::new(),
         };
         organizer_identity
@@ -414,7 +414,7 @@ impl<'a> SharedSpaceTransferEngine<'a> {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("xfer-{}", Uuid::new_v4())),
             issued_at_ms: now_ms,
-            expires_at_ms: now_ms + self.limits.transfer_lease_ttl_seconds * 1000,
+            expires_at_ms: grant_deadline(now_ms, doc.space.expires_at_ms, self.limits.transfer_lease_ttl_seconds)?,
             signature_b64: String::new(),
         };
         organizer_identity
@@ -772,7 +772,7 @@ impl<'a> SharedSpaceTransferEngine<'a> {
                 let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 return Err(SharedSpaceTransferError::RevokedDuringTransfer { latency_ms });
             }
-            if now_provider() > grant.expires_at_ms {
+            if now_provider() >= grant.expires_at_ms {
                 let _ = writer.sync_all();
                 if let Some(cp_path) = checkpoint_path {
                     if cursor > 0 {
@@ -1066,4 +1066,25 @@ pub fn unique_destination_path(preferred: &Path) -> PathBuf {
         }
     }
     parent.join(format!("{stem}-{}", Uuid::new_v4()))
+}
+
+fn grant_deadline(now: i64, space_expiry: Option<i64>, seconds: i64) -> Result<i64, SharedSpaceTransferError> {
+    let seconds = seconds.min(super::limits::SPACE_LIMITS.transfer_lease_ttl_seconds);
+    if now < 0 || seconds <= 0 {
+        return Err(SharedSpaceTransferError::LeaseExpiredPaused);
+    }
+    let deadline = now.saturating_add(seconds * 1000).min(space_expiry.unwrap_or(i64::MAX));
+    if deadline <= now {
+        return Err(SharedSpaceTransferError::LeaseExpiredPaused);
+    }
+    Ok(deadline)
+}
+
+#[test]
+fn grant_deadline_respects_room_expiry_and_clock_limits() {
+    assert_eq!(grant_deadline(10, Some(11), 120).unwrap(), 11);
+    assert_eq!(grant_deadline(10, None, i64::MAX).unwrap(), 120010);
+    assert_eq!(grant_deadline(i64::MAX - 1, None, 120).unwrap(), i64::MAX);
+    assert!(grant_deadline(i64::MAX, None, 120).is_err());
+    assert!(grant_deadline(10, Some(10), 120).is_err());
 }
