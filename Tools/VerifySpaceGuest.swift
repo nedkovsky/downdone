@@ -276,20 +276,108 @@ struct VerifySpaceGuest {
 
     private final class ControllableRTCTransport: SpaceCursorTransport, @unchecked Sendable {
         private var side: (any SpaceCursorTransport)? { base as? any SpaceCursorTransport }
-        var cursorMessages: AsyncStream<Data> { side?.cursorMessages ?? AsyncStream { $0.finish() } }
+        let cursorMessages: AsyncStream<Data>
+        private let cursorContinuation: AsyncStream<Data>.Continuation
+        private var cursorPumpTask: Task<Void, Never>?
         var cursorOpen: Bool { side?.cursorOpen == true }
         func enableCursorChannel(initiator: Bool) throws {
             guard let side else { throw Failure.invalidInput }
             try side.enableCursorChannel(initiator: initiator)
+            startCursorPumpIfNeeded(side)
+        }
+        private func startCursorPumpIfNeeded(_ side: any SpaceCursorTransport) {
+            let shouldStart = lock.withLock {
+                if cursorPumpTask != nil { return false }
+                return true
+            }
+            guard shouldStart else { return }
+            let task = Task { [weak self] in
+                for await data in side.cursorMessages {
+                    guard let self else { break }
+                    self.handleIncomingCursor(data)
+                }
+                self?.cursorContinuation.finish()
+            }
+            lock.withLock { cursorPumpTask = task }
+        }
+        private var reorderNextTwoIncoming = false
+        private var heldIncomingPreview: Data?
+        func armReorderNextTwoIncomingPreviews() {
+            lock.withLock {
+                reorderNextTwoIncoming = true
+                heldIncomingPreview = nil
+            }
+        }
+        private func handleIncomingCursor(_ data: Data) {
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let isPreview = obj?["type"] as? String == "SPACE_DRAG_PREVIEW"
+            var toDeliver: [Data] = []
+            var reordered = false
+            lock.withLock {
+                if isPreview, reorderNextTwoIncoming {
+                    if let held = heldIncomingPreview {
+                        heldIncomingPreview = nil
+                        reorderNextTwoIncoming = false
+                        // Deliver newer second preview before older first preview.
+                        toDeliver = [data, held]
+                        reordered = true
+                    } else {
+                        heldIncomingPreview = data
+                        return
+                    }
+                } else {
+                    toDeliver = [data]
+                }
+            }
+            for item in toDeliver { cursorContinuation.yield(item) }
+            if reordered { VerifySpaceGuest.emitJSON(["event": "INCOMING-PREVIEW-REORDERED"]) }
         }
         private var dropNextPreview = false
+        private var reorderNextTwoOutgoing = false
+        private var heldOutgoingPreview: Data?
         func armDropPreview() { lock.withLock { dropNextPreview = true } }
+        func armReorderNextTwoPreviews() {
+            lock.withLock {
+                reorderNextTwoOutgoing = true
+                heldOutgoingPreview = nil
+            }
+        }
         func sendCursor(_ data: Data) -> Bool {
             if let frame = try? JSONDecoder().decode([String: String].self, from: data),
-               frame["type"] == "SPACE_DRAG_PREVIEW",
-               lock.withLock({ let drop = dropNextPreview; dropNextPreview = false; return drop }) {
-                VerifySpaceGuest.emitJSON(["event": "PREVIEW-DROPPED"])
-                return true
+               frame["type"] == "SPACE_DRAG_PREVIEW" {
+                let action: String = lock.withLock {
+                    if dropNextPreview {
+                        dropNextPreview = false
+                        return "drop"
+                    }
+                    if reorderNextTwoOutgoing {
+                        if heldOutgoingPreview != nil {
+                            return "reorder-flush"
+                        }
+                        heldOutgoingPreview = data
+                        return "reorder-hold"
+                    }
+                    return "send"
+                }
+                if action == "drop" {
+                    VerifySpaceGuest.emitJSON(["event": "PREVIEW-DROPPED"])
+                    return true
+                }
+                if action == "reorder-hold" {
+                    return true
+                }
+                if action == "reorder-flush" {
+                    let first = lock.withLock {
+                        let h = heldOutgoingPreview
+                        heldOutgoingPreview = nil
+                        reorderNextTwoOutgoing = false
+                        return h
+                    }
+                    let okNew = side?.sendCursor(data) == true
+                    let okOld = first.map { side?.sendCursor($0) == true } ?? true
+                    VerifySpaceGuest.emitJSON(["event": "PREVIEW-REORDERED"])
+                    return okNew && okOld
+                }
             }
             return side?.sendCursor(data) == true
         }
@@ -337,6 +425,9 @@ struct VerifySpaceGuest {
             var cont: AsyncStream<P2PTransportEvent>.Continuation!
             self.events = AsyncStream { cont = $0 }
             self.continuation = cont
+            var cCont: AsyncStream<Data>.Continuation!
+            self.cursorMessages = AsyncStream { cCont = $0 }
+            self.cursorContinuation = cCont
             self.pumpTask = Task { [weak self] in
                 for await event in base.events {
                     guard let self else { break }
@@ -439,7 +530,13 @@ struct VerifySpaceGuest {
             lock.lock()
             heldOutgoing = nil
             holdNextSend = false
+            heldIncomingPreview = nil
+            heldOutgoingPreview = nil
+            let cTask = cursorPumpTask
+            cursorPumpTask = nil
             lock.unlock()
+            cTask?.cancel()
+            cursorContinuation.finish()
             pumpTask?.cancel()
             base.close()
         }
@@ -481,6 +578,7 @@ struct VerifySpaceGuest {
         let url: String
         let pin: String
         let name: String?
+        let legacyDrag: Bool?
     }
 
     private struct EncodedPrepared: Codable {
@@ -515,6 +613,21 @@ struct VerifySpaceGuest {
                     throw Failure.invalidInput
                 }
                 return item
+            }
+            func item(id: String) throws -> SharedSpaceGuestSession.CatalogItem {
+                guard let item = latest?.items.first(where: { $0.itemId == id }) else {
+                    throw Failure.invalidInput
+                }
+                return item
+            }
+            func zone(id: String) throws -> SharedSpaceGuestSession.CatalogZone {
+                guard let zone = latest?.zones.first(where: { $0.zoneId == id }) else {
+                    throw Failure.invalidInput
+                }
+                return zone
+            }
+            func bulkItemIds(zoneId: String) -> [String] {
+                latest?.items.filter { $0.zoneId == zoneId }.map(\.itemId) ?? []
             }
             func setLastPrepared(_ p: SharedSpaceGuestSession.PreparedZoneCommand) { lastPrepared = p }
             func getLastPrepared() -> SharedSpaceGuestSession.PreparedZoneCommand? { lastPrepared }
@@ -573,9 +686,13 @@ struct VerifySpaceGuest {
                     "deviceId": deviceId,
                     "revision": String(snap.revision),
                     "supportsZoneCommands": snap.supportsZoneCommands,
+                    "supportsZoneDrag": snap.supportsZoneDrag,
                     "accessGeneration": snap.accessGeneration.map(String.init) ?? "",
                     "looseExists": snap.items.contains { $0.title == "LooseNote" },
                 ]
+                obj["zones"] = snap.zones.map { z in
+                    ["zone_id": z.zoneId, "title": z.title, "revision": z.revision, "x": z.boardX, "y": z.boardY] as [String: Any]
+                }
                 if let loose = snap.items.first(where: { $0.title == "LooseNote" }) {
                     obj["looseId"] = loose.itemId
                     obj["looseX"] = loose.boardX
@@ -597,6 +714,20 @@ struct VerifySpaceGuest {
                     obj["childZone"] = child.zoneId ?? ""
                     obj["childAuthor"] = child.authorDeviceId
                 }
+                if let child1 = snap.items.first(where: { $0.title == "ChildNote1" }) {
+                    obj["child1Id"] = child1.itemId
+                    obj["child1X"] = child1.boardX ?? 0
+                    obj["child1Y"] = child1.boardY ?? 0
+                    obj["child1Rev"] = child1.itemRevision ?? ""
+                    obj["child1Zone"] = child1.zoneId ?? ""
+                }
+                if let child2 = snap.items.first(where: { $0.title == "ChildNote2" }) {
+                    obj["child2Id"] = child2.itemId
+                    obj["child2X"] = child2.boardX ?? 0
+                    obj["child2Y"] = child2.boardY ?? 0
+                    obj["child2Rev"] = child2.itemRevision ?? ""
+                    obj["child2Zone"] = child2.zoneId ?? ""
+                }
                 return obj
             }
         }
@@ -609,11 +740,16 @@ struct VerifySpaceGuest {
         let guest = try SharedSpaceGuestSession(link: invite, name: initData.name ?? "TwoWriter", pin: initData.pin)
 
         #if DEBUG
+        if initData.legacyDrag == true {
+            await guest.setDebugForceLegacyDragSubscription(true)
+        }
         await guest.setDragHandler { drag in
             var payload: [String: Any] = [
-                "event": "DRAG", "status": drag.status, "itemId": drag.itemID,
-                "peerId": drag.peerID, "token": drag.token,
+                "event": "DRAG", "status": drag.status,
+                "targetKind": drag.targetKind, "targetId": drag.itemID,
+                "itemId": drag.itemID, "peerId": drag.peerID, "token": drag.token,
             ]
+            if let zoneID = drag.zoneID { payload["zoneId"] = zoneID }
             if let point = drag.point {
                 payload["x"] = point.x
                 payload["y"] = point.y
@@ -696,6 +832,179 @@ struct VerifySpaceGuest {
             case "drag-begin":
                 let note = try await state.looseNote()
                 try await guest.beginDrag(note)
+            case "drag-begin-zone":
+                guard parts.count == 2 else { throw Failure.invalidInput }
+                let z = try await state.zone(id: parts[1])
+                try await guest.beginZoneDrag(z)
+            case "drag-begin-item":
+                guard parts.count == 2 else { throw Failure.invalidInput }
+                let it = try await state.item(id: parts[1])
+                try await guest.beginDrag(it)
+            case "drag-reorder-preview":
+                await state.getWrapper()?.armReorderNextTwoPreviews()
+                emitJSON(["event": "REORDER-ARMED"])
+            case "drag-reorder-incoming-preview":
+                await state.getWrapper()?.armReorderNextTwoIncomingPreviews()
+                emitJSON(["event": "INCOMING-REORDER-ARMED"])
+            case "drag-finish-zone":
+                guard parts.count == 5 || parts.count == 6,
+                      let x = Double(parts[3]), let y = Double(parts[4]) else { throw Failure.invalidInput }
+                let baseZone = try await state.zone(id: parts[2])
+                let overrideRev = parts.count == 6 ? parts[5] : baseZone.revision
+                let zoneArg = SharedSpaceGuestSession.CatalogZone(
+                    zoneId: baseZone.zoneId, title: baseZone.title, revision: overrideRev,
+                    boardX: baseZone.boardX, boardY: baseZone.boardY,
+                    boardWidth: baseZone.boardWidth, boardHeight: baseZone.boardHeight,
+                    boardZIndex: baseZone.boardZIndex
+                )
+                let tok = parts[1]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.finishZoneDrag(
+                            zoneArg, worldOrigin: .init(x: x, y: y), dragToken: tok,
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch {
+                        emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)])
+                    }
+                }
+            case "drag-finish-item":
+                guard parts.count >= 5, parts.count <= 8,
+                      let x = Double(parts[3]), let y = Double(parts[4]) else { throw Failure.invalidInput }
+                let baseItem = try await state.item(id: parts[2])
+                let itemRev = parts.count >= 6 && parts[5] != "-" ? parts[5] : baseItem.itemRevision
+                let zoneId = parts.count >= 7 && parts[6] != "-" ? parts[6] : baseItem.zoneId
+                let itemArg = SharedSpaceGuestSession.CatalogItem(
+                    itemId: baseItem.itemId, authorDeviceId: baseItem.authorDeviceId, title: baseItem.title,
+                    kind: baseItem.kind, noteText: baseItem.noteText, linkUrl: baseItem.linkUrl,
+                    ownerDisplayName: baseItem.ownerDisplayName, availability: baseItem.availability,
+                    itemRevision: itemRev, accessGeneration: baseItem.accessGeneration,
+                    zoneId: zoneId, deleted: baseItem.deleted, fileSizeBytes: baseItem.fileSizeBytes,
+                    boardX: baseItem.boardX, boardY: baseItem.boardY,
+                    boardWidth: baseItem.boardWidth, boardHeight: baseItem.boardHeight,
+                    boardZIndex: baseItem.boardZIndex
+                )
+                var zoneArg: SharedSpaceGuestSession.CatalogZone?
+                if let zid = zoneId, let baseZone = try? await state.zone(id: zid) {
+                    let zRev = parts.count == 8 && parts[7] != "-" ? parts[7] : baseZone.revision
+                    zoneArg = SharedSpaceGuestSession.CatalogZone(
+                        zoneId: baseZone.zoneId, title: baseZone.title, revision: zRev,
+                        boardX: baseZone.boardX, boardY: baseZone.boardY,
+                        boardWidth: baseZone.boardWidth, boardHeight: baseZone.boardHeight,
+                        boardZIndex: baseZone.boardZIndex
+                    )
+                }
+                let tok = parts[1]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.finishItemDrag(
+                            itemArg, zone: zoneArg, targetWorldOrigin: .init(x: x, y: y), dragToken: tok,
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch {
+                        emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)])
+                    }
+                }
+            case "display-zone":
+                guard parts.count == 2 else { throw Failure.invalidInput }
+                if let p = await guest.displayPosition(forZone: parts[1]) {
+                    emitJSON(["event": "DISPLAY-ZONE", "zoneId": parts[1], "x": p.x, "y": p.y])
+                } else {
+                    emitJSON(["event": "DISPLAY-ZONE", "zoneId": parts[1], "missing": true])
+                }
+            case "display-item":
+                guard parts.count == 2 else { throw Failure.invalidInput }
+                if let p = await guest.displayPosition(forItem: parts[1]) {
+                    emitJSON(["event": "DISPLAY-ITEM", "itemId": parts[1], "x": p.x, "y": p.y])
+                } else {
+                    emitJSON(["event": "DISPLAY-ITEM", "itemId": parts[1], "missing": true])
+                }
+            case "display-bulk":
+                guard parts.count == 2 else { throw Failure.invalidInput }
+                let zp = await guest.displayPosition(forZone: parts[1])
+                let ids = await state.bulkItemIds(zoneId: parts[1])
+                var items: [[String: Any]] = []
+                for cid in ids {
+                    if let p = await guest.displayPosition(forItem: cid) {
+                        items.append(["item_id": cid, "x": p.x, "y": p.y])
+                    }
+                }
+                emitJSON(["event": "DISPLAY-BULK", "zoneId": parts[1],
+                          "x": zp?.x ?? 0, "y": zp?.y ?? 0, "items": items])
+            case "create-zone":
+                guard parts.count == 5, let x = Double(parts[3]), let y = Double(parts[4]) else { continue }
+                let zid = parts[1], title = parts[2]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.sendZoneCommand(
+                            .createZone(zoneId: zid, title: title, boardPosition: .init(x: x, y: y, width: 260, height: 180, zIndex: 20)),
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch { emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)]) }
+                }
+            case "put-item":
+                guard parts.count == 3 else { continue }
+                let iid = parts[1], zid = parts[2]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.sendZoneCommand(
+                            .putItemInZone(itemId: iid, targetZoneId: zid, targetWorldOrigin: nil),
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch { emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)]) }
+                }
+            case "extract-item":
+                guard parts.count == 3 else { continue }
+                let iid = parts[1], zid = parts[2]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.sendZoneCommand(
+                            .extractItemFromZone(itemId: iid, sourceZoneId: zid, targetWorldOrigin: nil),
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch { emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)]) }
+                }
+            case "transfer-item":
+                guard parts.count == 4 else { continue }
+                let iid = parts[1], src = parts[2], dst = parts[3]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.sendZoneCommand(
+                            .transferItemZone(itemId: iid, sourceZoneId: src, targetZoneId: dst, targetWorldOrigin: nil),
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch { emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)]) }
+                }
+            case "dissolve-zone":
+                guard parts.count == 2 else { continue }
+                let zid = parts[1]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.sendZoneCommand(
+                            .dissolveZone(zoneId: zid),
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch { emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)]) }
+                }
+            case "move-zone-id":
+                guard parts.count == 4, let x = Double(parts[2]), let y = Double(parts[3]) else { continue }
+                let zid = parts[1]
+                activeOpTask = Task {
+                    do {
+                        let out = try await guest.sendZoneCommand(
+                            .moveZone(zoneId: zid, worldOrigin: .init(x: x, y: y)),
+                            timeoutSeconds: 10, syncFallbackSeconds: 0.05
+                        )
+                        await emitOutcome(out)
+                    } catch { emitJSON(["event": "RESULT-ERROR", "error": String(describing: error)]) }
+                }
             case "drag-preview", "drag-drop-preview":
                 guard parts.count == 4, let x = Double(parts[2]), let y = Double(parts[3]) else {
                     throw Failure.invalidInput

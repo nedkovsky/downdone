@@ -365,6 +365,7 @@ actor SharedSpaceHostSession {
         var sentSequence: UInt64?
         var notifiedRevision: UInt64?
         var dragSubscribed = false
+        var zoneDragSubscribed = false
         var lastPreview: UInt64?
         var cursorBinding: SpaceCursor.Binding?
         var cursorTask: Task<Void, Never>?
@@ -402,7 +403,10 @@ actor SharedSpaceHostSession {
     private func updateCursorGeneration(_ generation: UInt64) {
         guard cursorGeneration != generation else { return }
         for lease in drags.clear() { releaseDrag(lease) }
-        for id in Array(channels.keys) { channels[id]?.dragSubscribed = false }
+        for id in Array(channels.keys) {
+            channels[id]?.dragSubscribed = false
+            channels[id]?.zoneDragSubscribed = false
+        }
         cursorGeneration = generation
         cursorRelay.clear()
         cursorOwner = nil
@@ -446,9 +450,9 @@ actor SharedSpaceHostSession {
     private func receiveCursor(_ bytes: Data, id: String, nonce: String) {
         guard let ch = channels[id], ch.nonce == nonce, ch.nextOffset == nil, ch.catalogVersion == 2,
               let binding = ch.cursorBinding else { return }
-        if ch.dragSubscribed, drags.lease(for: nonce) != nil, let row = try? JSONDecoder().decode([String: String].self, from: bytes),
-           row["type"] == "SPACE_DRAG_PREVIEW" {
-            previewDrag(row, id: id, channel: ch)
+        if ch.dragSubscribed, drags.lease(for: nonce) != nil,
+           let frame = SpaceDrag.PreviewFrame.decode(bytes) {
+            previewDrag(frame, id: id, channel: ch)
             return
         }
         routeCursor(bytes, from: binding)
@@ -476,21 +480,26 @@ actor SharedSpaceHostSession {
     }
 
     // Reliable grant/release barriers bracket lossy, world-space previews.
-    private func dragEvent(_ status: String, item: String, peer: String, token: UInt64) {
-        let row = ["type": "SPACE_DRAG_EVENT", "status": status, "item_id": item,
-                   "peer_id": peer, "token": String(token)]
-        guard let bytes = try? JSONEncoder().encode(row) else { return }
-        for (id, ch) in channels where ch.dragSubscribed && (status != "denied" || id == peer) {
+    private func dragEvent(_ status: String, target: SpaceDrag.Target, peer: String, token: UInt64) {
+        guard let bytes = SpaceDrag.EventFrame(status: status, target: target, peerID: peer, token: token).encoded() else {
+            return
+        }
+        var failed: [(String, String)] = []
+        for (id, ch) in channels where ch.dragSubscribed && (!target.isExtended || ch.zoneDragSubscribed) && (status != "denied" || id == peer) {
             do { try ch.transport.send(bytes) }
-            catch { closeChannel(id) }
+            catch { failed.append((id, ch.nonce)) }
+        }
+        // Close failed channels only after healthy subscribers receive the current barrier frame,
+        // ensuring granted always precedes released on every remaining observer.
+        for (id, nonce) in failed where channels[id]?.nonce == nonce {
+            closeChannel(id)
         }
     }
 
     private func releaseDrag(_ lease: SpaceDrag.Lease) {
-        guard case .card(let item, _) = lease.target,
-              let id = channels.first(where: { $0.value.nonce == lease.binding })?.key else { return }
+        guard let id = channels.first(where: { $0.value.nonce == lease.binding })?.key else { return }
         channels[id]?.lastPreview = nil
-        dragEvent("released", item: item, peer: id, token: lease.token)
+        dragEvent("released", target: lease.target, peer: id, token: lease.token)
     }
 
     private func expireDrags(_ now: UInt64) {
@@ -498,56 +507,198 @@ actor SharedSpaceHostSession {
         for lease in expired { releaseDrag(lease) }
     }
 
+    private static func resolveDragTarget(_ request: SpaceDrag.BeginRequest, in doc: SharedSpaceDocument) -> (SpaceDrag.Target, String)? {
+        switch request.target {
+        case .zone(let zoneID):
+            guard request.parentRevision == nil,
+                  let zone = doc.canvasZone(zoneID),
+                  zone.boardPosition.isValidCanvasFrame,
+                  String(zone.revision) == request.revision else { return nil }
+            return (.zone(zone.zoneId), String(zone.revision))
+        case .card(let itemID, parent: let expectedParent):
+            guard let item = doc.items.first(where: { $0.itemId == itemID && !$0.deleted && $0.boardPosition != nil }),
+                  item.zoneId == expectedParent,
+                  String(item.revision) == request.revision else { return nil }
+            if let parentID = item.zoneId {
+                guard let parentRevision = request.parentRevision,
+                      let zone = doc.canvasZone(parentID),
+                      zone.boardPosition.isValidCanvasFrame,
+                      String(zone.revision) == parentRevision else { return nil }
+                return (.card(item.itemId, parent: zone.zoneId), "\(item.revision):\(zone.revision)")
+            }
+            guard request.parentRevision == nil else { return nil }
+            return (.card(item.itemId, parent: nil), String(item.revision))
+        }
+    }
+
     private func handleDrag(_ type: String, _ request: [String: Any], id: String, channel: Channel) throws {
         guard channel.catalogVersion == 2, channel.nextOffset == nil,
-              let binding = channel.cursorBinding, cursorRelay.active(binding) else { return }
+              let binding = channel.cursorBinding, cursorRelay.active(binding),
+              channel.sentGeneration == cursorGeneration else { return }
         if type == "SPACE_DRAG_SUBSCRIBE" {
+            guard let sub = SpaceDrag.SubscribeRequest.decode(request) else { return }
             channels[id]?.dragSubscribed = true
-            return
-        }
-        guard channel.dragSubscribed else { return }
-        expireDrags(SpaceCursor.now)
-        if type == "SPACE_DRAG_CANCEL" {
-            if let token = request["token"] as? String, let lease = drags.lease(for: channel.nonce),
-               token == String(lease.token), let released = drags.cancel(binding: channel.nonce) {
-                releaseDrag(released)
+            channels[id]?.zoneDragSubscribed = (sub.zoneDragVersion == 1)
+            // A legacy subscription cannot finish an extended lease. Release it
+            // immediately so stale previews cannot keep a zone locked.
+            if sub.zoneDragVersion == nil, drags.lease(for: channel.nonce)?.target.isExtended == true,
+               let lease = drags.cancel(binding: channel.nonce) {
+                releaseDrag(lease)
+                scheduleCursors()
             }
             return
         }
-        guard type == "SPACE_DRAG_BEGIN", let item = request["item_id"] as? String,
-              let version = request["revision"] as? String else { return }
-        try SharedSpaceValidator.validateIdentifier(item, field: "item_id")
+        guard channel.dragSubscribed else { return }
+        let now = SpaceCursor.now
+        expireDrags(now)
+        guard let activeCh = channels[id], activeCh.nonce == channel.nonce, activeCh.dragSubscribed else { return }
+        if type == "SPACE_DRAG_CANCEL" {
+            if let cancel = SpaceDrag.CancelRequest.decode(request),
+               let lease = drags.lease(for: activeCh.nonce),
+               cancel.token == lease.token,
+               let released = drags.cancel(binding: activeCh.nonce) {
+                releaseDrag(released)
+                scheduleCursors()
+            }
+            return
+        }
+        guard type == "SPACE_DRAG_BEGIN",
+              let begin = SpaceDrag.BeginRequest.decode(request, allowExtended: activeCh.zoneDragSubscribed) else { return }
         let doc = try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: id,
                                                 nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+        if doc.space.accessGeneration != cursorGeneration {
+            updateCursorGeneration(doc.space.accessGeneration)
+            return
+        }
+        let isMember = doc.space.accessGeneration == activeCh.sentGeneration &&
+            doc.members.contains {
+                $0.deviceId == id &&
+                    $0.status == .approved &&
+                    $0.accessGeneration == doc.space.accessGeneration &&
+                    $0.publicKeyB64 == activeCh.verifiedKey &&
+                    $0.role == .member
+            }
         var expired: [SpaceDrag.Lease] = []
-        let allowed = doc.space.accessGeneration == channel.sentGeneration &&
-            doc.members.contains { $0.deviceId == id && $0.publicKeyB64 == channel.verifiedKey && $0.role == .member } &&
-            doc.items.contains { $0.itemId == item && !$0.deleted && $0.zoneId == nil &&
-                $0.boardPosition != nil && String($0.revision) == version }
-        let lease = drags.begin(binding: channel.nonce, writer: allowed, target: .card(item, parent: nil),
-                                version: version, at: SpaceCursor.now, expired: &expired)
+        let resolved = isMember ? Self.resolveDragTarget(begin, in: doc) : nil
+        let grantTime = SpaceCursor.now
+        let lease: SpaceDrag.Lease?
+        if let (target, version) = resolved {
+            lease = drags.begin(binding: activeCh.nonce, writer: true, target: target,
+                                version: version, at: grantTime, expired: &expired)
+        } else {
+            expired += drags.expire(at: grantTime)
+            lease = nil
+        }
         for old in expired { releaseDrag(old) }
-        dragEvent(lease == nil ? "denied" : "granted", item: item, peer: id, token: lease?.token ?? 0)
+        dragEvent(lease == nil ? "denied" : "granted",
+                  target: lease?.target ?? begin.target,
+                  peer: id,
+                  token: lease?.token ?? 0)
         scheduleCursors()
     }
 
-    private func previewDrag(_ row: [String: String], id: String, channel: Channel) {
+    private func previewDrag(_ frame: SpaceDrag.PreviewFrame, id: String, channel: Channel) {
         let now = SpaceCursor.now
-        guard row.count == 5, dragRoomExpiry.map({ now < $0 }) ?? true,
+        guard dragRoomExpiry.map({ now < $0 }) ?? true,
               channel.lastPreview.map({ now >= $0 + SpaceCursor.interval }) ?? true,
-              let token = row["token"].flatMap(UInt64.init), let seq = row["seq"].flatMap(UInt64.init),
-              String(token) == row["token"], String(seq) == row["seq"],
-              let x = row["x"].flatMap(Double.init), let y = row["y"].flatMap(Double.init),
-              drags.update(binding: channel.nonce, token: token, sequence: seq,
-                           point: .init(x: x, y: y), at: now) != nil else { return }
+              let lease = drags.update(binding: channel.nonce, token: frame.token, sequence: frame.sequence,
+                                       point: frame.point, at: now),
+              let data = frame.encoded() else { return }
         channels[id]?.lastPreview = now
-        let event = ["type": "SPACE_DRAG_PREVIEW", "token": String(token), "seq": String(seq),
-                     "x": String(x), "y": String(y)]
-        guard let data = try? JSONEncoder().encode(event) else { return }
-        for (other, ch) in channels where other != id && ch.dragSubscribed && ch.nextOffset == nil {
+        for (other, ch) in channels where other != id && ch.dragSubscribed &&
+            (!lease.target.isExtended || ch.zoneDragSubscribed) && ch.nextOffset == nil {
             _ = (ch.transport as? any SpaceCursorTransport)?.sendCursor(data)
         }
         scheduleCursors()
+    }
+
+    private static func zoneCommandDragSpec(_ op: SpaceOperation) -> (target: SpaceDrag.Target, version: String, point: SpaceCursor.Point)? {
+        switch op.action {
+        case .moveZone:
+            guard op.targetItemId == nil,
+                  let payload = try? JSONDecoder().decode(SharedSpaceMoveZonePayload.self, from: Data(op.payloadJson.utf8)),
+                  payload.baseZoneRevision > 0,
+                  op.baseItemRevision == payload.baseZoneRevision,
+                  SpaceDrag.isValidIdentifier(payload.zoneId) else { return nil }
+            return (.zone(payload.zoneId), String(payload.baseZoneRevision),
+                    .init(x: payload.worldOrigin.x, y: payload.worldOrigin.y))
+        case .moveCanvasItem:
+            guard let itemID = op.targetItemId, SpaceDrag.isValidIdentifier(itemID),
+                  let payload = try? JSONDecoder().decode(SharedSpaceMoveCanvasItemPayload.self, from: Data(op.payloadJson.utf8)),
+                  (payload.expectedZoneId != nil) == (payload.baseZoneRevision != nil) else { return nil }
+            if let zoneID = payload.expectedZoneId {
+                guard SpaceDrag.isValidIdentifier(zoneID),
+                      let zoneRev = payload.baseZoneRevision, zoneRev > 0 else { return nil }
+                return (.card(itemID, parent: zoneID), "\(op.baseItemRevision):\(zoneRev)",
+                        .init(x: payload.targetWorldOrigin.x, y: payload.targetWorldOrigin.y))
+            }
+            return (.card(itemID, parent: nil), String(op.baseItemRevision),
+                    .init(x: payload.targetWorldOrigin.x, y: payload.targetWorldOrigin.y))
+        default:
+            return nil
+        }
+    }
+
+    private func isBlockedByDrag(_ op: SpaceOperation, document doc: SharedSpaceDocument) -> Bool {
+        let actualParent: (String) -> String? = { itemID in
+            doc.items.first(where: { $0.itemId == itemID && !$0.deleted })?.zoneId
+        }
+        switch op.action {
+        case .createZone:
+            if let payload = try? JSONDecoder().decode(SharedSpaceCreateZonePayload.self, from: Data(op.payloadJson.utf8)) {
+                return drags.occupied(.zone(payload.zoneId))
+            }
+        case .renameZone:
+            if let payload = try? JSONDecoder().decode(SharedSpaceRenameZonePayload.self, from: Data(op.payloadJson.utf8)) {
+                return drags.occupied(.zone(payload.zoneId))
+            }
+        case .moveZone:
+            if let payload = try? JSONDecoder().decode(SharedSpaceMoveZonePayload.self, from: Data(op.payloadJson.utf8)) {
+                return drags.occupied(.zone(payload.zoneId))
+            }
+        case .dissolveZone:
+            if let payload = try? JSONDecoder().decode(SharedSpaceDissolveZonePayload.self, from: Data(op.payloadJson.utf8)) {
+                return drags.occupied(.zone(payload.zoneId))
+            }
+        case .putItemInZone:
+            if let itemID = op.targetItemId,
+               let payload = try? JSONDecoder().decode(SharedSpacePutItemInZonePayload.self, from: Data(op.payloadJson.utf8)) {
+                return drags.occupied(.card(itemID, parent: actualParent(itemID))) ||
+                    drags.occupied(.zone(payload.targetZoneId))
+            }
+        case .transferItemZone:
+            if let itemID = op.targetItemId,
+               let payload = try? JSONDecoder().decode(SharedSpaceTransferItemZonePayload.self, from: Data(op.payloadJson.utf8)) {
+                return drags.occupied(.card(itemID, parent: actualParent(itemID))) ||
+                    drags.occupied(.zone(payload.sourceZoneId)) ||
+                    drags.occupied(.zone(payload.targetZoneId))
+            }
+        case .extractItemFromZone:
+            if let itemID = op.targetItemId,
+               let payload = try? JSONDecoder().decode(SharedSpaceExtractItemFromZonePayload.self, from: Data(op.payloadJson.utf8)) {
+                return drags.occupied(.card(itemID, parent: actualParent(itemID))) ||
+                    drags.occupied(.zone(payload.sourceZoneId))
+            }
+        case .moveCanvasItem:
+            if let itemID = op.targetItemId,
+               let payload = try? JSONDecoder().decode(SharedSpaceMoveCanvasItemPayload.self, from: Data(op.payloadJson.utf8)) {
+                return drags.occupied(.card(itemID, parent: actualParent(itemID))) ||
+                    drags.occupied(.card(itemID, parent: payload.expectedZoneId))
+            }
+        default:
+            break
+        }
+        if let itemID = op.targetItemId {
+            return drags.occupied(.card(itemID, parent: actualParent(itemID)))
+        }
+        return false
+    }
+
+    private func sendZoneDenial(opId: String, on active: Channel) {
+        let denial = ["type": "SPACE_ZONE_RESULT", "id": opId, "status": "denied"]
+        guard let replyData = try? JSONEncoder().encode(denial),
+              replyData.count <= min(512, active.transport.negotiatedMaxMessageSize) else { return }
+        try? active.transport.send(replyData)
     }
 
     private func acceptDragMove(_ op: SpaceOperation, request: [String: Any], channel: Channel) -> Bool {
@@ -556,7 +707,7 @@ actor SharedSpaceHostSession {
         guard let item = op.targetItemId else { return false }
         let target = SpaceDrag.Target.card(item, parent: nil)
         guard let raw = request["drag_token"] else { return !drags.occupied(target) }
-        guard channel.dragSubscribed, let text = raw as? String, let token = UInt64(text), String(token) == text,
+        guard channel.dragSubscribed, let text = raw as? String, let token = SpaceDrag.parseCounter(text),
               let payload = try? JSONDecoder().decode(SharedSpaceMoveItemPayload.self, from: Data(op.payloadJson.utf8)),
               let point = payload.boardPosition else { return false }
         // The signed operation below performs the authoritative revision and membership checks.
@@ -595,6 +746,7 @@ actor SharedSpaceHostSession {
     private func detachCursor(_ id: String, nonce: String) {
         guard let ch = channels[id], ch.nonce == nonce else { return }
         channels[id]?.dragSubscribed = false
+        channels[id]?.zoneDragSubscribed = false
         if let lease = drags.cancel(binding: nonce) { releaseDrag(lease) }
         ch.cursorTask?.cancel()
         channels[id]?.cursorTask = nil
@@ -695,11 +847,61 @@ actor SharedSpaceHostSession {
                         throw Failure.invalidMessage
                     }
                     try SharedSpaceValidator.validateIdentifier(op.opId, field: "op_id")
-                    expireDrags(SpaceCursor.now)
-                    if let item = op.targetItemId, drags.occupied(.card(item, parent: nil)) {
-                        let denial = ["type": "SPACE_ZONE_RESULT", "id": op.opId, "status": "denied"]
-                        try channel.transport.send(JSONEncoder().encode(denial))
-                        return true
+                    let now = SpaceCursor.now
+                    expireDrags(now)
+                    guard let active = channels[id], active.nonce == nonce else { return false }
+                    if let rawToken = request["drag_token"] {
+                        guard active.zoneDragSubscribed,
+                              let text = rawToken as? String,
+                              let token = SpaceDrag.parseCounter(text) else {
+                            sendZoneDenial(opId: op.opId, on: active)
+                            return true
+                        }
+                        guard op.accessGeneration == active.sentGeneration,
+                              let spec = Self.zoneCommandDragSpec(op) else {
+                            if let lease = drags.lease(for: active.nonce), lease.token == token,
+                               let released = drags.cancel(binding: active.nonce) {
+                                releaseDrag(released)
+                                scheduleCursors()
+                            }
+                            if let current = channels[id], current.nonce == nonce {
+                                sendZoneDenial(opId: op.opId, on: current)
+                            }
+                            return channels[id]?.nonce == nonce
+                        }
+                        switch drags.finish(binding: active.nonce, token: token, target: spec.target,
+                                            version: spec.version, point: spec.point, at: now) {
+                        case .commit(let lease, _):
+                            releaseDrag(lease)
+                            scheduleCursors()
+                            guard channels[id]?.nonce == nonce else { return false }
+                        case .rollback(let lease):
+                            releaseDrag(lease)
+                            scheduleCursors()
+                            if let current = channels[id], current.nonce == nonce {
+                                sendZoneDenial(opId: op.opId, on: current)
+                            }
+                            return channels[id]?.nonce == nonce
+                        case .ignored:
+                            sendZoneDenial(opId: op.opId, on: active)
+                            return true
+                        }
+                    } else if !drags.isEmpty {
+                        let doc = try access.authorizedDocument(
+                            spaceId: invite.spaceId,
+                            requesterDeviceId: id,
+                            nowMs: Int64(Date().timeIntervalSince1970 * 1000)
+                        )
+                        if doc.space.accessGeneration != cursorGeneration {
+                            updateCursorGeneration(doc.space.accessGeneration)
+                            return channels[id]?.nonce == nonce
+                        }
+                        if isBlockedByDrag(op, document: doc) {
+                            if let current = channels[id], current.nonce == nonce {
+                                sendZoneDenial(opId: op.opId, on: current)
+                            }
+                            return channels[id]?.nonce == nonce
+                        }
                     }
                     let outcome = try access.applyGuestZoneCommand(
                         spaceId: invite.spaceId,
@@ -962,6 +1164,7 @@ actor SharedSpaceHostSession {
             frame["zone_commands_version"] = 1
             frame["cursor_version"] = 1
             frame["drag_version"] = 1
+            frame["zone_drag_version"] = 1
             frame["space_id"] = doc.space.spaceId
             frame["access_generation"] = String(doc.space.accessGeneration)
             frame["zones"] = []

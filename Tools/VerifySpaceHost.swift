@@ -78,6 +78,101 @@ struct VerifySpaceHost {
                 let sent = await host.publishCursor(.init(x: 72.25, y: -99))
                 try reply(["cursor": sent ? "sent" : "failed"])
                 continue
+            case "seed-zone-drag":
+                try apply(.createZone(zoneId: "shared-zone", title: "Shared Zone", boardPosition:
+                    SpaceBoardPosition(x: 100, y: 100, width: 420, height: 260, zIndex: 1)))
+                try apply(.createZone(zoneId: "other-zone", title: "Other Zone", boardPosition:
+                    SpaceBoardPosition(x: 600, y: 100, width: 320, height: 200, zIndex: 2)))
+                let child1 = try manager.createNote(spaceId: id, title: "ChildNote1",
+                                                    noteText: "Child 1",
+                                                    boardPosition: SpaceBoardPosition(x: 120.5, y: 130.25,
+                                                                                      width: 180, height: 90, zIndex: 3))
+                let child2 = try manager.createNote(spaceId: id, title: "ChildNote2",
+                                                    noteText: "Child 2",
+                                                    boardPosition: SpaceBoardPosition(x: 320.25, y: 150.5,
+                                                                                      width: 180, height: 90, zIndex: 4))
+                try apply(.putItemInZone(itemId: child1.itemId, baseItemRevision: child1.revision,
+                                         targetZoneId: "shared-zone", baseTargetZoneRevision: 1,
+                                         targetWorldOrigin: nil))
+                try apply(.putItemInZone(itemId: child2.itemId, baseItemRevision: child2.revision,
+                                         targetZoneId: "shared-zone", baseTargetZoneRevision: 2,
+                                         targetWorldOrigin: nil))
+                _ = try manager.createNote(spaceId: id, title: "LooseNote",
+                                           noteText: "Outside zone",
+                                           boardPosition: SpaceBoardPosition(x: 500, y: 400,
+                                                                             width: 200, height: 100, zIndex: 5))
+                // Same-ID namespace pair: free card "same-id" and zone "same-id".
+                var seedDoc = try store.loadSpaceDocument(spaceId: id)!.migratedToCanvas()
+                let baseMs = Int64(Date().timeIntervalSince1970 * 1000)
+                seedDoc.canvas!.zones.append(SpaceCanvasZone(
+                    zoneId: "same-id", title: "SameIdZone", authorDeviceId: identity.deviceId, revision: 1,
+                    boardPosition: SpaceBoardPosition(x: 980, y: 100, width: 240, height: 160, zIndex: 6)
+                ))
+                seedDoc.items.append(SpaceItem(
+                    itemId: "same-id", spaceId: id, kind: .note, authorDeviceId: identity.deviceId,
+                    title: "SameIdCard", noteText: "Same ID card",
+                    boardPosition: SpaceBoardPosition(x: 980, y: 340, width: 180, height: 90, zIndex: 7),
+                    zoneId: nil, revision: 1, createdAtMs: baseMs, updatedAtMs: baseMs, deleted: false
+                ))
+                // Bulk zone with 100 children to confirm 1 op and 1 delta per guest.
+                seedDoc.canvas!.zones.append(SpaceCanvasZone(
+                    zoneId: "bulk-zone", title: "Bulk Zone", authorDeviceId: identity.deviceId, revision: 1,
+                    boardPosition: SpaceBoardPosition(x: 0, y: 700, width: 1600, height: 1200, zIndex: 8)
+                ))
+                for i in 0..<100 {
+                    seedDoc.items.append(SpaceItem(
+                        itemId: "bulk-c\(i)", spaceId: id, kind: .note, authorDeviceId: identity.deviceId,
+                        title: "Bulk \(i)", noteText: "B\(i)",
+                        boardPosition: SpaceBoardPosition(x: 16.0 + Double(i % 10) * 140.0,
+                                                          y: 24.0 + Double(i / 10) * 100.0,
+                                                          width: 120, height: 80, zIndex: 10 + i),
+                        zoneId: "bulk-zone", revision: 1, createdAtMs: baseMs, updatedAtMs: baseMs, deleted: false
+                    ))
+                }
+                seedDoc.space.catalogRevision += 1
+                try store.saveSpaceDocument(seedDoc)
+                manager.reloadFromStore()
+                let (zdLink, zdPin) = await host.invitation()
+                let zdDoc = manager.spaces.first!
+                let zdChild1 = zdDoc.items.first { $0.title == "ChildNote1" }!
+                let zdChild2 = zdDoc.items.first { $0.title == "ChildNote2" }!
+                let zdLoose = zdDoc.items.first { $0.title == "LooseNote" }!
+                try reply([
+                    "url": zdLink.shareableURL.absoluteString,
+                    "pin": zdPin,
+                    "revision": String(zdDoc.space.catalogRevision),
+                    "opLogCount": String(zdDoc.opLog.count),
+                    "hostDeviceId": identity.deviceId,
+                    "child1Id": zdChild1.itemId,
+                    "child2Id": zdChild2.itemId,
+                    "looseId": zdLoose.itemId,
+                ])
+                continue
+            case "inspect-zone-drag":
+                manager.reloadFromStore()
+                let zdDoc = manager.spaces.first!
+                let zones: [[String: Any]] = (zdDoc.canvas?.zones ?? []).map { z in
+                    ["zone_id": z.zoneId, "title": z.title, "revision": String(z.revision),
+                     "x": z.boardPosition.x, "y": z.boardPosition.y]
+                }
+                let tracked = zdDoc.items.filter { !$0.deleted && !$0.itemId.hasPrefix("bulk-c") }.map { item -> [String: Any] in
+                    let world = zdDoc.worldPosition(for: item)
+                    return ["item_id": item.itemId, "title": item.title, "zone_id": item.zoneId ?? "",
+                            "revision": String(item.revision), "x": world?.x ?? 0, "y": world?.y ?? 0]
+                }
+                let bulk: [[String: Any]] = zdDoc.items.filter { !$0.deleted && $0.itemId.hasPrefix("bulk-c") }.map { item in
+                    let world = zdDoc.worldPosition(for: item)
+                    return ["item_id": item.itemId, "revision": String(item.revision),
+                            "x": world?.x ?? 0, "y": world?.y ?? 0]
+                }
+                try reply([
+                    "revision": String(zdDoc.space.catalogRevision),
+                    "opLogCount": String(zdDoc.opLog.count),
+                    "zonesJson": String(decoding: try JSONSerialization.data(withJSONObject: zones), as: UTF8.self),
+                    "itemsJson": String(decoding: try JSONSerialization.data(withJSONObject: tracked), as: UTF8.self),
+                    "bulkJson": String(decoding: try JSONSerialization.data(withJSONObject: bulk), as: UTF8.self),
+                ])
+                continue
             case "seed-two-writers":
                 try apply(.createZone(zoneId: "shared-zone", title: "Shared Zone", boardPosition:
                     SpaceBoardPosition(x: 100, y: 100, width: 360, height: 220, zIndex: 1)))

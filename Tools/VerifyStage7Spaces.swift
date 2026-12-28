@@ -2407,6 +2407,8 @@ struct VerifyStage7Spaces {
             var withCaps = expected
             withCaps["zone_commands_version"] = 1
             withCaps["cursor_version"] = 1
+            withCaps["drag_version"] = 1
+            withCaps["zone_drag_version"] = 1
             let limit = try encode(withCaps).count
             let produced = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit)
             let object = try JSONSerialization.jsonObject(with: produced.data) as! NSDictionary
@@ -2415,12 +2417,16 @@ struct VerifyStage7Spaces {
                 _ = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit - 1)
                 check(false, "v2 host must reject budget - 1 for frame \(i)")
             } catch SharedSpaceHostSession.Failure.invalidMessage {
-                check(true, "v2 host enforces exact byte budget with zone_commands_version for frame \(i)")
+                check(true, "v2 host enforces exact byte budget with zone_drag_version for frame \(i)")
             }
         }
         let legacy = try SharedSpaceHostSession.catalogPage(doc, offset: 0, includeZones: false, maxBytes: 65536)
         let legacyObject = try JSONSerialization.jsonObject(with: legacy.data) as! [String: Any]
-        check(legacyObject["zone_commands_version"] == nil, "v1 host omits zone_commands_version")
+        check(legacyObject["zone_commands_version"] == nil
+              && legacyObject["cursor_version"] == nil
+              && legacyObject["drag_version"] == nil
+              && legacyObject["zone_drag_version"] == nil,
+              "v1 host omits all v2 capability flags")
         var legacyReader = Reader(expectedSpaceId: room)
         guard case .complete(let flat) = try legacyReader.append(legacy.data) else {
             check(false, "incomplete legacy snapshot")
@@ -2985,6 +2991,7 @@ struct VerifyStage7Spaces {
 
         try await verifyGuestZoneHost(check: check)
         try await verifyGuestZoneClient(check: check)
+        try await verifyZoneDragArbitration(check: check)
 
         // Expiration boundary cases & restart check
         for ec in inviteCases.expiryCases {
@@ -5742,6 +5749,372 @@ struct VerifyStage7Spaces {
                   "Swift guest delta cancels 50 ms ACK fallback timer (0 SPACE_SYNC_REQUEST)")
             await dGuest.stop()
         }
+        #endif
+    }
+
+    private static func verifyZoneDragArbitration(check: @MainActor (Bool, String) -> Void) async throws {
+        func jsonData(_ obj: [String: Any]) -> Data {
+            try! JSONSerialization.data(withJSONObject: obj)
+        }
+        let sid = "space-zone-drag-test"
+        let fixtureURL = URL(fileURLWithPath: "fixtures/stage7/space-zone-drag-vectors.json")
+        let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+
+        // 1. Snapshot capability vectors from shared fixture.
+        for vec in fixture["snapshot_capabilities"] as! [[String: Any]] {
+            let label = vec["label"] as! String
+            let flags = vec["page"] as! [String: Any]
+            var page: [String: Any] = [
+                "type": "SPACE_CATALOG_SNAPSHOT", "revision": "10", "offset": 0,
+                "space": ["title": "Caps", "preferred_view": "board"],
+                "items": [["item_id": "c1", "author_device_id": "h", "kind": "note", "title": "Card 1",
+                           "item_revision": "1", "access_generation": "7",
+                           "board_x": 0.0, "board_y": 0.0, "board_width": 120.0, "board_height": 80.0, "board_z_index": 1]]
+            ]
+            if let catVer = flags["catalog_version"] as? Int, catVer == 2 {
+                page["catalog_version"] = 2
+                page["space_id"] = sid
+                page["access_generation"] = "7"
+                page["zones"] = []
+                for key in ["zone_commands_version", "cursor_version", "drag_version", "zone_drag_version"] {
+                    if let val = flags[key] { page[key] = val }
+                }
+            } else {
+                page["items"] = [["item_id": "c1", "author_device_id": "h", "kind": "note", "title": "Old"]]
+            }
+            var r = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+            guard case .complete(let snap) = try r.append(jsonData(page)) else {
+                await check(false, "snapshot cap vector failed to complete: \(label)"); continue
+            }
+            await check(
+                snap.supportsZoneCommands == (vec["supportsZoneCommands"] as! Bool)
+                && snap.supportsCursors == (vec["supportsCursors"] as! Bool)
+                && snap.supportsDrag == (vec["supportsDrag"] as! Bool)
+                && snap.supportsZoneDrag == (vec["supportsZoneDrag"] as! Bool),
+                "snapshot capability vector: \(label)"
+            )
+        }
+
+        // Mixed pages and draft restart reset for zone_drag_version.
+        func fullV2Page(revision: String = "10", offset: Int = 0, next: Int? = nil,
+                        items: [[String: Any]]? = nil, zoneDrag: Any? = 1, includeZoneDrag: Bool = true) -> Data {
+            var p: [String: Any] = [
+                "type": "SPACE_CATALOG_SNAPSHOT", "catalog_version": 2, "space_id": sid,
+                "revision": revision, "access_generation": "7", "offset": offset,
+                "space": ["title": "Caps", "preferred_view": "board"], "zones": [],
+                "items": items ?? [["item_id": "c1", "author_device_id": "h", "kind": "note", "title": "C1",
+                                    "item_revision": "1", "access_generation": "7",
+                                    "board_x": 0.0, "board_y": 0.0, "board_width": 120.0, "board_height": 80.0, "board_z_index": 1]],
+                "zone_commands_version": 1, "cursor_version": 1, "drag_version": 1,
+            ]
+            if let next { p["next"] = next }
+            if includeZoneDrag, let zoneDrag { p["zone_drag_version"] = zoneDrag }
+            return jsonData(p)
+        }
+        for (label, p1, p2) in [
+            ("1 then missing", fullV2Page(next: 1, zoneDrag: 1), fullV2Page(offset: 1, items: [], includeZoneDrag: false)),
+            ("missing then 1", fullV2Page(next: 1, includeZoneDrag: false), fullV2Page(offset: 1, items: [], zoneDrag: 1)),
+            ("1 then bool true", fullV2Page(next: 1, zoneDrag: 1), fullV2Page(offset: 1, items: [], zoneDrag: true)),
+        ] {
+            var r = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+            guard case .request = try r.append(p1),
+                  case .complete(let s) = try r.append(p2) else {
+                await check(false, "mixed zone_drag pages decode: \(label)"); continue
+            }
+            await check(s.supportsDrag && !s.supportsZoneDrag, "mixed zone_drag pages disable extended drag: \(label)")
+        }
+        var rRestart = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+        guard case .request = try rRestart.append(fullV2Page(revision: "10", next: 1, zoneDrag: 1)),
+              case .complete(let sRestart) = try rRestart.append(fullV2Page(revision: "11", offset: 0, includeZoneDrag: false)) else {
+            await check(false, "zone_drag restart decode"); return
+        }
+        await check(!sRestart.supportsZoneDrag && sRestart.supportsDrag, "CatalogReader restart clears zone_drag_version")
+
+        // Preservation of supportsZoneDrag across applyZoneDelta.
+        var rDelta = SharedSpaceGuestSession.CatalogReader(expectedSpaceId: sid)
+        let dz: [[String: Any]] = [["zone_id": "z1", "title": "Z1", "revision": "1",
+                                    "board_x": 0.0, "board_y": 0.0, "board_width": 200.0, "board_height": 150.0, "board_z_index": 0]]
+        let di: [[String: Any]] = [["item_id": "c1", "author_device_id": "h", "kind": "note", "title": "C1",
+                                    "zone_id": "z1", "item_revision": "1", "access_generation": "7",
+                                    "board_x": 10.0, "board_y": 20.0, "board_width": 100.0, "board_height": 60.0, "board_z_index": 1]]
+        guard case .complete(let baseDeltaSnap) = try rDelta.append(jsonData([
+            "type": "SPACE_CATALOG_SNAPSHOT", "catalog_version": 2, "space_id": sid,
+            "revision": "10", "access_generation": "7", "offset": 0,
+            "space": ["title": "Caps", "preferred_view": "board"], "zones": dz, "items": di,
+            "zone_commands_version": 1, "cursor_version": 1, "drag_version": 1, "zone_drag_version": 1,
+        ])) else { await check(false, "zone_delta base snap"); return }
+        #if DEBUG
+        let movedSnap = SharedSpaceGuestSession.applyZoneDeltaFrameForTesting(jsonData([
+            "type": "SPACE_CATALOG_CHANGED", "base": "10", "revision": "11",
+            "zone_delta": [
+                "version": 1, "kind": "move_zone", "access_generation": "7",
+                "zone_id": "z1", "base_zone_revision": "1", "zone_revision": "2",
+                "board_x": 50.0, "board_y": 60.0,
+                "items": [["item_id": "c1", "board_x": 60.0, "board_y": 80.0]],
+            ] as [String: Any],
+        ]), to: baseDeltaSnap)
+        await check(movedSnap?.supportsZoneDrag == true && movedSnap?.supportsDrag == true && movedSnap?.supportsCursors == true,
+                    "zone_delta preserves all drag and zone_drag flags")
+        #endif
+
+        // 2. Host session DEBUG tests: grant failure ordering, untokenized bypasses, token abuse, same-ID, legacy subscriber.
+        #if DEBUG
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("dd-zdrag-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let store = try SharedSpaceStore(directoryURL: root)
+        let access = SharedSpaceAccessController(store: store)
+        let owner = SharedSpaceDeviceIdentity()
+        let m1 = SharedSpaceDeviceIdentity()
+        let m2 = SharedSpaceDeviceIdentity()
+        let created = try access.createSpace(title: "ZDrag", mode: .board, organizerIdentity: owner,
+                                             organizerDisplayName: "Owner", nowMs: nowMs)
+        let spId = created.document.space.spaceId
+        let inv = created.inviteLink
+        for peer in [m1, m2] {
+            _ = try access.submitJoinRequest(spaceId: spId, inviteId: inv.inviteId,
+                                             providedSecretHashHex: inv.inviteSecretHashHex,
+                                             deviceId: peer.deviceId, publicKeyB64: peer.publicKeyB64,
+                                             displayName: "Peer", isTemporaryGuest: true, nowMs: nowMs)
+            try access.admitPendingMember(spaceId: spId, actorDeviceId: owner.deviceId,
+                                          targetDeviceId: peer.deviceId, assignedRole: .member, nowMs: nowMs)
+        }
+        let legacyPeer = SharedSpaceDeviceIdentity()
+        _ = try access.submitJoinRequest(spaceId: spId, inviteId: inv.inviteId,
+                                         providedSecretHashHex: inv.inviteSecretHashHex,
+                                         deviceId: legacyPeer.deviceId, publicKeyB64: legacyPeer.publicKeyB64,
+                                         displayName: "Legacy", isTemporaryGuest: true, nowMs: nowMs)
+        try access.admitPendingMember(spaceId: spId, actorDeviceId: owner.deviceId,
+                                      targetDeviceId: legacyPeer.deviceId, assignedRole: .member, nowMs: nowMs)
+        var doc = try store.loadSpaceDocument(spaceId: spId)!.migratedToCanvas()
+        doc.canvas!.zones = [
+            SpaceCanvasZone(zoneId: "z-a", title: "ZA", authorDeviceId: m1.deviceId, revision: 1,
+                            boardPosition: .init(x: 10, y: 20, width: 300, height: 200, zIndex: 0)),
+            SpaceCanvasZone(zoneId: "z-b", title: "ZB", authorDeviceId: m1.deviceId, revision: 1,
+                            boardPosition: .init(x: 400, y: 20, width: 300, height: 200, zIndex: 1)),
+            SpaceCanvasZone(zoneId: "same-id", title: "SameZone", authorDeviceId: m1.deviceId, revision: 1,
+                            boardPosition: .init(x: 800, y: 20, width: 250, height: 150, zIndex: 2)),
+        ]
+        doc.items = [
+            SpaceItem(itemId: "child-1", spaceId: spId, kind: .note, authorDeviceId: owner.deviceId,
+                      title: "Child 1", noteText: "c1",
+                      boardPosition: .init(x: 20, y: 30, width: 100, height: 60, zIndex: 3),
+                      zoneId: "z-a", revision: 1, createdAtMs: nowMs, updatedAtMs: nowMs, deleted: false),
+            SpaceItem(itemId: "loose-1", spaceId: spId, kind: .note, authorDeviceId: owner.deviceId,
+                      title: "Loose 1", noteText: "l1",
+                      boardPosition: .init(x: 100, y: 300, width: 100, height: 60, zIndex: 4),
+                      zoneId: nil, revision: 1, createdAtMs: nowMs, updatedAtMs: nowMs, deleted: false),
+            SpaceItem(itemId: "same-id", spaceId: spId, kind: .note, authorDeviceId: owner.deviceId,
+                      title: "SameCard", noteText: "sc",
+                      boardPosition: .init(x: 300, y: 300, width: 100, height: 60, zIndex: 5),
+                      zoneId: nil, revision: 1, createdAtMs: nowMs, updatedAtMs: nowMs, deleted: false),
+        ]
+        try store.saveSpaceDocument(doc)
+        let gen = doc.space.accessGeneration
+
+        let host = SharedSpaceHostSession.makeForTesting(invite: inv, organizer: owner.deviceId, access: access)
+        let t1 = MockZoneTransport(), t2 = MockZoneTransport(), tLegacy = MockZoneTransport()
+        await host.attachTestChannel(id: m1.deviceId, nonce: "n1", transport: t1, verified: true, verifiedKey: m1.publicKeyB64, catalogVersion: 2)
+        await host.attachTestChannel(id: m2.deviceId, nonce: "n2", transport: t2, verified: true, verifiedKey: m2.publicKeyB64, catalogVersion: 2)
+        await host.attachTestChannel(id: legacyPeer.deviceId, nonce: "nl", transport: tLegacy, verified: true, verifiedKey: legacyPeer.publicKeyB64, catalogVersion: 2)
+        let syncV2 = jsonData(["type": "SPACE_SYNC_REQUEST", "catalog_version": 2])
+        _ = await host.deliverTestEvent(.dataChannelMessage(syncV2), id: m1.deviceId, nonce: "n1")
+        _ = await host.deliverTestEvent(.dataChannelMessage(syncV2), id: m2.deviceId, nonce: "n2")
+        _ = await host.deliverTestEvent(.dataChannelMessage(syncV2), id: legacyPeer.deviceId, nonce: "nl")
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData(["type": "SPACE_DRAG_SUBSCRIBE", "zone_drag_version": 1])), id: m1.deviceId, nonce: "n1")
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData(["type": "SPACE_DRAG_SUBSCRIBE", "zone_drag_version": 1])), id: m2.deviceId, nonce: "n2")
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData(["type": "SPACE_DRAG_SUBSCRIBE"])), id: legacyPeer.deviceId, nonce: "nl")
+        t1.clear(); t2.clear(); tLegacy.clear()
+
+        func parseMsgs(_ t: MockZoneTransport) -> [[String: Any]] {
+            t.snapshot().compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        }
+        func signZone(_ actor: SharedSpaceDeviceIdentity, id: String, kind: SpaceZoneCommandKind) throws -> SpaceOperation {
+            try SharedSpaceSyncEngine.signZoneCommand(identity: actor, command: SpaceZoneCommand(
+                opId: id, spaceId: spId, accessGeneration: gen, createdAtMs: nowMs + 10, kind: kind))
+        }
+        func zoneCmdFrame(_ op: SpaceOperation, dragToken: String? = nil) -> Data {
+            var env: [String: Any] = ["type": "SPACE_ZONE_COMMAND", "operation": String(decoding: try! JSONEncoder().encode(op), as: UTF8.self)]
+            if let dragToken { env["drag_token"] = dragToken }
+            return jsonData(env)
+        }
+
+        // 2a. Grant delivery failure ordering: owner send fails -> observer MUST get granted strictly before released.
+        t1.failNextSend = true
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData([
+            "type": "SPACE_DRAG_BEGIN", "target_kind": "zone", "target_id": "z-a", "revision": "1"
+        ])), id: m1.deviceId, nonce: "n1")
+        let obsFailMsgs = parseMsgs(t2)
+        let m1StillOpen = await host.isChannelOpen(m1.deviceId, nonce: "n1")
+        await check(obsFailMsgs.count == 2
+                    && obsFailMsgs[0]["status"] as? String == "granted"
+                    && obsFailMsgs[1]["status"] as? String == "released"
+                    && obsFailMsgs[0]["token"] as? String == obsFailMsgs[1]["token"] as? String
+                    && !m1StillOpen,
+                    "grant send failure delivers granted strictly before released on healthy observer and closes failed owner")
+        await check(parseMsgs(tLegacy).isEmpty, "legacy subscriber receives zero extended zone drag events on grant/release")
+
+        // Re-attach m1 for remaining tests.
+        let t1b = MockZoneTransport()
+        await host.attachTestChannel(id: m1.deviceId, nonce: "n1b", transport: t1b, verified: true, verifiedKey: m1.publicKeyB64, catalogVersion: 2)
+        _ = await host.deliverTestEvent(.dataChannelMessage(syncV2), id: m1.deviceId, nonce: "n1b")
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData(["type": "SPACE_DRAG_SUBSCRIBE", "zone_drag_version": 1])), id: m1.deviceId, nonce: "n1b")
+        t1b.clear(); t2.clear(); tLegacy.clear()
+
+        // 2b. Lock z-a and verify all untokenized bypass commands are denied with unchanged store.
+        let beforeLock = try store.loadSpaceDocument(spaceId: spId)!
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData([
+            "type": "SPACE_DRAG_BEGIN", "target_kind": "zone", "target_id": "z-a", "revision": "1"
+        ])), id: m1.deviceId, nonce: "n1b")
+        let zoneTok = parseMsgs(t1b).first?["token"] as? String ?? ""
+        await check(!zoneTok.isEmpty && zoneTok != "0", "m1 granted zone lock")
+        t1b.clear(); t2.clear(); tLegacy.clear()
+
+        let bypassOps: [(String, SpaceOperation)] = [
+            ("move_zone", try signZone(m2, id: "bp-mvz", kind: .moveZone(zoneId: "z-a", baseZoneRevision: 1, worldOrigin: .init(x: 99, y: 99)))),
+            ("move_canvas_item child", try signZone(m2, id: "bp-mvi", kind: .moveCanvasItem(itemId: "child-1", baseItemRevision: 1, expectedZoneId: "z-a", baseZoneRevision: 1, targetWorldOrigin: .init(x: 50, y: 50)))),
+            ("put_item_in_zone", try signZone(m2, id: "bp-put", kind: .putItemInZone(itemId: "loose-1", baseItemRevision: 1, targetZoneId: "z-a", baseTargetZoneRevision: 1, targetWorldOrigin: nil))),
+            ("extract_item_from_zone", try signZone(m2, id: "bp-ext", kind: .extractItemFromZone(itemId: "child-1", baseItemRevision: 1, sourceZoneId: "z-a", baseSourceZoneRevision: 1, targetWorldOrigin: nil))),
+            ("transfer_item_zone", try signZone(m2, id: "bp-trf", kind: .transferItemZone(itemId: "child-1", baseItemRevision: 1, sourceZoneId: "z-a", baseSourceZoneRevision: 1, targetZoneId: "z-b", baseTargetZoneRevision: 1, targetWorldOrigin: nil))),
+            ("rename_zone by owner", try signZone(m1, id: "bp-ren", kind: .renameZone(zoneId: "z-a", baseZoneRevision: 1, title: "Renamed"))),
+            ("dissolve_zone by owner", try signZone(m1, id: "bp-dis", kind: .dissolveZone(zoneId: "z-a", baseZoneRevision: 1))),
+        ]
+        for (label, op) in bypassOps {
+            let actorId = op.authorDeviceId
+            let actorNonce = actorId == m1.deviceId ? "n1b" : "n2"
+            let actorTr = actorId == m1.deviceId ? t1b : t2
+            actorTr.clear()
+            _ = await host.deliverTestEvent(.dataChannelMessage(zoneCmdFrame(op)), id: actorId, nonce: actorNonce)
+            let msgs = parseMsgs(actorTr)
+            await check(msgs.count == 1 && msgs[0]["type"] as? String == "SPACE_ZONE_RESULT" && msgs[0]["status"] as? String == "denied",
+                        "untokenized \(label) blocked during zone drag")
+        }
+        await check(try store.loadSpaceDocument(spaceId: spId)! == beforeLock, "all blocked bypass commands leave document unchanged")
+
+        // 2c. Token abuse: foreign token denied (lease stays active); target substitution rolls back and denies.
+        t2.clear()
+        let foreignOp = try signZone(m2, id: "ab-for", kind: .moveZone(zoneId: "z-a", baseZoneRevision: 1, worldOrigin: .init(x: 1, y: 2)))
+        _ = await host.deliverTestEvent(.dataChannelMessage(zoneCmdFrame(foreignOp, dragToken: zoneTok)), id: m2.deviceId, nonce: "n2")
+        await check(parseMsgs(t2).first?["status"] as? String == "denied", "foreign drag_token denied")
+        t1b.clear(); t2.clear()
+        let substOp = try signZone(m1, id: "ab-sub", kind: .moveZone(zoneId: "z-b", baseZoneRevision: 1, worldOrigin: .init(x: 1, y: 2)))
+        _ = await host.deliverTestEvent(.dataChannelMessage(zoneCmdFrame(substOp, dragToken: zoneTok)), id: m1.deviceId, nonce: "n1b")
+        let substMsgs = parseMsgs(t1b)
+        await check(substMsgs.count == 2 && substMsgs[0]["status"] as? String == "released" && substMsgs[1]["status"] as? String == "denied",
+                    "target substitution releases lease and denies write")
+        // Non-move action with active drag_token also releases and denies.
+        t1b.clear(); t2.clear()
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData([
+            "type": "SPACE_DRAG_BEGIN", "target_kind": "zone", "target_id": "z-a", "revision": "1"
+        ])), id: m1.deviceId, nonce: "n1b")
+        let tok2 = parseMsgs(t1b).first?["token"] as? String ?? ""
+        t1b.clear()
+        let nonMoveOp = try signZone(m1, id: "ab-ren", kind: .renameZone(zoneId: "z-a", baseZoneRevision: 1, title: "Sneaky"))
+        _ = await host.deliverTestEvent(.dataChannelMessage(zoneCmdFrame(nonMoveOp, dragToken: tok2)), id: m1.deviceId, nonce: "n1b")
+        let nmMsgs = parseMsgs(t1b)
+        await check(nmMsgs.count == 2 && nmMsgs[0]["status"] as? String == "released" && nmMsgs[1]["status"] as? String == "denied",
+                    "non-move SPACE_ZONE_COMMAND with drag_token releases lease and denies")
+        await check(try store.loadSpaceDocument(spaceId: spId)! == beforeLock, "token abuse leaves document unchanged")
+
+        // 2d. Same-ID free card "same-id" and zone "same-id" drag simultaneously; legacy subscriber sees ONLY free card.
+        t1b.clear(); t2.clear(); tLegacy.clear()
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData([
+            "type": "SPACE_DRAG_BEGIN", "item_id": "same-id", "revision": "1"
+        ])), id: m1.deviceId, nonce: "n1b")
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData([
+            "type": "SPACE_DRAG_BEGIN", "target_kind": "zone", "target_id": "same-id", "revision": "1"
+        ])), id: m2.deviceId, nonce: "n2")
+        let freeTok = parseMsgs(t1b).first?["token"] as? String ?? ""
+        let sameZoneTok = parseMsgs(t2).first { $0["target_kind"] as? String == "zone" }?["token"] as? String ?? ""
+        let legMsgs = parseMsgs(tLegacy)
+        await check(!freeTok.isEmpty && freeTok != "0" && !sameZoneTok.isEmpty && sameZoneTok != "0" && freeTok != sameZoneTok,
+                    "same-id free card and zone drag concurrently with distinct tokens")
+        await check(legMsgs.count == 1 && legMsgs[0]["item_id"] as? String == "same-id" && legMsgs[0]["target_kind"] == nil,
+                    "legacy subscriber receives only free-card same-id grant, zero zone events")
+
+        t1b.clear(); t2.clear(); tLegacy.clear()
+        _ = await host.deliverTestEvent(.dataChannelMessage(jsonData(["type": "SPACE_DRAG_SUBSCRIBE"])),
+                                        id: m2.deviceId, nonce: "n2")
+        let downgrade = parseMsgs(t1b)
+        await check(downgrade.count == 1 && downgrade.first?["status"] as? String == "released" &&
+                    downgrade.first?["token"] as? String == sameZoneTok,
+                    "downgrading the owner subscription releases its zone immediately")
+        await check(parseMsgs(t2).isEmpty && parseMsgs(tLegacy).isEmpty,
+                    "legacy subscribers receive no extended release on downgrade")
+
+        // 2e. Legacy host compatibility: guest without zone_drag_version sends legacy subscribe and rejects zone drag locally.
+        let secret = P2PCrypto.base64UrlEncode(Data(repeating: 0x44, count: 32))
+        let guestInvite = try SharedSpaceInviteLink.parse("http://127.0.0.1:8080/space/\(sid)?i=leginv#\(secret)")
+        let legacyGuest = try SharedSpaceGuestSession(link: guestInvite, name: "LegacyHostGuest", pin: "0429")
+        final class LocalMockTransport: SpaceCursorTransport, @unchecked Sendable {
+            let events: AsyncStream<P2PTransportEvent>
+            private let cont: AsyncStream<P2PTransportEvent>.Continuation
+            let cursorMessages: AsyncStream<Data>
+            private let cursorCont: AsyncStream<Data>.Continuation
+            private let lock = NSLock()
+            private var open = true
+            private var sent: [Data] = []
+            var cursorOpen: Bool { true }
+            init() {
+                var c: AsyncStream<P2PTransportEvent>.Continuation!
+                self.events = AsyncStream { c = $0 }
+                self.cont = c
+                var cc: AsyncStream<Data>.Continuation!
+                self.cursorMessages = AsyncStream { cc = $0 }
+                self.cursorCont = cc
+            }
+            var isOpen: Bool { lock.withLock { open } }
+            var bufferedAmount: Int { 0 }
+            var negotiatedMaxMessageSize: Int { 65_536 }
+            var localSDP: String? { nil }
+            var remoteSDP: String? { nil }
+            var selectedRoute: P2PTransportRoute? { nil }
+            func startOffer(channelLabel: String) throws {}
+            func setRemoteDescription(sdp: String, type: String) throws {}
+            func addRemoteCandidate(candidate: String, sdpMid: String?) throws {}
+            func setBufferedAmountLowThreshold(_ bytes: Int) {}
+            func waitForDrain(timeoutSeconds: TimeInterval) async {}
+            func enableCursorChannel(initiator: Bool) throws {}
+            func sendCursor(_ data: Data) -> Bool { true }
+            func send(_ data: Data) throws { lock.withLock { sent.append(data) } }
+            func close() {
+                lock.withLock { open = false }
+                cont.finish()
+                cursorCont.finish()
+            }
+            func deliver(_ data: Data) { cont.yield(.dataChannelMessage(data)) }
+            func popSent() -> [Data] { lock.withLock { let r = sent; sent.removeAll(); return r } }
+        }
+        let lgt = LocalMockTransport()
+        let lgRun = Task { try? await legacyGuest.runCatalogForTesting(role: .member, transport: lgt) }
+        defer { Task { await legacyGuest.stop() }; lgRun.cancel() }
+        for _ in 0..<50 where lgt.popSent().isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        lgt.deliver(jsonData([
+            "type": "SPACE_CATALOG_SNAPSHOT", "catalog_version": 2, "space_id": sid,
+            "revision": "1", "access_generation": "7", "offset": 0,
+            "space": ["title": "OldHost", "preferred_view": "board"],
+            "zones": [["zone_id": "oz", "title": "OZ", "revision": "1",
+                       "board_x": 0.0, "board_y": 0.0, "board_width": 200.0, "board_height": 150.0, "board_z_index": 0]],
+            "items": [["item_id": "oc", "author_device_id": "h", "kind": "note", "title": "OC",
+                       "zone_id": "oz", "item_revision": "1", "access_generation": "7",
+                       "board_x": 10.0, "board_y": 10.0, "board_width": 100.0, "board_height": 60.0, "board_z_index": 1]],
+            "zone_commands_version": 1, "cursor_version": 1, "drag_version": 1,
+        ]))
+        for _ in 0..<50 where !(await legacyGuest.canSendZoneCommands()) { try await Task.sleep(for: .milliseconds(5)) }
+        let subFrames = lgt.popSent().compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        await check(subFrames.count == 1 && subFrames[0]["type"] as? String == "SPACE_DRAG_SUBSCRIBE"
+                    && subFrames[0]["zone_drag_version"] == nil,
+                    "guest connected to host without zone_drag_version sends legacy subscribe")
+        let fakeZone = SharedSpaceGuestSession.CatalogZone(zoneId: "oz", title: "OZ", revision: "1",
+                                                           boardX: 0, boardY: 0, boardWidth: 200, boardHeight: 150, boardZIndex: 0)
+        do {
+            try await legacyGuest.beginZoneDrag(fakeZone)
+            await check(false, "beginZoneDrag must throw against legacy host")
+        } catch {
+            await check(lgt.popSent().isEmpty, "beginZoneDrag rejected locally without sending frame to legacy host")
+        }
+        await legacyGuest.stop()
         #endif
     }
 }

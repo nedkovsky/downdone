@@ -129,10 +129,12 @@ try {
         w.reject(err);
       }
     };
+    const allDrags = [];
     const rl = createInterface({ input: proc.stdout });
     rl.on('line', line => {
       let parsed;
       try { parsed = JSON.parse(line); } catch { console.log(`[${label}] ${line}`); return; }
+      if (parsed.event === 'DRAG') allDrags.push(parsed);
       const idx = waiters.findIndex(w => w.pred(parsed));
       if (idx >= 0) {
         const w = waiters.splice(idx, 1)[0];
@@ -145,6 +147,7 @@ try {
     proc.once('exit', (code, signal) => failAll(new Error(`${label} exited (code=${code}, signal=${signal})`)));
     return {
       proc,
+      allDrags,
       send: text => proc.stdin.write(text + '\n'),
       next(pred = () => true, timeoutMs = 15000) {
         const qIdx = queue.findIndex(pred);
@@ -702,6 +705,398 @@ try {
     await Promise.all([b.stop(), observer.stop()]);
     await dragHost.stop();
     console.log('PASS Phase 4: LooseNote contention, observer preview, expiry, late finish denied, lost preview, one write, three guests converged');
+
+    // Phase 5: zone & nested-card drags with 3 upgraded guests + 1 legacy subscriber.
+    clearTimeout(phaseTimer);
+    const phase5Timer = setTimeout(() => { killAll(); }, 60000);
+    try {
+      const zDragHost = makeJsonClient(spawnTracked(process.argv[2], [String(tPort)]), 'zone-drag-host');
+      zDragHost.send('seed-zone-drag');
+      const zRoom = await zDragHost.next(m => m.url && m.pin);
+      const startZoneWriter = async (name, legacyDrag = false) => {
+        const client = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), name);
+        client.send(JSON.stringify({ url: zRoom.url, pin: zRoom.pin, name, legacyDrag }));
+        const ready = await client.next(m => m.event === 'READY');
+        assert.equal(ready.supportsZoneCommands, true);
+        assert.equal(ready.supportsZoneDrag, true);
+        return { client, ready };
+      };
+      const [pA, pB, pObs, pLeg] = await Promise.all([
+        startZoneWriter('ZDragA', false),
+        startZoneWriter('ZDragB', false),
+        startZoneWriter('ZObserver', false),
+        startZoneWriter('ZLegacy', true),
+      ]);
+      const zA = pA.client, zB = pB.client, zObs = pObs.client, zLeg = pLeg.client;
+      const upgraded = [zA, zB, zObs];
+      const allFour = [zA, zB, zObs, zLeg];
+      await Promise.all(allFour.map(cursorReady));
+
+      const child1Id = zRoom.child1Id;
+      const child2Id = zRoom.child2Id;
+      const looseId = zRoom.looseId;
+      let expectedRev = BigInt(zRoom.revision);
+      let expectedOpLog = BigInt(zRoom.opLogCount);
+
+      const inspectHost = async () => {
+        zDragHost.send('inspect-zone-drag');
+        const snap = await zDragHost.next(m => m.bulkJson !== undefined);
+        return {
+          revision: BigInt(snap.revision),
+          opLogCount: BigInt(snap.opLogCount),
+          zones: JSON.parse(snap.zonesJson),
+          items: JSON.parse(snap.itemsJson),
+          bulk: JSON.parse(snap.bulkJson),
+        };
+      };
+      const checkHostCounts = async (label) => {
+        const s = await inspectHost();
+        assert.equal(s.revision, expectedRev, `${label}: revision mismatch`);
+        assert.equal(s.opLogCount, expectedOpLog, `${label}: opLogCount mismatch`);
+        return s;
+      };
+      const waitDrag = (client, kind, id, status, zoneId = undefined) => client.next(m =>
+        m.event === 'DRAG' && m.targetKind === kind && m.targetId === id && m.status === status &&
+        (zoneId === undefined || m.zoneId === zoneId), 6000);
+      const broadcastDrag = async (kind, id, status, ownerDeviceId, expectedToken = undefined, zoneId = undefined) => {
+        const evs = await Promise.all(upgraded.map(c => waitDrag(c, kind, id, status, zoneId)));
+        const tok = expectedToken ?? evs[0].token;
+        assert.match(tok, /^[1-9][0-9]*$/);
+        for (const ev of evs) {
+          assert.equal(ev.peerId, ownerDeviceId);
+          assert.equal(ev.token, tok);
+        }
+        return tok;
+      };
+      const waitResult = async (client, expectedStatus) => {
+        const res = await client.next(m => m.event === 'RESULT');
+        assert.equal(res.status, expectedStatus);
+        return res;
+      };
+      const drainLegacyCheck = async () => {
+        zLeg.send('state');
+        await zLeg.next(m => m.event === 'STATE');
+      };
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const worldToScreen = (p, scale, panX, panY) => ({ x: p.x * scale + panX, y: p.y * scale + panY });
+      const screenToWorld = (s, scale, panX, panY) => ({ x: (s.x - panX) / scale, y: (s.y - panY) / scale });
+
+      // 5.1 Order 1: Zone drag blocks child grab and untokenized bypass commands (including owner dissolve).
+      zB.send('create-zone member-zone MemberZone 1500 100');
+      assert.equal((await waitResult(zB, 'applied')).synced, true);
+      expectedRev += 1n; expectedOpLog += 1n;
+      await Promise.all(allFour.map(async c => { c.send(`wait-rev ${expectedRev}`); await c.next(m => m.event === 'SYNCED'); }));
+
+      zA.send('drag-begin-zone member-zone');
+      const mTok = await broadcastDrag('zone', 'member-zone', 'granted', pA.ready.deviceId);
+      zB.send('dissolve-zone member-zone');
+      await waitResult(zB, 'denied');
+      zA.send(`drag-cancel ${mTok}`);
+      await broadcastDrag('zone', 'member-zone', 'released', pA.ready.deviceId, mTok);
+      await checkHostCounts('after member-zone owner dissolve block');
+
+      zA.send('drag-begin-zone shared-zone');
+      const zTok1 = await broadcastDrag('zone', 'shared-zone', 'granted', pA.ready.deviceId);
+      zB.send(`drag-begin-item ${child1Id}`);
+      assert.equal((await waitDrag(zB, 'card', child1Id, 'denied', 'shared-zone')).token, '0');
+      for (const cmd of [
+        `move-zone 200 200`,
+        `move-child ${child1Id} 200 200`,
+        `put-item ${looseId} shared-zone`,
+        `extract-item ${child1Id} shared-zone`,
+        `transfer-item ${child1Id} shared-zone other-zone`,
+      ]) {
+        zB.send(cmd);
+        await waitResult(zB, 'denied');
+      }
+      zA.send(`drag-cancel ${zTok1}`);
+      await broadcastDrag('zone', 'shared-zone', 'released', pA.ready.deviceId, zTok1);
+      await checkHostCounts('Phase 5.1 zone blocks child');
+      console.log('PASS Phase 5.1: zone drag blocks child grab, untokenized moves/put/extract/transfer, and owner dissolve');
+
+      // 5.2 Order 2: Child drag blocks zone grab and untokenized bypass commands.
+      zA.send(`drag-begin-item ${child1Id}`);
+      const cTok1 = await broadcastDrag('card', child1Id, 'granted', pA.ready.deviceId, undefined, 'shared-zone');
+      zB.send('drag-begin-zone shared-zone');
+      assert.equal((await waitDrag(zB, 'zone', 'shared-zone', 'denied')).token, '0');
+      for (const cmd of [
+        `move-zone 250 250`,
+        `extract-item ${child1Id} shared-zone`,
+        `put-item ${looseId} shared-zone`,
+        `move-child ${child1Id} 250 250`,
+      ]) {
+        zB.send(cmd);
+        await waitResult(zB, 'denied');
+      }
+      zA.send(`drag-cancel ${cTok1}`);
+      await broadcastDrag('card', child1Id, 'released', pA.ready.deviceId, cTok1, 'shared-zone');
+      await checkHostCounts('Phase 5.2 child blocks zone');
+      console.log('PASS Phase 5.2: nested child drag blocks zone grab and untokenized bypass commands');
+
+      // 5.3 Same-ID namespace separation: free card "same-id" and zone "same-id" drag simultaneously.
+      zA.send('drag-begin-item same-id');
+      const freeSameTok = await broadcastDrag('card', 'same-id', 'granted', pA.ready.deviceId);
+      const legSameGrant = await waitDrag(zLeg, 'card', 'same-id', 'granted');
+      assert.equal(legSameGrant.token, freeSameTok);
+      zB.send('drag-begin-zone same-id');
+      const zoneSameTok = await broadcastDrag('zone', 'same-id', 'granted', pB.ready.deviceId);
+      assert.notEqual(zoneSameTok, freeSameTok);
+      zA.send(`drag-cancel ${freeSameTok}`);
+      await broadcastDrag('card', 'same-id', 'released', pA.ready.deviceId, freeSameTok);
+      assert.equal((await waitDrag(zLeg, 'card', 'same-id', 'released')).token, freeSameTok);
+      zB.send(`drag-cancel ${zoneSameTok}`);
+      await broadcastDrag('zone', 'same-id', 'released', pB.ready.deviceId, zoneSameTok);
+      await checkHostCounts('Phase 5.3 same-id namespace');
+      console.log('PASS Phase 5.3: same-id free card and zone drag independently; legacy sees only free card');
+
+      // 5.4 Two different children of the same zone drag independently.
+      const baseHost = await checkHostCounts('Phase 5.4 base');
+      const baseSharedZone = baseHost.zones.find(z => z.zone_id === 'shared-zone');
+      const baseChild1 = baseHost.items.find(i => i.item_id === child1Id);
+      const baseChild2 = baseHost.items.find(i => i.item_id === child2Id);
+
+      zA.send(`drag-begin-item ${child1Id}`);
+      zB.send(`drag-begin-item ${child2Id}`);
+      const sibTokA = await broadcastDrag('card', child1Id, 'granted', pA.ready.deviceId, undefined, 'shared-zone');
+      const sibTokB = await broadcastDrag('card', child2Id, 'granted', pB.ready.deviceId, undefined, 'shared-zone');
+      assert.notEqual(sibTokA, sibTokB);
+      zA.send(`drag-preview ${sibTokA} 145.5 160.25`);
+      zB.send(`drag-preview ${sibTokB} 355.75 180.5`);
+      await Promise.all([
+        waitDrag(zObs, 'card', child1Id, 'preview', 'shared-zone'),
+        waitDrag(zObs, 'card', child2Id, 'preview', 'shared-zone'),
+      ]);
+      zObs.send(`display-item ${child1Id}`);
+      const d1 = await zObs.next(m => m.event === 'DISPLAY-ITEM' && m.itemId === child1Id);
+      zObs.send(`display-item ${child2Id}`);
+      const d2 = await zObs.next(m => m.event === 'DISPLAY-ITEM' && m.itemId === child2Id);
+      assert.deepEqual([d1.x, d1.y], [145.5, 160.25]);
+      assert.deepEqual([d2.x, d2.y], [355.75, 180.5]);
+      await checkHostCounts('Phase 5.4 previews do not write');
+
+      // Child 1 commits (bumps parent zone.revision); Child 2 finishing with stale zone rev conflicts & rolls back.
+      zA.send(`drag-finish-item ${sibTokA} ${child1Id} 145.5 160.25`);
+      await broadcastDrag('card', child1Id, 'released', pA.ready.deviceId, sibTokA, 'shared-zone');
+      assert.equal((await waitResult(zA, 'applied')).synced, true);
+      expectedRev += 1n; expectedOpLog += 1n;
+
+      zB.send(`drag-finish-item ${sibTokB} ${child2Id} 355.75 180.5 - shared-zone ${baseSharedZone.revision}`);
+      await broadcastDrag('card', child2Id, 'released', pB.ready.deviceId, sibTokB, 'shared-zone');
+      await waitResult(zB, 'conflict');
+      zObs.send(`display-item ${child2Id}`);
+      const d2Back = await zObs.next(m => m.event === 'DISPLAY-ITEM' && m.itemId === child2Id);
+      assert.deepEqual([d2Back.x, d2Back.y], [baseChild2.x, baseChild2.y]);
+
+      // Sync, re-grab Child 2, and finish cleanly.
+      zB.send(`wait-rev ${expectedRev}`);
+      await zB.next(m => m.event === 'SYNCED');
+      zB.send(`drag-begin-item ${child2Id}`);
+      const sibTokB2 = await broadcastDrag('card', child2Id, 'granted', pB.ready.deviceId, undefined, 'shared-zone');
+      zB.send(`drag-finish-item ${sibTokB2} ${child2Id} 355.75 180.5`);
+      await broadcastDrag('card', child2Id, 'released', pB.ready.deviceId, sibTokB2, 'shared-zone');
+      assert.equal((await waitResult(zB, 'applied')).synced, true);
+      expectedRev += 1n; expectedOpLog += 1n;
+      await Promise.all(upgraded.map(async c => { c.send(`wait-rev ${expectedRev}`); await c.next(m => m.event === 'SYNCED'); }));
+      const afterSib = await checkHostCounts('Phase 5.4 after both siblings');
+      const s1 = afterSib.items.find(i => i.item_id === child1Id);
+      const s2 = afterSib.items.find(i => i.item_id === child2Id);
+      assert.deepEqual([s1.x, s1.y], [145.5, 160.25]);
+      assert.deepEqual([s2.x, s2.y], [355.75, 180.5]);
+      assert.equal(BigInt(s1.revision), BigInt(baseChild1.revision) + 1n);
+      assert.equal(BigInt(s2.revision), BigInt(baseChild2.revision) + 1n);
+      console.log('PASS Phase 5.4: two siblings drag independently, stale parent rev conflicts & rolls back, converged');
+
+      // 5.5 Different local scales, preview loss, outgoing & incoming reorder, TTL expiry,
+      // late/foreign/substituted/replayed tokens, successful finish, and disconnect release.
+      zA.send('drag-begin-zone shared-zone');
+      const oldZoneTok = await broadcastDrag('zone', 'shared-zone', 'granted', pA.ready.deviceId);
+      const scaleA = 0.5, scaleB = 1.75, scaleObs = 2.5;
+      const worldP1 = screenToWorld(worldToScreen({ x: 220.25, y: 140.5 }, scaleA, -30, 40), scaleA, -30, 40);
+      zA.send(`drag-preview ${oldZoneTok} ${worldP1.x} ${worldP1.y}`);
+      assert.equal((await zA.next(m => m.event === 'PREVIEW-SENT')).ok, true);
+      const obsP1 = await waitDrag(zObs, 'zone', 'shared-zone', 'preview');
+      assert.deepEqual([obsP1.x, obsP1.y], [220.25, 140.5]);
+      const obsScreen = worldToScreen({ x: obsP1.x, y: obsP1.y }, scaleObs, 15, -25);
+      const bScreen = worldToScreen({ x: obsP1.x, y: obsP1.y }, scaleB, 0, 10);
+      assert.deepEqual(screenToWorld(obsScreen, scaleObs, 15, -25), { x: 220.25, y: 140.5 });
+      assert.deepEqual(screenToWorld(bScreen, scaleB, 0, 10), { x: 220.25, y: 140.5 });
+
+      const zoneBefore = afterSib.zones.find(z => z.zone_id === 'shared-zone');
+      zObs.send(`display-item ${child1Id}`);
+      const c1Derived = await zObs.next(m => m.event === 'DISPLAY-ITEM' && m.itemId === child1Id);
+      assert.equal(c1Derived.x, worldP1.x + (s1.x - zoneBefore.x));
+      assert.equal(c1Derived.y, worldP1.y + (s1.y - zoneBefore.y));
+
+      // Drop preview + reorder previews (outgoing seq 3 after seq 4, incoming reorder on observer).
+      await sleep(60);
+      zA.send(`drag-drop-preview ${oldZoneTok} 250 150`);
+      await zA.next(m => m.event === 'PREVIEW-DROPPED');
+      await sleep(60);
+      zA.send('drag-reorder-preview');
+      await zA.next(m => m.event === 'REORDER-ARMED');
+      zObs.send('drag-reorder-incoming-preview');
+      await zObs.next(m => m.event === 'INCOMING-REORDER-ARMED');
+      zA.send(`drag-preview ${oldZoneTok} 260 160`);
+      await zA.next(m => m.event === 'PREVIEW-SENT');
+      await sleep(60);
+      zA.send(`drag-preview ${oldZoneTok} 270 170`);
+      await zA.next(m => m.event === 'PREVIEW-REORDERED');
+      await sleep(60);
+      zA.send(`drag-preview ${oldZoneTok} 280 180`);
+      await zObs.next(m => m.event === 'INCOMING-PREVIEW-REORDERED');
+      zObs.send('display-zone shared-zone');
+      const obsAfterReorder = await zObs.next(m => m.event === 'DISPLAY-ZONE' && m.zoneId === 'shared-zone');
+      assert.deepEqual([obsAfterReorder.x, obsAfterReorder.y], [280, 180]);
+      await checkHostCounts('Phase 5.5 previews leave opLog untouched');
+
+      // Wait for 2000ms TTL expiry -> automatic release & return to confirmed position.
+      await broadcastDrag('zone', 'shared-zone', 'released', pA.ready.deviceId, oldZoneTok);
+      zObs.send('display-zone shared-zone');
+      const obsExpired = await zObs.next(m => m.event === 'DISPLAY-ZONE' && m.zoneId === 'shared-zone');
+      assert.deepEqual([obsExpired.x, obsExpired.y], [zoneBefore.x, zoneBefore.y]);
+      zObs.send(`display-item ${child1Id}`);
+      const c1Expired = await zObs.next(m => m.event === 'DISPLAY-ITEM' && m.itemId === child1Id);
+      assert.deepEqual([c1Expired.x, c1Expired.y], [s1.x, s1.y]);
+
+      // New grab by B; A sends late finish (oldTok) and foreign finish (newTok) -> both denied.
+      zB.send('drag-begin-zone shared-zone');
+      const newZoneTok = await broadcastDrag('zone', 'shared-zone', 'granted', pB.ready.deviceId);
+      assert.notEqual(newZoneTok, oldZoneTok);
+      zA.send(`drag-finish-zone ${oldZoneTok} shared-zone 999 999`);
+      await waitResult(zA, 'denied');
+      zA.send(`drag-finish-zone ${newZoneTok} shared-zone 999 999`);
+      await waitResult(zA, 'denied');
+
+      // Target substitution by B (other-zone with shared-zone token) -> released & denied.
+      zB.send(`drag-finish-zone ${newZoneTok} other-zone 700 200`);
+      await broadcastDrag('zone', 'shared-zone', 'released', pB.ready.deviceId, newZoneTok);
+      await waitResult(zB, 'denied');
+      await checkHostCounts('Phase 5.5 token abuse zero writes');
+
+      // Successful finish by B + replay denial.
+      zB.send('drag-begin-zone shared-zone');
+      const okZoneTok = await broadcastDrag('zone', 'shared-zone', 'granted', pB.ready.deviceId);
+      zB.send(`drag-drop-preview ${okZoneTok} 300 210`);
+      await zB.next(m => m.event === 'PREVIEW-DROPPED');
+      zB.send(`drag-finish-zone ${okZoneTok} shared-zone 305.5 215.25`);
+      await broadcastDrag('zone', 'shared-zone', 'released', pB.ready.deviceId, okZoneTok);
+      const okZoneRes = await waitResult(zB, 'applied');
+      assert.equal(okZoneRes.synced, true);
+      expectedRev += 1n; expectedOpLog += 1n;
+      zB.send('retry-last');
+      await waitResult(zB, 'denied');
+      await Promise.all(upgraded.map(async c => { c.send(`wait-rev ${expectedRev}`); await c.next(m => m.event === 'SYNCED'); }));
+      const afterMoveZ = await checkHostCounts('Phase 5.5 after move_zone');
+      const zMoved = afterMoveZ.zones.find(z => z.zone_id === 'shared-zone');
+      const c1Moved = afterMoveZ.items.find(i => i.item_id === child1Id);
+      assert.deepEqual([zMoved.x, zMoved.y], [305.5, 215.25]);
+      assert.equal(c1Moved.x, 305.5 + (s1.x - zoneBefore.x));
+      assert.equal(c1Moved.y, 215.25 + (s1.y - zoneBefore.y));
+      assert.equal(c1Moved.revision, s1.revision);
+      console.log('PASS Phase 5.5: scales, loss/reorder, TTL rollback, late/foreign/substituted/replayed token denial, move_zone converged');
+
+      // 5.6 Bulk zone with 100 children: 1 preview frame derives all 100 positions; 1 op & 1 delta per guest, 0 pages.
+      const bulkBefore = await checkHostCounts('Phase 5.6 before');
+      const bulkZone0 = bulkBefore.zones.find(z => z.zone_id === 'bulk-zone');
+      zB.send('stats');
+      const preStatsB = await zB.next(m => m.event === 'STATS');
+      zObs.send('stats');
+      const preStatsObs = await zObs.next(m => m.event === 'STATS');
+
+      zB.send('drag-begin-zone bulk-zone');
+      const bulkTok = await broadcastDrag('zone', 'bulk-zone', 'granted', pB.ready.deviceId);
+      zB.send(`drag-preview ${bulkTok} -40.25 755.5`);
+      await waitDrag(zObs, 'zone', 'bulk-zone', 'preview');
+      zObs.send('display-bulk bulk-zone');
+      const bulkDisp = await zObs.next(m => m.event === 'DISPLAY-BULK' && m.zoneId === 'bulk-zone');
+      assert.equal(bulkDisp.items.length, 100);
+      for (const orig of bulkBefore.bulk) {
+        const d = bulkDisp.items.find(it => it.item_id === orig.item_id);
+        assert.ok(d);
+        assert.equal(d.x, -40.25 + (orig.x - bulkZone0.x));
+        assert.equal(d.y, 755.5 + (orig.y - bulkZone0.y));
+      }
+
+      zB.send(`drag-finish-zone ${bulkTok} bulk-zone -40.25 755.5`);
+      await broadcastDrag('zone', 'bulk-zone', 'released', pB.ready.deviceId, bulkTok);
+      assert.equal((await waitResult(zB, 'applied')).synced, true);
+      expectedRev += 1n; expectedOpLog += 1n;
+      zObs.send(`wait-rev ${expectedRev}`);
+      await zObs.next(m => m.event === 'SYNCED');
+      await sleep(130);
+      zB.send('stats');
+      const postStatsB = await zB.next(m => m.event === 'STATS');
+      zObs.send('stats');
+      const postStatsObs = await zObs.next(m => m.event === 'STATS');
+      assert.equal(postStatsB.zoneDeltas - preStatsB.zoneDeltas, 1, 'bulk-zone: B must receive 1 zone_delta');
+      assert.equal(postStatsObs.zoneDeltas - preStatsObs.zoneDeltas, 1, 'bulk-zone: Observer must receive 1 zone_delta');
+      assert.equal(postStatsB.syncRequests - preStatsB.syncRequests, 0, 'bulk-zone: B must send 0 sync requests');
+      assert.equal(postStatsObs.syncRequests - preStatsObs.syncRequests, 0, 'bulk-zone: Observer must send 0 sync requests');
+      assert.equal(postStatsB.snapshotPages - preStatsB.snapshotPages, 0, 'bulk-zone: B must receive 0 snapshot pages');
+      assert.equal(postStatsObs.snapshotPages - preStatsObs.snapshotPages, 0, 'bulk-zone: Observer must receive 0 snapshot pages');
+      const bulkAfter = await checkHostCounts('Phase 5.6 after');
+      for (const orig of bulkBefore.bulk) {
+        const moved = bulkAfter.bulk.find(it => it.item_id === orig.item_id);
+        assert.equal(moved.x, -40.25 + (orig.x - bulkZone0.x));
+        assert.equal(moved.y, 755.5 + (orig.y - bulkZone0.y));
+        assert.equal(moved.revision, orig.revision);
+      }
+      console.log('PASS Phase 5.6: 100-child bulk-zone preview derived with zero drift; 1 op, 1 zone_delta, 0 snapshot pages per guest');
+
+      // 5.7 Disconnect releases active nested-card drag cleanly.
+      zA.send(`drag-begin-item ${child1Id}`);
+      const discTok = await broadcastDrag('card', child1Id, 'granted', pA.ready.deviceId, undefined, 'shared-zone');
+      await zA.stop();
+      await Promise.all([zB, zObs].map(async c => {
+        assert.equal((await waitDrag(c, 'card', child1Id, 'released', 'shared-zone')).token, discTok);
+      }));
+      // Wait for temporary member departure accessGeneration bump.
+      const discDeadline = Date.now() + 5000;
+      for (;;) {
+        const s = await inspectHost();
+        assert.equal(s.opLogCount, expectedOpLog);
+        if (s.revision === expectedRev + 1n) { expectedRev += 1n; break; }
+        assert.ok(Date.now() < discDeadline, 'missing temporary member departure in Phase 5');
+        await sleep(25);
+      }
+      console.log('PASS Phase 5.7: disconnect released active nested-card drag cleanly');
+
+      // 5.8 Legacy subscriber compatibility: sync all remaining peers after accessGeneration bump,
+      // then verify legacy subscriber still receives free-card drag events and preview.
+      await drainLegacyCheck();
+      await Promise.all([zB, zObs, zLeg].map(async c => {
+        c.send(`wait-rev ${expectedRev}`);
+        await c.next(m => m.event === 'SYNCED');
+      }));
+      await Promise.all([zB, zObs, zLeg].map(cursorReady));
+      await sleep(50);
+      zB.send('drag-begin');
+      const freeLegacyGrant = await Promise.all([zB, zObs, zLeg].map(c => waitDrag(c, 'card', looseId, 'granted')));
+      const freeTok = freeLegacyGrant[0].token;
+      assert.equal(freeLegacyGrant[2].token, freeTok);
+      zB.send(`drag-preview ${freeTok} 555.25 444.5`);
+      const legPreview = await waitDrag(zLeg, 'card', looseId, 'preview');
+      assert.deepEqual([legPreview.x, legPreview.y], [555.25, 444.5]);
+      zB.send(`drag-finish ${freeTok} 560.5 450.25`);
+      const mvSent = await zB.next(m => m.event === 'MOVE-SENT');
+      assert.equal((await zB.next(m => m.event === 'MOVE-RESULT' && m.id === mvSent.id)).status, 'applied');
+      await Promise.all([zB, zObs, zLeg].map(async c => {
+        assert.equal((await waitDrag(c, 'card', looseId, 'released')).token, freeTok);
+      }));
+      expectedRev += 1n; expectedOpLog += 1n;
+      zLeg.send(`wait-rev ${expectedRev}`);
+      const legSynced = await zLeg.next(m => m.event === 'SYNCED');
+      assert.deepEqual([legSynced.looseX, legSynced.looseY], [560.5, 450.25]);
+      const badLegacyDrags = zLeg.allDrags.filter(e => e.targetKind !== 'card' || e.zoneId !== undefined);
+      assert.deepEqual(badLegacyDrags, [], 'legacy subscriber must receive zero extended zone/nested-card drag events');
+      await checkHostCounts('Phase 5.8 after free-card drag');
+      console.log('PASS Phase 5.7–5.8: disconnect release and legacy subscriber compatibility verified');
+
+      await Promise.all([zB.stop(), zObs.stop(), zLeg.stop()]);
+      await zDragHost.stop();
+    } finally {
+      clearTimeout(phase5Timer);
+    }
   } finally {
     killAll();
     clearTimeout(phaseTimer);

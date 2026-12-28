@@ -1,0 +1,1026 @@
+{
+  "version": 1,
+  "snapshot_capabilities": [
+    {
+      "label": "v2 full zone drag support",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": 1
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": true
+    },
+    {
+      "label": "v2 legacy drag without zone_drag_version",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "v1 without any v2 flags",
+      "page": {
+        "catalog_version": null
+      },
+      "supportsZoneCommands": false,
+      "supportsCursors": false,
+      "supportsDrag": false,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "zone_drag_version bool true rejected",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": true
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "zone_drag_version string 1 rejected",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": "1"
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "zone_drag_version int 2 rejected",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": 2
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "zone_drag_version int 0 rejected",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": 0
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "zone_drag_version float 1.5 rejected",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": 1.5
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "zone_drag_version null rejected",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": null
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "zone_drag_version object rejected",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": { "v": 1 }
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "missing cursor_version disables drag and zone_drag",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": 1
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": false,
+      "supportsDrag": false,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "missing drag_version disables zone_drag",
+      "page": {
+        "catalog_version": 2,
+        "zone_commands_version": 1,
+        "cursor_version": 1,
+        "zone_drag_version": 1
+      },
+      "supportsZoneCommands": true,
+      "supportsCursors": true,
+      "supportsDrag": false,
+      "supportsZoneDrag": false
+    },
+    {
+      "label": "missing zone_commands_version disables zone_drag",
+      "page": {
+        "catalog_version": 2,
+        "cursor_version": 1,
+        "drag_version": 1,
+        "zone_drag_version": 1
+      },
+      "supportsZoneCommands": false,
+      "supportsCursors": true,
+      "supportsDrag": true,
+      "supportsZoneDrag": false
+    }
+  ],
+  "subscribe_frames": [
+    {
+      "label": "legacy subscribe",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE"
+      },
+      "valid": true,
+      "zoneDragVersion": null
+    },
+    {
+      "label": "extended subscribe v1",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "zone_drag_version": 1
+      },
+      "valid": true,
+      "zoneDragVersion": 1
+    },
+    {
+      "label": "subscribe bool true rejected",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "zone_drag_version": true
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe string 1 rejected",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "zone_drag_version": "1"
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe int 2 rejected",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "zone_drag_version": 2
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe int 0 rejected",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "zone_drag_version": 0
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe float 1.5 rejected",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "zone_drag_version": 1.5
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe null rejected",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "zone_drag_version": null
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe extra key rejected",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "zone_drag_version": 1,
+        "extra": true
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe unknown key rejected",
+      "frame": {
+        "type": "SPACE_DRAG_SUBSCRIBE",
+        "drag_version": 1
+      },
+      "valid": false
+    }
+  ],
+  "begin_frames": [
+    {
+      "label": "legacy free card begin",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "item_id": "card-1",
+        "revision": "4"
+      },
+      "legacyValid": true,
+      "extendedValid": true,
+      "targetKind": "card",
+      "targetId": "card-1",
+      "zoneId": null,
+      "revision": "4",
+      "zoneRevision": null
+    },
+    {
+      "label": "extended zone begin",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "revision": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "targetKind": "zone",
+      "targetId": "zone-a",
+      "zoneId": null,
+      "revision": "3",
+      "zoneRevision": null
+    },
+    {
+      "label": "extended nested card begin",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "revision": "4",
+        "zone_id": "zone-a",
+        "zone_revision": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "targetKind": "card",
+      "targetId": "card-1",
+      "zoneId": "zone-a",
+      "revision": "4",
+      "zoneRevision": "3"
+    },
+    {
+      "label": "same-id free card namespace",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "item_id": "same-id",
+        "revision": "1"
+      },
+      "legacyValid": true,
+      "extendedValid": true,
+      "targetKind": "card",
+      "targetId": "same-id",
+      "zoneId": null,
+      "revision": "1",
+      "zoneRevision": null
+    },
+    {
+      "label": "same-id zone namespace",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "same-id",
+        "revision": "2"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "targetKind": "zone",
+      "targetId": "same-id",
+      "zoneId": null,
+      "revision": "2",
+      "zoneRevision": null
+    },
+    {
+      "label": "same-id nested card inside same-id zone",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "card",
+        "target_id": "same-id",
+        "revision": "5",
+        "zone_id": "same-id",
+        "zone_revision": "2"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "targetKind": "card",
+      "targetId": "same-id",
+      "zoneId": "same-id",
+      "revision": "5",
+      "zoneRevision": "2"
+    },
+    {
+      "label": "begin mixed item_id and target_kind rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "item_id": "card-1",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "revision": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin zone with zone_id rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "revision": "3",
+        "zone_id": "parent-z"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin zone with zone_revision rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "revision": "3",
+        "zone_revision": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin nested card missing zone_revision rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "revision": "4",
+        "zone_id": "zone-a"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin nested card missing zone_id rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "revision": "4",
+        "zone_revision": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin unknown target_kind rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "folder",
+        "target_id": "zone-a",
+        "revision": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin zone revision 0 rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "revision": "0"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin nested card zone_revision 0 rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "revision": "4",
+        "zone_id": "zone-a",
+        "zone_revision": "0"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin non-canonical leading zero revision rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "revision": "03"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin numeric revision rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "revision": 3
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin empty identifier rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "",
+        "revision": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin blank identifier rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "   ",
+        "revision": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin pipe identifier rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "item_id": "a|b",
+        "revision": "1"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "begin extra key rejected",
+      "frame": {
+        "type": "SPACE_DRAG_BEGIN",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "revision": "3",
+        "extra": "x"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    }
+  ],
+  "event_frames": [
+    {
+      "label": "legacy free card granted",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "item_id": "card-1",
+        "peer_id": "peer-a",
+        "token": "1"
+      },
+      "legacyValid": true,
+      "extendedValid": true,
+      "status": "granted",
+      "targetKind": "card",
+      "targetId": "card-1",
+      "zoneId": null,
+      "peerId": "peer-a",
+      "token": "1"
+    },
+    {
+      "label": "legacy free card released",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "released",
+        "item_id": "card-1",
+        "peer_id": "peer-a",
+        "token": "1"
+      },
+      "legacyValid": true,
+      "extendedValid": true,
+      "status": "released",
+      "targetKind": "card",
+      "targetId": "card-1",
+      "zoneId": null,
+      "peerId": "peer-a",
+      "token": "1"
+    },
+    {
+      "label": "legacy free card denied",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "denied",
+        "item_id": "card-1",
+        "peer_id": "peer-b",
+        "token": "0"
+      },
+      "legacyValid": true,
+      "extendedValid": true,
+      "status": "denied",
+      "targetKind": "card",
+      "targetId": "card-1",
+      "zoneId": null,
+      "peerId": "peer-b",
+      "token": "0"
+    },
+    {
+      "label": "extended zone granted",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "peer_id": "peer-a",
+        "token": "2"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "status": "granted",
+      "targetKind": "zone",
+      "targetId": "zone-a",
+      "zoneId": null,
+      "peerId": "peer-a",
+      "token": "2"
+    },
+    {
+      "label": "extended zone released",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "released",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "peer_id": "peer-a",
+        "token": "2"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "status": "released",
+      "targetKind": "zone",
+      "targetId": "zone-a",
+      "zoneId": null,
+      "peerId": "peer-a",
+      "token": "2"
+    },
+    {
+      "label": "extended zone denied",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "denied",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "peer_id": "peer-b",
+        "token": "0"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "status": "denied",
+      "targetKind": "zone",
+      "targetId": "zone-a",
+      "zoneId": null,
+      "peerId": "peer-b",
+      "token": "0"
+    },
+    {
+      "label": "extended nested card granted",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "zone_id": "zone-a",
+        "peer_id": "peer-a",
+        "token": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "status": "granted",
+      "targetKind": "card",
+      "targetId": "card-1",
+      "zoneId": "zone-a",
+      "peerId": "peer-a",
+      "token": "3"
+    },
+    {
+      "label": "extended nested card released",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "released",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "zone_id": "zone-a",
+        "peer_id": "peer-a",
+        "token": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "status": "released",
+      "targetKind": "card",
+      "targetId": "card-1",
+      "zoneId": "zone-a",
+      "peerId": "peer-a",
+      "token": "3"
+    },
+    {
+      "label": "extended nested card denied",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "denied",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "zone_id": "zone-a",
+        "peer_id": "peer-b",
+        "token": "0"
+      },
+      "legacyValid": false,
+      "extendedValid": true,
+      "status": "denied",
+      "targetKind": "card",
+      "targetId": "card-1",
+      "zoneId": "zone-a",
+      "peerId": "peer-b",
+      "token": "0"
+    },
+    {
+      "label": "event denied non-zero token rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "denied",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "peer_id": "peer-b",
+        "token": "1"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "event granted zero token rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "peer_id": "peer-a",
+        "token": "0"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "event released non-canonical token rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "released",
+        "item_id": "card-1",
+        "peer_id": "peer-a",
+        "token": "01"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "event token overflow rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "peer_id": "peer-a",
+        "token": "9007199254740992"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "event zone with zone_id rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "zone_id": "parent-z",
+        "peer_id": "peer-a",
+        "token": "2"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "event nested card without zone_id rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "peer_id": "peer-a",
+        "token": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "event mixed item_id and target_id rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "item_id": "card-1",
+        "target_kind": "card",
+        "target_id": "card-1",
+        "peer_id": "peer-a",
+        "token": "3"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "event unknown status rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "preview",
+        "item_id": "card-1",
+        "peer_id": "peer-a",
+        "token": "1"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    },
+    {
+      "label": "event extra key rejected",
+      "frame": {
+        "type": "SPACE_DRAG_EVENT",
+        "status": "granted",
+        "target_kind": "zone",
+        "target_id": "zone-a",
+        "peer_id": "peer-a",
+        "token": "2",
+        "extra": "x"
+      },
+      "legacyValid": false,
+      "extendedValid": false
+    }
+  ],
+  "preview_frames": [
+    {
+      "label": "valid world-space preview",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "2",
+        "seq": "1",
+        "x": "-120.25",
+        "y": "45.5"
+      },
+      "valid": true,
+      "token": "2",
+      "seq": "1",
+      "x": -120.25,
+      "y": 45.5
+    },
+    {
+      "label": "valid boundary preview",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "9007199254740991",
+        "seq": "9007199254740991",
+        "x": "10000000",
+        "y": "-10000000"
+      },
+      "valid": true,
+      "token": "9007199254740991",
+      "seq": "9007199254740991",
+      "x": 10000000,
+      "y": -10000000
+    },
+    {
+      "label": "preview numeric values rejected",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": 2,
+        "seq": 1,
+        "x": 10,
+        "y": 20
+      },
+      "valid": false
+    },
+    {
+      "label": "preview token 0 rejected",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "0",
+        "seq": "1",
+        "x": "10",
+        "y": "20"
+      },
+      "valid": false
+    },
+    {
+      "label": "preview seq 0 rejected",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "2",
+        "seq": "0",
+        "x": "10",
+        "y": "20"
+      },
+      "valid": false
+    },
+    {
+      "label": "preview coordinate out of range rejected",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "2",
+        "seq": "1",
+        "x": "10000001",
+        "y": "0"
+      },
+      "valid": false
+    },
+    {
+      "label": "preview NaN rejected",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "2",
+        "seq": "1",
+        "x": "NaN",
+        "y": "0"
+      },
+      "valid": false
+    },
+    {
+      "label": "preview Infinity rejected",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "2",
+        "seq": "1",
+        "x": "Infinity",
+        "y": "0"
+      },
+      "valid": false
+    },
+    {
+      "label": "preview extra children field rejected",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "2",
+        "seq": "1",
+        "x": "10",
+        "y": "20",
+        "children": "[]"
+      },
+      "valid": false
+    },
+    {
+      "label": "preview extra zone_id field rejected",
+      "frame": {
+        "type": "SPACE_DRAG_PREVIEW",
+        "token": "2",
+        "seq": "1",
+        "x": "10",
+        "y": "20",
+        "zone_id": "zone-a"
+      },
+      "valid": false
+    }
+  ],
+  "cancel_frames": [
+    {
+      "label": "valid cancel",
+      "frame": {
+        "type": "SPACE_DRAG_CANCEL",
+        "token": "2"
+      },
+      "valid": true,
+      "token": "2"
+    },
+    {
+      "label": "cancel zero token rejected",
+      "frame": {
+        "type": "SPACE_DRAG_CANCEL",
+        "token": "0"
+      },
+      "valid": false
+    },
+    {
+      "label": "cancel numeric token rejected",
+      "frame": {
+        "type": "SPACE_DRAG_CANCEL",
+        "token": 2
+      },
+      "valid": false
+    },
+    {
+      "label": "cancel extra key rejected",
+      "frame": {
+        "type": "SPACE_DRAG_CANCEL",
+        "token": "2",
+        "extra": "x"
+      },
+      "valid": false
+    }
+  ],
+  "zone_command_envelopes": [
+    {
+      "label": "valid move_zone outer drag_token",
+      "envelope": {
+        "type": "SPACE_ZONE_COMMAND",
+        "drag_token": "2",
+        "operation": "{\"action\":\"move_zone\",\"base_item_revision\":3,\"target_item_id\":null,\"payload_json\":\"{\\\"base_zone_revision\\\":3,\\\"world_origin\\\":{\\\"x\\\":-120.25,\\\"y\\\":45.5},\\\"zone_id\\\":\\\"zone-a\\\"}\"}"
+      },
+      "dragTokenValid": true,
+      "expectedTargetKind": "zone",
+      "expectedTargetId": "zone-a",
+      "expectedZoneId": null
+    },
+    {
+      "label": "valid nested move_canvas_item outer drag_token",
+      "envelope": {
+        "type": "SPACE_ZONE_COMMAND",
+        "drag_token": "3",
+        "operation": "{\"action\":\"move_canvas_item\",\"base_item_revision\":4,\"target_item_id\":\"card-1\",\"payload_json\":\"{\\\"base_zone_revision\\\":3,\\\"expected_zone_id\\\":\\\"zone-a\\\",\\\"target_world_origin\\\":{\\\"x\\\":60.5,\\\"y\\\":70.25}}\"}"
+      },
+      "dragTokenValid": true,
+      "expectedTargetKind": "card",
+      "expectedTargetId": "card-1",
+      "expectedZoneId": "zone-a"
+    },
+    {
+      "label": "invalid zero drag_token",
+      "envelope": {
+        "type": "SPACE_ZONE_COMMAND",
+        "drag_token": "0",
+        "operation": "{}"
+      },
+      "dragTokenValid": false
+    },
+    {
+      "label": "invalid numeric drag_token",
+      "envelope": {
+        "type": "SPACE_ZONE_COMMAND",
+        "drag_token": 2,
+        "operation": "{}"
+      },
+      "dragTokenValid": false
+    },
+    {
+      "label": "invalid empty drag_token",
+      "envelope": {
+        "type": "SPACE_ZONE_COMMAND",
+        "drag_token": "",
+        "operation": "{}"
+      },
+      "dragTokenValid": false
+    }
+  ]
+}
