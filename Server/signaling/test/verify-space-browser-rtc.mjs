@@ -375,8 +375,16 @@ try {
               pc.addEventListener('datachannel', e => {
                 dc = e.channel;
                 dc.binaryType = 'arraybuffer';
+                const counters = { syncRequests: 0, snapshotPages: 0, catalogChanges: 0, zoneDeltas: 0, catalogBytes: 0 };
+                const origSend = dc.send.bind(dc);
                 reader = catMod.createCatalogReader(
-                  frame => dc.send(frame),
+                  frame => {
+                    try {
+                      const sentObj = JSON.parse(new TextDecoder().decode(frame));
+                      if (sentObj.type === 'SPACE_SYNC_REQUEST') counters.syncRequests += 1;
+                    } catch {}
+                    origSend(frame);
+                  },
                   catalog => {
                     latestCatalog = catalog;
                     sender?.onCatalogPublished(catalog);
@@ -398,11 +406,25 @@ try {
                 if (dc.readyState === 'open') start();
                 else dc.addEventListener('open', start, { once: true });
                 dc.addEventListener('message', dcEv => {
+                  if (dcEv.data instanceof ArrayBuffer) {
+                    try {
+                      const msgObj = JSON.parse(new TextDecoder().decode(dcEv.data));
+                      if (msgObj.type === 'SPACE_CATALOG_SNAPSHOT') {
+                        counters.snapshotPages += 1;
+                        counters.catalogBytes += dcEv.data.byteLength;
+                      } else if (msgObj.type === 'SPACE_CATALOG_CHANGED') {
+                        counters.catalogChanges += 1;
+                        counters.catalogBytes += dcEv.data.byteLength;
+                        if (msgObj.zone_delta) counters.zoneDeltas += 1;
+                      }
+                    } catch {}
+                  }
                   const inner = reader.read(dcEv.data);
                   if (inner && inner.type === 'SPACE_ZONE_RESULT') {
                     sender.handleResult(inner, dc, dcEv.data instanceof ArrayBuffer ? dcEv.data.byteLength : Infinity);
                   }
                 });
+                dc.__ddCounters = counters;
               });
             } else if (msg.type === 'SPACE_OFFER' && pc && msg.fromPeerId === organizerId) {
               await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
@@ -432,6 +454,7 @@ try {
           role: () => role,
           canSend: () => sender.canSend(),
           catalog: () => latestCatalog,
+          stats: () => ({ ...(dc?.__ddCounters || {}) }),
           waitRev: target => {
             if (latestCatalog && BigInt(latestCatalog.revision) >= BigInt(target)) return Promise.resolve(latestCatalog);
             return new Promise((res, rej) => {
@@ -539,19 +562,58 @@ try {
   const swiftSynced = await swift.next(m => m.event === 'SYNCED');
   assert.equal(swiftSynced.revision, String(lastRev));
 
-  // Bidirectional: SwiftPeer moves shared-zone -> Chrome observes live; then conflict race!
+  // Bidirectional: SwiftPeer moves shared-zone -> Chrome observes live via zone_delta (0 snapshot pages past 50 ms ACK timer)!
+  const preChromeMove = await cdp.eval(`window.__member.stats()`, tabB.sessionId);
+  swift.send('stats');
+  const preSwiftMove = await swift.next(m => m.event === 'STATS');
   swift.send('move-zone 180 150');
   const swMv = await swift.next(m => m.event === 'RESULT');
   assert.equal(swMv.status, 'applied');
+  assert.equal(swMv.synced, true);
   lastRev = BigInt(swMv.revision);
   const chObserved = await cdp.eval(`(async () => {
     const c = await window.__member.waitRev(${JSON.stringify(String(lastRev))});
+    await new Promise(r => setTimeout(r, 130));
     const z = c.zones.find(z => z.zone_id === 'shared-zone');
-    return { revision: c.revision, x: z.board_x, y: z.board_y };
+    return { revision: c.revision, x: z.board_x, y: z.board_y, stats: window.__member.stats() };
   })()`, tabB.sessionId);
+  swift.send('stats');
+  const postSwiftMove = await swift.next(m => m.event === 'STATS');
   assert.equal(chObserved.revision, String(lastRev));
   assert.equal(chObserved.x, 180);
   assert.equal(chObserved.y, 150);
+  assert.equal(chObserved.stats.zoneDeltas - preChromeMove.zoneDeltas, 1, 'Chrome must receive 1 zone_delta from Swift move_zone');
+  assert.equal(chObserved.stats.syncRequests - preChromeMove.syncRequests, 0, 'Chrome must send 0 SPACE_SYNC_REQUEST');
+  assert.equal(chObserved.stats.snapshotPages - preChromeMove.snapshotPages, 0, 'Chrome must receive 0 snapshot pages');
+  assert.equal(postSwiftMove.zoneDeltas - preSwiftMove.zoneDeltas, 1, 'Swift must receive 1 zone_delta for its own move_zone');
+  assert.equal(postSwiftMove.syncRequests - preSwiftMove.syncRequests, 0, 'Swift must send 0 SPACE_SYNC_REQUEST');
+  assert.equal(postSwiftMove.snapshotPages - preSwiftMove.snapshotPages, 0, 'Swift must receive 0 snapshot pages');
+
+  // Chrome -> Swift move_zone also uses 1 zone_delta, 0 syncRequests, 0 snapshotPages past 50 ms timer!
+  const preChrome2 = await cdp.eval(`window.__member.stats()`, tabB.sessionId);
+  swift.send('stats');
+  const preSwift2 = await swift.next(m => m.event === 'STATS');
+  const chMv2 = await cdp.eval(`(async () => {
+    const out = await window.__member.send({ action: 'move_zone', zone_id: 'shared-zone', world_origin: { x: 190.25, y: 155.5 } });
+    await new Promise(r => setTimeout(r, 130));
+    return { out, stats: window.__member.stats() };
+  })()`, tabB.sessionId);
+  assert.equal(chMv2.out.status, 'applied');
+  assert.equal(chMv2.out.synced, true);
+  lastRev = BigInt(chMv2.out.revision);
+  swift.send(`wait-rev ${lastRev}`);
+  const swObserved2 = await swift.next(m => m.event === 'SYNCED');
+  assert.equal(swObserved2.zoneX, 190.25);
+  assert.equal(swObserved2.zoneY, 155.5);
+  swift.send('stats');
+  const postSwift2 = await swift.next(m => m.event === 'STATS');
+  assert.equal(chMv2.stats.zoneDeltas - preChrome2.zoneDeltas, 1, 'Chrome author must receive 1 zone_delta');
+  assert.equal(chMv2.stats.syncRequests - preChrome2.syncRequests, 0, 'Chrome author must send 0 SPACE_SYNC_REQUEST');
+  assert.equal(chMv2.stats.snapshotPages - preChrome2.snapshotPages, 0, 'Chrome author must receive 0 snapshot pages');
+  assert.equal(postSwift2.zoneDeltas - preSwift2.zoneDeltas, 1, 'Swift reader must receive 1 zone_delta from Chrome move_zone');
+  assert.equal(postSwift2.syncRequests - preSwift2.syncRequests, 0, 'Swift reader must send 0 SPACE_SYNC_REQUEST');
+  assert.equal(postSwift2.snapshotPages - preSwift2.snapshotPages, 0, 'Swift reader must receive 0 snapshot pages');
+  console.log('PASS Part 2B.3-delta: Chrome <-> Swift move_zone delivered 1 zone_delta, 0 sync requests, 0 snapshot pages (past 50 ms timer)');
 
   // Conflict: hold changes on SwiftPeer, Chrome moves shared-zone, SwiftPeer moves from stale base -> conflict!
   swift.send('hold-changes on');

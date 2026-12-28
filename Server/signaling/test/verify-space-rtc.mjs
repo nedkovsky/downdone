@@ -322,7 +322,17 @@ try {
     }
     console.log(`PASS Phase 3.1b: truly overlapping same-base race (winner=${raceA.status === 'applied' ? 'A' : 'B'}, 1 applied, 1 conflict, converged)`);
 
-    // Scenario 2: Post-refresh success + zone-vs-child stale-base race + duplicate replay.
+    // Scenario 2: Post-refresh success + zero-snapshot zone_delta check (past 50 ms ACK timer) + zone-vs-child stale-base race + duplicate replay.
+    writerA.send(`wait-rev ${curRev}`);
+    await writerA.next(m => m.event === 'SYNCED');
+    writerB.send(`wait-rev ${curRev}`);
+    await writerB.next(m => m.event === 'SYNCED');
+
+    writerA.send('stats');
+    const preDeltaA = await writerA.next(m => m.event === 'STATS');
+    writerB.send('stats');
+    const preDeltaB = await writerB.next(m => m.event === 'STATS');
+
     writerB.send('move-zone 260 190');
     const resB2 = await writerB.next(m => m.event === 'RESULT');
     assert.equal(resB2.status, 'applied');
@@ -332,13 +342,46 @@ try {
     curOpLog += 1;
     curZoneRev += 1n;
 
-    // Explicit barrier: WriterA must observe curRev before issuing its next write.
+    // Explicit barrier: WriterA must observe curRev via zone_delta before checking counters.
     writerA.send(`wait-rev ${curRev}`);
     const syncedA2 = await writerA.next(m => m.event === 'SYNCED');
     assert.equal(Number(syncedA2.zoneX), 260);
     assert.equal(Number(syncedA2.zoneY), 190);
     assert.equal(Number(syncedA2.childX), 280);
     assert.equal(Number(syncedA2.childY), 220);
+
+    // Wait well past the 50 ms ACK fallback timer and confirm 0 SPACE_SYNC_REQUEST / 0 snapshot pages on BOTH guests.
+    await new Promise(r => setTimeout(r, 130));
+    writerA.send('stats');
+    const postDeltaA = await writerA.next(m => m.event === 'STATS');
+    writerB.send('stats');
+    const postDeltaB = await writerB.next(m => m.event === 'STATS');
+    assert.equal(postDeltaA.zoneDeltas - preDeltaA.zoneDeltas, 1, 'WriterA must receive exactly 1 zone_delta');
+    assert.equal(postDeltaB.zoneDeltas - preDeltaB.zoneDeltas, 1, 'WriterB must receive exactly 1 zone_delta');
+    assert.equal(postDeltaA.syncRequests - preDeltaA.syncRequests, 0, 'WriterA must send 0 SPACE_SYNC_REQUEST');
+    assert.equal(postDeltaB.syncRequests - preDeltaB.syncRequests, 0, 'WriterB must send 0 SPACE_SYNC_REQUEST');
+    assert.equal(postDeltaA.snapshotPages - preDeltaA.snapshotPages, 0, 'WriterA must receive 0 snapshot pages');
+    assert.equal(postDeltaB.snapshotPages - preDeltaB.snapshotPages, 0, 'WriterB must receive 0 snapshot pages');
+    console.log('PASS Phase 3.2-delta: normal move_zone delivered 1 zone_delta, 0 sync requests, 0 snapshot pages on A & B (past 50 ms timer)');
+
+    // Lost-delta recovery: drop SPACE_CATALOG_CHANGED once on author -> 50 ms ACK timer fires -> full snapshot recovery.
+    writerB.send('drop-next-change');
+    await writerB.next(m => m.event === 'DROP-CHANGE-ARMED');
+    writerB.send('stats');
+    const preDropB = await writerB.next(m => m.event === 'STATS');
+    writerB.send('move-zone 265 195');
+    const resBDrop = await writerB.next(m => m.event === 'RESULT');
+    assert.equal(resBDrop.status, 'applied');
+    assert.equal(resBDrop.synced, true);
+    curRev += 1n;
+    curOpLog += 1;
+    curZoneRev += 1n;
+    writerB.send('stats');
+    const postDropB = await writerB.next(m => m.event === 'STATS');
+    assert.ok(postDropB.syncRequests - preDropB.syncRequests >= 1, 'dropped delta must trigger 50 ms ACK fallback refresh');
+    writerA.send(`wait-rev ${curRev}`);
+    await writerA.next(m => m.event === 'SYNCED');
+    console.log('PASS Phase 3.2-drop: lost zone_delta recovered cleanly via 50 ms ACK timer');
 
     writerB.send('hold-changes on');
     await writerB.next(m => m.event === 'HOLD' && m.on === true);

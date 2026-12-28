@@ -32,7 +32,7 @@ struct VerifySpaceGuest {
             let card = snapshot.items[1]
             if let zone = snapshot.zones.first {
                 precondition(snapshot.zones.count == 1 && zone.zoneId == "group" && zone.title == "Монтаж")
-                precondition(snapshot.pageCount > 1 && card.zoneId == zone.zoneId)
+                precondition((firstVisit && zoneRevision != nil ? snapshot.pageCount == 0 : snapshot.pageCount > 1) && card.zoneId == zone.zoneId)
                 precondition(zone.boardWidth == 320 && zone.boardHeight == 190 && zone.boardZIndex == 3)
                 if firstVisit && zoneRevision == nil {
                     precondition(zone.revision == "2" && zone.boardX == 280 && zone.boardY == -62)
@@ -284,10 +284,34 @@ struct VerifySpaceGuest {
         private var heldChanges: [Data] = []
         private var dropAfterNextCommand = false
         private var droppingIncoming = false
+        private var dropNextChange = false
         private var holdNextSend = false
         private var heldOutgoing: Data?
+        private var syncRequests = 0
+        private var snapshotPages = 0
+        private var catalogChanges = 0
+        private var zoneDeltas = 0
+        private var catalogBytes = 0
         var onCommandSent: (@Sendable () -> Void)?
         var onCommandHeld: (@Sendable () -> Void)?
+
+        func snapshotStats() -> [String: Int] {
+            lock.lock()
+            defer { lock.unlock() }
+            return [
+                "syncRequests": syncRequests,
+                "snapshotPages": snapshotPages,
+                "catalogChanges": catalogChanges,
+                "zoneDeltas": zoneDeltas,
+                "catalogBytes": catalogBytes,
+            ]
+        }
+
+        func armDropNextChange() {
+            lock.lock()
+            dropNextChange = true
+            lock.unlock()
+        }
 
         init(base: any P2PDataChannelTransport) {
             self.base = base
@@ -305,13 +329,24 @@ struct VerifySpaceGuest {
 
         private func handleIncoming(_ event: P2PTransportEvent) {
             if case .dataChannelMessage(let data) = event {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let msgType = obj?["type"] as? String
                 let action: String
                 lock.lock()
+                if msgType == "SPACE_CATALOG_SNAPSHOT" {
+                    snapshotPages += 1
+                    catalogBytes += data.count
+                } else if msgType == "SPACE_CATALOG_CHANGED" {
+                    catalogChanges += 1
+                    catalogBytes += data.count
+                    if obj?["zone_delta"] != nil { zoneDeltas += 1 }
+                }
                 if droppingIncoming {
                     action = "drop"
-                } else if holdingChanges,
-                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                          obj["type"] as? String == "SPACE_CATALOG_CHANGED" {
+                } else if msgType == "SPACE_CATALOG_CHANGED", dropNextChange {
+                    dropNextChange = false
+                    action = "drop"
+                } else if holdingChanges, msgType == "SPACE_CATALOG_CHANGED" {
                     heldChanges.append(data)
                     action = "hold"
                 } else {
@@ -391,13 +426,16 @@ struct VerifySpaceGuest {
         }
 
         func send(_ data: Data) throws {
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let msgType = obj?["type"] as? String
             lock.lock()
+            if msgType == "SPACE_SYNC_REQUEST" {
+                syncRequests += 1
+            }
             let shouldHold = holdNextSend
             let shouldDrop = dropAfterNextCommand
             lock.unlock()
-            if (shouldHold || shouldDrop),
-               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-               obj["type"] as? String == "SPACE_ZONE_COMMAND" {
+            if (shouldHold || shouldDrop), msgType == "SPACE_ZONE_COMMAND" {
                 if shouldHold {
                     lock.lock()
                     holdNextSend = false
@@ -679,6 +717,15 @@ struct VerifySpaceGuest {
                         emitJSON(["event": "RETRY-REJECTED", "error": String(describing: error)])
                     }
                 }
+            case "drop-next-change":
+                await state.getWrapper()?.armDropNextChange()
+                emitJSON(["event": "DROP-CHANGE-ARMED"])
+            case "stats":
+                var payload: [String: Any] = ["event": "STATS"]
+                if let stats = await state.getWrapper()?.snapshotStats() {
+                    for (k, v) in stats { payload[k] = v }
+                }
+                emitJSON(payload)
             case "state":
                 let canSend = await guest.canSendZoneCommands()
                 let data = await state.currentState(canSend: canSend)
