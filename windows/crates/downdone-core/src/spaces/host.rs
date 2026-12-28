@@ -274,6 +274,7 @@ pub fn catalog_page_for_request_with_cursor(
         frame["zone_commands_version"] = json!(1);
         frame["cursor_version"] = json!(1);
         frame["drag_version"] = json!(1);
+        frame["zone_drag_version"] = json!(1);
         frame["space_id"] = json!(space_id);
         frame["access_generation"] = json!(generation);
         frame["zones"] = json!([]);
@@ -535,6 +536,142 @@ pub fn cursor_participants(
     }))
 }
 
+fn is_canonical_u64(raw: &str) -> bool {
+    if raw == "0" {
+        return true;
+    }
+    !raw.is_empty()
+        && raw.as_bytes()[0].is_ascii_digit()
+        && raw.as_bytes()[0] != b'0'
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<u64>().is_ok()
+}
+
+fn valid_canvas_frame(p: &super::models::SpaceBoardPosition) -> bool {
+    p.x.is_finite()
+        && p.y.is_finite()
+        && p.width.is_finite()
+        && p.width > 0.0
+        && p.height.is_finite()
+        && p.height > 0.0
+}
+
+fn validate_drag_id(raw: &str, field: &str) -> Result<(), Error> {
+    super::models::validate_identifier(raw, field, 128)?;
+    if raw.trim().is_empty() {
+        return Err(Error::UnauthorizedRole);
+    }
+    Ok(())
+}
+
+pub struct DragTargetQuery<'a> {
+    pub target_kind: &'a str,
+    pub target_id: &'a str,
+    pub revision: &'a str,
+    pub zone_id: Option<&'a str>,
+    pub zone_revision: Option<&'a str>,
+}
+
+/// Read-only authorization and target resolution for initiating a drag lease
+/// (free card, zone, or nested card). Never mutates the document or writes to disk.
+pub fn resolve_drag_target(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    query: DragTargetQuery<'_>,
+    now: i64,
+) -> Result<serde_json::Value, Error> {
+    validate_drag_id(query.target_id, "target_id")?;
+    if !is_canonical_u64(query.revision) {
+        return Err(Error::UnauthorizedRole);
+    }
+    match query.target_kind {
+        "zone" => {
+            if query.zone_id.is_some() || query.zone_revision.is_some() || query.revision == "0" {
+                return Err(Error::UnauthorizedRole);
+            }
+        }
+        "card" => {
+            if query.zone_id.is_some() != query.zone_revision.is_some() {
+                return Err(Error::UnauthorizedRole);
+            }
+            if let (Some(zid), Some(zrev)) = (query.zone_id, query.zone_revision) {
+                validate_drag_id(zid, "zone_id")?;
+                if !is_canonical_u64(zrev) || zrev == "0" {
+                    return Err(Error::UnauthorizedRole);
+                }
+            }
+        }
+        _ => return Err(Error::UnauthorizedRole),
+    }
+
+    let doc = SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
+    check_channel(&doc, identity, space_id, peer_id, peer_key)?;
+    let is_member = doc
+        .members
+        .iter()
+        .any(|m| m.device_id == peer_id && m.role == SpaceRole::Member);
+
+    let resolved_version = if !is_member {
+        None
+    } else {
+        match (query.target_kind, query.zone_id, query.zone_revision) {
+            ("zone", None, None) => doc
+                .canvas_zone(query.target_id)
+                .filter(|z| {
+                    z.revision > 0
+                        && z.revision.to_string() == query.revision
+                        && valid_canvas_frame(&z.board_position)
+                })
+                .map(|z| z.revision.to_string()),
+            ("card", None, None) => doc
+                .items
+                .iter()
+                .find(|item| {
+                    item.item_id == query.target_id
+                        && item.space_id == space_id
+                        && !item.deleted
+                        && item.zone_id.is_none()
+                        && item.revision.to_string() == query.revision
+                        && doc.world_position(item).is_some_and(|p| valid_canvas_frame(&p))
+                })
+                .map(|item| item.revision.to_string()),
+            ("card", Some(zid), Some(zrev)) => {
+                let item = doc.items.iter().find(|item| {
+                    item.item_id == query.target_id
+                        && item.space_id == space_id
+                        && !item.deleted
+                        && item.zone_id.as_deref() == Some(zid)
+                        && item.revision.to_string() == query.revision
+                        && doc.world_position(item).is_some_and(|p| valid_canvas_frame(&p))
+                });
+                let zone = doc.canvas_zone(zid).filter(|z| {
+                    z.revision > 0
+                        && z.revision.to_string() == zrev
+                        && valid_canvas_frame(&z.board_position)
+                });
+                match (item, zone) {
+                    (Some(i), Some(z)) => Some(format!("{}:{}", i.revision, z.revision)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+
+    Ok(serde_json::json!({
+        "allowed": resolved_version.is_some(),
+        "generation": doc.space.access_generation.to_string(),
+        "expiresAtMs": doc.space.expires_at_ms,
+        "targetKind": query.target_kind,
+        "targetId": query.target_id,
+        "zoneId": query.zone_id,
+        "version": resolved_version.unwrap_or_default(),
+    }))
+}
+
 /// Read-only authorization check for initiating a loose-card drag lease.
 /// Never mutates the document or writes to disk.
 #[allow(clippy::too_many_arguments)]
@@ -548,34 +685,158 @@ pub fn drag_target(
     revision: &str,
     now: i64,
 ) -> Result<serde_json::Value, Error> {
-    super::models::validate_identifier(item_id, "item_id", 128)?;
+    resolve_drag_target(
+        store,
+        identity,
+        space_id,
+        peer_id,
+        peer_key,
+        DragTargetQuery {
+            target_kind: "card",
+            target_id: item_id,
+            revision,
+            zone_id: None,
+            zone_revision: None,
+        },
+        now,
+    )
+}
+
+/// Read-only resolver of all drag targets touched by an untokenized operation,
+/// using the authorized document for real card-to-zone parentage. Never mutates storage.
+pub fn drag_operation_targets(
+    store: &SharedSpaceStore,
+    identity: &SpaceDeviceIdentity,
+    space_id: &str,
+    peer_id: &str,
+    peer_key: &str,
+    operation_json: &str,
+    now: i64,
+) -> Result<serde_json::Value, Error> {
+    use super::models::SpaceOperationAction;
+    use super::sync::{
+        SharedSpaceCreateZonePayload, SharedSpaceDissolveZonePayload,
+        SharedSpaceExtractItemFromZonePayload, SharedSpaceMoveCanvasItemPayload,
+        SharedSpaceMoveZonePayload, SharedSpacePutItemInZonePayload, SharedSpaceRenameZonePayload,
+        SharedSpaceTransferItemZonePayload,
+    };
+    use serde_json::json;
+
+    if operation_json.len() > 4096 {
+        return Err(Error::UnauthorizedRole);
+    }
+    let op: super::SpaceOperation =
+        serde_json::from_str(operation_json).map_err(|_| Error::UnauthorizedRole)?;
+    if op.op_id.trim().is_empty() {
+        return Err(Error::UnauthorizedRole);
+    }
+    super::models::validate_identifier(&op.op_id, "op_id", 128)?;
+
     let doc = SharedSpaceAccessController::new(store).authorized_document(space_id, peer_id, now)?;
     check_channel(&doc, identity, space_id, peer_id, peer_key)?;
-    let is_member = doc
-        .members
-        .iter()
-        .any(|m| m.device_id == peer_id && m.role == SpaceRole::Member);
-    let eligible_item = is_member
-        && doc.items.iter().any(|item| {
-            item.item_id == item_id
-                && item.space_id == space_id
-                && !item.deleted
-                && item.zone_id.is_none()
-                && item.revision.to_string() == revision
-                && doc.world_position(item).is_some_and(|p| {
-                    p.x.is_finite()
-                        && p.y.is_finite()
-                        && p.width.is_finite()
-                        && p.width > 0.0
-                        && p.height.is_finite()
-                        && p.height > 0.0
-                })
-        });
-    Ok(serde_json::json!({
-        "allowed": eligible_item,
+
+    let actual_parent = |item_id: &str| -> String {
+        doc.items
+            .iter()
+            .find(|i| i.item_id == item_id && i.space_id == space_id && !i.deleted)
+            .and_then(|i| i.zone_id.as_deref())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let mut targets: Vec<serde_json::Value> = Vec::new();
+    let push_zone = |targets: &mut Vec<serde_json::Value>, zid: &str| {
+        if !zid.is_empty() {
+            targets.push(json!({ "kind": "zone", "id": zid, "parent": "" }));
+        }
+    };
+    let push_card = |targets: &mut Vec<serde_json::Value>, id: &str, parent: &str| {
+        if !id.is_empty() {
+            targets.push(json!({ "kind": "card", "id": id, "parent": parent }));
+        }
+    };
+
+    match op.action {
+        SpaceOperationAction::CreateZone => {
+            if let Ok(p) = serde_json::from_str::<SharedSpaceCreateZonePayload>(&op.payload_json) {
+                push_zone(&mut targets, &p.zone_id);
+            }
+        }
+        SpaceOperationAction::RenameZone => {
+            if let Ok(p) = serde_json::from_str::<SharedSpaceRenameZonePayload>(&op.payload_json) {
+                push_zone(&mut targets, &p.zone_id);
+            }
+        }
+        SpaceOperationAction::MoveZone => {
+            if let Ok(p) = serde_json::from_str::<SharedSpaceMoveZonePayload>(&op.payload_json) {
+                push_zone(&mut targets, &p.zone_id);
+            }
+        }
+        SpaceOperationAction::DissolveZone => {
+            if let Ok(p) = serde_json::from_str::<SharedSpaceDissolveZonePayload>(&op.payload_json)
+            {
+                push_zone(&mut targets, &p.zone_id);
+            }
+        }
+        SpaceOperationAction::PutItemInZone => {
+            if let Some(ref item_id) = op.target_item_id {
+                let parent = actual_parent(item_id);
+                push_card(&mut targets, item_id, &parent);
+            }
+            if let Ok(p) = serde_json::from_str::<SharedSpacePutItemInZonePayload>(&op.payload_json)
+            {
+                push_zone(&mut targets, &p.target_zone_id);
+            }
+        }
+        SpaceOperationAction::TransferItemZone => {
+            if let Some(ref item_id) = op.target_item_id {
+                let parent = actual_parent(item_id);
+                push_card(&mut targets, item_id, &parent);
+            }
+            if let Ok(p) =
+                serde_json::from_str::<SharedSpaceTransferItemZonePayload>(&op.payload_json)
+            {
+                push_zone(&mut targets, &p.source_zone_id);
+                push_zone(&mut targets, &p.target_zone_id);
+            }
+        }
+        SpaceOperationAction::ExtractItemFromZone => {
+            if let Some(ref item_id) = op.target_item_id {
+                let parent = actual_parent(item_id);
+                push_card(&mut targets, item_id, &parent);
+            }
+            if let Ok(p) =
+                serde_json::from_str::<SharedSpaceExtractItemFromZonePayload>(&op.payload_json)
+            {
+                push_zone(&mut targets, &p.source_zone_id);
+            }
+        }
+        SpaceOperationAction::MoveCanvasItem => {
+            if let Some(ref item_id) = op.target_item_id {
+                let parent = actual_parent(item_id);
+                push_card(&mut targets, item_id, &parent);
+                if let Ok(p) =
+                    serde_json::from_str::<SharedSpaceMoveCanvasItemPayload>(&op.payload_json)
+                {
+                    let expected = p.expected_zone_id.as_deref().unwrap_or("");
+                    if expected != parent {
+                        push_card(&mut targets, item_id, expected);
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(ref item_id) = op.target_item_id {
+                let parent = actual_parent(item_id);
+                push_card(&mut targets, item_id, &parent);
+            }
+        }
+    }
+
+    Ok(json!({
         "generation": doc.space.access_generation.to_string(),
         "expiresAtMs": doc.space.expires_at_ms,
-        "version": revision,
+        "targets": targets,
     }))
 }
 

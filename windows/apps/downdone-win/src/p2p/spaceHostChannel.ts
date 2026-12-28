@@ -1,8 +1,12 @@
 import {
   createDragHost,
+  decodeDragBegin,
+  decodeDragCancel,
   decodeDragPreview,
+  decodeDragSubscribe,
   isDragPreviewFrame,
   type DragGrant,
+  type DragTarget,
 } from '../../../../../Server/signaling/public/assets/space-drag.js';
 import { createSpaceCursorHost, type CursorLink, type CursorPolicy } from './spaceCursorHost.ts';
 import { isDragToken } from './spaceGuest.ts';
@@ -21,7 +25,9 @@ type Channel = {
   cursor?: CursorLink;
   cursorSupported?: boolean;
   dragSupported?: boolean;
+  zoneDragSupported?: boolean;
   dragSubscribed?: boolean;
+  zoneDragSubscribed?: boolean;
   lastPreview?: bigint;
   completed?: boolean;
   sentRevision?: bigint;
@@ -38,10 +44,35 @@ export type ChangeRequest = {
   spaceId: string; peerId: string; peerKey: string; baseRevision: string; baseGeneration: string; maxBytes: number;
 };
 export type DragTargetRequest = {
-  spaceId: string; peerId: string; peerKey: string; itemId: string; revision: string;
+  spaceId: string;
+  peerId: string;
+  peerKey: string;
+  itemId?: string;
+  targetKind?: 'card' | 'zone';
+  targetId?: string;
+  revision: string;
+  zoneId?: string;
+  zoneRevision?: string;
 };
 export type DragTargetInfo = {
-  allowed: boolean; generation: string; expiresAtMs: number | null; version: string;
+  allowed: boolean;
+  generation: string;
+  expiresAtMs: number | null;
+  version: string;
+  targetKind?: 'card' | 'zone';
+  targetId?: string;
+  zoneId?: string | null;
+};
+export type DragOperationTargetsRequest = {
+  spaceId: string;
+  peerId: string;
+  peerKey: string;
+  operationJson: string;
+};
+export type DragOperationTargetsInfo = {
+  generation: string;
+  expiresAtMs: number | null;
+  targets: DragTarget[];
 };
 export type DragHostClock = {
   now(): number;
@@ -50,6 +81,7 @@ export type DragHostClock = {
 };
 export type DragPolicy = {
   target(request: DragTargetRequest): Promise<DragTargetInfo>;
+  operationTargets?: (request: DragOperationTargetsRequest) => Promise<DragOperationTargetsInfo>;
   clock?: DragHostClock;
 };
 
@@ -66,10 +98,57 @@ const isOpId = (value: unknown): value is string =>
 
 const relay = /\btyp\s+relay\b/i;
 
+const isExtendedTarget = (target: DragTarget): boolean =>
+  target.kind === 'zone' || target.parent !== '';
+
+const isWorldCoord = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 1e7;
+
+const normalizeZero = (value: number): number => (Object.is(value, -0) ? 0 : value);
+
+function encodeDragEvent(
+  status: 'granted' | 'denied' | 'released',
+  target: DragTarget,
+  peerId: string,
+  token: number,
+): Record<string, unknown> {
+  if (target.kind === 'zone') {
+    return {
+      type: 'SPACE_DRAG_EVENT',
+      status,
+      target_kind: 'zone',
+      target_id: target.id,
+      peer_id: peerId,
+      token: String(token),
+    };
+  }
+  if (target.parent !== '') {
+    return {
+      type: 'SPACE_DRAG_EVENT',
+      status,
+      target_kind: 'card',
+      target_id: target.id,
+      zone_id: target.parent,
+      peer_id: peerId,
+      token: String(token),
+    };
+  }
+  return {
+    type: 'SPACE_DRAG_EVENT',
+    status,
+    item_id: target.id,
+    peer_id: peerId,
+    token: String(token),
+  };
+}
+
 function extractTopLevelUint64(rawJson: string, key: string): string | null {
-  let depth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
   let inString = false;
   let escaped = false;
+  let found: string | null = null;
+  let count = 0;
   const target = JSON.stringify(key);
   for (let i = 0; i < rawJson.length; i++) {
     const ch = rawJson[i];
@@ -84,23 +163,103 @@ function extractTopLevelUint64(rawJson: string, key: string): string | null {
       continue;
     }
     if (ch === '{') {
-      depth++;
+      braceDepth++;
     } else if (ch === '}') {
-      depth--;
+      braceDepth--;
+    } else if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']') {
+      bracketDepth--;
     } else if (ch === '"') {
-      if (depth === 1 && rawJson.startsWith(target, i)) {
+      if (braceDepth === 1 && bracketDepth === 0 && rawJson.startsWith(target, i)) {
         let j = i + target.length;
         while (j < rawJson.length && /\s/.test(rawJson[j])) j++;
         if (rawJson[j] === ':') {
           j++;
           while (j < rawJson.length && /\s/.test(rawJson[j])) j++;
           const m = /^(0|[1-9]\d{0,19})(?=[,\s}])/.exec(rawJson.slice(j));
-          if (m && isRevision(m[1])) return m[1];
-          return null;
+          count++;
+          if (!m || !isRevision(m[1]) || count > 1) return null;
+          found = m[1];
+          i = j + m[1].length - 1;
+          continue;
         }
       }
       inString = true;
     }
+  }
+  return count === 1 ? found : null;
+}
+
+function parseZoneCommandDragSpec(
+  rawOperation: string,
+  op: Record<string, unknown>,
+  spaceId: string,
+  peerId: string,
+): { accessGeneration: string; spec: { target: DragTarget; version: string; x: number; y: number } } | null {
+  if (op.space_id !== spaceId || op.author_device_id !== peerId || typeof op.payload_json !== 'string') {
+    return null;
+  }
+  const accessGeneration = extractTopLevelUint64(rawOperation, 'access_generation');
+  const baseItemRev = extractTopLevelUint64(rawOperation, 'base_item_revision');
+  if (!accessGeneration || !baseItemRev) return null;
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(op.payload_json);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (op.action === 'move_zone') {
+    if (op.target_item_id !== null && op.target_item_id !== undefined) return null;
+    if (!isOpId(payload.zone_id)) return null;
+    const baseZoneRev = extractTopLevelUint64(op.payload_json, 'base_zone_revision');
+    if (!baseZoneRev || baseZoneRev === '0' || baseItemRev !== baseZoneRev) return null;
+    const origin = payload.world_origin as Record<string, unknown> | undefined;
+    if (!origin || typeof origin !== 'object' || Array.isArray(origin)) return null;
+    if (!isWorldCoord(origin.x) || !isWorldCoord(origin.y)) return null;
+    return {
+      accessGeneration,
+      spec: {
+        target: { kind: 'zone', id: payload.zone_id, parent: '' },
+        version: baseZoneRev,
+        x: normalizeZero(origin.x),
+        y: normalizeZero(origin.y),
+      },
+    };
+  }
+  if (op.action === 'move_canvas_item') {
+    if (!isOpId(op.target_item_id)) return null;
+    const origin = payload.target_world_origin as Record<string, unknown> | undefined;
+    if (!origin || typeof origin !== 'object' || Array.isArray(origin)) return null;
+    if (!isWorldCoord(origin.x) || !isWorldCoord(origin.y)) return null;
+    const hasExpectedZone = payload.expected_zone_id !== null && payload.expected_zone_id !== undefined;
+    const hasBaseZoneRev = payload.base_zone_revision !== null && payload.base_zone_revision !== undefined;
+    if (hasExpectedZone !== hasBaseZoneRev) return null;
+    if (hasExpectedZone) {
+      if (!isOpId(payload.expected_zone_id)) return null;
+      const baseZoneRev = extractTopLevelUint64(op.payload_json, 'base_zone_revision');
+      if (!baseZoneRev || baseZoneRev === '0') return null;
+      return {
+        accessGeneration,
+        spec: {
+          target: { kind: 'card', id: op.target_item_id, parent: payload.expected_zone_id },
+          version: `${baseItemRev}:${baseZoneRev}`,
+          x: normalizeZero(origin.x),
+          y: normalizeZero(origin.y),
+        },
+      };
+    }
+    return {
+      accessGeneration,
+      spec: {
+        target: { kind: 'card', id: op.target_item_id, parent: '' },
+        version: baseItemRev,
+        x: normalizeZero(origin.x),
+        y: normalizeZero(origin.y),
+      },
+    };
   }
   return null;
 }
@@ -118,6 +277,7 @@ export function hostCatalogChannels(
 ) {
   const cursors = createSpaceCursorHost(spaceId, cursorPolicy);
   const dragEnabled = Boolean(dragPolicy && cursorPolicy && move);
+  const zoneDragEnabled = Boolean(dragEnabled && zone && dragPolicy?.operationTargets);
   const dragHost = createDragHost();
   const dragClockNow = dragPolicy?.clock?.now ?? (() => performance.now());
   const dragSchedule = dragPolicy?.clock?.schedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
@@ -150,42 +310,40 @@ export function hostCatalogChannels(
 
   function dragEvent(
     status: 'granted' | 'denied' | 'released',
-    itemId: string,
+    target: DragTarget,
     peerId: string,
     token: number,
     targetBinding?: string,
   ) {
-    const payload = utf8Encode(JSON.stringify({
-      type: 'SPACE_DRAG_EVENT',
-      status,
-      item_id: itemId,
-      peer_id: peerId,
-      token: String(token),
-    }));
+    const extended = isExtendedTarget(target);
+    const payload = utf8Encode(JSON.stringify(encodeDragEvent(status, target, peerId, token)));
     if (status === 'denied') {
-      const target = targetBinding ? channels.get(peerId) : undefined;
-      if (!target || target.binding !== targetBinding || !target.dragSubscribed || target.dc.readyState !== 'open') {
+      const ch = targetBinding ? channels.get(peerId) : undefined;
+      if (!ch || ch.binding !== targetBinding || !ch.dragSubscribed ||
+          (extended && !ch.zoneDragSubscribed) || ch.dc.readyState !== 'open') {
         return;
       }
-      if (target.dc.bufferedAmount > 262144) {
+      if (ch.dc.bufferedAmount > 262144) {
         remove(peerId);
         return;
       }
-      try { target.dc.send(payload); } catch { remove(peerId); }
+      try { ch.dc.send(payload); } catch { remove(peerId); }
       return;
     }
     // remove() may synchronously broadcast a release. Finish delivering the
     // grant first so every observer sees the same reliable event order.
-    const failed: string[] = [];
+    const failed: Array<{ id: string; binding: string }> = [];
     for (const [id, ch] of channels) {
-      if (!ch.dragSubscribed || ch.dc.readyState !== 'open') continue;
+      if (!ch.dragSubscribed || (extended && !ch.zoneDragSubscribed) || ch.dc.readyState !== 'open') continue;
       if (ch.dc.bufferedAmount > 262144) {
-        failed.push(id);
+        failed.push({ id, binding: ch.binding });
         continue;
       }
-      try { ch.dc.send(payload); } catch { failed.push(id); }
+      try { ch.dc.send(payload); } catch { failed.push({ id, binding: ch.binding }); }
     }
-    for (const id of failed) remove(id);
+    for (const { id, binding: failedBinding } of failed) {
+      if (channels.get(id)?.binding === failedBinding) remove(id);
+    }
   }
 
   function releaseDrag(grant: DragGrant) {
@@ -194,9 +352,7 @@ export function hostCatalogChannels(
     if (peerId) {
       const ch = channels.get(peerId);
       if (ch && ch.binding === grant.binding) ch.lastPreview = undefined;
-    }
-    if (grant.target.kind === 'card' && peerId) {
-      dragEvent('released', grant.target.id, peerId, grant.token);
+      dragEvent('released', grant.target, peerId, grant.token);
     }
   }
 
@@ -253,10 +409,22 @@ export function hostCatalogChannels(
     for (const ch of channels.values()) {
       if (ch.sentGeneration !== genStr) {
         ch.dragSubscribed = false;
+        ch.zoneDragSubscribed = false;
         ch.lastPreview = undefined;
       }
     }
     scheduleDragTimer();
+  }
+
+  // An empty or incomplete native lookup cannot prove that a write is
+  // independent of the current leases. Rust still validates the signed write.
+  function blockedByDragLookup(check: DragOperationTargetsInfo): boolean {
+    return !isRevision(check.generation) || BigInt(check.generation) !== activeDragGeneration ||
+      !Array.isArray(check.targets) || check.targets.length === 0 ||
+      check.targets.some(t => !t || !isOpId(t.id) ||
+        (t.kind !== 'zone' && t.kind !== 'card') ||
+        (t.parent !== '' && (t.kind !== 'card' || !isOpId(t.parent))) ||
+        dragHost.occupied(t));
   }
 
   function enqueueMutation(fn: () => Promise<void>): Promise<void> {
@@ -349,13 +517,23 @@ export function hostCatalogChannels(
       }
     });
   }
-  function notifyCatalogChanged(revision: unknown): boolean {
+  function notifyCatalogChangedInternal(revision: unknown, priorityPeerId?: string): boolean {
     if (closed || !isRevision(revision)) return false;
     const next = BigInt(revision);
     if (next <= latest) return false;
     latest = next;
-    for (const [id, channel] of channels) announce(id, channel);
+    if (priorityPeerId) {
+      const priority = channels.get(priorityPeerId);
+      if (priority) announce(priorityPeerId, priority);
+    }
+    for (const [id, channel] of channels) {
+      if (id === priorityPeerId) continue;
+      announce(id, channel);
+    }
     return true;
+  }
+  function notifyCatalogChanged(revision: unknown): boolean {
+    return notifyCatalogChangedInternal(revision);
   }
   function start(peerId: string, peerKey: string) {
     if (!iceServers) return;
@@ -421,6 +599,7 @@ export function hostCatalogChannels(
             const cur = channels.get(peerId);
             if (!cur || cur.binding !== binding) return;
             cur.dragSubscribed = false;
+            cur.zoneDragSubscribed = false;
             cur.lastPreview = undefined;
             for (const grant of dragHost.cancel(binding)) releaseDrag(grant);
             scheduleDragTimer();
@@ -429,7 +608,9 @@ export function hostCatalogChannels(
             if (!isDragPreviewFrame(data)) return false;
             if (!dragEnabled || closed || !active()) return true;
             const cur = channels.get(peerId);
-            if (!cur || !cur.dragSubscribed || !cur.completed || cur.sentGeneration !== info.generation || info.role !== 'member') {
+            if (!cur || !cur.dragSubscribed || !cur.completed ||
+                cur.sentGeneration !== info.generation || info.role !== 'member' ||
+                activeDragGeneration === undefined || BigInt(cur.sentGeneration) !== activeDragGeneration) {
               return true;
             }
             if (info.expiresAtMs !== null) {
@@ -440,6 +621,10 @@ export function hostCatalogChannels(
               expireDrags(now);
               return true;
             }
+            const lease = dragHost.lease(binding);
+            if (!lease || (isExtendedTarget(lease.target) && !cur.zoneDragSubscribed)) {
+              return true;
+            }
             if (data.byteLength > 1024 || (cur.lastPreview !== undefined && now < cur.lastPreview + 50n)) {
               return true;
             }
@@ -448,6 +633,7 @@ export function hostCatalogChannels(
             const updated = dragHost.preview(binding, Number(frame.token), frame.seq, frame.x, frame.y, now);
             if (!updated) return true;
             cur.lastPreview = now;
+            const extended = isExtendedTarget(updated.target);
             const relayBytes = utf8Encode(JSON.stringify({
               type: 'SPACE_DRAG_PREVIEW',
               token: frame.token,
@@ -456,7 +642,8 @@ export function hostCatalogChannels(
               y: String(frame.y),
             }));
             for (const [otherId, otherCh] of channels) {
-              if (otherId === peerId || !otherCh.dragSubscribed || !otherCh.completed ||
+              if (otherId === peerId || !otherCh.dragSubscribed ||
+                  (extended && !otherCh.zoneDragSubscribed) || !otherCh.completed ||
                   otherCh.sentGeneration !== info.generation) {
                 continue;
               }
@@ -478,67 +665,120 @@ export function hostCatalogChannels(
       const maxBytes = Math.min(pc.sctp?.maxMessageSize || 65536, 65536);
       if (type === 'SPACE_DRAG_SUBSCRIBE') {
         const ch = channels.get(peerId);
-        if (!dragEnabled || !ch || ch.catalogVersion !== 2 || !ch.completed || !ch.dragSupported || !ch.sentGeneration) {
+        const sub = decodeDragSubscribe(data);
+        if (!sub || !dragEnabled || !ch || ch.catalogVersion !== 2 || !ch.completed || !ch.dragSupported || !ch.sentGeneration) {
           return;
         }
         if (BigInt(ch.sentGeneration) !== activeDragGeneration) return;
+        if (sub.zone_drag_version === 1) {
+          if (!zoneDragEnabled || !ch.zoneDragSupported) return;
+          ch.dragSubscribed = true;
+          ch.zoneDragSubscribed = true;
+          return;
+        }
         ch.dragSubscribed = true;
+        ch.zoneDragSubscribed = false;
+        const existing = dragHost.lease(binding);
+        if (existing && isExtendedTarget(existing.target)) {
+          for (const grant of dragHost.cancel(binding)) releaseDrag(grant);
+          scheduleDragTimer();
+        }
         return;
       }
       if (type === 'SPACE_DRAG_CANCEL') {
         const ch = channels.get(peerId);
         if (!dragEnabled || !ch?.dragSubscribed) return;
         expireDrags(dragNow());
-        if (typeof request.token === 'string') {
-          const lease = dragHost.lease(binding);
-          if (lease && request.token === String(lease.token)) {
-            for (const grant of dragHost.cancel(binding)) releaseDrag(grant);
-            scheduleDragTimer();
-          }
+        const cancel = decodeDragCancel(data);
+        if (!cancel) return;
+        const lease = dragHost.lease(binding);
+        if (lease && cancel.token === String(lease.token)) {
+          for (const grant of dragHost.cancel(binding)) releaseDrag(grant);
+          scheduleDragTimer();
         }
         return;
       }
       if (type === 'SPACE_DRAG_BEGIN') {
         const ch = channels.get(peerId);
         if (!dragEnabled || !ch?.dragSubscribed || !ch.completed) return;
-        if (typeof request.item_id !== 'string' || !isOpId(request.item_id) || !isRevision(request.revision)) return;
+        const begin = decodeDragBegin(data, Boolean(ch.zoneDragSubscribed));
+        if (!begin) return;
+        let requestedTarget: DragTarget;
+        let targetRequest: DragTargetRequest;
+        if ('item_id' in begin) {
+          requestedTarget = { kind: 'card', id: begin.item_id, parent: '' };
+          targetRequest = {
+            spaceId, peerId, peerKey,
+            itemId: begin.item_id,
+            targetKind: 'card',
+            targetId: begin.item_id,
+            revision: begin.revision,
+          };
+        } else if (begin.target_kind === 'zone') {
+          requestedTarget = { kind: 'zone', id: begin.target_id, parent: '' };
+          targetRequest = {
+            spaceId, peerId, peerKey,
+            targetKind: 'zone',
+            targetId: begin.target_id,
+            revision: begin.revision,
+          };
+        } else {
+          requestedTarget = { kind: 'card', id: begin.target_id, parent: begin.zone_id };
+          targetRequest = {
+            spaceId, peerId, peerKey,
+            itemId: begin.target_id,
+            targetKind: 'card',
+            targetId: begin.target_id,
+            revision: begin.revision,
+            zoneId: begin.zone_id,
+            zoneRevision: begin.zone_revision,
+          };
+        }
+        const extended = isExtendedTarget(requestedTarget);
         await enqueueMutation(async () => {
           const cur = channels.get(peerId);
-          if (closed || !active() || !cur?.dragSubscribed || !cur.completed || !cur.sentGeneration) return;
+          if (closed || !active() || !cur?.dragSubscribed || !cur.completed || !cur.sentGeneration ||
+              (extended && !cur.zoneDragSubscribed)) return;
           let info: DragTargetInfo;
           try {
-            info = await dragPolicy!.target({
-              spaceId, peerId, peerKey, itemId: request.item_id, revision: request.revision,
-            });
+            info = await dragPolicy!.target(targetRequest);
           } catch {
             stop();
             return;
           }
           const still = channels.get(peerId);
-          if (closed || !active() || !still?.dragSubscribed || !still.completed || !still.sentGeneration) return;
+          if (closed || !active() || !still?.dragSubscribed || !still.completed || !still.sentGeneration ||
+              (extended && !still.zoneDragSubscribed)) return;
           if (info.expiresAtMs !== null) updateDragRoomExpiry(info.expiresAtMs);
           if (isRevision(info.generation) &&
               (activeDragGeneration === undefined || BigInt(info.generation) > activeDragGeneration)) {
             updateDragGeneration(info.generation);
           }
           const now = dragNow();
+          const metadataMatches =
+            (info.targetKind === undefined || info.targetKind === requestedTarget.kind) &&
+            (info.targetId === undefined || info.targetId === requestedTarget.id) &&
+            (info.zoneId === undefined || (info.zoneId ?? '') === requestedTarget.parent);
           const allowed = info.allowed === true &&
+            metadataMatches &&
+            typeof info.version === 'string' && info.version.length > 0 &&
             info.generation === still.sentGeneration && BigInt(still.sentGeneration) === activeDragGeneration &&
             (info.expiresAtMs === null || Date.now() < info.expiresAtMs) &&
-            still.dragSubscribed === true;
+            still.dragSubscribed === true &&
+            (!extended || still.zoneDragSubscribed === true);
           const res = dragHost.begin(
             binding,
             allowed,
-            { kind: 'card', id: request.item_id, parent: '' },
+            requestedTarget,
             info.version,
             now,
           );
           for (const exp of res.expired) releaseDrag(exp);
           if (res.value) {
             bindingPeers.set(binding, peerId);
-            dragEvent('granted', request.item_id, peerId, res.value.token);
+            dragEvent('granted', res.value.target, peerId, res.value.token);
           } else {
-            dragEvent('denied', request.item_id, peerId, 0, binding);
+            dragEvent('denied', requestedTarget, peerId, 0, binding);
           }
           scheduleDragTimer();
         });
@@ -561,7 +801,7 @@ export function hostCatalogChannels(
               try { dc.send(reply); } catch { stop(); }
             }
           };
-          if (request.drag_token !== undefined) {
+          if ('drag_token' in request) {
             if (!opId) return stop();
             const targetId = op && typeof op.target_item_id === 'string' && op.target_item_id.length > 0
               ? op.target_item_id : null;
@@ -581,8 +821,7 @@ export function hostCatalogChannels(
             const validFields = Boolean(
               op && op.action === 'move_item' && targetId && op.author_device_id === peerId &&
               baseRev !== null && opGen !== null &&
-              Number.isFinite(payloadX) && Number.isFinite(payloadY) &&
-              Math.abs(payloadX) <= 1e7 && Math.abs(payloadY) <= 1e7,
+              isWorldCoord(payloadX) && isWorldCoord(payloadY),
             );
             let fin: ReturnType<typeof dragHost.finish> | undefined;
             if (dragEnabled && ch?.dragSubscribed && ch.completed && isDragToken(request.drag_token)) {
@@ -591,8 +830,8 @@ export function hostCatalogChannels(
                 Number(request.drag_token),
                 validFields ? { kind: 'card', id: targetId!, parent: '' } : null,
                 validFields && opGen === ch.sentGeneration ? baseRev : null,
-                payloadX,
-                payloadY,
+                normalizeZero(payloadX),
+                normalizeZero(payloadY),
                 dragNow(),
               );
               if (fin.released) {
@@ -604,11 +843,34 @@ export function hostCatalogChannels(
               sendDeniedMove(opId);
               return;
             }
-          } else if (op && typeof op.target_item_id === 'string' && op.target_item_id.length > 0 &&
-              dragHost.occupied({ kind: 'card', id: op.target_item_id, parent: '' })) {
-            if (!opId) return stop();
-            sendDeniedMove(opId);
-            return;
+          } else if (dragHost.nextDeadline !== null) {
+            if (op && typeof op.target_item_id === 'string' && op.target_item_id.length > 0 &&
+                dragHost.occupied({ kind: 'card', id: op.target_item_id, parent: '' })) {
+              if (!opId) return stop();
+              sendDeniedMove(opId);
+              return;
+            }
+            if (dragPolicy?.operationTargets) {
+              if (!opId) return stop();
+              let check: DragOperationTargetsInfo;
+              try {
+                check = await dragPolicy.operationTargets({ spaceId, peerId, peerKey, operationJson: request.operation });
+              } catch {
+                stop();
+                return;
+              }
+              if (closed || !active() || dc.readyState !== 'open') return;
+              if (check.expiresAtMs !== null) updateDragRoomExpiry(check.expiresAtMs);
+              expireDrags(dragNow());
+              if (isRevision(check.generation) &&
+                  (activeDragGeneration === undefined || BigInt(check.generation) > activeDragGeneration)) {
+                updateDragGeneration(check.generation);
+              }
+              if (blockedByDragLookup(check)) {
+                sendDeniedMove(opId);
+                return;
+              }
+            }
           }
           // The device and key come from the authenticated channel. Preserve the
           // operation's JSON exactly, including UInt64 fields and signed payload.
@@ -626,7 +888,7 @@ export function hostCatalogChannels(
           }
           // Even if the sender disconnected while the move was being committed,
           // notify remaining readers. Do not acknowledge a replaced connection.
-          if (status === 'applied' && notifyCatalogChanged(result.revision)) {
+          if (status === 'applied' && notifyCatalogChangedInternal(result.revision)) {
             if (iceServers !== undefined) {
               try { onCatalogChanged?.(result.revision); } catch {}
             }
@@ -639,18 +901,109 @@ export function hostCatalogChannels(
             utf8Encode(request.operation).byteLength > 4096) return stop();
         await enqueueMutation(async () => {
           if (closed || !active() || dc.readyState !== 'open') return;
+          const ch = channels.get(peerId);
           expireDrags(dragNow());
           let op: Record<string, unknown> | undefined;
-          try { op = JSON.parse(request.operation) as Record<string, unknown>; } catch { op = undefined; }
-          if (op && typeof op.target_item_id === 'string' && op.target_item_id.length > 0 &&
-              dragHost.occupied({ kind: 'card', id: op.target_item_id, parent: '' })) {
-            if (typeof op.op_id !== 'string' || !isOpId(op.op_id)) return stop();
-            const reply = utf8Encode(JSON.stringify({ type: 'SPACE_ZONE_RESULT', id: op.op_id, status: 'denied' }));
+          try {
+            const parsed = JSON.parse(request.operation);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              op = parsed as Record<string, unknown>;
+            }
+          } catch {
+            op = undefined;
+          }
+          const opId = op && typeof op.op_id === 'string' && isOpId(op.op_id) ? op.op_id : undefined;
+          const sendDeniedZone = (id: string) => {
+            if (!active()) return;
+            const reply = utf8Encode(JSON.stringify({ type: 'SPACE_ZONE_RESULT', id, status: 'denied' }));
             if (dc.readyState !== 'open' || reply.byteLength > Math.min(512, maxBytes)) stop();
             else {
               try { dc.send(reply); } catch { stop(); }
             }
-            return;
+          };
+          if ('drag_token' in request) {
+            if (!opId) return stop();
+            if (!zoneDragEnabled || !ch?.zoneDragSubscribed || !ch.completed || !ch.sentGeneration ||
+                !isDragToken(request.drag_token)) {
+              sendDeniedZone(opId);
+              return;
+            }
+            const tokenNum = Number(request.drag_token);
+            const parsed = parseZoneCommandDragSpec(request.operation, op!, spaceId, peerId);
+            if (!parsed || parsed.accessGeneration !== ch.sentGeneration ||
+                activeDragGeneration === undefined || BigInt(ch.sentGeneration) !== activeDragGeneration) {
+              const lease = dragHost.lease(binding);
+              if (lease && lease.token === tokenNum) {
+                for (const grant of dragHost.cancel(binding)) releaseDrag(grant);
+                scheduleDragTimer();
+              }
+              sendDeniedZone(opId);
+              return;
+            }
+            const fin = dragHost.finish(
+              binding,
+              tokenNum,
+              parsed.spec.target,
+              parsed.spec.version,
+              parsed.spec.x,
+              parsed.spec.y,
+              dragNow(),
+            );
+            if (fin.released) {
+              releaseDrag(fin.released);
+              scheduleDragTimer();
+            }
+            if (!fin.value) {
+              sendDeniedZone(opId);
+              return;
+            }
+            if (closed || !active() || dc.readyState !== 'open') return;
+          } else if (dragHost.nextDeadline !== null) {
+            if (dragPolicy?.operationTargets) {
+              if (!opId) return stop();
+              let check: DragOperationTargetsInfo;
+              try {
+                check = await dragPolicy.operationTargets({ spaceId, peerId, peerKey, operationJson: request.operation });
+              } catch {
+                stop();
+                return;
+              }
+              if (closed || !active() || dc.readyState !== 'open') return;
+              if (check.expiresAtMs !== null) updateDragRoomExpiry(check.expiresAtMs);
+              expireDrags(dragNow());
+              if (isRevision(check.generation) &&
+                  (activeDragGeneration === undefined || BigInt(check.generation) > activeDragGeneration)) {
+                updateDragGeneration(check.generation);
+              }
+              if (blockedByDragLookup(check)) {
+                sendDeniedZone(opId);
+                return;
+              }
+            } else {
+              let occupied = false;
+              if (op && typeof op.target_item_id === 'string' && op.target_item_id.length > 0 &&
+                  dragHost.occupied({ kind: 'card', id: op.target_item_id, parent: '' })) {
+                occupied = true;
+              }
+              if (!occupied && op && typeof op.payload_json === 'string') {
+                try {
+                  const p = JSON.parse(op.payload_json) as Record<string, unknown>;
+                  for (const key of ['zone_id', 'target_zone_id', 'source_zone_id']) {
+                    const zid = p?.[key];
+                    if (typeof zid === 'string' && zid.length > 0 &&
+                        dragHost.occupied({ kind: 'zone', id: zid, parent: '' })) {
+                      occupied = true;
+                      break;
+                    }
+                  }
+                } catch {}
+              }
+              if (occupied) {
+                if (!opId) return stop();
+                sendDeniedZone(opId);
+                return;
+              }
+            }
           }
           // Preserve the operation's raw JSON string verbatim so signed UInt64
           // values and payload_json are never re-serialized through JS Number.
@@ -669,9 +1022,10 @@ export function hostCatalogChannels(
               try { dc.send(reply); } catch { stop(); }
             }
           }
-          // Send result before notifying the author, and still notify remaining
-          // readers even if the author disconnected while the write committed.
-          if (status === 'applied' && notifyCatalogChanged(result.revision)) {
+          // Send result before notifying the author, prioritize the author's
+          // delta ahead of other readers, and still notify remaining readers
+          // even if the author disconnected while the write committed.
+          if (status === 'applied' && notifyCatalogChangedInternal(result.revision, peerId)) {
             if (iceServers !== undefined) {
               try { onCatalogChanged?.(result.revision); } catch {}
             }
@@ -707,14 +1061,29 @@ export function hostCatalogChannels(
       if (version === 2 && (snapshot.catalog_version !== 2 || snapshot.space_id !== spaceId ||
           !isRevision(snapshot.access_generation) || !Array.isArray(snapshot.zones) ||
           (snapshot.zone_commands_version !== undefined && snapshot.zone_commands_version !== 1) ||
-          (snapshot.drag_version !== undefined && snapshot.drag_version !== 1))) return stop();
+          (snapshot.drag_version !== undefined && snapshot.drag_version !== 1) ||
+          (snapshot.zone_drag_version !== undefined && snapshot.zone_drag_version !== 1))) return stop();
       if (version === 1 && (snapshot.catalog_version === 2 || snapshot.zones !== undefined ||
-          snapshot.zone_commands_version !== undefined || snapshot.drag_version !== undefined)) return stop();
+          snapshot.zone_commands_version !== undefined || snapshot.drag_version !== undefined ||
+          snapshot.zone_drag_version !== undefined)) return stop();
       const { next } = snapshot;
       if (next !== undefined && (!Number.isSafeInteger(next) || next <= snapshot.offset ||
           next > (version === 2 ? 40000 : 20000))) return stop();
-      if (!dragEnabled && snapshot.drag_version !== undefined) {
+      let stripped = false;
+      if (!dragEnabled && (snapshot.drag_version !== undefined || snapshot.zone_drag_version !== undefined)) {
         delete snapshot.drag_version;
+        delete snapshot.zone_drag_version;
+        stripped = true;
+      } else if (snapshot.zone_drag_version !== undefined && (
+        !zoneDragEnabled ||
+        snapshot.zone_commands_version !== 1 ||
+        snapshot.cursor_version !== 1 ||
+        snapshot.drag_version !== 1
+      )) {
+        delete snapshot.zone_drag_version;
+        stripped = true;
+      }
+      if (stripped) {
         payload = utf8Encode(JSON.stringify(snapshot));
         if (payload.byteLength > maxBytes) return stop();
       }
@@ -733,19 +1102,32 @@ export function hostCatalogChannels(
         (snapshot.offset === 0 || channel.cursorSupported === true);
       channel.dragSupported = dragEnabled && channel.cursorSupported && snapshot.drag_version === 1 &&
         (snapshot.offset === 0 || channel.dragSupported === true);
+      channel.zoneDragSupported = zoneDragEnabled && channel.dragSupported &&
+        zoneCommandsAdvertised && snapshot.zone_drag_version === 1 &&
+        (snapshot.offset === 0 || channel.zoneDragSupported === true);
       if (!channel.cursorSupported) {
         channel.cursor?.close();
         channel.cursor = undefined;
       }
       if (!channel.dragSupported) {
         channel.dragSubscribed = false;
+        channel.zoneDragSubscribed = false;
         channel.lastPreview = undefined;
         for (const grant of dragHost.cancel(binding)) releaseDrag(grant);
         scheduleDragTimer();
+      } else if (!channel.zoneDragSupported) {
+        channel.zoneDragSubscribed = false;
+        const existing = dragHost.lease(binding);
+        if (existing && isExtendedTarget(existing.target)) {
+          channel.lastPreview = undefined;
+          for (const grant of dragHost.cancel(binding)) releaseDrag(grant);
+          scheduleDragTimer();
+        }
       }
       if (next === undefined && version === 2) {
         if (prevGeneration !== undefined && prevGeneration !== snapshot.access_generation) {
           channel.dragSubscribed = false;
+          channel.zoneDragSubscribed = false;
           channel.lastPreview = undefined;
         }
         channel.completed = true;

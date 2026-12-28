@@ -432,6 +432,7 @@ fn drag_version_and_drag_target_check_rights_revision_and_never_mutate_document(
     .unwrap();
     assert_eq!(v2["cursor_version"], 1);
     assert_eq!(v2["drag_version"], 1);
+    assert_eq!(v2["zone_drag_version"], 1);
     let exact_len = v2.to_string().len();
     assert!(host::catalog_page_for_request(
         &store,
@@ -470,6 +471,7 @@ fn drag_version_and_drag_target_check_rights_revision_and_never_mutate_document(
     .unwrap();
     assert!(v1.get("cursor_version").is_none());
     assert!(v1.get("drag_version").is_none());
+    assert!(v1.get("zone_drag_version").is_none());
 
     // drag_target allows member on exact loose card revision, denies viewer/nested/deleted/stale/missing.
     let ok = host::drag_target(&store, &owner, sid, &member.device_id, &m_key, "loose-1", "3", 20).unwrap();

@@ -1802,22 +1802,59 @@ pub fn spaces_host_cursor_participants(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn spaces_host_drag_target(
     state: State<'_, Arc<AppState>>,
     space_id: String,
     peer_id: String,
     peer_key: String,
-    item_id: String,
+    item_id: Option<String>,
+    target_kind: Option<String>,
+    target_id: Option<String>,
     revision: String,
+    zone_id: Option<String>,
+    zone_revision: Option<String>,
 ) -> Result<serde_json::Value, CommandError> {
-    host::drag_target(
+    let resolved_kind = target_kind.as_deref().unwrap_or("card");
+    let resolved_id = match (target_id, item_id) {
+        (Some(tid), None) => tid,
+        (None, Some(iid)) if resolved_kind == "card" => iid,
+        (Some(tid), Some(iid)) if resolved_kind == "card" && tid == iid => tid,
+        _ => return Err(err("spaces", "Drag unavailable")),
+    };
+    host::resolve_drag_target(
         &state.shared_spaces_store,
         &state.shared_spaces_identity,
         &space_id,
         &peer_id,
         &peer_key,
-        &item_id,
-        &revision,
+        host::DragTargetQuery {
+            target_kind: resolved_kind,
+            target_id: &resolved_id,
+            revision: &revision,
+            zone_id: zone_id.as_deref(),
+            zone_revision: zone_revision.as_deref(),
+        },
+        Utc::now().timestamp_millis(),
+    )
+    .map_err(|_| err("spaces", "Drag unavailable"))
+}
+
+#[tauri::command]
+pub fn spaces_host_drag_operation_targets(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    peer_id: String,
+    peer_key: String,
+    operation_json: String,
+) -> Result<serde_json::Value, CommandError> {
+    host::drag_operation_targets(
+        &state.shared_spaces_store,
+        &state.shared_spaces_identity,
+        &space_id,
+        &peer_id,
+        &peer_key,
+        &operation_json,
         Utc::now().timestamp_millis(),
     )
     .map_err(|_| err("spaces", "Drag unavailable"))
@@ -2931,6 +2968,7 @@ mod tests {
         .unwrap();
         assert_eq!(v2_page["cursor_version"], 1);
         assert_eq!(v2_page["drag_version"], 1);
+        assert_eq!(v2_page["zone_drag_version"], 1);
 
         let v1_page: serde_json::Value = serde_json::from_str(
             &host::catalog_page_for_request(
@@ -2952,6 +2990,7 @@ mod tests {
         )
         .unwrap();
         assert!(v1_page.get("drag_version").is_none());
+        assert!(v1_page.get("zone_drag_version").is_none());
 
         // Member allowed, viewer denied, stale revision denied.
         let rev_str = loose.revision.to_string();
@@ -3017,5 +3056,121 @@ mod tests {
 
         let doc_final = store.load_space_document(&space_id).unwrap().unwrap();
         assert_eq!(doc_final.op_log.len(), doc_before.op_log.len() + 1);
+    }
+
+    #[test]
+    fn zone_drag_target_and_operation_targets_enforce_auth_and_revisions_without_mutating_store() {
+        use downdone_core::spaces::sync::{SpaceZoneCommand, SpaceZoneCommandKind};
+        let (_dir, store, organizer, space_id, invite) = setup_space(SpaceMode::Board);
+        let member = SpaceDeviceIdentity::generate().unwrap();
+        let viewer = SpaceDeviceIdentity::generate().unwrap();
+        admit_guest(&store, &organizer, &space_id, &invite, &member, SpaceRole::Member, true, 1_050);
+        admit_guest(&store, &organizer, &space_id, &invite, &viewer, SpaceRole::Viewer, true, 1_060);
+        let m_key = member.public_key_b64();
+        let v_key = viewer.public_key_b64();
+
+        let mut doc = store.load_space_document(&space_id).unwrap().unwrap().migrated_to_canvas().unwrap();
+        let gen = doc.space.access_generation;
+        let hi_z_rev: u64 = 9_007_199_254_740_993;
+        let hi_i_rev: u64 = 9_007_199_254_740_995;
+        doc.canvas.as_mut().unwrap().zones.push(downdone_core::spaces::SpaceCanvasZone {
+            zone_id: "same-id".into(),
+            title: "SameIdZone".into(),
+            author_device_id: member.device_id.clone(),
+            revision: hi_z_rev,
+            board_position: SpaceBoardPosition { x: 10.0, y: 20.0, width: 320.0, height: 240.0, z_index: 1 },
+        });
+        doc.items.push(SpaceItem {
+            item_id: "child-1".into(),
+            space_id: space_id.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: organizer.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: Some("same-id".into()),
+            title: "Child".into(),
+            note_text: Some("body".into()),
+            link_url: None,
+            file: None,
+            board_position: Some(SpaceBoardPosition { x: 15.0, y: 25.0, width: 120.0, height: 90.0, z_index: 2 }),
+            revision: hi_i_rev,
+            created_at_ms: 1_070,
+            updated_at_ms: 1_070,
+            deleted: false,
+        });
+        doc.items.push(SpaceItem {
+            item_id: "same-id".into(),
+            space_id: space_id.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: organizer.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: None,
+            title: "LooseSame".into(),
+            note_text: None,
+            link_url: None,
+            file: None,
+            board_position: Some(SpaceBoardPosition { x: 0.0, y: 0.0, width: 120.0, height: 90.0, z_index: 1 }),
+            revision: 3,
+            created_at_ms: 1_070,
+            updated_at_ms: 1_070,
+            deleted: false,
+        });
+        store.save_space_document(&doc).unwrap();
+        let before = store.load_space_document(&space_id).unwrap().unwrap();
+
+        let z_ok = host::resolve_drag_target(
+            &store, &organizer, &space_id, &member.device_id, &m_key,
+            host::DragTargetQuery { target_kind: "zone", target_id: "same-id", revision: &hi_z_rev.to_string(), zone_id: None, zone_revision: None },
+            1_100,
+        ).unwrap();
+        assert_eq!(z_ok["allowed"], true);
+        assert_eq!(z_ok["version"], hi_z_rev.to_string());
+
+        let c_ok = host::resolve_drag_target(
+            &store, &organizer, &space_id, &member.device_id, &m_key,
+            host::DragTargetQuery { target_kind: "card", target_id: "child-1", revision: &hi_i_rev.to_string(), zone_id: Some("same-id"), zone_revision: Some(&hi_z_rev.to_string()) },
+            1_100,
+        ).unwrap();
+        assert_eq!(c_ok["allowed"], true);
+        assert_eq!(c_ok["version"], format!("{hi_i_rev}:{hi_z_rev}"));
+
+        let v_denied = host::resolve_drag_target(
+            &store, &organizer, &space_id, &viewer.device_id, &v_key,
+            host::DragTargetQuery { target_kind: "zone", target_id: "same-id", revision: &hi_z_rev.to_string(), zone_id: None, zone_revision: None },
+            1_100,
+        ).unwrap();
+        assert_eq!(v_denied["allowed"], false);
+
+        let mv_op = SharedSpaceSyncEngine::sign_zone_command(
+            &member,
+            &SpaceZoneCommand {
+                op_id: "op-tauri-zdrag".into(),
+                space_id: space_id.clone(),
+                access_generation: gen,
+                created_at_ms: 1_200,
+                kind: SpaceZoneCommandKind::MoveZone {
+                    zone_id: "same-id".into(),
+                    base_zone_revision: hi_z_rev,
+                    world_origin: downdone_core::spaces::CanvasPoint { x: 100.5, y: -50.25 },
+                },
+            },
+        ).unwrap();
+        let mv_json = serde_json::to_string(&mv_op).unwrap();
+        let op_targets = host::drag_operation_targets(
+            &store, &organizer, &space_id, &member.device_id, &m_key, &mv_json, 1_100,
+        ).unwrap();
+        assert_eq!(op_targets["targets"], serde_json::json!([{ "kind": "zone", "id": "same-id", "parent": "" }]));
+
+        // Zero mutation before final signed commit.
+        let mid = store.load_space_document(&space_id).unwrap().unwrap();
+        assert_eq!(mid.space.catalog_revision, before.space.catalog_revision);
+        assert_eq!(mid.op_log.len(), before.op_log.len());
+
+        let r1: serde_json::Value = serde_json::from_str(
+            &host::guest_zone(&store, &organizer, &space_id, &member.device_id, &m_key, &mv_json, 1_200).unwrap(),
+        ).unwrap();
+        assert_eq!(r1["status"], "applied");
+        let after = store.load_space_document(&space_id).unwrap().unwrap();
+        assert_eq!(after.op_log.len(), before.op_log.len() + 1);
+        assert_eq!(after.canvas_zone("same-id").unwrap().revision, hi_z_rev + 1);
     }
 }

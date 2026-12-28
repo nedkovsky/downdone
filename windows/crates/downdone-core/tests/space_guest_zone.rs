@@ -803,3 +803,301 @@ fn host_catalog_change_emits_zone_delta_v1_and_falls_back_safely() {
     )
     .is_err());
 }
+
+#[test]
+fn zone_drag_target_operation_targets_and_signed_finish_preserve_store_until_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SharedSpaceStore::open(dir.path()).unwrap();
+    let access = SharedSpaceAccessController::new(&store);
+    let owner = SpaceDeviceIdentity::generate().unwrap();
+    let member = SpaceDeviceIdentity::generate().unwrap();
+    let viewer = SpaceDeviceIdentity::generate().unwrap();
+    let m_key = member.public_key_b64();
+    let v_key = viewer.public_key_b64();
+    let created = access
+        .create_space("ZoneDrag", SpaceMode::Board, &owner, "Owner", None, Some(86_400), None, 10)
+        .unwrap();
+    let sid = created.document.space.space_id.clone();
+    let invite = created.invite_link;
+    admit_member(&store, &owner, &invite, &member.device_id, &m_key, SpaceRole::Member, 11);
+    admit_member(&store, &owner, &invite, &viewer.device_id, &v_key, SpaceRole::Viewer, 12);
+
+    let hi_zone_rev: u64 = 9_007_199_254_740_993;
+    let hi_item_rev: u64 = 9_007_199_254_740_995;
+    let mut doc = store.load_space_document(&sid).unwrap().unwrap().migrated_to_canvas().unwrap();
+    let gen = doc.space.access_generation;
+    doc.canvas.as_mut().unwrap().zones = vec![
+        SpaceCanvasZone {
+            zone_id: "shared-zone".into(),
+            title: "Shared".into(),
+            author_device_id: member.device_id.clone(),
+            revision: hi_zone_rev,
+            board_position: SpaceBoardPosition { x: 100.0, y: 120.0, width: 500.0, height: 350.0, z_index: 1 },
+        },
+        SpaceCanvasZone {
+            zone_id: "same-id".into(),
+            title: "SameIdZone".into(),
+            author_device_id: owner.device_id.clone(),
+            revision: 2,
+            board_position: SpaceBoardPosition { x: 700.0, y: 50.0, width: 300.0, height: 220.0, z_index: 2 },
+        },
+    ];
+    doc.items = vec![
+        SpaceItem {
+            item_id: "child-1".into(),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: owner.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: Some("shared-zone".into()),
+            title: "Child1".into(),
+            note_text: Some("body".into()),
+            link_url: None,
+            file: None,
+            board_position: Some(SpaceBoardPosition { x: 20.0, y: 30.0, width: 180.0, height: 90.0, z_index: 3 }),
+            revision: hi_item_rev,
+            created_at_ms: 12,
+            updated_at_ms: 12,
+            deleted: false,
+        },
+        SpaceItem {
+            item_id: "same-id".into(),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: owner.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: None,
+            title: "SameIdCard".into(),
+            note_text: Some("loose".into()),
+            link_url: None,
+            file: None,
+            board_position: Some(SpaceBoardPosition { x: 10.0, y: 10.0, width: 180.0, height: 90.0, z_index: 4 }),
+            revision: 7,
+            created_at_ms: 12,
+            updated_at_ms: 12,
+            deleted: false,
+        },
+        SpaceItem {
+            item_id: "gone-1".into(),
+            space_id: sid.clone(),
+            kind: SpaceItemKind::Note,
+            author_device_id: owner.device_id.clone(),
+            parent_folder_id: None,
+            zone_id: Some("shared-zone".into()),
+            title: "Deleted".into(),
+            note_text: None,
+            link_url: None,
+            file: None,
+            board_position: Some(SpaceBoardPosition { x: 0.0, y: 0.0, width: 100.0, height: 80.0, z_index: 1 }),
+            revision: 1,
+            created_at_ms: 12,
+            updated_at_ms: 12,
+            deleted: true,
+        },
+    ];
+    store.save_space_document(&doc).unwrap();
+    let before = store.load_space_document(&sid).unwrap().unwrap();
+
+    // 1. Multi-page v2 snapshot advertises zone_drag_version: 1 on EVERY page within exact byte limit; v1 omits it.
+    let (p0_raw, _) = host::catalog_page_for_request_with_cursor(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::CatalogRequest { catalog_version: Some(2), access_generation: None, revision: None, offset: 0 },
+        700, 20,
+    ).unwrap();
+    assert!(p0_raw.len() <= 700);
+    let p0: Value = serde_json::from_str(&p0_raw).unwrap();
+    assert_eq!(p0["zone_drag_version"], 1);
+    assert_eq!(p0["drag_version"], 1);
+    assert_eq!(p0["cursor_version"], 1);
+    assert_eq!(p0["zone_commands_version"], 1);
+    let next_off = p0["next"].as_u64().expect("must paginate") as usize;
+    let rev_s = p0["revision"].as_str().unwrap();
+    let gen_s = p0["access_generation"].as_str().unwrap();
+    let (p1_raw, _) = host::catalog_page_for_request_with_cursor(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::CatalogRequest { catalog_version: Some(2), access_generation: Some(gen_s), revision: Some(rev_s), offset: next_off },
+        700, 20,
+    ).unwrap();
+    assert!(p1_raw.len() <= 700);
+    let p1: Value = serde_json::from_str(&p1_raw).unwrap();
+    assert_eq!(p1["zone_drag_version"], 1);
+    let v1: Value = serde_json::from_str(&host::catalog_page_for_request(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::CatalogRequest { catalog_version: Some(1), access_generation: None, revision: None, offset: 0 },
+        65_536, 20,
+    ).unwrap()).unwrap();
+    assert!(v1.get("zone_drag_version").is_none());
+
+    // 2. resolve_drag_target checks zone, nested card, free card, same-id namespaces, high UInt64 revisions, and auth.
+    let hi_z_s = hi_zone_rev.to_string();
+    let hi_i_s = hi_item_rev.to_string();
+    let z_ok = host::resolve_drag_target(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::DragTargetQuery { target_kind: "zone", target_id: "shared-zone", revision: &hi_z_s, zone_id: None, zone_revision: None },
+        20,
+    ).unwrap();
+    assert_eq!(z_ok["allowed"], true);
+    assert_eq!(z_ok["version"], hi_z_s);
+    assert_eq!(z_ok["targetKind"], "zone");
+    assert_eq!(z_ok["targetId"], "shared-zone");
+
+    let c_ok = host::resolve_drag_target(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::DragTargetQuery { target_kind: "card", target_id: "child-1", revision: &hi_i_s, zone_id: Some("shared-zone"), zone_revision: Some(&hi_z_s) },
+        20,
+    ).unwrap();
+    assert_eq!(c_ok["allowed"], true);
+    assert_eq!(c_ok["version"], format!("{hi_i_s}:{hi_z_s}"));
+    assert_eq!(c_ok["zoneId"], "shared-zone");
+
+    let same_zone = host::resolve_drag_target(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::DragTargetQuery { target_kind: "zone", target_id: "same-id", revision: "2", zone_id: None, zone_revision: None },
+        20,
+    ).unwrap();
+    let same_card = host::resolve_drag_target(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::DragTargetQuery { target_kind: "card", target_id: "same-id", revision: "7", zone_id: None, zone_revision: None },
+        20,
+    ).unwrap();
+    assert_eq!(same_zone["allowed"], true);
+    assert_eq!(same_zone["version"], "2");
+    assert_eq!(same_card["allowed"], true);
+    assert_eq!(same_card["version"], "7");
+
+    // Denied cases: viewer, stale zone/item/parent revisions, wrong parent, deleted, nested without parent.
+    for q in [
+        (&viewer.device_id, v_key.as_str(), host::DragTargetQuery { target_kind: "zone", target_id: "shared-zone", revision: &hi_z_s, zone_id: None, zone_revision: None }),
+        (&member.device_id, m_key.as_str(), host::DragTargetQuery { target_kind: "zone", target_id: "shared-zone", revision: "9007199254740992", zone_id: None, zone_revision: None }),
+        (&member.device_id, m_key.as_str(), host::DragTargetQuery { target_kind: "card", target_id: "child-1", revision: &hi_i_s, zone_id: Some("shared-zone"), zone_revision: Some("9007199254740992") }),
+        (&member.device_id, m_key.as_str(), host::DragTargetQuery { target_kind: "card", target_id: "child-1", revision: "9007199254740994", zone_id: Some("shared-zone"), zone_revision: Some(&hi_z_s) }),
+        (&member.device_id, m_key.as_str(), host::DragTargetQuery { target_kind: "card", target_id: "child-1", revision: &hi_i_s, zone_id: Some("same-id"), zone_revision: Some("2") }),
+        (&member.device_id, m_key.as_str(), host::DragTargetQuery { target_kind: "card", target_id: "child-1", revision: &hi_i_s, zone_id: None, zone_revision: None }),
+        (&member.device_id, m_key.as_str(), host::DragTargetQuery { target_kind: "card", target_id: "gone-1", revision: "1", zone_id: Some("shared-zone"), zone_revision: Some(&hi_z_s) }),
+    ] {
+        let res = host::resolve_drag_target(&store, &owner, &sid, q.0, q.1, q.2, 20).unwrap();
+        assert_eq!(res["allowed"], false);
+    }
+
+    // Invalid inputs / wrong key -> Err.
+    assert!(host::resolve_drag_target(
+        &store, &owner, &sid, &member.device_id, &v_key,
+        host::DragTargetQuery { target_kind: "zone", target_id: "shared-zone", revision: &hi_z_s, zone_id: None, zone_revision: None }, 20
+    ).is_err());
+    for bad in [
+        host::DragTargetQuery { target_kind: "folder", target_id: "shared-zone", revision: "1", zone_id: None, zone_revision: None },
+        host::DragTargetQuery { target_kind: "zone", target_id: "shared-zone", revision: "0", zone_id: None, zone_revision: None },
+        host::DragTargetQuery { target_kind: "zone", target_id: "   ", revision: "1", zone_id: None, zone_revision: None },
+        host::DragTargetQuery { target_kind: "zone", target_id: "a|b", revision: "1", zone_id: None, zone_revision: None },
+        host::DragTargetQuery { target_kind: "zone", target_id: "shared-zone", revision: "1", zone_id: Some("x"), zone_revision: None },
+        host::DragTargetQuery { target_kind: "card", target_id: "child-1", revision: "1", zone_id: Some("shared-zone"), zone_revision: None },
+        host::DragTargetQuery { target_kind: "card", target_id: "child-1", revision: "01", zone_id: None, zone_revision: None },
+    ] {
+        assert!(host::resolve_drag_target(&store, &owner, &sid, &member.device_id, &m_key, bad, 20).is_err());
+    }
+
+    // 3. drag_operation_targets resolves real parents for all zone actions + SpaceOperationAction::MoveItem.
+    let mv_child_op = SpaceOperation {
+        op_id: "op-target-mv".into(),
+        space_id: sid.clone(),
+        sequence: None,
+        author_device_id: member.device_id.clone(),
+        base_item_revision: hi_item_rev,
+        action: SpaceOperationAction::MoveItem,
+        target_item_id: Some("child-1".into()),
+        access_generation: gen,
+        created_at_ms: 20,
+        payload_json: "{}".into(),
+        signature_b64: String::new(),
+    };
+    let targets = host::drag_operation_targets(
+        &store, &owner, &sid, &member.device_id, &m_key, &serde_json::to_string(&mv_child_op).unwrap(), 20
+    ).unwrap();
+    assert_eq!(targets["targets"], json!([{ "kind": "card", "id": "child-1", "parent": "shared-zone" }]));
+
+    let dissolve_op = SharedSpaceSyncEngine::sign_zone_command(
+        &member,
+        &SpaceZoneCommand {
+            op_id: "op-target-dis".into(),
+            space_id: sid.clone(),
+            access_generation: gen,
+            created_at_ms: 20,
+            kind: SpaceZoneCommandKind::DissolveZone { zone_id: "shared-zone".into(), base_zone_revision: hi_zone_rev },
+        },
+    ).unwrap();
+    let d_targets = host::drag_operation_targets(
+        &store, &owner, &sid, &member.device_id, &m_key, &serde_json::to_string(&dissolve_op).unwrap(), 20
+    ).unwrap();
+    assert_eq!(d_targets["targets"], json!([{ "kind": "zone", "id": "shared-zone", "parent": "" }]));
+
+    let xfer_op = SharedSpaceSyncEngine::sign_zone_command(
+        &member,
+        &SpaceZoneCommand {
+            op_id: "op-target-xfer".into(),
+            space_id: sid.clone(),
+            access_generation: gen,
+            created_at_ms: 20,
+            kind: SpaceZoneCommandKind::TransferItemZone {
+                item_id: "child-1".into(),
+                base_item_revision: hi_item_rev,
+                source_zone_id: "shared-zone".into(),
+                base_source_zone_revision: hi_zone_rev,
+                target_zone_id: "same-id".into(),
+                base_target_zone_revision: 2,
+                target_world_origin: None,
+            },
+        },
+    ).unwrap();
+    let x_targets = host::drag_operation_targets(
+        &store, &owner, &sid, &member.device_id, &m_key, &serde_json::to_string(&xfer_op).unwrap(), 20
+    ).unwrap();
+    assert_eq!(x_targets["targets"], json!([
+        { "kind": "card", "id": "child-1", "parent": "shared-zone" },
+        { "kind": "zone", "id": "shared-zone", "parent": "" },
+        { "kind": "zone", "id": "same-id", "parent": "" },
+    ]));
+
+    // Document and op_log are strictly untouched after all read-only drag checks.
+    assert_eq!(store.load_space_document(&sid).unwrap().unwrap(), before);
+
+    // 4. Signed final move_canvas_item & move_zone with UInt64 > 2^53 commit exactly once.
+    let mv_nested = SharedSpaceSyncEngine::sign_zone_command(
+        &member,
+        &SpaceZoneCommand {
+            op_id: "op-commit-nested".into(),
+            space_id: sid.clone(),
+            access_generation: gen,
+            created_at_ms: 21,
+            kind: SpaceZoneCommandKind::MoveCanvasItem {
+                item_id: "child-1".into(),
+                base_item_revision: hi_item_rev,
+                expected_zone_id: Some("shared-zone".into()),
+                base_zone_revision: Some(hi_zone_rev),
+                target_world_origin: CanvasPoint { x: 145.5, y: 160.25 },
+            },
+        },
+    ).unwrap();
+    let mv_nested_json = serde_json::to_string(&mv_nested).unwrap();
+    assert_eq!(call_zone(&store, &owner, &sid, &member.device_id, &m_key, &mv_nested_json, 21)["status"], "applied");
+    assert_eq!(call_zone(&store, &owner, &sid, &member.device_id, &m_key, &mv_nested_json, 21)["status"], "duplicate");
+
+    let after_nested = store.load_space_document(&sid).unwrap().unwrap();
+    assert_eq!(after_nested.canvas_zone("shared-zone").unwrap().revision, hi_zone_rev + 1);
+    assert_eq!(after_nested.items.iter().find(|i| i.item_id == "child-1").unwrap().revision, hi_item_rev + 1);
+    assert_eq!(after_nested.op_log.len(), before.op_log.len() + 1);
+
+    // Paused and revoked states reject both resolve_drag_target and drag_operation_targets.
+    access.pause_space(&sid, &owner.device_id, 30).unwrap();
+    assert!(host::resolve_drag_target(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::DragTargetQuery { target_kind: "zone", target_id: "same-id", revision: "2", zone_id: None, zone_revision: None }, 31
+    ).is_err());
+    assert!(host::drag_operation_targets(&store, &owner, &sid, &member.device_id, &m_key, &mv_nested_json, 31).is_err());
+    access.reopen_space(&sid, &owner.device_id, 32).unwrap();
+    access.deny_or_revoke_member(&sid, &owner.device_id, &member.device_id, 33).unwrap();
+    assert!(host::resolve_drag_target(
+        &store, &owner, &sid, &member.device_id, &m_key,
+        host::DragTargetQuery { target_kind: "zone", target_id: "same-id", revision: "2", zone_id: None, zone_revision: None }, 34
+    ).is_err());
+    assert!(host::drag_operation_targets(&store, &owner, &sid, &member.device_id, &m_key, &mv_nested_json, 34).is_err());
+}

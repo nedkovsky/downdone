@@ -766,3 +766,125 @@ test('startNativeSpaceHostWithDeps wires spaces_host_drag_target and releases dr
     handle.close();
   }
 });
+
+test('startNativeSpaceHostWithDeps wires zone drag target and operationTargets and releases on revoke', async () => {
+  const dragTargetCalls: Array<Record<string, unknown>> = [];
+  const opTargetCalls: Array<Record<string, unknown>> = [];
+  const zoneCalls: Array<Record<string, unknown>> = [];
+  const hPeers: MockPeer[] = [];
+  const listeners: ListenerEntry[] = [];
+  let emitHostEvent: ((event: SpaceHostEvent) => void) | undefined;
+  const deps: NativeSpaceHostDeps = {
+    isDev: true,
+    listen: async (event, handler) => {
+      const entry: ListenerEntry = { event, handler: handler as (e: { payload: unknown }) => void, unlisted: false };
+      listeners.push(entry);
+      return () => { entry.unlisted = true; };
+    },
+    invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      if (command === 'spaces_host_catalog') {
+        return JSON.stringify({
+          type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2,
+          zone_commands_version: 1, cursor_version: 1, drag_version: 1, zone_drag_version: 1,
+          space_id: 'space-zdrag', revision: '5', access_generation: '1',
+          space: { title: 'Board', preferred_view: 'board' }, offset: 0,
+          zones: [{ zone_id: 'z-1', title: 'Zone', revision: '2', board_x: 0, board_y: 0, board_width: 200, board_height: 150, board_z_index: 1 }],
+          items: [],
+        }) as T;
+      }
+      if (command === 'spaces_host_drag_target') {
+        dragTargetCalls.push(args ?? {});
+        return {
+          allowed: true, generation: '1', expiresAtMs: null,
+          targetKind: args?.targetKind ?? 'card', targetId: args?.targetId ?? args?.itemId,
+          zoneId: args?.zoneId ?? null, version: String(args?.revision ?? '2'),
+        } as T;
+      }
+      if (command === 'spaces_host_drag_operation_targets') {
+        opTargetCalls.push(args ?? {});
+        return { generation: '1', expiresAtMs: null, targets: [{ kind: 'zone', id: 'z-1', parent: '' }] } as T;
+      }
+      if (command === 'spaces_host_cursor_participants') {
+        return { ownerId: 'org', ownerName: 'Org', name: 'Guest', role: 'member', generation: '1', expiresAtMs: null } as T;
+      }
+      if (command === 'spaces_host_move') {
+        return JSON.stringify({ type: 'SPACE_MOVE_RESULT', id: 'op-1', status: 'denied' }) as T;
+      }
+      if (command === 'spaces_host_zone') {
+        zoneCalls.push(args ?? {});
+        return JSON.stringify({ type: 'SPACE_ZONE_RESULT', id: 'op-z', status: 'denied' }) as T;
+      }
+      return undefined as T;
+    },
+    startHost: async (_id, _policy, notify) => {
+      emitHostEvent = notify;
+      return { close() {}, revoke() {}, async decide() {}, offer() {}, sendIce() {} };
+    },
+    createPeer: () => {
+      const dc: MockPeer['dc'] = {
+        readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer',
+        onopen: null, onclose: null, onerror: null, onmessage: null,
+        sent: [], send(bytes) { this.sent.push(decode(bytes)); },
+        close() { this.readyState = 'closed'; },
+      };
+      const pc: MockPeer['pc'] = {
+        sctp: { maxMessageSize: 16384 }, closed: false,
+        createDataChannel: () => dc,
+        async createOffer() { return { type: 'offer', sdp: 'v=0' }; },
+        async setLocalDescription(d) { this.localDescription = d; },
+        async setRemoteDescription() {}, async addIceCandidate() {}, close() { this.closed = true; },
+      };
+      hPeers.push({ peerId: '', dc, pc });
+      return pc as unknown as RTCPeerConnection;
+    },
+  };
+  const handle = await startNativeSpaceHostWithDeps('space-zdrag', () => {}, undefined, deps);
+  try {
+    emitHostEvent?.({
+      type: 'ready',
+      inviteUrl: `https://dd.denbych.com/space/space-zdrag?i=i1#${'A'.repeat(43)}`,
+      pin: '0042',
+      iceServers: [],
+    });
+    for (const id of ['p1', 'p2']) {
+      emitHostEvent?.({ type: 'admitted', peerId: id, role: 'member', publicKeyB64: `k-${id}` });
+      emitHostEvent?.({ type: 'answer', peerId: id, sdp: 'v=0' });
+    }
+    await tick();
+    for (const p of hPeers) {
+      p.dc.onopen?.();
+      await p.dc.onmessage?.({ data: encode({ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 }) });
+      assert.equal(p.dc.sent[0].zone_drag_version, 1);
+      await p.dc.onmessage?.({ data: encode({ type: 'SPACE_DRAG_SUBSCRIBE', zone_drag_version: 1 }) });
+    }
+    await hPeers[0].dc.onmessage?.({ data: encode({ type: 'SPACE_DRAG_BEGIN', target_kind: 'zone', target_id: 'z-1', revision: '2' }) });
+    assert.equal(dragTargetCalls.length, 1);
+    assert.equal(dragTargetCalls[0].targetKind, 'zone');
+    assert.equal(hPeers[1].dc.sent.at(-1).status, 'granted');
+    assert.equal(hPeers[1].dc.sent.at(-1).target_kind, 'zone');
+
+    // Untokenized dissolve_zone on dragged zone is blocked via spaces_host_drag_operation_targets before spaces_host_zone.
+    await hPeers[1].dc.onmessage?.({
+      data: encode({
+        type: 'SPACE_ZONE_COMMAND',
+        operation: JSON.stringify({ op_id: 'op-dis', action: 'dissolve_zone', payload_json: '{"zone_id":"z-1","base_zone_revision":2}' }),
+      }),
+    });
+    assert.equal(opTargetCalls.length, 1);
+    assert.equal(zoneCalls.length, 0);
+    assert.equal(hPeers[1].dc.sent.at(-1).type, 'SPACE_ZONE_RESULT');
+    assert.equal(hPeers[1].dc.sent.at(-1).status, 'denied');
+
+    // Revoke p1 -> p2 immediately receives zone released.
+    for (const entry of listeners) {
+      if (!entry.unlisted && entry.event === SPACE_MEMBER_REVOKED_EVENT) {
+        entry.handler({ payload: ['space-zdrag', 'p1'] });
+      }
+    }
+    assert.equal(hPeers[1].dc.sent.at(-1).status, 'released');
+    assert.equal(hPeers[1].dc.sent.at(-1).target_kind, 'zone');
+    assert.equal(hPeers[1].dc.sent.at(-1).target_id, 'z-1');
+  } finally {
+    handle.close();
+  }
+});
