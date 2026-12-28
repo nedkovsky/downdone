@@ -1,6 +1,7 @@
 pub mod access;
 pub mod canvas;
 pub mod crypto;
+pub mod drag;
 pub mod host;
 pub mod invite;
 pub mod limits;
