@@ -461,6 +461,137 @@ struct VerifySpaceHost {
                 try reply(["event": "ORG-ACTIVE-DRAGS",
                            "dragsJson": String(decoding: try JSONSerialization.data(withJSONObject: list), as: UTF8.self)])
                 continue
+            case let line where line.hasPrefix("seed-file-status "):
+                struct SeedFileStatusInput: Decodable {
+                    let ownerDeviceId: String
+                    let ownerPublicKeyB64: String
+                    let orgFilePath: String
+                    let orgFileSha256: String
+                    let orgFileSize: UInt64
+                    let orgFileMtimeMs: Int64
+                    let guestFile1Path: String?
+                    let guestFile1Sha256: String
+                    let guestFile1Size: UInt64
+                    let guestFile2Sha256: String
+                    let guestFile2Size: UInt64
+                }
+                let rawJson = String(line.dropFirst("seed-file-status ".count))
+                let cfg = try JSONDecoder().decode(SeedFileStatusInput.self, from: Data(rawJson.utf8))
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                var fsDoc = try store.loadSpaceDocument(spaceId: id)!.migratedToCanvas()
+                // Approved trusted owner guest (separate from temporary observers).
+                fsDoc.members.append(SpaceDeviceMember(
+                    deviceId: cfg.ownerDeviceId,
+                    publicKeyB64: cfg.ownerPublicKeyB64,
+                    displayName: "OwnerGuest",
+                    deviceLabel: "macOS",
+                    role: .member,
+                    status: .approved,
+                    isTemporaryGuest: false,
+                    joinedAtMs: nowMs,
+                    lastSeenAtMs: nowMs,
+                    accessGeneration: fsDoc.space.accessGeneration
+                ))
+                // Organizer file (host HAS local binding).
+                fsDoc.items.append(SpaceItem(
+                    itemId: "org-file-1", spaceId: id, kind: .file, authorDeviceId: identity.deviceId,
+                    title: "OrgDoc.txt",
+                    file: SpaceFileMetadata(
+                        sourceDeviceId: identity.deviceId, displayName: "OrgDoc.txt", relativePath: "OrgDoc.txt",
+                        sizeBytes: cfg.orgFileSize, mimeType: "text/plain",
+                        contentVersion: "v1-org", sha256Hex: cfg.orgFileSha256, availability: .available
+                    ),
+                    boardPosition: SpaceBoardPosition(x: 40, y: 40, width: 220, height: 140, zIndex: 1),
+                    revision: 1, createdAtMs: nowMs, updatedAtMs: nowMs, deleted: false
+                ))
+                // Guest-owned files (host has NO local bindings for these!).
+                fsDoc.items.append(SpaceItem(
+                    itemId: "guest-file-1", spaceId: id, kind: .file, authorDeviceId: cfg.ownerDeviceId,
+                    title: "GuestOne.txt",
+                    file: SpaceFileMetadata(
+                        sourceDeviceId: cfg.ownerDeviceId, displayName: "GuestOne.txt", relativePath: "GuestOne.txt",
+                        sizeBytes: cfg.guestFile1Size, mimeType: "text/plain",
+                        contentVersion: "v1-g1", sha256Hex: cfg.guestFile1Sha256, availability: .available
+                    ),
+                    boardPosition: SpaceBoardPosition(x: 300, y: 40, width: 220, height: 140, zIndex: 2),
+                    revision: 1, createdAtMs: nowMs, updatedAtMs: nowMs, deleted: false
+                ))
+                fsDoc.items.append(SpaceItem(
+                    itemId: "guest-file-2", spaceId: id, kind: .file, authorDeviceId: cfg.ownerDeviceId,
+                    title: "GuestTwo.txt",
+                    file: SpaceFileMetadata(
+                        sourceDeviceId: cfg.ownerDeviceId, displayName: "GuestTwo.txt", relativePath: "GuestTwo.txt",
+                        sizeBytes: cfg.guestFile2Size, mimeType: "text/plain",
+                        contentVersion: "v1-g2", sha256Hex: cfg.guestFile2Sha256, availability: .available
+                    ),
+                    boardPosition: SpaceBoardPosition(x: 560, y: 40, width: 220, height: 140, zIndex: 3),
+                    revision: 1, createdAtMs: nowMs, updatedAtMs: nowMs, deleted: false
+                ))
+                fsDoc.space.catalogRevision += 1
+                try store.saveSpaceDocument(fsDoc)
+                try store.saveLocalBindings([
+                    SpaceLocalFileBinding(
+                        itemId: "org-file-1", spaceId: id, localPath: cfg.orgFilePath,
+                        volumeIdentifier: "loopback-org-vol", volumeName: "LoopbackOrg",
+                        expectedSizeBytes: cfg.orgFileSize, expectedModifiedAtMs: cfg.orgFileMtimeMs,
+                        verifiedContentVersion: "v1-org", verifiedSha256Hex: cfg.orgFileSha256,
+                        bookmarkB64: nil, readable: true, lastCheckedAtMs: nowMs
+                    )
+                ], spaceId: id)
+                manager.reloadFromStore()
+                await host.catalogChanged(fsDoc.space.catalogRevision)
+                await host.reverifyOrganizerFiles()
+                let (fsLink, fsPin) = await host.invitation()
+                try reply([
+                    "event": "FILE-STATUS-SEEDED",
+                    "spaceId": id,
+                    "url": fsLink.shareableURL.absoluteString,
+                    "pin": fsPin,
+                    "revision": String(fsDoc.space.catalogRevision),
+                    "opLogCount": String(fsDoc.opLog.count),
+                    "accessGeneration": String(fsDoc.space.accessGeneration),
+                ])
+                continue
+            case "inspect-file-status":
+                manager.reloadFromStore()
+                let fsDoc = manager.spaces.first!
+                let statuses = await host.allFileStatuses()
+                let metrics = await host.fileStatusMetrics()
+                var statusRows: [String: [String: Any]] = [:]
+                for (k, v) in statuses {
+                    var row: [String: Any] = [
+                        "availability": v.effectiveAvailability.rawValue,
+                        "verificationState": v.verificationState.rawValue,
+                        "reason": v.reason.rawValue,
+                        "isOriginalVerified": v.isOriginalVerified,
+                        "canStartTransfer": v.canStartTransfer,
+                    ]
+                    if let fh = v.failedHealth { row["failedHealth"] = fh.rawValue }
+                    statusRows[k] = row
+                }
+                let encoded = String(decoding: try JSONSerialization.data(withJSONObject: statusRows), as: UTF8.self)
+                try reply([
+                    "event": "FILE-STATUS-INSPECT",
+                    "revision": String(fsDoc.space.catalogRevision),
+                    "opLogCount": String(fsDoc.opLog.count),
+                    "accessGeneration": String(fsDoc.space.accessGeneration),
+                    "documentLoads": String(metrics.documentLoads),
+                    "documentWrites": String(metrics.documentWrites),
+                    "acceptedReports": String(metrics.acceptedReports),
+                    "rejectedReports": String(metrics.rejectedReports),
+                    "statusesJson": encoded,
+                ])
+                continue
+            case "reverify-org-file":
+                await host.reverifyOrganizerFiles(itemIds: ["org-file-1"])
+                let orgSt = await host.fileStatus(for: "org-file-1")
+                try reply([
+                    "event": "ORG-FILE-REVERIFIED",
+                    "availability": orgSt?.effectiveAvailability.rawValue ?? "none",
+                    "verificationState": orgSt?.verificationState.rawValue ?? "none",
+                    "isOriginalVerified": (orgSt?.isOriginalVerified == true) ? "true" : "false",
+                ])
+                continue
             case "revoke":
                 let trusted = manager.spaces.first!.members.first {
                     !$0.isTemporaryGuest && $0.role != .organizer && $0.status == .approved

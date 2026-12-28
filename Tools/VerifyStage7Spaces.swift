@@ -2409,6 +2409,7 @@ struct VerifyStage7Spaces {
             withCaps["cursor_version"] = 1
             withCaps["drag_version"] = 1
             withCaps["zone_drag_version"] = 1
+            withCaps["file_status_version"] = 1
             let limit = try encode(withCaps).count
             let produced = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit)
             let object = try JSONSerialization.jsonObject(with: produced.data) as! NSDictionary
@@ -2417,7 +2418,7 @@ struct VerifyStage7Spaces {
                 _ = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit - 1)
                 check(false, "v2 host must reject budget - 1 for frame \(i)")
             } catch SharedSpaceHostSession.Failure.invalidMessage {
-                check(true, "v2 host enforces exact byte budget with zone_drag_version for frame \(i)")
+                check(true, "v2 host enforces exact byte budget with file_status_version for frame \(i)")
             }
         }
         let legacy = try SharedSpaceHostSession.catalogPage(doc, offset: 0, includeZones: false, maxBytes: 65536)
@@ -2425,7 +2426,8 @@ struct VerifyStage7Spaces {
         check(legacyObject["zone_commands_version"] == nil
               && legacyObject["cursor_version"] == nil
               && legacyObject["drag_version"] == nil
-              && legacyObject["zone_drag_version"] == nil,
+              && legacyObject["zone_drag_version"] == nil
+              && legacyObject["file_status_version"] == nil,
               "v1 host omits all v2 capability flags")
         var legacyReader = Reader(expectedSpaceId: room)
         guard case .complete(let flat) = try legacyReader.append(legacy.data) else {

@@ -111,6 +111,16 @@ struct VerifySpaceGuest {
     }
 
     static func main() async throws {
+        if CommandLine.arguments.contains("--gen-identity") {
+            let ident = SharedSpaceDeviceIdentity()
+            let rec = ident.toRecord()
+            emitJSON([
+                "deviceId": ident.deviceId,
+                "publicKeyB64": ident.publicKeyB64,
+                "privateKeyPkcs8B64": rec.privateKeyPkcs8B64,
+            ])
+            return
+        }
         if CommandLine.arguments.contains("--two-writer") {
             try await runTwoWriter()
             return
@@ -399,6 +409,15 @@ struct VerifySpaceGuest {
         private var catalogChanges = 0
         private var zoneDeltas = 0
         private var catalogBytes = 0
+        private var fileStatusFrames = 0
+        private var fileStatusBytes = 0
+        private var fileStatusLeaks = 0
+        private static let forbiddenPublicKeys: Set<String> = [
+            "local_path", "volume_identifier", "volume_name", "bookmark_b64",
+            "binding_fingerprint", "owner_device_id", "role", "display_name",
+            "check_session_id", "check_sequence", "checked_at_ms", "can_request_download",
+            "secrets", "pin",
+        ]
         var onCommandSent: (@Sendable () -> Void)?
         var onCommandHeld: (@Sendable () -> Void)?
 
@@ -411,6 +430,9 @@ struct VerifySpaceGuest {
                 "catalogChanges": catalogChanges,
                 "zoneDeltas": zoneDeltas,
                 "catalogBytes": catalogBytes,
+                "fileStatusFrames": fileStatusFrames,
+                "fileStatusBytes": fileStatusBytes,
+                "fileStatusLeaks": fileStatusLeaks,
             ]
         }
 
@@ -450,6 +472,18 @@ struct VerifySpaceGuest {
                     catalogChanges += 1
                     catalogBytes += data.count
                     if obj?["zone_delta"] != nil { zoneDeltas += 1 }
+                } else if let msgType, SpaceFileStatus.isFileStatusMessageType(msgType) {
+                    fileStatusFrames += 1
+                    fileStatusBytes += data.count
+                    if msgType == SpaceFileStatus.snapshotType || msgType == SpaceFileStatus.deltaType,
+                       let obj {
+                        for k in obj.keys where Self.forbiddenPublicKeys.contains(k) { fileStatusLeaks += 1 }
+                        if let entries = obj["entries"] as? [[String: Any]] {
+                            for entry in entries {
+                                for k in entry.keys where Self.forbiddenPublicKeys.contains(k) { fileStatusLeaks += 1 }
+                            }
+                        }
+                    }
                 }
                 if droppingIncoming {
                     action = "drop"
@@ -575,10 +609,16 @@ struct VerifySpaceGuest {
     }
 
     private struct TwoWriterInit: Decodable {
-        let url: String
-        let pin: String
+        let url: String?
+        let pin: String?
         let name: String?
         let legacyDrag: Bool?
+        let legacyNoFileStatus: Bool?
+        let legacyCatalogV1: Bool?
+        let resumeOrigin: String?
+        let spaceId: String?
+        let identityRecord: StoredSpaceIdentityRecord?
+        let bindings: [SpaceLocalFileBinding]?
     }
 
     private struct EncodedPrepared: Codable {
@@ -604,6 +644,75 @@ struct VerifySpaceGuest {
             var waiters: [(UInt64, CheckedContinuation<SharedSpaceGuestSession.Snapshot, Error>)] = []
             var wrapper: ControllableRTCTransport?
             var endedCode: String?
+            var fileStatuses: [String: SpaceLiveFileStatus] = [:]
+            var statusWaiters: [(String, String, String, String, CheckedContinuation<SpaceLiveFileStatus, Error>)] = []
+
+            func applyFileStatusEvent(_ event: SpaceFileStatusEvent) {
+                switch event {
+                case .snapshot(let map, _, _):
+                    fileStatuses = map
+                    VerifySpaceGuest.emitJSON(["event": "FILE-STATUS-SNAPSHOT", "count": map.count])
+                case .updated(let changed, let removedIds, _, _):
+                    for s in changed {
+                        fileStatuses[s.itemId] = s
+                        VerifySpaceGuest.emitJSON([
+                            "event": "FILE-STATUS",
+                            "itemId": s.itemId,
+                            "availability": s.effectiveAvailability.rawValue,
+                            "verificationState": s.verificationState.rawValue,
+                            "reason": s.reason.rawValue,
+                            "isOriginalVerified": s.isOriginalVerified,
+                            "canStartTransfer": s.canStartTransfer,
+                        ])
+                    }
+                    for r in removedIds { fileStatuses.removeValue(forKey: r) }
+                case .cleared(let reason):
+                    fileStatuses.removeAll()
+                    VerifySpaceGuest.emitJSON(["event": "FILE-STATUS-CLEARED", "reason": reason.rawValue])
+                }
+                var remaining: [(String, String, String, String, CheckedContinuation<SpaceLiveFileStatus, Error>)] = []
+                for w in statusWaiters {
+                    if let s = fileStatuses[w.0],
+                       s.effectiveAvailability.rawValue == w.1,
+                       s.verificationState.rawValue == w.2,
+                       s.reason.rawValue == w.3 {
+                        w.4.resume(returning: s)
+                    } else {
+                        remaining.append(w)
+                    }
+                }
+                statusWaiters = remaining
+            }
+
+            func waitForFileStatus(itemId: String, availability: String, state: String, reason: String) async throws -> SpaceLiveFileStatus {
+                if let s = fileStatuses[itemId],
+                   s.effectiveAvailability.rawValue == availability,
+                   s.verificationState.rawValue == state,
+                   s.reason.rawValue == reason {
+                    return s
+                }
+                if endedCode != nil { throw Failure.rejected }
+                return try await withCheckedThrowingContinuation { cont in
+                    statusWaiters.append((itemId, availability, state, reason, cont))
+                }
+            }
+
+            func allFileStatusesJson() -> String {
+                var rows: [String: [String: Any]] = [:]
+                for (k, s) in fileStatuses {
+                    var row: [String: Any] = [
+                        "availability": s.effectiveAvailability.rawValue,
+                        "verificationState": s.verificationState.rawValue,
+                        "reason": s.reason.rawValue,
+                        "isOriginalVerified": s.isOriginalVerified,
+                        "canStartTransfer": s.canStartTransfer,
+                    ]
+                    if let fh = s.failedHealth { row["failedHealth"] = fh.rawValue }
+                    rows[k] = row
+                }
+                let data = (try? JSONSerialization.data(withJSONObject: rows)) ?? Data("{}".utf8)
+                return String(decoding: data, as: UTF8.self)
+            }
 
             func setDeviceId(_ id: String) { deviceId = id }
             func setWrapper(_ w: ControllableRTCTransport) { wrapper = w }
@@ -653,6 +762,10 @@ struct VerifySpaceGuest {
                     cont.resume(throwing: Failure.rejected)
                 }
                 waiters.removeAll()
+                for w in statusWaiters {
+                    w.4.resume(throwing: Failure.rejected)
+                }
+                statusWaiters.removeAll()
                 VerifySpaceGuest.emitJSON(["event": "ENDED", "code": code, "deviceId": deviceId])
             }
 
@@ -687,9 +800,13 @@ struct VerifySpaceGuest {
                     "revision": String(snap.revision),
                     "supportsZoneCommands": snap.supportsZoneCommands,
                     "supportsZoneDrag": snap.supportsZoneDrag,
+                    "supportsFileStatus": snap.supportsFileStatus,
                     "accessGeneration": snap.accessGeneration.map(String.init) ?? "",
                     "looseExists": snap.items.contains { $0.title == "LooseNote" },
                 ]
+                obj["fileAvailabilities"] = Dictionary(
+                    uniqueKeysWithValues: snap.items.filter { $0.kind == .file }.map { ($0.itemId, $0.availability ?? "") }
+                )
                 obj["zones"] = snap.zones.map { z in
                     ["zone_id": z.zoneId, "title": z.title, "revision": z.revision, "x": z.boardX, "y": z.boardY] as [String: Any]
                 }
@@ -736,12 +853,40 @@ struct VerifySpaceGuest {
         var lineIterator = FileHandle.standardInput.bytes.lines.makeAsyncIterator()
         guard let initLine = try await lineIterator.next() else { throw Failure.invalidInput }
         let initData = try JSONDecoder().decode(TwoWriterInit.self, from: Data(initLine.utf8))
-        let invite = try SharedSpaceInviteLink.parse(initData.url)
-        let guest = try SharedSpaceGuestSession(link: invite, name: initData.name ?? "TwoWriter", pin: initData.pin)
+        let guest: SharedSpaceGuestSession
+        if let originStr = initData.resumeOrigin,
+           let originURL = URL(string: originStr),
+           let spId = initData.spaceId,
+           let rec = initData.identityRecord {
+            let ident = try SharedSpaceDeviceIdentity(record: rec)
+            guest = try SharedSpaceGuestSession(
+                originURL: originURL,
+                spaceId: spId,
+                name: initData.name ?? "OwnerGuest",
+                identity: ident
+            )
+        } else {
+            guard let urlStr = initData.url, let pin = initData.pin else { throw Failure.invalidInput }
+            let invite = try SharedSpaceInviteLink.parse(urlStr)
+            let ident = try initData.identityRecord.map { try SharedSpaceDeviceIdentity(record: $0) } ?? SharedSpaceDeviceIdentity()
+            guest = try SharedSpaceGuestSession(link: invite, name: initData.name ?? "TwoWriter", pin: pin, identity: ident)
+        }
+        if let bindings = initData.bindings {
+            await guest.setLocalFileBindings(bindings)
+        }
+        await guest.setFileStatusHandler { event in
+            Task { await state.applyFileStatusEvent(event) }
+        }
 
         #if DEBUG
         if initData.legacyDrag == true {
             await guest.setDebugForceLegacyDragSubscription(true)
+        }
+        if initData.legacyNoFileStatus == true {
+            await guest.setDebugDisableFileStatusSubscription(true)
+        }
+        if initData.legacyCatalogV1 == true {
+            await guest.setDebugForceCatalogV1(true)
         }
         await guest.setDragHandler { drag in
             var payload: [String: Any] = [
@@ -1135,6 +1280,55 @@ struct VerifySpaceGuest {
                 }
             case "can-send":
                 emitJSON(["event": "CAN-SEND", "value": await guest.canSendZoneCommands()])
+            case "file-statuses":
+                emitJSON([
+                    "event": "FILE-STATUSES",
+                    "statusesJson": await state.allFileStatusesJson(),
+                ])
+            case "wait-file-status":
+                guard parts.count == 5 else { continue }
+                do {
+                    let s = try await state.waitForFileStatus(
+                        itemId: parts[1], availability: parts[2], state: parts[3], reason: parts[4]
+                    )
+                    emitJSON([
+                        "event": "FILE-STATUS-MATCHED",
+                        "itemId": s.itemId,
+                        "availability": s.effectiveAvailability.rawValue,
+                        "verificationState": s.verificationState.rawValue,
+                        "reason": s.reason.rawValue,
+                        "isOriginalVerified": s.isOriginalVerified,
+                        "canStartTransfer": s.canStartTransfer,
+                    ])
+                } catch {
+                    emitJSON(["event": "FILE-STATUS-WAIT-ERROR"])
+                }
+            case "reverify":
+                let ids: [String]? = parts.count > 1 ? Array(parts.dropFirst()) : nil
+                await guest.reverifyOwnedFiles(itemIds: ids)
+                emitJSON(["event": "REVERIFY-SENT"])
+            case "relink":
+                guard parts.count >= 6 else { continue }
+                let itemId = parts[1]
+                let path = parts[2]
+                let volId = parts[3]
+                let volName = parts[4]
+                let contentVersion = parts[5]
+                let url = URL(fileURLWithPath: path)
+                let attrs = (try? FileManager.default.attributesOfItem(atPath: path)) ?? [:]
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let mtimeMs = Int64(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000)
+                let sha = try? SharedSpaceTransferEngine.sha256HexOfFile(at: url)
+                let spId = initData.spaceId ?? ""
+                let binding = SpaceLocalFileBinding(
+                    itemId: itemId, spaceId: spId, localPath: path,
+                    volumeIdentifier: volId, volumeName: volName,
+                    expectedSizeBytes: size, expectedModifiedAtMs: mtimeMs,
+                    verifiedContentVersion: contentVersion, verifiedSha256Hex: sha,
+                    bookmarkB64: nil, readable: true, lastCheckedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+                )
+                await guest.relinkOrUpdateLocalBinding(binding)
+                emitJSON(["event": "RELINK-SENT", "itemId": itemId])
             case "stop":
                 await activeOpTask?.value
                 await guest.stop()

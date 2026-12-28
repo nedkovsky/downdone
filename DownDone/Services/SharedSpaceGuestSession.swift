@@ -31,7 +31,9 @@ actor SharedSpaceGuestSession {
     private let inviteId: String
     private let name: String
     private var credentials: (secret: SymmetricKey, pin: Data)?
-    private let identity = SharedSpaceDeviceIdentity()
+    private let identity: SharedSpaceDeviceIdentity
+    private let rememberDevice: Bool
+    private let resumeMode: Bool
     private let session: URLSession
     private let socket: URLSessionWebSocketTask
     private var started = false
@@ -64,18 +66,46 @@ actor SharedSpaceGuestSession {
     private var zoneSigning = false
     private var pendingZone: PendingZone?
     private var activeSyncFallbackSeconds: Double = 0.05
+    private var fileStatusHandler: (@Sendable (SpaceFileStatusEvent) -> Void)?
+    private var fileStatusStore: SpaceFileStatus.ClientStore
+    private var fileStatusSubscribed = false
+    private var fileStatusGeneration: UInt64?
+    private var fileStatusCheckSessionId: String?
+    private var fileStatusResyncRetries = 0
+    private var localBindingsStore: SharedSpaceStore?
+    private var cachedBindingsByItem: [String: SpaceLocalFileBinding] = [:]
+    private var localBindingsLoaded = false
+    private var localFileSource: any SpaceLocalFileSource = SystemSpaceLocalFileSource()
+    private var ownerCheckSeqByItem: [String: UInt64] = [:]
+    private var ownerCheckEpochByItem: [String: UInt64] = [:]
+    private var ownerInFlightItems: Set<String> = []
+    private var ownerCheckTasks: [UUID: Task<Void, Never>] = [:]
     #if DEBUG
     private var debugTransportWrapper: (@Sendable (any P2PDataChannelTransport) -> any P2PDataChannelTransport)?
     private var debugForceLegacyDragSubscription = false
+    private var debugDisableFileStatusSubscription = false
+    private var debugForceCatalogV1 = false
     func setDebugTransportWrapper(_ wrapper: @escaping @Sendable (any P2PDataChannelTransport) -> any P2PDataChannelTransport) {
         debugTransportWrapper = wrapper
     }
     func setDebugForceLegacyDragSubscription(_ enabled: Bool) {
         debugForceLegacyDragSubscription = enabled
     }
+    func setDebugDisableFileStatusSubscription(_ enabled: Bool) {
+        debugDisableFileStatusSubscription = enabled
+    }
+    func setDebugForceCatalogV1(_ enabled: Bool) {
+        debugForceCatalogV1 = enabled
+    }
     #endif
 
-    init(link: SharedSpaceInviteLink, name: String, pin: String) throws {
+    init(
+        link: SharedSpaceInviteLink,
+        name: String,
+        pin: String,
+        identity: SharedSpaceDeviceIdentity = SharedSpaceDeviceIdentity(),
+        rememberDevice: Bool = false
+    ) throws {
         guard pin.utf8.count == 4, pin.utf8.allSatisfy({ (48...57).contains($0) }) else {
             throw Failure.invalidPIN
         }
@@ -95,6 +125,42 @@ actor SharedSpaceGuestSession {
         spaceId = link.spaceId
         inviteId = link.inviteId
         credentials = (SymmetricKey(data: link.secretBytes), Data(pin.utf8))
+        self.identity = identity
+        self.rememberDevice = rememberDevice
+        self.resumeMode = false
+        self.fileStatusStore = SpaceFileStatus.ClientStore(expectedSpaceId: link.spaceId)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        session = URLSession(configuration: configuration, delegate: GuestSocketPolicy(), delegateQueue: nil)
+        socket = session.webSocketTask(with: url)
+        socket.maximumMessageSize = 128 * 1024
+    }
+
+    init(
+        originURL: URL,
+        spaceId: String,
+        name: String,
+        identity: SharedSpaceDeviceIdentity
+    ) throws {
+        try SharedSpaceValidator.validateIdentifier(spaceId, field: "space_id")
+        let allowed = originURL.scheme == "https" && (originURL.port == nil || originURL.port == 443) &&
+            [P2PShareConstants.productionHost, P2PShareConstants.legacyHost].contains(originURL.host ?? "")
+        let loopback = SharedSpaceInviteLink.defaultAllowLoopback && originURL.scheme == "http" &&
+            ["127.0.0.1", "localhost", "[::1]"].contains(originURL.host ?? "")
+        guard allowed || loopback, originURL.user == nil, originURL.password == nil,
+              var endpoint = URLComponents(url: originURL, resolvingAgainstBaseURL: false),
+              endpoint.query == nil, endpoint.fragment == nil else { throw Failure.invalidLink }
+        endpoint.scheme = loopback ? "ws" : "wss"
+        endpoint.path = "/ws/v1/spaces"
+        guard let url = endpoint.url else { throw Failure.invalidLink }
+        self.name = try SharedSpaceValidator.validateDeviceName(name)
+        self.spaceId = spaceId
+        self.inviteId = "resume"
+        self.credentials = nil
+        self.identity = identity
+        self.rememberDevice = true
+        self.resumeMode = true
+        self.fileStatusStore = SpaceFileStatus.ClientStore(expectedSpaceId: spaceId)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         session = URLSession(configuration: configuration, delegate: GuestSocketPolicy(), delegateQueue: nil)
@@ -108,6 +174,7 @@ actor SharedSpaceGuestSession {
         timeout?.cancel()
         credentials = nil
         organizer = nil
+        resetFileStatusState(reason: Self.mapEndReasonToAvailabilityReason(reason))
         resetZoneState()
         socket.cancel(with: .goingAway, reason: nil)
         session.invalidateAndCancel()
@@ -129,17 +196,34 @@ actor SharedSpaceGuestSession {
     }
 
     private func join(nonce: String) async throws {
-        guard let credentials, nonce.utf8.count == 64,
+        guard nonce.utf8.count == 64,
               nonce.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw Failure.invalidMessage
         }
+        if resumeMode {
+            let text = "dd-space-device-v1:resume:\(spaceId):resume:\(nonce):\(identity.deviceId):\(identity.publicKeyB64)"
+            let signature = try identity.sign(data: Data(text.utf8))
+            try await send(["type": "SPACE_JOIN", "spaceId": spaceId, "inviteId": "resume",
+                            "deviceId": identity.deviceId, "publicKeyB64": identity.publicKeyB64,
+                            "displayName": name, "isGuest": false,
+                            "membership": "resume", "signature": signature])
+            return
+        }
+        guard let credentials else { throw Failure.invalidMessage }
         self.credentials = nil
         let aad = "dd-space-pin-v1:\(spaceId):\(inviteId):\(nonce):\(identity.deviceId):\(identity.publicKeyB64)"
         let box = try AES.GCM.seal(credentials.pin, using: credentials.secret, authenticating: Data(aad.utf8))
         guard let proof = box.combined else { throw Failure.invalidMessage }
-        try await send(["type": "SPACE_JOIN", "spaceId": spaceId, "inviteId": inviteId,
-                        "deviceId": identity.deviceId, "publicKeyB64": identity.publicKeyB64,
-                        "displayName": name, "isGuest": true, "proof": P2PCrypto.base64UrlEncode(proof)])
+        var message: [String: Any] = ["type": "SPACE_JOIN", "spaceId": spaceId, "inviteId": inviteId,
+                                      "deviceId": identity.deviceId, "publicKeyB64": identity.publicKeyB64,
+                                      "displayName": name, "isGuest": !rememberDevice,
+                                      "proof": P2PCrypto.base64UrlEncode(proof)]
+        if rememberDevice {
+            let text = "dd-space-device-v1:enroll:\(spaceId):\(inviteId):\(nonce):\(identity.deviceId):\(identity.publicKeyB64)"
+            message["membership"] = "enroll"
+            message["signature"] = try identity.sign(data: Data(text.utf8))
+        }
+        try await send(message)
     }
 
     static func stunServers(_ input: Any?) throws -> [String] {
@@ -321,6 +405,7 @@ extension SharedSpaceGuestSession {
         let supportsCursors: Bool
         let supportsDrag: Bool
         let supportsZoneDrag: Bool
+        let supportsFileStatus: Bool
 
         init(
             revision: UInt64,
@@ -331,7 +416,8 @@ extension SharedSpaceGuestSession {
             zones: [CatalogZone],
             accessGeneration: UInt64?,
             supportsZoneCommands: Bool = false, supportsCursors: Bool = false,
-            supportsDrag: Bool = false, supportsZoneDrag: Bool = false
+            supportsDrag: Bool = false, supportsZoneDrag: Bool = false,
+            supportsFileStatus: Bool = false
         ) {
             self.revision = revision
             self.title = title
@@ -344,6 +430,7 @@ extension SharedSpaceGuestSession {
             self.supportsCursors = supportsCursors
             self.supportsDrag = supportsDrag
             self.supportsZoneDrag = supportsZoneDrag
+            self.supportsFileStatus = supportsFileStatus
         }
     }
 
@@ -388,6 +475,7 @@ extension SharedSpaceGuestSession {
         let cursorVersion: OptionalZoneCommandsVersion?
         let dragVersion: OptionalZoneCommandsVersion?
         let zoneDragVersion: OptionalZoneCommandsVersion?
+        let fileStatusVersion: OptionalZoneCommandsVersion?
         let zones: [CatalogZone]?
         let spaceId, accessGeneration: String?
     }
@@ -407,6 +495,7 @@ extension SharedSpaceGuestSession {
         private var draftCursors = false
         private var draftDrag = false
         private var draftZoneDrag = false
+        private var draftFileStatus = false
         private var ids = Set<String>()
         private var zoneIds = Set<String>()
         private var items = [CatalogItem]()
@@ -415,6 +504,7 @@ extension SharedSpaceGuestSession {
 
         init(expectedSpaceId: String? = nil) { self.expectedSpaceId = expectedSpaceId }
         static let firstRequest = Data(#"{"type":"SPACE_SYNC_REQUEST","catalog_version":2}"#.utf8)
+        static let firstRequestV1 = Data(#"{"type":"SPACE_SYNC_REQUEST"}"#.utf8)
         enum Result { case request(Data), complete(Snapshot) }
 
         mutating func append(_ data: Data) throws -> Result {
@@ -451,6 +541,7 @@ extension SharedSpaceGuestSession {
                     draftCursors = false
                     draftDrag = false
                     draftZoneDrag = false
+                    draftFileStatus = false
                     ids.removeAll()
                     zoneIds.removeAll()
                     items.removeAll()
@@ -467,10 +558,12 @@ extension SharedSpaceGuestSession {
                 draftCursors = true
                 draftDrag = true
                 draftZoneDrag = true
+                draftFileStatus = true
                 draftZoneCommands = (frame.catalogVersion == 2) && (frame.zoneCommandsVersion?.isV1 == true)
             }
             draftCursors = draftCursors && frame.catalogVersion == 2 && frame.cursorVersion?.isV1 == true
             draftDrag = draftDrag && draftCursors && frame.dragVersion?.isV1 == true
+            draftFileStatus = draftFileStatus && frame.catalogVersion == 2 && frame.fileStatusVersion?.isV1 == true
             if frame.catalogVersion != 2 || frame.zoneCommandsVersion?.isV1 != true {
                 draftZoneCommands = false
             }
@@ -514,7 +607,8 @@ extension SharedSpaceGuestSession {
                                       preferredView: frame.space.preferredView, pageCount: pageCount,
                                       items: items, zones: zones, accessGeneration: access,
                                       supportsZoneCommands: draftZoneCommands, supportsCursors: draftCursors,
-                                      supportsDrag: draftDrag, supportsZoneDrag: draftZoneDrag))
+                                      supportsDrag: draftDrag, supportsZoneDrag: draftZoneDrag,
+                                      supportsFileStatus: draftFileStatus))
         }
     }
 
@@ -866,6 +960,7 @@ extension SharedSpaceGuestSession {
     }
 
     private func resetZoneState() {
+        resetFileStatusState(reason: .organizerOffline)
         cursorStream?.cancel()
         cursorStream = nil
         clearCursors()
@@ -1506,7 +1601,8 @@ extension SharedSpaceGuestSession {
             zones: nextZones,
             accessGeneration: previous.accessGeneration,
             supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors,
-            supportsDrag: previous.supportsDrag, supportsZoneDrag: previous.supportsZoneDrag
+            supportsDrag: previous.supportsDrag, supportsZoneDrag: previous.supportsZoneDrag,
+            supportsFileStatus: previous.supportsFileStatus
         )
     }
 
@@ -1618,7 +1714,12 @@ extension SharedSpaceGuestSession {
                     catalogTransport = transport
                     catalogRefreshing = true
                     activeReader = CatalogReader(expectedSpaceId: spaceId)
-                    try transport.send(CatalogReader.firstRequest)
+                    #if DEBUG
+                    let initialReq = debugForceCatalogV1 ? CatalogReader.firstRequestV1 : CatalogReader.firstRequest
+                    #else
+                    let initialReq = CatalogReader.firstRequest
+                    #endif
+                    try transport.send(initialReq)
                 case .channel(.dataChannelMessage(let data)):
                     guard let transport, opened, stopped == nil else { throw Failure.invalidMessage }
                     try await processCatalogMessage(
@@ -1648,8 +1749,13 @@ extension SharedSpaceGuestSession {
         retries: inout Int,
         onEvent: @Sendable (CatalogEvent) async -> Void
     ) async throws {
-        // Handle SPACE_ZONE_RESULT before Change and CatalogReader.append; invalid/oversized/foreign replies are ignored.
+        // Handle SPACE_FILE_STATUS_* and SPACE_ZONE_RESULT before Change and CatalogReader.append;
+        // invalid/oversized/foreign replies are ignored safely without breaking catalog sync.
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if let object, let type = object["type"] as? String, SpaceFileStatus.isFileStatusMessageType(type) {
+            handleFileStatusFrame(type: type, data: data)
+            return
+        }
         if let object, object["type"] as? String == "SPACE_DRAG_EVENT" {
             if data.count <= SpaceCursor.maxBytes { receiveDragEvent(object) }
             return
@@ -1702,7 +1808,8 @@ extension SharedSpaceGuestSession {
                         preferredView: previous.preferredView, pageCount: 0, items: items,
                         zones: previous.zones, accessGeneration: previous.accessGeneration,
                         supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors,
-                        supportsDrag: previous.supportsDrag, supportsZoneDrag: previous.supportsZoneDrag)
+                        supportsDrag: previous.supportsDrag, supportsZoneDrag: previous.supportsZoneDrag,
+                        supportsFileStatus: previous.supportsFileStatus)
                     delivered = revision
                     latestSnapshot = snapshot
                     handleZoneCatalogPublished(revision)
@@ -1733,6 +1840,7 @@ extension SharedSpaceGuestSession {
                 latestSnapshot = snapshot
                 configureCursors(snapshot)
                 configureDrags(snapshot)
+                configureFileStatus(snapshot)
                 delivered = snapshot.revision
                 catalogRefreshing = false
                 activeReader = nil
@@ -1798,4 +1906,515 @@ extension SharedSpaceGuestSession {
         await onEvent(.ended(stopped ?? "CANCELLED"))
     }
     #endif
+
+    // MARK: - Live File Availability Status (S4.2a)
+
+    func setFileStatusHandler(_ handler: (@Sendable (SpaceFileStatusEvent) -> Void)?) {
+        fileStatusHandler = handler
+    }
+
+    func setLocalBindingsStore(_ store: SharedSpaceStore?) {
+        localBindingsStore = store
+        localBindingsLoaded = false
+        cachedBindingsByItem.removeAll()
+    }
+
+    func setLocalFileBindings(_ bindings: [SpaceLocalFileBinding]) {
+        var map: [String: SpaceLocalFileBinding] = [:]
+        map.reserveCapacity(bindings.count)
+        for binding in bindings where binding.spaceId == spaceId {
+            map[binding.itemId] = binding
+        }
+        cachedBindingsByItem = map
+        localBindingsLoaded = true
+    }
+
+    func setLocalFileSource(_ source: any SpaceLocalFileSource) {
+        localFileSource = source
+    }
+
+    func fileStatus(for itemId: String, expectedContentVersion: String? = nil) -> SpaceLiveFileStatus? {
+        guard stopped == nil else { return nil }
+        return fileStatusStore.status(for: itemId, expectedContentVersion: expectedContentVersion)
+    }
+
+    func allFileStatuses() -> [String: SpaceLiveFileStatus] {
+        guard stopped == nil else { return [:] }
+        return fileStatusStore.allStatuses()
+    }
+
+    func currentCheckSessionId() -> String? {
+        fileStatusCheckSessionId
+    }
+
+    func relinkOrUpdateLocalBinding(_ binding: SpaceLocalFileBinding) {
+        guard binding.spaceId == spaceId else { return }
+        ensureLocalBindingsLoaded()
+        cachedBindingsByItem[binding.itemId] = binding
+        reverifyOwnedFiles(itemIds: [binding.itemId])
+    }
+
+    func reverifyOwnedFiles(itemIds: [String]? = nil) {
+        guard stopped == nil,
+              let snapshot = latestSnapshot,
+              snapshot.supportsFileStatus,
+              let generation = fileStatusGeneration,
+              let checkSessionId = fileStatusCheckSessionId,
+              let transport = catalogTransport, transport.isOpen else {
+            return
+        }
+        let targetIds: [String]
+        if let itemIds {
+            targetIds = itemIds
+        } else {
+            targetIds = snapshot.items
+                .filter { $0.kind == .file && $0.authorDeviceId == identity.deviceId }
+                .map(\.itemId)
+        }
+        guard !targetIds.isEmpty else { return }
+
+        var invalidateItems: [SpaceFileStatus.InvalidateItem] = []
+        var itemsToVerify: [(item: CatalogItem, checkSeq: UInt64, epoch: UInt64)] = []
+        let requested = Set(targetIds)
+        for item in snapshot.items where item.kind == .file && item.authorDeviceId == identity.deviceId
+            && requested.contains(item.itemId) {
+            let itemId = item.itemId
+            let nextSeq = (ownerCheckSeqByItem[itemId] ?? 0) + 1
+            ownerCheckSeqByItem[itemId] = nextSeq
+            let nextEpoch = (ownerCheckEpochByItem[itemId] ?? 0) + 1
+            ownerCheckEpochByItem[itemId] = nextEpoch
+            invalidateItems.append(SpaceFileStatus.InvalidateItem(
+                itemId: itemId,
+                minCheckSequence: nextSeq
+            ))
+            itemsToVerify.append((item, nextSeq, nextEpoch))
+        }
+        guard !invalidateItems.isEmpty else { return }
+
+        let maxInv = min(
+            SpaceFileStatus.Limits.maxInvalidateFrameBytes,
+            transport.negotiatedMaxMessageSize > 0
+                ? transport.negotiatedMaxMessageSize
+                : SpaceFileStatus.Limits.maxInvalidateFrameBytes
+        )
+        guard let frames = SpaceFileStatus.packInvalidations(
+            spaceId: spaceId, accessGeneration: generation, checkSessionId: checkSessionId,
+            items: invalidateItems, maxBytes: maxInv
+        ) else {
+            transport.close()
+            end("CHANNEL_CLOSED")
+            return
+        }
+        do {
+            for frame in frames { try transport.send(frame) }
+        } catch {
+            // The host must retire this session instead of advertising stale availability.
+            transport.close()
+            end("CHANNEL_CLOSED")
+            return
+        }
+        launchOwnedVerification(
+            itemsToVerify: itemsToVerify,
+            generation: generation,
+            checkSessionId: checkSessionId
+        )
+    }
+
+    private static func mapEndReasonToAvailabilityReason(_ reason: String) -> SpaceFileAvailabilityReason {
+        switch reason {
+        case "SPACE_ACCESS_DENIED": return .requesterAccessDenied
+        case "SPACE_PAUSED": return .spacePaused
+        case "SPACE_EXPIRED": return .spaceExpired
+        case "SPACE_CLOSED": return .spaceClosed
+        default: return .organizerOffline
+        }
+    }
+
+    private func resetFileStatusState(reason: SpaceFileAvailabilityReason) {
+        for task in ownerCheckTasks.values { task.cancel() }
+        ownerCheckTasks.removeAll()
+        ownerCheckSeqByItem.removeAll()
+        ownerCheckEpochByItem.removeAll()
+        ownerInFlightItems.removeAll()
+        fileStatusSubscribed = false
+        fileStatusGeneration = nil
+        fileStatusCheckSessionId = nil
+        fileStatusResyncRetries = 0
+        if let event = fileStatusStore.reset(reason: reason) {
+            fileStatusHandler?(event)
+        }
+    }
+
+    private func ensureLocalBindingsLoaded() {
+        guard !localBindingsLoaded else { return }
+        localBindingsLoaded = true
+        guard let store = localBindingsStore,
+              let list = try? store.loadLocalBindings(spaceId: spaceId) else {
+            return
+        }
+        var map: [String: SpaceLocalFileBinding] = [:]
+        map.reserveCapacity(list.count)
+        for binding in list where binding.spaceId == spaceId {
+            map[binding.itemId] = binding
+        }
+        cachedBindingsByItem = map
+    }
+
+    private func configureFileStatus(_ snapshot: Snapshot) {
+        #if DEBUG
+        if debugDisableFileStatusSubscription {
+            resetFileStatusState(reason: .organizerOffline)
+            return
+        }
+        #endif
+        guard snapshot.supportsFileStatus,
+              let generation = snapshot.accessGeneration,
+              let transport = catalogTransport, transport.isOpen,
+              stopped == nil else {
+            resetFileStatusState(reason: .organizerOffline)
+            return
+        }
+        // Catalog rows have no content version. Never pin the previous live status as
+        // an authoritative version across catalog refreshes or generation changes.
+        if let cleared = fileStatusStore.beginGeneration(generation, catalogFileVersions: [:]) {
+            fileStatusHandler?(cleared)
+        }
+        if fileStatusGeneration != generation {
+            for task in ownerCheckTasks.values { task.cancel() }
+            ownerCheckTasks.removeAll()
+            ownerCheckSeqByItem.removeAll()
+            ownerCheckEpochByItem.removeAll()
+            ownerInFlightItems.removeAll()
+            fileStatusCheckSessionId = nil
+            fileStatusSubscribed = false
+            fileStatusResyncRetries = 0
+            fileStatusGeneration = generation
+        }
+        guard !fileStatusSubscribed else {
+            scheduleOwnedFileVerificationIfNeeded()
+            return
+        }
+        sendFileStatusSubscribe(generation: generation, transport: transport)
+    }
+
+    private func sendFileStatusSubscribe(generation: UInt64, transport: any P2PDataChannelTransport) {
+        let maxCtrl = min(
+            SpaceFileStatus.Limits.maxControlFrameBytes,
+            transport.negotiatedMaxMessageSize > 0
+                ? transport.negotiatedMaxMessageSize
+                : SpaceFileStatus.Limits.maxControlFrameBytes
+        )
+        guard let data = SpaceFileStatus.SubscribeFrame(accessGeneration: generation).encoded(maxBytes: maxCtrl) else {
+            return
+        }
+        do {
+            try transport.send(data)
+            fileStatusSubscribed = true
+        } catch {
+            fileStatusSubscribed = false
+        }
+    }
+
+    private func triggerFileStatusResync() {
+        guard stopped == nil,
+              let generation = fileStatusGeneration,
+              let transport = catalogTransport, transport.isOpen else {
+            return
+        }
+        guard fileStatusResyncRetries < SpaceFileStatus.Limits.maxSnapshotResyncRetries else {
+            resetFileStatusState(reason: .organizerOffline)
+            return
+        }
+        fileStatusStore.discardForResync()
+        fileStatusHandler?(.cleared(reason: .ownerOffline))
+        fileStatusResyncRetries += 1
+        sendFileStatusSubscribe(generation: generation, transport: transport)
+    }
+
+    private func handleFileStatusFrame(type: String, data: Data) {
+        guard stopped == nil, fileStatusSubscribed,
+              let generation = fileStatusGeneration,
+              let transport = catalogTransport else {
+            return
+        }
+        let maxFrame = min(
+            SpaceFileStatus.Limits.maxFrameBytes,
+            transport.negotiatedMaxMessageSize > 0
+                ? transport.negotiatedMaxMessageSize
+                : SpaceFileStatus.Limits.maxFrameBytes
+        )
+        switch type {
+        case SpaceFileStatus.sessionType:
+            guard let frame = SpaceFileStatus.SessionFrame.decode(
+                data,
+                maxBytes: min(SpaceFileStatus.Limits.maxControlFrameBytes, maxFrame)
+            ),
+                  frame.spaceId == spaceId,
+                  frame.accessGeneration == generation else {
+                return
+            }
+            if fileStatusCheckSessionId != frame.checkSessionId {
+                for task in ownerCheckTasks.values { task.cancel() }
+                ownerCheckTasks.removeAll()
+                ownerCheckSeqByItem.removeAll()
+                ownerCheckEpochByItem.removeAll()
+                ownerInFlightItems.removeAll()
+                fileStatusCheckSessionId = frame.checkSessionId
+            }
+            scheduleOwnedFileVerificationIfNeeded()
+
+        case SpaceFileStatus.snapshotType:
+            guard let frame = SpaceFileStatus.SnapshotFrame.decode(data, maxBytes: maxFrame) else {
+                triggerFileStatusResync()
+                return
+            }
+            switch fileStatusStore.applySnapshotPage(frame) {
+            case .ignored, .incomplete:
+                break
+            case .completed(let event):
+                fileStatusResyncRetries = 0
+                fileStatusHandler?(event)
+                scheduleOwnedFileVerificationIfNeeded()
+            case .needsResync:
+                triggerFileStatusResync()
+            }
+
+        case SpaceFileStatus.deltaType:
+            guard let frame = SpaceFileStatus.DeltaFrame.decode(data, maxBytes: maxFrame) else {
+                triggerFileStatusResync()
+                return
+            }
+            switch fileStatusStore.applyDelta(frame) {
+            case .ignored, .incomplete:
+                break
+            case .completed(let event):
+                fileStatusHandler?(event)
+                if case .updated(let changed, _, _, _) = event {
+                    let ownedPending = changed
+                        .filter { $0.verificationState == .pending }
+                        .map(\.itemId)
+                    if !ownedPending.isEmpty {
+                        scheduleOwnedFileVerificationIfNeeded(limitTo: Set(ownedPending))
+                    }
+                }
+            case .needsResync:
+                triggerFileStatusResync()
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func scheduleOwnedFileVerificationIfNeeded(limitTo: Set<String>? = nil) {
+        guard stopped == nil,
+              let snapshot = latestSnapshot,
+              snapshot.supportsFileStatus,
+              let generation = fileStatusGeneration,
+              let checkSessionId = fileStatusCheckSessionId else {
+            return
+        }
+        var itemsToVerify: [(item: CatalogItem, checkSeq: UInt64, epoch: UInt64)] = []
+        for item in snapshot.items where item.kind == .file && item.authorDeviceId == identity.deviceId {
+            if let limitTo, !limitTo.contains(item.itemId) { continue }
+            guard let status = fileStatusStore.status(for: item.itemId),
+                  status.verificationState == .pending,
+                  !status.contentVersion.isEmpty else {
+                continue
+            }
+            if ownerInFlightItems.contains(item.itemId) { continue }
+            let nextSeq = (ownerCheckSeqByItem[item.itemId] ?? 0) + 1
+            ownerCheckSeqByItem[item.itemId] = nextSeq
+            let nextEpoch = (ownerCheckEpochByItem[item.itemId] ?? 0) + 1
+            ownerCheckEpochByItem[item.itemId] = nextEpoch
+            itemsToVerify.append((item, nextSeq, nextEpoch))
+        }
+        guard !itemsToVerify.isEmpty else { return }
+        launchOwnedVerification(
+            itemsToVerify: itemsToVerify,
+            generation: generation,
+            checkSessionId: checkSessionId
+        )
+    }
+
+    private func launchOwnedVerification(
+        itemsToVerify: [(item: CatalogItem, checkSeq: UInt64, epoch: UInt64)],
+        generation: UInt64,
+        checkSessionId: String
+    ) {
+        ensureLocalBindingsLoaded()
+        let currentSpaceId = spaceId
+        let localDeviceId = identity.deviceId
+        let bindingsSnapshot = cachedBindingsByItem
+        let source = localFileSource
+        var statusVersions: [String: String] = [:]
+        var expectedSizes: [String: UInt64] = [:]
+        for job in itemsToVerify {
+            ownerInFlightItems.insert(job.item.itemId)
+            if let live = fileStatusStore.status(for: job.item.itemId), !live.contentVersion.isEmpty {
+                statusVersions[job.item.itemId] = live.contentVersion
+            }
+            if let sz = job.item.fileSizeBytes, sz >= 0 {
+                expectedSizes[job.item.itemId] = UInt64(sz)
+            }
+        }
+
+        let jobList = itemsToVerify.map { job in
+            (
+                item: job.item,
+                checkSeq: job.checkSeq,
+                epoch: job.epoch,
+                contentVersion: statusVersions[job.item.itemId] ?? "",
+                sizeBytes: expectedSizes[job.item.itemId] ?? 0,
+                binding: bindingsSnapshot[job.item.itemId]
+            )
+        }
+
+        let taskId = UUID()
+        ownerCheckTasks[taskId] = Task { [weak self] in
+            let results = await SpaceFileStatus.runBoundedVerifications(items: jobList) { job -> (String, UInt64, SpaceFileStatus.ReportItem, String?) in
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                if let binding = job.binding {
+                    let expectedFp = binding.bindingFingerprint
+                    let itemObj = SpaceItem(
+                        itemId: job.item.itemId,
+                        spaceId: currentSpaceId,
+                        kind: .file,
+                        authorDeviceId: localDeviceId,
+                        title: job.item.title,
+                        file: SpaceFileMetadata(
+                            sourceDeviceId: localDeviceId,
+                            displayName: job.item.title,
+                            relativePath: job.item.title,
+                            sizeBytes: job.sizeBytes,
+                            mimeType: "application/octet-stream",
+                            contentVersion: job.contentVersion,
+                            sha256Hex: nil,
+                            availability: .available
+                        ),
+                        revision: UInt64(job.item.itemRevision ?? "0") ?? 0,
+                        createdAtMs: nowMs,
+                        updatedAtMs: nowMs,
+                        deleted: false
+                    )
+                    let outcome = await SharedSpaceOriginalVerifier.verifyOwnedOriginalAsync(
+                        spaceId: currentSpaceId,
+                        item: itemObj,
+                        localDeviceId: localDeviceId,
+                        binding: binding,
+                        connectionId: checkSessionId,
+                        accessGeneration: generation,
+                        checkSequence: job.checkSeq,
+                        nowMs: nowMs,
+                        fileSource: source
+                    )
+                    switch outcome {
+                    case .checked(let report, _):
+                        return (
+                            job.item.itemId,
+                            job.epoch,
+                            SpaceFileStatus.ReportItem(
+                                itemId: report.itemId,
+                                contentVersion: report.contentVersion,
+                                checkSequence: report.checkSequence,
+                                health: report.health,
+                                checkedAtMs: report.checkedAtMs,
+                                bindingFingerprint: report.bindingFingerprint
+                            ),
+                            expectedFp
+                        )
+                    case .foreignOwnerNotInspected, .invalidItem:
+                        return (
+                            job.item.itemId,
+                            job.epoch,
+                            SpaceFileStatus.ReportItem(
+                                itemId: job.item.itemId,
+                                contentVersion: job.contentVersion,
+                                checkSequence: job.checkSeq,
+                                health: .fileMoved,
+                                checkedAtMs: nowMs,
+                                bindingFingerprint: expectedFp
+                            ),
+                            expectedFp
+                        )
+                    }
+                } else {
+                    return (
+                        job.item.itemId,
+                        job.epoch,
+                        SpaceFileStatus.ReportItem(
+                            itemId: job.item.itemId,
+                            contentVersion: job.contentVersion,
+                            checkSequence: job.checkSeq,
+                            health: .fileMoved,
+                            checkedAtMs: nowMs,
+                            bindingFingerprint: nil
+                        ),
+                        nil
+                    )
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.finishOwnedVerificationBatch(
+                results: results,
+                generation: generation,
+                checkSessionId: checkSessionId,
+                taskId: taskId
+            )
+        }
+    }
+
+    private func finishOwnedVerificationBatch(
+        results: [(String, UInt64, SpaceFileStatus.ReportItem, String?)],
+        generation: UInt64,
+        checkSessionId: String,
+        taskId: UUID
+    ) {
+        ownerCheckTasks.removeValue(forKey: taskId)
+        guard stopped == nil,
+              fileStatusGeneration == generation,
+              fileStatusCheckSessionId == checkSessionId,
+              let transport = catalogTransport, transport.isOpen,
+              let snapshot = latestSnapshot else {
+            return
+        }
+        var reportsToSend: [SpaceFileStatus.ReportItem] = []
+        reportsToSend.reserveCapacity(results.count)
+        let ownedIds = Set(snapshot.items.lazy.filter { $0.kind == .file && $0.authorDeviceId == self.identity.deviceId }.map(\.itemId))
+        var retry = Set<String>()
+        for (itemId, epoch, report, expectedFp) in results {
+            guard ownerCheckEpochByItem[itemId] == epoch else { continue }
+            ownerInFlightItems.remove(itemId)
+            guard ownedIds.contains(itemId), let live = fileStatusStore.status(for: itemId) else { continue }
+            if live.contentVersion != report.contentVersion {
+                if live.verificationState == .pending { retry.insert(itemId) }
+                continue
+            }
+            let currentFp = cachedBindingsByItem[itemId]?.bindingFingerprint
+            guard currentFp == expectedFp else { continue }
+            if !report.contentVersion.isEmpty {
+                reportsToSend.append(report)
+            }
+        }
+        if !retry.isEmpty { scheduleOwnedFileVerificationIfNeeded(limitTo: retry) }
+        guard !reportsToSend.isEmpty else { return }
+        let maxFrame = min(
+            SpaceFileStatus.Limits.maxFrameBytes,
+            transport.negotiatedMaxMessageSize > 0
+                ? transport.negotiatedMaxMessageSize
+                : SpaceFileStatus.Limits.maxFrameBytes
+        )
+        guard let frames = SpaceFileStatus.packReportFrames(
+            spaceId: spaceId,
+            accessGeneration: generation,
+            checkSessionId: checkSessionId,
+            reports: reportsToSend,
+            maxFrameBytes: maxFrame
+        ) else {
+            return
+        }
+        for frame in frames {
+            try? transport.send(frame)
+        }
+    }
 }

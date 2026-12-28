@@ -1,0 +1,793 @@
+{
+  "version": 1,
+  "protocol": {
+    "capability_flag": "file_status_version",
+    "capability_value": 1,
+    "transport": "reliable_catalog_v2_datachannel",
+    "new_datachannel": false,
+    "uint64_encoding": "canonical_decimal_string",
+    "limits": {
+      "max_frame_bytes": 32768,
+      "max_control_frame_bytes": 512,
+      "max_invalidate_frame_bytes": 8192,
+      "max_report_items_per_frame": 128,
+      "max_entries_per_frame": 200,
+      "max_removed_ids_per_frame": 200,
+      "max_subscriber_queue_frames": 64,
+      "max_subscriber_queue_bytes": 524288,
+      "transport_high_water_bytes": 262144,
+      "max_guest_pending_deltas": 64,
+      "max_snapshot_resync_retries": 3,
+      "max_snapshot_pages": 1000,
+      "max_concurrent_owner_verifications": 4,
+      "max_total_snapshot_entries": 20000,
+      "max_timestamp_ms": 9007199254740991
+    },
+    "forbidden_public_fields": [
+      "local_path",
+      "volume_identifier",
+      "volume_name",
+      "bookmark_b64",
+      "binding_fingerprint",
+      "owner_device_id",
+      "role",
+      "display_name",
+      "check_session_id",
+      "check_sequence",
+      "checked_at_ms",
+      "can_request_download",
+      "secrets",
+      "pin"
+    ]
+  },
+  "snapshot_capabilities": [
+    {
+      "label": "v2 with numeric file_status_version 1",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": 1 },
+        { "catalog_version": 2, "file_status_version": 1 }
+      ],
+      "supportsFileStatus": true
+    },
+    {
+      "label": "v1 without catalog_version or file_status_version",
+      "pages": [
+        { "catalog_version": null }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "v2 missing file_status_version",
+      "pages": [
+        { "catalog_version": 2 }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "file_status_version bool true rejected",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": true }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "file_status_version string 1 rejected",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": "1" }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "file_status_version int 2 rejected",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": 2 }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "file_status_version int 0 rejected",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": 0 }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "file_status_version float 1.5 rejected",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": 1.5 }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "file_status_version null rejected",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": null }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "file_status_version object rejected",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": { "v": 1 } }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "mixed pages page0=1 page1=missing disables file status",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": 1 },
+        { "catalog_version": 2 }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "mixed pages page0=missing page1=1 disables file status",
+      "pages": [
+        { "catalog_version": 2 },
+        { "catalog_version": 2, "file_status_version": 1 }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "mixed pages page0=1 page1=bool true disables file status",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": 1 },
+        { "catalog_version": 2, "file_status_version": true }
+      ],
+      "supportsFileStatus": false
+    },
+    {
+      "label": "mixed pages page0=1 page1=string 1 disables file status",
+      "pages": [
+        { "catalog_version": 2, "file_status_version": 1 },
+        { "catalog_version": 2, "file_status_version": "1" }
+      ],
+      "supportsFileStatus": false
+    }
+  ],
+  "subscribe_frames": [
+    {
+      "label": "valid subscribe with uint64 above 2^53",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SUBSCRIBE",
+        "file_status_version": 1,
+        "access_generation": "9007199254740993"
+      },
+      "valid": true
+    },
+    {
+      "label": "valid subscribe with uint64 max",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SUBSCRIBE",
+        "file_status_version": 1,
+        "access_generation": "18446744073709551615"
+      },
+      "valid": true
+    },
+    {
+      "label": "subscribe bool version rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SUBSCRIBE",
+        "file_status_version": true,
+        "access_generation": "1"
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe string version rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SUBSCRIBE",
+        "file_status_version": "1",
+        "access_generation": "1"
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe numeric access_generation rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SUBSCRIBE",
+        "file_status_version": 1,
+        "access_generation": 1
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe leading zero access_generation rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SUBSCRIBE",
+        "file_status_version": 1,
+        "access_generation": "01"
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe uint64 overflow rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SUBSCRIBE",
+        "file_status_version": 1,
+        "access_generation": "18446744073709551616"
+      },
+      "valid": false
+    },
+    {
+      "label": "subscribe extra field rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SUBSCRIBE",
+        "file_status_version": 1,
+        "access_generation": "1",
+        "role": "organizer"
+      },
+      "valid": false
+    }
+  ],
+  "session_frames": [
+    {
+      "label": "valid session frame",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SESSION",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "9007199254740993",
+        "check_session_id": "fchk-1234"
+      },
+      "valid": true
+    },
+    {
+      "label": "session with extra owner field rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SESSION",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1234",
+        "owner_device_id": "dev-a"
+      },
+      "valid": false
+    },
+    {
+      "label": "session with pipe in check_session_id rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SESSION",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk|bad"
+      },
+      "valid": false
+    }
+  ],
+  "report_frames": [
+    {
+      "label": "valid report with fingerprint and uint64 > 2^53",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_REPORT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "9007199254740993",
+        "check_session_id": "fchk-1",
+        "reports": [
+          {
+            "item_id": "file-1",
+            "content_version": "v1-100",
+            "check_sequence": "9007199254740995",
+            "health": "available",
+            "checked_at_ms": 1735400000000,
+            "binding_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        ]
+      },
+      "valid": true
+    },
+    {
+      "label": "valid report without fingerprint for missing binding",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_REPORT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "reports": [
+          {
+            "item_id": "file-1",
+            "content_version": "v1-100",
+            "check_sequence": "1",
+            "health": "file_moved",
+            "checked_at_ms": 1735400000000
+          }
+        ]
+      },
+      "valid": true
+    },
+    {
+      "label": "report leaking local_path rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_REPORT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "reports": [
+          {
+            "item_id": "file-1",
+            "content_version": "v1-100",
+            "check_sequence": "1",
+            "health": "available",
+            "checked_at_ms": 1735400000000,
+            "local_path": "/Users/alice/secret.pdf"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "report claiming owner_device_id rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_REPORT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "reports": [
+          {
+            "item_id": "file-1",
+            "content_version": "v1-100",
+            "check_sequence": "1",
+            "health": "available",
+            "checked_at_ms": 1735400000000,
+            "owner_device_id": "dev-spoof"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "report leaking bookmark_b64 rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_REPORT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "reports": [
+          {
+            "item_id": "file-1",
+            "content_version": "v1-100",
+            "check_sequence": "1",
+            "health": "available",
+            "checked_at_ms": 1735400000000,
+            "bookmark_b64": "AAAA"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "report check_sequence 0 rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_REPORT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "reports": [
+          {
+            "item_id": "file-1",
+            "content_version": "v1-100",
+            "check_sequence": "0",
+            "health": "available",
+            "checked_at_ms": 1735400000000
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "report uppercase fingerprint rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_REPORT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "reports": [
+          {
+            "item_id": "file-1",
+            "content_version": "v1-100",
+            "check_sequence": "1",
+            "health": "available",
+            "checked_at_ms": 1735400000000,
+            "binding_fingerprint": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "report empty array rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_REPORT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "reports": []
+      },
+      "valid": false
+    }
+  ],
+  "invalidate_frames": [
+    {
+      "label": "valid invalidate with uint64 > 2^53",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_INVALIDATE",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "items": [
+          { "item_id": "file-1", "min_check_sequence": "9007199254740999" }
+        ]
+      },
+      "valid": true
+    },
+    {
+      "label": "invalidate duplicate item_id rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_INVALIDATE",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "items": [
+          { "item_id": "file-1", "min_check_sequence": "2" },
+          { "item_id": "file-1", "min_check_sequence": "3" }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "invalidate min_check_sequence 0 rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_INVALIDATE",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "check_session_id": "fchk-1",
+        "items": [
+          { "item_id": "file-1", "min_check_sequence": "0" }
+        ]
+      },
+      "valid": false
+    }
+  ],
+  "status_snapshot_frames": [
+    {
+      "label": "valid empty snapshot",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SNAPSHOT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "snapshot_id": "1",
+        "status_seq": "0",
+        "page_index": 0,
+        "total_pages": 1,
+        "entries": []
+      },
+      "valid": true
+    },
+    {
+      "label": "valid snapshot with verified, pending, failed, access_denied and uint64 > 2^53",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SNAPSHOT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "9007199254740993",
+        "snapshot_id": "9007199254740994",
+        "status_seq": "9007199254740995",
+        "page_index": 0,
+        "total_pages": 1,
+        "entries": [
+          {
+            "item_id": "f-ok",
+            "content_version": "v1",
+            "effective_availability": "available",
+            "verification_state": "verified",
+            "reason": "available"
+          },
+          {
+            "item_id": "f-pend",
+            "content_version": "v1",
+            "effective_availability": "owner_offline",
+            "verification_state": "pending",
+            "reason": "verification_pending"
+          },
+          {
+            "item_id": "f-fail",
+            "content_version": "v1",
+            "effective_availability": "version_changed",
+            "verification_state": "failed",
+            "failed_health": "version_changed",
+            "reason": "verification_failed"
+          },
+          {
+            "item_id": "f-denied",
+            "content_version": "v1",
+            "effective_availability": "access_denied",
+            "verification_state": "not_applicable",
+            "reason": "owner_access_denied"
+          }
+        ]
+      },
+      "valid": true
+    },
+    {
+      "label": "snapshot leaking binding_fingerprint rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SNAPSHOT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "snapshot_id": "1",
+        "status_seq": "1",
+        "page_index": 0,
+        "total_pages": 1,
+        "entries": [
+          {
+            "item_id": "f-ok",
+            "content_version": "v1",
+            "effective_availability": "available",
+            "verification_state": "verified",
+            "reason": "available",
+            "binding_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "snapshot with inconsistent verified+owner_offline rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SNAPSHOT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "snapshot_id": "1",
+        "status_seq": "1",
+        "page_index": 0,
+        "total_pages": 1,
+        "entries": [
+          {
+            "item_id": "f-bad",
+            "content_version": "v1",
+            "effective_availability": "owner_offline",
+            "verification_state": "verified",
+            "reason": "available"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "snapshot with failed_health available rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SNAPSHOT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "snapshot_id": "1",
+        "status_seq": "1",
+        "page_index": 0,
+        "total_pages": 1,
+        "entries": [
+          {
+            "item_id": "f-bad",
+            "content_version": "v1",
+            "effective_availability": "available",
+            "verification_state": "failed",
+            "failed_health": "available",
+            "reason": "verification_failed"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "label": "snapshot page_index >= total_pages rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SNAPSHOT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "snapshot_id": "1",
+        "status_seq": "1",
+        "page_index": 1,
+        "total_pages": 1,
+        "entries": []
+      },
+      "valid": false
+    },
+    {
+      "label": "snapshot duplicate item_id rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_SNAPSHOT",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "snapshot_id": "1",
+        "status_seq": "1",
+        "page_index": 0,
+        "total_pages": 1,
+        "entries": [
+          {
+            "item_id": "f-dup",
+            "content_version": "v1",
+            "effective_availability": "owner_offline",
+            "verification_state": "not_applicable",
+            "reason": "owner_offline"
+          },
+          {
+            "item_id": "f-dup",
+            "content_version": "v1",
+            "effective_availability": "available",
+            "verification_state": "verified",
+            "reason": "available"
+          }
+        ]
+      },
+      "valid": false
+    }
+  ],
+  "status_delta_frames": [
+    {
+      "label": "valid delta with entry update and removal",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_DELTA",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "base_status_seq": "9007199254740993",
+        "status_seq": "9007199254740994",
+        "entries": [
+          {
+            "item_id": "f-1",
+            "content_version": "v1",
+            "effective_availability": "owner_offline",
+            "verification_state": "not_applicable",
+            "reason": "owner_offline"
+          }
+        ],
+        "removed_item_ids": ["f-old"]
+      },
+      "valid": true
+    },
+    {
+      "label": "delta non-contiguous sequence rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_DELTA",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "base_status_seq": "1",
+        "status_seq": "3",
+        "entries": [
+          {
+            "item_id": "f-1",
+            "content_version": "v1",
+            "effective_availability": "owner_offline",
+            "verification_state": "not_applicable",
+            "reason": "owner_offline"
+          }
+        ],
+        "removed_item_ids": []
+      },
+      "valid": false
+    },
+    {
+      "label": "delta empty entries and removed rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_DELTA",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "base_status_seq": "1",
+        "status_seq": "2",
+        "entries": [],
+        "removed_item_ids": []
+      },
+      "valid": false
+    },
+    {
+      "label": "delta overlapping entry and removed rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_DELTA",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "base_status_seq": "1",
+        "status_seq": "2",
+        "entries": [
+          {
+            "item_id": "f-1",
+            "content_version": "v1",
+            "effective_availability": "owner_offline",
+            "verification_state": "not_applicable",
+            "reason": "owner_offline"
+          }
+        ],
+        "removed_item_ids": ["f-1"]
+      },
+      "valid": false
+    },
+    {
+      "label": "delta leaking can_request_download rejected",
+      "frame": {
+        "type": "SPACE_FILE_STATUS_DELTA",
+        "file_status_version": 1,
+        "space_id": "sp-alpha",
+        "access_generation": "1",
+        "base_status_seq": "1",
+        "status_seq": "2",
+        "entries": [
+          {
+            "item_id": "f-1",
+            "content_version": "v1",
+            "effective_availability": "available",
+            "verification_state": "verified",
+            "reason": "available",
+            "can_request_download": true
+          }
+        ],
+        "removed_item_ids": []
+      },
+      "valid": false
+    }
+  ],
+  "client_apply_sequences": [
+    {
+      "id": "snapshot_delta_race_and_stale_drop",
+      "description": "Delta arriving during paginated snapshot is buffered and drained after completion; stale delta <= status_seq is ignored.",
+      "space_id": "sp-race",
+      "access_generation": "10",
+      "steps": [
+        { "op": "snapshot_page", "snapshot_id": "1", "status_seq": "5", "page_index": 0, "total_pages": 2, "item_id": "f1", "availability": "owner_offline", "verification_state": "pending", "reason": "verification_pending", "expected": "incomplete" },
+        { "op": "delta", "base_status_seq": "4", "status_seq": "5", "item_id": "f1", "availability": "available", "verification_state": "verified", "reason": "available", "expected": "ignored" },
+        { "op": "delta", "base_status_seq": "5", "status_seq": "6", "item_id": "f1", "availability": "available", "verification_state": "verified", "reason": "available", "expected": "incomplete" },
+        { "op": "snapshot_page", "snapshot_id": "1", "status_seq": "5", "page_index": 1, "total_pages": 2, "item_id": "f2", "availability": "owner_offline", "verification_state": "not_applicable", "reason": "owner_offline", "expected": "completed" },
+        { "op": "assert_status", "item_id": "f1", "expected_availability": "available", "expected_state": "verified" },
+        { "op": "assert_status", "item_id": "f2", "expected_availability": "owner_offline", "expected_state": "not_applicable" }
+      ]
+    },
+    {
+      "id": "interrupted_snapshot_replaced_by_newer",
+      "description": "Newer snapshot_id starting at page 0 discards older incomplete draft.",
+      "space_id": "sp-race",
+      "access_generation": "10",
+      "steps": [
+        { "op": "snapshot_page", "snapshot_id": "2", "status_seq": "10", "page_index": 0, "total_pages": 2, "item_id": "f1", "availability": "owner_offline", "verification_state": "pending", "reason": "verification_pending", "expected": "incomplete" },
+        { "op": "snapshot_page", "snapshot_id": "3", "status_seq": "11", "page_index": 0, "total_pages": 1, "item_id": "f1", "availability": "file_moved", "verification_state": "failed", "failed_health": "file_moved", "reason": "verification_failed", "expected": "completed" },
+        { "op": "snapshot_page", "snapshot_id": "2", "status_seq": "10", "page_index": 1, "total_pages": 2, "item_id": "f1", "availability": "available", "verification_state": "verified", "reason": "available", "expected": "ignored" },
+        { "op": "assert_status", "item_id": "f1", "expected_availability": "file_moved", "expected_state": "failed" }
+      ]
+    },
+    {
+      "id": "delta_gap_triggers_resync",
+      "description": "Missing delta sequence requests resync instead of silently skipping state.",
+      "space_id": "sp-race",
+      "access_generation": "10",
+      "steps": [
+        { "op": "snapshot_page", "snapshot_id": "1", "status_seq": "2", "page_index": 0, "total_pages": 1, "item_id": "f1", "availability": "available", "verification_state": "verified", "reason": "available", "expected": "completed" },
+        { "op": "delta", "base_status_seq": "3", "status_seq": "4", "item_id": "f1", "availability": "owner_offline", "verification_state": "not_applicable", "reason": "owner_offline", "expected": "needs_resync" }
+      ]
+    },
+    {
+      "id": "out_of_order_snapshot_page_resyncs",
+      "description": "Page 1 arriving without page 0 triggers resync.",
+      "space_id": "sp-race",
+      "access_generation": "10",
+      "steps": [
+        { "op": "snapshot_page", "snapshot_id": "1", "status_seq": "2", "page_index": 1, "total_pages": 2, "item_id": "f1", "availability": "available", "verification_state": "verified", "reason": "available", "expected": "needs_resync" }
+      ]
+    }
+  ]
+}

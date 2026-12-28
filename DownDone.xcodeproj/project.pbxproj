@@ -170,6 +170,7 @@
 		BC00000000000000000E73C1 /* SpaceCursor.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E73C1 /* SpaceCursor.swift */; };
 		BC00000000000000000E73C2 /* SpaceDrag.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E73C2 /* SpaceDrag.swift */; };
 		BC00000000000000000E73C3 /* SharedSpaceFileAvailability.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E73C3 /* SharedSpaceFileAvailability.swift */; };
+		BC00000000000000000E73C4 /* SharedSpaceFileStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E73C4 /* SharedSpaceFileStatus.swift */; };
 		BC00000000000000000E70AA /* SharedSpaceGuestSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E70AA /* SharedSpaceGuestSession.swift */; };
 		BC00000000000000000E7009 /* SharedSpacesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E7009 /* SharedSpacesView.swift */; };
 		BC00000000000000000E700A /* SharedSpaceThumbnails.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000E700A /* SharedSpaceThumbnails.swift */; };
@@ -382,6 +383,7 @@
 		FB00000000000000000E73C1 /* SpaceCursor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpaceCursor.swift; sourceTree = "<group>"; };
 		FB00000000000000000E73C2 /* SpaceDrag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpaceDrag.swift; sourceTree = "<group>"; };
 		FB00000000000000000E73C3 /* SharedSpaceFileAvailability.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceFileAvailability.swift; sourceTree = "<group>"; };
+		FB00000000000000000E73C4 /* SharedSpaceFileStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceFileStatus.swift; sourceTree = "<group>"; };
 		FB00000000000000000E70AA /* SharedSpaceGuestSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceGuestSession.swift; sourceTree = "<group>"; };
 		FB00000000000000000E7009 /* SharedSpacesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpacesView.swift; sourceTree = "<group>"; };
 		FB00000000000000000E700A /* SharedSpaceThumbnails.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSpaceThumbnails.swift; sourceTree = "<group>"; };
@@ -669,6 +671,7 @@
 				FB00000000000000000E73C1 /* SpaceCursor.swift */,
 				FB00000000000000000E73C2 /* SpaceDrag.swift */,
 				FB00000000000000000E73C3 /* SharedSpaceFileAvailability.swift */,
+				FB00000000000000000E73C4 /* SharedSpaceFileStatus.swift */,
 				FB00000000000000000E70AA /* SharedSpaceGuestSession.swift */,
 				FB00000000000000000D0001 /* LANWire.swift */,
 				FB00000000000000000D0002 /* LANStaging.swift */,
@@ -1110,6 +1113,7 @@
 				BC00000000000000000E73C1 /* SpaceCursor.swift in Sources */,
 				BC00000000000000000E73C2 /* SpaceDrag.swift in Sources */,
 				BC00000000000000000E73C3 /* SharedSpaceFileAvailability.swift in Sources */,
+				BC00000000000000000E73C4 /* SharedSpaceFileStatus.swift in Sources */,
 				BC00000000000000000E70AA /* SharedSpaceGuestSession.swift in Sources */,
 				BC00000000000000000E7009 /* SharedSpacesView.swift in Sources */,
 				BC00000000000000000E700A /* SharedSpaceThumbnails.swift in Sources */,

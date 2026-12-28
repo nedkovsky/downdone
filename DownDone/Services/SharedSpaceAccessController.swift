@@ -52,6 +52,8 @@ final class SharedSpaceAccessController: @unchecked Sendable {
     /// In-memory map of `(spaceId, inviteId) -> sha256Hex(secret)` for organizer verification.
     private var inviteSecretHashes: [String: String] = [:]
 
+    var spaceStore: SharedSpaceStore { store }
+
     init(store: SharedSpaceStore, limits: SharedSpaceLimits = .current) {
         self.store = store
         self.limits = limits

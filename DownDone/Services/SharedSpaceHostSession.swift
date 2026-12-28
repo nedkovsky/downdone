@@ -231,6 +231,8 @@ actor SharedSpaceHostSession {
         if let doc = try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: organizer,
                                                     nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
             updateCursorGeneration(doc.space.accessGeneration)
+            syncFileStatusIndex(doc, forceGenerationReset: true)
+            publishChanges(doc.space.catalogRevision, sender: nil, senderDocument: nil)
         }
         do {
             try await send(["type": "SPACE_REVOKE_PEER", "peerId": deviceId])
@@ -344,6 +346,7 @@ actor SharedSpaceHostSession {
                 isTemporaryGuest: !request.remember, nowMs: ms)
             try access.admitPendingMember(spaceId: invite.spaceId, actorDeviceId: organizer,
                                           targetDeviceId: id, assignedRole: role, nowMs: ms)
+            fileIndexDirty = true
         } catch {
             try await reject(id: id, nonce: request.requestId)
             await notify?()
@@ -372,6 +375,7 @@ actor SharedSpaceHostSession {
         if let doc = try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: organizer,
                                                     nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
             updateCursorGeneration(doc.space.accessGeneration)
+            syncFileStatusIndex(doc, forceGenerationReset: true)
         }
     }
 
@@ -434,9 +438,44 @@ actor SharedSpaceHostSession {
         var lastPreview: UInt64?
         var cursorBinding: SpaceCursor.Binding?
         var cursorTask: Task<Void, Never>?
+        var fileStatusSubscribed = false
+        var fileStatusCheckSessionId: String?
+        var fileStatusGeneration: UInt64?
+        var fileStatusPendingSnapshot: PendingStatusSnapshot?
+        var fileStatusQueue: [Data] = []
+        var fileStatusQueueHead = 0
+        var fileStatusQueueBytes = 0
+        var fileStatusNeedsResync = false
+        var fileStatusMaxFrameBytes = SpaceFileStatus.Limits.maxFrameBytes
+    }
+    private struct PendingStatusSnapshot {
+        let snapshotId: UInt64
+        let statusSeq: UInt64
+        let accessGeneration: UInt64
+        let entries: [SpaceFileStatus.PublicEntry]
+        let pageRanges: [Range<Int>]
+        var nextPageIndex: Int
     }
     private var channels: [String: Channel] = [:]
     private var iceServers: [String] = []
+    private var fileAvailabilityTracker = SharedSpaceFileAvailabilityTracker(organizerOnline: true)
+    private var cachedFileIndex: SpaceFileCatalogIndex?
+    private var cachedIndexRevision: UInt64?
+    private var cachedIndexGeneration: UInt64?
+    private var fileIndexDirty = true
+    private var fileStatusSeq: UInt64 = 0
+    private var fileStatusNextSnapshotId: UInt64 = 0
+    private var lastPublicFileStatuses: [String: SpaceFileStatus.PublicEntry] = [:]
+    private var fileStatusMetricsState = SpaceFileStatusHostMetrics()
+    private var fileStatusHandler: (@Sendable (SpaceFileStatusEvent) -> Void)?
+    private var organizerCheckSessionId: String?
+    private var organizerFileSource: any SpaceLocalFileSource = SystemSpaceLocalFileSource()
+    private var organizerBindingsProvider: (@Sendable (String) throws -> [SpaceLocalFileBinding])?
+    private var organizerItemCheckEpoch: [String: UInt64] = [:]
+    private var organizerItemCheckSeq: [String: UInt64] = [:]
+    private var organizerVerifyTask: Task<Void, Never>?
+    private var organizerVerifyGeneration: UInt64?
+    private var usedCheckSessionIds: Set<String> = []
 
     // Only a complete authorized snapshot may enroll a peer. The session actor
     // serializes cursor delivery with revocation, replacement and shutdown.
@@ -1147,7 +1186,12 @@ actor SharedSpaceHostSession {
 
     private func closeChannel(_ id: String) {
         if let nonce = channels[id]?.nonce { detachCursor(id, nonce: nonce) }
-        channels.removeValue(forKey: id)?.transport.close()
+        guard let removed = channels.removeValue(forKey: id) else { return }
+        if let checkSessionId = removed.fileStatusCheckSessionId {
+            _ = fileAvailabilityTracker.markOwnerDisconnected(ownerDeviceId: id, connectionId: checkSessionId)
+            broadcastFileStatusChanges(forOwner: id)
+        }
+        removed.transport.close()
     }
 
     private func startChannel(_ id: String, nonce: String) {
@@ -1210,10 +1254,17 @@ actor SharedSpaceHostSession {
             case .localCandidate(let candidate, let mid):
                 try await send(["type": "SPACE_ICE_CANDIDATE", "toPeerId": id,
                                 "candidate": candidate, "sdpMid": mid ?? "0"])
+            case .bufferedAmountLow:
+                pumpFileStatusSubscriber(id: id, nonce: nonce)
             case .dataChannelMessage(let data):
-                guard channel.verified, data.count <= 4096,
+                guard channel.verified, data.count <= SpaceFileStatus.Limits.maxFrameBytes,
                       let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let type = request["type"] as? String else { throw Failure.invalidMessage }
+                if SpaceFileStatus.isFileStatusMessageType(type) {
+                    handleFileStatusMessage(type: type, data: data, object: request, id: id, channel: channel)
+                    return true
+                }
+                guard data.count <= 4096 else { throw Failure.invalidMessage }
                 if type.hasPrefix("SPACE_DRAG_") {
                     try handleDrag(type, request, id: id, channel: channel)
                     return true
@@ -1350,6 +1401,11 @@ actor SharedSpaceHostSession {
                 guard doc.members.contains(where: { $0.deviceId == id && $0.publicKeyB64 == channel.verifiedKey }) else {
                     throw Failure.invalidMessage
                 }
+                if cachedFileIndex == nil || fileIndexDirty
+                    || cachedIndexRevision != doc.space.catalogRevision
+                    || cachedIndexGeneration != doc.space.accessGeneration {
+                    syncFileStatusIndex(doc, forceGenerationReset: false)
+                }
                 let sync = try JSONDecoder().decode(CatalogRequest.self, from: data)
                 let version = sync.catalog_version ?? 1
                 guard (version == 1 || version == 2),
@@ -1452,21 +1508,31 @@ actor SharedSpaceHostSession {
 
     // No catalog metadata is sent until a verified guest has requested its first page.
     func catalogChanged(_ revision: UInt64) {
-        if channels.isEmpty && !drags.isEmpty {
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            if let doc = try? access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: organizer, nowMs: nowMs) {
+        fileIndexDirty = true
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if let doc = try? loadOrganizerDocumentForFileStatus(nowMs: nowMs) {
+            if channels.isEmpty && !drags.isEmpty {
                 updateCursorGeneration(doc.space.accessGeneration)
-            } else {
-                for lease in drags.clear() { releaseDrag(lease) }
-                organizerLastPreview = nil
-                organizerDragGeneration = nil
-                scheduleCursors()
             }
+            syncFileStatusIndex(doc, forceGenerationReset: false)
+        } else if channels.isEmpty && !drags.isEmpty {
+            for lease in drags.clear() { releaseDrag(lease) }
+            organizerLastPreview = nil
+            organizerDragGeneration = nil
+            scheduleCursors()
         }
         publishChanges(revision, sender: nil, senderDocument: nil)
     }
 
     private func publishChanges(_ revision: UInt64, sender: String?, senderDocument: SharedSpaceDocument?) {
+        if sender != nil || senderDocument != nil {
+            fileIndexDirty = true
+            if let senderDocument {
+                syncFileStatusIndex(senderDocument, forceGenerationReset: false)
+            } else if let doc = try? loadOrganizerDocumentForFileStatus(nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
+                syncFileStatusIndex(doc, forceGenerationReset: false)
+            }
+        }
         var ids = Array(channels.keys)
         if let sender, let index = ids.firstIndex(of: sender) { ids.swapAt(0, index) }
         for id in ids {
@@ -1568,6 +1634,7 @@ actor SharedSpaceHostSession {
             frame["cursor_version"] = 1
             frame["drag_version"] = 1
             frame["zone_drag_version"] = 1
+            frame["file_status_version"] = 1
             frame["space_id"] = doc.space.spaceId
             frame["access_generation"] = String(doc.space.accessGeneration)
             frame["zones"] = []
@@ -1614,6 +1681,20 @@ actor SharedSpaceHostSession {
 
     func stop() {
         stopped = true
+        organizerVerifyTask?.cancel()
+        organizerVerifyTask = nil
+        fileAvailabilityTracker.setOrganizerOnline(false)
+        if let orgSession = organizerCheckSessionId {
+            _ = fileAvailabilityTracker.markOwnerDisconnected(ownerDeviceId: organizer, connectionId: orgSession)
+            organizerCheckSessionId = nil
+        }
+        organizerVerifyGeneration = nil
+        organizerItemCheckEpoch.removeAll()
+        organizerItemCheckSeq.removeAll()
+        lastPublicFileStatuses.removeAll()
+        let fsHandler = fileStatusHandler
+        fileStatusHandler = nil
+        fsHandler?(.cleared(reason: .organizerOffline))
         Self.recordTokenFloor(drags.lastIssuedToken, for: invite.spaceId)
         for lease in drags.clear() { releaseDrag(lease) }
         organizerLastPreview = nil
@@ -1632,6 +1713,869 @@ actor SharedSpaceHostSession {
         notify = nil
         pendingRequests.removeAll()
         for (id, nonce) in guests { disconnect(id, nonce: nonce) }
+    }
+
+    // MARK: - Live File Availability Status (S4.2a)
+
+    func setFileStatusHandler(_ handler: (@Sendable (SpaceFileStatusEvent) -> Void)?) {
+        fileStatusHandler = handler
+    }
+
+    func setOrganizerFileSource(_ source: any SpaceLocalFileSource) {
+        organizerFileSource = source
+    }
+
+    func setOrganizerBindingsProvider(_ provider: (@Sendable (String) throws -> [SpaceLocalFileBinding])?) {
+        organizerBindingsProvider = provider
+    }
+
+    func fileStatusMetrics() -> SpaceFileStatusHostMetrics {
+        fileStatusMetricsState
+    }
+
+    func fileStatus(for itemId: String) -> SpaceLiveFileStatus? {
+        guard !stopped, fileAvailabilityTracker.isOrganizerOnline else { return nil }
+        return lastPublicFileStatuses[itemId]?.toLiveStatus()
+    }
+
+    func allFileStatuses() -> [String: SpaceLiveFileStatus] {
+        guard !stopped, fileAvailabilityTracker.isOrganizerOnline else { return [:] }
+        var out: [String: SpaceLiveFileStatus] = [:]
+        out.reserveCapacity(lastPublicFileStatuses.count)
+        for (itemId, entry) in lastPublicFileStatuses {
+            out[itemId] = entry.toLiveStatus()
+        }
+        return out
+    }
+
+    /// Read-only download readiness evaluation for future S4.3 integration.
+    /// Fails closed if the host session is stopped or organizer is offline even if `organizerOnline == true`.
+    func prepareFileDownload(
+        itemId: String,
+        requesterDeviceId: String,
+        organizerOnline: Bool? = nil,
+        expectedBindingId: String? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> SpaceFileAvailabilityResolution {
+        guard !stopped, fileAvailabilityTracker.isOrganizerOnline, organizerOnline != false,
+              let index = ensureFileStatusIndex(nowMs: nowMs) else {
+            return SpaceFileAvailabilityResolution(
+                effectiveAvailability: .organizerOffline,
+                verificationState: .notApplicable,
+                failedHealth: nil,
+                reason: .organizerOffline,
+                canRequestDownload: false
+            )
+        }
+        return fileAvailabilityTracker.evaluate(
+            itemId: itemId,
+            in: index,
+            requesterDeviceId: requesterDeviceId,
+            organizerOnline: fileAvailabilityTracker.isOrganizerOnline && organizerOnline != false,
+            expectedBindingId: expectedBindingId,
+            nowMs: nowMs
+        )
+    }
+
+    /// Preserved S4.3 hook for issuing a verified transfer grant via `SharedSpaceTransferEngine`.
+    /// Not exposed over the wire in S4.2a.
+    func issueVerifiedTransferGrant(
+        itemId: String,
+        requesterDeviceId: String,
+        organizerOnline: Bool? = nil,
+        expectedBindingId: String? = nil,
+        transferId: String = "xfer-\(UUID().uuidString.lowercased())",
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> SpaceTransferGrant {
+        guard !stopped, fileAvailabilityTracker.isOrganizerOnline, organizerOnline != false else {
+            throw SharedSpaceTransferError.itemUnavailable(.organizerOffline)
+        }
+        guard let identity = organizerIdentity, identity.deviceId == organizer else {
+            throw SharedSpaceTransferError.unauthorized("not_organizer")
+        }
+        let engine = SharedSpaceTransferEngine(store: access.spaceStore)
+        return try engine.issueVerifiedTransferGrant(
+            spaceId: invite.spaceId,
+            itemId: itemId,
+            requesterDeviceId: requesterDeviceId,
+            availabilityTracker: fileAvailabilityTracker,
+            organizerOnline: fileAvailabilityTracker.isOrganizerOnline && organizerOnline != false,
+            expectedBindingId: expectedBindingId,
+            transferId: transferId,
+            organizerIdentity: identity,
+            nowMs: nowMs
+        )
+    }
+
+    func invalidateOrganizerBinding(itemId: String) {
+        guard !stopped else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let index = ensureFileStatusIndex(nowMs: nowMs),
+              let item = index.itemsById[itemId],
+              item.kind == .file, !item.deleted,
+              item.authorDeviceId == organizer,
+              item.file?.sourceDeviceId == organizer else {
+            return
+        }
+        let nextSeq = (organizerItemCheckSeq[itemId] ?? 0) + 1
+        organizerItemCheckSeq[itemId] = nextSeq
+        organizerItemCheckEpoch[itemId] = (organizerItemCheckEpoch[itemId] ?? 0) + 1
+        fileAvailabilityTracker.invalidateBinding(
+            ownerDeviceId: organizer,
+            itemId: itemId,
+            minNextSequence: nextSeq
+        )
+        broadcastFileStatusChanges(forItemIds: [itemId])
+    }
+
+    func reverifyOrganizerFiles(itemIds: [String]? = nil) async {
+        guard !stopped, fileAvailabilityTracker.isOrganizerOnline else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let index = ensureFileStatusIndex(nowMs: nowMs) else { return }
+        ensureOrganizerCheckSession(for: index.space.accessGeneration, nowMs: nowMs)
+        guard let sessionId = organizerCheckSessionId else { return }
+
+        let targetIds: [String]
+        if let itemIds {
+            targetIds = itemIds
+        } else {
+            targetIds = index.fileItemIdsByOwner[organizer] ?? []
+        }
+
+        // Never inspect filesystem for files not owned by the organizer.
+        var toVerify: [(item: SpaceItem, checkSeq: UInt64, epoch: UInt64)] = []
+        var invalidatedIds: [String] = []
+        for itemId in targetIds {
+            guard let item = index.itemsById[itemId],
+                  item.kind == .file, !item.deleted,
+                  item.authorDeviceId == organizer,
+                  let file = item.file,
+                  file.sourceDeviceId == organizer,
+                  file.availability == .available,
+                  !file.contentVersion.isEmpty else {
+                continue
+            }
+            let nextSeq = (organizerItemCheckSeq[itemId] ?? 0) + 1
+            organizerItemCheckSeq[itemId] = nextSeq
+            let nextEpoch = (organizerItemCheckEpoch[itemId] ?? 0) + 1
+            organizerItemCheckEpoch[itemId] = nextEpoch
+            fileAvailabilityTracker.invalidateBinding(
+                ownerDeviceId: organizer,
+                itemId: itemId,
+                minNextSequence: nextSeq
+            )
+            invalidatedIds.append(itemId)
+            toVerify.append((item, nextSeq, nextEpoch))
+        }
+        if !invalidatedIds.isEmpty {
+            broadcastFileStatusChanges(forItemIds: invalidatedIds)
+        }
+        guard !toVerify.isEmpty else { return }
+
+        // Load organizer local bindings ONCE per verification batch.
+        let bindingsList: [SpaceLocalFileBinding]
+        if let provider = organizerBindingsProvider {
+            bindingsList = (try? provider(invite.spaceId)) ?? []
+        } else {
+            bindingsList = (try? access.spaceStore.loadLocalBindings(spaceId: invite.spaceId)) ?? []
+        }
+        var bindingsByItem: [String: SpaceLocalFileBinding] = [:]
+        bindingsByItem.reserveCapacity(bindingsList.count)
+        for binding in bindingsList where binding.spaceId == invite.spaceId {
+            bindingsByItem[binding.itemId] = binding
+        }
+        let bindingsMap = bindingsByItem
+
+        let spaceId = invite.spaceId
+        let orgId = organizer
+        let gen = index.space.accessGeneration
+        let source = organizerFileSource
+
+        let outcomes = await SpaceFileStatus.runBoundedVerifications(items: toVerify) { job -> (SpaceItem, UInt64, UInt64, SpaceFileVerificationReport, String?) in
+            let binding = bindingsMap[job.item.itemId]
+            let expectedFp = binding?.bindingFingerprint
+            if let binding {
+                let outcome = await SharedSpaceOriginalVerifier.verifyOwnedOriginalAsync(
+                    spaceId: spaceId,
+                    item: job.item,
+                    localDeviceId: orgId,
+                    binding: binding,
+                    connectionId: sessionId,
+                    accessGeneration: gen,
+                    checkSequence: job.checkSeq,
+                    nowMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    fileSource: source
+                )
+                switch outcome {
+                case .checked(let report, _):
+                    return (job.item, job.checkSeq, job.epoch, report, expectedFp)
+                case .foreignOwnerNotInspected, .invalidItem:
+                    let fallback = SpaceFileVerificationReport(
+                        spaceId: spaceId,
+                        itemId: job.item.itemId,
+                        ownerDeviceId: orgId,
+                        contentVersion: job.item.file?.contentVersion ?? "",
+                        connectionId: sessionId,
+                        accessGeneration: gen,
+                        checkSequence: job.checkSeq,
+                        health: .fileMoved,
+                        checkedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                        bindingFingerprint: expectedFp
+                    )
+                    return (job.item, job.checkSeq, job.epoch, fallback, expectedFp)
+                }
+            } else {
+                let missing = SpaceFileVerificationReport(
+                    spaceId: spaceId,
+                    itemId: job.item.itemId,
+                    ownerDeviceId: orgId,
+                    contentVersion: job.item.file?.contentVersion ?? "",
+                    connectionId: sessionId,
+                    accessGeneration: gen,
+                    checkSequence: job.checkSeq,
+                    health: .fileMoved,
+                    checkedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    bindingFingerprint: nil
+                )
+                return (job.item, job.checkSeq, job.epoch, missing, nil)
+            }
+        }
+
+        // Re-check session, generation, epoch, and catalog item after await.
+        guard !stopped, fileAvailabilityTracker.isOrganizerOnline,
+              organizerCheckSessionId == sessionId,
+              let liveIndex = ensureFileStatusIndex(nowMs: Int64(Date().timeIntervalSince1970 * 1000)),
+              liveIndex.space.accessGeneration == gen else {
+            return
+        }
+        var acceptedIds: [String] = []
+        for (originalItem, _, epoch, report, expectedFp) in outcomes {
+            guard organizerItemCheckEpoch[originalItem.itemId] == epoch else { continue }
+            guard let liveItem = liveIndex.itemsById[originalItem.itemId],
+                  !liveItem.deleted,
+                  liveItem.authorDeviceId == orgId,
+                  liveItem.file?.sourceDeviceId == orgId,
+                  liveItem.file?.contentVersion == report.contentVersion,
+                  liveItem.file?.availability == .available else {
+                continue
+            }
+            let outcome = fileAvailabilityTracker.recordVerificationResult(
+                report,
+                authenticatedSenderDeviceId: orgId,
+                in: liveIndex,
+                expectedBindingId: expectedFp,
+                nowMs: Int64(Date().timeIntervalSince1970 * 1000)
+            )
+            if case .accepted = outcome {
+                fileStatusMetricsState.acceptedReports += 1
+                acceptedIds.append(originalItem.itemId)
+            } else {
+                fileStatusMetricsState.rejectedReports += 1
+            }
+        }
+        if !acceptedIds.isEmpty {
+            broadcastFileStatusChanges(forItemIds: acceptedIds)
+        }
+    }
+
+    private func allocateUniqueCheckSessionId(prefix: String = "fchk") -> String {
+        var candidate = "\(prefix)-\(UUID().uuidString.lowercased())"
+        while usedCheckSessionIds.contains(candidate) || candidate == organizerBinding {
+            candidate = "\(prefix)-\(UUID().uuidString.lowercased())"
+        }
+        usedCheckSessionIds.insert(candidate)
+        return candidate
+    }
+
+    private func loadOrganizerDocumentForFileStatus(nowMs: Int64) throws -> SharedSpaceDocument {
+        fileStatusMetricsState.documentLoads += 1
+        return try access.authorizedDocument(spaceId: invite.spaceId, requesterDeviceId: organizer, nowMs: nowMs)
+    }
+
+    private func ensureFileStatusIndex(nowMs: Int64) -> SpaceFileCatalogIndex? {
+        if let cachedFileIndex, !fileIndexDirty {
+            if let exp = cachedFileIndex.space.expiresAtMs, nowMs >= exp {
+                fileIndexDirty = true
+            } else {
+                return cachedFileIndex
+            }
+        }
+        guard let doc = try? loadOrganizerDocumentForFileStatus(nowMs: nowMs) else {
+            return nil
+        }
+        syncFileStatusIndex(doc, forceGenerationReset: false)
+        return cachedFileIndex
+    }
+
+    private func ensureOrganizerCheckSession(for generation: UInt64, nowMs: Int64) {
+        if organizerCheckSessionId != nil && organizerVerifyGeneration == generation {
+            return
+        }
+        organizerVerifyTask?.cancel()
+        organizerVerifyTask = nil
+        if let old = organizerCheckSessionId {
+            _ = fileAvailabilityTracker.markOwnerDisconnected(ownerDeviceId: organizer, connectionId: old)
+        }
+        let sessionId = allocateUniqueCheckSessionId(prefix: "org-fchk")
+        organizerCheckSessionId = sessionId
+        organizerVerifyGeneration = generation
+        organizerItemCheckEpoch.removeAll()
+        organizerItemCheckSeq.removeAll()
+        _ = fileAvailabilityTracker.markOwnerConnected(
+            ownerDeviceId: organizer,
+            connectionId: sessionId,
+            accessGeneration: generation,
+            nowMs: nowMs
+        )
+    }
+
+    private func syncFileStatusIndex(_ doc: SharedSpaceDocument, forceGenerationReset: Bool) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let prevGen = cachedIndexGeneration
+        let newGen = doc.space.accessGeneration
+        let index = SpaceFileCatalogIndex(document: doc, spaceClosed: doc.space.state == .closed)
+        cachedFileIndex = index
+        cachedIndexRevision = doc.space.catalogRevision
+        cachedIndexGeneration = newGen
+        fileIndexDirty = false
+
+        let generationChanged = forceGenerationReset || (prevGen != nil && prevGen != newGen)
+        if generationChanged {
+            for id in Array(channels.keys) {
+                if let oldSession = channels[id]?.fileStatusCheckSessionId {
+                    _ = fileAvailabilityTracker.markOwnerDisconnected(ownerDeviceId: id, connectionId: oldSession)
+                }
+                channels[id]?.fileStatusSubscribed = false
+                channels[id]?.fileStatusCheckSessionId = nil
+                channels[id]?.fileStatusGeneration = nil
+                channels[id]?.fileStatusPendingSnapshot = nil
+                channels[id]?.fileStatusQueue.removeAll()
+                channels[id]?.fileStatusQueueHead = 0
+                channels[id]?.fileStatusQueueBytes = 0
+                channels[id]?.fileStatusNeedsResync = false
+            }
+            ensureOrganizerCheckSession(for: newGen, nowMs: nowMs)
+            rebuildPublicFileStatuses(in: index, emitHandlerSnapshot: true, nowMs: nowMs)
+            scheduleOrganizerReverifyIfNeeded(for: index)
+            return
+        }
+
+        if organizerCheckSessionId == nil {
+            ensureOrganizerCheckSession(for: newGen, nowMs: nowMs)
+            rebuildPublicFileStatuses(in: index, emitHandlerSnapshot: true, nowMs: nowMs)
+            scheduleOrganizerReverifyIfNeeded(for: index)
+            return
+        }
+
+        if prevGen == nil {
+            rebuildPublicFileStatuses(in: index, emitHandlerSnapshot: true, nowMs: nowMs)
+            scheduleOrganizerReverifyIfNeeded(for: index)
+            return
+        }
+
+        // Same generation: compute diff strictly for file items that changed or were removed.
+        let prevIds = Set(lastPublicFileStatuses.keys)
+        let currIds = Set(index.fileItemIds)
+        let removedIds = Array(prevIds.subtracting(currIds)).sorted()
+        var changedEntries: [SpaceFileStatus.PublicEntry] = []
+        var newOrganizerFiles: [String] = []
+        for itemId in index.fileItemIds {
+            guard let item = index.itemsById[itemId] else { continue }
+            let res = fileAvailabilityTracker.evaluate(
+                itemId: itemId,
+                in: index,
+                requesterDeviceId: organizer,
+                nowMs: nowMs
+            )
+            guard let entry = SpaceFileStatus.PublicEntry.from(item: item, resolution: res) else { continue }
+            if lastPublicFileStatuses[itemId] != entry {
+                lastPublicFileStatuses[itemId] = entry
+                changedEntries.append(entry)
+                if item.authorDeviceId == organizer,
+                   item.file?.sourceDeviceId == organizer,
+                   item.file?.availability == .available,
+                   res.verificationState == .pending {
+                    newOrganizerFiles.append(itemId)
+                }
+            }
+        }
+        for id in removedIds {
+            lastPublicFileStatuses.removeValue(forKey: id)
+        }
+        if !changedEntries.isEmpty || !removedIds.isEmpty {
+            broadcastFileStatusDelta(
+                spaceId: index.space.spaceId,
+                accessGeneration: newGen,
+                changedEntries: changedEntries,
+                removedItemIds: removedIds
+            )
+        }
+        if !newOrganizerFiles.isEmpty {
+            scheduleOrganizerReverify(itemIds: newOrganizerFiles)
+        }
+    }
+
+    private func scheduleOrganizerReverifyIfNeeded(for index: SpaceFileCatalogIndex) {
+        let orgFiles = index.fileItemIdsByOwner[organizer] ?? []
+        guard !orgFiles.isEmpty else { return }
+        scheduleOrganizerReverify(itemIds: orgFiles)
+    }
+
+    private func scheduleOrganizerReverify(itemIds: [String]) {
+        guard !stopped, !itemIds.isEmpty else { return }
+        organizerVerifyTask?.cancel()
+        organizerVerifyTask = Task { [weak self] in
+            guard let self else { return }
+            await self.reverifyOrganizerFiles(itemIds: itemIds)
+        }
+    }
+
+    private func rebuildPublicFileStatuses(
+        in index: SpaceFileCatalogIndex,
+        emitHandlerSnapshot: Bool,
+        nowMs: Int64
+    ) {
+        var nextMap: [String: SpaceFileStatus.PublicEntry] = [:]
+        nextMap.reserveCapacity(index.fileItemIds.count)
+        for itemId in index.fileItemIds {
+            guard let item = index.itemsById[itemId] else { continue }
+            let res = fileAvailabilityTracker.evaluate(
+                itemId: itemId,
+                in: index,
+                requesterDeviceId: organizer,
+                nowMs: nowMs
+            )
+            if let entry = SpaceFileStatus.PublicEntry.from(item: item, resolution: res) {
+                nextMap[itemId] = entry
+            }
+        }
+        lastPublicFileStatuses = nextMap
+        if emitHandlerSnapshot, let handler = fileStatusHandler {
+            var live: [String: SpaceLiveFileStatus] = [:]
+            live.reserveCapacity(nextMap.count)
+            for (k, v) in nextMap { live[k] = v.toLiveStatus() }
+            handler(.snapshot(live, accessGeneration: index.space.accessGeneration, statusSeq: fileStatusSeq))
+        }
+    }
+
+    private func handleFileStatusMessage(
+        type: String,
+        data: Data,
+        object: [String: Any],
+        id: String,
+        channel: Channel
+    ) {
+        guard !stopped, channel.verified, channel.catalogVersion == 2, channel.nextOffset == nil else {
+            return
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        switch type {
+        case SpaceFileStatus.subscribeType:
+            guard let sub = SpaceFileStatus.SubscribeFrame.decode(data, maxBytes: min(SpaceFileStatus.Limits.maxControlFrameBytes, channel.transport.negotiatedMaxMessageSize)) else {
+                return
+            }
+            guard let index = ensureFileStatusIndex(nowMs: nowMs),
+                  let member = index.membersById[id],
+                  member.status == .approved,
+                  member.accessGeneration == index.space.accessGeneration,
+                  member.publicKeyB64 == channel.verifiedKey,
+                  sub.accessGeneration == index.space.accessGeneration else {
+                return
+            }
+            let maxFrame = min(
+                SpaceFileStatus.Limits.maxFrameBytes,
+                channel.transport.negotiatedMaxMessageSize > 0
+                    ? channel.transport.negotiatedMaxMessageSize
+                    : SpaceFileStatus.Limits.maxFrameBytes
+            )
+            channels[id]?.fileStatusMaxFrameBytes = maxFrame
+            let sessionId: String
+            var isNewOwnerSession = false
+            if let existing = channels[id]?.fileStatusCheckSessionId,
+               channels[id]?.fileStatusGeneration == index.space.accessGeneration {
+                sessionId = existing
+            } else {
+                sessionId = allocateUniqueCheckSessionId()
+                isNewOwnerSession = true
+                channels[id]?.fileStatusCheckSessionId = sessionId
+                channels[id]?.fileStatusGeneration = index.space.accessGeneration
+                channels[id]?.fileStatusSubscribed = true
+                _ = fileAvailabilityTracker.markOwnerConnected(
+                    ownerDeviceId: id,
+                    connectionId: sessionId,
+                    accessGeneration: index.space.accessGeneration,
+                    nowMs: nowMs
+                )
+            }
+            if isNewOwnerSession {
+                broadcastFileStatusChanges(forOwner: id, excludingSubscriberId: id)
+            }
+            if let sessionData = SpaceFileStatus.SessionFrame(
+                spaceId: index.space.spaceId,
+                accessGeneration: index.space.accessGeneration,
+                checkSessionId: sessionId
+            ).encoded(maxBytes: min(SpaceFileStatus.Limits.maxControlFrameBytes, maxFrame)) {
+                do {
+                    try channel.transport.send(sessionData)
+                    fileStatusMetricsState.bytesSent += sessionData.count
+                } catch {
+                    if channels[id]?.nonce == channel.nonce { closeChannel(id) }
+                    return
+                }
+            }
+            startFileStatusSnapshot(for: id, nonce: channel.nonce, index: index)
+
+        case SpaceFileStatus.reportType:
+            guard let frame = SpaceFileStatus.ReportFrame.decode(data, maxBytes: min(SpaceFileStatus.Limits.maxFrameBytes, max(channel.fileStatusMaxFrameBytes, 1))),
+                  let index = ensureFileStatusIndex(nowMs: nowMs),
+                  channel.fileStatusSubscribed,
+                  let checkSessionId = channel.fileStatusCheckSessionId,
+                  channel.fileStatusGeneration == index.space.accessGeneration,
+                  frame.spaceId == index.space.spaceId,
+                  frame.accessGeneration == index.space.accessGeneration,
+                  frame.checkSessionId == checkSessionId else {
+                fileStatusMetricsState.rejectedReports += 1
+                return
+            }
+            var acceptedIds: [String] = []
+            for reportItem in frame.reports {
+                let report = SpaceFileVerificationReport(
+                    spaceId: index.space.spaceId,
+                    itemId: reportItem.itemId,
+                    ownerDeviceId: id,
+                    contentVersion: reportItem.contentVersion,
+                    connectionId: checkSessionId,
+                    accessGeneration: index.space.accessGeneration,
+                    checkSequence: reportItem.checkSequence,
+                    health: reportItem.health,
+                    checkedAtMs: reportItem.checkedAtMs,
+                    bindingFingerprint: reportItem.bindingFingerprint
+                )
+                let outcome = fileAvailabilityTracker.recordVerificationResult(
+                    report,
+                    authenticatedSenderDeviceId: id,
+                    in: index,
+                    nowMs: nowMs
+                )
+                if case .accepted = outcome {
+                    fileStatusMetricsState.acceptedReports += 1
+                    acceptedIds.append(reportItem.itemId)
+                } else {
+                    fileStatusMetricsState.rejectedReports += 1
+                }
+            }
+            if !acceptedIds.isEmpty {
+                broadcastFileStatusChanges(forItemIds: acceptedIds)
+            }
+
+        case SpaceFileStatus.invalidateType:
+            guard let frame = SpaceFileStatus.InvalidateFrame.decode(data, maxBytes: min(SpaceFileStatus.Limits.maxInvalidateFrameBytes, max(channel.fileStatusMaxFrameBytes, 1))),
+                  let index = ensureFileStatusIndex(nowMs: nowMs),
+                  channel.fileStatusSubscribed,
+                  let checkSessionId = channel.fileStatusCheckSessionId,
+                  channel.fileStatusGeneration == index.space.accessGeneration,
+                  frame.spaceId == index.space.spaceId,
+                  frame.accessGeneration == index.space.accessGeneration,
+                  frame.checkSessionId == checkSessionId else {
+                fileStatusMetricsState.rejectedReports += 1
+                return
+            }
+            var invalidatedIds: [String] = []
+            for inv in frame.items {
+                guard let item = index.itemsById[inv.itemId],
+                      item.kind == .file, !item.deleted,
+                      item.authorDeviceId == id,
+                      item.file?.sourceDeviceId == id else {
+                    fileStatusMetricsState.rejectedReports += 1
+                    continue
+                }
+                fileAvailabilityTracker.invalidateBinding(
+                    ownerDeviceId: id,
+                    itemId: inv.itemId,
+                    minNextSequence: inv.minCheckSequence
+                )
+                invalidatedIds.append(inv.itemId)
+            }
+            if !invalidatedIds.isEmpty {
+                broadcastFileStatusChanges(forItemIds: invalidatedIds)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func broadcastFileStatusChanges(forOwner ownerId: String, excludingSubscriberId: String? = nil) {
+        guard let index = cachedFileIndex,
+              let itemIds = index.fileItemIdsByOwner[ownerId], !itemIds.isEmpty else {
+            return
+        }
+        broadcastFileStatusChanges(forItemIds: itemIds, excludingSubscriberId: excludingSubscriberId)
+    }
+
+    private func broadcastFileStatusChanges(forItemIds itemIds: [String], excludingSubscriberId: String? = nil) {
+        guard let index = cachedFileIndex else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var changedEntries: [SpaceFileStatus.PublicEntry] = []
+        var removedIds: [String] = []
+        var seen = Set<String>()
+        for itemId in itemIds where seen.insert(itemId).inserted {
+            guard let item = index.itemsById[itemId], item.kind == .file else {
+                if lastPublicFileStatuses.removeValue(forKey: itemId) != nil {
+                    removedIds.append(itemId)
+                }
+                continue
+            }
+            let res = fileAvailabilityTracker.evaluate(
+                itemId: itemId,
+                in: index,
+                requesterDeviceId: organizer,
+                nowMs: nowMs
+            )
+            guard let entry = SpaceFileStatus.PublicEntry.from(item: item, resolution: res) else {
+                if lastPublicFileStatuses.removeValue(forKey: itemId) != nil {
+                    removedIds.append(itemId)
+                }
+                continue
+            }
+            if lastPublicFileStatuses[itemId] != entry {
+                lastPublicFileStatuses[itemId] = entry
+                changedEntries.append(entry)
+            }
+        }
+        if !changedEntries.isEmpty || !removedIds.isEmpty {
+            broadcastFileStatusDelta(
+                spaceId: index.space.spaceId,
+                accessGeneration: index.space.accessGeneration,
+                changedEntries: changedEntries,
+                removedItemIds: removedIds,
+                excludingSubscriberId: excludingSubscriberId
+            )
+        }
+    }
+
+    private func broadcastFileStatusDelta(
+        spaceId: String,
+        accessGeneration: UInt64,
+        changedEntries: [SpaceFileStatus.PublicEntry],
+        removedItemIds: [String],
+        excludingSubscriberId: String? = nil
+    ) {
+        let subscriberIds = Array(channels.keys)
+        var targetLimit = SpaceFileStatus.Limits.maxFrameBytes
+        for id in subscriberIds where id != excludingSubscriberId {
+            guard let ch = channels[id],
+                  ch.verified,
+                  ch.fileStatusSubscribed,
+                  ch.fileStatusGeneration == accessGeneration else {
+                continue
+            }
+            targetLimit = min(targetLimit, max(512, ch.fileStatusMaxFrameBytes))
+        }
+        guard let built = SpaceFileStatus.buildDeltaFrames(
+            spaceId: spaceId,
+            accessGeneration: accessGeneration,
+            startSeq: fileStatusSeq,
+            entries: changedEntries,
+            removedItemIds: removedItemIds,
+            maxFrameBytes: targetLimit
+        ) else {
+            return
+        }
+        fileStatusSeq = built.endSeq
+        if let handler = fileStatusHandler {
+            let liveChanged = changedEntries.map { $0.toLiveStatus() }
+            handler(.updated(
+                changed: liveChanged,
+                removedItemIds: removedItemIds,
+                accessGeneration: accessGeneration,
+                statusSeq: fileStatusSeq
+            ))
+        }
+        guard !built.frames.isEmpty else { return }
+        var failed: [(String, String)] = []
+        for id in subscriberIds {
+            if id == excludingSubscriberId { continue }
+            guard let ch = channels[id],
+                  ch.verified,
+                  ch.fileStatusSubscribed,
+                  ch.fileStatusGeneration == accessGeneration else {
+                continue
+            }
+            if !enqueueFileStatusDeltas(built.frames, for: id) {
+                failed.append((id, ch.nonce))
+            }
+        }
+        for (id, nonce) in failed where channels[id]?.nonce == nonce {
+            closeChannel(id)
+        }
+    }
+
+    private func startFileStatusSnapshot(for id: String, nonce: String, index: SpaceFileCatalogIndex) {
+        guard let ch = channels[id], ch.nonce == nonce, ch.fileStatusSubscribed else { return }
+        let sortedIds = lastPublicFileStatuses.keys.sorted()
+        var entries: [SpaceFileStatus.PublicEntry] = []
+        entries.reserveCapacity(sortedIds.count)
+        for itemId in sortedIds {
+            if let entry = lastPublicFileStatuses[itemId] {
+                entries.append(entry)
+            }
+        }
+        fileStatusNextSnapshotId += 1
+        let snapshotId = fileStatusNextSnapshotId
+        let maxFrame = ch.fileStatusMaxFrameBytes
+        guard let ranges = SpaceFileStatus.computeSnapshotPageRanges(
+            spaceId: index.space.spaceId,
+            accessGeneration: index.space.accessGeneration,
+            snapshotId: snapshotId,
+            statusSeq: fileStatusSeq,
+            entries: entries,
+            maxFrameBytes: maxFrame
+        ) else {
+            return
+        }
+        channels[id]?.fileStatusNeedsResync = false
+        channels[id]?.fileStatusQueue.removeAll()
+        channels[id]?.fileStatusQueueHead = 0
+        channels[id]?.fileStatusQueueBytes = 0
+        channels[id]?.fileStatusPendingSnapshot = PendingStatusSnapshot(
+            snapshotId: snapshotId,
+            statusSeq: fileStatusSeq,
+            accessGeneration: index.space.accessGeneration,
+            entries: entries,
+            pageRanges: ranges,
+            nextPageIndex: 0
+        )
+        pumpFileStatusSubscriber(id: id, nonce: nonce)
+    }
+
+    private func enqueueFileStatusDeltas(_ frames: [Data], for id: String) -> Bool {
+        guard var ch = channels[id], ch.fileStatusSubscribed else { return true }
+        if ch.fileStatusNeedsResync {
+            return true
+        }
+        let nonce = ch.nonce
+        let highWater = SpaceFileStatus.Limits.transportHighWaterBytes
+        let maxFrames = SpaceFileStatus.Limits.maxSubscriberQueueFrames
+        let maxBytes = SpaceFileStatus.Limits.maxSubscriberQueueBytes
+
+        for frame in frames {
+            let queueEmpty = ch.fileStatusQueueHead >= ch.fileStatusQueue.count
+            if ch.fileStatusPendingSnapshot == nil && queueEmpty && ch.transport.bufferedAmount + frame.count <= highWater {
+                do {
+                    try ch.transport.send(frame)
+                    fileStatusMetricsState.deltaFramesSent += 1
+                    fileStatusMetricsState.bytesSent += frame.count
+                } catch {
+                    channels[id] = ch
+                    return false
+                }
+                continue
+            }
+            let queuedCount = ch.fileStatusQueue.count - ch.fileStatusQueueHead
+            if queuedCount + 1 > maxFrames || ch.fileStatusQueueBytes + frame.count > maxBytes {
+                ch.fileStatusPendingSnapshot = nil
+                ch.fileStatusQueue.removeAll()
+                ch.fileStatusQueueHead = 0
+                ch.fileStatusQueueBytes = 0
+                ch.fileStatusNeedsResync = true
+                fileStatusMetricsState.subscriberQueueOverflows += 1
+                ch.transport.setBufferedAmountLowThreshold(highWater / 2)
+                channels[id] = ch
+                return true
+            }
+            ch.fileStatusQueue.append(frame)
+            ch.fileStatusQueueBytes += frame.count
+            let newCount = ch.fileStatusQueue.count - ch.fileStatusQueueHead
+            if newCount > fileStatusMetricsState.maxSubscriberQueueFrames {
+                fileStatusMetricsState.maxSubscriberQueueFrames = newCount
+            }
+            if ch.fileStatusQueueBytes > fileStatusMetricsState.maxSubscriberQueueBytes {
+                fileStatusMetricsState.maxSubscriberQueueBytes = ch.fileStatusQueueBytes
+            }
+            ch.transport.setBufferedAmountLowThreshold(highWater / 2)
+        }
+        channels[id] = ch
+        pumpFileStatusSubscriber(id: id, nonce: nonce)
+        return true
+    }
+
+    private func pumpFileStatusSubscriber(id: String, nonce: String) {
+        guard var ch = channels[id], ch.nonce == nonce, ch.fileStatusSubscribed else { return }
+        let highWater = SpaceFileStatus.Limits.transportHighWaterBytes
+        if ch.fileStatusNeedsResync {
+            if ch.transport.bufferedAmount <= highWater / 2, let index = cachedFileIndex {
+                channels[id] = ch
+                startFileStatusSnapshot(for: id, nonce: nonce, index: index)
+            } else {
+                ch.transport.setBufferedAmountLowThreshold(highWater / 2)
+                channels[id] = ch
+            }
+            return
+        }
+
+        while var snap = ch.fileStatusPendingSnapshot, snap.nextPageIndex < snap.pageRanges.count {
+            let range = snap.pageRanges[snap.nextPageIndex]
+            let slice = Array(snap.entries[range])
+            guard let data = SpaceFileStatus.SnapshotFrame(
+                spaceId: invite.spaceId,
+                accessGeneration: snap.accessGeneration,
+                snapshotId: snap.snapshotId,
+                statusSeq: snap.statusSeq,
+                pageIndex: snap.nextPageIndex,
+                totalPages: snap.pageRanges.count,
+                entries: slice
+            ).encoded(maxBytes: ch.fileStatusMaxFrameBytes) else {
+                ch.fileStatusPendingSnapshot = nil
+                ch.fileStatusNeedsResync = true
+                channels[id] = ch
+                return
+            }
+            if snap.nextPageIndex > 0 && ch.transport.bufferedAmount + data.count > highWater {
+                ch.transport.setBufferedAmountLowThreshold(highWater / 2)
+                channels[id] = ch
+                return
+            }
+            do {
+                try ch.transport.send(data)
+                fileStatusMetricsState.snapshotFramesSent += 1
+                fileStatusMetricsState.bytesSent += data.count
+            } catch {
+                channels[id] = ch
+                closeChannel(id)
+                return
+            }
+            snap.nextPageIndex += 1
+            ch.fileStatusPendingSnapshot = snap.nextPageIndex < snap.pageRanges.count ? snap : nil
+        }
+
+        while ch.fileStatusQueueHead < ch.fileStatusQueue.count {
+            let frame = ch.fileStatusQueue[ch.fileStatusQueueHead]
+            if ch.transport.bufferedAmount + frame.count > highWater {
+                ch.transport.setBufferedAmountLowThreshold(highWater / 2)
+                break
+            }
+            do {
+                try ch.transport.send(frame)
+                fileStatusMetricsState.deltaFramesSent += 1
+                fileStatusMetricsState.bytesSent += frame.count
+            } catch {
+                channels[id] = ch
+                closeChannel(id)
+                return
+            }
+            ch.fileStatusQueueHead += 1
+            ch.fileStatusQueueBytes -= frame.count
+        }
+        if ch.fileStatusQueueHead >= ch.fileStatusQueue.count {
+            ch.fileStatusQueue.removeAll(keepingCapacity: false)
+            ch.fileStatusQueueHead = 0
+            ch.fileStatusQueueBytes = 0
+        } else if ch.fileStatusQueueHead >= 32 {
+            ch.fileStatusQueue.removeFirst(ch.fileStatusQueueHead)
+            ch.fileStatusQueueHead = 0
+        }
+        channels[id] = ch
     }
 
     #if DEBUG
@@ -1678,6 +2622,22 @@ actor SharedSpaceHostSession {
     func isChannelOpen(_ id: String, nonce: String? = nil) -> Bool {
         guard let channel = channels[id] else { return false }
         return nonce == nil || channel.nonce == nonce
+    }
+
+    func testCheckSessionId(for id: String) -> String? {
+        channels[id]?.fileStatusCheckSessionId
+    }
+
+    func testOrganizerCheckSessionId() -> String? {
+        organizerCheckSessionId
+    }
+
+    func testSetFileStatusMaxFrameBytes(_ bytes: Int, for id: String) {
+        channels[id]?.fileStatusMaxFrameBytes = bytes
+    }
+
+    func testIsStopped() -> Bool {
+        stopped
     }
     #endif
 }

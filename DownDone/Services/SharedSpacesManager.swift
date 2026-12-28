@@ -25,6 +25,7 @@ final class SharedSpacesManager: ObservableObject {
     @Published private(set) var spaces: [SharedSpaceDocument] = []
     @Published var selectedSpaceId: String?
     @Published private(set) var bindingHealthByItemId: [String: SharedSpaceBindingHealth] = [:]
+    @Published private(set) var liveFileStatusBySpaceId: [String: [String: SpaceLiveFileStatus]] = [:]
     @Published private(set) var activeInviteLinks: [String: SharedSpaceInviteLink] = [:]
     @Published var lastError: String?
 
@@ -103,6 +104,20 @@ final class SharedSpacesManager: ObservableObject {
         hosts[id] = host
         selectedSpaceId = id
         activeInviteLinks[id] = link
+        Task { [weak self, weak host] in
+            guard let self, let host else { return }
+            await host.setFileStatusHandler { [weak self, weak host] event in
+                Task { @MainActor [weak self, weak host] in
+                    guard let self, let host, self.hosts[id] === host else { return }
+                    self.applyLiveFileStatusEvent(event, spaceId: id)
+                }
+            }
+            let initial = await host.allFileStatuses()
+            if self.hosts[id] === host, !initial.isEmpty {
+                self.liveFileStatusBySpaceId[id] = initial
+            }
+            await host.reverifyOrganizerFiles()
+        }
         Task { [weak self] in
             do {
                 try await host.run { [weak self, weak host] in
@@ -117,6 +132,7 @@ final class SharedSpacesManager: ObservableObject {
             }
             if self?.hosts[id] === host {
                 self?.hosts[id] = nil
+                self?.liveFileStatusBySpaceId[id] = nil
                 #if DEBUG
                 self?.refreshRequests(id)
                 #endif
@@ -124,6 +140,81 @@ final class SharedSpacesManager: ObservableObject {
                 self?.reloadFromStore()
             }
         }
+    }
+
+    private func applyLiveFileStatusEvent(_ event: SpaceFileStatusEvent, spaceId: String) {
+        switch event {
+        case .snapshot(let map, _, _):
+            liveFileStatusBySpaceId[spaceId] = map
+        case .updated(let changed, let removedIds, _, _):
+            var current = liveFileStatusBySpaceId[spaceId] ?? [:]
+            for status in changed {
+                current[status.itemId] = status
+            }
+            for itemId in removedIds {
+                current.removeValue(forKey: itemId)
+            }
+            liveFileStatusBySpaceId[spaceId] = current
+        case .cleared:
+            liveFileStatusBySpaceId[spaceId] = nil
+        }
+    }
+
+    func liveFileStatus(spaceId: String, itemId: String) -> SpaceLiveFileStatus? {
+        liveFileStatusBySpaceId[spaceId]?[itemId]
+    }
+
+    func reverifyHostedOrganizerFiles(spaceId: String, itemIds: [String]? = nil) async {
+        guard let host = hosts[spaceId] else { return }
+        await host.reverifyOrganizerFiles(itemIds: itemIds)
+    }
+
+    func prepareHostedDownload(
+        spaceId: String,
+        itemId: String,
+        requesterDeviceId: String,
+        organizerOnline: Bool? = nil,
+        expectedBindingId: String? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) async -> SpaceFileAvailabilityResolution {
+        guard let host = hosts[spaceId] else {
+            return SpaceFileAvailabilityResolution(
+                effectiveAvailability: .organizerOffline,
+                verificationState: .notApplicable,
+                failedHealth: nil,
+                reason: .organizerOffline,
+                canRequestDownload: false
+            )
+        }
+        return await host.prepareFileDownload(
+            itemId: itemId,
+            requesterDeviceId: requesterDeviceId,
+            organizerOnline: organizerOnline,
+            expectedBindingId: expectedBindingId,
+            nowMs: nowMs
+        )
+    }
+
+    func issueHostedVerifiedTransferGrant(
+        spaceId: String,
+        itemId: String,
+        requesterDeviceId: String,
+        organizerOnline: Bool? = nil,
+        expectedBindingId: String? = nil,
+        transferId: String = "xfer-\(UUID().uuidString.lowercased())",
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) async throws -> SpaceTransferGrant {
+        guard let host = hosts[spaceId] else {
+            throw SharedSpaceTransferError.itemUnavailable(.organizerOffline)
+        }
+        return try await host.issueVerifiedTransferGrant(
+            itemId: itemId,
+            requesterDeviceId: requesterDeviceId,
+            organizerOnline: organizerOnline,
+            expectedBindingId: expectedBindingId,
+            transferId: transferId,
+            nowMs: nowMs
+        )
     }
 
     func setHostedManualApproval(_ enabled: Bool, spaceId: String) async throws {
@@ -178,7 +269,10 @@ final class SharedSpacesManager: ObservableObject {
                                                                    identity: identity, keyStore: keyStore)
             state = .active
         }
-        if let old = hosts.removeValue(forKey: spaceId) { await old.stop() }
+        if let old = hosts.removeValue(forKey: spaceId) {
+            liveFileStatusBySpaceId[spaceId] = nil
+            await old.stop()
+        }
         #if DEBUG
         refreshRequests(spaceId)
         #endif
@@ -336,6 +430,7 @@ final class SharedSpacesManager: ObservableObject {
 
     func stopHosting(spaceId: String) {
         if let host = hosts.removeValue(forKey: spaceId) {
+            liveFileStatusBySpaceId[spaceId] = nil
             #if DEBUG
             refreshRequests(spaceId)
             #endif
@@ -502,6 +597,13 @@ final class SharedSpacesManager: ObservableObject {
             nowMs: nowMs
         )
         refreshLocalBindingsHealth(spaceId: spaceId)
+        if let host = hosts[spaceId] {
+            Task { [weak host] in
+                guard let host else { return }
+                await host.invalidateOrganizerBinding(itemId: itemId)
+                await host.reverifyOrganizerFiles(itemIds: [itemId])
+            }
+        }
         return result
     }
 

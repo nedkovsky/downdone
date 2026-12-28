@@ -236,11 +236,18 @@ final class SharedSpaceFileAvailabilityTracker: @unchecked Sendable {
         }
     }
 
-    func invalidateBinding(ownerDeviceId: String, itemId: String) {
+    func invalidateBinding(ownerDeviceId: String, itemId: String, minNextSequence: UInt64? = nil) {
         lock.withLock {
             // Keep the sequence floor until this connection retires.
             if reportsByItemId[itemId]?.ownerDeviceId == ownerDeviceId {
                 reportsByItemId.removeValue(forKey: itemId)
+            }
+            if let minNext = minNextSequence, minNext > 1 {
+                let floor = minNext - 1
+                let existing = sequencesByOwner[ownerDeviceId]?[itemId] ?? 0
+                if floor > existing {
+                    sequencesByOwner[ownerDeviceId, default: [:]][itemId] = floor
+                }
             }
         }
     }

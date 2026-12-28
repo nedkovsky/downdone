@@ -1,4 +1,8 @@
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, unlinkSync, statSync, rmSync, utimesSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
@@ -1329,6 +1333,215 @@ try {
       console.log('PASS Phase 6.6: reopen token floor prevents stale token reuse');
     } finally {
       clearTimeout(phase6Timer);
+    }
+
+    // Phase 7: live file availability sync over real loopback WebRTC (S4.2a).
+    const phase7Timer = setTimeout(() => { killAll(); }, 60000);
+    const fsTempDir = mkdtempSync(join(tmpdir(), 'dd-s42a-rtc-'));
+    try {
+      const sha256Hex = buf => createHash('sha256').update(buf).digest('hex');
+      const orgContent = Buffer.from('organizer-loopback-file-content-v1');
+      const g1Content = Buffer.from('guest-file-one-original-content-v1');
+      const g1Mutated = Buffer.from('guest-file-one-MUTATED-content-v1!');
+      const g2Content = Buffer.from('guest-file-two-original-content-v1');
+      const orgPath = join(fsTempDir, 'OrgDoc.txt');
+      const g1Path = join(fsTempDir, 'GuestOne.txt');
+      const g2Path = join(fsTempDir, 'GuestTwo.txt');
+      const g2MovedPath = join(fsTempDir, 'GuestTwoMoved.txt');
+      writeFileSync(orgPath, orgContent);
+      writeFileSync(g1Path, g1Content);
+      writeFileSync(g2Path, g2Content);
+      const fixedTime = new Date(1735400000000);
+      utimesSync(orgPath, fixedTime, fixedTime);
+      utimesSync(g1Path, fixedTime, fixedTime);
+      utimesSync(g2Path, fixedTime, fixedTime);
+      const mtimeMs = Math.trunc(statSync(orgPath).mtimeMs);
+      const g1MtimeMs = Math.trunc(statSync(g1Path).mtimeMs);
+      const g2MtimeMs = Math.trunc(statSync(g2Path).mtimeMs);
+
+      const ownerIdent = JSON.parse(execFileSync(process.argv[3], ['--gen-identity'], { encoding: 'utf8' }).trim());
+      const fsHost = makeJsonClient(spawnTracked(process.argv[2], [String(tPort)]), 'fs-host');
+      fsHost.send('seed-file-status ' + JSON.stringify({
+        ownerDeviceId: ownerIdent.deviceId,
+        ownerPublicKeyB64: ownerIdent.publicKeyB64,
+        orgFilePath: orgPath,
+        orgFileSha256: sha256Hex(orgContent),
+        orgFileSize: orgContent.length,
+        orgFileMtimeMs: mtimeMs,
+        guestFile1Path: null,
+        guestFile1Sha256: sha256Hex(g1Content),
+        guestFile1Size: g1Content.length,
+        guestFile2Sha256: sha256Hex(g2Content),
+        guestFile2Size: g2Content.length,
+      }));
+      const fsSeed = await fsHost.next(m => m.event === 'FILE-STATUS-SEEDED');
+      const baseRev = fsSeed.revision;
+      const baseOpLog = fsSeed.opLogCount;
+
+      const waitStatus = async (client, itemId, availability, state, reason) => {
+        client.send(`wait-file-status ${itemId} ${availability} ${state} ${reason}`);
+        const res = await client.next(m => m.event === 'FILE-STATUS-MATCHED' && m.itemId === itemId, 10000);
+        assert.equal(res.availability, availability);
+        assert.equal(res.verificationState, state);
+        assert.equal(res.reason, reason);
+        assert.equal(res.canStartTransfer, false, 'canStartTransfer must stay false in S4.2a');
+        return res;
+      };
+
+      // 7.1 Connect Observer 1 and Legacy Guest (v1, no file_status_version).
+      const obs1 = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), 'FS-Obs1');
+      obs1.send(JSON.stringify({ url: fsSeed.url, pin: fsSeed.pin, name: 'FS-Obs1' }));
+      const obs1Ready = await obs1.next(m => m.event === 'READY');
+      assert.equal(obs1Ready.supportsFileStatus, true);
+
+      const leg = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), 'FS-Legacy');
+      leg.send(JSON.stringify({ url: fsSeed.url, pin: fsSeed.pin, name: 'FS-Legacy', legacyCatalogV1: true }));
+      const legReady = await leg.next(m => m.event === 'READY');
+      assert.equal(legReady.supportsFileStatus, false);
+      assert.equal(legReady.fileAvailabilities['org-file-1'], 'offline');
+      assert.equal(legReady.fileAvailabilities['guest-file-1'], 'offline');
+
+      // Observer 1 sees organizer file verified and guest files offline.
+      const orgVerified1 = await waitStatus(obs1, 'org-file-1', 'available', 'verified', 'available');
+      assert.equal(orgVerified1.isOriginalVerified, true);
+      await waitStatus(obs1, 'guest-file-1', 'owner_offline', 'not_applicable', 'owner_offline');
+      await waitStatus(obs1, 'guest-file-2', 'owner_offline', 'not_applicable', 'owner_offline');
+      console.log('PASS Phase 7.1: organizer verified locally without fake connection; legacy v1 sees offline');
+
+      // 7.2 Connect Owner Guest via trusted resume with 2 local temp file bindings.
+      const makeOwnerBindings = (p1, m1, p2, m2) => [
+        {
+          item_id: 'guest-file-1', space_id: fsSeed.spaceId, local_path: p1,
+          volume_identifier: 'loopback-g-vol', volume_name: 'LoopbackGuest',
+          expected_size_bytes: g1Content.length, expected_modified_at_ms: m1,
+          verified_content_version: 'v1-g1', verified_sha256_hex: sha256Hex(g1Content),
+          readable: true, last_checked_at_ms: 1735400000000,
+        },
+        {
+          item_id: 'guest-file-2', space_id: fsSeed.spaceId, local_path: p2,
+          volume_identifier: 'loopback-g-vol', volume_name: 'LoopbackGuest',
+          expected_size_bytes: g2Content.length, expected_modified_at_ms: m2,
+          verified_content_version: 'v1-g2', verified_sha256_hex: sha256Hex(g2Content),
+          readable: true, last_checked_at_ms: 1735400000000,
+        },
+      ];
+      const startOwner = async (label, bindings) => {
+        const client = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), label);
+        client.send(JSON.stringify({
+          name: label,
+          resumeOrigin: `http://127.0.0.1:${tPort}`,
+          spaceId: fsSeed.spaceId,
+          identityRecord: {
+            device_id: ownerIdent.deviceId,
+            private_key_pkcs8_b64: ownerIdent.privateKeyPkcs8B64,
+          },
+          bindings,
+        }));
+        const ready = await client.next(m => m.event === 'READY');
+        assert.equal(ready.supportsFileStatus, true);
+        return client;
+      };
+
+      const owner1 = await startOwner('FS-Owner1', makeOwnerBindings(g1Path, g1MtimeMs, g2Path, g2MtimeMs));
+      await waitStatus(obs1, 'guest-file-1', 'available', 'verified', 'available');
+      await waitStatus(obs1, 'guest-file-2', 'available', 'verified', 'available');
+      console.log('PASS Phase 7.2: owner guest resumed and verified 2 originals live over WebRTC');
+
+      // 7.3 Late-joining Observer 2 immediately receives full verified snapshot.
+      const obs2 = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), 'FS-Obs2');
+      obs2.send(JSON.stringify({ url: fsSeed.url, pin: fsSeed.pin, name: 'FS-Obs2' }));
+      await obs2.next(m => m.event === 'READY');
+      await waitStatus(obs2, 'org-file-1', 'available', 'verified', 'available');
+      await waitStatus(obs2, 'guest-file-1', 'available', 'verified', 'available');
+      await waitStatus(obs2, 'guest-file-2', 'available', 'verified', 'available');
+      console.log('PASS Phase 7.3: late-joining observer receives full current verified snapshot');
+
+      // 7.4 Disconnect Owner Guest -> both observers see owner_offline; org-file-1 stays verified; doc unchanged.
+      await owner1.stop();
+      await Promise.all([obs1, obs2].flatMap(c => [
+        waitStatus(c, 'guest-file-1', 'owner_offline', 'not_applicable', 'owner_offline'),
+        waitStatus(c, 'guest-file-2', 'owner_offline', 'not_applicable', 'owner_offline'),
+        waitStatus(c, 'org-file-1', 'available', 'verified', 'available'),
+      ]));
+      fsHost.send('inspect-file-status');
+      const afterDiscHost = await fsHost.next(m => m.event === 'FILE-STATUS-INSPECT');
+      assert.equal(afterDiscHost.opLogCount, baseOpLog, 'file status disconnect must not append to opLog');
+      assert.equal(afterDiscHost.documentWrites, '0', 'file status disconnect must perform 0 doc writes');
+      console.log('PASS Phase 7.4: owner disconnect marks guest files owner_offline with 0 opLog/doc writes');
+
+      // 7.5 Mutate guest-file-1 on disk and reconnect Owner Guest -> version_changed vs available.
+      writeFileSync(g1Path, g1Mutated);
+      utimesSync(g1Path, fixedTime, fixedTime);
+      const owner2 = await startOwner('FS-Owner2', makeOwnerBindings(g1Path, g1MtimeMs, g2Path, g2MtimeMs));
+      await Promise.all([obs1, obs2].flatMap(c => [
+        waitStatus(c, 'guest-file-1', 'version_changed', 'failed', 'verification_failed'),
+        waitStatus(c, 'guest-file-2', 'available', 'verified', 'available'),
+      ]));
+      console.log('PASS Phase 7.5: reconnect detects mutated original as version_changed/failed');
+
+      // 7.6 Remove/move guest-file-2 -> reverify -> file_moved/failed.
+      writeFileSync(g2MovedPath, g2Content);
+      utimesSync(g2MovedPath, fixedTime, fixedTime);
+      unlinkSync(g2Path);
+      owner2.send('reverify guest-file-2');
+      await owner2.next(m => m.event === 'REVERIFY-SENT');
+      await Promise.all([obs1, obs2].map(c =>
+        waitStatus(c, 'guest-file-2', 'file_moved', 'failed', 'verification_failed')
+      ));
+      console.log('PASS Phase 7.6: missing original detected as file_moved/failed on reverify');
+
+      // 7.7 Restore guest-file-1 content and relink guest-file-2 -> both recover to available/verified.
+      writeFileSync(g1Path, g1Content);
+      utimesSync(g1Path, fixedTime, fixedTime);
+      owner2.send('reverify guest-file-1');
+      await owner2.next(m => m.event === 'REVERIFY-SENT');
+      owner2.send(`relink guest-file-2 ${g2MovedPath} loopback-g-vol LoopbackGuest v1-g2`);
+      await owner2.next(m => m.event === 'RELINK-SENT');
+      await Promise.all([obs1, obs2].flatMap(c => [
+        waitStatus(c, 'guest-file-1', 'available', 'verified', 'available'),
+        waitStatus(c, 'guest-file-2', 'available', 'verified', 'available'),
+      ]));
+      console.log('PASS Phase 7.7: restore + relink recovers both guest files to available/verified');
+
+      // 7.8 Check zero leaked private fields on observers & zero file-status frames on legacy v1 client.
+      for (const [label, c] of [['FS-Obs1', obs1], ['FS-Obs2', obs2]]) {
+        c.send('stats');
+        const st = await c.next(m => m.event === 'STATS');
+        assert.ok(st.fileStatusFrames > 0, `${label} must receive file status frames`);
+        assert.equal(st.fileStatusLeaks, 0, `${label} must have 0 leaked private fields`);
+      }
+      leg.send('stats');
+      const legStats = await leg.next(m => m.event === 'STATS');
+      assert.equal(legStats.fileStatusFrames, 0, 'legacy v1 guest must receive 0 SPACE_FILE_STATUS_* frames');
+
+      // 7.9 Revoke owner guest -> owner ends; invalidateAccess tombstones owner files (unpublished/item_deleted) while org-file-1 stays verified.
+      fsHost.send(`revoke-device ${ownerIdent.deviceId}`);
+      await fsHost.next(m => m.revoked === 'true');
+      const ownerRevEnded = await owner2.next(m => m.event === 'ENDED');
+      assert.ok(ownerRevEnded.code);
+      await owner2.stop();
+      fsHost.send('inspect-file-status');
+      const afterRev = await fsHost.next(m => m.event === 'FILE-STATUS-INSPECT');
+      const revMap = JSON.parse(afterRev.statusesJson);
+      assert.equal(revMap['guest-file-1'].availability, 'unpublished');
+      assert.equal(revMap['guest-file-1'].reason, 'item_deleted');
+      assert.equal(revMap['guest-file-1'].isOriginalVerified, false);
+      assert.equal(revMap['guest-file-1'].canStartTransfer, false);
+      assert.equal(revMap['guest-file-2'].availability, 'unpublished');
+      assert.equal(revMap['guest-file-2'].reason, 'item_deleted');
+      assert.equal(revMap['guest-file-2'].isOriginalVerified, false);
+      assert.equal(revMap['guest-file-2'].canStartTransfer, false);
+      assert.equal(afterRev.documentWrites, '0', 'host status tracker performed 0 document writes');
+      await Promise.all([obs1, obs2].flatMap(c => [
+        waitStatus(c, 'guest-file-1', 'unpublished', 'not_applicable', 'item_deleted'),
+        waitStatus(c, 'guest-file-2', 'unpublished', 'not_applicable', 'item_deleted'),
+        waitStatus(c, 'org-file-1', 'available', 'verified', 'available'),
+      ]));
+      await Promise.all([obs1.stop(), obs2.stop(), leg.stop(), fsHost.stop()]);
+      console.log('PASS Phase 7.8-7.9: zero leaks, legacy isolation, revoke unpublishes owner files with 0 doc writes');
+    } finally {
+      clearTimeout(phase7Timer);
+      rmSync(fsTempDir, { recursive: true, force: true });
     }
   } finally {
     killAll();
