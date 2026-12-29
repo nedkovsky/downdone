@@ -15,7 +15,7 @@ import type {
 } from '../../../../../Server/signaling/public/assets/space-file-status.js';
 import { invoke } from '@tauri-apps/api/core';
 import { startSpaceHost } from './spaceHost.ts';
-import type { HostPolicy, SpaceHostEvent } from './spaceHost.ts';
+import type { HostDescriptor, HostPolicy, SpaceHostEvent } from './spaceHost.ts';
 
 export const SPACE_MEMBER_REVOKED_EVENT = 'space-member-revoked';
 export const SPACE_CATALOG_CHANGED_EVENT = 'space-catalog-changed';
@@ -101,6 +101,10 @@ export async function startNativeSpaceHostWithDeps(
     ) => HostDragDisplayPosition | null;
     fileStatus: (itemId: string) => SpaceLiveFileStatus | null;
     allFileStatuses: () => Record<string, SpaceLiveFileStatus>;
+    requestTransfer: HostChannels['requestTransfer'];
+    cancelTransfer: HostChannels['cancelTransfer'];
+    activeTransferGrants: HostChannels['activeTransferGrants'];
+    readyTransferIds: HostChannels['readyTransferIds'];
     fileStatusMetrics: () => SpaceFileStatusHostMetrics;
     reverifyOrganizerFiles: (itemIds?: string[]) => Promise<void>;
     invalidateOrganizerBinding: (itemId: string) => Promise<void>;
@@ -130,6 +134,17 @@ export async function startNativeSpaceHostWithDeps(
         void Promise.resolve(unlisten()).catch(() => {});
       } catch {}
     }
+  };
+  let organizer: Pick<HostDescriptor, 'organizerDeviceId' | 'organizerPublicKeyB64' | 'expiresAtMs'> | undefined;
+  const policy = createNativePolicy(deps.invoke);
+  const describe = policy.describe;
+  policy.describe = async id => {
+    const result = await describe(id);
+    if (!ended && result.spaceId === spaceId) {
+      const { organizerDeviceId, organizerPublicKeyB64, expiresAtMs } = result;
+      organizer = { organizerDeviceId, organizerPublicKeyB64, expiresAtMs };
+    }
+    return result;
   };
   const channels = hostCatalogChannels(
     spaceId,
@@ -167,6 +182,13 @@ export async function startNativeSpaceHostWithDeps(
       runOrganizerReverify: req => deps.invoke('spaces_host_file_status_reverify_organizer_run', req),
       onFileStatus: options?.onFileStatus,
     },
+    {
+      organizer: () => organizer,
+      owner: req => deps.invoke('spaces_host_direct_owner', req),
+      issue: req => deps.invoke('spaces_host_issue_direct_grant', req),
+      sign: req => deps.invoke('spaces_direct_sign', req),
+      redeem: req => deps.invoke('spaces_direct_redeem', req),
+    },
   );
   const startHost = deps.startHost ?? startSpaceHost;
   try {
@@ -190,7 +212,7 @@ export async function startNativeSpaceHostWithDeps(
     await deps.invoke('spaces_host_session_active', { spaceId, sessionId, active: true });
     sessionRegistered = true;
 
-    host = await startHost(spaceId, createNativePolicy(deps.invoke), event => {
+    host = await startHost(spaceId, policy, event => {
       if (event.type === 'ended') {
         ended = true;
         setSessionInactive();
@@ -228,6 +250,10 @@ export async function startNativeSpaceHostWithDeps(
       fileStatus: channels.fileStatus,
       allFileStatuses: channels.allFileStatuses,
       fileStatusMetrics: channels.fileStatusMetrics,
+      requestTransfer: channels.requestTransfer,
+      cancelTransfer: channels.cancelTransfer,
+      activeTransferGrants: channels.activeTransferGrants,
+      readyTransferIds: channels.readyTransferIds,
       reverifyOrganizerFiles: channels.reverifyOrganizerFiles,
       invalidateOrganizerBinding: channels.invalidateOrganizerBinding,
       revoke: peerId => activeHost.revoke(peerId),

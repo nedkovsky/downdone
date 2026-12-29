@@ -229,6 +229,7 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
         availabilityTracker: SharedSpaceFileAvailabilityTracker,
         organizerOnline: Bool? = nil,
         expectedPeerKeys: [String: String] = [:],
+        leaseDeadline: Int64? = nil,
         expectedBindingId: String? = nil,
         transferId: String = "xfer-\(UUID().uuidString.lowercased())",
         organizerIdentity: SharedSpaceDeviceIdentity,
@@ -292,7 +293,7 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
             contentVersion: fileMeta.contentVersion,
             transferId: transferId,
             issuedAtMs: nowMs,
-            expiresAtMs: try Self.grantDeadline(nowMs: nowMs, spaceExpiry: doc.space.expiresAtMs, limits: limits),
+            expiresAtMs: try Self.grantDeadline(nowMs: nowMs, spaceExpiry: min(doc.space.expiresAtMs ?? .max, leaseDeadline ?? .max), limits: limits),
             signatureB64: ""
         )
         return try organizerIdentity.signTransferGrant(unsigned)

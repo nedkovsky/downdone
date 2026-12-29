@@ -1,3 +1,4 @@
+pub mod direct;
 use crate::dto::{
     CommandError, HostRegistrationDto, SharedSpaceDetailDto, SharedSpaceInviteParsedDto,
     SharedSpaceItemDto, SharedSpaceMemberDto, SharedSpaceRelinkDto, SharedSpaceSummaryDto,

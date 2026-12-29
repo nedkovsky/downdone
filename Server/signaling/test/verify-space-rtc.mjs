@@ -1510,7 +1510,14 @@ try {
         return id;
       };
       assert.equal(await askTransfer(leg, 'org-file-1'), '', 'legacy must not send transfer requests');
+      fsHost.send('short-lease');
+      await fsHost.next(m => m.event === 'SHORT-LEASE');
       const firstId = await checkGrant(obs1, obs1Ready, owner1, ownerInfo, 'guest-file-1', 'v1-g1');
+      await Promise.all([obs1, owner1].map(async client => {
+        await client.next(m => m.event === 'TRANSFER-GRANT' && m.transferId === firstId);
+        await client.next(m => m.event === 'DIRECT-READY' && m.transferId === firstId);
+      }));
+      console.log('PASS Phase 7.3 renewal: both peers authenticated again under the original transfer ID');
       await checkActive(obs1, firstId);
       await checkActive(owner1, firstId);
       await checkActive(obs2);
@@ -1550,8 +1557,9 @@ try {
       assert.equal((await waitEnd(obs2, cappedId)).reason, 'denied', 'two concurrent grants per peer');
       await checkActive(obs2);
       await checkActive(fsHost, fromOrg, toOrg);
-      await cancelTransfer(fsHost, toOrg);
-      await waitEnd(owner1, toOrg);
+      fsHost.send('interrupt-direct ' + toOrg);
+      await Promise.all([waitEnd(owner1, toOrg), waitEnd(fsHost, toOrg)]);
+      console.log('PASS Phase 7.3 transport interruption: room and other grant stay active');
       await checkActive(owner1);
       await checkActive(fsHost, fromOrg);
       await checkActive(obs1, fromOrg);

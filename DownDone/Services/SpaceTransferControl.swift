@@ -5,6 +5,7 @@ import Foundation
 /// The receiver still verifies grant signatures against its pinned organizer.
 enum SpaceTransferControl: Sendable, Equatable {
     case subscribe
+    case renew(transferId: String, grantId: String)
     case subscribeDirect
     case connect(transferId: String, grantId: String, peerDeviceId: String)
     case request(transferId: String, itemId: String, contentVersion: String)
@@ -24,6 +25,10 @@ enum SpaceTransferControl: Sendable, Equatable {
         switch self {
         case .subscribe:
             frame["type"] = "SPACE_TRANSFER_SUBSCRIBE"
+        case let .renew(id, grant):
+            frame["type"] = "SPACE_TRANSFER_RENEW"
+            frame["transfer_id"] = id
+            frame["grant_id"] = grant
         case .subscribeDirect:
             frame["type"] = "SPACE_TRANSFER_DIRECT_SUBSCRIBE"
         case let .connect(transferId, grantId, peerDeviceId):
@@ -81,6 +86,8 @@ enum SpaceTransferControl: Sendable, Equatable {
             return .subscribe
         case "SPACE_TRANSFER_DIRECT_SUBSCRIBE" where frame.count == 2:
             return .subscribeDirect
+        case "SPACE_TRANSFER_RENEW" where frame.count == 4:
+            return try .renew(transferId: identifier(frame, "transfer_id"), grantId: identifier(frame, "grant_id"))
         case "SPACE_TRANSFER_CONNECT" where frame.count == 5:
             return try .connect(transferId: identifier(frame, "transfer_id"),
                                 grantId: identifier(frame, "grant_id"),
@@ -156,5 +163,19 @@ enum SpaceTransferControl: Sendable, Equatable {
             else if !inString && byte == 58 { count += 1 }
         }
         return count
+    }
+}
+
+extension SpaceTransferGrant {
+    var renewalTime: Int64 {
+        expiresAtMs - min(20_000, (expiresAtMs - issuedAtMs) / 5)
+    }
+
+    func scheduleRenewal(_ action: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        let delay = max(0, renewalTime - Int64(Date().timeIntervalSince1970 * 1000))
+        return Task {
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+            await action()
+        }
     }
 }

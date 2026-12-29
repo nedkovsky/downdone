@@ -706,6 +706,14 @@ pub fn run() {
             #[cfg(debug_assertions)]
             spaces_commands::spaces_guest_verify_owned_files,
             #[cfg(debug_assertions)]
+            spaces_commands::direct::spaces_host_direct_owner,
+            #[cfg(debug_assertions)]
+            spaces_commands::direct::spaces_host_issue_direct_grant,
+            #[cfg(debug_assertions)]
+            spaces_commands::direct::spaces_direct_sign,
+            #[cfg(debug_assertions)]
+            spaces_commands::direct::spaces_direct_redeem,
+            #[cfg(debug_assertions)]
             spaces_commands::spaces_host_file_status_open,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_file_status_close,

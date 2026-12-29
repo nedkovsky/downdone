@@ -2492,6 +2492,7 @@ extension SharedSpaceGuestSession {
         let grant: SpaceTransferGrant?
         let peerPublicKeyB64: String?
         let deadline: Task<Void, Never>
+        var renewal: Task<Void, Never>?
         var link: SpaceDirectLink?
         var ready = false
     }
@@ -2560,6 +2561,7 @@ extension SharedSpaceGuestSession {
     private func retireTransfer(_ id: String, reason: String, notifyHost: Bool) {
         guard let slot = transfers.removeValue(forKey: id) else { return }
         if let link = slot.link { Task { await link.close() } }
+        slot.renewal?.cancel()
         slot.deadline.cancel()
         if slot.owner == identity.deviceId, let grant = slot.grant {
             retiredTransfers[id] = grant.expiresAtMs
@@ -2626,8 +2628,13 @@ extension SharedSpaceGuestSession {
             let existing = transfers[id]
             if let accepted = existing?.grant {
                 guard accepted != grant || existing?.peerPublicKeyB64 != peerKey else { return }
-                retireTransfer(id, reason: "denied", notifyHost: true)
-                return
+                guard existing?.peerPublicKeyB64 == peerKey, accepted.grantId != grant.grantId,
+                      accepted.ownerDeviceId == grant.ownerDeviceId,
+                      accepted.requesterDeviceId == grant.requesterDeviceId,
+                      accepted.itemId == grant.itemId, accepted.contentVersion == grant.contentVersion,
+                      accepted.accessGeneration == grant.accessGeneration,
+                      grant.issuedAtMs < accepted.expiresAtMs, grant.expiresAtMs > accepted.expiresAtMs
+                else { return }
             }
             let now = Int64(Date().timeIntervalSince1970 * 1000)
             retiredTransfers = retiredTransfers.filter { $0.value > now }
@@ -2645,7 +2652,7 @@ extension SharedSpaceGuestSession {
                   let key = try? P2PCrypto.base64UrlDecode(peerKey), P2PCrypto.base64UrlEncode(key) == peerKey,
                   (try? P256.Signing.PublicKey(x963Representation: key)) != nil,
                   localOwner
-                    ? (existing == nil && transfers.count < Self.transferLimit && retiredTransfers[id] == nil &&
+                    ? (existing?.grant != nil || existing == nil && transfers.count < Self.transferLimit && retiredTransfers[id] == nil &&
                        retiredTransfers.count + transfers.count < Self.transferHistoryLimit)
                     : (existing?.owner == item.authorDeviceId && existing?.itemId == item.itemId &&
                        existing?.version == grant.contentVersion),
@@ -2659,6 +2666,8 @@ extension SharedSpaceGuestSession {
                 else { sendTransferControl(.cancel(transferId: id)) }
                 return
             }
+            existing?.renewal?.cancel()
+            if let link = existing?.link { Task { await link.close() } }
             existing?.deadline.cancel()
             transfers[id] = TransferSlot(
                 itemId: item.itemId, owner: item.authorDeviceId, version: grant.contentVersion,
@@ -2682,7 +2691,7 @@ extension SharedSpaceGuestSession {
             }
             transfers[id]?.link = link
             await link.start()
-        case .subscribe, .subscribeDirect, .request, .cancel:
+        case .renew, .subscribe, .subscribeDirect, .request, .cancel:
             break
         }
     }
@@ -2698,13 +2707,34 @@ extension SharedSpaceGuestSession {
         return transfers.compactMap { $0.value.ready ? $0.key : nil }
     }
 
+    private func finishDisconnectedLink(_ grant: SpaceTransferGrant) {
+        guard transfers[grant.transferId]?.grant == grant else { return }
+        retireTransfer(grant.transferId, reason: "disconnected", notifyHost: true)
+    }
+
+    private func renewDirect(_ grant: SpaceTransferGrant) {
+        reconcileTransfers()
+        guard let slot = transfers[grant.transferId], slot.ready, slot.grant == grant else { return }
+        sendTransferControl(.renew(transferId: grant.transferId, grantId: grant.grantId))
+    }
+
     private func directEvent(_ event: SpaceDirectEvent, grant: SpaceTransferGrant, peer: String) {
         let id = grant.transferId
         reconcileTransfers()
         guard directSubscribed, let slot = transfers[id], slot.grant == grant, slot.link != nil else { return }
         switch event {
         case .failed:
-            retireTransfer(id, reason: "disconnected", notifyHost: true)
+            // The remote endpoint may retire the old channel before the new grant arrives.
+            // Stop using it immediately, but do not cancel its replacement.
+            if slot.ready && grant.expiresAtMs - Int64(Date().timeIntervalSince1970 * 1000) <= 21_000 {
+                transfers[id]?.ready = false
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(1))
+                    await self?.finishDisconnectedLink(grant)
+                }
+            } else {
+                retireTransfer(id, reason: "disconnected", notifyHost: true)
+            }
         case .signal(let signal):
             guard signal.transferId == id, signal.grantId == grant.grantId,
                   let transport = catalogTransport, transport.isOpen,
@@ -2740,6 +2770,11 @@ extension SharedSpaceGuestSession {
                 }
             }
             transfers[id]?.ready = true
+            if grant.requesterDeviceId == identity.deviceId {
+                transfers[id]?.renewal = grant.scheduleRenewal { [weak self] in
+                    await self?.renewDirect(grant)
+                }
+            }
             directReadyHandler?(id)
         }
     }

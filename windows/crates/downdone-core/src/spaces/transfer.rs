@@ -324,6 +324,26 @@ impl<'a> SharedSpaceTransferEngine<'a> {
         organizer_identity: &SpaceDeviceIdentity,
         now_ms: i64,
     ) -> Result<SpaceTransferGrant, SharedSpaceTransferError> {
+        self.issue_verified_grant_for_peers(
+            space_id, item_id, requester_device_id, availability_tracker,
+            organizer_online, expected_binding_id, transfer_id, organizer_identity, now_ms, &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_verified_grant_for_peers(
+        &self,
+        space_id: &str,
+        item_id: &str,
+        requester_device_id: &str,
+        availability_tracker: &SpaceFileAvailabilityTracker,
+        organizer_online: Option<bool>,
+        expected_binding_id: Option<&str>,
+        transfer_id: Option<&str>,
+        organizer_identity: &SpaceDeviceIdentity,
+        now_ms: i64,
+        expected_keys: &[(&str, &str)],
+    ) -> Result<SpaceTransferGrant, SharedSpaceTransferError> {
         let _guard = self.store.catalog_lock.lock().expect("catalog lock");
         if self
             .store
@@ -338,6 +358,14 @@ impl<'a> SharedSpaceTransferEngine<'a> {
             .map_err(|e| SharedSpaceTransferError::IoFailed(e.to_string()))?
             .ok_or_else(|| SharedSpaceTransferError::Unauthorized("space_not_found".into()))?;
         let index = SpaceFileCatalogIndex::from_document(&doc, false);
+        // Pin both authenticated channels against the same locked document used for issuance.
+        if !expected_keys.is_empty() && (!super::host::is_local_organizer(&doc, organizer_identity)
+            || expected_keys.iter().any(|(peer, key)| {
+                !index.members_by_id.get(*peer).is_some_and(|member| member.public_key_b64 == *key)
+            }))
+        {
+            return Err(SharedSpaceTransferError::Unauthorized("peer_key_changed".into()));
+        }
         let resolution = availability_tracker.evaluate(
             item_id,
             &index,

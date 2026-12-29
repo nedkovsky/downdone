@@ -1820,6 +1820,7 @@ actor SharedSpaceHostSession {
             availabilityTracker: fileAvailabilityTracker,
             organizerOnline: fileAvailabilityTracker.isOrganizerOnline && organizerOnline != false,
             expectedPeerKeys: expectedPeerKeys,
+            leaseDeadline: shortLeaseDeadline(nowMs),
             expectedBindingId: expectedBindingId,
             transferId: transferId,
             organizerIdentity: identity,
@@ -1833,6 +1834,7 @@ actor SharedSpaceHostSession {
         let grant: SpaceTransferGrant
         let ownerKey: String
         let requesterKey: String
+        var renewal: Task<Void, Never>?
         var direct = false
         var offered = false
         var answered = false
@@ -1885,6 +1887,8 @@ actor SharedSpaceHostSession {
             guard let grant = transfers[transferId]?.grant,
                   id == grant.requesterDeviceId || id == grant.ownerDeviceId else { return }
             endTransfer(transferId, reason: "cancelled")
+        case let .renew(transferId, grantId):
+            renewTransfer(transferId, grantId: grantId, requester: id)
         case .subscribeDirect:
             if channel.transferSubscribed { channels[id]?.directSubscribed = true }
         case .connect, .grant, .ended:
@@ -1902,6 +1906,42 @@ actor SharedSpaceHostSession {
               channel.fileStatusSubscribed, channel.fileStatusGeneration == index.space.accessGeneration,
               channel.verifiedKey == member.publicKeyB64 else { return nil }
         return member.publicKeyB64
+    }
+
+    #if DEBUG
+    func interruptDirectForTesting(_ id: String) async {
+        await transfers[id]?.link?.interruptTransportForTesting()
+    }
+    private var shortLease = false
+    func shortenNextLeaseForTesting() { shortLease = true }
+    #endif
+
+    private func shortLeaseDeadline(_ now: Int64) -> Int64? {
+        #if DEBUG
+        if shortLease {
+            shortLease = false
+            return now + 4000
+        }
+        #endif
+        return nil
+    }
+
+    private func renewTransfer(_ id: String, grantId: String, requester: String) {
+        guard let old = transfers[id], old.direct, old.grant.grantId == grantId,
+              old.grant.requesterDeviceId == requester, let index = cachedFileIndex else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        guard now >= old.grant.renewalTime - 250 else { return }
+        revalidateTransfers(in: index, nowMs: now)
+        guard transfers[id] != nil, old.grant.expiresAtMs < (index.space.expiresAtMs ?? .max) else { return }
+        transfers[id] = nil
+        old.expiry.cancel()
+        old.renewal?.cancel()
+        if !startTransfer(id, requester: requester, itemId: old.grant.itemId, version: old.grant.contentVersion) {
+            for peer in [old.grant.ownerDeviceId, requester] {
+                _ = deliverTransfer(.ended(transferId: id, reason: "unavailable"), to: peer)
+            }
+        }
+        if let link = old.link { Task { await link.close() } }
     }
 
     private func startTransfer(_ id: String, requester: String, itemId: String, version: String) -> Bool {
@@ -2001,6 +2041,11 @@ actor SharedSpaceHostSession {
                 catch { endTransfer(id, reason: "denied"); return }
             }
             transfers[id]?.ready = true
+            if grant.requesterDeviceId == organizer {
+                transfers[id]?.renewal = grant.scheduleRenewal { [weak self] in
+                    await self?.renewTransfer(id, grantId: grant.grantId, requester: grant.requesterDeviceId)
+                }
+            }
             directReadyHandler?(id)
         }
     }
@@ -2050,6 +2095,7 @@ actor SharedSpaceHostSession {
     private func endTransfer(_ id: String, reason: String) {
         guard let transfer = transfers.removeValue(forKey: id) else { return }
         transfer.expiry.cancel()
+        transfer.renewal?.cancel()
         if let link = transfer.link { Task { await link.close() } }
         for peer in [transfer.grant.ownerDeviceId, transfer.grant.requesterDeviceId] {
             if !deliverTransfer(.ended(transferId: id, reason: reason), to: peer) { closeChannel(peer) }

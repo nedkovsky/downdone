@@ -160,7 +160,7 @@ actor SpaceDirectLink {
                     ready = true
                     await emit(.ready)
                 } else { throw SpaceDirectSignal.Bad.frame }
-            case .dataChannelClosed, .error: await fail()
+            case .dataChannelClosed, .error, .connectionStateChanged(.failed), .connectionStateChanged(.closed): await fail()
             default: break
             }
         } catch { await fail() }
@@ -171,6 +171,10 @@ actor SpaceDirectLink {
         close()
         await emit(.failed)
     }
+
+    #if DEBUG
+    func interruptTransportForTesting() { transport?.close() }
+    #endif
 
     func close() {
         closed = true

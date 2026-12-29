@@ -1,4 +1,5 @@
 import { createTransferGuest } from '../../../../../Server/signaling/public/assets/space-transfer.js';
+import type { DirectGrant } from '../../../../../Server/signaling/public/assets/space-direct.js';
 import { base64UrlEncode } from './crypto.ts';
 import { connectCursorGuest, type CursorEvent } from '../../../../../Server/signaling/public/assets/space-cursor.js';
 import { createCatalogReader, type SpaceCatalog } from '../../../../../Server/signaling/public/assets/space-catalog.js';
@@ -82,7 +83,15 @@ export interface SpaceGuestOwnerVerifier {
   }): Promise<FileStatusReportItem[]>;
 }
 
+interface DirectGrantSession {
+  guestSessionId: string;
+  spaceId: string;
+  grant: DirectGrant;
+}
+
 export interface SpaceGuestNativeAdapter extends SpaceGuestNativeAuthAdapter {
+  signDirect?(params: DirectGrantSession & { kind: string; payload: string; mid: string | null }): Promise<string>;
+  redeemDirect?(params: DirectGrantSession & { peerDeviceId: string }): Promise<void>;
   createOwnerVerifier(params: { guestSessionId: string; deviceId: string }): SpaceGuestOwnerVerifier;
 }
 
@@ -120,6 +129,8 @@ export function createTauriSpaceGuestAdapter(
 ): SpaceGuestNativeAdapter {
   return {
     beginSession: request => invokeFn('spaces_guest_session_begin', { request }),
+    signDirect: params => invokeFn('spaces_direct_sign', { ...params }),
+    redeemDirect: params => invokeFn('spaces_direct_redeem', { ...params }),
     signJoin: request => invokeFn('spaces_guest_sign_join', { request }),
     confirmAdmission: request => invokeFn('spaces_guest_confirm_admission', { request }),
     signAnswer: request => invokeFn('spaces_guest_sign_answer', { request }),
@@ -677,6 +688,14 @@ export function connectSpaceGuest(
       end('CHANNEL_CLOSED');
       return false;
     }
+    if (transfers) {
+      const invalidated = new Set(invalidateItems.map(item => item.item_id));
+      for (const grant of transfers.activeTransferGrants()) {
+        if (grant.owner_device_id === admittedDeviceId && invalidated.has(grant.item_id)) {
+          transfers.cancelTransfer(grant.transfer_id);
+        }
+      }
+    }
     if (jobs.length > 0) {
       launchOwnedVerification(jobs, generation, checkSessionId);
     }
@@ -763,6 +782,7 @@ export function connectSpaceGuest(
           if (ended) return;
           if (changed) {
             cancelOwnedVerifications(true);
+            if (activeTrustedSession) transfers?.configure(null);
             boundFileStatusSession = undefined;
           }
           const activeTrusted = activeTrustedSession;
@@ -784,6 +804,7 @@ export function connectSpaceGuest(
                 return;
               }
               boundFileStatusSession = { accessGeneration: gen, checkSessionId: sessId };
+              if (latestCatalog?.access_generation === gen) transfers?.configure(latestCatalog);
               scheduleOwnedFileVerificationIfNeeded();
             }).catch(() => {});
             return;
@@ -824,7 +845,10 @@ export function connectSpaceGuest(
           dragSubscriptionEpoch++;
         }
         const fsOk = fileStatuses?.sync(catalog) ?? false;
-        transfers?.configure(fsOk ? catalog : null);
+        const bound = !activeTrustedSession || (boundFileStatusSession &&
+          boundFileStatusSession.accessGeneration === catalog.access_generation &&
+          boundFileStatusSession.checkSessionId === fileStatuses?.currentCheckSessionId());
+        transfers?.configure(fsOk && bound ? catalog : null);
         if (!fsOk) {
           cancelOwnedVerifications(true);
         } else if (prevGen && prevGen !== catalog.access_generation) {
@@ -896,7 +920,19 @@ export function connectSpaceGuest(
       const peer = createPeer({ iceServers: event.iceServers });
       pc = peer;
       const key = event.signingKey;
-      if (key && !event.trustedSession) {
+      const trusted = event.trustedSession;
+      const directNative = trusted && nativeGuest?.signDirect && nativeGuest.redeemDirect &&
+        nativeGuest.bindFileStatusSession ? nativeGuest : undefined;
+      if ((key && !trusted) || directNative) {
+        function directSession(grant: DirectGrant): DirectGrantSession {
+          if (ended || !trusted || activeTrustedSession !== trusted || pc !== peer ||
+              channel?.readyState !== 'open' || !boundFileStatusSession ||
+              boundFileStatusSession.accessGeneration !== grant.access_generation ||
+              boundFileStatusSession.checkSessionId !== fileStatuses?.currentCheckSessionId()) {
+            throw new Error('Inactive direct transfer session');
+          }
+          return { spaceId: signal.spaceId, guestSessionId: trusted.guestSessionId, grant };
+        }
         transfers = createTransferGuest({
           spaceId: signal.spaceId, selfId: event.deviceId, organizerId: event.organizerId,
           organizerPublicKeyB64: event.organizerPublicKey, iceServers: event.iceServers, createPeer,
@@ -905,8 +941,24 @@ export function connectSpaceGuest(
             const author = latestCatalog?.items.find(row => row.item_id === id && row.kind === 'file')?.author_device_id;
             return typeof author === 'string' ? author : null;
           },
-          sign: async bytes => base64UrlEncode(new Uint8Array(await crypto.subtle.sign(
-            { name: 'ECDSA', hash: 'SHA-256' }, key, new Uint8Array(bytes)))),
+          async sign(bytes, grant) {
+            if (!directNative && key) {
+              return base64UrlEncode(new Uint8Array(await crypto.subtle.sign(
+                { name: 'ECDSA', hash: 'SHA-256' }, key, new Uint8Array(bytes))));
+            }
+            // IPC accepts only structured direct-link fields. Rust re-creates the signed bytes.
+            const parts = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+            if (!Array.isArray(parts) || parts.length !== 6 || !parts.every(part => typeof part === 'string') ||
+                parts[0] !== 'dd-space-direct-v1' || parts[1] !== grant.signature_b64 ||
+                parts[2] !== admittedDeviceId || !['offer', 'answer', 'ice', 'proof'].includes(parts[3])) {
+              throw new Error('Invalid direct signal');
+            }
+            return directNative!.signDirect!({
+              ...directSession(grant), kind: parts[3], payload: parts[4], mid: parts[5] || null,
+            });
+          },
+          redeem: directNative ? (grant, peerDeviceId) =>
+            directNative.redeemDirect!({ ...directSession(grant), peerDeviceId }) : undefined,
           send(frame) {
             const data = new TextEncoder().encode(JSON.stringify(frame));
             if (ended || pc !== peer || channel?.readyState !== 'open' ||

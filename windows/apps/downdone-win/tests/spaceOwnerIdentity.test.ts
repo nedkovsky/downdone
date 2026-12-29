@@ -604,3 +604,140 @@ test('trusted native route preserves move/zone/drag UInt64 signatures and SpaceG
   assert.match(panelSrc, /identityMode:\s*'auto'/);
   assert.match(panelSrc, /__TAURI_INTERNALS__/);
 });
+
+test('trusted direct owner and requester authenticate, renew once, reject stale IPC and never expose key bytes', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
+  const org = makeP256Identity('org'), source = makeP256Identity('source'), recipient = makeP256Identity('recipient');
+  const spaceId = 'space-owner-direct', generation = '9007199254741001', item = 'file-42';
+  const v = { transfer_control_version: 1 };
+  const peers = new Map<string, any>(), direct = new Map<string, any>(), ipc: any[] = [];
+  const waitFor = async (condition: () => boolean) => {
+    for (let i = 0; i < 500 && !condition(); ++i) await tick();
+    assert.ok(condition(), JSON.stringify([...peers.values()].map(p => p.sent.map(f => f.type))));
+  };
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  function makePeer(id: string) {
+    const pc: any = {
+      async createOffer() { return { type: 'offer', sdp: 'v=0\r\na=fingerprint:offer' }; },
+      async createAnswer() { return { type: 'answer', sdp: 'v=0\r\na=fingerprint:answer' }; },
+      async setLocalDescription() {},
+      createDataChannel(label) {
+        this.dc = { label, ordered: true, readyState: 'connecting', close() { this.readyState = 'closed'; } };
+        return this.dc;
+      },
+      async setRemoteDescription(desc) {
+        if (desc.type !== 'answer') return;
+        const other = direct.get(source.deviceId);
+        const a = this.dc, b = other.createDataChannel(a.label);
+        other.ondatachannel({ channel: b });
+        a.send = data => setImmediate(() => b.onmessage({ data: new Uint8Array(data).buffer }));
+        b.send = data => setImmediate(() => a.onmessage({ data: new Uint8Array(data).buffer }));
+        a.readyState = b.readyState = 'open';
+        a.onopen(); b.onopen();
+      },
+      close() { this.closed = true; },
+    };
+    direct.set(id, pc);
+    return pc;
+  }
+
+  for (const identity of [source, recipient]) {
+    const { deviceId } = identity;
+    const fake = makeFakeNativeGuestAdapter({ identity });
+    const tauri = createTauriSpaceGuestAdapter(async (command, args: any) => {
+      ipc.push({ deviceId, command, ...args });
+      if (command === 'spaces_direct_redeem') {
+        if (args.grant.grant_id === 'g2') await pending;
+        return;
+      }
+      assert.equal(command, 'spaces_direct_sign');
+      return identity.sign(JSON.stringify(['dd-space-direct-v1', args.grant.signature_b64, deviceId,
+        args.kind, args.payload, args.mid ?? '']));
+    });
+    fake.adapter.signDirect = tauri.signDirect;
+    fake.adapter.redeemDirect = tauri.redeemDirect;
+    const bus = new EventEmitter(), incoming = on(bus, 'join'), sent: any[] = [];
+    const socket: any = { send: data => bus.emit('join', JSON.parse(data)), close() {} };
+    const fromHost = msg => socket.onmessage({ data: JSON.stringify(msg) });
+    const catalogPc: any = { close() {} };
+    let first = true;
+    const guest = connectSpaceGuest(`https://dd.denbych.com/space/${spaceId}?i=test#${randomBytes(32).toString('base64url')}`,
+      deviceId, '0023', () => {}, () => first ? (first = false, catalogPc) : makePeer(deviceId),
+      () => socket, { nativeGuest: fake.adapter, identityMode: 'enroll' });
+    t.after(guest.close);
+    fromHost({ type: 'CHALLENGE', nonce: 'a'.repeat(64) });
+    await incoming.next();
+    fromHost({ type: 'SPACE_JOIN_PENDING', peerId: deviceId, iceServers: [] });
+    fromHost({ type: 'SPACE_ADMITTED', peerId: deviceId, role: 'member', organizerDeviceId: org.deviceId,
+      organizerPublicKeyB64: org.publicKeyB64 });
+    await waitFor(() => !!catalogPc.ondatachannel);
+    const dc: any = {
+      label: 'downdone-space-v1', ordered: true, maxRetransmits: null, maxPacketLifeTime: null, readyState: 'open',
+      close() { this.readyState = 'closed'; },
+      send(bytes) {
+        const msg = JSON.parse(new TextDecoder().decode(bytes));
+        sent.push(msg);
+        if (msg.type === 'SPACE_TRANSFER_SIGNAL') {
+          peers.get(deviceId === 'source' ? 'recipient' : 'source').publish(msg);
+        }
+      },
+    };
+    catalogPc.ondatachannel({ channel: dc });
+    const publish = msg => dc.onmessage({ data: toBuf(msg) });
+    peers.set(deviceId, { guest, publish, sent });
+    const header = { file_status_version: 1, access_generation: generation, space_id: spaceId };
+    publish({ ...header, ...v, type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, direct_link_version: 1,
+      revision: '1', offset: 0, space: { title: 'Direct', preferred_view: 'list' }, zones: [],
+      items: [{ item_id: item, kind: 'file', author_device_id: 'source', title: 'A', item_revision: '1', access_generation: generation }] });
+    assert.ok(!sent.some(m => m.type === 'SPACE_TRANSFER_SUBSCRIBE'));
+    publish({ ...header, type: 'SPACE_FILE_STATUS_SESSION', check_session_id: 'fchk-10' });
+    publish({ ...header, type: 'SPACE_FILE_STATUS_SNAPSHOT', snapshot_id: '1', status_seq: '1', page_index: 0, total_pages: 1,
+      entries: [{ item_id: item, content_version: 'v1', effective_availability: 'available', verification_state: 'verified', reason: 'available' }] });
+    await waitFor(() => sent.some(m => m.type === 'SPACE_TRANSFER_DIRECT_SUBSCRIBE'));
+  }
+  const a = peers.get('recipient'), b = peers.get('source');
+  const transfer = a.guest.requestTransfer(item);
+  assert.ok(transfer);
+  function issue(id: string) {
+    const raw = {
+      grant_id: id, space_id: spaceId, access_generation: generation, organizer_device_id: org.deviceId,
+      requester_device_id: 'recipient', owner_device_id: 'source', item_id: item, content_version: 'v1',
+      transfer_id: transfer, issued_at_ms: String(Date.now()), expires_at_ms: String(Date.now() + 10000),
+    };
+    const grant = { ...raw, signature_b64: org.sign('DownDone-Space-Grant-v1\0' + Object.values(raw).join('|')) };
+    for (const [p, remote] of [[b, recipient], [a, source]]) {
+      p.publish({ ...v, type: 'SPACE_TRANSFER_GRANT', grant, peer_public_key_b64: remote.publicKeyB64 });
+      p.publish({ ...v, type: 'SPACE_TRANSFER_CONNECT', transfer_id: transfer, grant_id: id, peer_device_id: remote.deviceId });
+    }
+  }
+  issue('g1');
+  await waitFor(() => a.guest.readyTransferIds()[0] === transfer && b.guest.readyTransferIds()[0] === transfer);
+  const old = [...direct.values()];
+  assert.deepEqual(ipc.filter(m => m.command === 'spaces_direct_redeem').map(m => m.deviceId), ['source']);
+  assert.ok(ipc.every(m => m.spaceId === spaceId && m.guestSessionId === 'gs-1' &&
+    m.grant.access_generation === generation && !('bytes' in m)));
+  assert.ok(ipc.some(m => m.kind === 'proof' && m.mid));
+  t.mock.timers.tick(7999);
+  assert.ok(!a.sent.some(f => f.type === 'SPACE_TRANSFER_RENEW'));
+  t.mock.timers.tick(1);
+  assert.deepEqual(a.sent.filter(f => f.type === 'SPACE_TRANSFER_RENEW'), [
+    { ...v, type: 'SPACE_TRANSFER_RENEW', transfer_id: transfer, grant_id: 'g1' },
+  ]);
+  assert.ok(!b.sent.some(f => f.type === 'SPACE_TRANSFER_RENEW'));
+  direct.get('source').dc.onclose();
+  assert.deepEqual(b.guest.readyTransferIds(), []);
+  issue('g2');
+  await waitFor(() => ipc.some(m => m.command === 'spaces_direct_redeem' && m.grant.grant_id === 'g2'));
+  assert.ok(old.every(pc => pc.closed));
+  assert.equal(a.guest.requestTransfer(item), transfer);
+  assert.equal(a.sent.filter(f => f.type === 'SPACE_TRANSFER_REQUEST').length, 1);
+  assert.deepEqual(b.guest.readyTransferIds(), []);
+  assert.equal(b.guest.cancelTransfer(transfer), true);
+  release();
+  await tick();
+  assert.deepEqual(b.guest.readyTransferIds(), []);
+  assert.deepEqual(b.guest.activeTransferGrants(), []);
+  a.guest.close();
+  assert.ok([...direct.values()].every(pc => pc.closed));
+});

@@ -254,6 +254,9 @@ pub struct GuestBindFileStatusResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestAuthorizedFileStatus {
+    pub role: SpaceRole,
+    pub answer_signed: bool,
+    pub access_generation: Option<u64>,
     pub epoch: u64,
     pub organizer_device_id: String,
     pub organizer_public_key_b64: String,
@@ -1473,7 +1476,7 @@ impl GuestSessionManager {
         space_id: &str,
         expected_file_status: Option<(u64, &str)>,
     ) -> Result<GuestAuthorizedFileStatus, GuestSessionError> {
-        let (origin, organizer, epoch, current_fs) = {
+        let (origin, organizer, epoch, current_fs, role, answer_signed) = {
             let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let session = map
                 .get(guest_session_id)
@@ -1491,12 +1494,16 @@ impl GuestSessionManager {
                     organizer,
                     epoch,
                     file_status,
+                    role,
+                    answer_signed,
                     ..
                 } => (
                     session.origin.clone(),
                     organizer.clone(),
                     *epoch,
                     file_status.clone(),
+                    *role,
+                    *answer_signed,
                 ),
                 _ => return Err(GuestSessionError::InvalidPhase),
             }
@@ -1504,6 +1511,7 @@ impl GuestSessionManager {
 
         self.verify_active_trust(store, identity, space_id, &origin, &organizer)?;
 
+        let access_generation = current_fs.as_ref().map(|(generation, _)| *generation);
         if let Some((exp_gen, exp_sess)) = expected_file_status {
             match current_fs {
                 Some((cur_gen, cur_sess)) if cur_gen == exp_gen && cur_sess == exp_sess => {}
@@ -1512,6 +1520,9 @@ impl GuestSessionManager {
         }
 
         Ok(GuestAuthorizedFileStatus {
+            role,
+            answer_signed,
+            access_generation,
             epoch,
             organizer_device_id: organizer.device_id,
             organizer_public_key_b64: organizer.public_key_b64,

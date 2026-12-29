@@ -1259,3 +1259,181 @@ test('Guest batch verification sends chunk in one IPC and discards hanging check
   const reports = sentToHost.map(d => decodeReportFrame(d, 8192)).filter(Boolean);
   assert.equal(reports.length, 0, 'stale report after binding fingerprint change must be discarded');
 });
+
+test('direct host binds signed grants to peers, renews guest links, redeems organizer proof and drops stale IPC', async t => {
+  const spaceId = 'room-direct';
+  const makeIdentity = async (id: string) => {
+    const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+    const key = Buffer.from(await crypto.subtle.exportKey('raw', pair.publicKey)).toString('base64url');
+    const sign = async (text: string) => Buffer.from(await crypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, enc.encode(text))).toString('base64url');
+    return { id, key, sign };
+  };
+  const [a, b, c, d] = await Promise.all(['org', 'owner', 'requester', 'observer'].map(makeIdentity));
+  const items = [a, b].map(p => ({ itemId: p.id + '-file', ownerId: p.id, contentVersion: 'v1', kind: 'file' as const }));
+  const fake = createFakeHostFileStatusPolicy({ spaceId, organizerId: a.id, items });
+  const sdp = 'v=0\r\na=fingerprint:sha-256 00\r\n';
+  const pcs: any[] = [];
+  const makePeer = () => {
+    const sent: any[] = [];
+    const dc: any = {
+      readyState: 'open', bufferedAmount: 0, ordered: true,
+      send: (bytes: Uint8Array) => sent.push(parseBytes(bytes)),
+      close() { this.readyState = 'closed'; },
+    };
+    const pc: any = {
+      dc, sent, sctp: { maxMessageSize: 32768 },
+      createDataChannel(label: string) { dc.label = label; return dc; },
+      async createOffer() { return { type: 'offer', sdp }; },
+      async createAnswer() { return { type: 'answer', sdp }; },
+      async setLocalDescription(desc: object) { this.localDescription = desc; },
+      async setRemoteDescription(desc: object) { this.remoteDescription = desc; },
+      async addIceCandidate() {},
+      close() { this.closed = true; },
+    };
+    pcs.push(pc);
+    return pc;
+  };
+  let seq = 0, redeemed = 0, corrupt = false;
+  let block: Promise<void> | undefined;
+  const channels = hostCatalogChannels(spaceId, { offer() {}, sendIce() {} },
+    async () => JSON.stringify({
+      type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, file_status_version: 1, transfer_control_version: 1,
+      direct_link_version: 1, space_id: spaceId, access_generation: '1', zones: [], items: [], revision: '1', offset: 0,
+    }), makePeer, undefined, undefined, undefined, undefined, undefined, undefined, fake.policy, {
+      organizer: () => ({ organizerDeviceId: a.id, organizerPublicKeyB64: a.key, expiresAtMs: null }),
+      owner: async ({ itemId }) => ({ ownerId: items.find(i => i.itemId === itemId)!.ownerId }),
+      async issue(req) {
+        await block;
+        const now = Date.now();
+        const grant = {
+          grant_id: 'g-' + ++seq, space_id: spaceId, access_generation: req.accessGeneration,
+          organizer_device_id: a.id, requester_device_id: req.requesterId, owner_device_id: req.ownerId,
+          item_id: req.itemId, content_version: req.contentVersion, transfer_id: req.transferId,
+          issued_at_ms: String(now), expires_at_ms: String(now + 120000),
+        };
+        const signature = await (corrupt ? c : a).sign('DownDone-Space-Grant-v1\0' + Object.values(grant).join('|'));
+        return { ...grant, signature_b64: signature };
+      },
+      sign: async ({ grant, kind, payload, mid }) =>
+        a.sign(JSON.stringify(['dd-space-direct-v1', grant.signature_b64, a.id, kind, payload, mid ?? ''])),
+      async redeem({ peerDeviceId, grant }) {
+        assert.equal(grant.owner_device_id, a.id);
+        assert.equal(peerDeviceId, c.id);
+        redeemed++;
+      },
+    });
+  t.after(channels.close);
+  channels.handle({ type: 'ready', inviteUrl: '', pin: '', iceServers: [] });
+  await channels.reverifyOrganizerFiles();
+  const control = (name: string, fields = {}) => ({ type: 'SPACE_TRANSFER_' + name, transfer_control_version: 1, ...fields });
+  const join = async (peer: typeof b, optIn = true) => {
+    channels.handle({ type: 'admitted', peerId: peer.id, publicKeyB64: peer.key, role: 'member' });
+    channels.handle({ type: 'answer', peerId: peer.id, sdp });
+    await tick();
+    const { dc, sent } = pcs.at(-1);
+    dc.onopen();
+    const send = (frame: object) => dc.onmessage({ data: toBuf(frame) });
+    await send({ type: 'SPACE_SYNC_REQUEST', catalog_version: 2 });
+    await send(parseBytes(encodeSubscribeFrame('1')!));
+    if (optIn) {
+      await send(control('SUBSCRIBE'));
+      await send(control('DIRECT_SUBSCRIBE'));
+    }
+    return { send, sent, dc };
+  };
+  const owner = await join(b);
+  const requester = await join(c);
+  const observer = await join(d, false);
+  const session = owner.sent.find((x: any) => x.type === FILE_STATUS_TYPES.SESSION);
+  const report = (sequence: string) => owner.send(parseBytes(encodeReportFrame({
+    space_id: spaceId, access_generation: '1', check_session_id: session.check_session_id,
+    reports: [{ item_id: 'owner-file', content_version: 'v1', check_sequence: sequence, health: 'available', checked_at_ms: Date.now() }],
+  })!));
+  await report('1');
+  const ask = (id: string, item = 'owner-file') =>
+    control('REQUEST', { transfer_id: id, item_id: item, content_version: 'v1' });
+  await observer.send(ask('legacy'));
+  await requester.send({ ...ask('malformed'), local_path: 'private' });
+  assert.equal(seq, 0);
+  corrupt = true;
+  await requester.send(ask('bad-signature'));
+  assert.equal(channels.activeTransferGrants().length, 0);
+  corrupt = false;
+  await requester.send(ask('xfer-1'));
+  await requester.send(ask('xfer-1'));
+  const [g] = channels.activeTransferGrants();
+  assert.equal(g.transfer_id, 'xfer-1');
+  assert.equal(seq, 2);
+  assert.equal(owner.sent.at(-1).peer_device_id, c.id);
+  assert.equal(requester.sent.at(-1).peer_device_id, b.id);
+  assert.equal(observer.sent.some((x: any) => x.type.startsWith('SPACE_TRANSFER_')), false);
+  assert.deepEqual(channels.readyTransferIds(), []);
+  assert.equal(pcs.length, 3, 'no organizer direct link for two guests');
+  const signal = async (peer: typeof c, grant: typeof g, kind: string) => ({
+    type: 'SPACE_TRANSFER_SIGNAL', transfer_id: grant.transfer_id, grant_id: grant.grant_id, kind, payload: sdp,
+    signature_b64: await peer.sign(JSON.stringify(['dd-space-direct-v1', grant.signature_b64, peer.id, kind, sdp, ''])),
+  });
+  const offer = await signal(c, g, 'offer');
+  await requester.send(await signal(d, g, 'offer'));
+  assert.equal(owner.sent.at(-1).type, 'SPACE_TRANSFER_CONNECT');
+  await requester.send(offer);
+  assert.deepEqual(owner.sent.at(-1), offer);
+  const answer = await signal(b, g, 'answer');
+  await owner.send(answer);
+  assert.deepEqual(requester.sent.at(-1), answer);
+  const renew = control('RENEW', { transfer_id: g.transfer_id, grant_id: g.grant_id });
+  await requester.send(renew);
+  assert.equal(seq, 2, 'early renewal ignored');
+  const now = Date.now;
+  try {
+    Date.now = () => Number(g.expires_at_ms) - 19_999;
+    await owner.send(renew);
+    assert.equal(seq, 2, 'only requester may renew');
+    await requester.send(renew);
+    const [replacement] = channels.activeTransferGrants();
+    assert.equal(replacement.transfer_id, g.transfer_id);
+    assert.notEqual(replacement.grant_id, g.grant_id);
+    await requester.send(offer);
+    assert.equal(owner.sent.at(-1).type, 'SPACE_TRANSFER_CONNECT', 'old SDP not relayed');
+    await owner.send(parseBytes(encodeInvalidateFrame({
+      space_id: spaceId, access_generation: '1', check_session_id: session.check_session_id,
+      items: [{ item_id: 'owner-file', min_check_sequence: '2' }],
+    })!));
+    assert.deepEqual(channels.activeTransferGrants(), []);
+  } finally { Date.now = now; }
+
+  const until = async (fn: () => boolean) => {
+    for (let i = 0; i < 200 && !fn(); i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(fn(), 'direct state timed out');
+  };
+  await requester.send(ask('org-xfer', 'org-file'));
+  const [local] = channels.activeTransferGrants();
+  await requester.send(await signal(c, local, 'offer'));
+  const pc = pcs.at(-1);
+  await until(() => pc.localDescription?.type === 'answer');
+  pc.dc.label = 'downdone-space-direct-v1';
+  pc.ondatachannel({ channel: pc.dc });
+  await until(() => pc.sent.length > 0);
+  const challenge = crypto.randomUUID();
+  const proof = await c.sign(JSON.stringify(['dd-space-direct-v1', local.signature_b64, c.id, 'proof', pc.sent[0][1], challenge]));
+  pc.dc.onmessage({ data: toBuf(['challenge', challenge]) });
+  pc.dc.onmessage({ data: toBuf(['proof', proof]) });
+  await until(() => channels.readyTransferIds().includes('org-xfer'));
+  assert.equal(redeemed, 1);
+  channels.cancelTransfer('org-xfer');
+  assert.equal(pc.closed, true);
+  await report('2');
+  const [id1, id2] = await Promise.all([channels.requestTransfer('owner-file'), channels.requestTransfer('owner-file')]);
+  assert.ok(id1 && id1 === id2);
+  await until(() => owner.sent.at(-1).kind === 'offer');
+  channels.cancelTransfer(id1);
+  const gate = Promise.withResolvers<void>();
+  block = gate.promise;
+  const delayed = requester.send(ask('pending'));
+  await tick();
+  channels.remove(c.id);
+  gate.resolve();
+  await delayed;
+  assert.deepEqual(channels.activeTransferGrants(), []);
+});

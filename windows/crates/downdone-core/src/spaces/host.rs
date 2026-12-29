@@ -276,6 +276,8 @@ pub fn catalog_page_for_request_with_cursor(
         frame["drag_version"] = json!(1);
         frame["zone_drag_version"] = json!(1);
         frame["file_status_version"] = json!(1);
+        frame["transfer_control_version"] = json!(1);
+        frame["direct_link_version"] = json!(1);
         frame["space_id"] = json!(space_id);
         frame["access_generation"] = json!(generation);
         frame["zones"] = json!([]);
@@ -2254,6 +2256,20 @@ impl HostFileStatusSession {
             used_check_session_ids: std::collections::HashSet::new(),
             metrics: HostFileStatusMetrics::default(),
         }
+    }
+
+    /// Returns the authenticated, currently connected peer's key for this generation.
+    pub fn direct_peer_key(&self, peer_id: &str, generation: u64) -> Option<&str> {
+        if self.stopped || self.cached_generation != Some(generation) {
+            return None;
+        }
+        if peer_id == self.organizer_device_id {
+            return self.cached_index.as_ref()?.members_by_id.get(peer_id)
+                .map(|member| member.public_key_b64.as_str());
+        }
+        self.peers.get(peer_id)
+            .filter(|binding| binding.access_generation == generation)
+            .map(|binding| binding.peer_key.as_str())
     }
 
     pub fn host_session_id(&self) -> &str {

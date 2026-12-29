@@ -1,4 +1,8 @@
 import {
+  createDirectLink, validateDirectSignal, verifyDirectSignal, verifyGrant,
+  type DirectSignal, type DirectGrant,
+} from '../../../../../Server/signaling/public/assets/space-direct.js';
+import {
   childDisplayPosition,
   createDragHost,
   decodeDragBegin,
@@ -55,6 +59,10 @@ type Channel = {
   cursorSupported?: boolean;
   dragSupported?: boolean;
   zoneDragSupported?: boolean;
+  transferSupported?: boolean;
+  transferSubscribed?: boolean;
+  directSupported?: boolean;
+  directSubscribed?: boolean;
   fileStatusSupported?: boolean;
   fileStatusSubscribed?: boolean;
   fileStatusCheckSessionId?: string;
@@ -290,6 +298,37 @@ export type FileStatusPolicy = {
   onFileStatus?: (event: SpaceFileStatusEvent) => void;
 };
 
+type DirectScope = { spaceId: string; hostSessionId: string };
+export type DirectHostPolicy = {
+  organizer(): { organizerDeviceId: string; organizerPublicKeyB64: string; expiresAtMs: number | null } | undefined;
+  owner(args: DirectScope & { itemId: string }): Promise<{ ownerId: string }>;
+  issue(args: DirectScope & {
+    requesterId: string; ownerId: string; requesterKey: string; ownerKey: string;
+    itemId: string; contentVersion: string; transferId: string; accessGeneration: string;
+  }): Promise<DirectGrant>;
+  sign(args: DirectScope & { grant: DirectGrant; kind: string; payload: string; mid: string | null }): Promise<string>;
+  redeem(args: DirectScope & { grant: DirectGrant; peerDeviceId: string }): Promise<void>;
+};
+
+function validControlId(value: unknown, limit = 128): value is string {
+  return typeof value === 'string' && !!value.trim() && value !== '.' && value !== '..' &&
+    !/[|/\\\x00-\x1f\x7f]/.test(value) && utf8Encode(value).length <= limit && utf8Decode(utf8Encode(value)) === value;
+}
+
+// Every inbound control or signal is a flat object. Count separators outside
+// string values to reject duplicate keys collapsed by JSON.parse.
+function readTransfer(data: ArrayBuffer): Record<string, unknown> | null {
+  if (data.byteLength > 32768) return null;
+  const text = utf8Decode(new Uint8Array(data));
+  if (!text.includes('SPACE_TRANSFER_')) return null;
+  const frame = JSON.parse(text);
+  if (typeof frame?.type !== 'string' || !frame.type.startsWith('SPACE_TRANSFER_')) return null;
+  if (frame.type !== 'SPACE_TRANSFER_SIGNAL' && data.byteLength > 8192) throw new Error('control too large');
+  const fields = text.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1;
+  if (fields !== Object.keys(frame).length) throw new Error('invalid control fields');
+  return frame;
+}
+
 export type DragPolicy = {
   target(request: DragTargetRequest): Promise<DragTargetInfo>;
   operationTargets?: (request: DragOperationTargetsRequest) => Promise<DragOperationTargetsInfo>;
@@ -491,6 +530,7 @@ export function hostCatalogChannels(
   cursorPolicy?: CursorPolicy,
   dragPolicy?: DragPolicy,
   fileStatusPolicy?: FileStatusPolicy,
+  directPolicy?: DirectHostPolicy,
 ) {
   const cursors = createSpaceCursorHost(spaceId, cursorPolicy);
   const dragEnabled = Boolean(dragPolicy && cursorPolicy && move);
@@ -557,7 +597,282 @@ export function hostCatalogChannels(
     return task;
   }
 
+  // Only the native store resolves ownership and issues grants. Never trust a peer-supplied owner.
+  type Slot = {
+    grant: DirectGrant; requester: Channel | undefined; owner: Channel | undefined;
+    requesterKey: string; ownerKey: string; expiry?: ReturnType<typeof setTimeout>;
+    renewal?: ReturnType<typeof setTimeout>; grace?: ReturnType<typeof setTimeout>;
+    link?: ReturnType<typeof createDirectLink>; direct: boolean; ready: boolean;
+    offered: boolean; answered: boolean; candidates: number;
+  };
+  const transfers = new Map<string, Slot>();
+  const pendingTransfers = new Map<string, { requester: string; item: string; result: Promise<string | null> }>();
+  function sendTransfer(peer: string, frame: object): boolean {
+    const channel = channels.get(peer);
+    if (closed || !channel?.transferSubscribed || channel.dc.readyState !== 'open') return false;
+    const bytes = utf8Encode(JSON.stringify(frame));
+    if (bytes.byteLength > channel.fileStatusMaxFrameBytes || channel.dc.bufferedAmount + bytes.byteLength > 524288) return false;
+    try { channel.dc.send(bytes); return true; } catch { return false; }
+  }
+  function sendEnd(peer: string, id: string, reason: string) {
+    if (peer !== directPolicy?.organizer()?.organizerDeviceId && !closed && channels.has(peer) &&
+        !sendTransfer(peer, { type: 'SPACE_TRANSFER_ENDED', transfer_control_version: 1, transfer_id: id, reason })) {
+      remove(peer);
+    }
+  }
+  function disposeSlot(slot: Slot) {
+    clearTimeout(slot.expiry);
+    clearTimeout(slot.renewal);
+    clearTimeout(slot.grace);
+    slot.link?.close();
+  }
+  function retire(slot: Slot, reason: string) {
+    const g = slot.grant;
+    if (transfers.get(g.transfer_id) !== slot) return;
+    transfers.delete(g.transfer_id);
+    disposeSlot(slot);
+    for (const peer of [g.requester_device_id, g.owner_device_id]) sendEnd(peer, g.transfer_id, reason);
+  }
+  function channelCurrent(peer: string, channel: Channel | undefined, generation: string) {
+    if (peer === directPolicy?.organizer()?.organizerDeviceId) return !channel;
+    return !!channel && channels.get(peer) === channel && channel.transferSubscribed &&
+      channel.dc.readyState === 'open' && channel.fileStatusGeneration === generation;
+  }
+  function liveSlot(slot: Slot) {
+    const g = slot.grant;
+    const status = fileStatus(g.item_id);
+    return !closed && transfers.get(g.transfer_id) === slot &&
+      status?.isOriginalVerified && status.contentVersion === g.content_version &&
+      g.access_generation === fileStatusGeneration && Date.now() >= Number(g.issued_at_ms) &&
+      Date.now() < Number(g.expires_at_ms) &&
+      channelCurrent(g.requester_device_id, slot.requester, g.access_generation) &&
+      channelCurrent(g.owner_device_id, slot.owner, g.access_generation);
+  }
+  function revalidateTransfers() {
+    for (const slot of [...transfers.values()]) if (!liveSlot(slot)) retire(slot, 'unavailable');
+  }
+  async function routeSignal(slot: Slot, sender: string, signal: DirectSignal): Promise<boolean> {
+    const g = slot.grant;
+    if (!slot.direct || !liveSlot(slot) || signal.grant_id !== g.grant_id ||
+        (sender !== g.requester_device_id && sender !== g.owner_device_id)) return false;
+    const requester = sender === g.requester_device_id;
+    try {
+      await verifyDirectSignal(signal, g, sender, requester ? slot.requesterKey : slot.ownerKey);
+    } catch { return false; }
+    if (!liveSlot(slot)) return false;
+    switch (signal.kind) {
+      case 'offer':
+        if (slot.offered) return false;
+        slot.offered = true; break;
+      case 'answer':
+        if (!slot.offered || slot.answered) return false;
+        slot.answered = true; break;
+      case 'ice':
+        if (++slot.candidates > 128) return false;
+        break;
+    }
+    const target = requester ? g.owner_device_id : g.requester_device_id;
+    if (target === g.organizer_device_id) {
+      slot.link?.receive(signal);
+    } else if (!sendTransfer(target, signal)) {
+      retire(slot, 'disconnected');
+      return false;
+    }
+    return true;
+  }
+  function renewalAt(g: DirectGrant) {
+    const expires = Number(g.expires_at_ms);
+    return expires - Math.min(20_000, Math.floor((expires - Number(g.issued_at_ms)) / 5));
+  }
+  async function renew(slot: Slot) {
+    const g = slot.grant;
+    if (!liveSlot(slot) || !slot.direct || (slot.link ? !slot.ready : !slot.answered) ||
+        Date.now() < renewalAt(g)) return;
+    const result = await beginTransfer(g.requester_device_id, g.transfer_id, g.item_id, g.content_version, slot);
+    if (!result) retire(slot, 'denied');
+  }
+  function startOrganizerLink(slot: Slot, peer: string, key: string) {
+    const g = slot.grant;
+    const local = g.organizer_device_id;
+    const policy = directPolicy!;
+    const scope = { spaceId, hostSessionId, grant: g };
+    const ready = async () => {
+      if (!liveSlot(slot) || slot.ready) return;
+      if (local === g.owner_device_id) await policy.redeem({ ...scope, peerDeviceId: peer });
+      if (!liveSlot(slot) || slot.grace) return;
+      slot.ready = true;
+      if (local === g.requester_device_id) {
+        slot.renewal = setTimeout(() => void renew(slot), Math.max(0, renewalAt(g) - Date.now()));
+      }
+    };
+    slot.link = createDirectLink({
+      grant: g, selfId: local, peerPublicKeyB64: key, iceServers: iceServers!, createPeer,
+      sign: async bytes => {
+        const [domain, signature, sender, kind, payload, mid] = JSON.parse(utf8Decode(bytes));
+        if (!liveSlot(slot) || domain !== 'dd-space-direct-v1' || signature !== g.signature_b64 ||
+            sender !== local) throw new Error('stale direct link');
+        const signed = await policy.sign({ ...scope, kind, payload, mid: mid || null });
+        if (!liveSlot(slot)) throw new Error('stale direct link');
+        return signed;
+      },
+      send: frame => routeSignal(slot, local, frame),
+      onReady: () => { void ready().catch(() => retire(slot, 'denied')); },
+      onFail: () => {
+        if (slot.ready && liveSlot(slot) && Date.now() >= renewalAt(g) - 1000) {
+          slot.ready = false;
+          slot.grace = setTimeout(() => retire(slot, 'disconnected'), 1000);
+        } else retire(slot, 'disconnected');
+      },
+    });
+    slot.link.start();
+  }
+  function installTransfer(slot: Slot, previous?: Slot) {
+    const g = slot.grant;
+    const parties = [g.owner_device_id, g.requester_device_id];
+    if (previous) disposeSlot(previous);
+    transfers.set(g.transfer_id, slot);
+    slot.expiry = setTimeout(() => retire(slot, 'expired'), Math.max(0, Number(g.expires_at_ms) - Date.now()));
+    try {
+      for (const party of parties) {
+        if (party === g.organizer_device_id) continue;
+        if (!sendTransfer(party, { type: 'SPACE_TRANSFER_GRANT', transfer_control_version: 1, grant: g,
+          peer_public_key_b64: party === g.owner_device_id ? slot.requesterKey : slot.ownerKey })) {
+          retire(slot, 'disconnected');
+          return false;
+        }
+      }
+      if (slot.direct) {
+        for (const party of parties) {
+          const peer = party === g.owner_device_id ? g.requester_device_id : g.owner_device_id;
+          if (party === g.organizer_device_id) {
+            startOrganizerLink(slot, peer, party === g.owner_device_id ? slot.requesterKey : slot.ownerKey);
+          } else if (!sendTransfer(party, { type: 'SPACE_TRANSFER_CONNECT', transfer_control_version: 1,
+            transfer_id: g.transfer_id, grant_id: g.grant_id, peer_device_id: peer })) {
+            retire(slot, 'disconnected');
+            return false;
+          }
+        }
+      }
+      return true;
+    } catch { retire(slot, 'disconnected'); return false; }
+  }
+  function beginTransfer(requesterId: string, transferId: string, itemId: string, contentVersion: string, previous?: Slot) {
+    const policy = directPolicy;
+    const org = policy?.organizer();
+    const generation = fileStatusGeneration;
+    const requester = channels.get(requesterId);
+    const requestKey = requester?.peerKey ?? org?.organizerPublicKeyB64;
+    const initial = lastPublicFileStatuses.get(itemId);
+    if (!org || !policy || !generation || !requestKey || !initial || !fileStatus(itemId)?.isOriginalVerified ||
+        initial.content_version !== contentVersion || pendingTransfers.has(transferId) || pendingTransfers.size >= 16 ||
+        !channelCurrent(requesterId, requester, generation)) return Promise.resolve(null);
+    const pending = { requester: requesterId, item: itemId, result: Promise.resolve<string | null>(null) };
+    pendingTransfers.set(transferId, pending);
+    const issue = async () => {
+      const { ownerId } = await policy.owner({ spaceId, hostSessionId, itemId });
+      const owner = channels.get(ownerId);
+      const ownerKey = owner?.peerKey ?? org.organizerPublicKeyB64;
+      const current = () => {
+        if (closed || !ownerId || requesterId === ownerId || !ownerKey || fileStatusGeneration !== generation ||
+            pendingTransfers.get(transferId) !== pending || lastPublicFileStatuses.get(itemId) !== initial ||
+            !channelCurrent(requesterId, requester, generation) || !channelCurrent(ownerId, owner, generation) ||
+            transfers.get(transferId) !== previous) return false;
+        if (previous) return liveSlot(previous) && previous.grant.owner_device_id === ownerId &&
+          previous.requesterKey === requestKey && previous.ownerKey === ownerKey;
+        if (transfers.size >= 6) return false;
+        let owners = 0, requesters = 0;
+        for (const { grant: g } of transfers.values()) {
+          if (g.item_id === itemId && g.requester_device_id === requesterId) return false;
+          if ([g.owner_device_id, g.requester_device_id].includes(ownerId)) owners++;
+          if ([g.owner_device_id, g.requester_device_id].includes(requesterId)) requesters++;
+        }
+        return owners < 2 && requesters < 2;
+      };
+      if (!current()) return null;
+      const grant = Object.freeze({ ...await policy.issue({ spaceId, hostSessionId, requesterId,
+        ownerId, requesterKey: requestKey, ownerKey, itemId, contentVersion, transferId, accessGeneration: generation }) });
+      if (!current()) return null;
+      await verifyGrant(grant, org.organizerPublicKeyB64);
+      if (!current() || grant.space_id !== spaceId || grant.access_generation !== generation ||
+          grant.organizer_device_id !== org.organizerDeviceId || grant.requester_device_id !== requesterId ||
+          grant.owner_device_id !== ownerId || grant.item_id !== itemId || grant.content_version !== contentVersion ||
+          grant.transfer_id !== transferId || grant.grant_id === previous?.grant.grant_id ||
+          Date.now() < Number(grant.issued_at_ms) || Date.now() >= Number(grant.expires_at_ms) ||
+          (org.expiresAtMs != null && Number(grant.expires_at_ms) > org.expiresAtMs) ||
+          (previous && Number(grant.expires_at_ms) <= Number(previous.grant.expires_at_ms))) return null;
+      const direct = (!owner || owner.directSubscribed === true) && (!requester || requester.directSubscribed === true);
+      const slot: Slot = { grant, owner, requester, ownerKey, requesterKey: requestKey, direct,
+        ready: false, offered: false, answered: false, candidates: 0 };
+      return installTransfer(slot, previous) ? transferId : null;
+    };
+    pending.result = issue().catch(() => null).finally(() => {
+      if (pendingTransfers.get(transferId) === pending) pendingTransfers.delete(transferId);
+    });
+    return pending.result;
+  }
+  function requestTransfer(itemId: string): Promise<string | null> {
+    revalidateTransfers();
+    const self = directPolicy?.organizer()?.organizerDeviceId;
+    const live = fileStatus(itemId);
+    if (!self || !live?.isOriginalVerified) return Promise.resolve(null);
+    for (const { grant: g } of transfers.values()) {
+      if (g.requester_device_id === self && g.item_id === itemId) return Promise.resolve(g.transfer_id);
+    }
+    for (const pending of pendingTransfers.values()) {
+      if (pending.requester === self && pending.item === itemId) return pending.result;
+    }
+    return beginTransfer(self, 'xfer-' + crypto.randomUUID(), itemId, live.contentVersion);
+  }
+  function cancelTransfer(id: string) {
+    pendingTransfers.delete(id);
+    const slot = transfers.get(id);
+    if (slot) retire(slot, 'cancelled');
+  }
+  function activeTransferGrants() {
+    revalidateTransfers();
+    return [...transfers.values()].map(slot => slot.grant);
+  }
+  function readyTransferIds() {
+    revalidateTransfers();
+    return [...transfers.values()].filter(slot => slot.ready).map(slot => slot.grant.transfer_id);
+  }
+  async function processTransfer(sender: string, ch: Channel, frame: Record<string, unknown>) {
+    if (closed || channels.get(sender) !== ch || !ch.transferSupported || !ch.fileStatusSubscribed ||
+        ch.fileStatusGeneration !== fileStatusGeneration) return;
+    if (validateDirectSignal(frame)) {
+      const slot = transfers.get(frame.transfer_id);
+      if (slot) await routeSignal(slot, sender, frame);
+      return;
+    }
+    if (frame.transfer_control_version !== 1) return;
+    const count = Object.keys(frame).length;
+    if (count === 2 && ch.completed && ch.sentGeneration === fileStatusGeneration) {
+      if (frame.type === 'SPACE_TRANSFER_SUBSCRIBE') ch.transferSubscribed = true;
+      if (frame.type === 'SPACE_TRANSFER_DIRECT_SUBSCRIBE' && ch.transferSubscribed && ch.directSupported) {
+        ch.directSubscribed = true;
+      }
+      return;
+    }
+    const id = frame.transfer_id;
+    if (!ch.transferSubscribed || !validControlId(id)) return;
+    const slot = transfers.get(id);
+    if (frame.type === 'SPACE_TRANSFER_CANCEL' && count === 3) {
+      if (slot && (slot.requester === ch || slot.owner === ch)) retire(slot, 'cancelled');
+      if (pendingTransfers.get(id)?.requester === sender) pendingTransfers.delete(id);
+    } else if (frame.type === 'SPACE_TRANSFER_RENEW' && count === 4 && slot?.requester === ch &&
+               slot.grant.grant_id === frame.grant_id) {
+      await renew(slot);
+    } else if (frame.type === 'SPACE_TRANSFER_REQUEST' && count === 5 &&
+               validControlId(frame.item_id) && validControlId(frame.content_version, 256)) {
+      if (slot?.requester === ch) return;
+      if (!await beginTransfer(sender, id, frame.item_id, frame.content_version) &&
+          channels.get(sender) === ch) sendEnd(sender, id, 'denied');
+    }
+  }
+
   function resetSubscriberFileStatus(ch: Channel) {
+    ch.transferSubscribed = false;
+    ch.directSubscribed = false;
     ch.fileStatusSubscribed = false;
     ch.fileStatusCheckSessionId = undefined;
     ch.fileStatusGeneration = undefined;
@@ -585,6 +900,7 @@ export function hostCatalogChannels(
       lastPublicFileStatuses.delete(id);
     }
 
+    revalidateTransfers();
     let targetLimit: number = FILE_STATUS_LIMITS.maxFrameBytes;
     const subscriberIds = [...channels.keys()];
     for (const id of subscriberIds) {
@@ -820,6 +1136,7 @@ export function hostCatalogChannels(
         }
       }
       lastPublicFileStatuses.clear();
+      revalidateTransfers();
       const liveMap: Record<string, SpaceLiveFileStatus> = Object.create(null);
       for (const entry of result.snapshotEntries) {
         if (!isValidPublicEntry(entry)) continue;
@@ -1178,6 +1495,12 @@ export function hostCatalogChannels(
     const old = channels.get(id);
     if (!old) return;
     channels.delete(id);
+    for (const [key, pending] of pendingTransfers) {
+      if (pending.requester === id) pendingTransfers.delete(key);
+    }
+    for (const slot of [...transfers.values()]) {
+      if (slot.owner === old || slot.requester === old) retire(slot, 'disconnected');
+    }
     if (fileStatusEnabled && old.fileStatusCheckSessionId && !closed) {
       const oldBinding = old.binding;
       void enqueueFileStatusMutation(async () => {
@@ -1848,9 +2171,12 @@ export function hostCatalogChannels(
           (snapshot.zone_commands_version !== undefined && snapshot.zone_commands_version !== 1) ||
           (snapshot.drag_version !== undefined && snapshot.drag_version !== 1) ||
           (snapshot.zone_drag_version !== undefined && snapshot.zone_drag_version !== 1) ||
+          (snapshot.transfer_control_version !== undefined && snapshot.transfer_control_version !== 1) ||
+          (snapshot.direct_link_version !== undefined && snapshot.direct_link_version !== 1) ||
           (snapshot.file_status_version !== undefined && snapshot.file_status_version !== 1))) return stop();
       if (version === 1 && (snapshot.catalog_version === 2 || snapshot.zones !== undefined ||
           snapshot.zone_commands_version !== undefined || snapshot.drag_version !== undefined ||
+          snapshot.transfer_control_version !== undefined || snapshot.direct_link_version !== undefined ||
           snapshot.zone_drag_version !== undefined || snapshot.file_status_version !== undefined)) return stop();
       const { next } = snapshot;
       if (next !== undefined && (!Number.isSafeInteger(next) || next <= snapshot.offset ||
@@ -1858,6 +2184,15 @@ export function hostCatalogChannels(
       let stripped = false;
       if (!fileStatusEnabled && snapshot.file_status_version !== undefined) {
         delete snapshot.file_status_version;
+        stripped = true;
+      }
+      if ((!directPolicy?.organizer() || snapshot.file_status_version !== 1) &&
+          snapshot.transfer_control_version !== undefined) {
+        delete snapshot.transfer_control_version;
+        stripped = true;
+      }
+      if (snapshot.transfer_control_version !== 1 && snapshot.direct_link_version !== undefined) {
+        delete snapshot.direct_link_version;
         stripped = true;
       }
       if (!dragEnabled && (snapshot.drag_version !== undefined || snapshot.zone_drag_version !== undefined)) {
@@ -1898,6 +2233,14 @@ export function hostCatalogChannels(
       channel.fileStatusSupported = fileStatusEnabled && version === 2 &&
         snapshot.file_status_version === 1 &&
         (snapshot.offset === 0 || channel.fileStatusSupported === true);
+      channel.transferSupported = channel.fileStatusSupported && snapshot.transfer_control_version === 1 &&
+        (snapshot.offset === 0 || channel.transferSupported === true);
+      channel.directSupported = channel.transferSupported && snapshot.direct_link_version === 1 &&
+        (snapshot.offset === 0 || channel.directSupported === true);
+      if (!channel.transferSupported || (channel.fileStatusGeneration !== undefined &&
+          channel.fileStatusGeneration !== snapshot.access_generation)) channel.transferSubscribed = false;
+      if (!channel.transferSubscribed || !channel.directSupported) channel.directSubscribed = false;
+      revalidateTransfers();
       if (!channel.fileStatusSupported && channel.fileStatusSubscribed) {
         resetSubscriberFileStatus(channel);
       }
@@ -1989,6 +2332,11 @@ export function hostCatalogChannels(
             return;
           }
           applyBackendMetrics(res.metrics);
+          if (still.fileStatusCheckSessionId && still.fileStatusCheckSessionId !== res.checkSessionId) {
+            still.transferSubscribed = false;
+            still.directSubscribed = false;
+            revalidateTransfers();
+          }
           still.fileStatusMaxFrameBytes = maxNegotiated;
           still.fileStatusCheckSessionId = res.checkSessionId;
           still.fileStatusGeneration = res.accessGeneration;
@@ -2115,10 +2463,14 @@ export function hostCatalogChannels(
       // Route SPACE_FILE_STATUS_* frames BEFORE the 4 KiB / 16-frame catalog guard
       // so 32 KiB report batches never close the channel or stall catalog/drag frames.
       const fileStatusType = peekFileStatusMessageType(data, FILE_STATUS_LIMITS.maxFrameBytes);
-      if (fileStatusType !== null) {
+      let transfer: Record<string, unknown> | null = null;
+      if (fileStatusType === null) {
+        try { transfer = readTransfer(data); } catch { return stop(); }
+      }
+      if (fileStatusType !== null || transfer) {
         const ch = channels.get(peerId);
         // A lost invalidation could leave a replaced original marked available.
-        if (ch && ch.fileStatusQueuedFrames >= 128 && fileStatusType === FILE_STATUS_TYPES.INVALIDATE) {
+        if (ch && ch.fileStatusQueuedFrames >= 128 && (transfer || fileStatusType === FILE_STATUS_TYPES.INVALIDATE)) {
           fileStatusMetricsState.rejectedReports += 1;
           return stop();
         }
@@ -2130,7 +2482,7 @@ export function hostCatalogChannels(
         }
         ch.fileStatusQueuedFrames += 1;
         ch.fileStatusChain = ch.fileStatusChain
-          .then(() => processFileStatusFrame(fileStatusType, data))
+          .then(() => transfer ? processTransfer(peerId, ch, transfer) : processFileStatusFrame(fileStatusType!, data))
           .catch(() => {})
           .finally(() => {
             const cur = channels.get(peerId);
@@ -2477,6 +2829,8 @@ export function hostCatalogChannels(
 
   function close() {
     closed = true;
+    pendingTransfers.clear();
+    for (const slot of [...transfers.values()]) retire(slot, 'disconnected');
     clearDragTimer();
     recordToken(dragHost.lastToken);
     for (const grant of dragHost.clear()) releaseDrag(grant);
@@ -2544,6 +2898,7 @@ export function hostCatalogChannels(
     fileStatus,
     allFileStatuses,
     fileStatusMetrics,
+    requestTransfer, cancelTransfer, activeTransferGrants, readyTransferIds,
     reverifyOrganizerFiles,
     invalidateOrganizerBinding,
     lastDragToken: () => dragHost.lastToken,

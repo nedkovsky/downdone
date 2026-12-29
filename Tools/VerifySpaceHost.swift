@@ -596,6 +596,11 @@ struct VerifySpaceHost {
                 await host.cancelTransfer(transferId: transferId)
                 try reply(["event": "TRANSFER-CANCEL", "transferId": transferId])
                 continue
+            case let line where line.hasPrefix("interrupt-direct "):
+                await host.interruptDirectForTesting(String(line.dropFirst("interrupt-direct ".count)))
+            case "short-lease":
+                await host.shortenNextLeaseForTesting()
+                try reply(["event": "SHORT-LEASE"])
             case "active-transfers":
                 let ids = await host.activeTransferGrants().map(\.transferId).sorted()
                 let ready = await host.readyTransferIds().sorted()

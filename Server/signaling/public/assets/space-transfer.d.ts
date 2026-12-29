@@ -1,6 +1,7 @@
 export function createTransferGuest(options: {
   spaceId: string; selfId: string; organizerId: string; organizerPublicKeyB64: string;
-  iceServers: RTCIceServer[]; sign(bytes: Uint8Array): Promise<string>;
+  iceServers: RTCIceServer[]; sign(bytes: Uint8Array, grant: Readonly<Record<string, string>>): Promise<string>;
+  redeem?(grant: Readonly<Record<string, string>>, peerDeviceId: string): Promise<void>;
   send(frame: Record<string, unknown>): boolean | void;
   status(id: string): {isOriginalVerified: boolean; contentVersion: string} | null | undefined;
   owner(id: string): string | null | undefined;

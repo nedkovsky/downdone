@@ -2176,7 +2176,14 @@ try {
       console.log('PASS Part 2F.3: late-joining space-app.js receives full current verified snapshot');
 
       // Open one direct guest pair, cancel it, then leave two independent pairs open.
+      fsHost.send('short-lease');
+      await fsHost.next(m => m.event === 'SHORT-LEASE');
       const cancelled = await openBrowserLink(obs1Tab, 'guest-file-1', owner1);
+      const renewed = await owner1.next(m => m.transferId === cancelled &&
+        ['DIRECT-READY', 'TRANSFER-END'].includes(m.event));
+      assert.equal(renewed.event, 'DIRECT-READY', 'renewed grant authenticates again');
+      await waitBrowserLinks(obs1Tab, cancelled);
+      console.log('PASS Part 2F renewal: Chrome retains transfer ID across reauthentication');
       await checkSwiftLinks(fsHost, [cancelled], []);
       await waitBrowserLinks(obs2Tab);
       await callTransfer(obs1Tab, 'cancelTransfer', cancelled);
