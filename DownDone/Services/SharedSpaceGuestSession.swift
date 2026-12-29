@@ -40,6 +40,12 @@ actor SharedSpaceGuestSession {
     private var stopped: String?
     private var timeout: Task<Void, Never>?
     private var organizer: String?
+    private var organizerPublicKey: String?
+    private var transferHandler: (@Sendable (SpaceTransferControl) -> Void)?
+    private var transferSubscribed = false
+    private var transfers: [String: TransferSlot] = [:]
+    // Prevent delayed duplicates of cancelled inbound grants from reopening a slot.
+    private var retiredTransfers: [String: Int64] = [:]
     private var challenge: String?
     private var catalogTransport: (any P2PDataChannelTransport)?
     private var cursorHandler: (@Sendable (String, SpaceCursor.Frame?) -> Void)?
@@ -174,6 +180,7 @@ actor SharedSpaceGuestSession {
         timeout?.cancel()
         credentials = nil
         organizer = nil
+        organizerPublicKey = nil
         resetFileStatusState(reason: Self.mapEndReasonToAvailabilityReason(reason))
         resetZoneState()
         socket.cancel(with: .goingAway, reason: nil)
@@ -278,6 +285,7 @@ actor SharedSpaceGuestSession {
                           let role = SpaceRole(rawValue: msg["role"] as? String ?? ""), role != .organizer
                     else { throw Failure.invalidMessage }
                     organizer = id
+                    organizerPublicKey = key
                     timeout?.cancel()
                     await onEvent(.admitted(Admission(role: role, identity: identity, organizerId: id,
                                                       organizerPublicKey: key, iceServers: iceServers)))
@@ -406,6 +414,7 @@ extension SharedSpaceGuestSession {
         let supportsDrag: Bool
         let supportsZoneDrag: Bool
         let supportsFileStatus: Bool
+        let supportsTransferControl: Bool
 
         init(
             revision: UInt64,
@@ -417,7 +426,7 @@ extension SharedSpaceGuestSession {
             accessGeneration: UInt64?,
             supportsZoneCommands: Bool = false, supportsCursors: Bool = false,
             supportsDrag: Bool = false, supportsZoneDrag: Bool = false,
-            supportsFileStatus: Bool = false
+            supportsFileStatus: Bool = false, supportsTransferControl: Bool = false
         ) {
             self.revision = revision
             self.title = title
@@ -431,6 +440,7 @@ extension SharedSpaceGuestSession {
             self.supportsDrag = supportsDrag
             self.supportsZoneDrag = supportsZoneDrag
             self.supportsFileStatus = supportsFileStatus
+            self.supportsTransferControl = supportsTransferControl && supportsFileStatus
         }
     }
 
@@ -476,6 +486,7 @@ extension SharedSpaceGuestSession {
         let dragVersion: OptionalZoneCommandsVersion?
         let zoneDragVersion: OptionalZoneCommandsVersion?
         let fileStatusVersion: OptionalZoneCommandsVersion?
+        let transferControlVersion: OptionalZoneCommandsVersion?
         let zones: [CatalogZone]?
         let spaceId, accessGeneration: String?
     }
@@ -496,6 +507,7 @@ extension SharedSpaceGuestSession {
         private var draftDrag = false
         private var draftZoneDrag = false
         private var draftFileStatus = false
+        private var draftTransferControl = false
         private var ids = Set<String>()
         private var zoneIds = Set<String>()
         private var items = [CatalogItem]()
@@ -542,6 +554,7 @@ extension SharedSpaceGuestSession {
                     draftDrag = false
                     draftZoneDrag = false
                     draftFileStatus = false
+                    draftTransferControl = false
                     ids.removeAll()
                     zoneIds.removeAll()
                     items.removeAll()
@@ -559,11 +572,13 @@ extension SharedSpaceGuestSession {
                 draftDrag = true
                 draftZoneDrag = true
                 draftFileStatus = true
+                draftTransferControl = true
                 draftZoneCommands = (frame.catalogVersion == 2) && (frame.zoneCommandsVersion?.isV1 == true)
             }
             draftCursors = draftCursors && frame.catalogVersion == 2 && frame.cursorVersion?.isV1 == true
             draftDrag = draftDrag && draftCursors && frame.dragVersion?.isV1 == true
             draftFileStatus = draftFileStatus && frame.catalogVersion == 2 && frame.fileStatusVersion?.isV1 == true
+            draftTransferControl = draftTransferControl && draftFileStatus && frame.transferControlVersion?.isV1 == true
             if frame.catalogVersion != 2 || frame.zoneCommandsVersion?.isV1 != true {
                 draftZoneCommands = false
             }
@@ -608,7 +623,7 @@ extension SharedSpaceGuestSession {
                                       items: items, zones: zones, accessGeneration: access,
                                       supportsZoneCommands: draftZoneCommands, supportsCursors: draftCursors,
                                       supportsDrag: draftDrag, supportsZoneDrag: draftZoneDrag,
-                                      supportsFileStatus: draftFileStatus))
+                                      supportsFileStatus: draftFileStatus, supportsTransferControl: draftTransferControl))
         }
     }
 
@@ -1602,7 +1617,7 @@ extension SharedSpaceGuestSession {
             accessGeneration: previous.accessGeneration,
             supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors,
             supportsDrag: previous.supportsDrag, supportsZoneDrag: previous.supportsZoneDrag,
-            supportsFileStatus: previous.supportsFileStatus
+            supportsFileStatus: previous.supportsFileStatus, supportsTransferControl: previous.supportsTransferControl
         )
     }
 
@@ -1752,6 +1767,12 @@ extension SharedSpaceGuestSession {
         // Handle SPACE_FILE_STATUS_* and SPACE_ZONE_RESULT before Change and CatalogReader.append;
         // invalid/oversized/foreign replies are ignored safely without breaking catalog sync.
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if let type = object?["type"] as? String, SpaceTransferControl.handles(type) {
+            if transferSubscribed, let frame = try? SpaceTransferControl.decode(data) {
+                receiveTransferControl(frame)
+            }
+            return
+        }
         if let object, let type = object["type"] as? String, SpaceFileStatus.isFileStatusMessageType(type) {
             handleFileStatusFrame(type: type, data: data)
             return
@@ -1809,7 +1830,7 @@ extension SharedSpaceGuestSession {
                         zones: previous.zones, accessGeneration: previous.accessGeneration,
                         supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors,
                         supportsDrag: previous.supportsDrag, supportsZoneDrag: previous.supportsZoneDrag,
-                        supportsFileStatus: previous.supportsFileStatus)
+                        supportsFileStatus: previous.supportsFileStatus, supportsTransferControl: previous.supportsTransferControl)
                     delivered = revision
                     latestSnapshot = snapshot
                     handleZoneCatalogPublished(revision)
@@ -1841,6 +1862,7 @@ extension SharedSpaceGuestSession {
                 configureCursors(snapshot)
                 configureDrags(snapshot)
                 configureFileStatus(snapshot)
+                configureTransferControl(snapshot)
                 delivered = snapshot.revision
                 catalogRefreshing = false
                 activeReader = nil
@@ -1864,11 +1886,15 @@ extension SharedSpaceGuestSession {
     func runCatalogForTesting(
         role: SpaceRole,
         transport: any P2PDataChannelTransport,
+        organizerId: String? = nil,
+        organizerPublicKey: String? = nil,
         onEvent: @Sendable (CatalogEvent) async -> Void = { _ in }
     ) async throws {
         guard !started, stopped == nil else { throw Failure.alreadyStarted }
         started = true
         guestRole = role
+        self.organizer = organizerId
+        self.organizerPublicKey = organizerPublicKey
         catalogTransport = transport
         activeReader = CatalogReader(expectedSpaceId: spaceId)
         catalogRefreshing = true
@@ -1990,6 +2016,9 @@ extension SharedSpaceGuestSession {
             itemsToVerify.append((item, nextSeq, nextEpoch))
         }
         guard !invalidateItems.isEmpty else { return }
+        for (id, slot) in transfers where slot.owner == identity.deviceId && requested.contains(slot.itemId) {
+            retireTransfer(id, reason: "unavailable", notifyHost: true)
+        }
 
         let maxInv = min(
             SpaceFileStatus.Limits.maxInvalidateFrameBytes,
@@ -2031,6 +2060,7 @@ extension SharedSpaceGuestSession {
     }
 
     private func resetFileStatusState(reason: SpaceFileAvailabilityReason) {
+        resetTransferControl(reason: reason == .requesterAccessDenied ? "revoked" : "disconnected")
         for task in ownerCheckTasks.values { task.cancel() }
         ownerCheckTasks.removeAll()
         ownerCheckSeqByItem.removeAll()
@@ -2080,6 +2110,7 @@ extension SharedSpaceGuestSession {
             fileStatusHandler?(cleared)
         }
         if fileStatusGeneration != generation {
+            resetTransferControl(reason: "revoked")
             for task in ownerCheckTasks.values { task.cancel() }
             ownerCheckTasks.removeAll()
             ownerCheckSeqByItem.removeAll()
@@ -2126,6 +2157,7 @@ extension SharedSpaceGuestSession {
             return
         }
         fileStatusStore.discardForResync()
+        reconcileTransfers()
         fileStatusHandler?(.cleared(reason: .ownerOffline))
         fileStatusResyncRetries += 1
         sendFileStatusSubscribe(generation: generation, transport: transport)
@@ -2154,12 +2186,16 @@ extension SharedSpaceGuestSession {
                 return
             }
             if fileStatusCheckSessionId != frame.checkSessionId {
+                if fileStatusCheckSessionId != nil {
+                    resetTransferControl(reason: "revoked")
+                }
                 for task in ownerCheckTasks.values { task.cancel() }
                 ownerCheckTasks.removeAll()
                 ownerCheckSeqByItem.removeAll()
                 ownerCheckEpochByItem.removeAll()
                 ownerInFlightItems.removeAll()
                 fileStatusCheckSessionId = frame.checkSessionId
+                if let snapshot = latestSnapshot { configureTransferControl(snapshot) }
             }
             scheduleOwnedFileVerificationIfNeeded()
 
@@ -2172,6 +2208,7 @@ extension SharedSpaceGuestSession {
             case .ignored, .incomplete:
                 break
             case .completed(let event):
+                reconcileTransfers()
                 fileStatusResyncRetries = 0
                 fileStatusHandler?(event)
                 scheduleOwnedFileVerificationIfNeeded()
@@ -2188,6 +2225,7 @@ extension SharedSpaceGuestSession {
             case .ignored, .incomplete:
                 break
             case .completed(let event):
+                reconcileTransfers()
                 fileStatusHandler?(event)
                 if case .updated(let changed, _, _, _) = event {
                     let ownedPending = changed
@@ -2415,6 +2453,182 @@ extension SharedSpaceGuestSession {
         }
         for frame in frames {
             try? transport.send(frame)
+        }
+    }
+}
+
+// MARK: - Direct transfer admission (S4.3b)
+
+extension SharedSpaceGuestSession {
+    private struct TransferSlot {
+        let itemId: String
+        let owner: String
+        let version: String
+        let grant: SpaceTransferGrant?
+        let peerPublicKeyB64: String?
+        let deadline: Task<Void, Never>
+    }
+
+    private static let transferLimit = 32
+    private static let transferHistoryLimit = 512
+
+    func setTransferHandler(_ handler: (@Sendable (SpaceTransferControl) -> Void)?) {
+        transferHandler = handler
+    }
+
+    func activeTransferGrants() -> [SpaceTransferGrant] {
+        reconcileTransfers()
+        return transfers.values.compactMap(\.grant)
+    }
+
+    func requestTransfer(itemId: String) -> String? {
+        guard transferSubscribed, !catalogRefreshing, stopped == nil,
+              fileStatusCheckSessionId != nil, let item = latestSnapshot?.items.first(where: { $0.itemId == itemId }),
+              item.kind == .file, item.authorDeviceId != identity.deviceId,
+              let status = fileStatus(for: itemId), status.isOriginalVerified else { return nil }
+        reconcileTransfers()
+        if let existing = transfers.first(where: { $0.value.itemId == itemId }) {
+            return existing.key
+        }
+        guard transfers.count < Self.transferLimit else { return nil }
+        let id = "xfer-\(UUID().uuidString.lowercased())"
+        guard sendTransferControl(.request(transferId: id, itemId: itemId, contentVersion: status.contentVersion))
+        else { return nil }
+        transfers[id] = TransferSlot(
+            itemId: itemId, owner: item.authorDeviceId, version: status.contentVersion,
+            grant: nil, peerPublicKeyB64: nil,
+            deadline: transferTimer(id, grantId: nil, milliseconds: 15_000)
+        )
+        return id
+    }
+
+    @discardableResult
+    func cancelTransfer(transferId: String) -> Bool {
+        guard transfers[transferId] != nil else { return false }
+        retireTransfer(transferId, reason: "cancelled", notifyHost: true)
+        return true
+    }
+
+    private func transferTimer(_ id: String, grantId: String?, milliseconds: Int64) -> Task<Void, Never> {
+        Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(milliseconds)) } catch { return }
+            await self?.expireTransfer(id, grantId: grantId)
+        }
+    }
+
+    private func expireTransfer(_ id: String, grantId: String?) {
+        guard let slot = transfers[id], slot.grant?.grantId == grantId else { return }
+        retireTransfer(id, reason: "expired", notifyHost: true)
+    }
+
+    @discardableResult
+    private func sendTransferControl(_ frame: SpaceTransferControl) -> Bool {
+        guard stopped == nil, let transport = catalogTransport, transport.isOpen,
+              let bytes = try? frame.encode(),
+              transport.negotiatedMaxMessageSize <= 0 || bytes.count <= transport.negotiatedMaxMessageSize
+        else { return false }
+        do { try transport.send(bytes); return true } catch { return false }
+    }
+
+    private func retireTransfer(_ id: String, reason: String, notifyHost: Bool) {
+        guard let slot = transfers.removeValue(forKey: id) else { return }
+        slot.deadline.cancel()
+        if slot.owner == identity.deviceId, let grant = slot.grant {
+            retiredTransfers[id] = grant.expiresAtMs
+        }
+        if notifyHost { sendTransferControl(.cancel(transferId: id)) }
+        transferHandler?(.ended(transferId: id, reason: reason))
+    }
+
+    private func resetTransferControl(reason: String) {
+        transferSubscribed = false
+        for id in transfers.keys { retireTransfer(id, reason: reason, notifyHost: stopped == nil) }
+        if stopped != nil {
+            retiredTransfers.removeAll()
+            transferHandler = nil
+        }
+    }
+
+    private func configureTransferControl(_ snapshot: Snapshot) {
+        guard snapshot.supportsTransferControl, organizer != nil, organizerPublicKey != nil,
+              fileStatusSubscribed, snapshot.accessGeneration == fileStatusGeneration else {
+            resetTransferControl(reason: "unavailable")
+            return
+        }
+        if !transferSubscribed { transferSubscribed = sendTransferControl(.subscribe) }
+        reconcileTransfers()
+    }
+
+    private func reconcileTransfers() {
+        guard !transfers.isEmpty else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        for (id, slot) in transfers {
+            if let grant = slot.grant, now < grant.issuedAtMs || now >= grant.expiresAtMs {
+                retireTransfer(id, reason: "expired", notifyHost: true)
+            } else if stopped != nil || catalogTransport?.isOpen != true || !transferSubscribed ||
+                        fileStatus(for: slot.itemId, expectedContentVersion: slot.version)?.isOriginalVerified != true ||
+                        latestSnapshot?.items.contains(where: {
+                            $0.itemId == slot.itemId && $0.kind == .file && $0.authorDeviceId == slot.owner
+                        }) != true {
+                retireTransfer(id, reason: "unavailable", notifyHost: true)
+            }
+        }
+    }
+
+    private func receiveTransferControl(_ frame: SpaceTransferControl) {
+        switch frame {
+        case .ended(let id, let reason):
+            retireTransfer(id, reason: reason, notifyHost: false)
+        case .grant(let grant, let peerKey):
+            let id = grant.transferId
+            let localOwner = grant.ownerDeviceId == identity.deviceId
+            let localRequester = grant.requesterDeviceId == identity.deviceId
+            guard localOwner != localRequester else { return }
+            let existing = transfers[id]
+            if let accepted = existing?.grant {
+                guard accepted != grant || existing?.peerPublicKeyB64 != peerKey else { return }
+                retireTransfer(id, reason: "denied", notifyHost: true)
+                return
+            }
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            retiredTransfers = retiredTransfers.filter { $0.value > now }
+            let peerId = localOwner ? grant.requesterDeviceId : grant.ownerDeviceId
+            // Catalog authorship and the authenticated room key are independent of the grant.
+            // The owner's remote requester must still prove its identity on the direct channel.
+            guard let organizer, let organizerPublicKey, grant.organizerDeviceId == organizer,
+                  let generation = fileStatusGeneration, fileStatusCheckSessionId != nil,
+                  let snapshot = latestSnapshot, snapshot.accessGeneration == generation,
+                  let item = snapshot.items.first(where: { $0.itemId == grant.itemId && $0.kind == .file }),
+                  item.authorDeviceId == grant.ownerDeviceId,
+                  fileStatus(for: grant.itemId, expectedContentVersion: grant.contentVersion)?.isOriginalVerified == true,
+                  peerKey != identity.publicKeyB64,
+                  (peerId == organizer) == (peerKey == organizerPublicKey),
+                  let key = try? P2PCrypto.base64UrlDecode(peerKey), P2PCrypto.base64UrlEncode(key) == peerKey,
+                  (try? P256.Signing.PublicKey(x963Representation: key)) != nil,
+                  localOwner
+                    ? (existing == nil && transfers.count < Self.transferLimit && retiredTransfers[id] == nil &&
+                       retiredTransfers.count + transfers.count < Self.transferHistoryLimit)
+                    : (existing?.owner == item.authorDeviceId && existing?.itemId == item.itemId &&
+                       existing?.version == grant.contentVersion),
+                  (try? SharedSpaceCrypto.verifyTransferGrant(
+                    grant, organizerPublicKeyB64: organizerPublicKey, expectedSpaceId: spaceId,
+                    expectedAccessGeneration: generation, expectedOwnerDeviceId: item.authorDeviceId,
+                    expectedRequesterDeviceId: localRequester ? identity.deviceId : peerId,
+                    expectedItemId: item.itemId, expectedContentVersion: grant.contentVersion, nowMs: now
+                  )) != nil else {
+                if existing != nil { retireTransfer(id, reason: "denied", notifyHost: true) }
+                else { sendTransferControl(.cancel(transferId: id)) }
+                return
+            }
+            existing?.deadline.cancel()
+            transfers[id] = TransferSlot(
+                itemId: item.itemId, owner: item.authorDeviceId, version: grant.contentVersion,
+                grant: grant, peerPublicKeyB64: peerKey,
+                deadline: transferTimer(id, grantId: grant.grantId, milliseconds: grant.expiresAtMs - now)
+            )
+            transferHandler?(frame)
+        case .subscribe, .request, .cancel:
+            break
         }
     }
 }

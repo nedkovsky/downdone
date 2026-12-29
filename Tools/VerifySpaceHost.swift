@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @main
@@ -42,6 +43,22 @@ struct VerifySpaceHost {
         }
         let hostDragLog = HostDragLog()
         await host.setDragHandler { hostDragLog.append($0) }
+        await host.setTransferHandler { frame in
+            switch frame {
+            case .grant(let grant, let peerKey):
+                try? reply([
+                    "event": "TRANSFER-GRANT", "transferId": grant.transferId, "itemId": grant.itemId,
+                    "owner": grant.ownerDeviceId, "requester": grant.requesterDeviceId,
+                    "organizer": grant.organizerDeviceId, "contentVersion": grant.contentVersion,
+                    "signatureHash": Data(SHA256.hash(data: Data(grant.signatureB64.utf8))).base64EncodedString(),
+                    "peerKeyHash": Data(SHA256.hash(data: Data(peerKey.utf8))).base64EncodedString(),
+                ])
+            case .ended(let transferId, let reason):
+                try? reply(["event": "TRANSFER-END", "transferId": transferId, "reason": reason])
+            default:
+                break
+            }
+        }
         func apply(_ kind: SpaceZoneCommandKind) throws {
             let doc = try store.loadSpaceDocument(spaceId: id)!
             let command = SpaceZoneCommand(opId: "op-" + UUID().uuidString.lowercased(), spaceId: id,
@@ -557,6 +574,8 @@ struct VerifySpaceHost {
                 let (fsLink, fsPin) = await host.invitation()
                 try reply([
                     "event": "FILE-STATUS-SEEDED",
+                    "hostDeviceId": identity.deviceId,
+                    "publicKeyHash": Data(SHA256.hash(data: Data(identity.publicKeyB64.utf8))).base64EncodedString(),
                     "spaceId": id,
                     "url": fsLink.shareableURL.absoluteString,
                     "pin": fsPin,
@@ -564,6 +583,19 @@ struct VerifySpaceHost {
                     "opLogCount": String(fsDoc.opLog.count),
                     "accessGeneration": String(fsDoc.space.accessGeneration),
                 ])
+                continue
+            case let line where line.hasPrefix("request-transfer "):
+                let transferId = await host.requestTransfer(itemId: String(line.dropFirst("request-transfer ".count)))
+                try reply(["event": "TRANSFER-REQUEST", "transferId": transferId ?? ""])
+                continue
+            case let line where line.hasPrefix("cancel-transfer "):
+                let transferId = String(line.dropFirst("cancel-transfer ".count))
+                await host.cancelTransfer(transferId: transferId)
+                try reply(["event": "TRANSFER-CANCEL", "transferId": transferId])
+                continue
+            case "active-transfers":
+                let ids = await host.activeTransferGrants().map(\.transferId).sorted()
+                try reply(["event": "TRANSFER-LIST", "ids": ids.joined(separator: ",")])
                 continue
             case "inspect-file-status":
                 manager.reloadFromStore()

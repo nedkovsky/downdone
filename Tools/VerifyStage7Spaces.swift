@@ -2410,6 +2410,7 @@ struct VerifyStage7Spaces {
             withCaps["drag_version"] = 1
             withCaps["zone_drag_version"] = 1
             withCaps["file_status_version"] = 1
+            withCaps["transfer_control_version"] = 1
             let limit = try encode(withCaps).count
             let produced = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit)
             let object = try JSONSerialization.jsonObject(with: produced.data) as! NSDictionary
@@ -2427,7 +2428,8 @@ struct VerifyStage7Spaces {
               && legacyObject["cursor_version"] == nil
               && legacyObject["drag_version"] == nil
               && legacyObject["zone_drag_version"] == nil
-              && legacyObject["file_status_version"] == nil,
+              && legacyObject["file_status_version"] == nil
+              && legacyObject["transfer_control_version"] == nil,
               "v1 host omits all v2 capability flags")
         var legacyReader = Reader(expectedSpaceId: room)
         guard case .complete(let flat) = try legacyReader.append(legacy.data) else {

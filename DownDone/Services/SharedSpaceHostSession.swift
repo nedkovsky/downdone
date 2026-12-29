@@ -438,6 +438,7 @@ actor SharedSpaceHostSession {
         var lastPreview: UInt64?
         var cursorBinding: SpaceCursor.Binding?
         var cursorTask: Task<Void, Never>?
+        var transferSubscribed = false
         var fileStatusSubscribed = false
         var fileStatusCheckSessionId: String?
         var fileStatusGeneration: UInt64?
@@ -1187,6 +1188,7 @@ actor SharedSpaceHostSession {
     private func closeChannel(_ id: String) {
         if let nonce = channels[id]?.nonce { detachCursor(id, nonce: nonce) }
         guard let removed = channels.removeValue(forKey: id) else { return }
+        endTransfers(reason: "disconnected") { $0.requesterDeviceId == id || $0.ownerDeviceId == id }
         if let checkSessionId = removed.fileStatusCheckSessionId {
             _ = fileAvailabilityTracker.markOwnerDisconnected(ownerDeviceId: id, connectionId: checkSessionId)
             broadcastFileStatusChanges(forOwner: id)
@@ -1260,6 +1262,10 @@ actor SharedSpaceHostSession {
                 guard channel.verified, data.count <= SpaceFileStatus.Limits.maxFrameBytes,
                       let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let type = request["type"] as? String else { throw Failure.invalidMessage }
+                if SpaceTransferControl.handles(type) {
+                    try handleTransfer(try SpaceTransferControl.decode(data), from: id, channel: channel)
+                    return channels[id]?.nonce == nonce
+                }
                 if SpaceFileStatus.isFileStatusMessageType(type) {
                     handleFileStatusMessage(type: type, data: data, object: request, id: id, channel: channel)
                     return true
@@ -1635,6 +1641,7 @@ actor SharedSpaceHostSession {
             frame["drag_version"] = 1
             frame["zone_drag_version"] = 1
             frame["file_status_version"] = 1
+            frame["transfer_control_version"] = 1
             frame["space_id"] = doc.space.spaceId
             frame["access_generation"] = String(doc.space.accessGeneration)
             frame["zones"] = []
@@ -1681,6 +1688,8 @@ actor SharedSpaceHostSession {
 
     func stop() {
         stopped = true
+        endTransfers(reason: "disconnected") { _ in true }
+        transferHandler = nil
         organizerVerifyTask?.cancel()
         organizerVerifyTask = nil
         fileAvailabilityTracker.setOrganizerOnline(false)
@@ -1783,6 +1792,7 @@ actor SharedSpaceHostSession {
         itemId: String,
         requesterDeviceId: String,
         organizerOnline: Bool? = nil,
+        expectedPeerKeys: [String: String] = [:],
         expectedBindingId: String? = nil,
         transferId: String = "xfer-\(UUID().uuidString.lowercased())",
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1800,11 +1810,171 @@ actor SharedSpaceHostSession {
             requesterDeviceId: requesterDeviceId,
             availabilityTracker: fileAvailabilityTracker,
             organizerOnline: fileAvailabilityTracker.isOrganizerOnline && organizerOnline != false,
+            expectedPeerKeys: expectedPeerKeys,
             expectedBindingId: expectedBindingId,
             transferId: transferId,
             organizerIdentity: identity,
             nowMs: nowMs
         )
+    }
+
+    // Admission is scoped to the two authenticated channels. Closing either channel
+    // retires the grant before a replacement with the same device ID can attach.
+    private struct Transfer {
+        let grant: SpaceTransferGrant
+        let ownerKey: String
+        let requesterKey: String
+        let expiry: Task<Void, Never>
+    }
+    private var transfers: [String: Transfer] = [:]
+    private var transferHandler: (@Sendable (SpaceTransferControl) -> Void)?
+
+    func setTransferHandler(_ handler: (@Sendable (SpaceTransferControl) -> Void)?) {
+        transferHandler = handler
+    }
+
+    func activeTransferGrants() -> [SpaceTransferGrant] {
+        transfers.values.map(\.grant)
+    }
+
+    func requestTransfer(itemId: String) -> String? {
+        if let existing = transfers.values.first(where: {
+            $0.grant.requesterDeviceId == organizer && $0.grant.itemId == itemId
+        }) { return existing.grant.transferId }
+        guard let status = fileStatus(for: itemId), status.isOriginalVerified else { return nil }
+        let id = "xfer-\(UUID().uuidString.lowercased())"
+        return startTransfer(id, requester: organizer, itemId: itemId, version: status.contentVersion) ? id : nil
+    }
+
+    func cancelTransfer(transferId: String) {
+        endTransfer(transferId, reason: "cancelled")
+    }
+
+    private func handleTransfer(_ message: SpaceTransferControl, from id: String, channel: Channel) throws {
+        guard !stopped, channel.catalogVersion == 2, channel.fileStatusSubscribed,
+              channel.fileStatusGeneration == cachedIndexGeneration else { return }
+        switch message {
+        case .subscribe:
+            guard channel.nextOffset == nil, channel.sentGeneration == cachedIndexGeneration else { return }
+            channels[id]?.transferSubscribed = true
+        case let .request(transferId, itemId, version):
+            guard channel.transferSubscribed else { return }
+            if let active = transfers[transferId],
+               active.grant.requesterDeviceId == id || active.grant.ownerDeviceId == id { return }
+            if !startTransfer(transferId, requester: id, itemId: itemId, version: version) {
+                if !deliverTransfer(.ended(transferId: transferId, reason: "denied"), to: id) {
+                    closeChannel(id)
+                }
+            }
+        case .cancel(let transferId):
+            guard let grant = transfers[transferId]?.grant,
+                  id == grant.requesterDeviceId || id == grant.ownerDeviceId else { return }
+            endTransfer(transferId, reason: "cancelled")
+        case .grant, .ended:
+            throw Failure.invalidMessage
+        }
+    }
+
+    private func transferKey(_ id: String, in index: SpaceFileCatalogIndex) -> String? {
+        guard let member = index.membersById[id], member.status == .approved,
+              member.accessGeneration == index.space.accessGeneration else { return nil }
+        if id == organizer {
+            return organizerIdentity?.publicKeyB64 == member.publicKeyB64 ? member.publicKeyB64 : nil
+        }
+        guard let channel = channels[id], channel.verified, channel.transferSubscribed,
+              channel.fileStatusSubscribed, channel.fileStatusGeneration == index.space.accessGeneration,
+              channel.verifiedKey == member.publicKeyB64 else { return nil }
+        return member.publicKeyB64
+    }
+
+    private func startTransfer(_ id: String, requester: String, itemId: String, version: String) -> Bool {
+        let limits = SharedSpaceLimits.current
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        guard !stopped, transfers[id] == nil, transfers.count < limits.maxConcurrentTransfersTotal,
+              let index = cachedFileIndex, let file = index.itemsById[itemId]?.file,
+              file.contentVersion == version, file.sourceDeviceId != requester,
+              let requesterKey = transferKey(requester, in: index),
+              let ownerKey = transferKey(file.sourceDeviceId, in: index),
+              !transfers.values.contains(where: {
+                  $0.grant.requesterDeviceId == requester && $0.grant.itemId == itemId
+              }) else { return false }
+        for peer in [requester, file.sourceDeviceId] {
+            let count = transfers.values.filter {
+                $0.grant.requesterDeviceId == peer || $0.grant.ownerDeviceId == peer
+            }.count
+            guard count < limits.maxConcurrentTransfersPerPeer else { return false }
+        }
+        guard let grant = try? issueVerifiedTransferGrant(
+            itemId: itemId, requesterDeviceId: requester,
+            expectedPeerKeys: [requester: requesterKey, file.sourceDeviceId: ownerKey],
+            transferId: id, nowMs: now
+        ),
+              grant.ownerDeviceId == file.sourceDeviceId, grant.contentVersion == version,
+              grant.accessGeneration == index.space.accessGeneration else { return false }
+        let remaining = grant.expiresAtMs - Int64(Date().timeIntervalSince1970 * 1000)
+        guard remaining > 0 else { return false }
+        let expiry = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(remaining)) } catch { return }
+            await self?.expireTransfer(grant)
+        }
+        transfers[id] = Transfer(grant: grant, ownerKey: ownerKey, requesterKey: requesterKey, expiry: expiry)
+        guard deliverTransfer(.grant(grant: grant, peerPublicKeyB64: requesterKey), to: grant.ownerDeviceId) else {
+            transfers.removeValue(forKey: id)?.expiry.cancel()
+            closeChannel(grant.ownerDeviceId)
+            return false
+        }
+        if !deliverTransfer(.grant(grant: grant, peerPublicKeyB64: ownerKey), to: requester) {
+            closeChannel(requester)
+            return false
+        }
+        return true
+    }
+
+    private func expireTransfer(_ grant: SpaceTransferGrant) {
+        guard transfers[grant.transferId]?.grant.grantId == grant.grantId else { return }
+        endTransfer(grant.transferId, reason: "expired")
+    }
+
+    private func deliverTransfer(_ message: SpaceTransferControl, to id: String) -> Bool {
+        if id == organizer {
+            transferHandler?(message)
+            return true
+        }
+        guard let channel = channels[id], channel.transferSubscribed,
+              let bytes = try? message.encode(), bytes.count <= channel.fileStatusMaxFrameBytes,
+              channel.transport.bufferedAmount + bytes.count <= 512 * 1024 else { return false }
+        do { try channel.transport.send(bytes); return true } catch { return false }
+    }
+
+    private func endTransfer(_ id: String, reason: String) {
+        guard let transfer = transfers.removeValue(forKey: id) else { return }
+        transfer.expiry.cancel()
+        for peer in [transfer.grant.ownerDeviceId, transfer.grant.requesterDeviceId] {
+            if !deliverTransfer(.ended(transferId: id, reason: reason), to: peer) { closeChannel(peer) }
+        }
+    }
+
+    private func endTransfers(reason: String, where matches: (SpaceTransferGrant) -> Bool) {
+        for grant in activeTransferGrants() where matches(grant) {
+            endTransfer(grant.transferId, reason: reason)
+        }
+    }
+
+    private func revalidateTransfers(in index: SpaceFileCatalogIndex, nowMs: Int64) {
+        for entry in Array(transfers.values) {
+            let g = entry.grant
+            guard g.accessGeneration == index.space.accessGeneration,
+                  g.expiresAtMs > nowMs, g.expiresAtMs <= (index.space.expiresAtMs ?? .max),
+                  transferKey(g.requesterDeviceId, in: index) == entry.requesterKey,
+                  transferKey(g.ownerDeviceId, in: index) == entry.ownerKey,
+                  let file = index.itemsById[g.itemId]?.file, file.sourceDeviceId == g.ownerDeviceId,
+                  file.contentVersion == g.contentVersion,
+                  fileAvailabilityTracker.evaluate(itemId: g.itemId, in: index,
+                      requesterDeviceId: g.requesterDeviceId, nowMs: nowMs).canRequestDownload else {
+                endTransfer(g.transferId, reason: "unavailable")
+                continue
+            }
+        }
     }
 
     func invalidateOrganizerBinding(itemId: String) {
@@ -2041,7 +2211,9 @@ actor SharedSpaceHostSession {
 
         let generationChanged = forceGenerationReset || (prevGen != nil && prevGen != newGen)
         if generationChanged {
+            endTransfers(reason: "revoked") { _ in true }
             for id in Array(channels.keys) {
+                channels[id]?.transferSubscribed = false
                 if let oldSession = channels[id]?.fileStatusCheckSessionId {
                     _ = fileAvailabilityTracker.markOwnerDisconnected(ownerDeviceId: id, connectionId: oldSession)
                 }
@@ -2073,6 +2245,7 @@ actor SharedSpaceHostSession {
             return
         }
 
+        revalidateTransfers(in: index, nowMs: nowMs)
         // Same generation: compute diff strictly for file items that changed or were removed.
         let prevIds = Set(lastPublicFileStatuses.keys)
         let currIds = Set(index.fileItemIds)
@@ -2361,6 +2534,9 @@ actor SharedSpaceHostSession {
         removedItemIds: [String],
         excludingSubscriberId: String? = nil
     ) {
+        if !transfers.isEmpty, let index = cachedFileIndex {
+            revalidateTransfers(in: index, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+        }
         let subscriberIds = Array(channels.keys)
         var targetLimit = SpaceFileStatus.Limits.maxFrameBytes
         for id in subscriberIds where id != excludingSubscriberId {

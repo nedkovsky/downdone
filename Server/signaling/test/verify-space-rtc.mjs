@@ -1384,7 +1384,7 @@ try {
         assert.equal(res.availability, availability);
         assert.equal(res.verificationState, state);
         assert.equal(res.reason, reason);
-        assert.equal(res.canStartTransfer, false, 'canStartTransfer must stay false in S4.2a');
+        assert.equal(res.canStartTransfer, false, 'grant alone must not enable byte transfer');
         return res;
       };
 
@@ -1456,6 +1456,85 @@ try {
       await waitStatus(obs2, 'guest-file-2', 'available', 'verified', 'available');
       console.log('PASS Phase 7.3: late-joining observer receives full current verified snapshot');
 
+      // S4.3b: compare the two authenticated endpoints' views without printing grants or keys.
+      const hostInfo = { deviceId: fsSeed.hostDeviceId, publicKeyHash: fsSeed.publicKeyHash };
+      const ownerInfo = {
+        deviceId: ownerIdent.deviceId,
+        publicKeyHash: createHash('sha256').update(ownerIdent.publicKeyB64).digest('base64'),
+      };
+      const askTransfer = async (client, itemId) => {
+        client.send(`request-transfer ${itemId}`);
+        return (await client.next(m => m.event === 'TRANSFER-REQUEST')).transferId;
+      };
+      const checkActive = async (client, ...ids) => {
+        client.send('active-transfers');
+        const list = await client.next(m => m.event === 'TRANSFER-LIST');
+        assert.equal(list.ids, ids.sort().join(','));
+      };
+      const cancelTransfer = async (client, id) => {
+        client.send(`cancel-transfer ${id}`);
+        await client.next(m => m.event === 'TRANSFER-CANCEL' && m.transferId === id);
+      };
+      const waitEnd = (client, id) => client.next(m => m.event === 'TRANSFER-END' && m.transferId === id);
+      const checkGrant = async (requester, requesterInfo, owner, source, itemId, version) => {
+        const id = await askTransfer(requester, itemId);
+        assert.ok(id, 'verified original must permit a request');
+        assert.equal(await askTransfer(requester, itemId), id, 'parallel request must reuse its ID');
+        const [received, issued] = await Promise.all([requester, owner].map(async client => {
+          const result = await client.next(m =>
+            (m.event === 'TRANSFER-GRANT' || m.event === 'TRANSFER-END') && m.transferId === id);
+          assert.equal(result.event, 'TRANSFER-GRANT', `grant for ${itemId} failed: ${result.reason}`);
+          return result;
+        }));
+        for (const event of [received, issued]) {
+          assert.equal(event.owner, source.deviceId);
+          assert.equal(event.requester, requesterInfo.deviceId);
+          assert.equal(event.organizer, hostInfo.deviceId);
+          assert.equal(event.itemId, itemId);
+          assert.equal(event.contentVersion, version);
+        }
+        assert.ok(received.signatureHash);
+        assert.equal(received.signatureHash, issued.signatureHash, 'both parties receive the same signed grant');
+        assert.equal(received.peerKeyHash, source.publicKeyHash);
+        assert.equal(issued.peerKeyHash, requesterInfo.publicKeyHash);
+        return id;
+      };
+      assert.equal(await askTransfer(leg, 'org-file-1'), '', 'legacy must not send transfer requests');
+      const firstId = await checkGrant(obs1, obs1Ready, owner1, ownerInfo, 'guest-file-1', 'v1-g1');
+      await checkActive(obs1, firstId);
+      await checkActive(owner1, firstId);
+      await checkActive(obs2);
+      obs2.send('stats');
+      assert.equal((await obs2.next(m => m.event === 'STATS')).transferFrames, 0,
+        'observer outside the pair receives no control frames');
+      await cancelTransfer(obs2, firstId);
+      await checkActive(fsHost, firstId);
+      await cancelTransfer(obs1, firstId);
+      await Promise.all([waitEnd(obs1, firstId), waitEnd(owner1, firstId)]);
+      await cancelTransfer(obs1, firstId);
+      await checkActive(fsHost);
+      await checkActive(obs1);
+      await checkActive(owner1);
+      console.log('PASS Phase 7.3a: guest pair receives one grant, matching peer keys, isolated observer, idempotent cancel');
+
+      const fromOrg = await checkGrant(obs1, obs1Ready, fsHost, hostInfo, 'org-file-1', 'v1-org');
+      const toOrg = await checkGrant(fsHost, hostInfo, owner1, ownerInfo, 'guest-file-2', 'v1-g2');
+      await checkActive(fsHost, fromOrg, toOrg);
+      const cappedId = await askTransfer(obs2, 'org-file-1');
+      assert.ok(cappedId);
+      assert.equal((await waitEnd(obs2, cappedId)).reason, 'denied', 'two concurrent grants per peer');
+      await checkActive(obs2);
+      await checkActive(fsHost, fromOrg, toOrg);
+      await cancelTransfer(fsHost, toOrg);
+      await waitEnd(owner1, toOrg);
+      await checkActive(fsHost, fromOrg);
+      await cancelTransfer(obs1, fromOrg);
+      await waitEnd(fsHost, fromOrg);
+      await checkActive(fsHost);
+      const disconnectId = await checkGrant(obs1, obs1Ready, owner1, ownerInfo, 'guest-file-1', 'v1-g1');
+      assert.notEqual(disconnectId, firstId);
+      console.log('PASS Phase 7.3b: concurrent transfers with organizer as owner and requester, independent cleanup');
+
       // 7.4 Disconnect Owner Guest -> both observers see owner_offline; org-file-1 stays verified; doc unchanged.
       await owner1.stop();
       await Promise.all([obs1, obs2].flatMap(c => [
@@ -1465,6 +1544,10 @@ try {
       ]));
       fsHost.send('inspect-file-status');
       const afterDiscHost = await fsHost.next(m => m.event === 'FILE-STATUS-INSPECT');
+      await waitEnd(obs1, disconnectId);
+      await checkActive(obs1);
+      await checkActive(fsHost);
+      assert.equal(await askTransfer(obs1, 'guest-file-1'), '', 'offline owner cannot receive a request');
       assert.equal(afterDiscHost.opLogCount, baseOpLog, 'file status disconnect must not append to opLog');
       assert.equal(afterDiscHost.documentWrites, '0', 'file status disconnect must perform 0 doc writes');
       console.log('PASS Phase 7.4: owner disconnect marks guest files owner_offline with 0 opLog/doc writes');
@@ -1479,6 +1562,9 @@ try {
       ]));
       console.log('PASS Phase 7.5: reconnect detects mutated original as version_changed/failed');
 
+      assert.equal(await askTransfer(obs1, 'guest-file-1'), '', 'mutated file cannot be requested');
+      const movingId = await checkGrant(obs1, obs1Ready, owner2, ownerInfo, 'guest-file-2', 'v1-g2');
+
       // 7.6 Remove/move guest-file-2 -> reverify -> file_moved/failed.
       writeFileSync(g2MovedPath, g2Content);
       utimesSync(g2MovedPath, fixedTime, fixedTime);
@@ -1489,6 +1575,12 @@ try {
         waitStatus(c, 'guest-file-2', 'file_moved', 'failed', 'verification_failed')
       ));
       console.log('PASS Phase 7.6: missing original detected as file_moved/failed on reverify');
+
+      await Promise.all([waitEnd(obs1, movingId), waitEnd(owner2, movingId)]);
+      await checkActive(obs1);
+      await checkActive(owner2);
+      await checkActive(fsHost);
+      console.log('PASS Phase 7.6a: owner disconnect and invalidation clear grants, stale files blocked');
 
       // 7.7 Restore guest-file-1 content and relink guest-file-2 -> both recover to available/verified.
       writeFileSync(g1Path, g1Content);
@@ -1503,6 +1595,9 @@ try {
       ]));
       console.log('PASS Phase 7.7: restore + relink recovers both guest files to available/verified');
 
+      const revokeId = await checkGrant(obs1, obs1Ready, owner2, ownerInfo, 'guest-file-1', 'v1-g1');
+      assert.notEqual(revokeId, disconnectId);
+
       // 7.8 Check zero leaked private fields on observers & zero file-status frames on legacy v1 client.
       for (const [label, c] of [['FS-Obs1', obs1], ['FS-Obs2', obs2]]) {
         c.send('stats');
@@ -1512,6 +1607,7 @@ try {
       }
       leg.send('stats');
       const legStats = await leg.next(m => m.event === 'STATS');
+      assert.equal(legStats.transferFrames, 0, 'legacy v1 receives no transfer frames');
       assert.equal(legStats.fileStatusFrames, 0, 'legacy v1 guest must receive 0 SPACE_FILE_STATUS_* frames');
 
       // 7.9 Revoke owner guest -> owner ends; invalidateAccess tombstones owner files (unpublished/item_deleted) while org-file-1 stays verified.
@@ -1537,6 +1633,11 @@ try {
         waitStatus(c, 'guest-file-2', 'unpublished', 'not_applicable', 'item_deleted'),
         waitStatus(c, 'org-file-1', 'available', 'verified', 'available'),
       ]));
+      await waitEnd(obs1, revokeId);
+      await checkActive(obs1);
+      await checkActive(fsHost);
+      assert.equal(await askTransfer(obs1, 'guest-file-1'), '', 'revoked file cannot be requested');
+      console.log('PASS Phase 7.9a: owner revocation retires grant on requester and host, no legacy transfer frames');
       await Promise.all([obs1.stop(), obs2.stop(), leg.stop(), fsHost.stop()]);
       console.log('PASS Phase 7.8-7.9: zero leaks, legacy isolation, revoke unpublishes owner files with 0 doc writes');
     } finally {

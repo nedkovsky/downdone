@@ -409,6 +409,7 @@ struct VerifySpaceGuest {
         private var catalogChanges = 0
         private var zoneDeltas = 0
         private var catalogBytes = 0
+        private var transferFrames = 0
         private var fileStatusFrames = 0
         private var fileStatusBytes = 0
         private var fileStatusLeaks = 0
@@ -430,6 +431,7 @@ struct VerifySpaceGuest {
                 "catalogChanges": catalogChanges,
                 "zoneDeltas": zoneDeltas,
                 "catalogBytes": catalogBytes,
+                "transferFrames": transferFrames,
                 "fileStatusFrames": fileStatusFrames,
                 "fileStatusBytes": fileStatusBytes,
                 "fileStatusLeaks": fileStatusLeaks,
@@ -472,6 +474,8 @@ struct VerifySpaceGuest {
                     catalogChanges += 1
                     catalogBytes += data.count
                     if obj?["zone_delta"] != nil { zoneDeltas += 1 }
+                } else if let msgType, SpaceTransferControl.handles(msgType) {
+                    transferFrames += 1
                 } else if let msgType, SpaceFileStatus.isFileStatusMessageType(msgType) {
                     fileStatusFrames += 1
                     fileStatusBytes += data.count
@@ -714,7 +718,11 @@ struct VerifySpaceGuest {
                 return String(decoding: data, as: UTF8.self)
             }
 
-            func setDeviceId(_ id: String) { deviceId = id }
+            var publicKeyHash = ""
+            func setDeviceId(_ id: String, key: String) {
+                deviceId = id
+                publicKeyHash = Data(SHA256.hash(data: Data(key.utf8))).base64EncodedString()
+            }
             func setWrapper(_ w: ControllableRTCTransport) { wrapper = w }
             func getWrapper() -> ControllableRTCTransport? { wrapper }
             func looseNote() throws -> SharedSpaceGuestSession.CatalogItem {
@@ -797,6 +805,7 @@ struct VerifySpaceGuest {
                 var obj: [String: Any] = [
                     "event": event,
                     "deviceId": deviceId,
+                    "publicKeyHash": publicKeyHash,
                     "revision": String(snap.revision),
                     "supportsZoneCommands": snap.supportsZoneCommands,
                     "supportsZoneDrag": snap.supportsZoneDrag,
@@ -874,6 +883,22 @@ struct VerifySpaceGuest {
         if let bindings = initData.bindings {
             await guest.setLocalFileBindings(bindings)
         }
+        await guest.setTransferHandler { frame in
+            switch frame {
+            case .grant(let grant, let peerKey):
+                emitJSON([
+                    "event": "TRANSFER-GRANT", "transferId": grant.transferId, "itemId": grant.itemId,
+                    "owner": grant.ownerDeviceId, "requester": grant.requesterDeviceId,
+                    "organizer": grant.organizerDeviceId, "contentVersion": grant.contentVersion,
+                    "signatureHash": Data(SHA256.hash(data: Data(grant.signatureB64.utf8))).base64EncodedString(),
+                    "peerKeyHash": Data(SHA256.hash(data: Data(peerKey.utf8))).base64EncodedString(),
+                ])
+            case .ended(let transferId, let reason):
+                emitJSON(["event": "TRANSFER-END", "transferId": transferId, "reason": reason])
+            default:
+                break
+            }
+        }
         await guest.setFileStatusHandler { event in
             Task { await state.applyFileStatusEvent(event) }
         }
@@ -927,7 +952,7 @@ struct VerifySpaceGuest {
                 try await guest.runCatalog { event in
                     switch event {
                     case .admitted(let admission):
-                        await state.setDeviceId(admission.identity.deviceId)
+                        await state.setDeviceId(admission.identity.deviceId, key: admission.identity.publicKeyB64)
                     case .snapshot(let snap):
                         await state.onSnapshot(snap)
                     case .moveResult(let id, let status):
@@ -1280,6 +1305,17 @@ struct VerifySpaceGuest {
                 }
             case "can-send":
                 emitJSON(["event": "CAN-SEND", "value": await guest.canSendZoneCommands()])
+            case "request-transfer":
+                guard parts.count == 2 else { continue }
+                let transferId = await guest.requestTransfer(itemId: parts[1])
+                emitJSON(["event": "TRANSFER-REQUEST", "transferId": transferId ?? ""])
+            case "cancel-transfer":
+                guard parts.count == 2 else { continue }
+                await guest.cancelTransfer(transferId: parts[1])
+                emitJSON(["event": "TRANSFER-CANCEL", "transferId": parts[1]])
+            case "active-transfers":
+                let ids = await guest.activeTransferGrants().map(\.transferId).sorted()
+                emitJSON(["event": "TRANSFER-LIST", "ids": ids.joined(separator: ",")])
             case "file-statuses":
                 emitJSON([
                     "event": "FILE-STATUSES",

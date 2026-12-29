@@ -1248,6 +1248,63 @@ private func jsonObj(_ dict: [String: Any]) -> Data {
     try! JSONSerialization.data(withJSONObject: dict)
 }
 
+private func runTransferControlVectors() throws {
+    let signer = SharedSpaceDeviceIdentity(deviceId: "organizer")
+    let peer = SharedSpaceDeviceIdentity(deviceId: "owner")
+    let grant = try signer.signTransferGrant(SpaceTransferGrant(
+        grantId: "g-1", spaceId: "space", accessGeneration: .max,
+        organizerDeviceId: signer.deviceId, requesterDeviceId: "requester", ownerDeviceId: peer.deviceId,
+        itemId: "file-1", contentVersion: "v1:100", transferId: "xfer-1",
+        issuedAtMs: .max - 120_000, expiresAtMs: .max, signatureB64: ""
+    ))
+    let message = SpaceTransferControl.grant(grant: grant, peerPublicKeyB64: peer.publicKeyB64)
+    let frames: [SpaceTransferControl] = [
+        .subscribe, .request(transferId: "xfer-1", itemId: "file-1", contentVersion: "v1:100"),
+        message, .cancel(transferId: "xfer-1"), .ended(transferId: "xfer-1", reason: "revoked")
+    ]
+    for frame in frames {
+        let encoded = try frame.encode()
+        let decoded = try SpaceTransferControl.decode(encoded)
+        check(decoded == frame, "transfer control round-trip including UInt64 and Int64 boundaries")
+        var fields = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        fields["local_path"] = "private"
+        check((try? SpaceTransferControl.decode(jsonObj(fields))) == nil, "reject extra control field")
+    }
+    let original = try JSONSerialization.jsonObject(with: message.encode()) as! [String: Any]
+    let nested = original["grant"] as! [String: Any]
+    check(nested["access_generation"] as? String == String(UInt64.max)
+          && nested["expires_at_ms"] as? String == String(Int64.max), "grant wire integers are strings")
+    let malformed: [(String, Any)] = [
+        ("access_generation", 1), ("access_generation", "01"), ("access_generation", "18446744073709551616"),
+        ("issued_at_ms", "-1"), ("issued_at_ms", "0"), ("expires_at_ms", String(UInt64.max)),
+        ("signature_b64", "not-a-signature"), ("binding_fingerprint", "private"),
+        ("requester_device_id", peer.deviceId), ("content_version", "../secret")
+    ]
+    for (name, value) in malformed {
+        var fields = original, badGrant = nested
+        badGrant[name] = value
+        fields["grant"] = badGrant
+        check((try? SpaceTransferControl.decode(jsonObj(fields))) == nil, "reject invalid grant field " + name)
+    }
+    var fields = original
+    fields["peer_public_key_b64"] = grant.signatureB64
+    check((try? SpaceTransferControl.decode(jsonObj(fields))) == nil, "reject malformed peer key")
+    let subscribe = try SpaceTransferControl.subscribe.encode()
+    let exact = subscribe + Data(repeating: 32, count: 8192 - subscribe.count)
+    check((try? SpaceTransferControl.decode(exact)) == .subscribe
+          && (try? SpaceTransferControl.decode(exact + Data([32]))) == nil, "8192-byte transfer control budget")
+    for text in [
+        #"{"type":"SPACE_TRANSFER_SUBSCRIBE","transfer_control_version":true}"#,
+        #"{"type":"SPACE_TRANSFER_SUBSCRIBE","transfer_control_version":1,"transfer_control_version":1}"#,
+        #"{"type":"SPACE_TRANSFER_UNKNOWN","transfer_control_version":1}"#
+    ] {
+        check((try? SpaceTransferControl.decode(Data(text.utf8))) == nil, "reject invalid transfer control")
+    }
+    check((try? SpaceTransferControl.ended(transferId: "xfer-1", reason: "custom").encode()) == nil
+          && (try? SpaceTransferControl.cancel(transferId: "/tmp/path").encode()) == nil,
+          "outbound control rejects free-form reasons and paths")
+}
+
 private func runFileStatusVectors() throws {
     let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         .appendingPathComponent("fixtures/stage7/space-file-status-vectors.json")
@@ -2131,6 +2188,7 @@ enum VerifySpaceFileAvailabilityMain {
             try runDiskAndEngineTests(tempDir: tempDir)
             try runBenchmark10000(tempDir: tempDir)
             try runFileStatusVectors()
+            try runTransferControlVectors()
             #if DEBUG
             try await runControlledHostGuestScenarios(tempDir: tempDir)
             try await runSlowGuestAndBoundaryTests(tempDir: tempDir)

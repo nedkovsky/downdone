@@ -228,6 +228,7 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
         requesterDeviceId: String,
         availabilityTracker: SharedSpaceFileAvailabilityTracker,
         organizerOnline: Bool? = nil,
+        expectedPeerKeys: [String: String] = [:],
         expectedBindingId: String? = nil,
         transferId: String = "xfer-\(UUID().uuidString.lowercased())",
         organizerIdentity: SharedSpaceDeviceIdentity,
@@ -240,6 +241,12 @@ final class SharedSpaceTransferEngine: @unchecked Sendable {
             throw SharedSpaceTransferError.unauthorized("space_not_found")
         }
         let index = SpaceFileCatalogIndex(document: doc, spaceClosed: false)
+        // Compare the channel keys with the same document used to authorize this signature.
+        for (deviceId, key) in expectedPeerKeys {
+            guard index.membersById[deviceId]?.publicKeyB64 == key else {
+                throw SharedSpaceTransferError.unauthorized("peer_key_changed")
+            }
+        }
         let resolution = availabilityTracker.evaluate(
             itemId: itemId,
             in: index,
