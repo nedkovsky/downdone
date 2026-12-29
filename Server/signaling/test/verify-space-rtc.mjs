@@ -1450,7 +1450,7 @@ try {
       // 7.3 Late-joining Observer 2 immediately receives full verified snapshot.
       const obs2 = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), 'FS-Obs2');
       obs2.send(JSON.stringify({ url: fsSeed.url, pin: fsSeed.pin, name: 'FS-Obs2' }));
-      await obs2.next(m => m.event === 'READY');
+      const obs2Ready = await obs2.next(m => m.event === 'READY');
       await waitStatus(obs2, 'org-file-1', 'available', 'verified', 'available');
       await waitStatus(obs2, 'guest-file-1', 'available', 'verified', 'available');
       await waitStatus(obs2, 'guest-file-2', 'available', 'verified', 'available');
@@ -1466,11 +1466,15 @@ try {
         client.send(`request-transfer ${itemId}`);
         return (await client.next(m => m.event === 'TRANSFER-REQUEST')).transferId;
       };
-      const checkActive = async (client, ...ids) => {
+      const checkTransfers = async (client, grants, ready) => {
         client.send('active-transfers');
         const list = await client.next(m => m.event === 'TRANSFER-LIST');
-        assert.equal(list.ids, ids.sort().join(','));
+        assert.equal(list.ids, grants.sort().join(','), 'active grants');
+        assert.equal(list.readyIds, ready.sort().join(','), 'authenticated direct WebRTC links');
       };
+      const checkActive = (client, ...ids) => checkTransfers(client, ids, ids);
+      // A coordinates B ↔ C, but must never open their direct connection itself.
+      const checkCoordinator = (...ids) => checkTransfers(fsHost, ids, []);
       const cancelTransfer = async (client, id) => {
         client.send(`cancel-transfer ${id}`);
         await client.next(m => m.event === 'TRANSFER-CANCEL' && m.transferId === id);
@@ -1497,6 +1501,12 @@ try {
         assert.equal(received.signatureHash, issued.signatureHash, 'both parties receive the same signed grant');
         assert.equal(received.peerKeyHash, source.publicKeyHash);
         assert.equal(issued.peerKeyHash, requesterInfo.publicKeyHash);
+        // Do not infer readiness from a signed grant or an open room channel.
+        await Promise.all([requester, owner].map(async client => {
+          const result = await client.next(m =>
+            (m.event === 'DIRECT-READY' || m.event === 'TRANSFER-END') && m.transferId === id);
+          assert.equal(result.event, 'DIRECT-READY', `direct link for ${itemId} failed: ${result.reason}`);
+        }));
         return id;
       };
       assert.equal(await askTransfer(leg, 'org-file-1'), '', 'legacy must not send transfer requests');
@@ -1508,18 +1518,33 @@ try {
       assert.equal((await obs2.next(m => m.event === 'STATS')).transferFrames, 0,
         'observer outside the pair receives no control frames');
       await cancelTransfer(obs2, firstId);
-      await checkActive(fsHost, firstId);
+      await checkCoordinator(firstId);
+      const secondId = await checkGrant(obs2, obs2Ready, owner1, ownerInfo, 'guest-file-2', 'v1-g2');
+      assert.notEqual(secondId, firstId);
+      await checkActive(obs1, firstId);
+      await checkActive(obs2, secondId);
+      await checkActive(owner1, firstId, secondId);
+      await checkCoordinator(firstId, secondId);
+      await checkActive(leg);
       await cancelTransfer(obs1, firstId);
       await Promise.all([waitEnd(obs1, firstId), waitEnd(owner1, firstId)]);
       await cancelTransfer(obs1, firstId);
-      await checkActive(fsHost);
       await checkActive(obs1);
+      await checkActive(obs2, secondId);
+      await checkActive(owner1, secondId);
+      await checkCoordinator(secondId);
+      await cancelTransfer(owner1, secondId);
+      await Promise.all([waitEnd(owner1, secondId), waitEnd(obs2, secondId)]);
+      await checkActive(fsHost);
+      await checkActive(obs2);
       await checkActive(owner1);
-      console.log('PASS Phase 7.3a: guest pair receives one grant, matching peer keys, isolated observer, idempotent cancel');
+      console.log('PASS Phase 7.3a: two direct guest pairs ready at both ends, host isolated, independent cancel by either side');
 
       const fromOrg = await checkGrant(obs1, obs1Ready, fsHost, hostInfo, 'org-file-1', 'v1-org');
       const toOrg = await checkGrant(fsHost, hostInfo, owner1, ownerInfo, 'guest-file-2', 'v1-g2');
       await checkActive(fsHost, fromOrg, toOrg);
+      await checkActive(owner1, toOrg);
+      await checkActive(obs1, fromOrg);
       const cappedId = await askTransfer(obs2, 'org-file-1');
       assert.ok(cappedId);
       assert.equal((await waitEnd(obs2, cappedId)).reason, 'denied', 'two concurrent grants per peer');
@@ -1527,13 +1552,17 @@ try {
       await checkActive(fsHost, fromOrg, toOrg);
       await cancelTransfer(fsHost, toOrg);
       await waitEnd(owner1, toOrg);
+      await checkActive(owner1);
       await checkActive(fsHost, fromOrg);
+      await checkActive(obs1, fromOrg);
       await cancelTransfer(obs1, fromOrg);
       await waitEnd(fsHost, fromOrg);
       await checkActive(fsHost);
+      await checkActive(obs1);
       const disconnectId = await checkGrant(obs1, obs1Ready, owner1, ownerInfo, 'guest-file-1', 'v1-g1');
       assert.notEqual(disconnectId, firstId);
-      console.log('PASS Phase 7.3b: concurrent transfers with organizer as owner and requester, independent cleanup');
+      await checkCoordinator(disconnectId);
+      console.log('PASS Phase 7.3b: concurrent direct links with organizer as owner and requester, independent cleanup');
 
       // 7.4 Disconnect Owner Guest -> both observers see owner_offline; org-file-1 stays verified; doc unchanged.
       await owner1.stop();
@@ -1565,6 +1594,10 @@ try {
       assert.equal(await askTransfer(obs1, 'guest-file-1'), '', 'mutated file cannot be requested');
       const movingId = await checkGrant(obs1, obs1Ready, owner2, ownerInfo, 'guest-file-2', 'v1-g2');
 
+      await checkCoordinator(movingId);
+      await checkActive(obs1, movingId);
+      await checkActive(owner2, movingId);
+
       // 7.6 Remove/move guest-file-2 -> reverify -> file_moved/failed.
       writeFileSync(g2MovedPath, g2Content);
       utimesSync(g2MovedPath, fixedTime, fixedTime);
@@ -1580,7 +1613,7 @@ try {
       await checkActive(obs1);
       await checkActive(owner2);
       await checkActive(fsHost);
-      console.log('PASS Phase 7.6a: owner disconnect and invalidation clear grants, stale files blocked');
+      console.log('PASS Phase 7.6a: owner disconnect and invalidation close direct links and clear grants, stale files blocked');
 
       // 7.7 Restore guest-file-1 content and relink guest-file-2 -> both recover to available/verified.
       writeFileSync(g1Path, g1Content);
@@ -1597,6 +1630,9 @@ try {
 
       const revokeId = await checkGrant(obs1, obs1Ready, owner2, ownerInfo, 'guest-file-1', 'v1-g1');
       assert.notEqual(revokeId, disconnectId);
+      await checkCoordinator(revokeId);
+      await checkActive(obs1, revokeId);
+      await checkActive(owner2, revokeId);
 
       // 7.8 Check zero leaked private fields on observers & zero file-status frames on legacy v1 client.
       for (const [label, c] of [['FS-Obs1', obs1], ['FS-Obs2', obs2]]) {
@@ -1637,7 +1673,7 @@ try {
       await checkActive(obs1);
       await checkActive(fsHost);
       assert.equal(await askTransfer(obs1, 'guest-file-1'), '', 'revoked file cannot be requested');
-      console.log('PASS Phase 7.9a: owner revocation retires grant on requester and host, no legacy transfer frames');
+      console.log('PASS Phase 7.9a: owner revocation tears down direct link and grant, no legacy transfer frames');
       await Promise.all([obs1.stop(), obs2.stop(), leg.stop(), fsHost.stop()]);
       console.log('PASS Phase 7.8-7.9: zero leaks, legacy isolation, revoke unpublishes owner files with 0 doc writes');
     } finally {

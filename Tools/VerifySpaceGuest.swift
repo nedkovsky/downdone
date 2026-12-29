@@ -883,6 +883,9 @@ struct VerifySpaceGuest {
         if let bindings = initData.bindings {
             await guest.setLocalFileBindings(bindings)
         }
+        await guest.setDirectReadyHandler { transferId in
+            emitJSON(["event": "DIRECT-READY", "transferId": transferId])
+        }
         await guest.setTransferHandler { frame in
             switch frame {
             case .grant(let grant, let peerKey):
@@ -1315,7 +1318,9 @@ struct VerifySpaceGuest {
                 emitJSON(["event": "TRANSFER-CANCEL", "transferId": parts[1]])
             case "active-transfers":
                 let ids = await guest.activeTransferGrants().map(\.transferId).sorted()
-                emitJSON(["event": "TRANSFER-LIST", "ids": ids.joined(separator: ",")])
+                let ready = await guest.readyTransferIds().sorted()
+                emitJSON(["event": "TRANSFER-LIST", "ids": ids.joined(separator: ","),
+                       "readyIds": ready.joined(separator: ",")])
             case "file-statuses":
                 emitJSON([
                     "event": "FILE-STATUSES",

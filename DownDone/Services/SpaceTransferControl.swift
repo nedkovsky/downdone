@@ -5,6 +5,8 @@ import Foundation
 /// The receiver still verifies grant signatures against its pinned organizer.
 enum SpaceTransferControl: Sendable, Equatable {
     case subscribe
+    case subscribeDirect
+    case connect(transferId: String, grantId: String, peerDeviceId: String)
     case request(transferId: String, itemId: String, contentVersion: String)
     case grant(grant: SpaceTransferGrant, peerPublicKeyB64: String)
     case cancel(transferId: String)
@@ -22,6 +24,13 @@ enum SpaceTransferControl: Sendable, Equatable {
         switch self {
         case .subscribe:
             frame["type"] = "SPACE_TRANSFER_SUBSCRIBE"
+        case .subscribeDirect:
+            frame["type"] = "SPACE_TRANSFER_DIRECT_SUBSCRIBE"
+        case let .connect(transferId, grantId, peerDeviceId):
+            frame["type"] = "SPACE_TRANSFER_CONNECT"
+            frame["transfer_id"] = transferId
+            frame["grant_id"] = grantId
+            frame["peer_device_id"] = peerDeviceId
         case let .request(transferId, itemId, version):
             frame["type"] = "SPACE_TRANSFER_REQUEST"
             frame["transfer_id"] = transferId
@@ -70,6 +79,12 @@ enum SpaceTransferControl: Sendable, Equatable {
         switch type {
         case "SPACE_TRANSFER_SUBSCRIBE" where frame.count == 2:
             return .subscribe
+        case "SPACE_TRANSFER_DIRECT_SUBSCRIBE" where frame.count == 2:
+            return .subscribeDirect
+        case "SPACE_TRANSFER_CONNECT" where frame.count == 5:
+            return try .connect(transferId: identifier(frame, "transfer_id"),
+                                grantId: identifier(frame, "grant_id"),
+                                peerDeviceId: identifier(frame, "peer_device_id"))
         case "SPACE_TRANSFER_REQUEST" where frame.count == 5:
             return try .request(transferId: identifier(frame, "transfer_id"),
                                 itemId: identifier(frame, "item_id"),

@@ -43,6 +43,10 @@ actor SharedSpaceGuestSession {
     private var organizerPublicKey: String?
     private var transferHandler: (@Sendable (SpaceTransferControl) -> Void)?
     private var transferSubscribed = false
+    private var directSubscribed = false
+    private var directIceServers: [String] = []
+    private var directReadyHandler: (@Sendable (String) -> Void)?
+    private let directReplay = SharedSpaceGrantReplayGuard()
     private var transfers: [String: TransferSlot] = [:]
     // Prevent delayed duplicates of cancelled inbound grants from reopening a slot.
     private var retiredTransfers: [String: Int64] = [:]
@@ -415,6 +419,7 @@ extension SharedSpaceGuestSession {
         let supportsZoneDrag: Bool
         let supportsFileStatus: Bool
         let supportsTransferControl: Bool
+        let supportsDirectLink: Bool
 
         init(
             revision: UInt64,
@@ -426,7 +431,8 @@ extension SharedSpaceGuestSession {
             accessGeneration: UInt64?,
             supportsZoneCommands: Bool = false, supportsCursors: Bool = false,
             supportsDrag: Bool = false, supportsZoneDrag: Bool = false,
-            supportsFileStatus: Bool = false, supportsTransferControl: Bool = false
+            supportsFileStatus: Bool = false, supportsTransferControl: Bool = false,
+            supportsDirectLink: Bool = false
         ) {
             self.revision = revision
             self.title = title
@@ -441,6 +447,7 @@ extension SharedSpaceGuestSession {
             self.supportsZoneDrag = supportsZoneDrag
             self.supportsFileStatus = supportsFileStatus
             self.supportsTransferControl = supportsTransferControl && supportsFileStatus
+            self.supportsDirectLink = supportsDirectLink && self.supportsTransferControl
         }
     }
 
@@ -487,6 +494,7 @@ extension SharedSpaceGuestSession {
         let zoneDragVersion: OptionalZoneCommandsVersion?
         let fileStatusVersion: OptionalZoneCommandsVersion?
         let transferControlVersion: OptionalZoneCommandsVersion?
+        let directLinkVersion: OptionalZoneCommandsVersion?
         let zones: [CatalogZone]?
         let spaceId, accessGeneration: String?
     }
@@ -508,6 +516,7 @@ extension SharedSpaceGuestSession {
         private var draftZoneDrag = false
         private var draftFileStatus = false
         private var draftTransferControl = false
+        private var draftDirectLink = false
         private var ids = Set<String>()
         private var zoneIds = Set<String>()
         private var items = [CatalogItem]()
@@ -555,6 +564,7 @@ extension SharedSpaceGuestSession {
                     draftZoneDrag = false
                     draftFileStatus = false
                     draftTransferControl = false
+                    draftDirectLink = false
                     ids.removeAll()
                     zoneIds.removeAll()
                     items.removeAll()
@@ -573,12 +583,14 @@ extension SharedSpaceGuestSession {
                 draftZoneDrag = true
                 draftFileStatus = true
                 draftTransferControl = true
+                draftDirectLink = true
                 draftZoneCommands = (frame.catalogVersion == 2) && (frame.zoneCommandsVersion?.isV1 == true)
             }
             draftCursors = draftCursors && frame.catalogVersion == 2 && frame.cursorVersion?.isV1 == true
             draftDrag = draftDrag && draftCursors && frame.dragVersion?.isV1 == true
             draftFileStatus = draftFileStatus && frame.catalogVersion == 2 && frame.fileStatusVersion?.isV1 == true
             draftTransferControl = draftTransferControl && draftFileStatus && frame.transferControlVersion?.isV1 == true
+            draftDirectLink = draftDirectLink && draftTransferControl && frame.directLinkVersion?.isV1 == true
             if frame.catalogVersion != 2 || frame.zoneCommandsVersion?.isV1 != true {
                 draftZoneCommands = false
             }
@@ -623,7 +635,8 @@ extension SharedSpaceGuestSession {
                                       items: items, zones: zones, accessGeneration: access,
                                       supportsZoneCommands: draftZoneCommands, supportsCursors: draftCursors,
                                       supportsDrag: draftDrag, supportsZoneDrag: draftZoneDrag,
-                                      supportsFileStatus: draftFileStatus, supportsTransferControl: draftTransferControl))
+                                      supportsFileStatus: draftFileStatus, supportsTransferControl: draftTransferControl,
+                                      supportsDirectLink: draftDirectLink))
         }
     }
 
@@ -1617,7 +1630,8 @@ extension SharedSpaceGuestSession {
             accessGeneration: previous.accessGeneration,
             supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors,
             supportsDrag: previous.supportsDrag, supportsZoneDrag: previous.supportsZoneDrag,
-            supportsFileStatus: previous.supportsFileStatus, supportsTransferControl: previous.supportsTransferControl
+            supportsFileStatus: previous.supportsFileStatus, supportsTransferControl: previous.supportsTransferControl,
+            supportsDirectLink: previous.supportsDirectLink
         )
     }
 
@@ -1682,6 +1696,7 @@ extension SharedSpaceGuestSession {
                 case .guest(.waitingForApproval): await onEvent(.waitingForApproval)
                 case .guest(.admitted(let admission)):
                     guestRole = admission.role
+                    directIceServers = admission.iceServers
                     let rawPeer = try P2PDefaultTransport.makeSpaceTransport(iceServers: admission.iceServers)
                     #if DEBUG
                     let peer = debugTransportWrapper?(rawPeer) ?? rawPeer
@@ -1767,9 +1782,18 @@ extension SharedSpaceGuestSession {
         // Handle SPACE_FILE_STATUS_* and SPACE_ZONE_RESULT before Change and CatalogReader.append;
         // invalid/oversized/foreign replies are ignored safely without breaking catalog sync.
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if let type = object?["type"] as? String, SpaceDirectSignal.handles(type) {
+            if directSubscribed, let signal = try? SpaceDirectSignal.decode(data) {
+                reconcileTransfers()
+                if let slot = transfers[signal.transferId], slot.grant?.grantId == signal.grantId {
+                    await slot.link?.receive(signal)
+                }
+            }
+            return
+        }
         if let type = object?["type"] as? String, SpaceTransferControl.handles(type) {
             if transferSubscribed, let frame = try? SpaceTransferControl.decode(data) {
-                receiveTransferControl(frame)
+                await receiveTransferControl(frame)
             }
             return
         }
@@ -1830,7 +1854,8 @@ extension SharedSpaceGuestSession {
                         zones: previous.zones, accessGeneration: previous.accessGeneration,
                         supportsZoneCommands: previous.supportsZoneCommands, supportsCursors: previous.supportsCursors,
                         supportsDrag: previous.supportsDrag, supportsZoneDrag: previous.supportsZoneDrag,
-                        supportsFileStatus: previous.supportsFileStatus, supportsTransferControl: previous.supportsTransferControl)
+                        supportsFileStatus: previous.supportsFileStatus, supportsTransferControl: previous.supportsTransferControl,
+                        supportsDirectLink: previous.supportsDirectLink)
                     delivered = revision
                     latestSnapshot = snapshot
                     handleZoneCatalogPublished(revision)
@@ -2467,6 +2492,8 @@ extension SharedSpaceGuestSession {
         let grant: SpaceTransferGrant?
         let peerPublicKeyB64: String?
         let deadline: Task<Void, Never>
+        var link: SpaceDirectLink?
+        var ready = false
     }
 
     private static let transferLimit = 32
@@ -2532,6 +2559,7 @@ extension SharedSpaceGuestSession {
 
     private func retireTransfer(_ id: String, reason: String, notifyHost: Bool) {
         guard let slot = transfers.removeValue(forKey: id) else { return }
+        if let link = slot.link { Task { await link.close() } }
         slot.deadline.cancel()
         if slot.owner == identity.deviceId, let grant = slot.grant {
             retiredTransfers[id] = grant.expiresAtMs
@@ -2542,10 +2570,13 @@ extension SharedSpaceGuestSession {
 
     private func resetTransferControl(reason: String) {
         transferSubscribed = false
+        directSubscribed = false
         for id in transfers.keys { retireTransfer(id, reason: reason, notifyHost: stopped == nil) }
         if stopped != nil {
             retiredTransfers.removeAll()
             transferHandler = nil
+            directReadyHandler = nil
+            directIceServers.removeAll()
         }
     }
 
@@ -2556,6 +2587,14 @@ extension SharedSpaceGuestSession {
             return
         }
         if !transferSubscribed { transferSubscribed = sendTransferControl(.subscribe) }
+        if transferSubscribed && snapshot.supportsDirectLink {
+            if !directSubscribed { directSubscribed = sendTransferControl(.subscribeDirect) }
+        } else if directSubscribed {
+            directSubscribed = false
+            for (id, slot) in transfers where slot.link != nil {
+                retireTransfer(id, reason: "unavailable", notifyHost: true)
+            }
+        }
         reconcileTransfers()
     }
 
@@ -2575,7 +2614,7 @@ extension SharedSpaceGuestSession {
         }
     }
 
-    private func receiveTransferControl(_ frame: SpaceTransferControl) {
+    private func receiveTransferControl(_ frame: SpaceTransferControl) async {
         switch frame {
         case .ended(let id, let reason):
             retireTransfer(id, reason: reason, notifyHost: false)
@@ -2627,8 +2666,81 @@ extension SharedSpaceGuestSession {
                 deadline: transferTimer(id, grantId: grant.grantId, milliseconds: grant.expiresAtMs - now)
             )
             transferHandler?(frame)
-        case .subscribe, .request, .cancel:
+        case let .connect(id, grantId, peer):
+            guard directSubscribed else { return }
+            reconcileTransfers()
+            guard let slot = transfers[id], let grant = slot.grant, grant.grantId == grantId,
+                  let key = slot.peerPublicKeyB64, slot.link == nil else { return }
+            let expectedPeer = slot.owner == identity.deviceId ? grant.requesterDeviceId : slot.owner
+            guard peer == expectedPeer else {
+                retireTransfer(id, reason: "denied", notifyHost: true)
+                return
+            }
+            let link = SpaceDirectLink(grant: grant, identity: identity, peerPublicKeyB64: key,
+                                       iceServers: directIceServers) { [weak self] event in
+                await self?.directEvent(event, grant: grant, peer: peer)
+            }
+            transfers[id]?.link = link
+            await link.start()
+        case .subscribe, .subscribeDirect, .request, .cancel:
             break
+        }
+    }
+}
+
+extension SharedSpaceGuestSession {
+    func setDirectReadyHandler(_ handler: (@Sendable (String) -> Void)?) {
+        directReadyHandler = handler
+    }
+
+    func readyTransferIds() -> [String] {
+        reconcileTransfers()
+        return transfers.compactMap { $0.value.ready ? $0.key : nil }
+    }
+
+    private func directEvent(_ event: SpaceDirectEvent, grant: SpaceTransferGrant, peer: String) {
+        let id = grant.transferId
+        reconcileTransfers()
+        guard directSubscribed, let slot = transfers[id], slot.grant == grant, slot.link != nil else { return }
+        switch event {
+        case .failed:
+            retireTransfer(id, reason: "disconnected", notifyHost: true)
+        case .signal(let signal):
+            guard signal.transferId == id, signal.grantId == grant.grantId,
+                  let transport = catalogTransport, transport.isOpen,
+                  let data = try? signal.encode(),
+                  transport.negotiatedMaxMessageSize <= 0 || data.count <= transport.negotiatedMaxMessageSize,
+                  transport.bufferedAmount + data.count <= 512 * 1024 else {
+                retireTransfer(id, reason: "disconnected", notifyHost: true)
+                return
+            }
+            do { try transport.send(data) }
+            catch { retireTransfer(id, reason: "disconnected", notifyHost: true) }
+        case .ready:
+            guard !slot.ready else { return }
+            guard let organizer, let organizerPublicKey,
+                  let generation = fileStatusGeneration, generation == grant.accessGeneration,
+                  latestSnapshot?.accessGeneration == generation, fileStatusCheckSessionId != nil else {
+                retireTransfer(id, reason: "unavailable", notifyHost: true)
+                return
+            }
+            if slot.owner == identity.deviceId {
+                // The organizer names the remote participant in CONNECT separately from the signed grant.
+                let context = SpaceTransferContext(
+                    organizerDeviceId: organizer, organizerPublicKeyB64: organizerPublicKey,
+                    spaceId: spaceId, accessGeneration: generation, spaceExpiry: nil,
+                    ownerDeviceId: identity.deviceId, requesterDeviceId: peer,
+                    itemId: slot.itemId, contentVersion: slot.version, transferId: id
+                )
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                do { try context.accept(grant, nowMs: now, replay: directReplay) }
+                catch {
+                    retireTransfer(id, reason: "denied", notifyHost: true)
+                    return
+                }
+            }
+            transfers[id]?.ready = true
+            directReadyHandler?(id)
         }
     }
 }

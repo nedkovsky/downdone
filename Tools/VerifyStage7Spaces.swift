@@ -2411,6 +2411,7 @@ struct VerifyStage7Spaces {
             withCaps["zone_drag_version"] = 1
             withCaps["file_status_version"] = 1
             withCaps["transfer_control_version"] = 1
+            withCaps["direct_link_version"] = 1
             let limit = try encode(withCaps).count
             let produced = try SharedSpaceHostSession.catalogPage(doc, offset: i, includeZones: true, maxBytes: limit)
             let object = try JSONSerialization.jsonObject(with: produced.data) as! NSDictionary
@@ -2429,8 +2430,21 @@ struct VerifyStage7Spaces {
               && legacyObject["drag_version"] == nil
               && legacyObject["zone_drag_version"] == nil
               && legacyObject["file_status_version"] == nil
-              && legacyObject["transfer_control_version"] == nil,
+              && legacyObject["transfer_control_version"] == nil
+              && legacyObject["direct_link_version"] == nil,
               "v1 host omits all v2 capability flags")
+        for control in [SpaceTransferControl.subscribeDirect,
+                        .connect(transferId: "xfer-1", grantId: "g-1", peerDeviceId: "dev-2")] {
+            let bytes = try control.encode()
+            check((try? SpaceTransferControl.decode(bytes)) == control, "direct transfer control round-trip")
+            var fields = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+            fields["local_path"] = "/private"
+            check((try? SpaceTransferControl.decode(encode(fields))) == nil, "direct control rejects extra fields")
+        }
+        for badPeer in ["", "/tmp/file", String(repeating: "x", count: 129)] {
+            let control = SpaceTransferControl.connect(transferId: "xfer-1", grantId: "g-1", peerDeviceId: badPeer)
+            check((try? control.encode()) == nil, "direct control rejects invalid peer IDs")
+        }
         var legacyReader = Reader(expectedSpaceId: room)
         guard case .complete(let flat) = try legacyReader.append(legacy.data) else {
             check(false, "incomplete legacy snapshot")

@@ -438,6 +438,7 @@ actor SharedSpaceHostSession {
         var lastPreview: UInt64?
         var cursorBinding: SpaceCursor.Binding?
         var cursorTask: Task<Void, Never>?
+        var directSubscribed = false
         var transferSubscribed = false
         var fileStatusSubscribed = false
         var fileStatusCheckSessionId: String?
@@ -1262,6 +1263,12 @@ actor SharedSpaceHostSession {
                 guard channel.verified, data.count <= SpaceFileStatus.Limits.maxFrameBytes,
                       let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let type = request["type"] as? String else { throw Failure.invalidMessage }
+                if SpaceDirectSignal.handles(type) {
+                    if channel.directSubscribed, let signal = try? SpaceDirectSignal.decode(data) {
+                        await routeDirect(signal, from: id)
+                    }
+                    return channels[id]?.nonce == nonce
+                }
                 if SpaceTransferControl.handles(type) {
                     try handleTransfer(try SpaceTransferControl.decode(data), from: id, channel: channel)
                     return channels[id]?.nonce == nonce
@@ -1642,6 +1649,7 @@ actor SharedSpaceHostSession {
             frame["zone_drag_version"] = 1
             frame["file_status_version"] = 1
             frame["transfer_control_version"] = 1
+            frame["direct_link_version"] = 1
             frame["space_id"] = doc.space.spaceId
             frame["access_generation"] = String(doc.space.accessGeneration)
             frame["zones"] = []
@@ -1690,6 +1698,7 @@ actor SharedSpaceHostSession {
         stopped = true
         endTransfers(reason: "disconnected") { _ in true }
         transferHandler = nil
+        directReadyHandler = nil
         organizerVerifyTask?.cancel()
         organizerVerifyTask = nil
         fileAvailabilityTracker.setOrganizerOnline(false)
@@ -1824,6 +1833,12 @@ actor SharedSpaceHostSession {
         let grant: SpaceTransferGrant
         let ownerKey: String
         let requesterKey: String
+        var direct = false
+        var offered = false
+        var answered = false
+        var candidates = 0
+        var link: SpaceDirectLink?
+        var ready = false
         let expiry: Task<Void, Never>
     }
     private var transfers: [String: Transfer] = [:]
@@ -1870,7 +1885,9 @@ actor SharedSpaceHostSession {
             guard let grant = transfers[transferId]?.grant,
                   id == grant.requesterDeviceId || id == grant.ownerDeviceId else { return }
             endTransfer(transferId, reason: "cancelled")
-        case .grant, .ended:
+        case .subscribeDirect:
+            if channel.transferSubscribed { channels[id]?.directSubscribed = true }
+        case .connect, .grant, .ended:
             throw Failure.invalidMessage
         }
     }
@@ -1927,7 +1944,91 @@ actor SharedSpaceHostSession {
             closeChannel(requester)
             return false
         }
+        let parties = [file.sourceDeviceId, requester]
+        if parties.allSatisfy({ $0 == organizer || channels[$0]?.directSubscribed == true }) {
+            transfers[id]?.direct = true
+            for party in parties {
+                let peer = party == requester ? file.sourceDeviceId : requester
+                if party == organizer, let identity = organizerIdentity {
+                    let link = SpaceDirectLink(grant: grant, identity: identity,
+                        peerPublicKeyB64: party == requester ? ownerKey : requesterKey,
+                        iceServers: iceServers) { [weak self] event in
+                            await self?.directEvent(event, grant: grant, peer: peer)
+                        }
+                    transfers[id]?.link = link
+                    Task { await link.start() }
+                } else if !deliverTransfer(.connect(transferId: id, grantId: grant.grantId,
+                                                    peerDeviceId: peer), to: party) {
+                    endTransfer(id, reason: "disconnected")
+                    return false
+                }
+            }
+        }
         return true
+    }
+
+    private let directReplay = SharedSpaceGrantReplayGuard()
+    private var directReadyHandler: (@Sendable (String) -> Void)?
+
+    func setDirectReadyHandler(_ handler: (@Sendable (String) -> Void)?) {
+        directReadyHandler = handler
+    }
+
+    func readyTransferIds() -> [String] {
+        transfers.compactMap { $0.value.ready ? $0.key : nil }
+    }
+
+    private func directEvent(_ event: SpaceDirectEvent, grant: SpaceTransferGrant, peer: String) async {
+        let id = grant.transferId
+        guard let entry = transfers[id], entry.grant == grant, entry.link != nil else { return }
+        switch event {
+        case .signal(let signal):
+            await routeDirect(signal, from: organizer)
+        case .failed:
+            endTransfer(id, reason: "disconnected")
+        case .ready:
+            guard !entry.ready, let index = cachedFileIndex, let identity = organizerIdentity else { return }
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            revalidateTransfers(in: index, nowMs: now)
+            guard transfers[id] != nil else { return }
+            if grant.ownerDeviceId == organizer {
+                let context = SpaceTransferContext(organizerDeviceId: organizer,
+                    organizerPublicKeyB64: identity.publicKeyB64, spaceId: invite.spaceId,
+                    accessGeneration: index.space.accessGeneration, spaceExpiry: index.space.expiresAtMs,
+                    ownerDeviceId: organizer, requesterDeviceId: peer, itemId: grant.itemId,
+                    contentVersion: grant.contentVersion, transferId: id)
+                do { try context.accept(grant, nowMs: now, replay: directReplay) }
+                catch { endTransfer(id, reason: "denied"); return }
+            }
+            transfers[id]?.ready = true
+            directReadyHandler?(id)
+        }
+    }
+
+    private func routeDirect(_ signal: SpaceDirectSignal, from sender: String) async {
+        let id = signal.transferId
+        guard var entry = transfers[id], entry.direct, entry.grant.grantId == signal.grantId,
+              sender == entry.grant.requesterDeviceId || sender == entry.grant.ownerDeviceId,
+              let index = cachedFileIndex else { return }
+        revalidateTransfers(in: index, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+        guard transfers[id] != nil else { return }
+        let requester = sender == entry.grant.requesterDeviceId
+        switch signal.kind {
+        case "offer" where requester && !entry.offered: entry.offered = true
+        case "answer" where !requester && entry.offered && !entry.answered: entry.answered = true
+        case "ice" where entry.candidates < 128: entry.candidates += 1
+        default: return
+        }
+        transfers[id] = entry
+        let target = requester ? entry.grant.ownerDeviceId : entry.grant.requesterDeviceId
+        if target == organizer {
+            await entry.link?.receive(signal)
+        } else if let channel = channels[target], channel.directSubscribed,
+                  let data = try? signal.encode(), data.count <= channel.fileStatusMaxFrameBytes,
+                  channel.transport.bufferedAmount + data.count <= 512 * 1024 {
+            do { try channel.transport.send(data) }
+            catch { endTransfer(id, reason: "disconnected") }
+        } else { endTransfer(id, reason: "disconnected") }
     }
 
     private func expireTransfer(_ grant: SpaceTransferGrant) {
@@ -1949,6 +2050,7 @@ actor SharedSpaceHostSession {
     private func endTransfer(_ id: String, reason: String) {
         guard let transfer = transfers.removeValue(forKey: id) else { return }
         transfer.expiry.cancel()
+        if let link = transfer.link { Task { await link.close() } }
         for peer in [transfer.grant.ownerDeviceId, transfer.grant.requesterDeviceId] {
             if !deliverTransfer(.ended(transferId: id, reason: reason), to: peer) { closeChannel(peer) }
         }
@@ -2213,6 +2315,7 @@ actor SharedSpaceHostSession {
         if generationChanged {
             endTransfers(reason: "revoked") { _ in true }
             for id in Array(channels.keys) {
+                channels[id]?.directSubscribed = false
                 channels[id]?.transferSubscribed = false
                 if let oldSession = channels[id]?.fileStatusCheckSessionId {
                     _ = fileAvailabilityTracker.markOwnerDisconnected(ownerDeviceId: id, connectionId: oldSession)

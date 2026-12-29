@@ -43,6 +43,9 @@ struct VerifySpaceHost {
         }
         let hostDragLog = HostDragLog()
         await host.setDragHandler { hostDragLog.append($0) }
+        await host.setDirectReadyHandler { transferId in
+            try? reply(["event": "DIRECT-READY", "transferId": transferId])
+        }
         await host.setTransferHandler { frame in
             switch frame {
             case .grant(let grant, let peerKey):
@@ -595,7 +598,9 @@ struct VerifySpaceHost {
                 continue
             case "active-transfers":
                 let ids = await host.activeTransferGrants().map(\.transferId).sorted()
-                try reply(["event": "TRANSFER-LIST", "ids": ids.joined(separator: ",")])
+                let ready = await host.readyTransferIds().sorted()
+                try reply(["event": "TRANSFER-LIST", "ids": ids.joined(separator: ","),
+                       "readyIds": ready.joined(separator: ",")])
                 continue
             case "inspect-file-status":
                 manager.reloadFromStore()
