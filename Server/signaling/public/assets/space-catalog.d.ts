@@ -8,6 +8,8 @@ export interface SpaceCatalog {
   drag_version?: 1;
   zone_drag_version?: 1;
   file_status_version?: 1;
+  transfer_control_version?: 1;
+  direct_link_version?: 1;
   space_id?: string;
   access_generation?: string;
   zones: Array<{

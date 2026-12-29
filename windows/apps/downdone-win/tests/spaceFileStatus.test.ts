@@ -711,9 +711,11 @@ test('Windows guest channel: owner verification, version change mid-check, unsen
   // Send v2 catalog with 1 owned file + note containing SPACE_FILE_STATUS_SNAPSHOT text.
   dc.onmessage({ data: toBuf({
     type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, file_status_version: 1,
+    transfer_control_version: 1, direct_link_version: 1,
     space_id: spaceId, access_generation: '1', revision: '1', offset: 0,
     space: { title: 'Test', preferred_view: 'board' }, zones: [],
     items: [
+      { item_id: 'remote', author_device_id: 'org', title: 'Remote', kind: 'file', file_size_bytes: 10, item_revision: '1', access_generation: '1' },
       { item_id: 'own-1', author_device_id: admittedId, title: 'File.bin', kind: 'file', file_size_bytes: 100, item_revision: '1', access_generation: '1' },
       { item_id: 'note-x', author_device_id: 'org', title: 'Tricky', kind: 'note', note_text: '{"type":"SPACE_FILE_STATUS_SNAPSHOT"}', item_revision: '1', access_generation: '1' },
     ],
@@ -726,10 +728,22 @@ test('Windows guest channel: owner verification, version change mid-check, unsen
   dc.onmessage({ data: toBuf({
     type: FILE_STATUS_TYPES.SNAPSHOT, file_status_version: 1, space_id: spaceId, access_generation: '1',
     snapshot_id: '1', status_seq: '1', page_index: 0, total_pages: 1,
-    entries: [{ item_id: 'own-1', content_version: 'v1', effective_availability: 'owner_offline', verification_state: 'pending', reason: 'verification_pending' }],
+    entries: [{ item_id: 'remote', content_version: 'r1', effective_availability: 'available', verification_state: 'verified', reason: 'available' },
+      { item_id: 'own-1', content_version: 'v1', effective_availability: 'owner_offline', verification_state: 'pending', reason: 'verification_pending' }],
   }) });
   await new Promise(r => setTimeout(r, 15));
   assert.equal(verifyCalls, 1);
+
+  const transferId = guest.requestTransfer('remote');
+  assert.ok(transferId);
+  assert.equal(guest.requestTransfer('remote'), transferId);
+  assert.equal(guest.requestTransfer('own-1'), null);
+  assert.equal(guest.cancelTransfer(transferId), true);
+  assert.equal(guest.cancelTransfer(transferId), false);
+  assert.deepEqual(sentToHost.map(data => JSON.parse(new TextDecoder().decode(data)).type)
+    .filter(type => type.startsWith('SPACE_TRANSFER_')), [
+    'SPACE_TRANSFER_SUBSCRIBE', 'SPACE_TRANSFER_DIRECT_SUBSCRIBE', 'SPACE_TRANSFER_REQUEST', 'SPACE_TRANSFER_CANCEL',
+  ]);
 
   // Content version changes mid-check from v1 to v2 -> stale v1 result MUST be dropped and v2 checked!
   dc.onmessage({ data: toBuf({

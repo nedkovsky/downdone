@@ -3,7 +3,8 @@
  * Strict CSP compliant (zero inline scripts/styles, DOM-only text nodes) and STUN-only WebRTC.
  */
 
-import { buildSpaceMove, canMoveCard, createSpaceZoneSender, signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
+import { createTransferGuest } from './space-transfer.js';
+import { sessionSigningKey, buildSpaceMove, canMoveCard, createSpaceZoneSender, signSpaceAnswer, buildSpaceJoin, buildSpaceResume, rememberDevice, loadDevice, forgetDevice } from './space-join.js';
 import { connectCursorGuest } from './space-cursor.js';
 import { createDragGuest, isDragEventFrame, isDragPreviewFrame } from './space-drag.js';
 import { createCatalogReader } from './space-catalog.js';
@@ -309,6 +310,10 @@ async function initGuestApp() {
     publishCursor: null, hideCursor: null, onCursor: null,
   };
   if (dom.catalogCard) {
+    dom.catalogCard.requestTransfer = id => state.transfers?.requestTransfer(id) ?? null;
+    dom.catalogCard.cancelTransfer = id => state.transfers?.cancelTransfer(id) ?? false;
+    dom.catalogCard.activeTransferGrants = () => state.transfers?.activeTransferGrants() ?? [];
+    dom.catalogCard.readyTransferIds = () => state.transfers?.readyTransferIds() ?? [];
     dom.catalogCard.getLiveFileStatus = (itemId, expectedContentVersion) =>
       state.fileStatus ? state.fileStatus(itemId, expectedContentVersion) : null;
     dom.catalogCard.getAllLiveFileStatuses = () =>
@@ -570,6 +575,8 @@ async function initGuestApp() {
       if (state.ws !== ws) return;
       clearTimeout(timer);
       settleMove({ id: movePending?.id ?? null, status: 'ended' });
+      state.transfers?.close();
+      state.transfers = null;
       fileStatuses?.close(clearReason);
       fileStatuses = null;
       state.fileStatus = null;
@@ -730,6 +737,7 @@ async function initGuestApp() {
             },
             getMaxMessageSize: () => pc.sctp?.maxMessageSize || 32768,
             onEvent: fsEvent => {
+              state.transfers?.reconcile();
               state.onFileStatus?.(fsEvent);
               const target = dom.boardContainer || dom.catalogCard;
               target?.dispatchEvent(new CustomEvent('space-file-status', { detail: fsEvent, bubbles: true }));
@@ -739,6 +747,23 @@ async function initGuestApp() {
             fileStatuses?.fileStatus(itemId, expectedContentVersion) ?? null;
           state.allFileStatuses = () => fileStatuses?.allFileStatuses() ?? Object.create(null);
           state.fileStatusSubscribed = () => fileStatuses?.subscribed() ?? false;
+          state.transfers = createTransferGuest({
+            selfId: join.deviceId, spaceId: parsed.spaceId, organizerId,
+            organizerPublicKeyB64: msg.organizerPublicKeyB64, iceServers: rtcConfig.iceServers,
+            status: id => fileStatuses?.fileStatus(id),
+            owner: id => state.items.find(item => item.item_id === id && item.kind === 'file')?.author_device_id,
+            async sign(bytes) {
+              const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, sessionSigningKey(join), bytes);
+              return btoa(String.fromCharCode(...new Uint8Array(sig))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+            },
+            send(frame) {
+              const data = new TextEncoder().encode(JSON.stringify(frame));
+              if (state.dc !== dc || dc.readyState !== 'open' || dc.bufferedAmount + data.length > 524288 ||
+                  data.length > Math.min(pc.sctp?.maxMessageSize || 32768, 32768)) return false;
+              dc.send(data);
+              return true;
+            },
+          });
           const reader = createCatalogReader(frame => {
             clearTimeout(timer);
             timer = setTimeout(() => stop('Catalog timed out.'), 30000);
@@ -750,6 +775,7 @@ async function initGuestApp() {
             cursors.sync(catalog);
             drags?.sync(catalog);
             fileStatuses?.sync(catalog);
+            state.transfers?.configure(fileStatuses?.subscribed() ? catalog : null);
             zoneSender?.onCatalogPublished(catalog);
             if (dom.heading) dom.heading.textContent = catalog.space.title;
             if (catalog.space.preferred_view === 'board') state.viewMode = 'board';
@@ -870,6 +896,8 @@ async function initGuestApp() {
               if (state.ws !== ws) return;
               if (fileStatuses && fileStatuses.receiveFrame(dcEv.data)) return;
               if (drags && (drags.receiveEvent(dcEv.data) || isDragEventFrame(dcEv.data))) return;
+              if (dcEv.data instanceof ArrayBuffer && dcEv.data.byteLength <= 32768 &&
+                  state.transfers?.receive(JSON.parse(new TextDecoder().decode(dcEv.data)))) return;
               const inner = reader.read(dcEv.data);
               if (inner === undefined) return;
               if (inner.type === 'SPACE_ZONE_RESULT') {

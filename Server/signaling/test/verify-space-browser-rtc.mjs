@@ -2073,6 +2073,47 @@ try {
         return res;
       };
 
+      // S4.3d: use the shipped card API in the actual page, never a second RTC client.
+      // Keep the grants, signatures and peer keys inside the application.
+      const callTransfer = (tab, method, arg) => cdp.eval(
+        `document.getElementById('space-catalog-card').${method}(${JSON.stringify(arg)})`, tab.sessionId);
+      const waitBrowserLinks = async (tab, ...ids) => {
+        const expected = ids.sort();
+        const state = await cdp.eval(`(async () => {
+          const card = document.getElementById('space-catalog-card');
+          const deadline = performance.now() + 12000;
+          const expected = ${JSON.stringify(expected)};
+          for (;;) {
+            const ready = [...card.readyTransferIds()].sort();
+            const grants = card.activeTransferGrants().length;
+            if (performance.now() >= deadline ||
+                (grants === expected.length && JSON.stringify(ready) === JSON.stringify(expected))) {
+              return { ready, grants };
+            }
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+        })()`, tab.sessionId);
+        assert.deepEqual(state, { ready: expected, grants: expected.length }, 'Chrome direct links and active grants');
+      };
+      const checkSwiftLinks = async (client, grants, ready) => {
+        client.send('active-transfers');
+        const state = await client.next(m => m.event === 'TRANSFER-LIST');
+        assert.equal(state.ids, grants.sort().join(','), 'Swift active grants');
+        assert.equal(state.readyIds, ready.sort().join(','), 'Swift direct connections');
+      };
+      const openBrowserLink = async (tab, itemId, owner, coordinated = []) => {
+        const id = await callTransfer(tab, 'requestTransfer', itemId);
+        assert.ok(typeof id === 'string' && id.length > 0, `Chrome must request ${itemId}`);
+        assert.equal(await callTransfer(tab, 'requestTransfer', itemId), id, 'duplicate request reuses transfer ID');
+        const [event] = await Promise.all([
+          owner.next(m => m.transferId === id && ['DIRECT-READY', 'TRANSFER-END'].includes(m.event)),
+          waitBrowserLinks(tab, id),
+        ]);
+        assert.equal(event.event, 'DIRECT-READY', `Swift did not authenticate ${itemId}: ${event.reason}`);
+        await checkSwiftLinks(owner, [...coordinated, id], [id]);
+        return id;
+      };
+
       // 2F.1: Chrome Observer 1 (unmodified space-app.js) + legacy v1 Swift guest.
       const obs1Tab = await joinWithSpaceApp('ChromeFSObs1');
       const legSwift = makeJsonClient(spawnFs(process.argv[3], ['--two-writer']), 'FS-Browser-Legacy');
@@ -2086,6 +2127,7 @@ try {
       assert.equal(orgOk.isOriginalVerified, true);
       await waitChromeStatus(obs1Tab, 'guest-file-1', 'owner_offline', 'not_applicable', 'owner_offline');
       await waitChromeStatus(obs1Tab, 'guest-file-2', 'owner_offline', 'not_applicable', 'owner_offline');
+      assert.equal(await callTransfer(obs1Tab, 'requestTransfer', 'guest-file-1'), null, 'no request for offline owner');
       console.log('PASS Part 2F.1: unmodified space-app.js sees organizer verified & guest offline; legacy v1 sees offline');
 
       // 2F.2: Swift owner-guest connects via trusted resume & verifies both files live.
@@ -2133,6 +2175,22 @@ try {
       await waitChromeStatus(obs2Tab, 'guest-file-2', 'available', 'verified', 'available');
       console.log('PASS Part 2F.3: late-joining space-app.js receives full current verified snapshot');
 
+      // Open one direct guest pair, cancel it, then leave two independent pairs open.
+      const cancelled = await openBrowserLink(obs1Tab, 'guest-file-1', owner1);
+      await checkSwiftLinks(fsHost, [cancelled], []);
+      await waitBrowserLinks(obs2Tab);
+      await callTransfer(obs1Tab, 'cancelTransfer', cancelled);
+      await owner1.next(m => m.event === 'TRANSFER-END' && m.transferId === cancelled);
+      await waitBrowserLinks(obs1Tab);
+      await checkSwiftLinks(owner1, [], []);
+      await checkSwiftLinks(fsHost, [], []);
+      const guestLink = await openBrowserLink(obs1Tab, 'guest-file-1', owner1);
+      assert.notEqual(guestLink, cancelled, 'a cancelled grant must not be reused');
+      const orgLink = await openBrowserLink(obs2Tab, 'org-file-1', fsHost, [guestLink]);
+      await checkSwiftLinks(fsHost, [guestLink, orgLink], [orgLink]);
+      await waitBrowserLinks(obs1Tab, guestLink);
+      console.log('PASS Part 2F.3a: Chrome ↔ Swift guest and organizer direct links, independent grants, duplicate and cancel');
+
       // 2F.4: Disconnect owner -> both Chrome observers see owner_offline; org-file-1 stays verified.
       await owner1.stop();
       await Promise.all([obs1Tab, obs2Tab].flatMap(t => [
@@ -2140,6 +2198,9 @@ try {
         waitChromeStatus(t, 'guest-file-2', 'owner_offline', 'not_applicable', 'owner_offline'),
         waitChromeStatus(t, 'org-file-1', 'available', 'verified', 'available'),
       ]));
+      await waitBrowserLinks(obs1Tab);
+      await waitBrowserLinks(obs2Tab, orgLink);
+      await checkSwiftLinks(fsHost, [orgLink], [orgLink]);
       console.log('PASS Part 2F.4: owner disconnect marks guest files owner_offline in Chrome');
 
       // 2F.5: Mutate org-file-1 and guest-file-1, remove guest-file-2 -> version_changed & file_moved.
@@ -2158,6 +2219,11 @@ try {
         waitChromeStatus(t, 'guest-file-1', 'version_changed', 'failed', 'verification_failed'),
         waitChromeStatus(t, 'guest-file-2', 'file_moved', 'failed', 'verification_failed'),
       ]));
+      await fsHost.next(m => m.event === 'TRANSFER-END' && m.transferId === orgLink);
+      await waitBrowserLinks(obs2Tab);
+      await checkSwiftLinks(fsHost, [], []);
+      assert.equal(await callTransfer(obs2Tab, 'requestTransfer', 'org-file-1'), null, 'invalidated original remains blocked');
+      console.log('PASS Part 2F.5a: lost owner closes only its link, organizer recheck retires changed file');
       console.log('PASS Part 2F.5: mutated/missing organizer and guest files detected in Chrome');
 
       // 2F.6: Restore & relink -> all three recover to available/verified.
@@ -2178,6 +2244,10 @@ try {
       ]));
       console.log('PASS Part 2F.6: restore and relink recover all files in Chrome');
 
+      const restoredLink = await openBrowserLink(obs1Tab, 'guest-file-1', owner2);
+      assert.notEqual(restoredLink, guestLink);
+      await checkSwiftLinks(fsHost, [restoredLink], []);
+
       // 2F.7: Revoke owner -> owner files become unpublished/item_deleted in Chrome.
       fsHost.send(`revoke-device ${ownerIdent.deviceId}`);
       await fsHost.next(m => m.revoked === 'true');
@@ -2188,6 +2258,11 @@ try {
         waitChromeStatus(t, 'guest-file-2', 'unpublished', 'not_applicable', 'item_deleted'),
         waitChromeStatus(t, 'org-file-1', 'available', 'verified', 'available'),
       ]));
+
+      await waitBrowserLinks(obs1Tab);
+      await checkSwiftLinks(fsHost, [], []);
+      assert.equal(await callTransfer(obs1Tab, 'requestTransfer', 'guest-file-1'), null, 'revoked publication is blocked');
+      console.log('PASS Part 2F.7: new grant after reconnect, owner revocation closes direct link and clears grant');
 
       // 2F.8: Revoke Chrome Observer 2 -> session ends and statuses are cleared.
       fsHost.send('list-members');
@@ -2232,6 +2307,7 @@ try {
       }
       legSwift.send('stats');
       const legStats = await legSwift.next(m => m.event === 'STATS');
+      assert.equal(legStats.transferFrames, 0, 'legacy v1 guest received direct transfer frames');
       assert.equal(legStats.fileStatusFrames, 0, 'legacy v1 guest received SPACE_FILE_STATUS_* frames');
 
       await assertCleanTab(obs1Tab.sessionId, 'Part 2F Obs1');

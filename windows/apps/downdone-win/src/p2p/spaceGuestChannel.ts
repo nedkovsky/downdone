@@ -1,3 +1,5 @@
+import { createTransferGuest } from '../../../../../Server/signaling/public/assets/space-transfer.js';
+import { base64UrlEncode } from './crypto.ts';
 import { connectCursorGuest, type CursorEvent } from '../../../../../Server/signaling/public/assets/space-cursor.js';
 import { createCatalogReader, type SpaceCatalog } from '../../../../../Server/signaling/public/assets/space-catalog.js';
 import {
@@ -286,6 +288,7 @@ export function connectSpaceGuest(
   let channel: RTCDataChannel | undefined;
   let cursors: ReturnType<typeof connectCursorGuest> | undefined;
   let drags: ReturnType<typeof createDragGuest> | undefined;
+  let transfers: ReturnType<typeof createTransferGuest> | undefined;
   let fileStatuses: ReturnType<typeof createFileStatusGuest> | undefined;
   let reader: ReturnType<typeof catalogReader> | undefined;
   let latestCatalog: SpaceCatalog | undefined;
@@ -693,6 +696,8 @@ export function connectSpaceGuest(
     early.length = 0;
     latestCatalog = undefined;
     cancelOwnedVerifications(true);
+    transfers?.close();
+    transfers = undefined;
     const activeFs = fileStatuses;
     fileStatuses = undefined;
     activeFs?.close(mapEndCodeToAvailabilityReason(code));
@@ -751,6 +756,7 @@ export function connectSpaceGuest(
         disabled: options?.debugDisableFileStatusSubscription === true,
         onEvent: fsEvent => {
           if (ended) return;
+          transfers?.reconcile();
           notify({ type: 'fileStatus', event: fsEvent });
         },
         onSession: (frame, changed) => {
@@ -818,6 +824,7 @@ export function connectSpaceGuest(
           dragSubscriptionEpoch++;
         }
         const fsOk = fileStatuses?.sync(catalog) ?? false;
+        transfers?.configure(fsOk ? catalog : null);
         if (!fsOk) {
           cancelOwnedVerifications(true);
         } else if (prevGen && prevGen !== catalog.access_generation) {
@@ -846,6 +853,11 @@ export function connectSpaceGuest(
       if (ended || channel !== dc) return;
       if (fileStatuses?.receiveFrame(data)) return;
       if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
+        if (transfers && data.byteLength <= 32768) {
+          try {
+            if (transfers.receive(JSON.parse(new TextDecoder().decode(data)))) return;
+          } catch { return end('INVALID_CATALOG'); }
+        }
         if (drags?.receiveEvent(data) || isDragEventFrame(data)) return;
       }
       try {
@@ -883,6 +895,28 @@ export function connectSpaceGuest(
       // joinSpaceGuest validates all ICE servers before emitting admission.
       const peer = createPeer({ iceServers: event.iceServers });
       pc = peer;
+      const key = event.signingKey;
+      if (key && !event.trustedSession) {
+        transfers = createTransferGuest({
+          spaceId: signal.spaceId, selfId: event.deviceId, organizerId: event.organizerId,
+          organizerPublicKeyB64: event.organizerPublicKey, iceServers: event.iceServers, createPeer,
+          status: id => fileStatuses?.fileStatus(id),
+          owner: id => {
+            const author = latestCatalog?.items.find(row => row.item_id === id && row.kind === 'file')?.author_device_id;
+            return typeof author === 'string' ? author : null;
+          },
+          sign: async bytes => base64UrlEncode(new Uint8Array(await crypto.subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' }, key, new Uint8Array(bytes)))),
+          send(frame) {
+            const data = new TextEncoder().encode(JSON.stringify(frame));
+            if (ended || pc !== peer || channel?.readyState !== 'open' ||
+                data.length > Math.min(peer.sctp?.maxMessageSize || 32768, 32768) ||
+                channel.bufferedAmount + data.length > 524288) return false;
+            channel.send(data);
+            return true;
+          },
+        });
+      }
       cursors = connectCursorGuest({
         pc: peer, selfId: event.deviceId, role, spaceId: signal.spaceId,
         current: () => !ended && pc === peer && channel !== undefined && channel.readyState === 'open',
@@ -1454,6 +1488,10 @@ export function connectSpaceGuest(
       ended ? null : (fileStatuses?.fileStatus(itemId, expectedContentVersion) ?? null),
     allFileStatuses: (): Record<string, SpaceLiveFileStatus> =>
       ended ? Object.create(null) : (fileStatuses?.allFileStatuses() ?? Object.create(null)),
+    requestTransfer: (itemId: string) => transfers?.requestTransfer(itemId) ?? null,
+    cancelTransfer: (id: string) => transfers?.cancelTransfer(id) ?? false,
+    activeTransferGrants: () => transfers?.activeTransferGrants() ?? [],
+    readyTransferIds: () => transfers?.readyTransferIds() ?? [],
     fileStatusSubscribed: (): boolean => !ended && (fileStatuses?.subscribed() ?? false),
     currentCheckSessionId: (): string | null => ended ? null : (fileStatuses?.currentCheckSessionId() ?? null),
     reverifyOwnedFiles,

@@ -30,6 +30,7 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
   let current, latest, version;
   let expected = 0, bytes = 0, restarts = 0;
   let committed = -1n, wanted = -1n, generationFloor = -1n;
+  let transfer = false, direct = false;
   let awaiting = false, draftZoneCommands = false, draftCursors = false, draftDrag = false, draftZoneDrag = false, draftFileStatus = false;
   const items = new Set(), zones = new Set();
 
@@ -156,6 +157,7 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
       draftDrag = draftCursors && page.drag_version === 1;
       draftZoneCommands = v2 && page.zone_commands_version === 1;
       draftZoneDrag = draftCursors && draftDrag && draftZoneCommands && page.zone_drag_version === 1;
+      transfer = direct = true;
       draftFileStatus = v2 && page.file_status_version === 1;
       current = { revision, space: { title: space.title, preferred_view: space.preferred_view }, items: [], zones: [],
         ...(v2 && { catalog_version: 2, space_id: page.space_id, access_generation: generation }) };
@@ -165,6 +167,8 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
     if (!v2 || page.zone_commands_version !== 1) draftZoneCommands = false;
     if (!draftCursors || !draftDrag || !draftZoneCommands || page.zone_drag_version !== 1) draftZoneDrag = false;
     if (!v2 || page.file_status_version !== 1) draftFileStatus = false;
+    transfer = transfer && draftFileStatus && page.transfer_control_version === 1;
+    direct = direct && transfer && page.direct_link_version === 1;
     if (!current || offset !== expected || revision !== current.revision || generation !== current.access_generation ||
         (v2 && page.space_id !== current.space_id) || current.space.title !== space.title ||
         current.space.preferred_view !== space.preferred_view || (pageZones.length && offset !== zones.size) ||
@@ -227,6 +231,8 @@ export function createCatalogReader(send, publish, spaceId, maxFrameBytes = 6553
       if (draftCursors) current.cursor_version = 1;
       if (draftDrag) current.drag_version = 1;
       if (draftZoneDrag) current.zone_drag_version = 1;
+      if (transfer) current.transfer_control_version = 1;
+      if (direct) current.direct_link_version = 1;
       if (draftFileStatus) current.file_status_version = 1;
       latest = draftZoneCommands ? { ...current, zone_commands_version: 1 } : current;
       resetDraft();
