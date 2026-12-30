@@ -115,6 +115,7 @@ pub struct LanSnapshot {
     pub device_name: String,
     pub receiving_enabled: bool,
     pub browsing_enabled: bool,
+    pub diagnostics: Vec<String>,
     pub discovery_error: Option<String>,
     pub peers: Vec<LanPeerInfo>,
     pub incoming: Vec<LanIncomingRequestInfo>,
@@ -341,12 +342,24 @@ struct State {
     listen_port: Option<u16>,
     stopped: bool,
 }
+// Only controlled event codes and counts. Never include raw TXT, endpoints or error messages.
+fn record_event(events: &mut Vec<String>, event: &str) {
+    if events.len() >= 40 {
+        events.remove(0);
+    }
+    events.push(format!(
+        "{}Z {event}",
+        chrono::Utc::now().format("%H:%M:%S")
+    ));
+}
+
 fn initial_snapshot(identity: &LanIdentity) -> LanSnapshot {
     LanSnapshot {
         device_id: identity.id.clone(),
         device_name: identity.name.clone(),
         receiving_enabled: false,
         browsing_enabled: false,
+        diagnostics: Vec::new(),
         discovery_error: None,
         peers: vec![],
         incoming: vec![],
@@ -488,6 +501,9 @@ impl LanShareManager {
         let r = f(&mut s);
         self.inner.events.send_replace(s.snapshot.clone());
         r
+    }
+    fn diagnose(&self, event: &str) {
+        self.update(|s| record_event(&mut s.snapshot.diagnostics, event));
     }
     fn same_subnet(&self, ip: IpAddr) -> io::Result<bool> {
         #[cfg(test)]
@@ -706,13 +722,16 @@ impl LanShareManager {
             let peer_id = peer.id.clone();
             let peer_rev = peer.notes_revision.clone();
             let handle = tokio::spawn(async move {
+                let mut stage = "subnet";
                 let work = async {
-                    if !manager.same_subnet(peer.address.ip()).unwrap_or(false) {
+                    if !manager.same_subnet(peer.address.ip())? {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "peer is not on the local subnet",
                         ));
                     }
+                    stage = "connect";
+                    manager.diagnose("notes out connect");
                     let stream = tokio::time::timeout(
                         Duration::from_secs(8),
                         TcpStream::connect(peer.address),
@@ -720,9 +739,16 @@ impl LanShareManager {
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
                     stream.set_nodelay(true)?;
+                    stage = "exchange";
+                    manager.diagnose("notes out exchange");
                     transfer::sync_notes(stream, payload).await
                 };
-                if let Ok(remote) = work.await {
+                let result = work.await;
+                match &result {
+                    Ok(_) => manager.diagnose("notes out OK"),
+                    Err(e) => manager.diagnose(&format!("notes out {stage} {:?}", e.kind())),
+                }
+                if let Ok(remote) = result {
                     let changed = manager.update(|s| {
                         let changed = s.notes.merge(&remote);
                         if changed {
@@ -799,6 +825,7 @@ impl LanShareManager {
             s.listener = Some(task);
             s.service_name = Some(fullname);
             s.listen_port = Some(port);
+            record_event(&mut s.snapshot.diagnostics, "TCP listen IPv4");
             s.snapshot.receiving_enabled = true;
             s.snapshot.discovery_error = None;
         });
@@ -841,6 +868,7 @@ impl LanShareManager {
         });
         self.update(|s| {
             s.browser = Some(task);
+            record_event(&mut s.snapshot.diagnostics, "mDNS browse started");
             s.snapshot.browsing_enabled = true;
             s.snapshot.discovery_error = None;
         });
@@ -857,12 +885,37 @@ impl LanShareManager {
                     })
                     .collect();
                 let Some(peer) = network::validate_txt(&txt, &self.inner.identity.id) else {
+                    if !txt
+                        .get("id")
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&self.inner.identity.id))
+                    {
+                        self.diagnose("mDNS rejected TXT");
+                    }
                     return;
                 };
-                let Some(address) = best_address(info.get_addresses(), info.get_port()) else {
-                    return;
+                let ips = info.get_addresses();
+                let address = match best_address(ips, info.get_port()) {
+                    Ok(address) => address,
+                    Err(reason) => {
+                        let v4 = ips.iter().filter(|ip| ip.is_ipv4()).count();
+                        self.diagnose(&format!(
+                            "mDNS {} rejected {reason} v4={v4} v6={}",
+                            peer.os,
+                            ips.len() - v4
+                        ));
+                        return;
+                    }
                 };
                 self.update(|s| {
+                    record_event(
+                        &mut s.snapshot.diagnostics,
+                        &format!(
+                            "mDNS {} resolved IPv{} notes={}",
+                            peer.os,
+                            if address.is_ipv4() { 4 } else { 6 },
+                            peer.supports_notes
+                        ),
+                    );
                     if let Some(existing) = s
                         .snapshot
                         .peers
@@ -896,6 +949,7 @@ impl LanShareManager {
             ServiceEvent::ServiceRemoved(_, name) => {
                 self.update(|s| {
                     if let Some(id) = s.peer_names.remove(&name) {
+                        record_event(&mut s.snapshot.diagnostics, "mDNS removed");
                         s.snapshot.peers.retain(|p| p.id != id);
                         s.last_synced_notes_key.remove(&id);
                         if let Some(task) = s.notes_sync_tasks.remove(&id) {
@@ -908,7 +962,13 @@ impl LanShareManager {
         }
     }
     fn incoming_connection(&self, stream: TcpStream, addr: SocketAddr) {
-        if !self.same_subnet(addr.ip()).unwrap_or(false) || stream.set_nodelay(true).is_err() {
+        match self.same_subnet(addr.ip()) {
+            Ok(true) => (),
+            Ok(false) => return self.diagnose("TCP in rejected subnet"),
+            Err(_) => return self.diagnose("TCP in interface lookup failed"),
+        }
+        if stream.set_nodelay(true).is_err() {
+            self.diagnose("TCP in nodelay failed");
             return;
         }
         let id = Uuid::new_v4();
@@ -924,11 +984,13 @@ impl LanShareManager {
             {
                 return false;
             }
+            record_event(&mut s.snapshot.diagnostics, "TCP in accepted");
             s.incoming_ips.insert(id, addr.ip());
             s.cancels.insert(id, cancel);
             true
         });
         if !admitted {
+            self.diagnose("TCP in rejected limit");
             return;
         }
         let manager = self.clone();
@@ -1026,6 +1088,7 @@ impl LanShareManager {
             };
             match result {
                 Ok(transfer::IncomingResult::NotesSynced) => {
+                    manager.diagnose("notes in OK");
                     manager.update(|s| {
                         s.incoming_ips.remove(&id);
                         s.cancels.remove(&id);
@@ -1050,6 +1113,7 @@ impl LanShareManager {
                 }
                 Err(error) => {
                     let (row, done) = manager.release_connection(id);
+                    manager.diagnose(&format!("TCP in exchange {:?}", error.kind()));
                     manager.fail_connection(row, error);
                     manager.finish_connection_task(row, done);
                 }
@@ -2259,11 +2323,28 @@ impl LanShareManager {
         pending
     }
 }
-fn best_address(addresses: &std::collections::HashSet<IpAddr>, port: u16) -> Option<SocketAddr> {
-    let interfaces = if_addrs::get_if_addrs().ok()?;
+fn best_address(
+    addresses: &std::collections::HashSet<IpAddr>,
+    port: u16,
+) -> Result<SocketAddr, &'static str> {
+    if addresses.is_empty() {
+        return Err("empty");
+    }
+    let mut reason = "subnet";
+    let interfaces = if_addrs::get_if_addrs().map_err(|_| "interfaces")?;
     addresses
         .iter()
-        .filter(|ip| network::same_subnet(**ip).unwrap_or(false))
+        .filter(|ip| match network::same_subnet(**ip) {
+            Ok(true) => {
+                reason = "scope";
+                true
+            }
+            Ok(false) => false,
+            Err(_) => {
+                reason = "interfaces";
+                false
+            }
+        })
         .flat_map(|ip| {
             interfaces.iter().filter_map(move |interface| {
                 let address = match (ip, &interface.addr) {
@@ -2292,11 +2373,28 @@ fn best_address(addresses: &std::collections::HashSet<IpAddr>, port: u16) -> Opt
         })
         .max()
         .map(|(_, _, addr)| addr)
+        .ok_or(reason)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_discovery_has_a_distinct_reason() {
+        assert_eq!(best_address(&Default::default(), 1234), Err("empty"));
+    }
+
+    #[test]
+    fn diagnostics_keep_latest_events() {
+        let mut events = Vec::new();
+        for i in 0..45 {
+            record_event(&mut events, &format!("event {i}"));
+        }
+        assert_eq!(events.len(), 40);
+        assert!(events[0].ends_with("Z event 5"));
+        assert!(events[39].ends_with("Z event 44"));
+    }
     use crate::lan::{
         crypto::{handshake, Channel, Role},
         staging::Staging,

@@ -989,6 +989,8 @@ tbody tr:hover { background: var(--soft); }
   overflow: hidden;
   clip-path: inset(50%);
 }
+.lan-diagnostics summary { cursor: pointer; }
+.lan-diagnostics pre { max-height: 170px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .settings-card {
   background: var(--settings-card);
   border: 1px solid var(--line);

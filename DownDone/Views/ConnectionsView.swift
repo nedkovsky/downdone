@@ -192,6 +192,24 @@ struct ConnectionsView: View {
                 }
             }
 
+            DisclosureGroup {
+                let report = (["macOS · receive=\(lanShareManager.receivingEnabled) peers=\(lanShareManager.peers.count)"]
+                              + lanShareManager.diagnostics).joined(separator: "\n")
+                ScrollView {
+                    Text(verbatim: report)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 170)
+                Button(L10n.t("Copy")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(report, forType: .string)
+                }
+            } label: {
+                Label("LAN · mDNS / TCP", systemImage: "waveform.path.ecg")
+            }
+
             if let error = lanShareManager.discoveryError {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption)

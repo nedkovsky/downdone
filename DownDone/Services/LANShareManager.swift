@@ -75,6 +75,23 @@ final class LANShareManager: ObservableObject {
     @Published private(set) var trustedSenders: [String: URL]
     @Published private(set) var transfers: [LANTransferItem] = []
     @Published private(set) var discoveryError: String?
+    @Published private(set) var diagnostics: [String] = []
+
+    // Keep raw endpoint, TXT and error descriptions out of the copyable report.
+    private func diagnose(_ event: String) {
+        let time = Date().ISO8601Format().suffix(9)
+        diagnostics = Array(diagnostics.suffix(39)) + ["\(time) \(event)"]
+    }
+
+    private enum NotesRouteError: Error { case outsideSubnet }
+
+    private func diagnosticCode(_ error: Error) -> String {
+        if error is NotesRouteError { return "rejected subnet" }
+        if let lan = error as? LANError { return String(describing: lan) }
+        let ns = error as NSError
+        return "\(type(of: error)) #\(ns.code)"
+    }
+
     @Published private(set) var mobile = MobileShareState()
     @Published private(set) var ftp = FTPShareState()
     @Published private(set) var notes: [LANNote] = []
@@ -1037,8 +1054,10 @@ final class LANShareManager: ObservableObject {
                 guard let self, self.browserID == id else { return }
                 switch state {
                 case .ready:
+                    self.diagnose("mDNS browse ready")
                     self.browserError = nil
                 case .waiting, .failed:
+                    self.diagnose("mDNS browse unavailable")
                     self.peers = []
                     self.browserError = L10n.t("Local network discovery is unavailable.")
                     if case .failed = state {
@@ -1086,8 +1105,10 @@ final class LANShareManager: ObservableObject {
                     guard let self, self.listenerID == id else { return }
                     switch state {
                     case .ready:
+                        self.diagnose("TCP listen ready")
                         self.listenerError = nil
                     case .waiting, .failed:
+                        self.diagnose("TCP listen unavailable")
                         self.listenerError = L10n.t("Local network receiving is unavailable.")
                         if case .failed = state {
                             self.listener = nil
@@ -1117,11 +1138,19 @@ final class LANShareManager: ObservableObject {
     private func updatePeers(_ results: Set<NWBrowser.Result>) {
         var unique: [String: (peer: LANPeer, rank: Int)] = [:]
         for result in results {
+            if case .bonjour(let txt) = result.metadata, let raw = txt["id"],
+               LANIdentity.normalizedID(raw) == deviceID { continue }
             guard case .bonjour(let txt) = result.metadata, txt["v"] == "1",
                   let advertisedID = txt["id"], let id = LANIdentity.normalizedID(advertisedID), id != deviceID,
                   let name = txt["name"].flatMap(Self.validName),
-                  let os = txt["os"], os == "macos" || os == "windows" else { continue }
-            guard unique[id] != nil || unique.count < 128 else { continue }
+                  let os = txt["os"], os == "macos" || os == "windows" else {
+                diagnose("mDNS rejected TXT")
+                continue
+            }
+            guard unique[id] != nil || unique.count < 128 else {
+                diagnose("mDNS rejected limit")
+                continue
+            }
             let supportsNotes = txt["notes"] == "1"
             let rawRev = txt["nv"]
             let notesRevision = rawRev.flatMap { rev in
@@ -1144,6 +1173,10 @@ final class LANShareManager: ObservableObject {
             return order == .orderedSame ? left.id < right.id : order == .orderedAscending
         }
         if sorted != peers {
+            diagnose("mDNS peers=\(sorted.count)")
+            for peer in sorted where !peers.contains(peer) {
+                diagnose("mDNS \(peer.os) resolved notes=\(peer.supportsNotes)")
+            }
             peers = sorted
             let activeIDs = Set(sorted.map(\.id))
             lastSyncedNotesKey = lastSyncedNotesKey.filter { activeIDs.contains($0.key) }
@@ -1179,9 +1212,14 @@ final class LANShareManager: ObservableObject {
             notesSyncTasks[peer.id] = Task { [weak self] in
                 guard let self else { return }
                 defer { self.notesSyncTasks.removeValue(forKey: peer.id) }
+                var stage = "connect"
+                self.diagnose("notes out \(peer.os) connect")
                 do {
                     let socket = try await self.connectForNotes(to: peer.endpoint)
+                    stage = "exchange"
+                    self.diagnose("notes out exchange")
                     let remote = try await LANTransfer.syncNotes(over: socket, local: payload)
+                    self.diagnose("notes out OK")
                     guard !self.stopped else { return }
                     let changed = self.notesState.merge(remote)
                     self.lastSyncedNotesKey[peer.id] = "\(self.notesState.revision):\(peer.notesRevision ?? "")"
@@ -1189,7 +1227,9 @@ final class LANShareManager: ObservableObject {
                         self.persistAndBroadcastNotes(excludePeerID: peer.id)
                     }
                 } catch {
-                    // Transient LAN sync failures retry on the next discovery or note change.
+                    if !Task.isCancelled {
+                        self.diagnose("notes out \(stage) \(self.diagnosticCode(error))")
+                    }
                 }
             }
         }
@@ -1221,7 +1261,7 @@ final class LANShareManager: ObservableObject {
                                         if Self.isSameSubnet(rawConnection.currentPath) {
                                             finish(.success(()))
                                         } else {
-                                            finish(.failure(LANError.disconnected))
+                                            finish(.failure(NotesRouteError.outsideSubnet))
                                         }
                                     case .failed(let error):
                                         finish(.failure(error))
@@ -1281,9 +1321,11 @@ final class LANShareManager: ObservableObject {
               operations.values.filter(\.isIncoming).count < 8,
               operations.values.filter({ $0.isIncoming && $0.address == address }).count < 2,
               incomingConnectionAttempts.admit(address, now: clock.now) else {
+            diagnose("TCP in rejected state/address/limit")
             rawConnection.forceCancel()
             return
         }
+        diagnose("TCP in accepted IPv\(address.count == 4 ? 4 : 6)")
         let id = UUID()
         let connection = LANConnection(rawConnection)
         let operation = Operation(isIncoming: true, address: address)
@@ -1329,6 +1371,7 @@ final class LANShareManager: ObservableObject {
                         self.finish(id, deliveredURL: nil, error: nil)
                     }
                 case .notesSynced:
+                    self.diagnose("notes in OK")
                     self.finishNotesSync(id)
                 }
             } catch let interrupted as LANTransferInterrupted {
@@ -1336,6 +1379,7 @@ final class LANShareManager: ObservableObject {
                 if rowID != id { self.finishResumeOperation(id) }
                 self.handleIncomingInterrupted(rowID, state: interrupted.state)
             } catch {
+                self.diagnose("TCP in exchange \(self.diagnosticCode(error))")
                 if let rowID = self.resumeOperationRows.removeValue(forKey: id) {
                     self.finishResumeOperation(id)
                     self.failResumeRow(rowID, error: error)

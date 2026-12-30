@@ -319,6 +319,7 @@ export interface LanSnapshot {
   receivingEnabled: boolean;
   browsingEnabled: boolean;
   discoveryError: string | null;
+  diagnostics: string[];
   peers: LanPeerInfo[];
   incoming: LanIncomingRequestInfo[];
   transfers: LanTransferInfo[];

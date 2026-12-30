@@ -324,6 +324,10 @@ export function SettingsView({
   };
 
   const proposedDeviceName = deviceNameInput.trim();
+  const lanReport = lan ? [
+    `Windows · receive=${lan.receivingEnabled} browse=${lan.browsingEnabled} peers=${lan.peers.length}`,
+    ...(lan.diagnostics ?? []),
+  ].join('\n') : '';
 
   return (
     <main className="page settings-page" aria-labelledby="settings-title">
@@ -419,6 +423,16 @@ export function SettingsView({
               <button type="submit" disabled={savingDeviceName || !proposedDeviceName || proposedDeviceName === (settings.lanDeviceName ?? lan?.deviceName ?? '')}>{t('save')}</button>
             </div>
           </form>
+          {lan && (
+            <details className="lan-diagnostics">
+              <summary>LAN · mDNS / TCP</summary>
+              <pre className="selectable">{lanReport}</pre>
+              <button type="button"
+                onClick={() => void navigator.clipboard.writeText(lanReport).catch(onLanError)}>
+                {t('copy')}
+              </button>
+            </details>
+          )}
           {lan?.discoveryError && <p className="warning-text" role="alert">{lan.discoveryError}</p>}
         </section>
 
