@@ -39,6 +39,37 @@ pub struct CanvasItemPlacement {
     pub item_revision: u64,
 }
 
+/// Bounds in shared canvas units. Camera position and zoom are deliberately absent.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CanvasBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "entity_kind", rename_all = "snake_case")]
+pub enum CanvasArrangeTarget {
+    Item {
+        item_id: String,
+        position: SpaceBoardPosition,
+    },
+    Zone {
+        zone_id: String,
+        position: SpaceBoardPosition,
+    },
+}
+
+/// A deterministic, non-mutating plan. Call `apply_arrange` to persist it as
+/// one explicit shared operation in the host layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanvasArrangePlan {
+    pub base_catalog_revision: u64,
+    pub placements: Vec<CanvasArrangeTarget>,
+    pub bounds: Option<CanvasBounds>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpaceCanvasError {
     #[error("unsupported canvas schema version: {0}")]
@@ -69,6 +100,8 @@ pub enum SpaceCanvasError {
     SameZoneTransfer(String),
     #[error("revision overflow")]
     RevisionOverflow,
+    #[error("arrange plan is stale or non-canonical")]
+    InvalidArrangePlan,
 }
 
 fn map_canvas_store_error(err: Error) -> SpaceCanvasError {
@@ -118,13 +151,238 @@ fn to_local_position(
             "zone-relative position overflow",
         ));
     }
-    let world = translated(local.clone(), zone).ok_or(SpaceCanvasError::InvalidGeometry(
-        "world position overflow",
-    ))?;
+    let world = translated(local.clone(), zone)
+        .ok_or(SpaceCanvasError::InvalidGeometry("world position overflow"))?;
     Ok((local, world))
 }
 
 impl SharedSpaceDocument {
+    /// Include all visible world frames, even children extending beyond their zone.
+    pub fn fit_bounds(&self) -> Result<Option<CanvasBounds>, SpaceCanvasError> {
+        self.validate_canvas().map_err(map_canvas_store_error)?;
+        let mut bounds: Option<CanvasBounds> = None;
+        let mut include = |p: &SpaceBoardPosition| -> Result<(), SpaceCanvasError> {
+            if !valid_position(p) {
+                return Err(SpaceCanvasError::InvalidGeometry("invalid item bounds"));
+            }
+            let right = p.x + p.width;
+            let bottom = p.y + p.height;
+            if !right.is_finite() || !bottom.is_finite() {
+                return Err(SpaceCanvasError::InvalidGeometry("bounds overflow"));
+            }
+            bounds = Some(match bounds {
+                None => CanvasBounds {
+                    x: p.x,
+                    y: p.y,
+                    width: p.width,
+                    height: p.height,
+                },
+                Some(b) => {
+                    let x = b.x.min(p.x);
+                    let y = b.y.min(p.y);
+                    let r = (b.x + b.width).max(right);
+                    let bot = (b.y + b.height).max(bottom);
+                    CanvasBounds {
+                        x,
+                        y,
+                        width: r - x,
+                        height: bot - y,
+                    }
+                }
+            });
+            Ok(())
+        };
+        for item in self.items.iter().filter(|i| !i.deleted) {
+            if let Some(p) = self.world_position(item) {
+                include(&p)?;
+            }
+        }
+        if let Some(canvas) = &self.canvas {
+            for zone in &canvas.zones {
+                include(&zone.board_position)?;
+            }
+        }
+        Ok(bounds)
+    }
+
+    /// Plan a stable four-column row-major arrangement. Sort is `(z_index, id)`.
+    /// The plan only contains standalone items and zones, preserving child-local positions.
+    pub fn arrange_plan(&self) -> Result<CanvasArrangePlan, SpaceCanvasError> {
+        self.validate_canvas().map_err(map_canvas_store_error)?;
+        #[derive(Clone)]
+        enum Entity {
+            Item(String, SpaceBoardPosition),
+            Zone(String, SpaceBoardPosition),
+        }
+        let mut entities: Vec<(i64, String, Entity)> = Vec::new();
+        for item in self
+            .items
+            .iter()
+            .filter(|i| !i.deleted && i.zone_id.is_none())
+        {
+            let Some(p) = item.board_position.clone() else {
+                continue; // Legacy rows without a frame are not on the canvas.
+            };
+            if !valid_position(&p) {
+                return Err(SpaceCanvasError::InvalidGeometry("invalid item position"));
+            }
+            entities.push((
+                p.z_index,
+                item.item_id.clone(),
+                Entity::Item(item.item_id.clone(), p),
+            ));
+        }
+        if let Some(canvas) = &self.canvas {
+            for zone in &canvas.zones {
+                entities.push((
+                    zone.board_position.z_index,
+                    zone.zone_id.clone(),
+                    Entity::Zone(zone.zone_id.clone(), zone.board_position.clone()),
+                ));
+            }
+        }
+        entities.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+                .then_with(|| {
+                    let kind = |e: &Entity| match e {
+                        Entity::Item(..) => 0_u8,
+                        Entity::Zone(..) => 1_u8,
+                    };
+                    kind(&a.2).cmp(&kind(&b.2))
+                })
+        });
+        let cell_width = entities
+            .iter()
+            .map(|e| match &e.2 {
+                Entity::Item(_, p) | Entity::Zone(_, p) => p.width,
+            })
+            .fold(0.0_f64, f64::max);
+        let cell_height = entities
+            .iter()
+            .map(|e| match &e.2 {
+                Entity::Item(_, p) | Entity::Zone(_, p) => p.height,
+            })
+            .fold(0.0_f64, f64::max);
+        let mut placements = Vec::with_capacity(entities.len());
+        for (i, (_, _, entity)) in entities.into_iter().enumerate() {
+            let (id, mut p, is_zone) = match entity {
+                Entity::Item(id, p) => (id, p, false),
+                Entity::Zone(id, p) => (id, p, true),
+            };
+            p.x = 40.0 + (i % 4) as f64 * (cell_width + 24.0);
+            p.y = 40.0 + (i / 4) as f64 * (cell_height + 24.0);
+            if is_zone {
+                placements.push(CanvasArrangeTarget::Zone {
+                    zone_id: id,
+                    position: p,
+                });
+            } else {
+                placements.push(CanvasArrangeTarget::Item {
+                    item_id: id,
+                    position: p,
+                });
+            }
+        }
+        let bounds = bounds_for_arrange(&placements);
+        Ok(CanvasArrangePlan {
+            base_catalog_revision: self.space.catalog_revision,
+            placements,
+            bounds,
+        })
+    }
+
+    /// Apply a previously calculated plan as a single explicit model mutation.
+    pub fn apply_arrange(
+        &mut self,
+        plan: &CanvasArrangePlan,
+        updated_at_ms: Option<i64>,
+    ) -> Result<(), SpaceCanvasError> {
+        self.validate_canvas().map_err(map_canvas_store_error)?;
+        if &self.arrange_plan()? != plan {
+            return Err(SpaceCanvasError::InvalidArrangePlan);
+        }
+        let next_catalog_revision = if plan.placements.is_empty() {
+            self.space.catalog_revision
+        } else {
+            self.space
+                .catalog_revision
+                .checked_add(1)
+                .ok_or(SpaceCanvasError::RevisionOverflow)?
+        };
+        let item_indexes: HashMap<String, usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| (item.item_id.clone(), idx))
+            .collect();
+        let zone_indexes: HashMap<String, usize> = self
+            .canvas
+            .as_ref()
+            .map(|canvas| {
+                canvas
+                    .zones
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, zone)| (zone.zone_id.clone(), idx))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for target in &plan.placements {
+            match target {
+                CanvasArrangeTarget::Item { item_id, position } => {
+                    if !valid_position(position) {
+                        return Err(SpaceCanvasError::InvalidGeometry(
+                            "invalid arranged position",
+                        ));
+                    }
+                    let item = item_indexes
+                        .get(item_id)
+                        .map(|idx| &self.items[*idx])
+                        .filter(|i| !i.deleted && i.zone_id.is_none())
+                        .ok_or_else(|| SpaceCanvasError::ItemNotFound(item_id.clone()))?;
+                    item.revision
+                        .checked_add(1)
+                        .ok_or(SpaceCanvasError::RevisionOverflow)?;
+                }
+                CanvasArrangeTarget::Zone { zone_id, position } => {
+                    if !valid_position(position) {
+                        return Err(SpaceCanvasError::InvalidGeometry(
+                            "invalid arranged position",
+                        ));
+                    }
+                    let zone = zone_indexes
+                        .get(zone_id)
+                        .map(|idx| &self.canvas.as_ref().unwrap().zones[*idx])
+                        .ok_or_else(|| SpaceCanvasError::ZoneNotFound(zone_id.clone()))?;
+                    zone.revision
+                        .checked_add(1)
+                        .ok_or(SpaceCanvasError::RevisionOverflow)?;
+                }
+            }
+        }
+        for target in &plan.placements {
+            match target {
+                CanvasArrangeTarget::Item { item_id, position } => {
+                    let item =
+                        &mut self.items[*item_indexes.get(item_id).expect("prevalidated item")];
+                    item.board_position = Some(position.clone());
+                    item.revision += 1;
+                    if let Some(ts) = updated_at_ms {
+                        item.updated_at_ms = ts;
+                    }
+                }
+                CanvasArrangeTarget::Zone { zone_id, position } => {
+                    let zone = &mut self.canvas.as_mut().expect("prevalidated canvas").zones
+                        [*zone_indexes.get(zone_id).expect("prevalidated zone")];
+                    zone.board_position = position.clone();
+                    zone.revision += 1;
+                }
+            }
+        }
+        self.space.catalog_revision = next_catalog_revision;
+        Ok(())
+    }
     /// Explicit upgrade. Opening an old catalog does not rewrite the user's data.
     pub fn migrated_to_canvas(mut self) -> Result<Self, Error> {
         self.validate_canvas()?;
@@ -595,11 +853,11 @@ impl SharedSpaceDocument {
             Some(_) => {}
         }
 
-        let current_world =
-            self.world_position(item)
-                .ok_or(SpaceCanvasError::InvalidGeometry(
-                    "invalid current position",
-                ))?;
+        let current_world = self
+            .world_position(item)
+            .ok_or(SpaceCanvasError::InvalidGeometry(
+                "invalid current position",
+            ))?;
         let new_world = match target_world_origin {
             Some(pt) => {
                 if !valid_point(pt) {
@@ -730,4 +988,37 @@ impl SharedSpaceDocument {
             })
         }
     }
+}
+
+fn bounds_for_arrange(placements: &[CanvasArrangeTarget]) -> Option<CanvasBounds> {
+    let mut result: Option<CanvasBounds> = None;
+    for placement in placements {
+        let p = match placement {
+            CanvasArrangeTarget::Item { position, .. }
+            | CanvasArrangeTarget::Zone { position, .. } => position,
+        };
+        let right = p.x + p.width;
+        let bottom = p.y + p.height;
+        result = Some(match result {
+            None => CanvasBounds {
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+            },
+            Some(b) => {
+                let x = b.x.min(p.x);
+                let y = b.y.min(p.y);
+                let r = (b.x + b.width).max(right);
+                let bot = (b.y + b.height).max(bottom);
+                CanvasBounds {
+                    x,
+                    y,
+                    width: r - x,
+                    height: bot - y,
+                }
+            }
+        });
+    }
+    result
 }

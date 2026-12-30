@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod drag;
 pub mod guest;
 pub mod host;
+pub mod intake;
 pub mod invite;
 pub mod limits;
 pub mod models;
@@ -24,7 +25,7 @@ pub use availability::{
     SpaceVerificationRejectionReason, SystemSpaceLocalFileSource,
 };
 pub use canvas::{
-    CanvasItemPlacement, CanvasPoint, SpaceCanvasError, SpaceCanvasLayout, SpaceCanvasZone,
+    CanvasArrangePlan, CanvasArrangeTarget, CanvasBounds, CanvasItemPlacement, CanvasPoint, SpaceCanvasError, SpaceCanvasLayout, SpaceCanvasZone,
 };
 pub use crypto::{
     canonical_grant_bytes, canonical_operation_bytes, normalize_verified_origin,
@@ -62,4 +63,9 @@ pub use host::{
     HostFileStatusSubscribeResult, HostFileStatusSyncResult, HostOrganizerReverifyBatch,
     HostOrganizerVerifyJob, HostOrganizerVerifyOutcome, MAX_CONCURRENT_OWNER_VERIFICATIONS,
     MAX_FILE_STATUS_TIMESTAMP_MS,
+};
+pub use intake::{
+    batch_drop_points, create_import_item, image_snapshot_binding, link_draft,
+    prune_image_snapshots, store_image_snapshot, text_draft, SpaceImageSnapshotRef,
+    SpaceImportContent, SpaceIntakeError, SpaceLinkDraft, SpaceTextDraft,
 };
