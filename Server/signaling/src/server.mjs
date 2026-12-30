@@ -39,6 +39,7 @@ const ALLOWED_ASSETS = new Map([
   ['space-cursor.js', 'application/javascript; charset=utf-8'],
   ['space-drag.js', 'application/javascript; charset=utf-8'],
   ['space-direct.js', 'application/javascript; charset=utf-8'],
+  ['space-canvas-commands.js', 'application/javascript; charset=utf-8'],
   ['space-transfer.js', 'application/javascript; charset=utf-8'],
   ['space-file-status.js', 'application/javascript; charset=utf-8'],
   ['space-app.js', 'application/javascript; charset=utf-8'],

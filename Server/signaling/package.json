@@ -10,6 +10,6 @@
   },
   "scripts": {
     "start": "node src/index.mjs",
-    "test": "node test/verify-11b.mjs && node test/verify-legal.mjs && node test/verify-site-languages.mjs && node test/verify-stage3-showcase.mjs && node test/verify-stage7-spaces.mjs && node test/verify-space-move.mjs && node test/verify-space-zone-commands.mjs && node test/verify-space-cursor.mjs && node test/verify-space-drag.mjs && node test/verify-space-drag-guest.mjs && node test/verify-space-zone-drag-guest.mjs && node test/verify-space-file-status.mjs && node test/verify-space-direct.mjs"
+    "test": "node test/verify-11b.mjs && node test/verify-legal.mjs && node test/verify-site-languages.mjs && node test/verify-stage3-showcase.mjs && node test/verify-stage7-spaces.mjs && node test/verify-space-move.mjs && node test/verify-space-zone-commands.mjs && node test/verify-space-canvas-commands.mjs && node test/verify-space-cursor.mjs && node test/verify-space-drag.mjs && node test/verify-space-drag-guest.mjs && node test/verify-space-zone-drag-guest.mjs && node test/verify-space-file-status.mjs && node test/verify-space-direct.mjs"
   }
 }

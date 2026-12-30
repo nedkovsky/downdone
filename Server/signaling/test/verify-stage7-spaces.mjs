@@ -259,6 +259,10 @@ async function main() {
     const cursorModule = await httpRequest(port, 'GET', '/assets/space-cursor.js');
     assert.equal(cursorModule.status, 200);
     assert.match(cursorModule.headers['content-type'], /javascript/);
+    const canvasModule = await httpRequest(port, 'GET', '/assets/space-canvas-commands.js');
+    assert.equal(canvasModule.status, 200);
+    assert.match(canvasModule.headers['content-type'], /javascript/);
+    assert.match(canvasModule.text, /export function createSpaceCanvasCommands/);
     const dragModule = await httpRequest(port, 'GET', '/assets/space-drag.js');
     assert.equal(dragModule.status, 200);
     assert.match(dragModule.headers['content-type'], /javascript/);
