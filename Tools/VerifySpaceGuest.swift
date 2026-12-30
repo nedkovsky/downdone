@@ -1308,6 +1308,37 @@ struct VerifySpaceGuest {
                 }
             case "can-send":
                 emitJSON(["event": "CAN-SEND", "value": await guest.canSendZoneCommands()])
+            case "download-file":
+                struct DownloadInput: Decodable {
+                    let label: String
+                    let destination: String
+                    let spaceId: String
+                    let itemId: String
+                    let version: String
+                }
+                let input = try JSONDecoder().decode(DownloadInput.self, from: Data(cmd.dropFirst("download-file ".count).utf8))
+                let destination = URL(fileURLWithPath: input.destination)
+                let partial = SpaceFileDownload.partialURL(
+                    destination: destination, spaceId: input.spaceId, itemId: input.itemId, contentVersion: input.version
+                )
+                let transferId = await guest.downloadFile(itemId: input.itemId, destination: destination) { event in
+                    switch event {
+                    case .progress(let bytes, let total):
+                        emitJSON(["event": "DOWNLOAD-PROGRESS", "label": input.label, "bytes": bytes, "total": total])
+                    case .completed(let sha):
+                        emitJSON(["event": "DOWNLOAD-COMPLETE", "label": input.label, "sha": sha])
+                    case .failed:
+                        emitJSON(["event": "DOWNLOAD-FAILED", "label": input.label])
+                    case .interrupted:
+                        emitJSON(["event": "DOWNLOAD-INTERRUPTED", "label": input.label])
+                    }
+                }
+                emitJSON(["event": "DOWNLOAD-START", "label": input.label, "transferId": transferId ?? "",
+                          "partial": partial.path])
+            case "pause-download":
+                guard parts.count == 2 else { throw Failure.invalidInput }
+                await guest.pauseDownload(transferId: parts[1])
+                emitJSON(["event": "DOWNLOAD-PAUSED", "transferId": parts[1]])
             case "request-transfer":
                 guard parts.count == 2 else { continue }
                 let transferId = await guest.requestTransfer(itemId: parts[1])

@@ -168,7 +168,9 @@ enum SpaceTransferControl: Sendable, Equatable {
 
 extension SpaceTransferGrant {
     var renewalTime: Int64 {
-        expiresAtMs - min(20_000, (expiresAtMs - issuedAtMs) / 5)
+        // Background Chromium tabs may coalesce timers to whole seconds.
+        let lifetime = expiresAtMs - issuedAtMs
+        return expiresAtMs - min(20_000, max(lifetime / 5, min(2_000, lifetime / 2)))
     }
 
     func scheduleRenewal(_ action: @escaping @Sendable () async -> Void) -> Task<Void, Never> {

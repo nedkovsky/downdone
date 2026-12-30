@@ -1,6 +1,6 @@
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, unlinkSync, statSync, rmSync, utimesSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, unlinkSync, statSync, rmSync, utimesSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -163,7 +163,9 @@ try {
             timer: setTimeout(() => {
               const i = waiters.indexOf(w);
               if (i >= 0) waiters.splice(i, 1);
-              reject(new Error(`${label} timed out waiting for event`));
+              // Report event names only. Never include credentials or signed frames.
+              const recent = queue.slice(-8).map(m => m.event).join(',');
+              reject(new Error(`${label} timed out waiting for event (${pred.toString().slice(0, 120)}), queued: ${recent}`));
             }, timeoutMs),
           };
           waiters.push(w);
@@ -1341,8 +1343,9 @@ try {
     try {
       const sha256Hex = buf => createHash('sha256').update(buf).digest('hex');
       const orgContent = Buffer.from('organizer-loopback-file-content-v1');
-      const g1Content = Buffer.from('guest-file-one-original-content-v1');
-      const g1Mutated = Buffer.from('guest-file-one-MUTATED-content-v1!');
+      const g1Content = randomBytes(2 * 1024 * 1024 + 137); // multi-block binary, short final block
+      const g1Mutated = Buffer.from(g1Content);
+      g1Mutated[g1Mutated.length - 1] ^= 1;
       const g2Content = Buffer.from('guest-file-two-original-content-v1');
       const orgPath = join(fsTempDir, 'OrgDoc.txt');
       const g1Path = join(fsTempDir, 'GuestOne.txt');
@@ -1360,10 +1363,13 @@ try {
       const g2MtimeMs = Math.trunc(statSync(g2Path).mtimeMs);
 
       const ownerIdent = JSON.parse(execFileSync(process.argv[3], ['--gen-identity'], { encoding: 'utf8' }).trim());
+      const receiverIdent = JSON.parse(execFileSync(process.argv[3], ['--gen-identity'], { encoding: 'utf8' }).trim());
       const fsHost = makeJsonClient(spawnTracked(process.argv[2], [String(tPort)]), 'fs-host');
       fsHost.send('seed-file-status ' + JSON.stringify({
         ownerDeviceId: ownerIdent.deviceId,
         ownerPublicKeyB64: ownerIdent.publicKeyB64,
+        receiverDeviceId: receiverIdent.deviceId,
+        receiverPublicKeyB64: receiverIdent.publicKeyB64,
         orgFilePath: orgPath,
         orgFileSha256: sha256Hex(orgContent),
         orgFileSize: orgContent.length,
@@ -1448,8 +1454,18 @@ try {
       console.log('PASS Phase 7.2: owner guest resumed and verified 2 originals live over WebRTC');
 
       // 7.3 Late-joining Observer 2 immediately receives full verified snapshot.
-      const obs2 = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), 'FS-Obs2');
-      obs2.send(JSON.stringify({ url: fsSeed.url, pin: fsSeed.pin, name: 'FS-Obs2' }));
+      const startReceiver = () => {
+        const client = makeJsonClient(spawnTracked(process.argv[3], ['--two-writer']), 'FS-Obs2');
+        client.send(JSON.stringify({
+          resumeOrigin: `http://127.0.0.1:${tPort}`, spaceId: fsSeed.spaceId, name: 'FS-Obs2',
+          identityRecord: {
+            device_id: receiverIdent.deviceId,
+            private_key_pkcs8_b64: receiverIdent.privateKeyPkcs8B64,
+          },
+        }));
+        return client;
+      };
+      let obs2 = startReceiver();
       const obs2Ready = await obs2.next(m => m.event === 'READY');
       await waitStatus(obs2, 'org-file-1', 'available', 'verified', 'available');
       await waitStatus(obs2, 'guest-file-1', 'available', 'verified', 'available');
@@ -1567,7 +1583,100 @@ try {
       await waitEnd(fsHost, fromOrg);
       await checkActive(fsHost);
       await checkActive(obs1);
-      const disconnectId = await checkGrant(obs1, obs1Ready, owner1, ownerInfo, 'guest-file-1', 'v1-g1');
+      // The host has metadata only. Both streams below are between guest processes.
+      const beginBytes = async (client, label, destination = join(fsTempDir, label)) => {
+        client.send('download-file ' + JSON.stringify({
+          label, destination, spaceId: fsSeed.spaceId, itemId: 'guest-file-1', version: 'v1-g1',
+        }));
+        const { transferId: id, partial } = await client.next(m => m.event === 'DOWNLOAD-START' && m.label === label);
+        assert.ok(id, `${label} not accepted`);
+        const progress = async min => {
+          const event = await client.next(m => m.label === label &&
+            ((m.event === 'DOWNLOAD-PROGRESS' && m.bytes >= min) || m.event === 'DOWNLOAD-INTERRUPTED' ||
+             m.event === 'DOWNLOAD-COMPLETE' || m.event === 'DOWNLOAD-FAILED'));
+          assert.equal(event.event, 'DOWNLOAD-PROGRESS', `${label} stopped before ${min} bytes`);
+          assert.equal(event.total, g1Content.length);
+          return event.bytes;
+        };
+        return { id, label, destination, partial, progress };
+      };
+      const pauseBytes = async (client, job) => {
+        const bytes = await job.progress(64 * 1024);
+        client.send(`pause-download ${job.id}`);
+        await client.next(m => m.event === 'DOWNLOAD-PAUSED' && m.transferId === job.id);
+        await waitEnd(owner1, job.id);
+        const saved = statSync(job.partial).size;
+        assert.ok(saved >= bytes && saved < g1Content.length);
+        assert.equal(existsSync(job.destination), false);
+        assert.ok(readFileSync(job.partial).equals(g1Content.subarray(0, saved)));
+        return saved;
+      };
+      const paused = await beginBytes(obs2, 'pause');
+      await paused.progress(1);
+      await checkCoordinator(paused.id);
+      assert.equal(await askTransfer(obs2, 'guest-file-1'), paused.id);
+      const saved = await pauseBytes(obs2, paused);
+      await checkActive(fsHost);
+      await obs2.stop();
+      obs2 = startReceiver();
+      assert.equal((await obs2.next(m => m.event === 'READY')).deviceId, obs2Ready.deviceId);
+      await waitStatus(obs2, 'guest-file-1', 'available', 'verified', 'available');
+      const resumed = await beginBytes(obs2, 'resume', paused.destination);
+      assert.notEqual(resumed.id, paused.id);
+      assert.equal(resumed.partial, paused.partial);
+      assert.equal(await resumed.progress(1), saved, 'resume must reuse the saved prefix');
+      const complete = await obs2.next(m => m.label === 'resume' &&
+        (m.event === 'DOWNLOAD-COMPLETE' || m.event === 'DOWNLOAD-INTERRUPTED' || m.event === 'DOWNLOAD-FAILED'));
+      assert.equal(complete.event, 'DOWNLOAD-COMPLETE');
+      assert.equal(complete.sha, sha256Hex(g1Content));
+      assert.equal(sha256Hex(readFileSync(resumed.destination)), complete.sha);
+      assert.equal(existsSync(resumed.partial), false);
+      await waitEnd(owner1, resumed.id);
+      await checkActive(fsHost);
+      console.log(`PASS S4.6 guest → guest: pause at ${saved} B, receiver process restart, new grant, SHA-256 for ${g1Content.length} B`);
+
+      const cancelled = await beginBytes(obs2, 'cancel');
+      await cancelled.progress(64 * 1024);
+      await cancelTransfer(obs2, cancelled.id);
+      await waitEnd(owner1, cancelled.id);
+      assert.equal(existsSync(cancelled.partial), false);
+      assert.equal(existsSync(cancelled.destination), false);
+      await checkActive(fsHost);
+      console.log('PASS S4.6 cancel during payload removes partial and never publishes');
+
+      const tampered = await beginBytes(obs2, 'tamper');
+      await pauseBytes(obs2, tampered);
+      const prefix = readFileSync(tampered.partial);
+      prefix[0] ^= 1;
+      writeFileSync(tampered.partial, prefix);
+      const invalid = await beginBytes(obs2, 'tamper-resume', tampered.destination);
+      assert.equal(await invalid.progress(1), prefix.length);
+      await obs2.next(m => m.event === 'DOWNLOAD-FAILED' && m.label === invalid.label);
+      await waitEnd(owner1, invalid.id);
+      assert.equal(existsSync(invalid.destination), false);
+      assert.equal(existsSync(invalid.partial), false);
+      console.log('PASS S4.6 corrupted prefix rejected and removed before publication');
+
+      const changed = await beginBytes(obs2, 'change-source');
+      await changed.progress(64 * 1024);
+      writeFileSync(g1Path, g1Mutated);
+      utimesSync(g1Path, fixedTime, fixedTime);
+      await obs2.next(m => m.event === 'DOWNLOAD-INTERRUPTED' && m.label === changed.label);
+      await waitEnd(owner1, changed.id);
+      assert.equal(existsSync(changed.destination), false);
+      owner1.send('reverify guest-file-1');
+      await owner1.next(m => m.event === 'REVERIFY-SENT');
+      await waitStatus(obs1, 'guest-file-1', 'version_changed', 'failed', 'verification_failed');
+      writeFileSync(g1Path, g1Content);
+      utimesSync(g1Path, fixedTime, fixedTime);
+      owner1.send('reverify guest-file-1');
+      await owner1.next(m => m.event === 'REVERIFY-SENT');
+      await waitStatus(obs1, 'guest-file-1', 'available', 'verified', 'available');
+      console.log('PASS S4.6 same-size source changed during payload, no publication');
+
+      const disconnectedJob = await beginBytes(obs1, 'disconnect');
+      const disconnectId = disconnectedJob.id;
+      await disconnectedJob.progress(64 * 1024);
       assert.notEqual(disconnectId, firstId);
       await checkCoordinator(disconnectId);
       console.log('PASS Phase 7.3b: concurrent direct links with organizer as owner and requester, independent cleanup');
@@ -1582,6 +1691,8 @@ try {
       fsHost.send('inspect-file-status');
       const afterDiscHost = await fsHost.next(m => m.event === 'FILE-STATUS-INSPECT');
       await waitEnd(obs1, disconnectId);
+      await obs1.next(m => m.event === 'DOWNLOAD-INTERRUPTED' && m.label === disconnectedJob.label);
+      assert.equal(existsSync(disconnectedJob.destination), false);
       await checkActive(obs1);
       await checkActive(fsHost);
       assert.equal(await askTransfer(obs1, 'guest-file-1'), '', 'offline owner cannot receive a request');
@@ -1636,7 +1747,9 @@ try {
       ]));
       console.log('PASS Phase 7.7: restore + relink recovers both guest files to available/verified');
 
-      const revokeId = await checkGrant(obs1, obs1Ready, owner2, ownerInfo, 'guest-file-1', 'v1-g1');
+      const revokedJob = await beginBytes(obs1, 'revoke');
+      const revokeId = revokedJob.id;
+      await revokedJob.progress(1);
       assert.notEqual(revokeId, disconnectId);
       await checkCoordinator(revokeId);
       await checkActive(obs1, revokeId);
@@ -1655,7 +1768,14 @@ try {
       assert.equal(legStats.fileStatusFrames, 0, 'legacy v1 guest must receive 0 SPACE_FILE_STATUS_* frames');
 
       // 7.9 Revoke owner guest -> owner ends; invalidateAccess tombstones owner files (unpublished/item_deleted) while org-file-1 stays verified.
+      const beforeRevoke = statSync(revokedJob.partial).size;
+      assert.ok(beforeRevoke > 0 && beforeRevoke < g1Content.length);
+      const startRevoke = performance.now();
       fsHost.send(`revoke-device ${ownerIdent.deviceId}`);
+      await obs1.next(m => m.event === 'DOWNLOAD-INTERRUPTED' && m.label === revokedJob.label);
+      const stopMs = performance.now() - startRevoke;
+      const stoppedSize = statSync(revokedJob.partial).size;
+      assert.ok(stoppedSize >= beforeRevoke && stoppedSize < g1Content.length);
       await fsHost.next(m => m.revoked === 'true');
       const ownerRevEnded = await owner2.next(m => m.event === 'ENDED');
       assert.ok(ownerRevEnded.code);
@@ -1678,6 +1798,9 @@ try {
         waitStatus(c, 'org-file-1', 'available', 'verified', 'available'),
       ]));
       await waitEnd(obs1, revokeId);
+      assert.equal(statSync(revokedJob.partial).size, stoppedSize, 'no writes after the interrupt callback');
+      assert.equal(existsSync(revokedJob.destination), false);
+      console.log(`PASS S4.6 revoke to receiver stop ${stopMs.toFixed(2)} ms, ${stoppedSize - beforeRevoke} residual bytes, 0 after stop`);
       await checkActive(obs1);
       await checkActive(fsHost);
       assert.equal(await askTransfer(obs1, 'guest-file-1'), '', 'revoked file cannot be requested');

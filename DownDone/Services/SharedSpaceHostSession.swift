@@ -78,6 +78,7 @@ actor SharedSpaceHostSession {
         self.organizer = organizer
         self.organizerIdentity = identity
         self.invite = invite
+        self.downloadSpaceId = invite.spaceId
         self.pin = Self.newPIN()
         self.drags = SpaceDrag(initialToken: Self.currentTokenFloor(for: invite.spaceId))
     }
@@ -1843,6 +1844,7 @@ actor SharedSpaceHostSession {
         var ready = false
         let expiry: Task<Void, Never>
     }
+    private var downloads: [String: SpaceFileDownload] = [:]
     private var transfers: [String: Transfer] = [:]
     private var transferHandler: (@Sendable (SpaceTransferControl) -> Void)?
 
@@ -1852,6 +1854,37 @@ actor SharedSpaceHostSession {
 
     func activeTransferGrants() -> [SpaceTransferGrant] {
         transfers.values.map(\.grant)
+    }
+
+    nonisolated let downloadSpaceId: String
+
+    func downloadFile(itemId: String, destination: URL, expectedContentVersion: String? = nil,
+                      onProgress: @escaping @Sendable (SpaceFileDownloadEvent) -> Void) -> String? {
+        guard let file = cachedFileIndex?.itemsById[itemId]?.file,
+              channels[file.sourceDeviceId]?.directSubscribed == true else { return nil }
+        let total = file.sizeBytes
+        let sha = file.sha256Hex
+        guard let status = fileStatus(for: itemId), status.isOriginalVerified,
+              expectedContentVersion == nil || expectedContentVersion == status.contentVersion,
+              let id = requestTransfer(itemId: itemId) else { return nil }
+        if downloads[id] != nil { return id }
+        guard let sink = try? SpaceFileDownload(destination: destination, spaceId: invite.spaceId,
+            itemId: itemId, version: status.contentVersion, total: total, expectedSHA: sha, report: onProgress)
+        else {
+            endTransfer(id, reason: "cancelled")
+            return nil
+        }
+        downloads[id] = sink
+        if let slot = transfers[id], slot.ready, let link = slot.link {
+            let offset = sink.firstPull()
+            Task { await link.pull(offset) }
+        }
+        return id
+    }
+
+    func pauseDownload(transferId id: String) {
+        guard downloads[id] != nil else { return }
+        endTransfer(id, reason: "cancelled")
     }
 
     func requestTransfer(itemId: String) -> String? {
@@ -1864,6 +1897,7 @@ actor SharedSpaceHostSession {
     }
 
     func cancelTransfer(transferId: String) {
+        downloads.removeValue(forKey: transferId)?.stop(discard: true)
         endTransfer(transferId, reason: "cancelled")
     }
 
@@ -1937,6 +1971,7 @@ actor SharedSpaceHostSession {
         old.expiry.cancel()
         old.renewal?.cancel()
         if !startTransfer(id, requester: requester, itemId: old.grant.itemId, version: old.grant.contentVersion) {
+            downloads.removeValue(forKey: id)?.stop(discard: false)
             for peer in [old.grant.ownerDeviceId, requester] {
                 _ = deliverTransfer(.ended(transferId: id, reason: "unavailable"), to: peer)
             }
@@ -2047,6 +2082,31 @@ actor SharedSpaceHostSession {
                 }
             }
             directReadyHandler?(id)
+            guard let link = transfers[id]?.link else { return }
+            if grant.ownerDeviceId == organizer {
+                let bindings = try? access.spaceStore.loadLocalBindings(spaceId: invite.spaceId)
+                await link.serve(bindings?.first { $0.itemId == grant.itemId })
+            } else if let sink = downloads[id] {
+                await link.pull(sink.firstPull())
+            }
+        case .response(let frame):
+            guard let sink = downloads[id], let link = transfers[id]?.link else { return }
+            do {
+                guard let job = try sink.accept(frame) else {
+                    await link.pull(sink.offset)
+                    return
+                }
+                let digest = try await job.value
+                guard let index = cachedFileIndex else { throw SpaceDirectSignal.Bad.frame }
+                revalidateTransfers(in: index, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+                guard transfers[id]?.grant == grant, transfers[id]?.ready == true, downloads[id] === sink else { return }
+                try sink.publish(digest)
+                endTransfer(id, reason: "cancelled")
+            } catch {
+                guard transfers[id]?.grant == grant, downloads[id] === sink else { return }
+                downloads.removeValue(forKey: id)?.stop(discard: true, failed: true)
+                endTransfer(id, reason: "cancelled")
+            }
         }
     }
 
@@ -2094,6 +2154,7 @@ actor SharedSpaceHostSession {
 
     private func endTransfer(_ id: String, reason: String) {
         guard let transfer = transfers.removeValue(forKey: id) else { return }
+        downloads.removeValue(forKey: id)?.stop(discard: false)
         transfer.expiry.cancel()
         transfer.renewal?.cancel()
         if let link = transfer.link { Task { await link.close() } }

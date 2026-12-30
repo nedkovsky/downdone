@@ -498,6 +498,8 @@ struct VerifySpaceHost {
                 struct SeedFileStatusInput: Decodable {
                     let ownerDeviceId: String
                     let ownerPublicKeyB64: String
+                    let receiverDeviceId: String?
+                    let receiverPublicKeyB64: String?
                     let orgFilePath: String
                     let orgFileSha256: String
                     let orgFileSize: UInt64
@@ -525,6 +527,15 @@ struct VerifySpaceHost {
                     lastSeenAtMs: nowMs,
                     accessGeneration: fsDoc.space.accessGeneration
                 ))
+                // A second persistent identity lets the receiver restart mid-download.
+                if let receiver = cfg.receiverDeviceId, let key = cfg.receiverPublicKeyB64 {
+                    fsDoc.members.append(SpaceDeviceMember(
+                        deviceId: receiver, publicKeyB64: key, displayName: "Receiver",
+                        deviceLabel: "macOS", role: .viewer, status: .approved,
+                        isTemporaryGuest: false, joinedAtMs: nowMs, lastSeenAtMs: nowMs,
+                        accessGeneration: fsDoc.space.accessGeneration
+                    ))
+                }
                 // Organizer file (host HAS local binding).
                 fsDoc.items.append(SpaceItem(
                     itemId: "org-file-1", spaceId: id, kind: .file, authorDeviceId: identity.deviceId,

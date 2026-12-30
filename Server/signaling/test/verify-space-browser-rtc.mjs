@@ -2175,6 +2175,26 @@ try {
       await waitChromeStatus(obs2Tab, 'guest-file-2', 'available', 'verified', 'available');
       console.log('PASS Part 2F.3: late-joining space-app.js receives full current verified snapshot');
 
+      const received = await cdp.eval(`(async () => {
+        const card = document.getElementById('space-catalog-card');
+        const id = await card.downloadFile('guest-file-1');
+        if (!id) return null;
+        const deadline = performance.now() + 12000;
+        while (performance.now() < deadline) {
+          const blob = card.downloadResult(id);
+          if (blob) {
+            const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+            card.forgetDownload(id);
+            return bytes;
+          }
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        return null;
+      })()`, obs1Tab.sessionId);
+      assert.deepEqual(received, Array.from(g1Content), 'Chrome receives verified Swift original');
+      await waitBrowserLinks(obs1Tab);
+      console.log('PASS Part 2F file: Chrome receives verified Swift guest file');
+
       // Open one direct guest pair, cancel it, then leave two independent pairs open.
       fsHost.send('short-lease');
       await fsHost.next(m => m.event === 'SHORT-LEASE');
