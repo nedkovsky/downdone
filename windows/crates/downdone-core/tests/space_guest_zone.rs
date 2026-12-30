@@ -12,7 +12,9 @@ use std::process::{Command, Stdio};
 fn space_join_url() -> String {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = manifest.join("../../../Server/signaling/public/assets/space-join.js");
-    format!("file://{}", path.canonicalize().expect("space-join.js path").display())
+    url::Url::from_file_path(path.canonicalize().expect("space-join.js path"))
+        .expect("absolute space-join.js path")
+        .to_string()
 }
 
 fn run_js_zone_builder(request: &Value) -> Value {

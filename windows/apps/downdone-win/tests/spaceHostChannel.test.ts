@@ -1594,9 +1594,11 @@ test('Windows host zone drag: Phase 5.1-5.8 parity with real connectSpaceGuest, 
     let pendingCreatedId = '';
 
     const waitFor = async (pred: () => boolean, label: string) => {
-      for (let i = 0; i < 300; i++) {
+      // Signing runs off-thread. A fixed number of setImmediate turns can expire in milliseconds.
+      const deadline = performance.now() + 5000;
+      while (performance.now() < deadline) {
         if (pred()) return;
-        await tick();
+        await new Promise(resolve => setTimeout(resolve, 1));
       }
       assert.fail(`Timed out waiting for: ${label}`);
     };
