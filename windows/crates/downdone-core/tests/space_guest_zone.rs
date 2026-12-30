@@ -899,12 +899,14 @@ fn zone_drag_target_operation_targets_and_signed_finish_preserve_store_until_com
     let before = store.load_space_document(&sid).unwrap().unwrap();
 
     // 1. Multi-page v2 snapshot advertises zone_drag_version: 1 on EVERY page within exact byte limit; v1 omits it.
+    // Preserve the original payload budget with both transfer capabilities present.
+    let page_budget = 700 + r#","transfer_control_version":1,"direct_link_version":1"#.len();
     let (p0_raw, _) = host::catalog_page_for_request_with_cursor(
         &store, &owner, &sid, &member.device_id, &m_key,
         host::CatalogRequest { catalog_version: Some(2), access_generation: None, revision: None, offset: 0 },
-        700, 20,
+        page_budget, 20,
     ).unwrap();
-    assert!(p0_raw.len() <= 700);
+    assert!(p0_raw.len() <= page_budget);
     let p0: Value = serde_json::from_str(&p0_raw).unwrap();
     assert_eq!(p0["zone_drag_version"], 1);
     assert_eq!(p0["drag_version"], 1);
@@ -916,9 +918,9 @@ fn zone_drag_target_operation_targets_and_signed_finish_preserve_store_until_com
     let (p1_raw, _) = host::catalog_page_for_request_with_cursor(
         &store, &owner, &sid, &member.device_id, &m_key,
         host::CatalogRequest { catalog_version: Some(2), access_generation: Some(gen_s), revision: Some(rev_s), offset: next_off },
-        700, 20,
+        page_budget, 20,
     ).unwrap();
-    assert!(p1_raw.len() <= 700);
+    assert!(p1_raw.len() <= page_budget);
     let p1: Value = serde_json::from_str(&p1_raw).unwrap();
     assert_eq!(p1["zone_drag_version"], 1);
     let v1: Value = serde_json::from_str(&host::catalog_page_for_request(
