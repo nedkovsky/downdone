@@ -543,6 +543,7 @@ final class SharedSpacesManager: ObservableObject {
         spaceId: String,
         urls: [URL],
         parentFolderId: String? = nil,
+        canvasPoints: [SpaceCanvasPoint]? = nil,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> SharedSpacePublishReport {
         let (_, _, sync, transfer) = try ensureEngines()
@@ -552,6 +553,7 @@ final class SharedSpacesManager: ObservableObject {
             identity: identity,
             urls: urls,
             parentFolderId: parentFolderId,
+            canvasPoints: canvasPoints,
             nowMs: nowMs
         )
         for op in ops {
@@ -563,6 +565,62 @@ final class SharedSpacesManager: ObservableObject {
         reloadFromStore(nowMs: nowMs)
         refreshLocalBindingsHealth(spaceId: spaceId)
         return report
+    }
+
+    /// Runs user-requested imports through the same catalog commands used by file drops and paste.
+    /// Clipboard access and file reads remain the caller's responsibility and occur only after an explicit action.
+    @discardableResult
+    func importCanvasCommands(
+        spaceId: String,
+        commands: [SharedSpaceImportCommand],
+        at point: SpaceCanvasPoint,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws -> [SpaceItem] {
+        guard point.isValidCanvasPoint else { throw SpaceCanvasError.invalidGeometry("invalid import point") }
+        var created: [SpaceItem] = []
+        let placements = commands.flatMap { SharedSpaceCanvasCommands.importPlacements(for: $0, at: point) }
+        let points = SharedSpaceCanvasCommands.batchPoints(at: point, count: placements.count)
+        for (placement, placementPoint) in zip(placements, points) {
+            switch placement.command {
+            case .files(let urls):
+                let report = try publishLocalURLs(spaceId: spaceId, urls: urls,
+                                                  canvasPoints: [placementPoint], nowMs: nowMs)
+                created.append(contentsOf: report.publishedItems.filter { $0.kind == .file || $0.kind == .folder })
+            case .text(let text, let title):
+                created.append(try createNote(spaceId: spaceId, title: title, noteText: text,
+                                              boardPosition: Self.frame(at: placementPoint), nowMs: nowMs))
+            case .link(let url, let title):
+                created.append(try createLink(spaceId: spaceId, title: title ?? "", urlString: url,
+                                              boardPosition: Self.frame(at: placementPoint), nowMs: nowMs))
+            case .image(let bytes, let fileExtension):
+                let storeRoot = try ensureStore().rootDirectory
+                let snapshotStore = try SharedSpaceSnapshotStore(directoryURL: storeRoot.appendingPathComponent("snapshots", isDirectory: true))
+                let reference = try snapshotStore.retainImage(bytes, fileExtension: fileExtension)
+                let snapshotURL = snapshotStore.directoryURL.appendingPathComponent(reference, isDirectory: false)
+                do {
+                    let report = try publishLocalURLs(spaceId: spaceId, urls: [snapshotURL],
+                                                      canvasPoints: [placementPoint], nowMs: nowMs)
+                    guard let item = report.publishedItems.first(where: { $0.kind == .file }) else {
+                        try snapshotStore.release(reference, remainingReferences: 0)
+                        throw SharedSpaceSyncError.invalidOperationPayload("image import did not create a file")
+                    }
+                    if let refreshed = try ensureStore().loadSpaceDocument(spaceId: spaceId)?.items.first(where: { $0.itemId == item.itemId }) {
+                        created.append(refreshed)
+                    }
+                } catch {
+                    if let current = try? ensureStore().loadSpaceDocument(spaceId: spaceId) {
+                        let activeReferences = current.items.filter { !$0.deleted && $0.file?.relativePath == reference }.count
+                        try? snapshotStore.release(reference, remainingReferences: activeReferences)
+                    }
+                    throw error
+                }
+            }
+        }
+        return created
+    }
+
+    private static func frame(at point: SpaceCanvasPoint) -> SpaceBoardPosition {
+        SpaceBoardPosition(x: point.x, y: point.y, width: 240, height: 160, zIndex: 1)
     }
 
     func refreshLocalBindingsHealth(
@@ -643,6 +701,13 @@ final class SharedSpacesManager: ObservableObject {
             )
         )
         _ = try sync.applySignedOperation(spaceId: spaceId, operation: op, nowMs: nowMs)
+        if let reference = item.file?.relativePath,
+           reference.range(of: #"^snap-[a-f0-9-]{36}\.[a-z0-9]{1,8}$"#, options: .regularExpression) != nil,
+           let current = try store.loadSpaceDocument(spaceId: spaceId) {
+            let references = current.items.filter { !$0.deleted && $0.file?.relativePath == reference }.count
+            let snapshotStore = try SharedSpaceSnapshotStore(directoryURL: store.rootDirectory.appendingPathComponent("snapshots", isDirectory: true))
+            try snapshotStore.release(reference, remainingReferences: references)
+        }
         reloadFromStore(nowMs: nowMs)
     }
 
@@ -991,6 +1056,23 @@ final class SharedSpacesManager: ObservableObject {
         )
         _ = try sync.applySignedOperation(spaceId: spaceId, operation: op, nowMs: nowMs)
         reloadFromStore(nowMs: nowMs)
+    }
+
+    /// Apply a shared layout only to the revision displayed to the organizer.
+    @discardableResult
+    func arrangeCanvas(spaceId: String, expectedRevision: UInt64,
+                       nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) async throws -> SharedSpaceCanvasArrangePlan {
+        guard !transitions.contains(spaceId) else { throw SharedSpaceHostSession.Failure.invalidMessage }
+        let plan: SharedSpaceCanvasArrangePlan
+        if let host = hosts[spaceId] {
+            plan = try await host.arrangeCanvas(expectedRevision: expectedRevision, nowMs: nowMs)
+        } else {
+            let (_, access, _, _) = try ensureEngines()
+            plan = try access.arrangeCanvas(spaceId: spaceId, identity: ensureIdentity(),
+                                            expectedRevision: expectedRevision, nowMs: nowMs)
+        }
+        reloadFromStore(nowMs: nowMs)
+        return plan
     }
 
     func generateThumbnail(spaceId: String, itemId: String) throws -> SharedSpaceThumbnailResult? {

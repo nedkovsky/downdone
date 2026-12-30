@@ -279,6 +279,10 @@ run_tool verify-stage7-spaces \
     Tools/VerifyStage7Spaces.swift \
     "${ALL_CORE[@]}"
 
+run_tool verify-s5-canvas \
+    Tools/VerifySpaceCanvasCommands.swift \
+    "${ALL_CORE[@]}"
+
 # 26. Локализация: Localizable.xcstrings, мгновенное переключение en/ru, плюрализация
 run_tool verify-l10n \
     Tools/VerifyLocalization.swift \

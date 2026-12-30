@@ -1520,6 +1520,20 @@ actor SharedSpaceHostSession {
         return data
     }
 
+    /// Serialize the whole layout with drag admission. Peers refresh through
+    /// the normal catalog notification, without a new wire operation.
+    func arrangeCanvas(expectedRevision: UInt64, nowMs: Int64) throws -> SharedSpaceCanvasArrangePlan {
+        guard !stopped, let identity = organizerIdentity, identity.deviceId == organizer else {
+            throw Failure.invalidMessage
+        }
+        expireDrags(SpaceCursor.now)
+        guard drags.isEmpty else { throw SpaceCanvasError.invalidCanvas("active drag") }
+        let plan = try access.arrangeCanvas(spaceId: invite.spaceId, identity: identity,
+                                            expectedRevision: expectedRevision, nowMs: nowMs)
+        catalogChanged(expectedRevision + 1)
+        return plan
+    }
+
     // No catalog metadata is sent until a verified guest has requested its first page.
     func catalogChanged(_ revision: UInt64) {
         fileIndexDirty = true

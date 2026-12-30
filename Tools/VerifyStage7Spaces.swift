@@ -6429,7 +6429,67 @@ struct VerifyStage7Spaces {
                 await check(oldFin.status == .denied, "old token rejected after reopen")
                 await reopenedHost.stop()
 
-                // 3e. SharedSpacesManager.moveItemOnBoard blocked during active host session, works offline.
+                // 3e. S5 host Arrange is excluded while an organizer drag is active, then
+                //     publishes one catalog revision and rejects the previous revision.
+                let arrangeCreated = try orgAccess.createSpace(
+                    title: "OrgArrange", mode: .board, organizerIdentity: orgId,
+                    organizerDisplayName: "Org", nowMs: baseMs + 1_000
+                )
+                let arrangeSpaceId = arrangeCreated.document.space.spaceId
+                var arrangeDoc = try orgStore.loadSpaceDocument(spaceId: arrangeSpaceId)!.migratedToCanvas()
+                arrangeDoc.canvas!.zones = [
+                    SpaceCanvasZone(zoneId: "arrange-zone", title: "ArrangeZone", authorDeviceId: orgId.deviceId,
+                                    revision: 1, boardPosition: .init(x: 300, y: 200, width: 400, height: 260, zIndex: 2)),
+                ]
+                arrangeDoc.items = [
+                    SpaceItem(itemId: "arrange-card", spaceId: arrangeSpaceId, kind: .note,
+                              authorDeviceId: orgId.deviceId, title: "ArrangeCard", noteText: "Arrange",
+                              boardPosition: .init(x: 700, y: 500, width: 180, height: 90, zIndex: 1),
+                              zoneId: nil, revision: 1, createdAtMs: baseMs + 1_000,
+                              updatedAtMs: baseMs + 1_000, deleted: false),
+                ]
+                arrangeDoc.space.catalogRevision += 1
+                try orgStore.saveSpaceDocument(arrangeDoc)
+                let arrangeHost = SharedSpaceHostSession.makeForTesting(
+                    invite: arrangeCreated.inviteLink, organizer: orgId.deviceId,
+                    access: orgAccess, identity: orgId
+                )
+                let arrangeBaseRevision = arrangeDoc.space.catalogRevision
+                let arrangeDrag = await arrangeHost.beginOrganizerDrag(itemId: "arrange-card", revision: 1)
+                await check(arrangeDrag != nil, "Arrange regression acquires a card drag")
+                do {
+                    _ = try await arrangeHost.arrangeCanvas(expectedRevision: arrangeBaseRevision, nowMs: baseMs + 1_001)
+                    await check(false, "host Arrange rejects an active drag")
+                } catch {
+                    await check(String(describing: error).contains("active drag"),
+                                "host Arrange reports active drag admission failure")
+                }
+                if let arrangeDrag {
+                    await check(await arrangeHost.cancelOrganizerDrag(token: arrangeDrag),
+                                "Arrange regression releases the active card drag")
+                }
+                do {
+                    let plan = try await arrangeHost.arrangeCanvas(expectedRevision: arrangeBaseRevision, nowMs: baseMs + 1_002)
+                    let arrangedDoc = try orgStore.loadSpaceDocument(spaceId: arrangeSpaceId)!
+                    let movedCard = arrangedDoc.items.first { $0.itemId == "arrange-card" }
+                    await check(plan.baseCatalogRevision == arrangeBaseRevision
+                                && arrangedDoc.space.catalogRevision == arrangeBaseRevision + 1
+                                && movedCard?.boardPosition?.x == 40
+                                && movedCard?.boardPosition?.y == 40,
+                                "host Arrange succeeds after release and publishes updated catalog revision")
+                } catch {
+                    await check(false, "host Arrange succeeds after release: \(error)")
+                }
+                do {
+                    _ = try await arrangeHost.arrangeCanvas(expectedRevision: arrangeBaseRevision, nowMs: baseMs + 1_003)
+                    await check(false, "host Arrange rejects the stale catalog revision")
+                } catch {
+                    await check(String(describing: error).contains("stale arrangement"),
+                                "host Arrange rejects the stale catalog revision")
+                }
+                await arrangeHost.stop()
+
+                // 3f. SharedSpacesManager.moveItemOnBoard blocked during active host session, works offline.
                 let guardHost = SharedSpaceHostSession.makeForTesting(
                     invite: orgInv, organizer: orgId.deviceId, access: orgAccess, identity: orgId
                 )

@@ -696,6 +696,20 @@ final class SharedSpaceStore: @unchecked Sendable {
         try writeJSONAtomic(document, to: url)
     }
 
+    /// Compare the entire authorized snapshot under the write lock. Membership and
+    /// local metadata can change without advancing the catalog revision.
+    func saveArrangedDocument(_ document: SharedSpaceDocument, replacing original: SharedSpaceDocument) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = try spaceFileURL(for: original.space.spaceId)
+        guard document.space.spaceId == original.space.spaceId,
+              try decoder.decode(SharedSpaceDocument.self, from: Data(contentsOf: url)) == original else {
+            throw SpaceCanvasError.invalidCanvas("catalog changed during arrangement")
+        }
+        try document.validateCanvas()
+        try writeJSONAtomic(document, to: url)
+    }
+
     func loadSpaceDocument(spaceId: String) throws -> SharedSpaceDocument? {
         lock.lock()
         defer { lock.unlock() }
@@ -728,14 +742,59 @@ final class SharedSpaceStore: @unchecked Sendable {
         return result.sorted { $0.space.createdAtMs > $1.space.createdAtMs }
     }
 
+    // Only a local binding can nominate a managed file for deletion. A peer's
+    // display name or relative path is never used to construct a filesystem path.
+    private func managedPathsLocked(spaceId: String, itemId: String? = nil) throws -> Set<String> {
+        let url = try bindingsFileURL(for: spaceId)
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let bindings = try decoder.decode([SpaceLocalFileBinding].self, from: Data(contentsOf: url))
+        let folder = rootDirectory.appendingPathComponent("snapshots", isDirectory: true).standardizedFileURL
+        return Set(bindings.compactMap { binding in
+            guard binding.spaceId == spaceId, itemId == nil || binding.itemId == itemId else { return nil }
+            let file = URL(fileURLWithPath: binding.localPath).standardizedFileURL
+            return file.deletingLastPathComponent().path == folder.path ? file.path : nil
+        })
+    }
+
+    private func releaseUnreferencedLocked(_ candidates: Set<String>) throws {
+        guard !candidates.isEmpty else { return }
+        var unused = candidates
+        let urls = try FileManager.default.contentsOfDirectory(at: bindingsDirectory, includingPropertiesForKeys: nil)
+        for url in urls where url.pathExtension == "json" && !url.lastPathComponent.contains(".tmp.") {
+            let bindings = try decoder.decode([SpaceLocalFileBinding].self, from: Data(contentsOf: url))
+            let matches = bindings.filter { unused.contains(URL(fileURLWithPath: $0.localPath).standardizedFileURL.path) }
+            guard !matches.isEmpty else { continue }
+            let docURL = try spaceFileURL(for: url.deletingPathExtension().lastPathComponent)
+            let doc = try decoder.decode(SharedSpaceDocument.self, from: Data(contentsOf: docURL))
+            let deleted = Set(doc.items.filter(\.deleted).map(\.itemId))
+            // Unknown items may be in the middle of publication. Keep them.
+            for binding in matches where !deleted.contains(binding.itemId) {
+                unused.remove(URL(fileURLWithPath: binding.localPath).standardizedFileURL.path)
+            }
+        }
+        if unused.isEmpty { return }
+        let snapshots = try SharedSpaceSnapshotStore(directoryURL: rootDirectory.appendingPathComponent("snapshots", isDirectory: true))
+        for path in unused {
+            try snapshots.release(URL(fileURLWithPath: path).lastPathComponent, remainingReferences: 0)
+        }
+    }
+
+    func releaseDeletedSnapshot(spaceId: String, itemId: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try releaseUnreferencedLocked(managedPathsLocked(spaceId: spaceId, itemId: itemId))
+    }
+
     func deleteSpaceDocument(spaceId: String) throws {
         lock.lock()
         defer { lock.unlock() }
         let docURL = try spaceFileURL(for: spaceId)
         let bindingsURL = try bindingsFileURL(for: spaceId)
+        let candidates = try? managedPathsLocked(spaceId: spaceId)
         for url in [docURL, bindingsURL] where FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
+        if let candidates { try? releaseUnreferencedLocked(candidates) }
     }
 
     func saveLocalBindings(_ bindings: [SpaceLocalFileBinding], spaceId: String) throws {

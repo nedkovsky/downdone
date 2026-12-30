@@ -112,6 +112,7 @@ SERVICES_CORE=(
     DownDone/Services/P2PDownloadEngine.swift
     DownDone/Services/SharedSpaceCrypto.swift
     DownDone/Services/SharedSpaceStore.swift
+    DownDone/Services/SharedSpaceCanvasCommands.swift
     DownDone/Services/SharedSpaceLinkParser.swift
     DownDone/Services/SharedSpaceAccessController.swift
     DownDone/Services/SharedSpaceSyncEngine.swift

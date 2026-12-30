@@ -520,6 +520,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         identity: SharedSpaceDeviceIdentity,
         urls: [URL],
         parentFolderId: String? = nil,
+        canvasPoints: [SpaceCanvasPoint]? = nil,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> (report: SharedSpacePublishReport, signedOperations: [SpaceOperation]) {
         var publishedItems: [SpaceItem] = []
@@ -554,7 +555,8 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         }
 
         let fm = FileManager.default
-        for rootURL in urls {
+        for (rootIndex, rootURL) in urls.enumerated() {
+            let rootPoint = canvasPoints.flatMap { rootIndex < $0.count ? $0[rootIndex] : nil }
             guard let canonicalRoot = try? SecureFiles.canonicalPath(rootURL.path) else {
                 skippedPaths.append(rootURL.path)
                 continue
@@ -578,7 +580,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
                     noteText: nil,
                     linkURL: nil,
                     file: nil,
-                    boardPosition: nil,
+                    boardPosition: rootPoint.map { SpaceBoardPosition(x: $0.x, y: $0.y, width: 240, height: 160, zIndex: rootIndex + 1) },
                     revision: 1,
                     createdAtMs: nowMs,
                     updatedAtMs: nowMs,
@@ -715,7 +717,8 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
                     parentFolderId: parentFolderId,
                     authorDeviceId: identity.deviceId,
                     resourceValues: rv,
-                    nowMs: nowMs
+                    nowMs: nowMs,
+                    boardPosition: rootPoint.map { SpaceBoardPosition(x: $0.x, y: $0.y, width: 240, height: 160, zIndex: rootIndex + 1) }
                 )
                 totalSizeBytes &+= item.file?.sizeBytes ?? 0
                 bindings.append(binding)
@@ -1471,6 +1474,10 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         }
 
         try store.saveSpaceDocument(doc)
+        if (op.action == .deleteItem || op.action == .unpublishItem), let itemId = op.targetItemId {
+            // Cleanup failure must not turn a committed operation into a failed one.
+            try? store.releaseDeletedSnapshot(spaceId: doc.space.spaceId, itemId: itemId)
+        }
         return .applied(sequence: nextSequence, catalogRevision: doc.space.catalogRevision)
     }
 
@@ -1641,7 +1648,8 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
         parentFolderId: String?,
         authorDeviceId: String,
         resourceValues rv: URLResourceValues,
-        nowMs: Int64
+        nowMs: Int64,
+        boardPosition: SpaceBoardPosition? = nil
     ) throws -> (SpaceItem, SpaceLocalFileBinding) {
         let size = UInt64(max(0, rv.fileSize ?? 0))
         let modMs = Int64((rv.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
@@ -1682,7 +1690,7 @@ final class SharedSpaceSyncEngine: @unchecked Sendable {
             noteText: nil,
             linkURL: nil,
             file: meta,
-            boardPosition: nil,
+            boardPosition: boardPosition,
             revision: 1,
             createdAtMs: nowMs,
             updatedAtMs: nowMs,

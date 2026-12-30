@@ -828,6 +828,25 @@ final class SharedSpaceAccessController: @unchecked Sendable {
     }
 
     /// Internal use only. Send the public projection, never the full local document.
+    func arrangeCanvas(spaceId: String, identity: SharedSpaceDeviceIdentity, expectedRevision: UInt64,
+                       nowMs: Int64) throws -> SharedSpaceCanvasArrangePlan {
+        lock.lock()
+        defer { lock.unlock() }
+        let original = try loadActiveDocumentLocked(spaceId: spaceId, nowMs: nowMs)
+        try requireOrganizerLocked(doc: original, actorDeviceId: identity.deviceId)
+        guard original.space.spaceId == spaceId,
+              original.members.first(where: { $0.deviceId == identity.deviceId })?.publicKeyB64 == identity.publicKeyB64
+        else { throw SharedSpaceAccessError.unauthorizedRole }
+        guard original.space.catalogRevision == expectedRevision else {
+            throw SpaceCanvasError.invalidCanvas("stale arrangement")
+        }
+        let plan = SharedSpaceCanvasCommands.arrangePlan(for: original)
+        var updated = try SharedSpaceCanvasCommands.applyingArrange(plan, to: original)
+        updated.space.lastSyncedAtMs = nowMs
+        try store.saveArrangedDocument(updated, replacing: original)
+        return plan
+    }
+
     func authorizedDocument(spaceId: String, requesterDeviceId: String, nowMs: Int64) throws -> SharedSpaceDocument {
         lock.lock()
         defer { lock.unlock() }
