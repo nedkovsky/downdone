@@ -6,6 +6,17 @@ import { catalogReader, type GuestChannelEvent } from '../src/p2p/spaceGuestChan
 import type { DragTarget } from '../../../../Server/signaling/public/assets/space-drag.js';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+const waitFor = async (pred: () => boolean, label: string) => {
+  // Signing runs off-thread. A fixed number of setImmediate turns can expire in milliseconds.
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline) {
+    if (pred()) return;
+    await new Promise(resolve => setTimeout(resolve, 1));
+  }
+  assert.fail(`Timed out waiting for: ${label}`);
+};
+
 const encode = msg => new TextEncoder().encode(JSON.stringify(msg)).buffer;
 const request = { type: 'SPACE_SYNC_REQUEST' };
 
@@ -917,13 +928,6 @@ test('Windows host drag: Phase 4 parity with real connectSpaceGuest, contention,
     let delayNextDragTarget: PromiseWithResolvers<void> | undefined;
     let forceZoneDenied = false;
 
-    const waitFor = async (pred: () => boolean, label: string) => {
-      for (let i = 0; i < 200; i++) {
-        if (pred()) return;
-        await tick();
-      }
-      assert.fail(`Timed out waiting for: ${label}`);
-    };
     const hostSideCatalog = new Map<string, { dc: any; pc: any; side?: any }>();
     let pendingCreatedId = '';
 
@@ -1593,15 +1597,6 @@ test('Windows host zone drag: Phase 5.1-5.8 parity with real connectSpaceGuest, 
     const hostSideCatalog = new Map<string, { dc: any; pc: any; guestDc?: any }>();
     let pendingCreatedId = '';
 
-    const waitFor = async (pred: () => boolean, label: string) => {
-      // Signing runs off-thread. A fixed number of setImmediate turns can expire in milliseconds.
-      const deadline = performance.now() + 5000;
-      while (performance.now() < deadline) {
-        if (pred()) return;
-        await new Promise(resolve => setTimeout(resolve, 1));
-      }
-      assert.fail(`Timed out waiting for: ${label}`);
-    };
 
     const verifySignedOp = async (peerId: string, raw: string) => {
       const meta = peerMeta.get(peerId);
