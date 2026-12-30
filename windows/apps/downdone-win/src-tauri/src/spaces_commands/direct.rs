@@ -482,7 +482,8 @@ mod tests {
         let org = SpaceDeviceIdentity::generate().unwrap();
         let g = signed(&org);
         let sdp = "v=0\r\na=fingerprint:sha-256 AA:BB\r\n";
-        let msg = |who, kind, text, mid| signed_message(&g, who, kind, text, mid);
+        let msg =
+            |who: &str, kind: &str, text: &str, mid: &str| signed_message(&g, who, kind, text, mid);
         assert!(msg("requester", "offer", sdp, "").is_ok());
         assert!(msg("owner", "offer", sdp, "").is_err());
         assert!(msg("requester", "answer", sdp, "").is_err());
@@ -513,4 +514,153 @@ mod tests {
         assert!(redeem(&replay, &g, "owner", "requester", 120).is_ok());
         assert!(redeem(&replay, &g, "owner", "requester", 121).is_err());
     }
+}
+
+fn read_bound_chunk(
+    b: &downdone_core::spaces::models::SpaceLocalFileBinding,
+    offset: u64,
+) -> Result<serde_json::Value, CommandError> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    if !b.readable
+        || offset > b.expected_size_bytes
+        || !std::fs::symlink_metadata(&b.local_path).is_ok_and(|m| m.is_file())
+    {
+        return Err(denied());
+    }
+    let mut file = std::fs::File::open(&b.local_path).map_err(|_| denied())?;
+    let check = |f: &std::fs::File| -> Result<(), CommandError> {
+        let m = f.metadata().map_err(|_| denied())?;
+        let time = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .ok_or_else(denied)?;
+        if !m.is_file()
+            || m.len() != b.expected_size_bytes
+            || time.as_millis() as i64 != b.expected_modified_at_ms
+        {
+            return Err(denied());
+        }
+        Ok(())
+    };
+    check(&file)?;
+    let mut buf = [0u8; 12288];
+    let value = if offset < b.expected_size_bytes {
+        file.seek(SeekFrom::Start(offset)).map_err(|_| denied())?;
+        let n = (b.expected_size_bytes - offset).min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).map_err(|_| denied())?;
+        serde_json::json!({"data":base64::engine::general_purpose::STANDARD.encode(&buf[..n])})
+    } else {
+        let mut hash = Sha256::new();
+        let mut remaining = offset;
+        while remaining > 0 {
+            let n = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n]).map_err(|_| denied())?;
+            hash.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        let digest = format!("{:x}", hash.finalize());
+        if b.verified_sha256_hex
+            .as_ref()
+            .is_some_and(|v| !v.eq_ignore_ascii_case(&digest))
+        {
+            return Err(denied());
+        }
+        serde_json::json!({"sha256":digest})
+    };
+    check(&file)?;
+    Ok(value)
+}
+
+#[tauri::command]
+pub async fn spaces_direct_read_chunk(
+    state: State<'_, Arc<AppState>>,
+    space_id: String,
+    host_session_id: Option<String>,
+    guest_session_id: Option<String>,
+    grant: Wire,
+    peer_device_id: String,
+    offset: u64,
+) -> Result<serde_json::Value, CommandError> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let g = parse(&grant)?;
+        let validate = || {
+            let now = Utc::now().timestamp_millis();
+            if g.owner_device_id != state.shared_spaces_identity.device_id
+                || g.requester_device_id != peer_device_id
+                || !state.shared_spaces_direct_replay.is_redeemed(&g, now)
+            {
+                return Err(denied());
+            }
+            authorize(
+                &state,
+                &space_id,
+                host_session_id.as_deref(),
+                guest_session_id.as_deref(),
+                &g,
+                now,
+            )?;
+            state
+                .shared_spaces_store
+                .load_local_bindings(&space_id)
+                .map_err(|_| denied())?
+                .into_iter()
+                .find(|b| {
+                    b.space_id == space_id
+                        && b.item_id == g.item_id
+                        && b.verified_content_version == g.content_version
+                })
+                .ok_or_else(denied)
+        };
+        let b = validate()?;
+        let response = read_bound_chunk(&b, offset)?;
+        if validate()? != b {
+            return Err(denied());
+        }
+        Ok(response)
+    })
+    .await
+    .map_err(|_| denied())?
+}
+
+#[test]
+fn chunk_bounds_and_hash() {
+    use std::time::UNIX_EPOCH;
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("source");
+    std::fs::write(&path, b"abc").unwrap();
+    let mut b = downdone_core::spaces::models::SpaceLocalFileBinding {
+        local_path: path.to_str().unwrap().into(),
+        item_id: "item".into(),
+        space_id: "room".into(),
+        readable: true,
+        volume_identifier: String::new(),
+        volume_name: String::new(),
+        expected_size_bytes: 3,
+        expected_modified_at_ms: path
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+        verified_content_version: "v".into(),
+        verified_sha256_hex: None,
+        bookmark_b64: None,
+        last_checked_at_ms: 0,
+    };
+    assert_eq!(read_bound_chunk(&b, 1).unwrap()["data"], "YmM=");
+    assert_eq!(
+        read_bound_chunk(&b, 3).unwrap()["sha256"],
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert!(read_bound_chunk(&b, 4).is_err());
+    b.verified_sha256_hex = Some("0".repeat(64));
+    assert!(read_bound_chunk(&b, 3).is_err());
+    std::fs::write(path, b"abcd").unwrap();
+    assert!(read_bound_chunk(&b, 0).is_err());
 }

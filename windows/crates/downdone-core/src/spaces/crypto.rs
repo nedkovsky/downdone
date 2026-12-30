@@ -673,6 +673,17 @@ pub struct SpaceGrantReplayGuard {
 }
 
 impl SpaceGrantReplayGuard {
+    pub fn is_redeemed(&self, grant: &SpaceTransferGrant, now: i64) -> bool {
+        let key = format!(
+            "{}:{}:{}:{}",
+            grant.space_id, grant.access_generation, grant.grant_id, grant.transfer_id
+        );
+        now < grant.expires_at_ms
+            && self
+                .seen
+                .lock()
+                .is_ok_and(|seen| seen.get(&key) == Some(&grant.expires_at_ms))
+    }
     pub fn new() -> Self {
         Self::default()
     }

@@ -713,6 +713,7 @@ pub fn run() {
             spaces_commands::direct::spaces_direct_sign,
             #[cfg(debug_assertions)]
             spaces_commands::direct::spaces_direct_redeem,
+            spaces_commands::direct::spaces_direct_read_chunk,
             #[cfg(debug_assertions)]
             spaces_commands::spaces_host_file_status_open,
             #[cfg(debug_assertions)]

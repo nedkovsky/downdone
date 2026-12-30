@@ -2054,6 +2054,8 @@ fn catalog_v2_projects_paginated_world_geometry_and_rechecks_each_cursor() {
         expected["drag_version"] = json!(1);
         expected["zone_drag_version"] = json!(1);
         expected["file_status_version"] = json!(1);
+        expected["transfer_control_version"] = json!(1);
+        expected["direct_link_version"] = json!(1);
         let budget = expected.to_string().len();
         let after = (index > 0).then_some(rev);
         let generation = after.map(|_| "7");
@@ -2072,6 +2074,8 @@ fn catalog_v2_projects_paginated_world_geometry_and_rechecks_each_cursor() {
             && flat.get("drag_version").is_none()
             && flat.get("zone_drag_version").is_none()
             && flat.get("file_status_version").is_none()
+            && flat.get("transfer_control_version").is_none()
+            && flat.get("direct_link_version").is_none()
     );
     assert_eq!(flat["items"][0]["board_x"], -80.25);
     assert!(read(Some(2), Some(rev), None, 1, 65536).is_err());
