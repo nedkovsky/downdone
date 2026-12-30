@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { canvasBounds, createSpaceCanvasCommands, fitCanvas } from '../public/assets/space-canvas-commands.js';
 
-let catalog = { items: [
+let catalog = { revision: '9007199254740993', items: [
   { item_id: 'a', board_x: 10, board_y: 20, board_width: 100, board_height: 50 },
   { item_id: 'gone', deleted: true, board_x: -500, board_y: -500, board_width: 10, board_height: 10 },
 ], zones: [{ zone_id: 'z', board_x: -20, board_y: 0, board_width: 40, board_height: 30 }] };
@@ -46,9 +46,11 @@ assert.equal(snapshots[0], image);
 
 const arranged = await commands.arrange();
 assert.equal(arranged.action, 'arrange');
+assert.equal(arranged.base_catalog_revision, '9007199254740993');
+assert.equal(canvasBounds({items: [{ item_id: 'legacy' }]}).empty, true);
 assert.equal(arranged.placements.length, 2, 'deleted objects are excluded');
 assert.equal(committed.at(-1), arranged, 'arrangement is one explicit commit');
-const fixtureCatalog = { items: fixture.objects.filter(row => row.kind === 'item').map(row => ({ item_id: row.id, board_x: row.x, board_y: row.y,
+const fixtureCatalog = { revision: '1', items: fixture.objects.filter(row => row.kind === 'item').map(row => ({ item_id: row.id, board_x: row.x, board_y: row.y,
   board_width: row.width, board_height: row.height, board_z_index: row.z_index })),
   zones: fixture.objects.filter(row => row.kind === 'zone').map(row => ({ zone_id: row.id, board_x: row.x, board_y: row.y,
     board_width: row.width, board_height: row.height, board_z_index: row.z_index })) };

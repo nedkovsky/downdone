@@ -8,12 +8,12 @@ export interface CanvasRow {
   deleted?: boolean;
   board_z_index?: number;
   z_index?: number;
-  board_x: number;
-  board_y: number;
-  board_width: number;
-  board_height: number;
+  board_x?: number;
+  board_y?: number;
+  board_width?: number;
+  board_height?: number;
 }
-export interface CanvasCatalog { space_id?: string; items: CanvasRow[]; zones: CanvasRow[] }
+export interface CanvasCatalog { revision: string; space_id?: string; items: CanvasRow[]; zones: CanvasRow[] }
 export interface CanvasCommand {
   action: 'create_item' | 'arrange';
   item_id?: string;
@@ -28,6 +28,7 @@ export interface CanvasCommand {
   board_y?: number;
   board_width?: number;
   board_height?: number;
+  base_catalog_revision?: string;
   placements?: Array<{ item_id?: string; zone_id?: string; x: number; y: number }>;
 }
 export interface CanvasStorageAdapter {

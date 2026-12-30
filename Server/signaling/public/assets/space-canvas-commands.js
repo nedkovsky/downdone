@@ -15,6 +15,10 @@ function size(value, fallback = { width: 240, height: 160 }) {
   return { width, height };
 }
 function active(row) { return row && !row.deleted; }
+function positioned(row) {
+  return active(row) && [row.board_x, row.board_y, row.board_width, row.board_height].every(Number.isFinite)
+    && row.board_width > 0 && row.board_height > 0;
+}
 function compareUtf8(a, b) {
   const left = encoder.encode(a), right = encoder.encode(b);
   for (let i = 0; i < Math.min(left.length, right.length); i++) if (left[i] !== right[i]) return left[i] - right[i];
@@ -23,7 +27,7 @@ function compareUtf8(a, b) {
 
 export function canvasBounds(catalog) {
   // Catalog coordinates are already world-space, including zone children.
-  const entries = [...(catalog?.zones ?? []), ...(catalog?.items ?? [])].filter(active);
+  const entries = [...(catalog?.zones ?? []), ...(catalog?.items ?? [])].filter(positioned);
   if (!entries.length) return { x: 0, y: 0, width: 0, height: 0, empty: true };
   const left = Math.min(...entries.map(row => row.board_x));
   const top = Math.min(...entries.map(row => row.board_y));
@@ -116,10 +120,12 @@ export function createSpaceCanvasCommands({ getCatalog, storage, commit, id = ()
     async arrange() {
       const catalog = getCatalog();
       if (!catalog) throw new Error('Canvas is unavailable');
+      if (typeof catalog.revision !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(catalog.revision) ||
+          BigInt(catalog.revision) > 18446744073709551615n) throw new TypeError('Invalid catalog revision');
       const gap = 24, columns = 4;
       const rows = [
-        ...(catalog.items ?? []).filter(row => active(row) && row.zone_id == null).map(row => ({ kind: 'item', id: row.item_id, row })),
-        ...(catalog.zones ?? []).filter(active).map(row => ({ kind: 'zone', id: row.zone_id, row })),
+        ...(catalog.items ?? []).filter(row => positioned(row) && row.zone_id == null).map(row => ({ kind: 'item', id: row.item_id, row })),
+        ...(catalog.zones ?? []).filter(positioned).map(row => ({ kind: 'zone', id: row.zone_id, row })),
       ].sort((a, b) => (a.row.board_z_index ?? a.row.z_index ?? 0) - (b.row.board_z_index ?? b.row.z_index ?? 0) ||
         compareUtf8(a.id, b.id) || (a.kind === b.kind ? 0 : a.kind === 'item' ? -1 : 1));
       const cellWidth = rows.length ? Math.max(...rows.map(({ row }) => row.board_width)) : 0;
@@ -128,7 +134,7 @@ export function createSpaceCanvasCommands({ getCatalog, storage, commit, id = ()
         ...(kind === 'item' ? { item_id: id } : { zone_id: id }),
         x: 40 + (index % columns) * (cellWidth + gap), y: 40 + Math.floor(index / columns) * (cellHeight + gap),
       }));
-      const command = { action: 'arrange', placements };
+      const command = { action: 'arrange', base_catalog_revision: catalog.revision, placements };
       await commit(command);
       return command;
     },
