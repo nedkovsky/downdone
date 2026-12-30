@@ -1,3 +1,5 @@
+import { trackSpaceActivity } from './spaceDownloads.ts';
+import { createFileDownloads, type Chunk, type DownloadSnapshot } from '../../../../../Server/signaling/public/assets/space-transfer.js';
 import {
   createDirectLink, validateDirectSignal, verifyDirectSignal, verifyGrant,
   type DirectSignal, type DirectGrant,
@@ -307,6 +309,8 @@ export type DirectHostPolicy = {
     itemId: string; contentVersion: string; transferId: string; accessGeneration: string;
   }): Promise<DirectGrant>;
   sign(args: DirectScope & { grant: DirectGrant; kind: string; payload: string; mid: string | null }): Promise<string>;
+  onDownload?: (snapshot: DownloadSnapshot) => void;
+  readChunk?(args: DirectScope & { grant: DirectGrant; peerDeviceId: string; offset: number }): Promise<Chunk>;
   redeem(args: DirectScope & { grant: DirectGrant; peerDeviceId: string }): Promise<void>;
 };
 
@@ -606,6 +610,11 @@ export function hostCatalogChannels(
     offered: boolean; answered: boolean; candidates: number;
   };
   const transfers = new Map<string, Slot>();
+  const sessionBusy = trackSpaceActivity();
+  const downloads = createFileDownloads({
+    status: fileStatus, request: requestTransfer, cancel: cancelTransfer, onChange: directPolicy?.onDownload,
+    existing: key => transfers.get(key)?.ready ? transfers.get(key)?.link?.pull : undefined,
+  });
   const pendingTransfers = new Map<string, { requester: string; item: string; result: Promise<string | null> }>();
   function sendTransfer(peer: string, frame: object): boolean {
     const channel = channels.get(peer);
@@ -630,6 +639,8 @@ export function hostCatalogChannels(
     const g = slot.grant;
     if (transfers.get(g.transfer_id) !== slot) return;
     transfers.delete(g.transfer_id);
+    sessionBusy(transfers.size > 0);
+    downloads.disconnect(g.transfer_id, reason);
     disposeSlot(slot);
     for (const peer of [g.requester_device_id, g.owner_device_id]) sendEnd(peer, g.transfer_id, reason);
   }
@@ -682,7 +693,8 @@ export function hostCatalogChannels(
   }
   function renewalAt(g: DirectGrant) {
     const expires = Number(g.expires_at_ms);
-    return expires - Math.min(20_000, Math.floor((expires - Number(g.issued_at_ms)) / 5));
+    const lifetime = expires - Number(g.issued_at_ms);
+    return expires - Math.min(20_000, Math.max(Math.floor(lifetime / 5), Math.min(2000, Math.floor(lifetime / 2))));
   }
   async function renew(slot: Slot) {
     const g = slot.grant;
@@ -702,6 +714,7 @@ export function hostCatalogChannels(
       if (!liveSlot(slot) || slot.grace) return;
       slot.ready = true;
       if (local === g.requester_device_id) {
+        downloads.ready(g.transfer_id, slot.link!.pull);
         slot.renewal = setTimeout(() => void renew(slot), Math.max(0, renewalAt(g) - Date.now()));
       }
     };
@@ -716,7 +729,17 @@ export function hostCatalogChannels(
         return signed;
       },
       send: frame => routeSignal(slot, local, frame),
-      onReady: () => { void ready().catch(() => retire(slot, 'denied')); },
+      onReady: ready,
+      async onBlock(parts) {
+        if (!liveSlot(slot) || !slot.ready) throw new Error('Inactive transfer');
+        await downloads.receive(g.transfer_id, parts);
+      },
+      async readChunk(offset) {
+        if (!liveSlot(slot) || !slot.ready || !policy.readChunk) throw new Error('Inactive transfer');
+        const data = await policy.readChunk({ ...scope, peerDeviceId: peer, offset });
+        if (!liveSlot(slot)) throw new Error('Inactive transfer');
+        return data;
+      },
       onFail: () => {
         if (slot.ready && liveSlot(slot) && Date.now() >= renewalAt(g) - 1000) {
           slot.ready = false;
@@ -731,6 +754,7 @@ export function hostCatalogChannels(
     const parties = [g.owner_device_id, g.requester_device_id];
     if (previous) disposeSlot(previous);
     transfers.set(g.transfer_id, slot);
+    sessionBusy(true);
     slot.expiry = setTimeout(() => retire(slot, 'expired'), Math.max(0, Number(g.expires_at_ms) - Date.now()));
     try {
       for (const party of parties) {
@@ -2829,6 +2853,7 @@ export function hostCatalogChannels(
 
   function close() {
     closed = true;
+    downloads.close();
     pendingTransfers.clear();
     for (const slot of [...transfers.values()]) retire(slot, 'disconnected');
     clearDragTimer();
@@ -2898,7 +2923,7 @@ export function hostCatalogChannels(
     fileStatus,
     allFileStatuses,
     fileStatusMetrics,
-    requestTransfer, cancelTransfer, activeTransferGrants, readyTransferIds,
+    ...downloads.api, requestTransfer, cancelTransfer, activeTransferGrants, readyTransferIds,
     reverifyOrganizerFiles,
     invalidateOrganizerBinding,
     lastDragToken: () => dragHost.lastToken,

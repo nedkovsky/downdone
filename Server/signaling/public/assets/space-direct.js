@@ -96,7 +96,7 @@ function stunOnly(servers) {
 
 // Use only with an organizer-verified grant and the peer key from the trusted room.
 export function createDirectLink({
-  grant: input, selfId, peerPublicKeyB64, iceServers, sign, send, onReady, onFail,
+  grant: input, selfId, peerPublicKeyB64, iceServers, sign, send, onReady, onFail, readChunk, onBlock,
   createPeer = config => new RTCPeerConnection(config),
 }) {
   const grant = Object.freeze({ ...input });
@@ -105,6 +105,7 @@ export function createDirectLink({
   const challenge = crypto.randomUUID();
   let pc, channel, remoteChallenge, handshakeTimer, leaseTimer;
   let closed = false, ready = false, opened = false, remoteDescription = false;
+  let nextOffset;
   let localCount = 0, remoteCount = 0, queued = 0;
   let chain = Promise.resolve();
   const pendingIce = [];
@@ -150,7 +151,35 @@ export function createDirectLink({
     live();
     channel.send(utf8.encode(JSON.stringify([kind, text])));
   }
+  function block(parts) {
+    live();
+    failUnless(ready && channel.readyState === 'open' && channel.bufferedAmount <= 65536);
+    const frame = utf8.encode(JSON.stringify(parts));
+    failUnless(frame.length <= 20480);
+    channel.send(frame);
+  }
+  async function handleBlock(parts) {
+    failUnless(Array.isArray(parts) && decimal(parts[1], BigInt(Number.MAX_SAFE_INTEGER)));
+    const offset = Number(parts[1]);
+    if (requester) {
+      failUnless(parts.length === 3 && ['data', 'end'].includes(parts[0]) && typeof parts[2] === 'string');
+      return onBlock(parts);
+    }
+    failUnless(parts.length === 2 && parts[0] === 'get' && (nextOffset === undefined || offset === nextOffset));
+    const chunk = await readChunk(offset);
+    if (chunk.data != null) {
+      const bytes = atob(chunk.data);
+      failUnless(bytes.length > 0 && bytes.length <= 12288 && btoa(bytes) === chunk.data);
+      nextOffset = offset + bytes.length;
+      block(['data', parts[1], chunk.data]);
+    } else {
+      failUnless(typeof chunk.sha256 === 'string' && /^[a-f0-9]{64}$/.test(chunk.sha256));
+      nextOffset = -1;
+      block(['end', parts[1], chunk.sha256]);
+    }
+  }
   async function message(data) {
+    if (ready) return handleBlock(JSON.parse(decoder.decode(data)));
     failUnless(opened && !ready && data instanceof ArrayBuffer && data.byteLength <= 512);
     const parts = JSON.parse(decoder.decode(data));
     failUnless(Array.isArray(parts) && parts.length === 2 && typeof parts[1] === 'string');
@@ -168,7 +197,7 @@ export function createDirectLink({
       failUnless(channel.readyState === 'open');
       clearTimeout(handshakeTimer);
       ready = true;
-      onReady();
+      await onReady();
     }
   }
   function attach(dc) {
@@ -181,7 +210,7 @@ export function createDirectLink({
     dc.binaryType = 'arraybuffer';
     dc.onclose = dc.onerror = fail;
     dc.onmessage = ({ data }) => {
-      if (!(data instanceof ArrayBuffer) || data.byteLength > 512) return fail();
+      if (!(data instanceof ArrayBuffer) || data.byteLength > 20480 || queued >= 8 && data.byteLength > 512) return fail();
       enqueue(() => message(data));
     };
     dc.onopen = () => enqueue(() => {
@@ -221,6 +250,10 @@ export function createDirectLink({
   }
   return {
     start() { enqueue(begin); },
+    pull(offset) {
+      failUnless(requester && Number.isSafeInteger(offset) && offset >= 0);
+      block(['get', String(offset)]);
+    },
     receive(frame) {
       if (closed || frame?.transfer_id !== grant.transfer_id || frame?.grant_id !== grant.grant_id) return;
       if (!validateDirectSignal(frame)) return fail();

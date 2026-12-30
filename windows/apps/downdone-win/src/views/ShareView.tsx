@@ -63,6 +63,7 @@ function pathParts(path: string) {
 }
 
 export interface ShareViewProps {
+  keepSpaceOpen?: boolean;
   pendingInvite?: string | null;
   dismissInvite?: () => void;
   lan: LanSnapshot | null;
@@ -88,6 +89,7 @@ export interface ShareViewProps {
 }
 
 export function ShareView({
+  keepSpaceOpen,
   pendingInvite,
   dismissInvite,
   lan,
@@ -452,7 +454,7 @@ export function ShareView({
           aria-selected={sectionTab === 'direct'}
           className={sectionTab === 'direct' ? 'is-active' : ''}
           onClick={() => {
-            if (pendingInvite) dismissInvite?.();
+            if (pendingInvite && !keepSpaceOpen) dismissInvite?.();
             setSectionTab('direct');
           }}
         >
@@ -468,13 +470,14 @@ export function ShareView({
           {t('spaces')}
         </button>
       </div>}
-      {import.meta.env.DEV && sectionTab === 'spaces' ? (
-        <>
+      {import.meta.env.DEV && (sectionTab === 'spaces' || keepSpaceOpen) && (
+        <div style={{display: sectionTab === 'spaces' ? 'contents' : 'none'}}>
           {pendingInvite ? (
             <SpaceGuestPanel key={pendingInvite} link={pendingInvite} t={t} dismiss={dismissInvite} />
           ) : <SharedSpacesPanel t={t} onError={onError} />}
-        </>
-      ) : (
+        </div>
+      )}
+      {(!import.meta.env.DEV || sectionTab !== 'spaces') && (
       <>
       <section className={isZoneHighlighted ? 'share-drop-zone is-targeted' : 'share-drop-zone'} aria-label={t('shareSelectedFiles')}>
         {recipientSlots.length > 0 && (

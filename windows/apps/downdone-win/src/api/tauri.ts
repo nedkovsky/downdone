@@ -1,3 +1,4 @@
+import { spaceJobAction, spaceBulkAction } from '../p2p/spaceDownloads';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -155,18 +156,18 @@ export const api = {
   listDownloads: () => invoke<DownloadJobDto[]>('list_downloads'),
   enqueueRcloneDownloads: (request: EnqueueRcloneRequest) =>
     invoke<string[]>('enqueue_rclone_downloads', { request }),
-  pauseDownload: (jobId: string) => invoke<void>('pause_download', { jobId }),
-  resumeDownload: (jobId: string) => invoke<void>('resume_download', { jobId }),
-  pauseAllDownloads: () => invoke<void>('pause_all_downloads'),
-  resumeAllDownloads: () => invoke<void>('resume_all_downloads'),
-  cancelDownload: (jobId: string) => invoke<void>('cancel_download', { jobId }),
-  cancelAllDownloads: () => invoke<void>('cancel_all_downloads'),
+  pauseDownload: (jobId: string) => spaceJobAction(jobId, 'pause', () => invoke<void>('pause_download', { jobId })),
+  resumeDownload: (jobId: string) => spaceJobAction(jobId, 'resume', () => invoke<void>('resume_download', { jobId })),
+  pauseAllDownloads: () => spaceBulkAction('pause', () => invoke<void>('pause_all_downloads')),
+  resumeAllDownloads: () => spaceBulkAction('resume', () => invoke<void>('resume_all_downloads')),
+  cancelDownload: (jobId: string) => spaceJobAction(jobId, 'cancel', () => invoke<void>('cancel_download', { jobId })),
+  cancelAllDownloads: () => spaceBulkAction('cancel', () => invoke<void>('cancel_all_downloads')),
   stopSeeding: (jobId: string) => invoke<void>('stop_seeding', { jobId }),
   retryDownload: (jobId: string) => invoke<string | null>('retry_download', { jobId }),
   redownload: (jobId: string) => invoke<string | null>('redownload', { jobId }),
-  removeDownload: (jobId: string) => invoke<void>('remove_download', { jobId }),
-  clearDownloadHistory: () => invoke<void>('clear_download_history'),
-  clearAttentionDownloads: () => invoke<void>('clear_attention_downloads'),
+  removeDownload: (jobId: string) => spaceJobAction(jobId, 'remove', () => invoke<void>('remove_download', { jobId })),
+  clearDownloadHistory: () => spaceBulkAction('remove', () => invoke<void>('clear_download_history')),
+  clearAttentionDownloads: () => spaceBulkAction('attention', () => invoke<void>('clear_attention_downloads')),
   onDownloadsEvent: (callback: (event: DownloadEventDto) => void) =>
     listen<DownloadEventDto>('downloads:event', (event) => callback(event.payload)),
 

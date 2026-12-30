@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { EventEmitter, on } from 'node:events';
 import {
@@ -605,9 +605,12 @@ test('trusted native route preserves move/zone/drag UInt64 signatures and SpaceG
   assert.match(panelSrc, /__TAURI_INTERNALS__/);
 });
 
-test('trusted direct owner and requester authenticate, renew once, reject stale IPC and never expose key bytes', { timeout: 8000 }, async t => {
+for (const transferBytes of [false, true]) test(transferBytes
+  ? 'Windows direct owner serves authenticated blocks only on the dedicated channel'
+  : 'trusted direct owner and requester authenticate, renew once, reject stale IPC and never expose key bytes', { timeout: 8000 }, async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
   const org = makeP256Identity('org'), source = makeP256Identity('source'), recipient = makeP256Identity('recipient');
+  const payload = randomBytes(12410);
   const spaceId = 'space-owner-direct', generation = '9007199254741001', item = 'file-42';
   const v = { transfer_control_version: 1 };
   const peers = new Map<string, any>(), direct = new Map<string, any>(), ipc: any[] = [];
@@ -623,7 +626,7 @@ test('trusted direct owner and requester authenticate, renew once, reject stale 
       async createAnswer() { return { type: 'answer', sdp: 'v=0\r\na=fingerprint:answer' }; },
       async setLocalDescription() {},
       createDataChannel(label) {
-        this.dc = { label, ordered: true, readyState: 'connecting', close() { this.readyState = 'closed'; } };
+        this.dc = { label, ordered: true, bufferedAmount: 0, readyState: 'connecting', close() { this.readyState = 'closed'; } };
         return this.dc;
       },
       async setRemoteDescription(desc) {
@@ -647,6 +650,12 @@ test('trusted direct owner and requester authenticate, renew once, reject stale 
     const fake = makeFakeNativeGuestAdapter({ identity });
     const tauri = createTauriSpaceGuestAdapter(async (command, args: any) => {
       ipc.push({ deviceId, command, ...args });
+      if (command === 'spaces_direct_read_chunk') {
+        assert.equal(args.peerDeviceId, 'recipient');
+        assert.equal(deviceId, 'source');
+        if (args.offset === payload.length) return {sha256: createHash('sha256').update(payload).digest('hex')};
+        return {data: payload.subarray(args.offset, args.offset + 12288).toString('base64')};
+      }
       if (command === 'spaces_direct_redeem') {
         if (args.grant.grant_id === 'g2') await pending;
         return;
@@ -657,6 +666,7 @@ test('trusted direct owner and requester authenticate, renew once, reject stale 
     });
     fake.adapter.signDirect = tauri.signDirect;
     fake.adapter.redeemDirect = tauri.redeemDirect;
+    fake.adapter.readDirectChunk = tauri.readDirectChunk;
     const bus = new EventEmitter(), incoming = on(bus, 'join'), sent: any[] = [];
     const socket: any = { send: data => bus.emit('join', JSON.parse(data)), close() {} };
     const fromHost = msg => socket.onmessage({ data: JSON.stringify(msg) });
@@ -689,7 +699,7 @@ test('trusted direct owner and requester authenticate, renew once, reject stale 
     const header = { file_status_version: 1, access_generation: generation, space_id: spaceId };
     publish({ ...header, ...v, type: 'SPACE_CATALOG_SNAPSHOT', catalog_version: 2, direct_link_version: 1,
       revision: '1', offset: 0, space: { title: 'Direct', preferred_view: 'list' }, zones: [],
-      items: [{ item_id: item, kind: 'file', author_device_id: 'source', title: 'A', item_revision: '1', access_generation: generation }] });
+      items: [{ item_id: item, kind: 'file', file_size_bytes: payload.length, author_device_id: 'source', title: 'A', item_revision: '1', access_generation: generation }] });
     assert.ok(!sent.some(m => m.type === 'SPACE_TRANSFER_SUBSCRIBE'));
     publish({ ...header, type: 'SPACE_FILE_STATUS_SESSION', check_session_id: 'fchk-10' });
     publish({ ...header, type: 'SPACE_FILE_STATUS_SNAPSHOT', snapshot_id: '1', status_seq: '1', page_index: 0, total_pages: 1,
@@ -713,6 +723,17 @@ test('trusted direct owner and requester authenticate, renew once, reject stale 
   }
   issue('g1');
   await waitFor(() => a.guest.readyTransferIds()[0] === transfer && b.guest.readyTransferIds()[0] === transfer);
+  if (transferBytes) {
+    const id = await a.guest.downloadFile(item);
+    assert.ok(id);
+    assert.equal(await a.guest.downloadFile(item), id);
+    await waitFor(() => a.guest.fileDownloads()[0].state === 'completed');
+    assert.deepEqual(Buffer.from(await a.guest.downloadResult(id).arrayBuffer()), payload);
+    assert.deepEqual(ipc.filter(m => m.command === 'spaces_direct_read_chunk').map(m => m.offset), [0, 12288, 12410]);
+    assert.equal(a.sent.filter(f => f.type === 'SPACE_TRANSFER_REQUEST').length, 1);
+    for (const f of [...a.sent, ...b.sent]) assert.ok(!JSON.stringify(f).includes(payload.subarray(0, 24).toString('base64')));
+    return;
+  }
   const old = [...direct.values()];
   assert.deepEqual(ipc.filter(m => m.command === 'spaces_direct_redeem').map(m => m.deviceId), ['source']);
   assert.ok(ipc.every(m => m.spaceId === spaceId && m.guestSessionId === 'gs-1' &&

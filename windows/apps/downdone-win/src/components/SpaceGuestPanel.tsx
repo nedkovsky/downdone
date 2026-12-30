@@ -1,3 +1,5 @@
+import { SpaceDownloadActions } from './SpaceDownloadActions';
+import { onSpaceDownload } from '../p2p/spaceDownloads';
 import { useEffect, useRef, useState } from 'react';
 import { LayoutDashboard, List } from 'lucide-react';
 import type { createTranslator } from '../i18n/translations';
@@ -20,7 +22,7 @@ function positioned(item: Item) {
     && [item.board_width, item.board_height].every(v => typeof v === 'number' && v > 0 && v <= 4096);
 }
 
-function GuestCard({ item, move, origin }: { item: Item; move?: Move; origin?: [number, number] }) {
+function GuestCard({ item, move, origin, actions }: { item: Item; actions?: React.ReactNode; move?: Move; origin?: [number, number] }) {
   const drag = useRef<{ id: number; x: number; y: number; original: Item } | null>(null);
   const [offset, setOffset] = useState([0, 0]);
   function reset() { drag.current = null; setOffset([0, 0]); }
@@ -61,6 +63,7 @@ function GuestCard({ item, move, origin }: { item: Item; move?: Move; origin?: [
     {typeof item.owner_display_name === 'string' && <small>{item.owner_display_name}</small>}
     {typeof item.note_text === 'string' && <span>{item.note_text}</span>}
     {typeof item.link_url === 'string' && <span>{item.link_url}</span>}
+    {actions}
   </article>;
 }
 
@@ -72,6 +75,7 @@ export function SpaceGuestPanel({ link, t, dismiss }: Props) {
   const [catalog, setCatalog] = useState<SpaceCatalog>();
   const [board, setBoard] = useState<boolean>();
   const [status, setStatus] = useState('');
+  const [, updateFiles] = useState(0);
   const [failed, setFailed] = useState(false);
   useEffect(() => () => {
     const active = connection.current;
@@ -92,6 +96,7 @@ export function SpaceGuestPanel({ link, t, dismiss }: Props) {
         switch (event.type) {
           case 'waitingForApproval': setStatus(t('p2pStatusWaiting')); break;
           case 'admitted': setRole(event.role); setStatus(t('p2pStatusConnecting')); break;
+          case 'fileStatus': updateFiles(n => n + 1); break;
           case 'catalog': setCatalog(event.catalog); setStatus(''); break;
           case 'moveResult': setFailed(!['applied', 'duplicate'].includes(event.status)); break;
           case 'ended':
@@ -100,7 +105,7 @@ export function SpaceGuestPanel({ link, t, dismiss }: Props) {
             setStatus('');
             setFailed(true);
         }
-      }, undefined, undefined, nativeGuest ? { nativeGuest, identityMode: 'auto' } : undefined);
+      }, undefined, undefined, nativeGuest ? { nativeGuest, identityMode: 'auto', onDownload: onSpaceDownload } : { onDownload: onSpaceDownload });
       connection.current = active;
     } catch { setFailed(true); setStatus(''); }
   }
@@ -134,6 +139,10 @@ export function SpaceGuestPanel({ link, t, dismiss }: Props) {
     {catalog && <div className={showBoard ? 'guest-board' : 'guest-list'}>
       {!items.length && t('empty')}
       {items.map(item => <GuestCard key={item.item_id} item={item} origin={origin}
+        actions={item.kind === 'file' && connection.current && <SpaceDownloadActions t={t}
+          queue={connection.current} itemId={item.item_id} size={Number(item.file_size_bytes)}
+          name={String(item.title ?? item.item_id)}
+          available={connection.current.fileStatus(item.item_id)?.isOriginalVerified === true} />}
         move={showBoard && canMoveCard(role, item) ? move : undefined} />)}
     </div>}
   </section>;

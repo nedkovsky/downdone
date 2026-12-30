@@ -1,3 +1,4 @@
+import { onSpaceDownload } from './spaceDownloads.ts';
 import type { CursorPolicy } from './spaceCursorHost.ts';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -101,6 +102,7 @@ export async function startNativeSpaceHostWithDeps(
     ) => HostDragDisplayPosition | null;
     fileStatus: (itemId: string) => SpaceLiveFileStatus | null;
     allFileStatuses: () => Record<string, SpaceLiveFileStatus>;
+    downloads: HostChannels;
     requestTransfer: HostChannels['requestTransfer'];
     cancelTransfer: HostChannels['cancelTransfer'];
     activeTransferGrants: HostChannels['activeTransferGrants'];
@@ -187,6 +189,8 @@ export async function startNativeSpaceHostWithDeps(
       owner: req => deps.invoke('spaces_host_direct_owner', req),
       issue: req => deps.invoke('spaces_host_issue_direct_grant', req),
       sign: req => deps.invoke('spaces_direct_sign', req),
+      onDownload: onSpaceDownload,
+      readChunk: req => deps.invoke('spaces_direct_read_chunk', req),
       redeem: req => deps.invoke('spaces_direct_redeem', req),
     },
   );
@@ -250,6 +254,7 @@ export async function startNativeSpaceHostWithDeps(
       fileStatus: channels.fileStatus,
       allFileStatuses: channels.allFileStatuses,
       fileStatusMetrics: channels.fileStatusMetrics,
+      downloads: channels,
       requestTransfer: channels.requestTransfer,
       cancelTransfer: channels.cancelTransfer,
       activeTransferGrants: channels.activeTransferGrants,

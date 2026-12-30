@@ -1,3 +1,4 @@
+import type { DownloadAPI } from '../../../../../Server/signaling/public/assets/space-transfer.js';
 import type { SpaceHostEvent } from './spaceHost.ts';
 import type { SharedSpaceSummaryDto, SpaceLifecycleResultDto } from '../types/ipc.ts';
 
@@ -71,6 +72,7 @@ export const initialSpaceHostState: SpaceHostSessionState = {
 };
 
 export interface SpaceHostHandle {
+  downloads?: DownloadAPI & {fileStatus(id: string): {isOriginalVerified: boolean} | null};
   close(): void;
   decide(requestId: string, approve: boolean): Promise<void>;
 }
@@ -422,6 +424,11 @@ export class SpaceHostController {
   private handleCatalogChanged(run: ActiveRun, revision: string): void {
     if (!this.isRunCurrent(run)) return;
     this.onCatalogChanged?.(run.spaceId, revision);
+  }
+
+  downloads(spaceId: string) {
+    const run = this.activeRun;
+    return run && this.isRunCurrent(run) && run.spaceId === spaceId ? run.handle?.downloads : undefined;
   }
 
   async decide(requestId: string, approve: boolean): Promise<boolean> {

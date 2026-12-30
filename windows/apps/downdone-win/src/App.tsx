@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { getSpaceJobs, subscribeSpaceJobs, spaceSessionBusy } from './p2p/spaceDownloads';
+import { useSyncExternalStore, useMemo, useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useAppUpdater } from './updates/useAppUpdater';
 import { useWindowLayout } from './useWindowLayout';
@@ -96,7 +97,10 @@ export default function App() {
   const [accounts, setAccounts] = useState<AccountDto[]>([]);
   const [connectingICloud, setConnectingICloud] = useState(false);
   const [components, setComponents] = useState<ComponentStatusDto[]>([]);
-  const [jobs, setJobs] = useState<DownloadJobDto[]>([]);
+  const [nativeJobs, setJobs] = useState<DownloadJobDto[]>([]);
+  const spaceJobs = useSyncExternalStore(subscribeSpaceJobs, getSpaceJobs);
+  const jobs = useMemo(() => [...spaceJobs, ...nativeJobs], [spaceJobs, nativeJobs]);
+  const keepSpaceOpen = spaceSessionBusy() || spaceJobs.some(job => job.canCancel);
   const [componentProgress, setComponentProgress] = useState<
     Record<string, ComponentDownloadProgressDto>
   >({});
@@ -1102,8 +1106,10 @@ export default function App() {
         />
       )}
 
-      {route.name === 'share' && (
+      {(route.name === 'share' || keepSpaceOpen) && (
+        <div style={{ display: route.name === 'share' ? 'contents' : 'none' }}>
         <ShareView
+          keepSpaceOpen={keepSpaceOpen}
           pendingInvite={spaceInvite}
           dismissInvite={() => setSpaceInvite(null)}
           lan={lan}
@@ -1127,6 +1133,7 @@ export default function App() {
           onCancelP2pReceive={handleCancelP2pReceive}
           onError={notify}
         />
+        </div>
       )}
 
       {route.name === 'settings' && (

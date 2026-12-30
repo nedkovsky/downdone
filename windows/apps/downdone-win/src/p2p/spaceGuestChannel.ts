@@ -1,4 +1,5 @@
-import { createTransferGuest } from '../../../../../Server/signaling/public/assets/space-transfer.js';
+import { trackSpaceActivity } from './spaceDownloads.ts';
+import { createTransferGuest, type Chunk, type DownloadAPI, type DownloadSnapshot } from '../../../../../Server/signaling/public/assets/space-transfer.js';
 import type { DirectGrant } from '../../../../../Server/signaling/public/assets/space-direct.js';
 import { base64UrlEncode } from './crypto.ts';
 import { connectCursorGuest, type CursorEvent } from '../../../../../Server/signaling/public/assets/space-cursor.js';
@@ -91,6 +92,7 @@ interface DirectGrantSession {
 
 export interface SpaceGuestNativeAdapter extends SpaceGuestNativeAuthAdapter {
   signDirect?(params: DirectGrantSession & { kind: string; payload: string; mid: string | null }): Promise<string>;
+  readDirectChunk?(params: DirectGrantSession & { peerDeviceId: string; offset: number }): Promise<Chunk>;
   redeemDirect?(params: DirectGrantSession & { peerDeviceId: string }): Promise<void>;
   createOwnerVerifier(params: { guestSessionId: string; deviceId: string }): SpaceGuestOwnerVerifier;
 }
@@ -130,6 +132,7 @@ export function createTauriSpaceGuestAdapter(
   return {
     beginSession: request => invokeFn('spaces_guest_session_begin', { request }),
     signDirect: params => invokeFn('spaces_direct_sign', { ...params }),
+    readDirectChunk: params => invokeFn('spaces_direct_read_chunk', { ...params }),
     redeemDirect: params => invokeFn('spaces_direct_redeem', { ...params }),
     signJoin: request => invokeFn('spaces_guest_sign_join', { request }),
     confirmAdmission: request => invokeFn('spaces_guest_confirm_admission', { request }),
@@ -153,6 +156,7 @@ export interface SpaceZoneCommandOutcome {
   synced: boolean;
 }
 export interface SpaceGuestOptions {
+  onDownload?: (snapshot: DownloadSnapshot) => void;
   zoneTimeoutMs?: number;
   zoneSyncFallbackMs?: number;
   moveTimeoutMs?: number;
@@ -957,6 +961,11 @@ export function connectSpaceGuest(
               ...directSession(grant), kind: parts[3], payload: parts[4], mid: parts[5] || null,
             });
           },
+          metadata: id => ({ size: Number(latestCatalog?.items.find(row => row.item_id === id)?.file_size_bytes) }),
+          onActivity: trackSpaceActivity(),
+          onDownload: options?.onDownload,
+          readChunk: directNative?.readDirectChunk ? (grant, peerDeviceId, offset) =>
+            directNative.readDirectChunk!({ ...directSession(grant), peerDeviceId, offset }) : undefined,
           redeem: directNative ? (grant, peerDeviceId) =>
             directNative.redeemDirect!({ ...directSession(grant), peerDeviceId }) : undefined,
           send(frame) {
@@ -1540,6 +1549,13 @@ export function connectSpaceGuest(
       ended ? null : (fileStatuses?.fileStatus(itemId, expectedContentVersion) ?? null),
     allFileStatuses: (): Record<string, SpaceLiveFileStatus> =>
       ended ? Object.create(null) : (fileStatuses?.allFileStatuses() ?? Object.create(null)),
+    downloadFile: (...args: Parameters<DownloadAPI['downloadFile']>) => transfers?.downloadFile(...args) ?? Promise.resolve(null),
+    fileDownloads: () => transfers?.fileDownloads() ?? [],
+    downloadResult: (id: string) => transfers?.downloadResult(id),
+    forgetDownload: (id: string) => transfers?.forgetDownload(id) ?? false,
+    pauseDownload: (id: string) => transfers?.pauseDownload(id) ?? false,
+    resumeDownload: (id: string) => transfers?.resumeDownload(id) ?? Promise.resolve(false),
+    cancelDownload: (id: string) => transfers?.cancelDownload(id) ?? false,
     requestTransfer: (itemId: string) => transfers?.requestTransfer(itemId) ?? null,
     cancelTransfer: (id: string) => transfers?.cancelTransfer(id) ?? false,
     activeTransferGrants: () => transfers?.activeTransferGrants() ?? [],

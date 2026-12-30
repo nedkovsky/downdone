@@ -1,3 +1,4 @@
+import { SpaceDownloadActions } from './SpaceDownloadActions';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
@@ -211,6 +212,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
   const [showParticipants, setShowParticipants] = useState(false);
   const [confirmSaveSpace, setConfirmSaveSpace] = useState(false);
   const [confirmCloseSpace, setConfirmCloseSpace] = useState(false);
+  const [, updateFiles] = useState(0);
   const [hostState, setHostState] = useState<SpaceHostSessionState>(initialSpaceHostState);
   const [manualApprovalState, setManualApprovalState] = useState<ManualApprovalState>(
     initialManualApprovalState,
@@ -374,7 +376,10 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
     if (selectedSpaceIdRef.current) {
       approvalController.switchSpace(selectedSpaceIdRef.current);
     }
-    const controller = new SpaceHostController(startNativeSpaceHost, {
+    const controller = new SpaceHostController((id, notify, options) =>
+      startNativeSpaceHost(id, notify, { ...options, onFileStatus: () => {
+        if (!disposedRef.current) updateFiles(n => n + 1);
+      } }), {
       isDev: import.meta.env.DEV,
       canStart: (spaceId) =>
         !(approvalControllerRef.current?.isSaving(spaceId) ?? false)
@@ -602,6 +607,14 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
     const fit = computeShowAllViewport(detail.items, w, h);
     setBoardZoom(fit.zoom);
     setBoardPan({ x: fit.panX, y: fit.panY });
+  };
+
+  const renderDownload = (item: SharedSpaceItemDto) => {
+    const queue = controllerRef.current?.downloads(item.spaceId);
+    if (!queue || item.kind !== 'file' || item.sizeBytes == null ||
+        item.authorDeviceId === detail?.summary.organizerDeviceId) return null;
+    return <SpaceDownloadActions queue={queue} t={t} itemId={item.itemId} size={item.sizeBytes}
+      name={item.fileDisplayName ?? item.title} available={queue.fileStatus(item.itemId)?.isOriginalVerified === true} />;
   };
 
   const renderSafeLinkButton = (item: SharedSpaceItemDto) => {
@@ -1444,6 +1457,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                         <p className="space-board-note">{item.noteText}</p>
                       )}
                       {renderSafeLinkButton(item)}
+                      {renderDownload(item)}
                       <small className="muted">
                         {item.ownerDisplayName}
                         {item.sizeBytes != null ? ` · ${formatBytes(item.sizeBytes)}` : ''}
@@ -1485,6 +1499,7 @@ export function SharedSpacesPanel({ t, onError }: SharedSpacesPanelProps) {
                       <strong>{item.title}</strong>
                       {item.noteText && <p className="muted">{item.noteText}</p>}
                       {renderSafeLinkButton(item)}
+                      {renderDownload(item)}
                       <small className="muted">
                         {item.ownerDisplayName}
                         {item.sizeBytes != null ? ` · ${formatBytes(item.sizeBytes)}` : ''}

@@ -301,7 +301,6 @@ async function initGuestApp() {
     ws: null,
     pc: null,
     dc: null,
-    pendingFileResolvers: new Map(),
     role: 'viewer',
     move: null,
     beginDrag: null, previewDrag: null, cancelDrag: null, finishDrag: null,
@@ -310,6 +309,10 @@ async function initGuestApp() {
     publishCursor: null, hideCursor: null, onCursor: null,
   };
   if (dom.catalogCard) {
+    for (const name of ['downloadFile', 'fileDownloads', 'downloadResult', 'forgetDownload',
+                        'pauseDownload', 'resumeDownload', 'cancelDownload']) {
+      dom.catalogCard[name] = (...args) => state.transfers?.[name](...args);
+    }
     dom.catalogCard.requestTransfer = id => state.transfers?.requestTransfer(id) ?? null;
     dom.catalogCard.cancelTransfer = id => state.transfers?.cancelTransfer(id) ?? false;
     dom.catalogCard.activeTransferGrants = () => state.transfers?.activeTransferGrants() ?? [];
@@ -322,9 +325,18 @@ async function initGuestApp() {
       state.fileStatusSubscribed ? state.fileStatusSubscribed() : false;
   }
 
+  // Public catalog snapshots remain immutable. Derive the controls from the
+  // current verification stream and preserve an offline marker for old hosts.
+  const visibleItems = () => state.items.map(item => {
+    if (item.kind !== 'file') return item;
+    const status = state.fileStatus?.(item.item_id);
+    return { ...item, availability: status?.isOriginalVerified ? 'available' : status?.effectiveAvailability === 'available' ? 'pending' : status?.effectiveAvailability || 'offline' };
+  });
+  let refreshPending = false;
   const renderCatalog = () => {
-    const filtered = filterGuestCatalogItems(state.items, state.searchQuery);
-    const summary = computeGuestSelectionSummary(state.items, state.selectedIds);
+    const items = visibleItems();
+    const filtered = filterGuestCatalogItems(items, state.searchQuery);
+    const summary = computeGuestSelectionSummary(items, state.selectedIds);
     if (dom.selectionSummary) {
       dom.selectionSummary.textContent =
         summary.selectedCount === 0
@@ -485,8 +497,9 @@ async function initGuestApp() {
     }
   };
 
+  let downloadPending = false;
   const triggerDownloadSelected = async () => {
-    const selectedFiles = state.items.filter(
+    const selectedFiles = visibleItems().filter(
       (i) => i.kind === 'file' && i.availability === 'available' && state.selectedIds.has(i.item_id),
     );
     if (selectedFiles.length === 0) return;
@@ -498,11 +511,43 @@ async function initGuestApp() {
       return;
     }
 
-    const requestFileBytes = (itemId) =>
-      new Promise((resolve, reject) => {
-        state.pendingFileResolvers.set(itemId, { resolve, reject });
-        state.dc.send(JSON.stringify({ type: 'SPACE_REQUEST_FILE', itemId }));
+    const requestFileBytes = async (itemId, sink) => {
+      const queue = state.transfers;
+      const id = await queue?.downloadFile(itemId, undefined, sink);
+      if (!id) {
+        await sink?.abort();
+        throw new Error('Download unavailable');
+      }
+      return new Promise((resolve, reject) => {
+        const progress = document.createTextNode('');
+        const pause = document.createElement('button');
+        const cancel = document.createElement('button');
+        pause.type = cancel.type = 'button';
+        cancel.textContent = 'Cancel';
+        cancel.onclick = () => queue.cancelDownload(id);
+        pause.onclick = () => {
+          if (queue.fileDownloads().find(row => row.id === id)?.state === 'paused') void queue.resumeDownload(id);
+          else queue.pauseDownload(id);
+        };
+        dom.transferStatus?.replaceChildren(progress, pause, cancel);
+        function changed() {
+          const t = queue.fileDownloads().find(row => row.id === id);
+          if (t && ['connecting', 'receiving', 'paused'].includes(t.state)) {
+            progress.data = t.state + ' ' + formatSize(t.bytes) + ' / ' + formatSize(t.total) +
+              (t.speed ? ' (' + formatSize(t.speed) + '/s)' : '') + ' ';
+            pause.textContent = t.state === 'paused' ? 'Resume' : 'Pause';
+            return;
+          }
+          dom.catalogCard.removeEventListener('space-download', changed);
+          const result = queue.downloadResult(id);
+          queue.forgetDownload(id);
+          if (result || (sink && t?.state === 'completed')) resolve(result);
+          else reject(new Error('Download interrupted'));
+        }
+        dom.catalogCard.addEventListener('space-download', changed);
+        changed();
       });
+    };
 
     if (dom.transferStatus) {
       dom.transferStatus.hidden = false;
@@ -511,6 +556,12 @@ async function initGuestApp() {
 
     if (selectedFiles.length === 1) {
       const single = selectedFiles[0];
+      if (Number(single.file_size_bytes) > 128 * 1024 * 1024 && window.showSaveFilePicker) {
+        const handle = await window.showSaveFilePicker({ suggestedName: single.file_display_name || single.title || 'download' });
+        await requestFileBytes(single.item_id, (await handle.createWritable()).getWriter());
+        if (dom.transferStatus) dom.transferStatus.textContent = 'Download complete.';
+        return;
+      }
       const bytes = await requestFileBytes(single.item_id);
       const blob = new Blob([bytes], { type: single.mime_type || 'application/octet-stream' });
       const url = URL.createObjectURL(blob);
@@ -529,7 +580,7 @@ async function initGuestApp() {
       for (const f of selectedFiles) {
         const bytes = await requestFileBytes(f.item_id);
         await writer.beginEntry(f.file_relative_path || f.title || f.item_id);
-        await writer.writeChunk(new Uint8Array(bytes));
+        await writer.writeChunk(new Uint8Array(await bytes.arrayBuffer()));
         await writer.endEntry();
       }
       await writer.finalize();
@@ -606,8 +657,6 @@ async function initGuestApp() {
       state.dc?.close();
       state.pc?.close();
       state.dc = state.pc = null;
-      for (const pending of state.pendingFileResolvers.values()) pending.reject(new Error('Disconnected'));
-      state.pendingFileResolvers.clear();
       if (organizerId) {
         showError('Session ended', detail);
       } else {
@@ -738,6 +787,13 @@ async function initGuestApp() {
             getMaxMessageSize: () => pc.sctp?.maxMessageSize || 32768,
             onEvent: fsEvent => {
               state.transfers?.reconcile();
+              if (!refreshPending) {
+                refreshPending = true;
+                requestAnimationFrame(() => {
+                  refreshPending = false;
+                  if (state.dc === dc) renderCatalog();
+                });
+              }
               state.onFileStatus?.(fsEvent);
               const target = dom.boardContainer || dom.catalogCard;
               target?.dispatchEvent(new CustomEvent('space-file-status', { detail: fsEvent, bubbles: true }));
@@ -752,6 +808,8 @@ async function initGuestApp() {
             organizerPublicKeyB64: msg.organizerPublicKeyB64, iceServers: rtcConfig.iceServers,
             status: id => fileStatuses?.fileStatus(id),
             owner: id => state.items.find(item => item.item_id === id && item.kind === 'file')?.author_device_id,
+            metadata: id => ({ size: Number(state.items.find(row => row.item_id === id)?.file_size_bytes) }),
+            onDownload: detail => dom.catalogCard?.dispatchEvent(new CustomEvent('space-download', { detail, bubbles: true })),
             async sign(bytes) {
               const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, sessionSigningKey(join), bytes);
               return btoa(String.fromCharCode(...new Uint8Array(sig))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
@@ -926,15 +984,6 @@ async function initGuestApp() {
               if (inner.type === 'SPACE_THUMBNAIL' && inner.itemId && inner.dataUrl) {
                 state.thumbnails.set(inner.itemId, inner.dataUrl);
                 renderCatalog();
-              } else if (inner.type === 'SPACE_FILE_BYTES' && inner.itemId && inner.base64) {
-                const resolver = state.pendingFileResolvers.get(inner.itemId);
-                if (resolver) {
-                  state.pendingFileResolvers.delete(inner.itemId);
-                  const bin = atob(inner.base64);
-                  const arr = new Uint8Array(bin.length);
-                  for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
-                  resolver.resolve(arr);
-                }
               }
             } catch {
               stop('Invalid peer frame.');
@@ -1012,7 +1061,7 @@ async function initGuestApp() {
   }
   if (dom.selectAllBtn) {
     dom.selectAllBtn.addEventListener('click', () => {
-      for (const item of filterGuestCatalogItems(state.items, state.searchQuery)) {
+      for (const item of filterGuestCatalogItems(visibleItems(), state.searchQuery)) {
         if (item.kind === 'file' && item.availability === 'available') {
           state.selectedIds.add(item.item_id);
         }
@@ -1028,9 +1077,11 @@ async function initGuestApp() {
   }
   if (dom.downloadBtn) {
     dom.downloadBtn.addEventListener('click', () => {
+      if (downloadPending) return;
+      downloadPending = true;
       void triggerDownloadSelected().catch(() => {
         dom.transferStatus.textContent = 'Download interrupted.';
-      });
+      }).finally(() => { downloadPending = false; });
     });
   }
   dom.newJoin.hidden = !parsed.ok;
