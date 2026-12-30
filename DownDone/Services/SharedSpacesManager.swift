@@ -169,6 +169,14 @@ final class SharedSpacesManager: ObservableObject {
         await host.reverifyOrganizerFiles(itemIds: itemIds)
     }
 
+    func enqueueHostedDownload(spaceId: String, itemId: String, destination: URL,
+                               queue: DownloadManager) -> UUID? {
+        guard !transitions.contains(spaceId), let host = hosts[spaceId],
+              let live = liveFileStatus(spaceId: spaceId, itemId: itemId), live.isOriginalVerified else { return nil }
+        return queue.enqueueSpaceFile(session: host, itemId: itemId, contentVersion: live.contentVersion,
+                                      destination: destination)
+    }
+
     func prepareHostedDownload(
         spaceId: String,
         itemId: String,

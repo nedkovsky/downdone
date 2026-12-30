@@ -132,7 +132,7 @@ struct ShareView: View {
             if activeSectionTab == .spaces {
                 #if DEBUG
                 if let invitation = appModel.pendingSpaceInvite {
-                    SpaceGuestEntry(invitation: invitation) { appModel.pendingSpaceInvite = nil }
+                    SpaceGuestEntry(invitation: invitation, downloads: appModel.downloads) { appModel.pendingSpaceInvite = nil }
                         .id(invitation)
                 } else {
                     SharedSpacesView()
@@ -2487,7 +2487,50 @@ private final class SpaceGuestEntryModel: ObservableObject {
     @Published private(set) var status: String?
     @Published private(set) var snapshot: SharedSpaceGuestSession.Snapshot?
     @Published private(set) var errorMessage: String?
+    @Published private(set) var statuses: [String: SpaceLiveFileStatus] = [:]
     private var session: SharedSpaceGuestSession?
+
+    func download(_ item: SharedSpaceGuestSession.CatalogItem, queue: DownloadManager) {
+        guard let guest = session, let live = statuses[item.itemId], live.isOriginalVerified else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = (item.title as NSString).lastPathComponent
+        guard panel.runModal() == .OK, let destination = panel.url, guest === session else { return }
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            errorMessage = L10n.t("File already exists")
+            return
+        }
+        queue.enqueueSpaceFile(session: guest, itemId: item.itemId, contentVersion: live.contentVersion,
+                               destination: destination)
+    }
+
+    func resume(_ item: SharedSpaceGuestSession.CatalogItem, job: DownloadJob, queue: DownloadManager) {
+        guard let session, let live = statuses[item.itemId], live.isOriginalVerified,
+              live.contentVersion == job.metadata["spaceVersion"] else {
+            errorMessage = L10n.t("Version changed")
+            return
+        }
+        queue.enqueueSpaceFile(session: session, itemId: item.itemId, contentVersion: live.contentVersion,
+                               destination: job.destinationURL)
+    }
+
+    func leaveCanvas(queue: DownloadManager) {
+        guard let guest = session else { return }
+        let pending = queue.jobs.filter {
+            !$0.status.isTerminal && $0.metadata["spaceID"] == guest.downloadSpaceId
+        }.map(\.id)
+        guard !pending.isEmpty else { stop(); return }
+        // The catalog authorizes the running jobs. Keep it alive until they finish.
+        let reader = self.reader
+        Task {
+            for id in pending { _ = await queue.waitForTerminalStatus(jobID: id) }
+            reader?.cancel()
+            await guest.stop()
+        }
+        self.reader = nil
+        session = nil
+        snapshot = nil
+        statuses = [:]
+    }
     private var reader: Task<Void, Never>?
 
     func connect(invitation: SharedSpaceInviteLink, name: String, pin: String) {
@@ -2501,6 +2544,13 @@ private final class SpaceGuestEntryModel: ObservableObject {
         status = L10n.t("Checking…")
         reader = Task { [weak self] in
             do {
+                await guest.setFileStatusHandler { [weak self, weak guest] _ in
+                    Task { @MainActor in
+                        guard let guest else { return }
+                        let live = await guest.allFileStatuses()
+                        if self?.session === guest { self?.statuses = live }
+                    }
+                }
                 try await guest.runCatalog { [weak self] event in
                     await self?.receive(event, from: guest)
                 }
@@ -2518,7 +2568,7 @@ private final class SpaceGuestEntryModel: ObservableObject {
         case .admitted(let admission):
             canMove = admission.role == .member
             status = L10n.t("Loading contents…")
-        case .moveResult(_, let result):
+        case .moveResult(_, let result), .zoneResult(_, let result, _):
             if result == "denied" { errorMessage = L10n.t("Access denied") }
             if result == "conflict" { errorMessage = L10n.t("Version changed") }
         case .snapshot(let value):
@@ -2556,6 +2606,7 @@ private final class SpaceGuestEntryModel: ObservableObject {
 
 private struct SpaceGuestEntry: View {
     let invitation: SharedSpaceInviteLink
+    @ObservedObject var downloads: DownloadManager
     let dismiss: () -> Void
     @StateObject private var model = SpaceGuestEntryModel()
     @State private var name = ""
@@ -2600,7 +2651,7 @@ private struct SpaceGuestEntry: View {
                     ScrollView([.horizontal, .vertical]) {
                         ZStack(alignment: .topLeading) {
                             ForEach(catalog.items, id: \.itemId) { item in
-                                SpaceGuestCard(item: item, canMove: model.canMove, move: model.move)
+                                SpaceGuestCard(item: item, canMove: model.canMove, move: model.move, controls: AnyView(controls(item)))
                                     .padding(.leading, (item.boardX ?? 0) - left)
                                     .padding(.top, (item.boardY ?? 0) - top)
                                     .zIndex(Double(item.boardZIndex ?? 0))
@@ -2617,6 +2668,7 @@ private struct SpaceGuestEntry: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack {
                                     Image(systemName: icon(item.kind))
+                                    controls(item)
                                     Text(verbatim: item.title).fontWeight(.medium).lineLimit(2)
                                     Spacer()
                                     if let size = item.fileSizeBytes {
@@ -2655,7 +2707,42 @@ private struct SpaceGuestEntry: View {
         }
         .onDisappear {
             pin = ""
-            model.stop()
+            model.leaveCanvas(queue: downloads)
+        }
+    }
+
+    @ViewBuilder
+    private func controls(_ item: SharedSpaceGuestSession.CatalogItem) -> some View {
+        if item.kind == .file {
+            if let job = downloads.jobs.last(where: {
+                $0.metadata["spaceID"] == invitation.spaceId && $0.metadata["spaceItem"] == item.itemId
+            }), !job.status.isTerminal {
+                HStack {
+                    if let speed = job.speed, speed.isFinite, speed > 0 {
+                        Text(verbatim: ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s")
+                    }
+                    if let total = job.totalBytes, total > 0 {
+                        ProgressView(value: Double(job.bytesDownloaded), total: Double(total))
+                    }
+                    if job.status == .paused {
+                        Button(L10n.t("Resume")) { model.resume(item, job: job, queue: downloads) }
+                            .disabled(model.statuses[item.itemId]?.isOriginalVerified != true)
+                    } else if downloads.canPause(job) {
+                        Button(L10n.t("Pause")) { Task { await downloads.pause(jobID: job.id) } }
+                    }
+                    Button(L10n.t("Cancel")) { Task { await downloads.cancel(jobID: job.id) } }
+                }
+            } else {
+                if let last = downloads.jobs.last(where: {
+                    $0.metadata["spaceID"] == invitation.spaceId && $0.metadata["spaceItem"] == item.itemId &&
+                        $0.metadata["spaceVersion"] == model.statuses[item.itemId]?.contentVersion
+                }) {
+                    if last.status == .completed { Image(systemName: "checkmark.circle") }
+                    if last.status == .failed { Text(last.errorMessage ?? L10n.t("Failed")).foregroundStyle(.orange) }
+                }
+                Button(L10n.t("Download")) { model.download(item, queue: downloads) }
+                    .disabled(model.statuses[item.itemId]?.isOriginalVerified != true)
+            }
         }
     }
 
@@ -2674,6 +2761,7 @@ private struct SpaceGuestCard: View {
     let item: Item
     let canMove: Bool
     let move: (Item, Double, Double) -> Void
+    let controls: AnyView
     @GestureState private var translation = CGSize.zero
 
     // Keep unpositioned or unusually large remote layouts accessible in the list.
@@ -2691,6 +2779,7 @@ private struct SpaceGuestCard: View {
                 Text(verbatim: owner).font(.caption).foregroundStyle(.secondary)
             }
             if let text = item.noteText ?? item.linkUrl { Text(verbatim: text).lineLimit(4) }
+            controls
         }
         .padding(10)
         .frame(width: CGFloat(item.boardWidth ?? 0), height: CGFloat(item.boardHeight ?? 0), alignment: .topLeading)

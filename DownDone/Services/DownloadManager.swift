@@ -259,6 +259,16 @@ struct PendingPostDownloadAction: Equatable, Sendable {
     let secondsRemaining: Int
 }
 
+protocol SpaceDownloadSession: Actor {
+    nonisolated var downloadSpaceId: String { get }
+    func downloadFile(itemId: String, destination: URL, expectedContentVersion: String?,
+                      onProgress: @escaping @Sendable (SpaceFileDownloadEvent) -> Void) -> String?
+    func pauseDownload(transferId: String)
+}
+
+extension SharedSpaceGuestSession: SpaceDownloadSession {}
+extension SharedSpaceHostSession: SpaceDownloadSession {}
+
 @MainActor
 final class DownloadManager: ObservableObject {
     typealias ServiceProvider = (String) async throws -> RcloneService
@@ -313,6 +323,7 @@ final class DownloadManager: ObservableObject {
     private var disconnectedJobs: Set<UUID> = []
     private var runningTasks: [UUID: Task<Void, Never>] = [:]
     private var terminalWaiters: [UUID: [CheckedContinuation<DownloadJob?, Never>]] = [:]
+    private var spaceSessions: [UUID: any SpaceDownloadSession] = [:]
     private var lanCancellations: [UUID: @MainActor () async -> Void] = [:]
     private var cancellationRequested: Set<UUID> = []
     private var resumedFromPauseJobIDs: Set<UUID> = []
@@ -734,6 +745,11 @@ final class DownloadManager: ObservableObject {
     /// Приостанавливает активное задание, если движок поддерживает паузу,
     /// сохраняет частичные данные и освобождает слот очереди.
     func pause(jobID: UUID) async {
+        if spaceSessions[jobID] != nil, let task = runningTasks[jobID] {
+            task.cancel()
+            await task.value
+            return
+        }
         guard let job = jobs.first(where: { $0.id == jobID }),
               canPause(job),
               let engine = engines[job.engineID] as? any PausableDownloadEngine else {
@@ -812,6 +828,20 @@ final class DownloadManager: ObservableObject {
     }
 
     func cancel(jobID: UUID) async {
+        if let job = jobs.first(where: { $0.id == jobID }), !job.status.isTerminal,
+           let space = job.metadata["spaceID"], let item = job.metadata["spaceItem"],
+           let version = job.metadata["spaceVersion"] {
+            cancellationRequested.insert(jobID)
+            if let task = runningTasks[jobID] {
+                task.cancel()
+                await task.value
+            }
+            SpaceFileDownload.discard(destination: job.destinationURL, spaceId: space, itemId: item, contentVersion: version)
+            if jobs.first(where: { $0.id == jobID })?.status.isTerminal == false {
+                finishJob(jobID, status: .cancelled)
+            }
+            return
+        }
         pendingNetworkRetryJobIDs.remove(jobID)
         networkAutoRetryCounts.removeValue(forKey: jobID)
         guard let job = jobs.first(where: { $0.id == jobID }) else { return }
@@ -1293,6 +1323,79 @@ final class DownloadManager: ObservableObject {
     // MARK: - Execution
 
     /// An accepted LAN socket is already live, so it uses a separate execution slot.
+    /// Sessions stay in memory. History stores only the publication identity, never grants or invite URLs.
+    @discardableResult
+    func enqueueSpaceFile(session: any SpaceDownloadSession, itemId: String,
+                          contentVersion: String, destination: URL) -> UUID {
+        let metadata = ["spaceID": session.downloadSpaceId, "spaceItem": itemId, "spaceVersion": contentVersion]
+        if let job = jobs.last(where: { row in
+            metadata.allSatisfy { row.metadata[$0.key] == $0.value } &&
+                (!row.status.isTerminal || row.status == .interrupted)
+        }) {
+            if job.status == .paused || job.status == .interrupted {
+                spaceSessions[job.id] = session
+                preparePausedJobForResume(job.id)
+                startNextIfNeeded()
+            }
+            return job.id
+        }
+        var job = DownloadJob(id: UUID(), accountID: "", remoteName: "", providerID: .p2pShare,
+                              engineID: .p2pShare, sourcePath: "", name: destination.lastPathComponent,
+                              isDirectory: false, destinationURL: destination, expectedSize: nil, allowOverwrite: false)
+        job.metadata = metadata
+        job.status = .queued
+        spaceSessions[job.id] = session
+        jobs.append(job)
+        cancelPendingPostDownloadAction(disarmSleep: false)
+        persistHistory(force: true)
+        startNextIfNeeded()
+        return job.id
+    }
+
+    private func runSpaceDownload(_ job: DownloadJob) async {
+        let id = job.id
+        let (events, continuation) = AsyncStream<SpaceFileDownloadEvent>.makeStream(bufferingPolicy: .bufferingNewest(2))
+        defer { continuation.finish() }
+        guard let session = spaceSessions[id], session.downloadSpaceId == job.metadata["spaceID"],
+              let item = job.metadata["spaceItem"], let version = job.metadata["spaceVersion"],
+              let transfer = await session.downloadFile(itemId: item, destination: job.destinationURL,
+                  expectedContentVersion: version, onProgress: { continuation.yield($0) }) else {
+            finishJob(id, status: .paused)
+            return
+        }
+        var previous = job.bytesDownloaded
+        var sample = ProcessInfo.processInfo.systemUptime
+        for await event in events {
+            switch event {
+            case let .progress(bytes, total):
+                let now = ProcessInfo.processInfo.systemUptime
+                let count = Int64(clamping: bytes)
+                updateJob(id) {
+                    $0.status = .downloading
+                    $0.bytesDownloaded = count
+                    $0.totalBytes = Int64(clamping: total)
+                    if count < previous || now - sample >= 0.25 {
+                        $0.speed = Double(max(0, count - previous)) / max(0.001, now - sample)
+                        sample = now
+                        previous = count
+                    }
+                }
+                persistHistory(force: false)
+            case .completed:
+                finishJob(id, status: .completed)
+                return
+            case .failed:
+                finishJob(id, status: .failed, errorMessage: L10n.t("Failed to load contents"))
+                return
+            case .interrupted:
+                finishJob(id, status: .paused)
+                return
+            }
+        }
+        await session.pauseDownload(transferId: transfer)
+        finishJob(id, status: cancellationRequested.contains(id) ? .cancelled : .paused)
+    }
+
     func beginLANReceive(
         id: UUID, offer: LANOffer, directory: URL, cancel: @escaping @MainActor () async -> Void
     ) {
@@ -1490,6 +1593,11 @@ final class DownloadManager: ObservableObject {
     private func resolveEngineAndRun(_ jobID: UUID) async {
         if isShuttingDown { return }
         guard let job = jobs.first(where: { $0.id == jobID }) else { return }
+
+        if job.metadata["spaceID"] != nil {
+            await runSpaceDownload(job)
+            return
+        }
 
         if Task.isCancelled || cancellationRequested.contains(jobID) {
             if isShuttingDown { return }
@@ -1729,6 +1837,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func finishJob(_ jobID: UUID, status: DownloadStatus, errorMessage: String? = nil) {
+        if status.isTerminal { spaceSessions[jobID] = nil }
         updateJob(jobID) { job in
             job.status = status
             job.completedAt = status.isTerminal ? Date() : nil
@@ -1911,6 +2020,7 @@ final class DownloadManager: ObservableObject {
         case .archiveExtract:
             return archivePlanStore.hasPlan(jobID: job.id)
         case .p2pShare:
+            if job.metadata["spaceID"] != nil { return true }
             return (engines[.p2pShare] as? any P2PResumableEngine)?.hasResumableState(jobID: job.id) == true
         case .webkit, .lanShare:
             return false

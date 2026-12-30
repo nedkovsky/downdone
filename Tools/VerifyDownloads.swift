@@ -179,6 +179,40 @@ struct VerifyDownloads {
             serviceProvider: { _ in service }
         )
 
+        let space = QueueSpacePeer()
+        var spaceManager = DownloadManager(maxConcurrentDownloads: 1,
+            historyStore: DownloadHistoryStore(fileURL: rcloneFixtureRoot.appendingPathComponent("queue.json")),
+            serviceProvider: { _ in service })
+        func fromCard() -> UUID {
+            spaceManager.enqueueSpaceFile(session: space, itemId: "item", contentVersion: "v1",
+                destination: rcloneFixtureRoot.appendingPathComponent("receive.bin"))
+        }
+        let shared = fromCard()
+        check(shared == fromCard(), "Space card reuses queue ID")
+        let receiving = await waitUntil(timeout: 3) { spaceManager.jobs.first?.bytesDownloaded == 17 }
+        check(receiving && spaceManager.jobs.count == 1, "Space progress reaches main queue")
+        await spaceManager.pause(jobID: shared)
+        check(spaceManager.jobs.first?.status == .paused, "Main queue pauses card")
+        spaceManager.saveHistoryNow()
+        spaceManager = DownloadManager(maxConcurrentDownloads: 1,
+            historyStore: DownloadHistoryStore(fileURL: rcloneFixtureRoot.appendingPathComponent("queue.json")),
+            serviceProvider: { _ in service })
+        check(spaceManager.jobs.first?.id == shared && spaceManager.jobs.first?.status == .paused,
+              "Space history restores identity without a grant")
+        check(fromCard() == shared, "Card resumes main job")
+        let resumed = await waitUntil(timeout: 3) { spaceManager.jobs.first?.bytesDownloaded == 23 }
+        check(resumed, "Space checkpoint resumed")
+        await spaceManager.cancel(jobID: shared)
+        check(spaceManager.jobs.first?.status == .cancelled, "Space cancel is terminal")
+        let fresh = fromCard()
+        let done = await waitUntil(timeout: 3) { spaceManager.jobs.last?.status == .completed }
+        check(fresh != shared && done, "Space completion after cancellation")
+        let bad = fromCard()
+        let failedIntegrity = await waitUntil(timeout: 3) {
+            spaceManager.jobs.first(where: { $0.id == bad })?.status == .failed
+        }
+        check(failedIntegrity, "Space integrity failure reaches queue")
+
         // MARK: - Local folder download and names
 
         let fixtureRoot = FileManager.default.temporaryDirectory
@@ -1028,4 +1062,19 @@ private final class ScriptedDownloadEngine: DownloadEngine {
             throw error
         }
     }
+}
+
+private actor QueueSpacePeer: SpaceDownloadSession {
+    nonisolated let downloadSpaceId = "test-space"
+    var attempts = 0
+    func downloadFile(itemId: String, destination: URL, expectedContentVersion: String?,
+                      onProgress: @escaping @Sendable (SpaceFileDownloadEvent) -> Void) -> String? {
+        guard expectedContentVersion == "v1" else { return nil }
+        attempts += 1
+        onProgress(.progress(attempts == 1 ? 17 : 23, 30))
+        if attempts == 3 { onProgress(.completed("test")) }
+        if attempts == 4 { onProgress(.failed) }
+        return String(attempts)
+    }
+    func pauseDownload(transferId: String) {}
 }
